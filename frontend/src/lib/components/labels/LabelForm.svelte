@@ -71,8 +71,8 @@
 		<TextInput
 			bind:value={name}
 			size="sm"
-			{autofocus}
 			inputProps={{
+				autofocus,
 				placeholder: 'Label name',
 				// A label's name is the key of every `labels[]` entry that carries it and
 				// nothing rewrites those arrays, so an existing label's name is fixed.

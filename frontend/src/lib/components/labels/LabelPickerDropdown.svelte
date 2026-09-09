@@ -99,7 +99,10 @@
 
 	function onKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
+			// Escape steps back one page of the picker, and nothing else. Left to bubble it
+			// also reaches whatever encloses us — a drawer or dialog closes on it.
 			e.preventDefault()
+			e.stopPropagation()
 			if (onForm) {
 				backToList()
 			} else {
