@@ -213,7 +213,7 @@
 		const entry = { ...$state.snapshot(oauths?.[name]) }
 		const instance = tmpl ? normalizeInstanceInput(tmpl, instanceInputs[name] ?? '') : ''
 		if (tmpl && !hasExplicitUrls(tmpl, instance, entry.connect_config)) {
-			entry.connect_config = templatedConnectConfig(tmpl, instance)
+			entry.connect_config = templatedConnectConfig(name, tmpl, instance)
 		}
 		testingCc[name] = true
 		try {
