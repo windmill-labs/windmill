@@ -15,12 +15,17 @@ export type ServiceAccount = {
 	pending?: boolean
 }
 
-export type Grant = { kind: 'folder' | 'resource' | 'variable'; path: string }
+export type Grant = {
+	kind: 'folder' | 'resource' | 'variable' | 'script' | 'flow'
+	path: string
+	/** A folder is always shared read-only. */
+	level?: 'read' | 'write'
+}
 
 /** A service account picked before it exists: the deploy creates it, then gives it the rest. */
 export type PendingServiceAccount = {
 	username: string
-	/** Read access, folders by name. */
+	/** Folders by name. */
 	grants: Grant[]
 }
 
@@ -180,7 +185,7 @@ export async function createPendingServiceAccount(
 		})
 	}
 	for (const grant of account.grants) {
-		await setGrant(workspace, grant.kind, grant.path, permissionedAs, 'read')
+		await setGrant(workspace, grant.kind, grant.path, permissionedAs, grant.level ?? 'read')
 	}
 	const { email } = await UserService.getUser({ workspace, username })
 	created.set(key(workspace, permissionedAs), email)

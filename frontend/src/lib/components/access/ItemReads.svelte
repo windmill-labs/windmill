@@ -11,8 +11,9 @@
 	import { setGrant } from './access'
 	import {
 		detectNeeds,
+		neededByRunAs,
+		type NeededAccess,
 		type NeededItem,
-		type Needs,
 		type NeedsSource,
 		type RunnableKind
 	} from './detectNeeds'
@@ -39,8 +40,10 @@
 
 	type Report = {
 		key: string
-		needs: Needs
-		reads?: Set<string> | 'all'
+		needs: NeededAccess
+		errors: string[]
+		/** By `kind:path`, whether the account can write it. */
+		access?: Map<string, boolean> | 'all'
 		accessError?: string
 		/** The item itself could not be read, so nothing it reads is known. */
 		scanError?: string
@@ -82,24 +85,38 @@
 		const access = principal
 			? GranularAclService.getPrincipalAccess({ workspace, principal }).then(
 					(a) => ({
-						reads: a.is_admin
+						access: a.is_admin
 							? ('all' as const)
-							: new Set(a.items.map((i) => `${i.kind}:${i.path}`))
+							: new Map(a.items.map((i) => [`${i.kind}:${i.path}`, i.write]))
 					}),
 					(e: any) => ({ accessError: `${e?.body ?? e}` })
 				)
 			: Promise.resolve({})
+		const source = needsSource?.()
 		try {
-			const [needs, result] = await Promise.all([
-				detectNeeds(workspace, kind, itemPath ?? '', needsSource?.()),
+			const [found, result] = await Promise.all([
+				detectNeeds(
+					workspace,
+					kind,
+					itemPath ?? '',
+					source && kind !== 'app' ? { ...source, on_behalf_of: account } : source
+				),
 				access
 			])
-			if (id === requestId) report = { key: forKey, needs, ...result }
+			if (id === requestId) {
+				report = {
+					key: forKey,
+					needs: neededByRunAs(found, account),
+					errors: found.errors,
+					...result
+				}
+			}
 		} catch (e) {
 			if (id === requestId) {
 				report = {
 					key: forKey,
-					needs: { items: [], others: [], errors: [] },
+					needs: { items: [], others: [] },
+					errors: [],
 					scanError: `${e?.body ?? e}`
 				}
 			}
@@ -114,31 +131,38 @@
 		}
 	)
 
-	function plannedRead(account: PendingServiceAccount, item: NeededItem): boolean {
+	// A folder is shared read-only, so it covers no write.
+	function planned(account: PendingServiceAccount, item: NeededItem): boolean {
 		return account.grants.some((g) =>
 			g.kind === 'folder'
-				? item.path.startsWith(`f/${g.path}/`)
-				: g.kind === item.kind && g.path === item.path
+				? item.level === 'read' && item.path.startsWith(`f/${g.path}/`)
+				: g.kind === item.kind &&
+					g.path === item.path &&
+					(item.level === 'read' || g.level === 'write')
 		)
 	}
 
 	const shown = $derived(report && report.key === key ? report : undefined)
 	const items = $derived(shown?.needs.items ?? [])
-	const readable = $derived.by((): ((item: NeededItem) => boolean) | undefined => {
-		const reads = shown?.reads
-		if (mode === 'pending' && pending) return (i) => plannedRead(pending, i)
-		if (mode === 'checked' && reads) {
-			return (i) => reads === 'all' || reads.has(`${i.kind}:${i.path}`)
+	const covered = $derived.by((): ((item: NeededItem) => boolean) | undefined => {
+		const access = shown?.access
+		if (mode === 'pending' && pending) return (i) => planned(pending, i)
+		if (mode === 'checked' && access) {
+			return (i) => {
+				if (access === 'all') return true
+				const write = access.get(`${i.kind}:${i.path}`)
+				return write !== undefined && (i.level === 'read' || write)
+			}
 		}
 		return undefined
 	})
 
-	async function grantRead(item: NeededItem): Promise<void> {
+	async function grant(item: NeededItem): Promise<void> {
 		if (!account) return
 		const itemKey = `${item.kind}:${item.path}`
 		granting = itemKey
 		try {
-			await setGrant(workspace, item.kind, item.path, account, 'read')
+			await setGrant(workspace, item.kind, item.path, account, item.level)
 			delete grantErrors[itemKey]
 		} catch (e) {
 			grantErrors[itemKey] = `${e?.body ?? e}`
@@ -153,18 +177,18 @@
      confirmation dialog. -->
 <ConfirmationModal
 	open={!!confirming}
-	title="Grant read access"
-	confirmationText="Grant read to {account}"
+	title="Grant {confirming?.level ?? 'read'} access"
+	confirmationText="Grant {confirming?.level ?? 'read'} to {account}"
 	type="info"
 	loading={!!granting}
 	alwaysPortal
 	zIndexClass="z-[10000]"
-	onConfirmed={() => confirming && grantRead(confirming)}
+	onConfirmed={() => confirming && grant(confirming)}
 	onCanceled={() => setConfirming(undefined)}
 >
 	{#if confirming}
 		<p class="text-xs text-primary">
-			{account} gets read access to the {confirming.kind}
+			{account} gets {confirming.level} access to the {confirming.kind}
 			<span class="font-mono">{confirming.path}</span>. The grant applies now, before you deploy.
 		</p>
 	{/if}
@@ -174,13 +198,14 @@
 	<span class="text-2xs text-secondary">Couldn't read {itemPath}: {shown.scanError}</span>
 {:else if items.length}
 	<div class="flex flex-col gap-1.5 text-2xs">
-		<span class="text-secondary">This {kind} needs read access to:</span>
+		<span class="text-secondary">This {kind} needs access to:</span>
 		<DataTable size="xs">
 			<Head>
 				<tr>
 					<Cell head first>Path</Cell>
-					<Cell head last={!readable}>Kind</Cell>
-					{#if readable}
+					<Cell head>Kind</Cell>
+					<Cell head last={!covered}>Access</Cell>
+					{#if covered}
 						<Cell head>{account}</Cell>
 						<Cell head last actions />
 					{/if}
@@ -189,23 +214,24 @@
 			<tbody class="divide-y">
 				{#each items as item (item.kind + ':' + item.path)}
 					{@const itemKey = `${item.kind}:${item.path}`}
-					{@const ok = readable?.(item)}
+					{@const ok = covered?.(item)}
 					<tr>
 						<Cell first><span class="font-mono text-2xs">{item.path}</span></Cell>
-						<Cell last={!readable}>{item.kind}</Cell>
-						{#if readable}
+						<Cell>{item.kind}</Cell>
+						<Cell last={!covered}>{item.level}</Cell>
+						{#if covered}
 							<Cell>
 								{#if grantErrors[itemKey]}
 									<span class="text-red-600 dark:text-red-400">{grantErrors[itemKey]}</span>
 								{:else if ok}
 									<span class="flex items-center gap-1.5">
 										<Check size={12} class="text-green-600 dark:text-green-400" />
-										Can read
+										Can {item.level}
 									</span>
 								{:else}
 									<span class="flex items-center gap-1.5 text-yellow-600 dark:text-yellow-400">
 										<AlertTriangle size={12} class="text-yellow-500" />
-										{mode === 'pending' ? "Won't be able to read" : "Can't read"}
+										{mode === 'pending' ? `Won't be able to ${item.level}` : `Can't ${item.level}`}
 									</span>
 								{/if}
 							</Cell>
@@ -217,7 +243,7 @@
 										disabled={!!granting}
 										onClick={() => setConfirming(item)}
 									>
-										Grant read
+										Grant {item.level}
 									</Button>
 								{/if}
 							</Cell>
@@ -231,8 +257,7 @@
 		{/if}
 		{#if mode === 'caller'}
 			<span class="text-secondary">
-				It runs as whoever {kind === 'app' ? 'opens' : 'runs'} it, so each of them needs read access
-				to these.
+				It runs as whoever {kind === 'app' ? 'opens' : 'runs'} it, so each of them needs this access.
 			</span>
 		{/if}
 		{#if shown?.needs.others.length}
@@ -241,11 +266,9 @@
 				is set on the storage or data table itself.
 			</span>
 		{/if}
-		{#if shown?.needs.errors.length}
+		{#if shown?.errors.length}
 			<span class="text-secondary">
-				Some of it could not be read, so this list may be incomplete: {shown.needs.errors.join(
-					'; '
-				)}.
+				Some of it could not be read, so this list may be incomplete: {shown.errors.join('; ')}.
 			</span>
 		{/if}
 		<span class="text-secondary">

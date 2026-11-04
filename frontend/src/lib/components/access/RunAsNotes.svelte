@@ -144,8 +144,11 @@
 				<Folder size={14} class="mt-0.5 shrink-0 text-secondary" />
 				<span>
 					Shares {pending.grants
-						.map((g) => (g.kind === 'folder' ? `f/${g.path}` : g.path))
-						.join(', ')} with it, read-only
+						.map(
+							(g) =>
+								`${g.kind === 'folder' ? `f/${g.path}` : g.path}${g.level === 'write' ? ' (write)' : ''}`
+						)
+						.join(', ')} with it, read-only unless marked write
 				</span>
 			</span>
 		{/if}

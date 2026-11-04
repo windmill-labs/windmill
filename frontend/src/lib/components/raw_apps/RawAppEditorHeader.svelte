@@ -410,7 +410,11 @@
 		return updateRawAppPolicy(runnables, policy)
 	}
 
-	const needsSource = (): NeedsSource => ({ kind: 'app', value: runnables })
+	const needsSource = (): NeedsSource => ({
+		kind: 'app',
+		value: { files, runnables },
+		policy: $state.snapshot(policy)
+	})
 
 	/** Resolves to whether the app was created. */
 	async function createApp(path: string): Promise<boolean> {

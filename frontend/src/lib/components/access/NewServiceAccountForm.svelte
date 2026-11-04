@@ -4,8 +4,8 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { FolderService, UserService } from '$lib/gen'
-	import { Database, Folder, Info, KeyRound } from 'lucide-svelte'
-	import { detectNeeds, type NeedsSource, type RunnableKind } from './detectNeeds'
+	import { Code2, Database, Folder, Info, KeyRound, Workflow } from 'lucide-svelte'
+	import { detectNeeds, neededByRunAs, type NeedsSource, type RunnableKind } from './detectNeeds'
 	import { pendingUsernames, setPendingServiceAccount, type Grant } from './serviceAccounts.svelte'
 
 	let {
@@ -31,6 +31,12 @@
 	type Row = Grant & { detail: string; checked: boolean }
 
 	const NAME = /^[a-zA-Z0-9_]+$/
+	const KIND_LABELS: Record<Exclude<Grant['kind'], 'folder'>, string> = {
+		resource: 'Resource',
+		variable: 'Variable',
+		script: 'Script',
+		flow: 'Flow'
+	}
 
 	const itemFolder = $derived(
 		itemPath?.startsWith('f/') ? itemPath.split('/')[1] || undefined : undefined
@@ -80,17 +86,19 @@
 			return
 		}
 		try {
-			const needs = await detectNeeds(workspace, itemKind, itemPath, needsSource?.())
-			detectionErrors = needs.errors
-			const outside = needs.items.filter(
-				(i) => !itemFolder || !i.path.startsWith(`f/${itemFolder}/`)
+			const found = await detectNeeds(workspace, itemKind, itemPath, needsSource?.())
+			detectionErrors = found.errors
+			// The folder row shares the folder read-only, which covers no write.
+			const outside = neededByRunAs(found).items.filter(
+				(i) => !itemFolder || i.level === 'write' || !i.path.startsWith(`f/${itemFolder}/`)
 			)
 			rows = [
 				...rows,
 				...outside.map((i) => ({
 					kind: i.kind,
 					path: i.path,
-					detail: `${i.kind === 'resource' ? 'Resource' : 'Variable'}, read by ${i.sources[0]}`,
+					level: i.level,
+					detail: `${KIND_LABELS[i.kind]}, ${i.kind === 'script' || i.kind === 'flow' ? 'run' : i.level === 'write' ? 'written' : 'read'} by ${i.sources[0]}`,
 					checked: true
 				}))
 			]
@@ -130,7 +138,7 @@
 		if (!canCreate()) return
 		setPendingServiceAccount(workspace, {
 			username: name,
-			grants: chosen.map(({ kind, path }) => ({ kind, path }))
+			grants: chosen.map(({ kind, path, level }) => ({ kind, path, level }))
 		})
 		onCreate(principal)
 	}
@@ -157,9 +165,9 @@
 
 	<div class="flex flex-col gap-2">
 		<div class="flex flex-col">
-			<span class="text-xs font-semibold text-emphasis">What it can read</span>
+			<span class="text-xs font-semibold text-emphasis">What it can use</span>
 			<span class="text-2xs text-secondary"
-				>Found in this {itemKind}. Each gets read-only access.</span
+				>Found in this {itemKind}. Each gets read access, or write where the {itemKind} writes it.</span
 			>
 		</div>
 		{#if detecting}
@@ -177,6 +185,10 @@
 							<Folder size={14} class="mt-0.5 shrink-0 text-secondary" />
 						{:else if row.kind === 'resource'}
 							<Database size={14} class="mt-0.5 shrink-0 text-secondary" />
+						{:else if row.kind === 'script'}
+							<Code2 size={14} class="mt-0.5 shrink-0 text-secondary" />
+						{:else if row.kind === 'flow'}
+							<Workflow size={14} class="mt-0.5 shrink-0 text-secondary" />
 						{:else}
 							<KeyRound size={14} class="mt-0.5 shrink-0 text-secondary" />
 						{/if}
@@ -186,7 +198,7 @@
 							</span>
 							<span class="text-2xs text-secondary truncate">{row.detail}</span>
 						</span>
-						<span class="text-2xs text-secondary">Read</span>
+						<span class="text-2xs text-secondary">{row.level === 'write' ? 'Write' : 'Read'}</span>
 					</label>
 				{:else}
 					<div class="px-3 py-2 text-2xs text-secondary">

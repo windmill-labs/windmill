@@ -324,7 +324,11 @@
 		return classicAppDraftParts(a).value as T
 	}
 
-	const needsSource = (): NeedsSource => ({ kind: 'app', value: $app })
+	const needsSource = (): NeedsSource => ({
+		kind: 'app',
+		value: $app,
+		policy: $state.snapshot(policy)
+	})
 
 	/** Resolves to whether the app was created. */
 	async function createApp(path: string): Promise<boolean> {
