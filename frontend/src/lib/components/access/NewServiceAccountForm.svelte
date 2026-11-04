@@ -5,7 +5,13 @@
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { FolderService, UserService } from '$lib/gen'
 	import { Code2, Database, Folder, Info, KeyRound, Workflow } from 'lucide-svelte'
-	import { detectNeeds, neededByRunAs, type NeedsSource, type RunnableKind } from './detectNeeds'
+	import {
+		detectNeeds,
+		neededByRunAs,
+		type NeededItem,
+		type NeedsSource,
+		type RunnableKind
+	} from './detectNeeds'
 	import { pendingUsernames, setPendingServiceAccount, type Grant } from './serviceAccounts.svelte'
 
 	let {
@@ -36,6 +42,11 @@
 		variable: 'Variable',
 		script: 'Script',
 		flow: 'Flow'
+	}
+
+	function verb(item: NeededItem): string {
+		if (item.kind === 'script' || item.kind === 'flow') return 'run'
+		return item.level === 'write' ? 'written' : 'read'
 	}
 
 	const itemFolder = $derived(
@@ -98,7 +109,7 @@
 					kind: i.kind,
 					path: i.path,
 					level: i.level,
-					detail: `${KIND_LABELS[i.kind]}, ${i.kind === 'script' || i.kind === 'flow' ? 'run' : i.level === 'write' ? 'written' : 'read'} by ${i.sources[0]}`,
+					detail: `${KIND_LABELS[i.kind]}, ${verb(i)} by ${i.sources[0]}`,
 					checked: true
 				}))
 			]

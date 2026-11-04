@@ -11,6 +11,7 @@
 	import { setGrant } from './access'
 	import {
 		detectNeeds,
+		neededByCaller,
 		neededByRunAs,
 		type NeededAccess,
 		type NeededItem,
@@ -106,7 +107,7 @@
 			if (id === requestId) {
 				report = {
 					key: forKey,
-					needs: neededByRunAs(found, account),
+					needs: mode === 'caller' ? neededByCaller(found) : neededByRunAs(found, account),
 					errors: found.errors,
 					...result
 				}

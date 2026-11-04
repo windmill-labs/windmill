@@ -526,7 +526,6 @@
 					permissionedAs: flowStore.val.on_behalf_of,
 					targetWorkspace: opWorkspace ?? '',
 					needsSource: () => ({
-						kind: 'flow',
 						value: flowStore.val.value,
 						schema: flowStore.val.schema
 					})
@@ -1752,7 +1751,6 @@
 	targetWorkspace={opWorkspace ?? ''}
 	itemPath={$pathStore}
 	needsSource={() => ({
-		kind: 'flow',
 		value: flowStore.val.value,
 		schema: flowStore.val.schema
 	})}

@@ -325,7 +325,6 @@
 	}
 
 	const needsSource = (): NeedsSource => ({
-		kind: 'app',
 		value: $app,
 		policy: $state.snapshot(policy)
 	})

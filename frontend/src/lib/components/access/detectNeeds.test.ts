@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { neededByGrantee, neededByRunAs, type NeededAccess, type Needs } from './detectNeeds'
+import {
+	neededByCaller,
+	neededByGrantee,
+	neededByRunAs,
+	type NeededAccess,
+	type Needs
+} from './detectNeeds'
 
 const root = { type: 'root' } as const
 const account = (principal: string) => ({ type: 'account', principal }) as const
@@ -61,6 +67,16 @@ describe('neededByRunAs', () => {
 			'resource:f/x/db:write',
 			'script:f/x/helper:read',
 			'variable:f/x/bot_token:read'
+		])
+	})
+})
+
+describe('neededByCaller', () => {
+	it('lists what the item and its frontend read, not what an account reads', () => {
+		expect(rows(neededByCaller(needs({ type: 'caller' })))).toEqual([
+			'variable:f/x/front:read',
+			'resource:f/x/db:write',
+			'script:f/x/helper:read'
 		])
 	})
 })

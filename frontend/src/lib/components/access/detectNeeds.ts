@@ -13,7 +13,7 @@ export type RunnableKind = 'script' | 'flow' | 'app'
 export type Needs = AccessReads
 
 /** Unsaved editor content, scanned in place of the saved item. */
-export type NeedsSource = AccessReadsSource & { kind?: RunnableKind }
+export type NeedsSource = AccessReadsSource
 
 /** Something access is granted on item by item, at the level its reads take. */
 export type NeededItem = {
@@ -72,6 +72,14 @@ export function neededByRunAs(needs: Needs, account?: string): NeededAccess {
 			reader.type === 'root' ||
 			(account !== undefined && reader.type === 'account' && reader.principal === account)
 	)
+}
+
+/**
+ * What each caller needs when the item runs as its caller: what it reads, and what its frontend
+ * reads as whoever opens it.
+ */
+export function neededByCaller(needs: Needs): NeededAccess {
+	return select(needs, (reader) => reader.type === 'root' || reader.type === 'viewer')
 }
 
 /** One row per item: a write is needed when any read writes, and running an item takes read. */

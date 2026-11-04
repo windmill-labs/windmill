@@ -411,7 +411,6 @@
 	}
 
 	const needsSource = (): NeedsSource => ({
-		kind: 'app',
 		value: { files, runnables },
 		policy: $state.snapshot(policy)
 	})

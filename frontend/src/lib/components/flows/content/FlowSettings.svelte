@@ -405,7 +405,6 @@
 									isNew={newFlow || $initialPathStore == ''}
 									itemPath={$pathStore}
 									needsSource={() => ({
-										kind: 'flow',
 										value: flowStore.val.value,
 										schema: flowStore.val.schema
 									})}

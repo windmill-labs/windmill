@@ -714,7 +714,6 @@
 					permissionedAs: script.on_behalf_of,
 					targetWorkspace: opWorkspace ?? '',
 					needsSource: () => ({
-						kind: 'script',
 						language: script.language,
 						content: script.content,
 						schema: script.schema
@@ -1574,7 +1573,6 @@
 	targetWorkspace={opWorkspace ?? ''}
 	itemPath={script.path}
 	needsSource={() => ({
-		kind: 'script',
 		language: script.language,
 		content: script.content,
 		schema: script.schema
@@ -2011,7 +2009,6 @@
 										isNew={neverDeployed}
 										itemPath={script.path}
 										needsSource={() => ({
-											kind: 'script',
 											language: script.language,
 											content: script.content,
 											schema: script.schema
