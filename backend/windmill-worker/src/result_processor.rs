@@ -39,6 +39,7 @@ use windmill_queue::{
 };
 
 use serde_json::{json, value::RawValue, Value};
+use windmill_common::variables::{omit_untrusted_interpolation, untrusted_arg_interpolates};
 
 use tokio::{sync::Notify, task::JoinHandle};
 
@@ -1819,6 +1820,27 @@ pub async fn process_completed_job(
         let job_id = job.id.clone();
         let workspace_id = job.workspace_id.clone();
         let started_at = job.started_at.clone();
+
+        // A flow's preprocessor reads its trigger's payload, and what it returns becomes the
+        // flow's input, whose references the steps resolve as the flow's identity.
+        let result = if job.flow_step_id.as_deref() == Some("preprocessor")
+            && untrusted_arg_interpolates(result.get())
+        {
+            let omitted = "The following resource has been omitted for security reasons: ";
+            Arc::new(
+                match serde_json::from_str::<HashMap<String, Box<RawValue>>>(result.get()) {
+                    Ok(args) => to_raw_value(&omit_untrusted_interpolation(args, omitted)),
+                    Err(_) => omit_untrusted_interpolation(
+                        [("value".to_string(), (*result).clone())].into(),
+                        omitted,
+                    )
+                    .remove("value")
+                    .unwrap_or_else(|| to_raw_value(&serde_json::Value::Null)),
+                },
+            )
+        } else {
+            result
+        };
 
         if job.flow_step_id.as_deref() == Some("preprocessor") {
             // Do this before inserting to `v2_job_completed` for backwards compatibility

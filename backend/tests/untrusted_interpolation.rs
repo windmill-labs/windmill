@@ -440,11 +440,55 @@ async fn reads_an_argument_as_jsonb_stores_it(db: Pool<Postgres>) -> anyhow::Res
             Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("22P02") => None,
             Err(e) => return Err(e.into()),
         };
+        let interpolated = stored.as_deref().map_or(true, arg_needs_interpolation);
         assert_eq!(
             untrusted_arg_interpolates(arg),
-            stored.as_deref().map_or(true, arg_needs_interpolation),
+            interpolated,
             "{arg} stored as {stored:?}"
         );
+        assert!(
+            !interpolated || may_hold_reference(arg),
+            "{arg} stored as {stored:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A flow input may carry a reference its caller was allowed to pass, but an expression must not
+/// assemble one from the input's text.
+#[sqlx::test(fixtures("base"))]
+#[serial_test::serial]
+async fn flow_expression_builds_no_reference(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    seed(&db).await?;
+    let flow: FlowValue = serde_json::from_value(json!({"modules": [
+        {"id": "a",
+         "value": {"type": "rawscript", "language": "bun",
+                   "input_transforms": {"v": {"type": "javascript", "expr": "flow_input.v.toLowerCase()"}},
+                   "content": "export function main(v: any) { return v }"}},
+    ]}))?;
+    for (v, resolves) in [
+        ("$var:u/test-user/secret", true),
+        ("$VAR:U/TEST-USER/SECRET", false),
+    ] {
+        let id = RunJob::from(JobPayload::RawFlow {
+            value: flow.clone(),
+            path: None,
+            restarted_from: None,
+        })
+        .arg("v", json!(v))
+        .push(&db)
+        .await;
+        let done = listen_for_completed_jobs(&db).await.find(&id);
+        tokio::time::timeout(Duration::from_secs(60), in_test_worker(&db, done, port))
+            .await
+            .expect("job did not complete");
+        let job = completed_job(id, &db).await;
+        let out = job.json_result().unwrap().to_string();
+        assert_eq!(job.success, resolves, "{out}");
+        assert_eq!(out.contains(SECRET), resolves, "{out}");
     }
     Ok(())
 }

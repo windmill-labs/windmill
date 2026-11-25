@@ -150,6 +150,173 @@ fn omitted(s: &str, resource_omitted: &str) -> String {
         .into_owned()
 }
 
+/// Whether the JSON text `json` may hold a string the worker resolves as a reference
+/// ([`is_reference`]), with any of its characters `\u`-escaped. A byte scan for a `$` followed by
+/// a reference prefix: a `$` alone (`"$12.99"`) is no hit, so most values need no parse.
+pub fn may_hold_reference(json: &str) -> bool {
+    const PREFIXES: [&[u8]; 5] = [b"var:", b"jsonvar:", b"res:", b"encrypted:", b"WM_"];
+    // The ASCII byte a `\uXXXX` escape at the start of `b` encodes, and its length.
+    fn escaped(b: &[u8]) -> Option<(u8, usize)> {
+        let hex = std::str::from_utf8(b.get(2..6)?).ok()?;
+        let c = u8::try_from(u16::from_str_radix(hex, 16).ok()?).ok()?;
+        (b[0] == b'\\' && b[1] == b'u').then_some((c, 6))
+    }
+    let b = json.as_bytes();
+    memchr::memchr2_iter(b'$', b'\\', b).any(|i| {
+        let mut j = match escaped(&b[i..]) {
+            Some((b'$', n)) => i + n,
+            _ if b[i] == b'$' => i + 1,
+            _ => return false,
+        };
+        // As long as the longest prefix, which ends the read either way.
+        let (mut read, mut len) = ([0u8; 10], 0);
+        while let Some(&c) = b.get(j) {
+            let (c, n) = if c == b'\\' {
+                match escaped(&b[j..]) {
+                    Some(x) => x,
+                    None => return false,
+                }
+            } else {
+                (c, 1)
+            };
+            j += n;
+            // Stripped by `push`, as in `$va\u0000r:`.
+            if c == 0 {
+                continue;
+            }
+            read[len] = c;
+            len += 1;
+            if PREFIXES.iter().any(|p| *p == &read[..len]) {
+                return true;
+            }
+            if !PREFIXES.iter().any(|p| p.starts_with(&read[..len])) {
+                return false;
+            }
+        }
+        false
+    })
+}
+
+/// A whole string the worker replaces when it interpolates an argument.
+fn is_reference(s: &str) -> bool {
+    ["$var:", "$jsonvar:", "$res:", "$encrypted:"]
+        .iter()
+        .any(|p| s.starts_with(p))
+        || reserved(s).is_some()
+}
+
+/// The references in the JSON text `json`, `None` when it cannot be read like its jsonb copy.
+fn references(json: &str) -> Option<Vec<String>> {
+    fn collect(v: serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) if is_reference(&s) => out.push(s),
+            serde_json::Value::Array(a) => a.into_iter().for_each(|v| collect(v, out)),
+            serde_json::Value::Object(m) => m.into_iter().for_each(|(_, v)| collect(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    collect(decoded(json)?, &mut out);
+    Some(out)
+}
+
+/// A reference a value computed during a run holds, which it may not hand to a job.
+#[derive(Debug, PartialEq)]
+pub enum BuiltReference {
+    Reference(String),
+    Unreadable,
+}
+
+impl BuiltReference {
+    /// `what` names the value, such as "the expression produced", `why` says why the
+    /// reference is refused and `instead` leads the remedies.
+    pub fn describe(&self, what: &str, why: &str, instead: &str) -> String {
+        let r = match self {
+            BuiltReference::Unreadable => {
+                return format!(
+                    "{what} a value that may hold a variable or resource reference but could \
+                     not be read, so it was not passed on"
+                )
+            }
+            BuiltReference::Reference(r) => r,
+        };
+        let fetch = if let Some(p) = r.strip_prefix("$var:").or(r.strip_prefix("$jsonvar:")) {
+            format!(
+                "fetch it in the script with `getVariable(\"{p}\")` (TypeScript) or \
+                 `wmill.get_variable(\"{p}\")` (Python)"
+            )
+        } else if let Some(p) = r.strip_prefix("$res:") {
+            format!(
+                "fetch it in the script with `getResource(\"{p}\")` (TypeScript) or \
+                 `wmill.get_resource(\"{p}\")` (Python)"
+            )
+        } else if let Some(n) = reserved(r) {
+            format!("read the `{n}` environment variable in the script")
+        } else {
+            "pass the original value through unchanged".to_string()
+        };
+        let shown: String = r.chars().take(80).collect();
+        format!(
+            "{what} `{shown}`, which is {why}. References built at runtime are not \
+             resolved. {instead}{fetch}."
+        )
+    }
+}
+
+/// Which references a value computed during a run (by an expression, a workflow or a model) may
+/// hand to a job, which resolves them as the run's identity: one its author wrote, or one the
+/// run's own inputs hold, which their entry point already checked.
+pub struct ReferenceSources<'a> {
+    inputs: &'a HashMap<String, Box<RawValue>>,
+    // Read on the first value that holds a reference, so that the others cost no parse.
+    known: std::sync::OnceLock<std::collections::HashSet<String>>,
+}
+
+impl<'a> ReferenceSources<'a> {
+    pub fn new(inputs: &'a HashMap<String, Box<RawValue>>) -> Self {
+        Self { inputs, known: std::sync::OnceLock::new() }
+    }
+
+    /// The first reference in the JSON text `produced` that is neither a string literal of
+    /// `expr`, the expression that computed it, nor held by the inputs.
+    pub fn built_reference(&self, produced: &str, expr: Option<&str>) -> Option<BuiltReference> {
+        if !may_hold_reference(produced) {
+            return None;
+        }
+        let Some(refs) = references(produced) else {
+            return Some(BuiltReference::Unreadable);
+        };
+        refs.into_iter()
+            .find(|r| {
+                !expr.is_some_and(|e| written_in(e, r))
+                    && !self
+                        .known
+                        .get_or_init(|| {
+                            self.inputs
+                                .values()
+                                .filter(|v| may_hold_reference(v.get()))
+                                .filter_map(|v| references(v.get()))
+                                .flatten()
+                                .collect()
+                        })
+                        .contains(r)
+            })
+            .map(BuiltReference::Reference)
+    }
+}
+
+/// Whether `expr` holds `r` as a whole string literal: a reference assembled from parts, or
+/// sliced out of a longer literal, is built at runtime.
+fn written_in(expr: &str, r: &str) -> bool {
+    expr.match_indices(r).any(|(i, _)| {
+        // A template literal spells its `$` as `\$`.
+        let open = expr[..i].strip_suffix('\\').unwrap_or(&expr[..i]);
+        let quote = open.chars().next_back();
+        quote.is_some_and(|q| matches!(q, '"' | '\'' | '`'))
+            && expr[i + r.len()..].chars().next() == quote
+    })
+}
+
 /// Escape a string so it can be safely embedded inside a single-quoted JS
 /// string literal in a generated NativeTS/Bun prologue.
 pub fn escape_js_single_quoted(s: &str) -> String {
@@ -1168,6 +1335,53 @@ mod tests {
         let args = r#"{"$serde_json::private::Raw\u0000Value": 1, "a": 2}"#;
         let args = omit_untrusted_interpolation(serde_json::from_str(args).unwrap(), "");
         assert_eq!(args.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn computed_values_hand_on_only_written_or_input_references() {
+        use super::{may_hold_reference, BuiltReference, ReferenceSources};
+        let inputs = serde_json::from_str(r#"{"cfg": {"key": "$var:f/x/key"}, "n": 1}"#).unwrap();
+        let sources = ReferenceSources::new(&inputs);
+        // `~` stands for a backslash.
+        let built = |produced: &str, expr: &str| {
+            sources.built_reference(&produced.replace('~', "\\"), Some(expr))
+        };
+        assert!(!may_hold_reference(
+            r#"{"p": "$12.99", "q": "~u00e9~n"}"#.replace('~', "\\").as_str()
+        ));
+        assert_eq!(built(r#""$WM_TOKEN is a name""#, "results.a"), None);
+        assert_eq!(
+            built(r#""$var:f/x/key""#, "flow_input.cfg.key.trim()"),
+            None
+        );
+        assert_eq!(
+            built(r#"["$res:f/x/db"]"#, "[flow_input.n && '$res:f/x/db']"),
+            None
+        );
+        assert_eq!(
+            built(
+                r#""$res:f/x/db""#,
+                "`~$res:f/x/db`".replace('~', "\\").as_str()
+            ),
+            None
+        );
+        // A for-loop iterator, which the loop's steps then read as `flow_input.iter`.
+        assert_eq!(
+            built(r#"["$var:f/x/key"]"#, "Object.values(flow_input.cfg)"),
+            None
+        );
+        for (produced, expr) in [
+            (r#""$var:f/x/other""#, "flow_input.v.toLowerCase()"),
+            (r#""$res:f/x/db""#, "`$res:f/x/${flow_input.env}`"),
+            (r#""$var:f/x/k""#, "'$var:f/x/key'.slice(0, -2)"),
+            (r#"{"a": "~u0024va~u0000r:f/x/other"}"#, "results.a"),
+            (r#"["$~u0057M_TOKEN"]"#, "results.a.split(',')"),
+        ] {
+            assert!(
+                matches!(built(produced, expr), Some(BuiltReference::Reference(_))),
+                "{produced} from {expr}"
+            );
+        }
     }
 
     #[test]
