@@ -1181,6 +1181,10 @@ mod tests {
             nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
         }
         assert!(serde_json::from_str::<PlainValue>(&nested).is_err());
+        // Needs the patched serde_json (backend/Cargo.toml): upstream's `Value` re-parses each
+        // text under the key instead of keeping it as a string.
+        let v: serde_json::Value = serde_json::from_str(&nested).unwrap();
+        assert!(v["$serde_json::private::RawValue"].is_string());
         let v: PlainValue = serde_json::from_str(r#"{"a": [1, 2.5, null, "$x"]}"#).unwrap();
         assert_eq!(v.0, serde_json::json!({"a": [1, 2.5, null, "$x"]}));
     }

@@ -251,6 +251,11 @@ sqlx-macros-core = { git = "https://github.com/windmill-labs/sqlx", rev = "c1c5f
 sqlx-postgres = { git = "https://github.com/windmill-labs/sqlx", rev = "c1c5f1f2a07cb1fce0e47463c314697e08f4f26b" }
 sqlx-mysql = { git = "https://github.com/windmill-labs/sqlx", rev = "c1c5f1f2a07cb1fce0e47463c314697e08f4f26b" }
 sqlx-sqlite = { git = "https://github.com/windmill-labs/sqlx", rev = "c1c5f1f2a07cb1fce0e47463c314697e08f4f26b" }
+# v1.0.154 with one change: with `raw_value` on, `Value` reads an object keyed
+# `$serde_json::private::RawValue` as an ordinary object, as jsonb stores it, so a value reads
+# back the same from the API, the DB and the worker. Bump with the fork; its
+# `test_raw_value_key_is_a_plain_key_in_value` pins it.
+serde_json = { git = "https://github.com/windmill-labs/serde_json", rev = "617b2c7137d918697acef6e871592daed2f17798" }
 object_store = { git = "https://github.com/apache/arrow-rs-object-store", rev = "36752c975d4f29e20b57c91f81a10872dcd48ae7" }
 # Use tiberius main branch for libgssapi 0.8.1 fix (https://github.com/prisma/tiberius/issues/343)
 tiberius = { git = "https://github.com/prisma/tiberius", rev = "59db57960a14b422fb3a1309aa4aa47880896ff8" }
