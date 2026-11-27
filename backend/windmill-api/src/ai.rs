@@ -43,9 +43,9 @@ use windmill_ai::providers::{
 };
 use windmill_ai::proxy::{
     fim::maybe_transform_fim_request, proxy_execution_mode, validate_proxy_path, ProxyBuildArgs,
-    ProxyExecutionMode, ProxyRequest,
+    ProxyExecutionMode, ProxyRequest, AI_SETTINGS_ONLY_HEADER,
 };
-use windmill_ai::retry::send_with_retries;
+use windmill_ai::retry::{send_error, send_with_retries};
 use windmill_ai::types::{OpenAIContent, OpenAIMessage};
 use windmill_ai::vertex_workload_identity::{
     check_vertex_base_url, exchange_oidc_token, GcpAccessToken, VertexWorkloadIdentity,
@@ -461,6 +461,7 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity,
                 platform,
                 custom_headers,
+                windmill_ai_proxy: false,
             })
         }
         AIResource::AnthropicFederated(resource) => {
@@ -501,6 +502,7 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity: None,
                 platform: AIPlatform::Standard,
                 custom_headers: HashMap::new(),
+                windmill_ai_proxy: false,
             })
         }
         AIResource::OAuth(resource) => {
@@ -528,6 +530,7 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity: None,
                 platform: AIPlatform::Standard,
                 custom_headers: HashMap::new(),
+                windmill_ai_proxy: false,
             })
         }
     }
@@ -1250,7 +1253,9 @@ async fn configured_credentials(
         .providers
         .as_mut()
         .and_then(|providers| providers.remove(provider))
-        .ok_or_else(|| Error::BadRequest(format!("Provider {:?} not configured", provider)))?;
+        .ok_or_else(|| {
+            Error::BadRequest(format!("{provider:?} is not configured in the AI settings"))
+        })?;
     let resource_path = provider_config.resource_path;
     if resource_path.is_empty() {
         return Err(Error::BadRequest("Resource path is empty".to_string()));
@@ -1888,7 +1893,7 @@ async fn complete(
     let base_url = credentials.base_url.clone();
     let mut query_builder = create_query_builder(&credentials, &model.model);
     if query_builder.supports_chat_completions_fallback(&base_url)
-        && is_chat_completions_only(&base_url, &model.model)
+        && is_chat_completions_only(&credentials.provider, &base_url, &model.model)
     {
         query_builder = create_chat_completions_query_builder(&credentials);
     }
@@ -1988,6 +1993,7 @@ async fn global_proxy(
         vertex_workload_identity: None,
         platform: AIPlatform::Standard,
         custom_headers: HashMap::new(),
+        windmill_ai_proxy: false,
     };
 
     let client = pinned_ai_client_for(&credentials.base_url).await?;
@@ -2076,6 +2082,15 @@ async fn proxy(
         None => return Err(Error::BadRequest("Provider is required".to_string())),
     };
 
+    let settings_only = headers.contains_key(AI_SETTINGS_ONLY_HEADER);
+    if settings_only
+        && (headers.contains_key("X-Resource-Path") || headers.contains_key("X-Resource-Value"))
+    {
+        return Err(Error::BadRequest(
+            "A call that uses the AI settings can't name a resource".to_string(),
+        ));
+    }
+
     let forced_resource_path = headers
         .get("X-Resource-Path")
         .map(|v| v.to_str().unwrap_or("").to_string());
@@ -2157,6 +2172,11 @@ async fn proxy(
                 .check_body(&method, &body)?
                 .map(|model| (configured, model));
             break 'cred credentials;
+        }
+        if settings_only {
+            return Err(Error::BadRequest(format!(
+                "{provider:?} is not configured in the AI settings"
+            )));
         }
         // Nothing configured: fall back to Windmill's free AI tier (EE-only) if a lent
         // key is set and both the user's one-time grant and the instance's daily cap have
@@ -2318,7 +2338,16 @@ async fn proxy(
         }
     };
 
-    let response = send_with_retries(request).await;
+    // An error status is passed through as the provider sent it, so the worker's own retries
+    // see its status and `retry-after`.
+    let response = if settings_only {
+        request
+            .send()
+            .await
+            .map_err(|e| send_error(e, "Failed to reach the AI provider"))
+    } else {
+        send_with_retries(request).await
+    };
 
     let mut tx = db.begin().await?;
 
@@ -2399,6 +2428,7 @@ mod tests {
             vertex_workload_identity: None,
             platform: AIPlatform::Standard,
             custom_headers: HashMap::new(),
+            windmill_ai_proxy: false,
         }
     }
 
