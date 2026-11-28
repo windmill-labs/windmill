@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte'
 	import { CheckCircle, XCircle } from 'lucide-svelte'
 	import { sendUserToast } from '$lib/toast'
+	import { encodePathParam } from '$lib/apiPathParams'
 
 	let isLoading = $state(true)
 	let isSuccess = $state(false)
@@ -51,7 +52,8 @@
 		}
 
 		try {
-			const response = await fetch(`/api/w/${workspace_id}/github_app/ghes_installation_callback`, {
+			const url = `/api/w/${encodePathParam('workspace', workspace_id)}/github_app/ghes_installation_callback`
+			const response = await fetch(url, {
 				method: 'POST',
 				headers: {
 					'Content-Type': 'application/json'
@@ -93,7 +95,8 @@
 		}
 
 		try {
-			const response = await fetch(`/api/w/${workspace_id}/github_app/installation_callback`, {
+			const url = `/api/w/${encodePathParam('workspace', workspace_id)}/github_app/installation_callback`
+			const response = await fetch(url, {
 				method: 'POST',
 				headers: {
 					'Content-Type': 'application/json'
