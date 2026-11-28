@@ -23,7 +23,7 @@
 	import SuperadminSettings from '$lib/components/SuperadminSettings.svelte'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
-		import { switchWorkspace } from '$lib/storeUtils'
+	import { switchWorkspace } from '$lib/storeUtils'
 	import {
 		GitFork,
 		Settings,
@@ -36,7 +36,7 @@
 		ServerCog
 	} from 'lucide-svelte'
 	import { isCloudHosted } from '$lib/cloud'
-	import { isValidLogoutRedirect, toSameOriginRelativePath } from '$lib/logoutRedirect'
+	import { toRedirectTarget } from '$lib/logoutRedirect'
 	import { canCreateWorkspace } from '$lib/workspaceCreation'
 	import SimpleCreateWorkspace from '$lib/components/workspaceSettings/SimpleCreateWorkspace.svelte'
 	import AnimatedButton from '$lib/components/common/button/AnimatedButton.svelte'
@@ -65,17 +65,9 @@
 	// Sanitized here rather than at each hand-off below: all four send an absolute `rd` to
 	// `window.location.href`, which unlike `goto` leaves the origin, and a fourth weaker copy
 	// of the check is how one of them gets missed. Absolute targets keep the allowance the
-	// OAuth callback uses (`isValidLogoutRedirect`: same origin, `*.windmill.dev`, the hub),
+	// OAuth callback uses (`toRedirectTarget`: same origin, `*.windmill.dev`, the hub),
 	// since honouring one is why those branches exist. Anything else falls back to '/'.
-	let rd = $derived.by(() => {
-		const raw = $page.url.searchParams.get('rd')
-		if (!raw) return null
-		// Truthy for a safe relative path and for a same-origin URL; null for `//host`,
-		// `/\host` and control characters, which read as relative but are not.
-		if (toSameOriginRelativePath(raw)) return raw
-		if (!raw.startsWith('http')) return null
-		return isValidLogoutRedirect(raw) ? raw : null
-	})
+	let rd = $derived(toRedirectTarget($page.url.searchParams.get('rd')))
 
 	run(() => {
 		userSettings?.openFromHash($page.url.hash)
@@ -422,9 +414,9 @@
 							<Button
 								variant="accent"
 								size="xs2"
-								href="/user/accept_invite?workspace={encodeURIComponent(
-									invite.workspace_id
-								)}{rd ? `&rd=${encodeURIComponent(rd)}` : ''}"
+								href="/user/accept_invite?workspace={encodeURIComponent(invite.workspace_id)}{rd
+									? `&rd=${encodeURIComponent(rd)}`
+									: ''}"
 							>
 								Accept
 							</Button>
@@ -490,9 +482,9 @@
 								<Button
 									variant="accent"
 									unifiedSize="xs"
-									href="/user/accept_invite?workspace={encodeURIComponent(
-										invite.workspace_id
-									)}{rd ? `&rd=${encodeURIComponent(rd)}` : ''}"
+									href="/user/accept_invite?workspace={encodeURIComponent(invite.workspace_id)}{rd
+										? `&rd=${encodeURIComponent(rd)}`
+										: ''}"
 								>
 									Accept
 								</Button>

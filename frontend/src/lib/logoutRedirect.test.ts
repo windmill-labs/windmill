@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { isValidLogoutRedirect, parseHttpUrl, toSameOriginRelativePath } from './logoutRedirect'
+import {
+	isBackendApiPath,
+	isValidLogoutRedirect,
+	parseHttpUrl,
+	toRedirectTarget,
+	toSameOriginRelativePath
+} from './logoutRedirect'
 
 describe('parseHttpUrl', () => {
 	it('accepts http and https URLs', () => {
@@ -13,6 +19,18 @@ describe('parseHttpUrl', () => {
 		expect(parseHttpUrl('data:text/html,x')).toBeUndefined()
 		expect(parseHttpUrl('/relative')).toBeUndefined()
 		expect(parseHttpUrl(null)).toBeUndefined()
+	})
+
+	it('rejects routes of the backend serving this page', () => {
+		vi.stubGlobal('window', { location: { origin: 'http://localhost:3000' } })
+		try {
+			expect(parseHttpUrl('http://localhost:3000/api/w/ws/x')).toBeUndefined()
+			expect(parseHttpUrl('http://localhost:3000/%61pi/w/ws/x')).toBeUndefined()
+			expect(parseHttpUrl('http://localhost:3000/runs')?.pathname).toBe('/runs')
+			expect(parseHttpUrl('https://example.com/api/cb')?.pathname).toBe('/api/cb')
+		} finally {
+			vi.unstubAllGlobals()
+		}
 	})
 })
 
@@ -109,5 +127,63 @@ describe('toSameOriginRelativePath', () => {
 		// reducing it to the origin's root path is still safe and same-origin.
 		expect(toSameOriginRelativePath('http://localhost:3000')).toBe('/')
 		expect(toSameOriginRelativePath('http://localhost:3000/')).toBe('/')
+	})
+})
+
+describe('backend routes as redirect targets', () => {
+	beforeEach(() => {
+		vi.stubGlobal('window', { location: { origin: 'http://localhost:3000' } })
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	const backendPaths = [
+		'/api/w/ws/jobs/run_wait_result/p/hub/1/x?a=1',
+		'/api',
+		'/api?x=1',
+		'/API/w/ws/x',
+		'/%61pi/w/ws/x',
+		'/%2561pi/w/ws/x',
+		'/./api/w/ws/x',
+		'/%2e/api/w/ws/x',
+		'/foo/../api/w/ws/x',
+		'/foo/%2e%2e/api/w/ws/x',
+		'/.//api/w/ws/x',
+		'/api%2fw/ws/x',
+		'api/w/ws/x',
+		'http://localhost:3000/api/w/ws/x',
+		'http://localhost:3000/%61pi/w/ws/x'
+	]
+
+	it('isBackendApiPath matches api routes only', () => {
+		expect(isBackendApiPath('/api/w/x')).toBe(true)
+		expect(isBackendApiPath('/%61pi/x')).toBe(true)
+		expect(isBackendApiPath('/apis')).toBe(false)
+		expect(isBackendApiPath('/apps/get/u/admin/x')).toBe(false)
+		expect(isBackendApiPath('/x/api/y')).toBe(false)
+		expect(isBackendApiPath('/')).toBe(false)
+	})
+
+	it('toSameOriginRelativePath refuses them', () => {
+		for (const p of backendPaths) expect(toSameOriginRelativePath(p), p).toBeNull()
+	})
+
+	it('isValidLogoutRedirect refuses them, on any accepted host', () => {
+		for (const p of backendPaths) expect(isValidLogoutRedirect(p), p).toBe(false)
+		expect(isValidLogoutRedirect('https://app.windmill.dev/api/w/ws/x')).toBe(false)
+		expect(isValidLogoutRedirect('/\\evil.com')).toBe(false)
+	})
+
+	it('toRedirectTarget refuses them and keeps app targets', () => {
+		for (const p of backendPaths) expect(toRedirectTarget(p), p).toBeNull()
+		expect(toRedirectTarget('/runs?workspace=foo')).toBe('/runs?workspace=foo')
+		expect(toRedirectTarget('http://localhost:3000/apps/get/x')).toBe('/apps/get/x')
+		expect(toRedirectTarget('https://app.windmill.dev/foo')).toBe('https://app.windmill.dev/foo')
+		expect(toRedirectTarget('https://evil.com/foo')).toBeNull()
+		expect(toRedirectTarget('//evil.com')).toBeNull()
+		expect(toRedirectTarget('javascript:alert(1)')).toBeNull()
+		expect(toRedirectTarget(null)).toBeNull()
 	})
 })

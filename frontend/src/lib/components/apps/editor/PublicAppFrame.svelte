@@ -28,6 +28,7 @@
 	import { onDestroy, onMount, setContext, type Snippet } from 'svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import { goto } from '$app/navigation'
+	import { parseHttpUrl, toSameOriginRelativePath } from '$lib/navigationTarget'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
 	import { EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
 	import { loadAppPreview } from './loadAppPreview'
@@ -568,12 +569,16 @@
 			// the app ran on it pre-sandbox. Same-origin paths use SPA navigation;
 			// full http(s) URLs do a real load (pre-sandbox apps could already do
 			// this via window.location, so it grants nothing new). Everything else —
-			// javascript:, data:, protocol-relative `//host` — is rejected.
+			// javascript:, data:, protocol-relative `//host`, and this instance's own
+			// `/api/` routes, which this page would reach as a same-origin request — is
+			// rejected.
 			const href = typeof e.data.href === 'string' ? e.data.href : ''
-			if (href.startsWith('/') && !href.startsWith('//')) {
-				goto(href)
+			if (href.startsWith('/')) {
+				const path = toSameOriginRelativePath(href)
+				if (path) goto(path)
 			} else if (/^https?:\/\//i.test(href)) {
-				window.location.href = href
+				const url = parseHttpUrl(href)
+				if (url) window.location.href = url.href
 			}
 		}
 	}

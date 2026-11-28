@@ -16,7 +16,12 @@
 	const port = rawPort == 0 || Number.isNaN(rawPort) ? 80 : rawPort
 	const host = page.url.searchParams.get('host') || 'localhost'
 	const scheme = page.url.searchParams.get('scheme') || 'http'
-	const callbackUrl = parseHttpUrl(`${scheme}://${host}:${port}`)
+	// Exactly a scheme name: anything longer (`https://other.host/?`) would let the value
+	// itself pick the host the token is posted to, while the prompt shows `host`.
+	const callbackUrl =
+		scheme === 'http' || scheme === 'https'
+			? parseHttpUrl(`${scheme}://${host}:${port}`)
+			: undefined
 
 	const DEFAULT_DAYS = 30
 	const CHOICES_DAYS = [1, 7, 30, 90, 365]
