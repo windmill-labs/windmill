@@ -591,9 +591,9 @@ impl ExtensionPlan {
         }
     }
 
-    /// TimescaleDB refuses `ALTER TABLE ONLY` on a hypertable, which the post-data section, replayed
-    /// once they are hypertables, adds constraints with. Without `ONLY` the constraint goes on the
-    /// hypertable, and TimescaleDB gives each chunk its own.
+    /// TimescaleDB refuses `ALTER TABLE ONLY` on a hypertable, which the post-data section,
+    /// replayed once they are hypertables, adds constraints with. Without `ONLY` the constraint goes
+    /// on the hypertable, and TimescaleDB gives each chunk its own.
     async fn drop_only_on_hypertables(&self, post_data: &DumpFile) -> Result<()> {
         let io_err =
             |e: std::io::Error| Error::internal_err(format!("Failed to patch dump file: {e}"));
