@@ -102,6 +102,42 @@ impl<S: Send + Sync> FromRequestParts<S> for CrossSiteGetGuard {
     }
 }
 
+/// For a GET route that acts (posts a message, signs a link) rather than reads: refuses a
+/// request that would authenticate on the session cookie, which a browser attaches to a
+/// cross-site navigation. Its callers are jobs and scripts, which send a bearer header.
+pub async fn require_explicit_credential(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if authenticates_on_session_cookie(req.headers()) {
+        return Error::PermissionDenied(
+            "this route does not accept the session cookie: pass a token in the \
+             `Authorization` header"
+                .to_string(),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+/// Mirrors `extract_token`: a bearer header wins, and otherwise a session cookie is used
+/// before any `token` query parameter.
+fn authenticates_on_session_cookie(headers: &axum::http::HeaderMap) -> bool {
+    let has_bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Bearer "));
+    !has_bearer
+        && headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok())
+            .flat_map(|h| h.split(';'))
+            .filter_map(|c| tower_cookies::Cookie::parse_encoded(c.trim()).ok())
+            .any(|c| c.name() == COOKIE_NAME)
+}
+
 enum CrossSite {
     Declared,
     RefererMismatch { referer: String, instance_hosts: Vec<String> },
@@ -182,7 +218,7 @@ fn host_of(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cross_site_signal, host_of, CrossSite};
+    use super::{authenticates_on_session_cookie, cross_site_signal, host_of, CrossSite};
     use axum::http::{request::Parts, Request};
 
     fn parts(headers: &[(&str, &str)]) -> Parts {
@@ -233,6 +269,20 @@ mod tests {
         ])
         .is_none());
         assert!(signal(&[("host", "windmill.example")]).is_none());
+    }
+
+    #[test]
+    fn session_cookie_is_refused_unless_a_bearer_header_wins() {
+        let cookie =
+            |headers: &[(&str, &str)]| authenticates_on_session_cookie(&parts(headers).headers);
+        assert!(cookie(&[("cookie", "a=b; token=abc")]));
+        assert!(!cookie(&[
+            ("cookie", "token=abc"),
+            ("authorization", "Bearer xyz")
+        ]));
+        assert!(!cookie(&[("cookie", "other=abc")]));
+        assert!(!cookie(&[("authorization", "Bearer xyz")]));
+        assert!(!cookie(&[]));
     }
 
     #[test]

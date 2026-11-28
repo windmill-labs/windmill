@@ -1058,11 +1058,13 @@ pub async fn run_server(
                 })
                 .route(
                     "/w/{workspace_id}/jobs/slack_approval/{job_id}",
-                    get(slack_approvals::request_slack_approval),
+                    get(slack_approvals::request_slack_approval)
+                        .route_layer(axum::middleware::from_fn(csrf::require_explicit_credential)),
                 )
                 .route(
                     "/w/{workspace_id}/jobs/teams_approval/{job_id}",
-                    get(teams_approvals_oss::request_teams_approval),
+                    get(teams_approvals_oss::request_teams_approval)
+                        .route_layer(axum::middleware::from_fn(csrf::require_explicit_credential)),
                 )
                 .nest("/w/{workspace_id}/github_app", {
                     #[cfg(feature = "enterprise")]
