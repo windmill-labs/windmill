@@ -11,7 +11,7 @@
 	import Toggle from '$lib/components/Toggle.svelte'
 	import McpAccessPicker, { type McpAccess } from '$lib/components/mcp/McpAccessPicker.svelte'
 	import { UserService, WorkspaceService } from '$lib/gen'
-	import { listEveryWorkspace } from '$lib/mcpAuth'
+	import { listEveryWorkspace, parseScopeParam } from '$lib/mcpAuth'
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
 	import Copy from 'lucide-svelte/icons/copy'
@@ -24,9 +24,8 @@
 	let clientName = page.url.searchParams.get('client_name') || 'Unknown Client'
 	let redirectUri = page.url.searchParams.get('redirect_uri') || ''
 	// What the client asked for seeds the access picker; what is approved is the picker's.
-	const askedScopes = (page.url.searchParams.get('scope') || 'mcp:all')
-		.split(' ')
-		.filter((s) => s.startsWith('mcp:'))
+	const parsedScopes = parseScopeParam(page.url.searchParams.get('scope') || 'mcp:all')
+	const askedScopes = (parsedScopes ?? []).filter((s) => s.startsWith('mcp:'))
 	// Both narrowings at once is a client requesting every scope it was offered, not a choice.
 	const requestedScopes =
 		askedScopes.includes('mcp:all') &&
@@ -222,6 +221,10 @@
 {#if !redirectUriValid}
 	<CenteredModal title="Authorization Request">
 		<p class="text-center text-sm text-primary"> Error: invalid or unsafe redirect_uri </p>
+	</CenteredModal>
+{:else if !parsedScopes}
+	<CenteredModal title="Authorization Request">
+		<p class="text-center text-sm text-primary">Error: invalid scope</p>
 	</CenteredModal>
 {:else if !isGateway && !workspaceId}
 	<CenteredModal title="Authorization Request">
