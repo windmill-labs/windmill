@@ -12,7 +12,6 @@
 	import McpAccessPicker, { type McpAccess } from '$lib/components/mcp/McpAccessPicker.svelte'
 	import { UserService, WorkspaceService } from '$lib/gen'
 	import { listEveryWorkspace } from '$lib/mcpAuth'
-	import { isSameOriginBackendUrl } from '$lib/navigationTarget'
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
 	import Copy from 'lucide-svelte/icons/copy'
@@ -48,11 +47,7 @@
 	const DISALLOWED_REDIRECT_SCHEMES = ['javascript:', 'data:', 'vbscript:', 'blob:', 'file:']
 	function isSafeRedirectUri(uri: string): boolean {
 		try {
-			const url = new URL(uri)
-			return (
-				!DISALLOWED_REDIRECT_SCHEMES.includes(url.protocol.toLowerCase()) &&
-				!isSameOriginBackendUrl(url)
-			)
+			return !DISALLOWED_REDIRECT_SCHEMES.includes(new URL(uri).protocol.toLowerCase())
 		} catch {
 			return false
 		}
