@@ -1,5 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { isValidLogoutRedirect, toSameOriginRelativePath } from './logoutRedirect'
+import { isValidLogoutRedirect, parseHttpUrl, toSameOriginRelativePath } from './logoutRedirect'
+
+describe('parseHttpUrl', () => {
+	it('accepts http and https URLs', () => {
+		expect(parseHttpUrl('https://example.com/cb')?.href).toBe('https://example.com/cb')
+		expect(parseHttpUrl('http://localhost:1234')?.port).toBe('1234')
+	})
+
+	it('rejects other schemes and malformed input', () => {
+		expect(parseHttpUrl('javascript:alert(1)//')).toBeUndefined()
+		expect(parseHttpUrl('javascript://%0aalert(1)//:80')).toBeUndefined()
+		expect(parseHttpUrl('data:text/html,x')).toBeUndefined()
+		expect(parseHttpUrl('/relative')).toBeUndefined()
+		expect(parseHttpUrl(null)).toBeUndefined()
+	})
+})
 
 describe('isValidLogoutRedirect', () => {
 	beforeEach(() => {

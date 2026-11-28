@@ -61,6 +61,20 @@ export function toSameOriginRelativePath(rd: string | null | undefined): string 
 	}
 }
 
+/**
+ * Parses a navigation target taken from the page URL, accepting only `http:` and `https:`.
+ * A target from page input must go through this before it is assigned to `window.location`.
+ */
+export function parseHttpUrl(raw: string | null | undefined): URL | undefined {
+	if (!raw) return undefined
+	try {
+		const url = new URL(raw)
+		return url.protocol === 'http:' || url.protocol === 'https:' ? url : undefined
+	} catch {
+		return undefined
+	}
+}
+
 function hasControlChar(s: string): boolean {
 	for (let i = 0; i < s.length; i++) {
 		const c = s.charCodeAt(i)
