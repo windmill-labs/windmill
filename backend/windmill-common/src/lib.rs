@@ -2272,28 +2272,36 @@ pub(crate) async fn provision_extensions(
         .map_err(|e| err("Creating the extensions of", e))?;
     // While the administrator still owns the schemas it made: the copy's role may own neither one
     // the database already had nor one the handover below falls back from, and only an owner may
-    // comment on a schema.
+    // comment on a schema. The server quotes the comment, the source's text, so no setting of
+    // `standard_conforming_strings` lets it end the literal.
     for extension in extensions {
         let Some(comment) = &extension.schema_comment else {
             continue;
         };
-        let current: Option<String> = client
-            .query_one(
-                "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1",
-                &[&extension.schema],
+        let statement: Option<String> = client
+            .query_opt(
+                "SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::text)
+                 FROM pg_namespace
+                 WHERE nspname = $1::text
+                   AND obj_description(oid, 'pg_namespace') IS DISTINCT FROM $2::text",
+                &[&extension.schema, comment],
             )
             .await
             .map_err(|e| err("Checking", e))?
-            .get(0);
-        if current.as_ref() != Some(comment) {
-            client
-                .batch_execute(&format!(
-                    "COMMENT ON SCHEMA {} IS '{}'",
-                    datatable_roles::quote_ident(&extension.schema),
-                    comment.replace('\'', "''")
-                ))
-                .await
-                .map_err(|e| err("Commenting the extension schemas of", e))?;
+            .map(|row| row.get(0));
+        let Some(statement) = statement else {
+            continue;
+        };
+        match client.batch_execute(&statement).await {
+            Ok(()) => {}
+            // A schema the database already had can be another superuser's: the copy goes without
+            // the comment rather than not at all.
+            Err(e) if !schemas.contains(extension.schema.as_str()) => tracing::warn!(
+                "Not copying the comment on schema '{}' to '{dbname}': {}",
+                extension.schema,
+                crate::error::pg_error_message(&e)
+            ),
+            Err(e) => return Err(err("Commenting the extension schemas of", e)),
         }
     }
     for schema in schemas {
