@@ -40159,8 +40159,9 @@ components:
           description: >
             Publisher opt-in to app sandbox isolation (alpha). When true the app
             is isolated from each viewer's Windmill session. When false/absent
-            the app runs same-origin with the viewer's full session (the
-            default, pre-isolation behavior).
+            the app runs same-origin with the session of viewers who are members
+            of the app's workspace; anonymous viewers and everyone else always
+            get the isolated render.
         frontend_sdk_scopes:
           type: array
           items:
@@ -40561,7 +40562,7 @@ components:
             a different credential from the low-code embed token.
         sandbox:
           type: boolean
-          description: Publisher opted this app into sandbox isolation. When false the viewer runs the app same-origin with its full session.
+          description: Whether the viewer must render the app isolated, because the publisher opted in or because the viewer is not a member of the app's workspace. When false the viewer runs the app same-origin with its full session.
         app_path:
           type: string
           nullable: true

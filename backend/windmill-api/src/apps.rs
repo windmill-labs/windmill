@@ -1703,6 +1703,7 @@ pub async fn build_embed_token_response(
     sdk_consent: bool,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
+    let sandbox = policy.sandbox || !viewer_is_workspace_member(db, w_id, opt_authed).await?;
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
     // visitor has no identity to mint against.
@@ -1742,7 +1743,7 @@ pub async fn build_embed_token_response(
             }
             _ => (None, None),
         }
-    } else if policy.sandbox {
+    } else if sandbox {
         let resp = mint_app_embed_token(db, w_id, app_path, opt_authed, job_id).await?;
         (resp.token, resp.expiration)
     } else {
@@ -1756,12 +1757,37 @@ pub async fn build_embed_token_response(
         token,
         expiration,
         raw_app,
-        sandbox: policy.sandbox,
+        sandbox,
         app_path: Some(app_path.to_string()),
         workspace_id: Some(w_id.to_string()),
         sdk_scopes,
         viewer_email,
     })
+}
+
+/// Whether the viewer belongs to the app's workspace, the only audience for whom an
+/// author's `sandbox: false` holds. Anyone else (anonymous, a guest, a superadmin of
+/// another workspace) holds a session the author has no business running code with,
+/// so the app renders isolated for them whatever its policy says.
+async fn viewer_is_workspace_member(
+    db: &DB,
+    w_id: &str,
+    opt_authed: Option<&ApiAuthed>,
+) -> Result<bool> {
+    let Some(authed) = opt_authed else {
+        return Ok(false);
+    };
+    if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
+        return Ok(false);
+    }
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled)",
+    )
+    .bind(w_id)
+    .bind(&authed.email)
+    .fetch_one(db)
+    .await?;
+    Ok(member)
 }
 
 #[derive(Deserialize)]
@@ -1825,9 +1851,9 @@ pub struct EmbedTokenResponse {
     /// and the embed token entirely — it loads the app with the page credential.
     #[serde(default)]
     pub raw_app: bool,
-    /// WIN-2006: publisher opted this app into sandbox isolation. When false the
-    /// viewer runs the app same-origin with its full session (the default,
-    /// pre-isolation behavior).
+    /// Whether the viewer must render the app isolated: the publisher opted in, or
+    /// the viewer is not a member of the app's workspace. When false the viewer runs
+    /// the app same-origin with its full session.
     #[serde(default)]
     pub sandbox: bool,
     /// WIN-2006: the resolved app path. The embedder uses it (together with

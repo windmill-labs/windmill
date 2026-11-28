@@ -14,8 +14,10 @@
 	 *  - Raw, sandboxed: rendered directly here as a **single** opaque bundle iframe
 	 *    (the author bundle is already isolated in its own opaque iframe); no opaque
 	 *    viewer / embed token needed.
-	 *  - Unsandboxed (default): the app runs same-origin with the viewer's full
-	 *    session, the pre-isolation behavior. Rendered directly here.
+	 *  - Unsandboxed: the app runs same-origin with the viewer's full session.
+	 *    Rendered directly here. Only for a member of the app's workspace viewing an
+	 *    app its publisher left unsandboxed; the embed-token response decides it, and
+	 *    anyone else gets one of the isolated renders above.
 	 *
 	 * No `PUBLIC_APP_DOMAIN` is required: the opaque origin is, for same-origin-policy
 	 * purposes, as foreign to the main app as a different domain. The opaque viewer's
@@ -317,10 +319,11 @@
 	let modeChangeRestarts = 0
 	const MAX_MODE_CHANGE_RESTARTS = 3
 
-	// WIN-2006: publisher opted this app into sandbox isolation (alpha). When false
-	// (the default) the app runs same-origin with the viewer's full session — the
-	// pre-isolation behavior.
-	let sandboxed = $state(false)
+	// Whether the server says this viewer gets the isolated render (the publisher
+	// opted in, or the viewer is not a member of the app's workspace). Read only from
+	// the embed-token response, and a response without it counts as isolated: the
+	// app's own policy must never decide this on the client.
+	let sandboxed = $state(true)
 
 	// WIN-2006 Variant A: raw apps render single-iframe. The author's bundle is
 	// already isolated in its own opaque iframe (served + CSP-sandboxed by the
@@ -372,7 +375,7 @@
 		try {
 			const resp = await fetchEmbedToken()
 			embedToken = resp.token ?? null
-			sandboxed = resp.sandbox ?? false
+			sandboxed = resp.sandbox !== false
 			isRaw = resp.raw_app ?? false
 			appPath = resp.app_path ?? undefined
 			workspaceId = resp.workspace_id ?? undefined
@@ -417,7 +420,7 @@
 			// response's mode would bypass new isolation or leave the viewer
 			// unauthenticated. Start over; bounded so redeploys can't bounce forever.
 			const modeChanged =
-				(resp.raw_app ?? false) !== wasRaw || (resp.sandbox ?? false) !== wasSandboxed
+				(resp.raw_app ?? false) !== wasRaw || (resp.sandbox !== false) !== wasSandboxed
 			if (modeChanged) {
 				if (modeChangeRestarts < MAX_MODE_CHANGE_RESTARTS) {
 					modeChangeRestarts++
@@ -429,7 +432,7 @@
 				status = 'notExists'
 				return false
 			}
-			sandboxed = resp.sandbox ?? false
+			sandboxed = resp.sandbox !== false
 			isRaw = resp.raw_app ?? false
 			appPath = resp.app_path ?? appPath
 			workspaceId = resp.workspace_id ?? workspaceId
