@@ -61,9 +61,20 @@
 	// browser-executable schemes here too — this also neutralizes any client rows
 	// registered before the backend fix.
 	const DISALLOWED_REDIRECT_SCHEMES = ['javascript:', 'data:', 'vbscript:', 'blob:', 'file:']
+	// The code lands on `redirectUri` as a top-level GET, so this instance's own API is no
+	// callback either.
+	function isOwnApiUrl(url: URL): boolean {
+		if (url.origin !== window.location.origin) return false
+		try {
+			return /^\/+api(\/|$)/i.test(decodeURIComponent(url.pathname))
+		} catch {
+			return true
+		}
+	}
 	function isSafeRedirectUri(uri: string): boolean {
 		try {
-			return !DISALLOWED_REDIRECT_SCHEMES.includes(new URL(uri).protocol.toLowerCase())
+			const url = new URL(uri)
+			return !DISALLOWED_REDIRECT_SCHEMES.includes(url.protocol.toLowerCase()) && !isOwnApiUrl(url)
 		} catch {
 			return false
 		}
@@ -329,8 +340,8 @@
 				>{#if loopbackRedirect}, an address on this computer{/if}.
 			</p>
 			<p class="text-center text-2xs text-tertiary mb-6">
-				The app registered itself under this name, and Windmill has not checked who runs it.
-				Approve only if you started this sign-in and you recognize the address above.
+				The app registered itself under this name, and Windmill has not checked who runs it. Approve
+				only if you started this sign-in and you recognize the address above.
 			</p>
 
 			{#if isGateway}
