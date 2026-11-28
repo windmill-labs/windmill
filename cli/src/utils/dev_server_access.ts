@@ -14,6 +14,14 @@ export function isLoopbackHostname(hostname: string): boolean {
   return LOOPBACK_HOSTNAMES.has(hostname.toLowerCase());
 }
 
+/**
+ * Whether a server bound to `host` answers on `localhost`, which is where the
+ * dev page connects: a loopback address, or every interface.
+ */
+export function bindsLocalhost(host: string): boolean {
+  return isLoopbackHostname(host) || host === "0.0.0.0" || host === "::" || host === "[::]";
+}
+
 /** Whether `origin` is a page served from this machine (any loopback port). */
 export function isLoopbackOrigin(origin: string): boolean {
   try {

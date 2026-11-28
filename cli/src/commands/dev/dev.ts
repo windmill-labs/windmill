@@ -52,6 +52,7 @@ import { listSyncCodebases } from "../../utils/codebase.ts";
 import { createPreviewLocalScriptReader } from "../../utils/local_path_scripts.ts";
 import { resolveBindPort, BIND_HOST } from "../../utils/port-probe.ts";
 import {
+  bindsLocalhost,
   isAllowedDevPageOrigin,
   isAllowedHostHeader,
   isWithinFolder,
@@ -727,6 +728,11 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
   const connectedClients: Set<WebSocket> = new Set();
 
   const bindHost = opts.host ?? BIND_HOST;
+  if (!bindsLocalhost(bindHost)) {
+    throw new Error(
+      `--host ${bindHost}: the dev page connects to localhost, so bind to a loopback address or to 0.0.0.0 (every interface)`
+    );
+  }
 
   // The socket ships the checkout's sources and writes flow edits back to
   // disk, and any browser tab can open `ws://localhost:<port>`. The dev page
@@ -1102,7 +1108,7 @@ const command = new Command()
   )
   .option(
     "--host <host:string>",
-    "Host to bind the dev server to (default: 127.0.0.1, this machine only)"
+    "Address to bind the dev server to: a loopback address or 0.0.0.0 for every interface (default: 127.0.0.1, this machine only)"
   )
   .action(dev as any);
 

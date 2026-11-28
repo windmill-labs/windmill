@@ -6,6 +6,7 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
 import {
+  bindsLocalhost,
   isAllowedDevPageOrigin,
   isAllowedHostHeader,
   isJobId,
@@ -54,4 +55,13 @@ test("only a UUID is taken as a job id", () => {
   expect(isJobId("../../variables/list")).toBe(false);
   expect(isJobId("0190c5e4-6b2a-7c3d-8e9f-0123456789ab/../x")).toBe(false);
   expect(isJobId(undefined)).toBe(false);
+});
+
+test("wmill dev binds only addresses the dev page reaches on localhost", () => {
+  for (const h of ["127.0.0.1", "localhost", "::1", "0.0.0.0", "::"]) {
+    expect(bindsLocalhost(h)).toBe(true);
+  }
+  for (const h of ["127.0.0.2", "192.168.1.10", "example.com"]) {
+    expect(bindsLocalhost(h)).toBe(false);
+  }
 });
