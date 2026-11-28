@@ -29740,6 +29740,47 @@ paths:
                 items:
                   $ref: "#/components/schemas/EndpointTool"
 
+  /mcp/gateway/oauth/server/client/{client_id}:
+    get:
+      summary: get an MCP client registered with Windmill's OAuth server
+      description: |
+        The name and redirect URIs a client registered itself with, for the consent page to
+        show from the server rather than from the authorization URL.
+      operationId: getMcpOAuthServerClient
+      tags:
+        - mcp_oauth
+      parameters:
+        - name: client_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the registered client
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - client_id
+                  - client_name
+                  - redirect_uris
+                  - created_at
+                properties:
+                  client_id:
+                    type: string
+                  client_name:
+                    type: string
+                    description: The name the client chose when it registered, unverified.
+                  redirect_uris:
+                    type: array
+                    items:
+                      type: string
+                  created_at:
+                    type: string
+                    format: date-time
+
   /mcp/oauth/discover:
     post:
       summary: discover MCP server OAuth metadata

@@ -862,7 +862,6 @@ async fn oauth_authorize_inner(
         serde_urlencoded::to_string(&[
             (mode_key, mode_value),
             ("client_id", params.client_id.as_str()),
-            ("client_name", client.client_name.as_str()),
             ("redirect_uri", params.redirect_uri.as_str()),
             ("scope", params.scope.as_deref().unwrap_or("mcp:all")),
             ("state", params.state.as_deref().unwrap_or("")),
@@ -1213,6 +1212,33 @@ pub async fn gateway_oauth_approve(
     .await
 }
 
+#[derive(Debug, Serialize)]
+pub struct RegisteredClient {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// GET /api/mcp/gateway/oauth/server/client/:client_id — what the consent page shows: the
+/// authorization URL's own copy of the client name is the client's to choose.
+pub async fn get_registered_client(
+    Extension(db): Extension<DB>,
+    _authed: ApiAuthed,
+    Path(client_id): Path<String>,
+) -> Result<Json<RegisteredClient>> {
+    let client = sqlx::query_as!(
+        RegisteredClient,
+        "SELECT client_id, client_name, redirect_uris, created_at FROM mcp_oauth_server_client
+         WHERE client_id = $1",
+        client_id
+    )
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::NotFound("Unknown client_id".to_string()))?;
+    Ok(Json(client))
+}
+
 /// Gateway approval form — same as ApprovalForm, plus the workspaces the token reaches:
 /// one binds the token to it, several are listed in its scopes.
 #[derive(Debug, Deserialize)]
@@ -1267,7 +1293,9 @@ pub fn gateway_unauthed_service() -> Router {
 /// Gateway OAuth endpoints that require authentication
 /// Mounted at /api/mcp/gateway/oauth/server (inside authenticated section)
 pub fn gateway_authed_service() -> Router {
-    Router::new().route("/approve", post(gateway_oauth_approve))
+    Router::new()
+        .route("/approve", post(gateway_oauth_approve))
+        .route("/client/{client_id}", get(get_registered_client))
 }
 
 #[cfg(test)]
