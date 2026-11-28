@@ -9,7 +9,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as open from "open";
 import { access, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
-import { readTextFile } from "../../utils/utils.ts";
+import { inlinePathWithin, readTextFile } from "../../utils/utils.ts";
 import { watch } from "node:fs";
 import { getTypeStrFromPath, GlobalOptions } from "../../types.ts";
 import { ignoreF } from "../sync/sync.ts";
@@ -408,7 +408,8 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         )) as FlowFile;
         await replaceInlineScripts(
           localFlow.value.modules,
-          async (path: string) => await readTextFile(inCheckout(localPath + path)),
+          async (path: string) =>
+            await readTextFile(inlinePathWithin(path, localPath)),
           log,
           localPath,
           SEP,
@@ -498,7 +499,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       const localFlow = (await yamlParseFile(flowYaml)) as FlowFile;
       await replaceInlineScripts(
         localFlow.value.modules,
-        async (p: string) => await readTextFile(inCheckout(flowDir + p)),
+        async (p: string) => await readTextFile(inlinePathWithin(p, flowDir)),
         log,
         flowDir,
         SEP,
