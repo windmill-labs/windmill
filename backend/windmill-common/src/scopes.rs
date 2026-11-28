@@ -532,6 +532,15 @@ pub fn scope_contains(caller: &ScopeDefinition, requested: &ScopeDefinition) -> 
     }
 
     match (&caller.resource, &requested.resource) {
+        // A `resources:` pattern also resolves the variables it matches
+        // (`check_resource_var_ref_scope`), which a pathless `resources:` scope does not,
+        // so the pattern is not narrower than it.
+        (None, Some(requested_resources))
+            if caller.domain == "resources"
+                && requested_resources.iter().any(|r| r.contains('*')) =>
+        {
+            false
+        }
         // Caller is unrestricted on resources: covers everything.
         (None, _) => true,
         // Caller is resource-restricted but the request is not: broader, unless the
@@ -741,6 +750,26 @@ mod job_token_scopes_tests {
         assert_eq!(
             intersect_job_token_scopes(Some(&v(&[NO_API_ACCESS_SCOPE])), Some(&oidc)),
             Some(vec![])
+        );
+    }
+
+    #[test]
+    fn pathless_resources_scope_does_not_contain_patterns() {
+        let s = |x: &str| ScopeDefinition::from_scope_string(x).unwrap();
+        let contains = |caller: &str, requested: &str| scope_contains(&s(caller), &s(requested));
+        for requested in ["resources:read:*", "resources:read:f/a/*"] {
+            assert!(!contains("resources:read", requested));
+            assert!(!contains("resources:write", requested));
+        }
+        assert!(contains("resources:read", "resources:read:f/a/b"));
+        assert!(contains("resources:write:*", "resources:read:f/a/*"));
+        assert!(contains("variables:read", "variables:read:f/a/*"));
+        assert_eq!(
+            intersect_job_token_scopes(
+                Some(&v(&["resources:read"])),
+                Some(&v(&["resources:read:*"]))
+            ),
+            Some(v(&["resources:read"]))
         );
     }
 
