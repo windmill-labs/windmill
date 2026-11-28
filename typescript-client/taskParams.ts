@@ -100,6 +100,7 @@ function skipRegex(src: string, start: number): number {
 /**
  * The names a v1 task job binds its arguments by, in order: the script parser names an
  * object pattern `anon<N>`, and an array pattern has no name (`""`).
+ * @internal
  */
 export function getParamNames(func: Function): string[] {
   const paramStr = parameterListSource(func.toString())?.trim();

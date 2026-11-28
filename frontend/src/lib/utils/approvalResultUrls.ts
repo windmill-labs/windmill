@@ -30,7 +30,11 @@ export function signedResumeUrl(
 ): string | undefined {
 	const url = httpUrl(value, base)
 	if (!url || url.hash || !SIGNED_PATH[op].test(url.pathname)) return undefined
-	if ([...url.searchParams.keys()].some((k) => k !== 'approver')) return undefined
+	let otherParam = false
+	url.searchParams.forEach((_, k) => {
+		if (k !== 'approver') otherParam = true
+	})
+	if (otherParam) return undefined
 	return url.href
 }
 
