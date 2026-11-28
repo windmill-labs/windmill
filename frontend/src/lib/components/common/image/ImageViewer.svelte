@@ -130,8 +130,8 @@
 	/** The displayed image as PNG bytes, drawn through a canvas. */
 	function rasterize(): Promise<Blob> {
 		const canvas = document.createElement('canvas')
-		canvas.width = natural?.w ?? imgEl!.naturalWidth
-		canvas.height = natural?.h ?? imgEl!.naturalHeight
+		canvas.width = view.natural?.w ?? imgEl!.naturalWidth
+		canvas.height = view.natural?.h ?? imgEl!.naturalHeight
 		canvas.getContext('2d')!.drawImage(imgEl!, 0, 0, canvas.width, canvas.height)
 		return new Promise<Blob>((resolve, reject) =>
 			canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('encoding failed'))), 'image/png')
