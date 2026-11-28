@@ -52,6 +52,11 @@ import { listSyncCodebases } from "../../utils/codebase.ts";
 import { createPreviewLocalScriptReader } from "../../utils/local_path_scripts.ts";
 import { resolveBindPort, BIND_HOST } from "../../utils/port-probe.ts";
 import {
+  isAllowedDevPageOrigin,
+  isAllowedHostHeader,
+  isWithinFolder,
+} from "../../utils/dev_server_access.ts";
+import {
   snapshotPathScripts,
   tagReplacedPathScripts,
   restorePathScripts,
@@ -212,6 +217,7 @@ export interface DevOpts {
   proxyPort?: number;
   path?: string;
   open?: boolean;
+  host?: string;
 }
 
 export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
@@ -265,6 +271,27 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
   const base = await realpath(".");
   const ignore = await ignoreF(opts);
   const codebases = await listSyncCodebases(opts);
+
+  // Paths the dev socket reads and writes come from its client: a message
+  // names a file, and a flow.yaml (which a message can rewrite) names its
+  // `!inline` files and the scripts it calls. None may resolve outside the
+  // checkout.
+  function inCheckout(p: string): string {
+    if (!isWithinFolder(base, p)) {
+      throw new Error(`${p} is outside of ${base}`);
+    }
+    return p;
+  }
+  const createLocalScriptReader = () => {
+    const read = createPreviewLocalScriptReader({
+      exts,
+      defaultTs: opts.defaultTs,
+      codebases,
+    });
+    // Outside the checkout is not a local script: the deployed one is used.
+    return (p: string) =>
+      isWithinFolder(base, p) ? read(p) : Promise.resolve(undefined);
+  };
 
   // Resolve relative imports from local (not-yet-deployed) content so dev-page
   // previews use locally-edited workspace scripts instead of the deployed
@@ -325,6 +352,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     const rest: string[] = [];
     const scriptsWithModules = new Set<string>();
     for (const raw of pathsToLoad) {
+      inCheckout(raw);
       const rel = (await realpath(raw).catch(() => raw))
         .replace(base + SEP, "")
         .replaceAll("\\", "/");
@@ -380,7 +408,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         )) as FlowFile;
         await replaceInlineScripts(
           localFlow.value.modules,
-          async (path: string) => await readTextFile(localPath + path),
+          async (path: string) => await readTextFile(inCheckout(localPath + path)),
           log,
           localPath,
           SEP,
@@ -390,12 +418,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         // Helpers walk `flowValue` (modules/failure_module/preprocessor_module),
         // so pass `.value`, not the FlowFile wrapper.
         snapshotPathScripts(localFlow.value);
-        const localScriptReader = createPreviewLocalScriptReader({
-          exts,
-          defaultTs: opts.defaultTs,
-          codebases,
-        });
-        await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
+        await replaceAllPathScriptsWithLocal(localFlow.value, createLocalScriptReader(), log);
         tagReplacedPathScripts(localFlow.value);
         currentLastEdit = {
           type: "flow",
@@ -457,7 +480,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
 
   // Load a resource by its windmill path (e.g., "u/admin/my_script" or "f/my_flow")
   async function loadWmPath(wmPath: string): Promise<LastEditScript | LastEditFlow | undefined> {
-    wmPath = normalizeWmPath(wmPath);
+    wmPath = inCheckout(normalizeWmPath(wmPath));
     // Try as flow — check both dotted and non-dotted suffixes
     let flowDir: string | undefined;
     let flowYaml: string | undefined;
@@ -475,19 +498,14 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       const localFlow = (await yamlParseFile(flowYaml)) as FlowFile;
       await replaceInlineScripts(
         localFlow.value.modules,
-        async (p: string) => await readTextFile(flowDir + p),
+        async (p: string) => await readTextFile(inCheckout(flowDir + p)),
         log,
         flowDir,
         SEP,
         undefined,
       );
       snapshotPathScripts(localFlow.value);
-      const localScriptReader = createPreviewLocalScriptReader({
-        exts,
-        defaultTs: opts.defaultTs,
-        codebases,
-      });
-      await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
+      await replaceAllPathScriptsWithLocal(localFlow.value, createLocalScriptReader(), log);
       tagReplacedPathScripts(localFlow.value);
       const edit: LastEditFlow = {
         type: "flow",
@@ -577,6 +595,10 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     if (flowDir.includes("://")) {
       flowDir = new URL(flowDir).pathname;
     }
+    inCheckout(flowDir);
+    if (!isFlowFolderName(path.basename(flowDir))) {
+      throw new Error(`${flowDir} is not a flow folder`);
+    }
 
     // Restore PathScripts BEFORE extracting so we don't write a file for the
     // inlined body of a `type: 'script'` reference.
@@ -637,6 +659,12 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       ));
     }
 
+    // Checked before any write, so a refused edit leaves the folder untouched.
+    for (const s of allExtracted) {
+      if (!isWithinFolder(flowDir, flowDir + s.path)) {
+        throw new Error(`${s.path} is outside of ${flowDir}`);
+      }
+    }
     for (const s of allExtracted) {
       const filePath = flowDir + s.path;
       // `!inline foo.ts` is a YAML directive that points at another file —
@@ -697,6 +725,27 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
 
   const connectedClients: Set<WebSocket> = new Set();
 
+  const bindHost = opts.host ?? BIND_HOST;
+
+  // The socket ships the checkout's sources and writes flow edits back to
+  // disk, and any browser tab can open `ws://localhost:<port>`. The dev page
+  // is served by the workspace remote (or, with --proxy-port, by this
+  // machine), and a page cannot forge the Origin it states.
+  function verifyDevClient(info: { req: http.IncomingMessage }): boolean {
+    const { origin, host } = info.req.headers;
+    if (
+      isAllowedDevPageOrigin(origin, workspace.remote) &&
+      isAllowedHostHeader(host, bindHost)
+    ) {
+      return true;
+    }
+    log.warn(
+      `Refused a dev WebSocket connection from origin ${JSON.stringify(origin)} (host ${JSON.stringify(host)}): ` +
+        `the dev page is served from ${new URL(workspace.remote).origin} or localhost`
+    );
+    return false;
+  }
+
   // Send a message to all connected clients, gated by --path when set so we
   // don't spam clients (or risk yanking their view) with edits to unrelated files.
   function broadcastChanges(lastEdit: LastEditScript | LastEditFlow) {
@@ -752,7 +801,9 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         }
 
         if (data.type === "load") {
-          loadPaths([data.path]);
+          loadPaths([data.path]).catch((err) => {
+            log.error(`Failed to load ${data.path}: ${err}`);
+          });
         } else if (data.type === "flow") {
           pendingFlowMessage = data;
           if (flowDebounceTimer) {
@@ -833,12 +884,19 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     const remotePort = remote.port ? parseInt(remote.port) : (isHttps ? 443 : 80);
     const httpModule = isHttps ? https : http;
 
-    const devWss = new WebSocketServer({ noServer: true });
+    const devWss = new WebSocketServer({ noServer: true, verifyClient: verifyDevClient });
     setupDevWs(devWss);
 
     const proxyWss = new WebSocketServer({ noServer: true });
 
     const proxyServer = http.createServer((clientReq, clientRes) => {
+      // `/` hands out the workspace token: refuse a name DNS could have
+      // re-pointed at this machine.
+      if (!isAllowedHostHeader(clientReq.headers.host, bindHost)) {
+        clientRes.writeHead(403);
+        clientRes.end("Forbidden host");
+        return;
+      }
       const parsedUrl = new URL(clientReq.url ?? "/", `http://localhost`);
       if (parsedUrl.pathname === "/" || parsedUrl.pathname === "") {
         let devUrl = `/dev?workspace=${workspace.workspaceId}&local=true&wm_token=${workspace.token}&port=${proxyPort}`;
@@ -889,6 +947,10 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
 
     // WebSocket upgrades
     proxyServer.on("upgrade", (req, socket, head) => {
+      if (!isAllowedHostHeader(req.headers.host, bindHost)) {
+        socket.destroy();
+        return;
+      }
       const pathname = req.url?.split("?")[0] ?? "";
 
       if (pathname === "/ws_dev" || pathname === "/ws") {
@@ -936,7 +998,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     });
 
     return new Promise<void>((resolve) => {
-      proxyServer.listen(proxyPort, BIND_HOST, () => {
+      proxyServer.listen(proxyPort, bindHost, () => {
         console.log(`Dev proxy listening on http://localhost:${proxyPort}`);
         if (opts.path) {
           console.log(`Watching ${opts.path} — edits will live-reload in the dev page`);
@@ -970,7 +1032,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       res.writeHead(200);
       res.end();
     });
-    const wss = new WebSocketServer({ server });
+    const wss = new WebSocketServer({ server, verifyClient: verifyDevClient });
     setupDevWs(wss);
 
     // Probe both IPv4 and IPv6 stacks before binding. Same dual-stack
@@ -999,7 +1061,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       );
     }
 
-    server.listen(port, BIND_HOST, () => {
+    server.listen(port, bindHost, () => {
       console.log(`Dev WebSocket listening on ws://localhost:${port}/ws`);
     });
   }
@@ -1036,6 +1098,10 @@ const command = new Command()
   .option(
     "--no-open",
     "Do not open the browser automatically"
+  )
+  .option(
+    "--host <host:string>",
+    "Host to bind the dev server to (default: 127.0.0.1, this machine only)"
   )
   .action(dev as any);
 
