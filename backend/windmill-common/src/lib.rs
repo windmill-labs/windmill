@@ -2173,6 +2173,8 @@ pub(crate) fn instance_db_grants(dbname: &str) -> String {
 pub struct DatabaseExtension {
     pub name: String,
     pub schema: String,
+    /// The schema's comment, which the copy's own replay may not be allowed to set.
+    pub schema_comment: Option<String>,
 }
 
 /// Create `extensions` in database `dbname`, just created, on `client`, the cluster
@@ -2268,6 +2270,32 @@ pub(crate) async fn provision_extensions(
         .batch_execute(&format!("BEGIN;\n{setup}COMMIT;"))
         .await
         .map_err(|e| err("Creating the extensions of", e))?;
+    // While the administrator still owns the schemas it made: the copy's role may own neither one
+    // the database already had nor one the handover below falls back from, and only an owner may
+    // comment on a schema.
+    for extension in extensions {
+        let Some(comment) = &extension.schema_comment else {
+            continue;
+        };
+        let current: Option<String> = client
+            .query_one(
+                "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1",
+                &[&extension.schema],
+            )
+            .await
+            .map_err(|e| err("Checking", e))?
+            .get(0);
+        if current.as_ref() != Some(comment) {
+            client
+                .batch_execute(&format!(
+                    "COMMENT ON SCHEMA {} IS '{}'",
+                    datatable_roles::quote_ident(&extension.schema),
+                    comment.replace('\'', "''")
+                ))
+                .await
+                .map_err(|e| err("Commenting the extension schemas of", e))?;
+        }
+    }
     for schema in schemas {
         let schema = datatable_roles::quote_ident(schema);
         let handed = client
