@@ -93,6 +93,24 @@ impl ScopeDefinition {
         }
     }
 
+    /// Parses the scope an operation on one item needs. Its path is taken whole: a `,` or
+    /// `*` in a request path is part of the name, not a list or a pattern, so it must not be
+    /// read with the grant grammar of [`Self::from_scope_string`].
+    pub fn from_required_scope_string(scope: &str) -> Result<Self> {
+        let mut def = Self::from_scope_string(scope)?;
+        if def.resource.is_some() {
+            let path = scope.rsplit(':').next().unwrap_or_default();
+            def.resource = Some(vec![path.to_string()]);
+        }
+        Ok(def)
+    }
+
+    /// Whether this grant covers `required`, a scope parsed with
+    /// [`Self::from_required_scope_string`]. Only the grant side is read as a pattern.
+    pub fn grants(&self, required: &ScopeDefinition) -> bool {
+        scope_contains(self, required)
+    }
+
     pub fn as_string(&self) -> String {
         match (&self.kind, &self.resource) {
             (Some(kind), Some(resource)) => {
