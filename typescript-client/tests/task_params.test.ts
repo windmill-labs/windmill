@@ -22,6 +22,14 @@ const cases: [string, Function, string[]][] = [
   // @ts-ignore
   ["division in a default", async function f(a = 4 / 2, b = (1) / 2, c) {}, ["a", "b", "c"]],
   // @ts-ignore
+  ["regex after a keyword in a default", async function f(v = (() => { return /a+/.test("a"); })(), s) {}, ["v", "s"]],
+  [
+    "division after a unicode name and numbers",
+    // Evaluated from a string: the test transpiler would rewrite the source.
+    (0, eval)("(async function f(é = 1, a = é / 2, b = 1. / 2, c = 0x1f / 2, d) {})"),
+    ["é", "a", "b", "c", "d"],
+  ],
+  // @ts-ignore
   ["division after a postfix operator", async function f(a, b = a++ / 2, c = a-- / 2, d) {}, ["a", "b", "c", "d"]],
   // @ts-ignore
   ["object pattern", async function f({ x, y }, b) {}, ["anon1", "b"]],

@@ -1,3 +1,10 @@
+// A name (any Unicode identifier) or a number literal, read as one token.
+const WORD = /^(?:[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*|0[xXoObB][\da-fA-F_]+n?|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d+)?n?|\.\d[\d_]*(?:[eE][+-]?\d+)?)/u;
+const REGEX_AFTER_KEYWORD = new Set([
+  "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw",
+  "case", "do", "else", "yield", "await",
+]);
+
 /**
  * The source of a function's parameter list, with comments removed and every string,
  * template and regular expression literal replaced by `""`, so that none of their
@@ -34,6 +41,15 @@ function parameterListSource(src: string): string | undefined {
       regexAllowed = false;
       continue;
     }
+    const word = WORD.exec(src.slice(i, i + 256))?.[0];
+    if (word) {
+      if (depth > 0) out += word;
+      // A `/` after a name or a number divides, except after a keyword that starts an
+      // expression (`return /x/`).
+      regexAllowed = REGEX_AFTER_KEYWORD.has(word);
+      i += word.length;
+      continue;
+    }
     if (ch === "(") {
       if (depth > 0) out += ch;
       depth++;
@@ -45,11 +61,10 @@ function parameterListSource(src: string): string | undefined {
       out += ch;
     }
     if (!/\s/.test(ch)) {
-      // After a name, a number, a closing bracket or a postfix `++`/`--` a `/` divides;
-      // after anything else (an operator, `(`, `,`, `=`, `[`, `{`) it starts a regular
-      // expression.
+      // After a closing bracket or a postfix `++`/`--` a `/` divides; after any other
+      // punctuator (an operator, `(`, `,`, `=`, `[`, `{`) it starts a regular expression.
       const postfix = (ch === "+" || ch === "-") && src[i - 1] === ch;
-      regexAllowed = !postfix && !/[\w$)\]}]/.test(ch);
+      regexAllowed = !postfix && !/[)\]}]/.test(ch);
     }
     i++;
   }
