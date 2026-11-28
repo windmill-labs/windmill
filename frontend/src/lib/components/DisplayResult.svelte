@@ -44,6 +44,7 @@
 	import Alert from './common/alert/Alert.svelte'
 	import AutoDataTable from './table/AutoDataTable.svelte'
 	import Markdown from 'svelte-exmarkdown'
+	import { markdownPlugins } from './markdownPlugins'
 	import { markdownProse } from './markdownProse'
 	import Toggle from './Toggle.svelte'
 	import FileDownload from './common/fileDownload/FileDownload.svelte'
@@ -1419,7 +1420,7 @@
 					{/if}
 				{:else if !forceJson && resultKind === 'markdown'}
 					<div class={markdownProse.sm}>
-						<Markdown md={result?.md ?? result?.markdown} />
+						<Markdown md={result?.md ?? result?.markdown} plugins={markdownPlugins} />
 					</div>
 				{:else if largeObject || hasBigInt}
 					{#if result && typeof result === 'object' && 'file' in result}
