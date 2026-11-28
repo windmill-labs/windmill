@@ -2181,8 +2181,8 @@ pub struct DatabaseExtension {
 /// An extension's script runs as the administrator and resolves names through the schemas it is
 /// created in, so an object another role planted there first would run with the administrator's
 /// rights. So `PUBLIC` loses `CREATE` on `public` (which Postgres before 15 grants), the database
-/// must hold nothing that a role other than a superuser or the administrator owns, and a schema an
-/// extension goes in is the administrator's until the extension is in it, then
+/// must hold nothing that a role other than a superuser or the administrator owns, and a schema
+/// made for an extension is the administrator's until the extension is in it, then
 /// `custom_instance_user`'s, or failing that open to it, as in the database it was copied from.
 pub(crate) async fn provision_extensions(
     client: &tokio_postgres::Client,
@@ -2237,10 +2237,19 @@ pub(crate) async fn provision_extensions(
         )));
     }
     let mut setup = String::new();
+    // Only a schema made here is handed over: one the database already has, `public` and
+    // `pg_catalog` among them, keeps its owner.
+    let existing: std::collections::BTreeSet<String> = client
+        .query("SELECT nspname::text FROM pg_namespace", &[])
+        .await
+        .map_err(|e| err("Checking", e))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
     let schemas: std::collections::BTreeSet<&str> = extensions
         .iter()
         .map(|e| e.schema.as_str())
-        .filter(|s| *s != "public")
+        .filter(|s| !existing.contains(*s))
         .collect();
     for schema in &schemas {
         setup.push_str(&format!(
