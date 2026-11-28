@@ -1,5 +1,6 @@
 import { WorkspaceService } from '$lib/gen'
 import { randomUUID } from '$lib/utils/uuid'
+import { uiBuilderFiles } from '$lib/components/raw_apps/utils'
 
 export type RawAppBundle = {
 	js: string
@@ -91,7 +92,7 @@ export function bundleRawAppFiles({
 			postToBundler({
 				type: 'bundleRawApp',
 				requestId,
-				files,
+				files: uiBuilderFiles(files),
 				sharedUiFiles,
 				bundlerType
 			})
