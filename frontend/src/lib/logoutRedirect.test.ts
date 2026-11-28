@@ -111,6 +111,16 @@ describe('toSameOriginRelativePath', () => {
 		vi.unstubAllGlobals()
 	})
 
+	it('keeps a same-origin URL with a doubled leading slash on this origin', () => {
+		expect(toSameOriginRelativePath('http://localhost:3000//evil.example/x')).toBe(
+			'/evil.example/x'
+		)
+		expect(toSameOriginRelativePath('http://localhost:3000/a/..//evil.example')).toBe(
+			'/evil.example'
+		)
+		expect(toRedirectTarget('http://localhost:3000//evil.example')).toBe('/evil.example')
+	})
+
 	it('returns same-origin relative paths as-is', () => {
 		expect(toSameOriginRelativePath('/a/nucleus/chat')).toBe('/a/nucleus/chat')
 		expect(toSameOriginRelativePath('/runs?workspace=foo')).toBe('/runs?workspace=foo')

@@ -75,8 +75,10 @@ export function toSameOriginRelativePath(rd: string | null | undefined): string 
 		if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
 		if (url.origin !== window.location.origin) return null
 		if (isBackendApiPath(url.pathname)) return null
-		const path = url.pathname + url.search + url.hash
-		return path || '/'
+		// `https://<this host>//evil.example` has the pathname `//evil.example`, which on its own
+		// is a protocol-relative URL to another host.
+		const pathname = url.pathname.replace(/^[/\\]+/, '/')
+		return pathname + url.search + url.hash
 	} catch {
 		return null
 	}
