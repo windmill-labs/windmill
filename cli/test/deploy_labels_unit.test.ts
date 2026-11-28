@@ -4,7 +4,7 @@ import { deployItem } from "../windmill-utils-internal/src/deploy.ts";
 // Variables, resources and folders are deployed from a body built field by field rather than
 // spread from the source item, so any field left out of it is silently dropped in the target.
 test("deployItem: carries labels for variables, resources and folders", async () => {
-  const labels = ["prod", "billing"];
+  let labels: string[] | undefined = ["prod", "billing"];
   const writes: [string, any][] = [];
   const provider = (exists: boolean) =>
     ({
@@ -65,6 +65,20 @@ test("deployItem: carries labels for variables, resources and folders", async ()
     "updateVariable",
   ]);
   for (const [, body] of writes) expect(body.labels).toEqual(labels);
+  // The compare page flags a difference in labels, and an update without them keeps the target's.
+  labels = undefined;
+  writes.length = 0;
+  for (const kind of ["variable", "resource", "folder"]) {
+    await deployItem(
+      provider(true),
+      kind as any,
+      kind === "folder" ? "f/x" : "f/x/i",
+      "src",
+      "dst",
+    );
+  }
+  expect(writes.length).toEqual(3);
+  for (const [, body] of writes) expect(body.labels).toEqual([]);
   // The compare page flags a folder whose display name differs, so dropping it leaves a
   // conflict no deploy can clear.
   for (const [fn, body] of writes) {
