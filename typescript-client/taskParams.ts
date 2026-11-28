@@ -1,7 +1,7 @@
 // A name (any Unicode identifier) or a number literal, read as one token.
 const WORD = /^(?:[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*|0[xXoObB][\da-fA-F_]+n?|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d+)?n?|\.\d[\d_]*(?:[eE][+-]?\d+)?)/u;
 const REGEX_AFTER_KEYWORD = new Set([
-  "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw",
+  "return", "typeof", "instanceof", "in", "new", "delete", "void", "throw",
   "case", "do", "else", "yield", "await",
 ]);
 
@@ -46,7 +46,7 @@ function parameterListSource(src: string): string | undefined {
       if (depth > 0) out += word;
       // A `/` after a name or a number divides, except after a keyword that starts an
       // expression (`return /x/`).
-      regexAllowed = REGEX_AFTER_KEYWORD.has(word);
+      regexAllowed = REGEX_AFTER_KEYWORD.has(word) && !/\.\s*$/.test(src.slice(Math.max(0, i - 64), i));
       i += word.length;
       continue;
     }

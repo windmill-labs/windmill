@@ -30,6 +30,8 @@ const cases: [string, Function, string[]][] = [
     ["é", "a", "b", "c", "d"],
   ],
   // @ts-ignore
+  ["division after a keyword-named property", async function f(a = ({ in: 4 }).in / 2, of = 1, b = of / 2, c) {}, ["a", "of", "b", "c"]],
+  // @ts-ignore
   ["division after a postfix operator", async function f(a, b = a++ / 2, c = a-- / 2, d) {}, ["a", "b", "c", "d"]],
   // @ts-ignore
   ["object pattern", async function f({ x, y }, b) {}, ["anon1", "b"]],
