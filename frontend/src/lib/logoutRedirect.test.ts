@@ -6,6 +6,8 @@ import {
 	toRedirectTarget,
 	toSameOriginRelativePath
 } from './logoutRedirect'
+import { hubBaseUrlStore } from './stores'
+import { DEFAULT_HUB_BASE_URL } from './hub'
 
 describe('parseHttpUrl', () => {
 	it('accepts http and https URLs', () => {
@@ -54,6 +56,41 @@ describe('isValidLogoutRedirect', () => {
 
 	it('accepts windmill.dev hosts', () => {
 		expect(isValidLogoutRedirect('https://app.windmill.dev/foo')).toBe(true)
+	})
+
+	it('rejects non-web schemes whatever host they name', () => {
+		vi.stubGlobal('window', { location: { origin: 'https://app.windmill.dev' } })
+		const targets = [
+			'javascript://windmill.dev/%0aalert(1)',
+			'javascript://app.windmill.dev/%0aalert(1)',
+			'javascript://hub.windmill.dev/%0aalert(1)',
+			'JAVASCRIPT://windmill.dev/%0aalert(1)',
+			'JavaScript://app.windmill.dev/%0aalert(1)',
+			' javascript://windmill.dev/%0aalert(1)',
+			'java\tscript://windmill.dev/%0aalert(1)',
+			'data:text/html,<script>alert(1)</script>',
+			'data://windmill.dev/x',
+			'vbscript://windmill.dev/x',
+			'blob:https://app.windmill.dev/x',
+			'file://windmill.dev/etc/passwd'
+		]
+		for (const t of targets) {
+			expect(isValidLogoutRedirect(t), t).toBe(false)
+			expect(toRedirectTarget(t), t).toBeNull()
+		}
+		expect(isValidLogoutRedirect('https://app.windmill.dev/runs')).toBe(true)
+	})
+
+	it('rejects non-web schemes naming a custom hub host', () => {
+		hubBaseUrlStore.set('https://hub.example.com')
+		try {
+			expect(isValidLogoutRedirect('https://hub.example.com/scripts')).toBe(true)
+			expect(isValidLogoutRedirect('javascript://hub.example.com/%0aalert(1)')).toBe(false)
+			expect(isValidLogoutRedirect('JAVASCRIPT://hub.example.com/%0aalert(1)')).toBe(false)
+			expect(isValidLogoutRedirect('data://hub.example.com/x')).toBe(false)
+		} finally {
+			hubBaseUrlStore.set(DEFAULT_HUB_BASE_URL)
+		}
 	})
 
 	it('rejects cross-origin and protocol-relative', () => {

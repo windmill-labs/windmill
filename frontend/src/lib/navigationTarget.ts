@@ -71,6 +71,8 @@ export function toSameOriginRelativePath(rd: string | null | undefined): string 
 	if (typeof window === 'undefined') return null
 	try {
 		const url = new URL(rd, window.location.origin)
+		// A `blob:` URL takes the origin of the URL it wraps, which its pathname then holds.
+		if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
 		if (url.origin !== window.location.origin) return null
 		if (isBackendApiPath(url.pathname)) return null
 		const path = url.pathname + url.search + url.hash

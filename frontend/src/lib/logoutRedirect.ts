@@ -15,6 +15,8 @@ export function isValidLogoutRedirect(url: string): boolean {
 	}
 	try {
 		const parsed = new URL(url)
+		// Before any host check: `javascript://windmill.dev/%0a…` has hostname `windmill.dev`.
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
 		if (isBackendApiPath(parsed.pathname)) return false
 		// Same-origin absolute URLs are always safe: the user can only be sent
 		// back to the site they're already on, which is never an open redirect.
