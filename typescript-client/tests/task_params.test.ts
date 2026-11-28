@@ -22,6 +22,8 @@ const cases: [string, Function, string[]][] = [
   // @ts-ignore
   ["division in a default", async function f(a = 4 / 2, b = (1) / 2, c) {}, ["a", "b", "c"]],
   // @ts-ignore
+  ["division after a postfix operator", async function f(a, b = a++ / 2, c = a-- / 2, d) {}, ["a", "b", "c", "d"]],
+  // @ts-ignore
   ["object pattern", async function f({ x, y }, b) {}, ["anon1", "b"]],
   // @ts-ignore
   ["array pattern", async function f([x], b) {}, ["", "b"]],

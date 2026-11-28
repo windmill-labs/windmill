@@ -45,9 +45,11 @@ function parameterListSource(src: string): string | undefined {
       out += ch;
     }
     if (!/\s/.test(ch)) {
-      // After a name, a number or a closing bracket a `/` divides; after anything else
-      // (an operator, `(`, `,`, `=`, `[`, `{`) it starts a regular expression.
-      regexAllowed = !/[\w$)\]}]/.test(ch);
+      // After a name, a number, a closing bracket or a postfix `++`/`--` a `/` divides;
+      // after anything else (an operator, `(`, `,`, `=`, `[`, `{`) it starts a regular
+      // expression.
+      const postfix = (ch === "+" || ch === "-") && src[i - 1] === ch;
+      regexAllowed = !postfix && !/[\w$)\]}]/.test(ch);
     }
     i++;
   }
