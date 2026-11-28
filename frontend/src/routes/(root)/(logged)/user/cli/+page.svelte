@@ -23,6 +23,13 @@
 			? parseHttpUrl(`${scheme}://${host}:${port}`)
 			: undefined
 
+	// `host` may legitimately name a remote machine (a CLI run over SSH), so it is not refused,
+	// only flagged: the token then leaves the machine the user is sitting at.
+	function isLoopback(hostname: string): boolean {
+		const h = hostname.toLowerCase()
+		return h === 'localhost' || h === '[::1]' || /^127(\.\d{1,3}){3}$/.test(h)
+	}
+
 	const DEFAULT_DAYS = 30
 	const CHOICES_DAYS = [1, 7, 30, 90, 365]
 	const daysLabel = (days: number) => (days === 1 ? '1 day' : `${days} days`)
@@ -175,6 +182,12 @@
 				/>
 			{/if}
 		</div>
+	{/if}
+	{#if callbackUrl && !isLoopback(callbackUrl.hostname)}
+		<Alert type="warning" title="Token goes to another machine" class="mt-4">
+			This will send a new token to <b>{callbackUrl.host}</b>, not to your machine. Only continue if
+			you started this login from a CLI running on that host.
+		</Alert>
 	{/if}
 	<div class="flex flex-row justify-around pt-4 gap-x-1">
 		<Button variant="default" destructive unifiedSize="lg" href="/">Decline</Button>
