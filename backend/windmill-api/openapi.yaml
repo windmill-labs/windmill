@@ -10267,7 +10267,7 @@ paths:
                     - truncated
 
   /w/{workspace}/resources/mcp_tools/{path}:
-    get:
+    post:
       summary: get MCP tools from resource
       operationId: getMcpTools
       tags:
