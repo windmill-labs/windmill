@@ -1159,6 +1159,36 @@ async fn pick_live_session_token<S: Send + Sync>(
     picked.map(|i| candidates[i].clone()).or(fallback)
 }
 
+/// Set on a request whose session cookie [`refuse_foreign_cookie`] set aside, so that the
+/// rejection names the reason rather than reading as a plain logged-out 401.
+#[derive(Clone, Copy)]
+struct ForeignCookieRefused;
+
+const FOREIGN_COOKIE_REFUSED: &str = "the session cookie is not accepted on a state-changing \
+     request sent by a page of another site: pass a token in the `Authorization` header, or, \
+     for a site the instance trusts, list it in SESSION_COOKIE_TRUSTED_ORIGINS";
+
+/// Whether to set aside the session cookie of a state-changing request sent by a page of
+/// another origin (see [`crate::request_site`]). The request then authenticates as if it had no
+/// cookie: on its `token` query parameter if it has one, else not at all, so routes that take
+/// an optional caller (public apps, approval links, HTTP routes, login callbacks) still serve
+/// it anonymously. Safe methods are left to the routes that act on a GET, which check for
+/// themselves (`CrossSiteGetGuard`).
+fn refuse_foreign_cookie(parts: &mut Parts) -> bool {
+    if parts.method.is_safe() {
+        return false;
+    }
+    if parts.extensions.get::<ForeignCookieRefused>().is_some() {
+        return true;
+    }
+    let Some(foreign) = crate::request_site::foreign_request(&parts.headers, &parts.uri) else {
+        return false;
+    };
+    foreign.log("ignoring the session cookie");
+    parts.extensions.insert(ForeignCookieRefused);
+    true
+}
+
 pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) -> Option<String> {
     let auth_header = parts
         .headers
@@ -1170,7 +1200,7 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
         Some(x) => Some(x.to_owned()),
         None => {
             let candidates = session_cookie_values(parts);
-            if candidates.len() > 1 {
+            let cookie = if candidates.len() > 1 {
                 pick_live_session_token(parts, state, candidates).await
             } else {
                 Extension::<Cookies>::from_request_parts(parts, state)
@@ -1181,7 +1211,8 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
                             .get(COOKIE_NAME)
                             .map(|c| c.value_trimmed().to_owned())
                     })
-            }
+            };
+            cookie.filter(|_| !refuse_foreign_cookie(parts))
         }
     };
 
@@ -1263,6 +1294,8 @@ where
                 let tokened = Self { token: "no_auth".to_string() };
                 parts.extensions.insert(tokened.clone());
                 Ok(tokened)
+            } else if parts.extensions.get::<ForeignCookieRefused>().is_some() {
+                Err((StatusCode::FORBIDDEN, FOREIGN_COOKIE_REFUSED.to_owned()))
             } else {
                 BRUTE_FORCE_COUNTER.increment().await;
                 Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_owned()))
@@ -1525,6 +1558,12 @@ pub async fn resolve_opt_job_authed(
                 return Ok((opt_job_authed, parts));
             }
         }
+    }
+    if parts.extensions.get::<ForeignCookieRefused>().is_some() {
+        return Err((
+            Error::PermissionDenied(FOREIGN_COOKIE_REFUSED.to_string()),
+            parts,
+        ));
     }
     BRUTE_FORCE_COUNTER.increment().await;
     Err((Error::NotAuthorized("Unauthorized".to_string()), parts))
