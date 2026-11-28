@@ -951,7 +951,8 @@ export async function getItemValue(
         labels: script.labels ?? [],
       };
     } else if (kind === "app" || kind === "raw_app") {
-      return await provider.getAppByPath({ workspace, path });
+      const app = await provider.getAppByPath({ workspace, path });
+      return { ...app, labels: app.labels ?? [] };
     } else if (kind === "variable") {
       const variable = await provider.getVariable({
         workspace,
