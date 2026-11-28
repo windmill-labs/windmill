@@ -11,6 +11,7 @@ pub mod composed;
 #[cfg(feature = "private")]
 pub mod ee;
 pub mod ee_oss;
+pub mod request_site;
 pub mod scopes;
 #[cfg(all(feature = "private", feature = "enterprise"))]
 mod token_ip_allowlist_ee;

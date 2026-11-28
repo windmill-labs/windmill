@@ -15997,6 +15997,7 @@ dependencies = [
  "tokio",
  "tower-cookies",
  "tracing",
+ "url",
  "uuid",
  "windmill-audit",
  "windmill-common",
