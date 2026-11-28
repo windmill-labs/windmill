@@ -1,0 +1,51 @@
+/**
+ * Run with: bun test typescript-client/tests/task_params.test.ts
+ */
+import { expect, test } from "bun:test";
+import { getParamNames } from "../taskParams";
+
+const cases: [string, Function, string[]][] = [
+  // @ts-ignore
+  ["plain", async function f(a, b) {}, ["a", "b"]],
+  // @ts-ignore
+  ["string default with separators", async function f(a = "x,)(", b) {}, ["a", "b"]],
+  // @ts-ignore
+  ["template default", async function f(a = `,)`, b) {}, ["a", "b"]],
+  // @ts-ignore
+  ["regex default with a paren", async function f(p = /\(/, b) {}, ["p", "b"]],
+  // @ts-ignore
+  ["regex default with a class", async function f(p = /[(]/, b) {}, ["p", "b"]],
+  // @ts-ignore
+  ["regex default ending in a slash", async function f(p = /\//, url) {}, ["p", "url"]],
+  // @ts-ignore
+  ["regex default with flags", async function f(p = /a,b/gi, b) {}, ["p", "b"]],
+  // @ts-ignore
+  ["division in a default", async function f(a = 4 / 2, b = (1) / 2, c) {}, ["a", "b", "c"]],
+  // @ts-ignore
+  ["object pattern", async function f({ x, y }, b) {}, ["anon1", "b"]],
+  // @ts-ignore
+  ["array pattern", async function f([x], b) {}, ["", "b"]],
+  // @ts-ignore
+  [
+    "comments",
+    // @ts-ignore
+    async function f(a /* , ) */, // )
+      b) {},
+    ["a", "b"],
+  ],
+  // @ts-ignore
+  ["arrow", async (a, b = [1, 2]) => {}, ["a", "b"]],
+  // @ts-ignore
+  ["rest", async function f(a, ...rest) {}, ["a", "rest"]],
+];
+
+for (const [name, fn, expected] of cases) {
+  test(name, () => {
+    expect(getParamNames(fn)).toEqual(expected);
+  });
+}
+
+test("parenthesis in a regex inside the body is not read as the list", () => {
+  // @ts-ignore
+  expect(getParamNames(async function f(a) { return /\)/.test(a); })).toEqual(["a"]);
+});
