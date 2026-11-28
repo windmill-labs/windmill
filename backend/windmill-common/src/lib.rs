@@ -2168,6 +2168,117 @@ pub(crate) fn instance_db_grants(dbname: &str) -> String {
     )
 }
 
+/// An extension a managed database is created with, in `schema`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DatabaseExtension {
+    pub name: String,
+    pub schema: String,
+}
+
+/// Create `extensions` in database `dbname`, just created, on `client`, the cluster
+/// administrator's connection to it, before `custom_instance_user` holds anything there.
+///
+/// An extension's script runs as the administrator and resolves names through the schemas it is
+/// created in, so an object another role planted there first would run with the administrator's
+/// rights. So `PUBLIC` loses `CREATE` on `public` (which Postgres before 15 grants), the database
+/// must hold nothing that a role other than a superuser or the administrator owns, and a schema an
+/// extension goes in is the administrator's until the extension is in it, then
+/// `custom_instance_user`'s, or failing that open to it, as in the database it was copied from.
+pub(crate) async fn provision_extensions(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+    extensions: &[DatabaseExtension],
+) -> error::Result<()> {
+    if extensions.is_empty() {
+        return Ok(());
+    }
+    let err = |context: &str, e: tokio_postgres::Error| {
+        error::Error::BadRequest(format!(
+            "{context} database '{dbname}': {}",
+            crate::error::pg_error_message(&e)
+        ))
+    };
+    // Committed before the check, so nothing can be added to `public` behind it.
+    client
+        .batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        .await
+        .map_err(|e| err("Preparing", e))?;
+    let foreign: Vec<String> = client
+        .query(
+            "SELECT DISTINCT pg_get_userbyid(o.owner)::text FROM (
+                 SELECT relowner AS owner FROM pg_class UNION ALL
+                 SELECT proowner FROM pg_proc UNION ALL
+                 SELECT typowner FROM pg_type UNION ALL
+                 SELECT oprowner FROM pg_operator UNION ALL
+                 SELECT opcowner FROM pg_opclass UNION ALL
+                 SELECT opfowner FROM pg_opfamily UNION ALL
+                 SELECT collowner FROM pg_collation UNION ALL
+                 SELECT conowner FROM pg_conversion UNION ALL
+                 SELECT cfgowner FROM pg_ts_config UNION ALL
+                 SELECT dictowner FROM pg_ts_dict UNION ALL
+                 SELECT nspowner FROM pg_namespace UNION ALL
+                 SELECT stxowner FROM pg_statistic_ext UNION ALL
+                 SELECT extowner FROM pg_extension
+             ) o JOIN pg_roles r ON r.oid = o.owner
+             WHERE NOT r.rolsuper AND o.owner <> current_user::regrole
+               AND r.rolname <> 'pg_database_owner'",
+            &[],
+        )
+        .await
+        .map_err(|e| err("Checking", e))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !foreign.is_empty() {
+        return Err(error::Error::BadRequest(format!(
+            "Database '{dbname}' already holds objects of {}, so its extensions cannot be created \
+             in it safely",
+            foreign.join(", ")
+        )));
+    }
+    let mut setup = String::new();
+    let schemas: std::collections::BTreeSet<&str> = extensions
+        .iter()
+        .map(|e| e.schema.as_str())
+        .filter(|s| *s != "public")
+        .collect();
+    for schema in &schemas {
+        setup.push_str(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {};\n",
+            datatable_roles::quote_ident(schema)
+        ));
+    }
+    for extension in extensions {
+        setup.push_str(&format!(
+            "CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA {} CASCADE;\n",
+            datatable_roles::quote_ident(&extension.name),
+            datatable_roles::quote_ident(&extension.schema)
+        ));
+    }
+    client
+        .batch_execute(&format!("BEGIN;\n{setup}COMMIT;"))
+        .await
+        .map_err(|e| err("Creating the extensions of", e))?;
+    for schema in schemas {
+        let schema = datatable_roles::quote_ident(schema);
+        let handed = client
+            .batch_execute(&format!(
+                "ALTER SCHEMA {schema} OWNER TO custom_instance_user"
+            ))
+            .await;
+        if handed.is_err() {
+            client
+                .batch_execute(&format!(
+                    "GRANT USAGE, CREATE ON SCHEMA {schema} TO custom_instance_user \
+                     WITH GRANT OPTION"
+                ))
+                .await
+                .map_err(|e| err("Granting access to the extension schemas of", e))?;
+        }
+    }
+    Ok(())
+}
+
 /// Re-apply [`instance_db_grants`] to a managed database provisioned before data table roles
 /// existed, whose grants carry no grant option. Connects as the cluster's administrator — the
 /// database and `public` schema owner — since only it can hand out an option it holds.
@@ -2187,11 +2298,13 @@ pub async fn ensure_instance_db_grant_options_unchecked(
 /// Create a custom instance database: CREATE DATABASE, grant permissions, register in global_settings.
 /// The `tag` is stored in global_settings metadata (e.g. "datatable" or "ducklake"). `for_workspace`
 /// is the workspace a member creates a fork copy for; see [`ensure_fork_database_available_to`].
+/// `extensions` are created first, as [`provision_extensions`] does.
 pub async fn create_custom_instance_database(
     db: &DB,
     dbname: &str,
     tag: &str,
     for_workspace: Option<&str>,
+    extensions: &[DatabaseExtension],
 ) -> error::Result<()> {
     let dbname = dbname.trim();
     validate_dbname(dbname)?;
@@ -2221,7 +2334,9 @@ pub async fn create_custom_instance_database(
 
     // Nothing names a database that failed past this point, and its name blocks the retry: drop it
     // rather than leave it behind.
-    if let Err(e) = finish_custom_instance_database(db, dbname, tag, for_workspace).await {
+    if let Err(e) =
+        finish_custom_instance_database(db, dbname, tag, for_workspace, extensions).await
+    {
         match drop_unused_instance_database(db, dbname).await {
             Ok(Cleanup::InUse(users)) => tracing::warn!(
                 "Kept '{dbname}' after failing to set it up: workspaces {} use it",
@@ -2262,12 +2377,20 @@ async fn finish_custom_instance_database(
     dbname: &str,
     tag: &str,
     for_workspace: Option<&str>,
+    extensions: &[DatabaseExtension],
 ) -> error::Result<()> {
     // Grant permissions to custom_instance_user
     let wmill_pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
     let new_pg_creds = PgDatabase { dbname: dbname.to_string(), ..wmill_pg_creds };
     let (client, connection) = new_pg_creds.connect(Some(db)).await?;
     let join_handle = tokio::spawn(async move { connection.await });
+
+    // Before the grants, as `provision_extensions` requires.
+    if let Err(e) = provision_extensions(&client, dbname, extensions).await {
+        drop(client);
+        let _ = shutdown_pg_connection(join_handle).await;
+        return Err(e);
+    }
 
     if let Err(e) = client.batch_execute(&instance_db_grants(dbname)).await {
         tracing::warn!(

@@ -3514,7 +3514,7 @@ pub(crate) struct PgDumpOptions<'a> {
     /// Dump as of a snapshot another session exported, rather than one of its own.
     pub(crate) snapshot: Option<&'a str>,
     /// Write an archive for `pg_restore` rather than a `psql` script. `no_owner` and `no_acl` then
-    /// apply when restoring it ([`pg_restore_section`]).
+    /// apply when restoring it ([`pg_restore_script`]).
     pub(crate) archive: bool,
     /// Leave out `ALTER ... OWNER TO`.
     pub(crate) no_owner: bool,
@@ -3643,19 +3643,45 @@ pub(crate) async fn pg_dump_database(
     Ok(dump_file)
 }
 
-/// One section of a [`PgDumpOptions::archive`] dump (`pre-data`, `data` or `post-data`), as a
-/// script [`pg_import_dump`] replays.
-pub(crate) async fn pg_restore_section(
+/// What a [`PgDumpOptions::archive`] dump holds, one entry a line as `pg_restore --list` prints
+/// it: `<id>; <catalog oid> <object oid> <type> <schema> <name> <owner>`, `;` starting a comment.
+pub(crate) async fn pg_restore_list(archive: &DumpFile) -> Result<String> {
+    let output = tokio::process::Command::new("pg_restore")
+        .arg("--list")
+        .arg(&archive.path)
+        .output()
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to execute pg_restore: {}", e)))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::internal_err(format!(
+            "pg_restore failed: {}",
+            stderr
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| Error::internal_err(format!("pg_restore listed a non-UTF-8 entry: {e}")))
+}
+
+/// A [`PgDumpOptions::archive`] dump as a script [`pg_import_dump`] replays: one `section`
+/// (`pre-data`, `data` or `post-data`) or all of it, restricted to the entries `list` keeps
+/// ([`pg_restore_list`]'s format) when given.
+pub(crate) async fn pg_restore_script(
     archive: &DumpFile,
-    section: &str,
+    section: Option<&str>,
+    list: Option<&std::path::Path>,
     no_owner: bool,
     no_acl: bool,
 ) -> Result<DumpFile> {
     let script = DumpFile::new()?;
     let mut cmd = tokio::process::Command::new("pg_restore");
-    cmd.arg(format!("--section={section}"))
-        .arg("--file")
-        .arg(&script.path);
+    cmd.arg("--file").arg(&script.path);
+    if let Some(section) = section {
+        cmd.arg(format!("--section={section}"));
+    }
+    if let Some(list) = list {
+        cmd.arg("--use-list").arg(list);
+    }
     if no_owner {
         cmd.arg("--no-owner");
     }
@@ -4194,6 +4220,7 @@ async fn create_pg_database(
                 &req.target_dbname,
                 "datatable",
                 Some(&w_id),
+                &[],
             )
             .await?;
         } else {
@@ -4202,6 +4229,7 @@ async fn create_pg_database(
                 &req.target_dbname,
                 "datatable",
                 Some(&w_id),
+                &[],
             )
             .await?;
         }
@@ -4441,15 +4469,10 @@ async fn import_pg_database(
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
     };
-    extensions
-        .restore(
-            &db,
-            dump,
-            &target_pg,
-            // The target was created by an earlier request and may have been written to since.
-            crate::datatable_extensions::ExtensionCreator::TargetRole,
-        )
-        .await?;
+    // The target's role creates any extension it lacks. A cluster administrator creates them only
+    // with a database, before anyone may write to it, and this target was created by an earlier
+    // request.
+    extensions.restore(&db, dump, &target_pg).await?;
     if let Some(applied) = applied {
         crate::datatable_migrations::write_applied_migrations(&db, &target_pg, &applied).await?;
     }

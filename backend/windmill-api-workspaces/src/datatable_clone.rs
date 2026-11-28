@@ -28,9 +28,7 @@ use windmill_common::workspaces::{
 use windmill_common::{PgDatabase, DB};
 
 use crate::datatable_acl::connect_with_notices;
-use crate::datatable_extensions::{
-    read_extension_plan, ExtensionCreator, ExtensionPlan, PlannedDump,
-};
+use crate::datatable_extensions::{read_extension_plan, ExtensionPlan, PlannedDump};
 use crate::datatable_migrations::{
     lock_migration_runs_on, read_applied_migrations, write_applied_migrations, AppliedMigrations,
 };
@@ -477,6 +475,9 @@ async fn make_copy(
         None => None,
     };
 
+    // On a cluster Windmill manages, its administrator creates the copy's extensions with the
+    // database, before the copy's role may write to it. On a server of the workspace's own, the
+    // role creates them itself when the dump is restored.
     match source_database.resource_type {
         DataTableCatalogResourceType::Instance => {
             windmill_common::create_custom_instance_database(
@@ -484,6 +485,7 @@ async fn make_copy(
                 request.dbname,
                 "datatable",
                 Some(parent_w_id),
+                &extensions.database_extensions(),
             )
             .await?
         }
@@ -495,6 +497,7 @@ async fn make_copy(
                 request.dbname,
                 "datatable",
                 Some(parent_w_id),
+                &extensions.database_extensions(),
             )
             .await?;
             tx.commit().await?;
@@ -515,8 +518,6 @@ async fn make_copy(
         &target,
         dump,
         &extensions,
-        // Created above, on the source's own server.
-        ExtensionCreator::for_new_copy_of(source_database.resource_type),
         applied.as_ref(),
     )
     .await;
@@ -559,10 +560,9 @@ async fn fill(
     target: &PgDatabase,
     dump: PlannedDump,
     extensions: &ExtensionPlan,
-    creator: ExtensionCreator,
     applied: Option<&AppliedMigrations>,
 ) -> Result<bool> {
-    extensions.restore(db, dump, target, creator).await?;
+    extensions.restore(db, dump, target).await?;
     if let Some(applied) = applied {
         write_applied_migrations(db, target, applied).await?;
     }
