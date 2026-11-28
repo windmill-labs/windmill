@@ -103,7 +103,8 @@
 		<p class="text-center text-lg mb-6">
 			Token will be posted to {callbackUrl.hostname == 'localhost'
 				? 'your local machine'
-				: callbackUrl.hostname} to port {callbackUrl.port || port}
+				: callbackUrl.hostname} to port {callbackUrl.port ||
+				(callbackUrl.protocol === 'https:' ? 443 : 80)}
 		</p>
 	{:else}
 		<Alert type="error" title="Invalid login request" class="mb-6">

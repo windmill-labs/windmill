@@ -46,9 +46,9 @@
 	}
 
 	function redirectSuccess(webhook: string, token: string) {
+		if (!redirectURL) return
 		const webhook_url = new URL(webhook)
 		webhook_url.searchParams.append('token', token)
-		if (!redirectURL) return
 		const url = new URL(redirectURL)
 		url.searchParams.append('webhook_url', webhook_url.toString())
 		window.location.href = url.toString()
