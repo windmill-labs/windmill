@@ -350,7 +350,9 @@ Symbols, not line numbers, are cited: they drift less.
   a `/0`, a range overlapping Cloudflare's (that is what `trust_cloudflare` is for) and an
   unreadable entry are refused, not dropped silently. The trust is one `ArcSwap` rebuilt whole by
   `client_ip::reload` on `notify_global_setting_change` in every process, and right after the
-  write on the server that took it; a hostname kept across a swap keeps its resolved addresses.
+  write on the server that took it; a `MODE=mcp` process, which joins no monitor loop, polls the
+  three settings at the same interval instead. A hostname kept across a swap keeps its resolved
+  addresses.
   A wrong value cannot lock a superadmin out of the page: sessions never carry `allowed_ips`, and
   the per-IP login limit, off on self-hosted unless `LOGIN_RATE_LIMIT_PER_IP` is set, is per
   minute; the variables still override a stored value.

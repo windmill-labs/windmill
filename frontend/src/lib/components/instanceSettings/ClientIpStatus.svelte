@@ -89,9 +89,9 @@
 	<div class="text-xs text-primary">
 		<code>{value}</code>
 		<div class="text-2xs text-secondary mt-1">
-			Set by the <code>{variable}</code> environment variable of the server{#if variable === 'TRUSTED_PROXIES'}
-				(Helm: <code>windmill.trustedProxies</code>){/if}, which takes precedence. Unset it to edit
-			it here.
+			Set by the <code>{variable}</code> environment variable of the server{#if variable === 'TRUSTED_PROXIES'}{' '}(Helm:
+				<code>windmill.trustedProxies</code>){/if}, which takes precedence. Unset it to edit it
+			here.
 		</div>
 	</div>
 {/snippet}
@@ -199,7 +199,7 @@
 						error={proxiesErrors.length > 0}
 						class="max-w-lg"
 					/>
-					{#each proxiesErrors as e (e)}
+					{#each proxiesErrors as e, i (i)}
 						<span class="text-red-600 dark:text-red-400 text-2xs">{e}</span>
 					{/each}
 				{/if}
@@ -242,6 +242,9 @@
 						error={headerError}
 						class="max-w-lg"
 					/>
+					{#if headerError}
+						<span class="text-red-600 dark:text-red-400 text-2xs">{headerError}</span>
+					{/if}
 				{/if}
 			</div>
 		{/if}

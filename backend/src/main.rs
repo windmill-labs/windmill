@@ -1619,6 +1619,22 @@ Windmill Community Edition {GIT_VERSION}
         // internal url so the workers get past that oneshot before it builds its router.
         // Ordering `server_f` first makes them wait out the whole build instead.
         if mcp_mode {
+            // No monitor loop delivers setting changes here, and the MCP server enforces token IP
+            // allowlists too: a proxy the main API stopped trusting must not stay trusted here.
+            if let Some(db) = conn.as_sql() {
+                let db = db.clone();
+                let mut killpill_rx = killpill_tx.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = killpill_rx.recv() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(*LISTEN_NEW_EVENTS_INTERVAL_SEC)) => {
+                                windmill_common::client_ip::reload(&db).await;
+                            }
+                        }
+                    }
+                });
+            }
             futures::try_join!(workers_f, server_f)?;
         } else {
             futures::try_join!(

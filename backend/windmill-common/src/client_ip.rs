@@ -549,9 +549,10 @@ pub async fn apply_stored(
         return;
     }
     // A name trusted before stays trusted at its known addresses until it is re-resolved, so
-    // a change elsewhere in the list leaves no window in which its proxy is not believed.
-    for (p, n) in prev.configs().zip(next.configs()) {
-        let known = p.resolved.load();
+    // a change elsewhere in the list leaves no window in which its proxy is not believed. Both
+    // views resolve the same names, so the enforced one seeds a newly added attributed one too.
+    let known = prev.enforced.resolved.load();
+    for n in next.configs() {
         n.resolved.store(Arc::new(
             known
                 .iter()
