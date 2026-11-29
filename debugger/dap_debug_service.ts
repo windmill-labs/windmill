@@ -1262,6 +1262,32 @@ if (config.debug) {
 	logger.info('Debug logging: enabled')
 }
 
+// Debug sessions run user code in this container. While TRUSTED_PROXIES is unset the server
+// trusts private addresses as proxies, except those registered here, so a session cannot name
+// its own client address. The server lets a registration lapse after 3 minutes unrefreshed.
+let nonProxyRegistration: ReturnType<typeof setInterval> | undefined
+async function registerNonProxy(): Promise<void> {
+	if (!WINDMILL_BASE_URL) return
+	const url = `${WINDMILL_BASE_URL.replace(/\/$/, '')}/api/client_ip/non_proxy`
+	try {
+		const res = await fetch(url, { method: 'POST' })
+		if (res.status === 404 || res.status === 405) {
+			clearInterval(nonProxyRegistration)
+			return
+		}
+		if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
+		const body = (await res.json()) as { registered: boolean; reason?: string }
+		if (!body.registered) {
+			logger.info(`This container's address needs no registration: ${body.reason}`)
+			clearInterval(nonProxyRegistration)
+		}
+	} catch (e) {
+		logger.warn(`Could not register this container's address with the server: ${e}`)
+	}
+}
+nonProxyRegistration = setInterval(registerNonProxy, 60_000)
+void registerNonProxy()
+
 const server = Bun.serve({
 	hostname: config.host,
 	port: config.port,

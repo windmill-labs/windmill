@@ -15,8 +15,13 @@
 //!   (`request_origin.rs`).
 //!
 //! An explicit `TRUSTED_PROXIES` sets both views.
+//!
+//! While a view trusts private ranges by default, it never trusts the addresses Windmill's own
+//! workers and debugger register (`client_ip_non_proxy`): user code runs there, and a job must not
+//! name its own address. Another host on the private network still can, which is why the
+//! enforced view does not take the private ranges by default.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +31,8 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::{request::Parts, Extensions, HeaderMap, HeaderName};
 pub use ipnet::IpNet;
 use serde::Serialize;
+
+use crate::DB;
 
 const LOOPBACK: &[&str] = &["127.0.0.0/8", "::1/128"];
 const PRIVATE: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
@@ -58,6 +65,24 @@ const CLOUDFLARE: &[&str] = &[
 
 const HOST_REFRESH: Duration = Duration::from_secs(15);
 
+/// How often each server re-reads the registered addresses. A worker waits for two of these
+/// after registering a new address, so every server excludes it before its first job runs.
+const NON_PROXY_POLL: Duration = Duration::from_secs(2);
+/// A registration not refreshed for this long lapses, and a process removes its own on a clean
+/// shutdown: a dead pod's address may next belong to an ingress pod.
+const NON_PROXY_TTL_SECS: i64 = 90;
+const NON_PROXY_REFRESH: Duration = Duration::from_secs(30);
+/// Bounds what an unauthenticated registration can add, for a host with many addresses.
+const MAX_NON_PROXIES: usize = 4096;
+
+/// Addresses registered by workers and debuggers, as last read from the database.
+static NON_PROXIES: LazyLock<ArcSwap<HashSet<IpAddr>>> =
+    LazyLock::new(|| ArcSwap::from_pointee(HashSet::new()));
+/// Peers whose forwarding headers this process has believed. None of them may register: a
+/// request smuggled through a proxy without its forwarding header would otherwise demote it.
+static BELIEVED_PROXIES: LazyLock<ArcSwap<HashSet<IpAddr>>> =
+    LazyLock::new(|| ArcSwap::from_pointee(HashSet::new()));
+
 pub struct ClientIpConfig {
     trusted: Vec<IpNet>,
     /// Hostnames in `TRUSTED_PROXIES` (a compose service such as `caddy`), re-resolved every
@@ -67,17 +92,31 @@ pub struct ClientIpConfig {
     resolved: ArcSwap<Vec<(String, Vec<IpAddr>)>>,
     header: Option<HeaderName>,
     cloudflare: bool,
+    /// Only a default list excludes registered addresses: an explicit one is the admin's own.
+    exclude_non_proxies: bool,
 }
 
 static CLOUDFLARE_NETS: LazyLock<Vec<IpNet>> = LazyLock::new(|| nets(CLOUDFLARE).collect());
 
 impl ClientIpConfig {
-    fn new(trusted_proxies: &str, cloudflare: bool, header: Option<HeaderName>) -> Self {
+    fn new(
+        trusted_proxies: &str,
+        cloudflare: bool,
+        header: Option<HeaderName>,
+        exclude_non_proxies: bool,
+    ) -> Self {
         let (mut trusted, hosts) = parse_trusted_proxies(trusted_proxies);
         if cloudflare {
             trusted.extend(nets(CLOUDFLARE));
         }
-        Self { trusted, hosts, resolved: ArcSwap::from_pointee(vec![]), header, cloudflare }
+        Self {
+            trusted,
+            hosts,
+            resolved: ArcSwap::from_pointee(vec![]),
+            header,
+            cloudflare,
+            exclude_non_proxies,
+        }
     }
 
     /// The client behind a Cloudflare edge is the one `CF-Connecting-IP` names, which Cloudflare
@@ -95,9 +134,17 @@ impl ClientIpConfig {
         })
     }
 
-    fn is_trusted(&self, ip: IpAddr) -> bool {
+    fn is_listed(&self, ip: IpAddr) -> bool {
         self.trusted.iter().any(|n| n.contains(&ip))
             || (!self.hosts.is_empty() && self.resolved.load().iter().any(|(_, a)| a.contains(&ip)))
+    }
+
+    fn is_non_proxy(&self, ip: IpAddr) -> bool {
+        self.exclude_non_proxies && NON_PROXIES.load().contains(&ip)
+    }
+
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.is_listed(ip) && !self.is_non_proxy(ip)
     }
 }
 
@@ -124,9 +171,10 @@ impl ClientIpSettings {
         // Cloudflare never reaches the enforced view: a Worker sending to an origin outside a
         // Cloudflare zone comes from the same ranges and may set CF-Connecting-IP itself, so only
         // the origin's own proof of the zone (e.g. authenticated origin pulls) could vouch for it.
-        let enforced = ClientIpConfig::new(&enforced_list, false, header.clone());
+        let default = trusted_proxies.is_none();
+        let enforced = ClientIpConfig::new(&enforced_list, false, header.clone(), default);
         let attributed = (cloudflare || attributed_list != enforced_list)
-            .then(|| ClientIpConfig::new(&attributed_list, cloudflare, header));
+            .then(|| ClientIpConfig::new(&attributed_list, cloudflare, header, default));
         Self {
             enforced,
             attributed,
@@ -241,9 +289,29 @@ async fn resolve_hosts(cfg: &ClientIpConfig) {
     cfg.resolved.store(Arc::new(resolved));
 }
 
-/// Logs what the server trusts and, for hostnames in `TRUSTED_PROXIES`, resolves them before
-/// the server accepts requests, then keeps them resolved until `killpill`.
-pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
+async fn load_non_proxies(db: &DB) {
+    let rows: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT ip FROM client_ip_non_proxy WHERE seen_at > now() - make_interval(secs => $1)",
+    )
+    .bind(NON_PROXY_TTL_SECS as f64)
+    .fetch_all(db)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let set: HashSet<IpAddr> = rows.iter().filter_map(|r| r.parse().ok()).collect();
+            if **NON_PROXIES.load() != set {
+                NON_PROXIES.store(Arc::new(set));
+            }
+        }
+        // Keep the last set: dropping it would trust every worker until the database answers.
+        Err(e) => tracing::warn!("Could not read the registered worker addresses: {e:#}"),
+    }
+}
+
+/// Logs what the server trusts, resolves the hostnames in `TRUSTED_PROXIES` and reads the
+/// registered worker addresses before the server accepts requests, then keeps both current until
+/// `killpill`.
+pub async fn init(db: DB, mut killpill: tokio::sync::broadcast::Receiver<()>) {
     if LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         tracing::info!("Client IP: this process serves only its own jobs, no caller is a proxy");
         return;
@@ -281,24 +349,254 @@ pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
         .flatten()
         .filter(|c| !c.hosts.is_empty())
         .collect();
-    if configs.is_empty() {
+    let exclude = s.enforced.exclude_non_proxies;
+    if configs.is_empty() && !exclude {
         return;
     }
     for c in &configs {
         resolve_hosts(c).await;
     }
+    if exclude {
+        load_non_proxies(&db).await;
+    }
     tokio::spawn(async move {
+        let mut last_hosts = Instant::now();
+        let mut last_purge = Instant::now();
         loop {
             tokio::select! {
                 _ = killpill.recv() => return,
-                _ = tokio::time::sleep(HOST_REFRESH) => {
-                    for c in &configs {
-                        resolve_hosts(c).await;
-                    }
+                _ = tokio::time::sleep(NON_PROXY_POLL) => {}
+            }
+            if !configs.is_empty() && last_hosts.elapsed() >= HOST_REFRESH {
+                for c in &configs {
+                    resolve_hosts(c).await;
+                }
+                last_hosts = Instant::now();
+            }
+            if exclude {
+                load_non_proxies(&db).await;
+                if last_purge.elapsed() >= Duration::from_secs(3600) {
+                    let _ = sqlx::query(
+                        "DELETE FROM client_ip_non_proxy WHERE seen_at < now() - interval '1 day'",
+                    )
+                    .execute(&db)
+                    .await;
+                    last_purge = Instant::now();
                 }
             }
         }
     });
+}
+
+#[derive(Serialize)]
+pub struct NonProxyRegistration {
+    pub registered: bool,
+    /// How long every server has excluded the address, when `registered`.
+    pub known_for_secs: Option<f64>,
+    pub reason: Option<String>,
+}
+
+/// Refreshes `ip`'s registration and returns how long it has been registered without a lapse,
+/// which is how long every server has excluded it, give or take one poll.
+async fn upsert_non_proxy(db: &DB, ip: IpAddr) -> Result<f64, sqlx::Error> {
+    let known_for: f64 = sqlx::query_scalar(
+        "INSERT INTO client_ip_non_proxy (ip, seen_at, registered_at) VALUES ($1, now(), now())
+         ON CONFLICT (ip) DO UPDATE SET seen_at = now(), registered_at = CASE
+             WHEN client_ip_non_proxy.seen_at < now() - make_interval(secs => $2) THEN now()
+             ELSE client_ip_non_proxy.registered_at END
+         RETURNING EXTRACT(EPOCH FROM now() - registered_at)::float8",
+    )
+    .bind(ip.to_string())
+    .bind(NON_PROXY_TTL_SECS as f64)
+    .fetch_one(db)
+    .await?;
+    if !NON_PROXIES.load().contains(&ip) {
+        let mut set = (**NON_PROXIES.load()).clone();
+        set.insert(ip);
+        NON_PROXIES.store(Arc::new(set));
+    }
+    Ok(known_for)
+}
+
+/// Debounces refreshes so a host calling in a loop costs no more than one write per address.
+static RECENT_REGISTRATIONS: LazyLock<Mutex<HashMap<IpAddr, (Instant, f64)>>> =
+    LazyLock::new(Default::default);
+
+/// Records the caller's own peer address as one forwarding headers are never believed from, for
+/// a process that runs user code but has no database of its own (the debugger). A caller can
+/// only name itself. A request carrying a forwarding header is refused, and so is a peer whose
+/// forwarding headers were believed: through a proxy, the peer is the proxy.
+pub async fn register_non_proxy(
+    db: &DB,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> crate::error::Result<NonProxyRegistration> {
+    let skip = |reason: &str| {
+        Ok(NonProxyRegistration {
+            registered: false,
+            known_for_secs: None,
+            reason: Some(reason.to_string()),
+        })
+    };
+    let s = &*CLIENT_IP_SETTINGS;
+    let c = s.attributed();
+    let Some(peer) = peer_of(extensions).map(canonical) else {
+        return skip("no peer address");
+    };
+    let refuse = |msg: &str| Err(crate::error::Error::BadRequest(msg.to_string()));
+    if headers.contains_key("x-forwarded-for")
+        || headers.contains_key("forwarded")
+        || c.header.as_ref().is_some_and(|h| headers.contains_key(h))
+    {
+        return refuse("a request that came through a proxy cannot register its peer");
+    }
+    if BELIEVED_PROXIES.load().contains(&peer) {
+        return refuse("this address forwards requests as a trusted proxy");
+    }
+    if !c.exclude_non_proxies {
+        return skip("TRUSTED_PROXIES is set");
+    }
+    if peer.is_loopback() {
+        return skip("loopback stays trusted, as the address of a proxy on the server's host");
+    }
+    if !c.is_listed(peer) {
+        return skip("this address is never trusted as a proxy");
+    }
+    if !NON_PROXIES.load().contains(&peer) && NON_PROXIES.load().len() >= MAX_NON_PROXIES {
+        return refuse("too many registered addresses");
+    }
+    {
+        let recent = RECENT_REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, known_for)) = recent.get(&peer) {
+            if at.elapsed() < Duration::from_secs(10) {
+                return Ok(NonProxyRegistration {
+                    registered: true,
+                    known_for_secs: Some(known_for + at.elapsed().as_secs_f64()),
+                    reason: None,
+                });
+            }
+        }
+    }
+    let known_for = upsert_non_proxy(db, peer).await?;
+    {
+        let mut recent = RECENT_REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if recent.len() >= 1024 {
+            recent.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+        }
+        if recent.len() < 1024 {
+            recent.insert(peer, (Instant::now(), known_for));
+        }
+    }
+    Ok(NonProxyRegistration { registered: true, known_for_secs: Some(known_for), reason: None })
+}
+
+/// The addresses this host's traffic leaves from: the source address the kernel picks for each
+/// destination, found by connecting a UDP socket, which sends nothing.
+fn local_addresses(towards: &[SocketAddr]) -> Vec<IpAddr> {
+    let mut addrs: Vec<IpAddr> = towards
+        .iter()
+        .filter_map(|t| {
+            let bind: SocketAddr = if t.is_ipv4() {
+                "0.0.0.0:0".parse().ok()?
+            } else {
+                "[::]:0".parse().ok()?
+            };
+            let s = std::net::UdpSocket::bind(bind).ok()?;
+            s.connect(t).ok()?;
+            Some(canonical(s.local_addr().ok()?.ip()))
+        })
+        .filter(|a| !a.is_loopback() && !a.is_unspecified())
+        .collect();
+    addrs.sort();
+    addrs.dedup();
+    addrs
+}
+
+/// From a worker process, whose jobs share its network namespace: registers the addresses a
+/// job's requests to a server would come from, keeps them registered until `killpill`, then
+/// removes them. Returns once every server excludes them, or after `max_wait` if the database
+/// cannot be written. Registered whatever the servers' `TRUSTED_PROXIES`, which a worker cannot
+/// see: a server with an explicit list ignores them.
+pub async fn register_worker_addresses(
+    db: DB,
+    max_wait: Duration,
+    mut killpill: tokio::sync::broadcast::Receiver<()>,
+) {
+    let mut towards: Vec<SocketAddr> = vec![];
+    if let Some(host) = std::env::var("DATABASE_URL")
+        .ok()
+        .and_then(|u| url::Url::parse(&u).ok())
+        .and_then(|u| Some((u.host_str()?.to_string(), u.port().unwrap_or(5432))))
+    {
+        if let Ok(a) = tokio::net::lookup_host(host).await {
+            towards.extend(a);
+        }
+    }
+    // The default route, for a server the database host's route does not lead through.
+    towards.extend(
+        ["10.255.255.255:9", "[fd00::ffff]:9"]
+            .iter()
+            .filter_map(|a| a.parse::<SocketAddr>().ok()),
+    );
+    let addrs = local_addresses(&towards);
+    if addrs.is_empty() {
+        return;
+    }
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel::<Duration>();
+    tokio::spawn(async move {
+        let mut first_tx = Some(first_tx);
+        let mut logged_failure = false;
+        loop {
+            let mut known_for = f64::MAX;
+            let mut failed = None;
+            for a in &addrs {
+                match upsert_non_proxy(&db, *a).await {
+                    Ok(k) => known_for = known_for.min(k),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            match failed {
+                None => {
+                    logged_failure = false;
+                    if let Some(tx) = first_tx.take() {
+                        tracing::info!(
+                            "Registered this worker's addresses {addrs:?}: forwarding headers \
+                             from them are never believed"
+                        );
+                        let settle = (2 * NON_PROXY_POLL).as_secs_f64() - known_for;
+                        let _ = tx.send(Duration::from_secs_f64(settle.max(0.0)));
+                    }
+                }
+                Some(e) if !logged_failure => {
+                    tracing::warn!("Could not register this worker's addresses {addrs:?}: {e:#}");
+                    logged_failure = true;
+                }
+                Some(_) => {}
+            }
+            let retry = if first_tx.is_some() {
+                Duration::from_secs(2)
+            } else {
+                NON_PROXY_REFRESH
+            };
+            tokio::select! {
+                _ = killpill.recv() => {
+                    let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+                    let _ = sqlx::query("DELETE FROM client_ip_non_proxy WHERE ip = ANY($1)")
+                        .bind(&addrs)
+                        .execute(&db)
+                        .await;
+                    return;
+                }
+                _ = tokio::time::sleep(retry) => {}
+            }
+        }
+    });
+    match tokio::time::timeout(max_wait, first_rx).await {
+        Ok(Ok(settle)) => tokio::time::sleep(settle).await,
+        _ => tracing::warn!(
+            "Starting without this worker's addresses registered; retrying in the background"
+        ),
+    }
 }
 
 /// The client address of a request as token IP allowlists see it: `None` when the server was not
@@ -480,10 +778,22 @@ pub fn note_forwarder(peer: IpAddr, headers: &HeaderMap) {
         Some(h) => headers.contains_key(h),
         None => headers.contains_key("x-forwarded-for"),
     };
-    if !forwarded || s.enforced.is_trusted(peer) {
+    if !forwarded {
         return;
     }
-    let untrusted = !s.attributed().is_trusted(peer);
+    let attributed = s.attributed();
+    if attributed.is_trusted(peer) && !BELIEVED_PROXIES.load().contains(&peer) {
+        let mut set = (**BELIEVED_PROXIES.load()).clone();
+        if set.len() < 256 {
+            set.insert(peer);
+            BELIEVED_PROXIES.store(Arc::new(set));
+        }
+    }
+    if s.enforced.is_trusted(peer) {
+        return;
+    }
+    let untrusted = !attributed.is_trusted(peer);
+    let non_proxy = attributed.is_non_proxy(peer);
     // Every request through a default-trusted ingress lands here: one that finds the map busy
     // skips its bookkeeping rather than wait.
     let mut f = match FORWARDERS.try_lock() {
@@ -509,7 +819,8 @@ pub fn note_forwarder(peer: IpAddr, headers: &HeaderMap) {
     });
     entry.last_seen = chrono::Utc::now();
     entry.requests += 1;
-    if !untrusted || entry.last_warned.is_some_and(|w| now - w < WARN_EVERY) {
+    // A registered worker's job may send such headers: ignoring them is the point.
+    if !untrusted || non_proxy || entry.last_warned.is_some_and(|w| now - w < WARN_EVERY) {
         return;
     }
     entry.last_warned = Some(now);
@@ -545,6 +856,8 @@ pub struct ForwarderSeen {
     /// The audit entries and login rate limit believe its forwarding headers; token IP
     /// allowlists do not.
     pub attributed_only: bool,
+    /// A registered worker or debugger address, whose forwarding headers a job may have written.
+    pub non_proxy: bool,
     pub last_seen: chrono::DateTime<chrono::Utc>,
     pub requests: u64,
 }
@@ -560,6 +873,8 @@ pub struct ClientIpDiagnostics {
     pub client_ip_header: Option<String>,
     pub enforced: TrustView,
     pub attributed: Option<TrustView>,
+    /// The registered worker and debugger addresses, while `TRUSTED_PROXIES` is unset.
+    pub non_proxies: Option<Vec<String>>,
     /// On this server process only, most recent first.
     pub forwarders: Vec<ForwarderSeen>,
 }
@@ -602,6 +917,7 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
             .map(|(p, v)| ForwarderSeen {
                 peer: p.to_string(),
                 attributed_only: s.attributed().is_trusted(*p),
+                non_proxy: s.attributed().is_non_proxy(*p),
                 last_seen: v.last_seen,
                 requests: v.requests,
             })
@@ -620,6 +936,11 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
             .attributed
             .as_ref()
             .map(|a| trust_view(a, a.cloudflare)),
+        non_proxies: s.enforced.exclude_non_proxies.then(|| {
+            let mut n: Vec<String> = NON_PROXIES.load().iter().map(|a| a.to_string()).collect();
+            n.sort();
+            n
+        }),
         forwarders,
     }
 }
@@ -642,7 +963,7 @@ mod tests {
     }
 
     fn cfg(trusted: &str, header: Option<&'static str>) -> ClientIpConfig {
-        ClientIpConfig::new(trusted, false, header.map(HeaderName::from_static))
+        ClientIpConfig::new(trusted, false, header.map(HeaderName::from_static), false)
     }
 
     /// `TRUSTED_PROXIES` unset on a self-hosted instance.
