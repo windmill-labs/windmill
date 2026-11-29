@@ -268,7 +268,9 @@ export async function createFrameworkPlugins(
 
 /**
  * Ensures node_modules exists in the specified directory
- * Runs npm install if node_modules is missing
+ * Runs npm install if node_modules is missing, without lifecycle scripts: the
+ * app's package.json may come from a sync pull of someone else's app. An app
+ * whose dependencies need their scripts can run `npm install` itself first.
  * @param appDir Directory to check for node_modules (defaults to entry point directory)
  */
 export async function ensureNodeModules(appDir?: string): Promise<void> {
@@ -276,9 +278,13 @@ export async function ensureNodeModules(appDir?: string): Promise<void> {
   const nodeModulesPath = path.join(targetDir, "node_modules");
 
   if (!fs.existsSync(nodeModulesPath)) {
-    log.info(colors.yellow("📦 node_modules not found, running npm install..."));
+    log.info(
+      colors.yellow(
+        "📦 node_modules not found, running npm install --ignore-scripts..."
+      )
+    );
     const code = await new Promise<number>((resolve, reject) => {
-      const npmInstall = spawn("npm", ["install"], {
+      const npmInstall = spawn("npm", ["install", "--ignore-scripts"], {
         cwd: targetDir,
         stdio: "inherit",
         shell: true,
