@@ -38,7 +38,7 @@ use windmill_common::hub_resource_types::{self, SyncSource};
 use windmill_common::utils::HTTP_CLIENT_PERMISSIVE as HTTP_CLIENT;
 use windmill_common::DB;
 use windmill_common::{
-    client_ip::ClientIp, global_settings::INSTANCE_IP_ALLOWLIST_SETTING, instance_ip_allowlist,
+    client_ip::RequestPeer, global_settings::INSTANCE_IP_ALLOWLIST_SETTING, instance_ip_allowlist,
 };
 
 use ee_oss::validate_license_key;
@@ -865,15 +865,19 @@ async fn workspace_fairness_settings_allowed() -> bool {
 pub async fn set_global_setting(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
-    ClientIp(client_ip): ClientIp,
+    request: RequestPeer,
     Path(key): Path<String>,
     Json(value): Json<Value>,
 ) -> error::Result<()> {
     require_super_admin(&db, &authed).await?;
     let value = value.value.unwrap_or(serde_json::Value::Null);
-    if key == INSTANCE_IP_ALLOWLIST_SETTING {
-        instance_ip_allowlist::check_write(Some(&value), client_ip)
-            .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
+    if instance_ip_allowlist::concerns(&key) {
+        // Validate the value itself first, so its own error is the one reported.
+        run_setting_pre_write_hook(&db, &key, &value).await?;
+        let cleared = value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty());
+        let written =
+            std::collections::HashMap::from([(key.as_str(), (!cleared).then(|| value.clone()))]);
+        instance_ip_allowlist::check_settings_write(&db, &written, Some(&request)).await?;
     }
     set_global_setting_internal(&db, key.clone(), value.clone()).await?;
     if key == INSTANCE_IP_ALLOWLIST_SETTING {
@@ -1439,7 +1443,7 @@ async fn get_instance_config_yaml(
 async fn set_instance_config(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
-    ClientIp(client_ip): ClientIp,
+    request: RequestPeer,
     Json(desired): Json<InstanceConfig>,
 ) -> error::Result<()> {
     require_super_admin(&db, &authed).await?;
@@ -1484,14 +1488,17 @@ async fn set_instance_config(
         }
 
         for (key, value) in &settings_diff.upserts {
-            if key.as_str() == INSTANCE_IP_ALLOWLIST_SETTING {
-                instance_ip_allowlist::check_write(Some(value), client_ip)
-                    .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
-            }
             if key != EXTERNAL_INSTANCE_PG_SETTING {
                 run_setting_pre_write_hook(&db, key, value).await?;
             }
         }
+        let written: std::collections::HashMap<&str, Option<serde_json::Value>> = settings_diff
+            .upserts
+            .iter()
+            .map(|(k, v)| (k.as_str(), Some(v.clone())))
+            .chain(settings_diff.deletes.iter().map(|k| (k.as_str(), None)))
+            .collect();
+        instance_ip_allowlist::check_settings_write(&db, &written, Some(&request)).await?;
         let allowlist_written = settings_diff
             .upserts
             .iter()

@@ -333,7 +333,6 @@ async fn enforce_instance_ip_allowlist(
 ) -> axum::response::Response {
     if let Some(ip) = windmill_common::instance_ip_allowlist::refused(
         req.uri().path(),
-        req.uri().query(),
         req.extensions(),
         req.headers(),
     )

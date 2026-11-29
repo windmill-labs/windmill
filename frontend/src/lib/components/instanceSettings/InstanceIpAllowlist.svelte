@@ -6,13 +6,15 @@
 	import Toggle from '../Toggle.svelte'
 	import Label from '../Label.svelte'
 	import { Plus } from 'lucide-svelte'
+	import { instanceSettingsSaved } from '../instanceSettings'
 
 	interface Props {
 		values: Writable<Record<string, any>>
-		disabled?: boolean
+		/** Without a valid license a stored list stays enforced, and may only be turned off. */
+		licensed: boolean
 	}
 
-	let { values, disabled = false }: Props = $props()
+	let { values, licensed }: Props = $props()
 
 	const KEY = 'instance_ip_allowlist'
 
@@ -21,14 +23,14 @@
 			key: 'webhooks',
 			label: 'Webhooks',
 			description:
-				'Runs of a script or flow by path or hash called with a token (jobs/run, run_wait_result, run_and_stream), their results, resume and cancel links of approval steps, and webhook captures.'
+				'Runs of a script or flow by path or hash called with a token (jobs/run, run_wait_result, run_and_stream), native trigger deliveries included, their results, resume and cancel links of approval steps, and webhook captures.'
 		},
 		{ key: 'http_routes', label: 'HTTP routes', description: 'Every route under /api/r/.' },
 		{
 			key: 'native_triggers',
-			label: 'Native triggers and chat callbacks',
+			label: 'Push and chat callbacks',
 			description:
-				'Native trigger deliveries, GitHub and GitLab webhooks, GCP Pub/Sub and Azure Event Grid pushes, Slack and Teams callbacks.'
+				'GitHub and GitLab webhooks, GCP Pub/Sub and Azure Event Grid pushes, Slack and Teams callbacks. Native trigger deliveries are webhooks.'
 		},
 		{
 			key: 'public_apps',
@@ -45,21 +47,27 @@
 			key: 'agent_workers',
 			label: 'Agent workers',
 			description:
-				'The agent worker protocol. Their jobs reach the API with their job token, which always passes.'
+				'The agent worker protocol, not the route that creates agent tokens. Their jobs reach the API with their job token, which always passes.'
 		}
 	] as const
 
 	type Form = { enabled: boolean; allowed: string; exempt: string[]; prefixes: string }
 
 	const diagnostics = resource(
-		() => null,
+		() => $instanceSettingsSaved,
 		(): Promise<ClientIpDiagnostics> => SettingService.getClientIpDiagnostics()
 	)
 	let status = $derived(diagnostics.current)
 	let ownIp = $derived(status?.enforced_client_ip ?? undefined)
+	// Mirrors the server's rule: proxies named, and not the whole private range.
+	const PRIVATE_RANGES = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7']
 	let trustExplicit = $derived(
-		status ? status.trusted_proxies_set || status.client_ip_header != undefined : true
+		status
+			? status.trusted_proxies_set &&
+					!PRIVATE_RANGES.every((n) => status.enforced.networks.includes(n))
+			: true
 	)
+	let disabled = $derived(!licensed)
 
 	function lines(s: string): string[] {
 		return s
@@ -116,11 +124,10 @@
 
 <div class="flex flex-col gap-4 p-4 rounded-md border">
 	{#if !trustExplicit}
-		<Alert type="warning" title="Save the trusted proxies first">
-			An allowlist cannot be enabled while no trusted proxy is named: every private address is then
-			trusted as a proxy, so any host on that network, a Windmill job included, could claim an
-			allowlisted address. Set Trusted proxies (or Client IP header) above and save before enabling
-			it.
+		<Alert type="warning" title="Name your trusted proxies first">
+			The allowlist needs your reverse proxies named in Trusted proxies above, and saved, rather than
+			the whole private range: while every private address is trusted as a proxy, any host on that
+			network, a Windmill job included, could claim an allowlisted address.
 		</Alert>
 	{/if}
 	{#if status?.attributed?.cloudflare}
@@ -133,7 +140,7 @@
 
 	<Toggle
 		bind:checked={form.enabled}
-		disabled={disabled || (!trustExplicit && !form.enabled)}
+		disabled={!form.enabled && (disabled || !trustExplicit)}
 		options={{
 			right: 'Only accept API requests from the addresses below',
 			rightTooltip:

@@ -687,15 +687,69 @@ pub fn serves_local_jobs_only() -> bool {
     LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether `ip` is one of the proxies the enforced view trusts.
-pub fn is_trusted_proxy(ip: IpAddr) -> bool {
-    current().enforced.is_trusted(canonical(ip))
+/// The trust the given stored values would put in force, environment overrides included and
+/// its hostnames resolved, so a write can be checked against what it would change.
+pub async fn settings_with(
+    trusted_proxies: Option<&serde_json::Value>,
+    trust_cloudflare: Option<&serde_json::Value>,
+    client_ip_header: Option<&serde_json::Value>,
+) -> Arc<ClientIpSettings> {
+    let s = ClientIpSettings::from_env_and_stored(&Stored::from_values(
+        trusted_proxies,
+        trust_cloudflare,
+        client_ip_header,
+    ));
+    resolve_all_hosts(&s).await;
+    Arc::new(s)
 }
 
-/// Whether the trusted proxies were named rather than left to the private-range default.
-pub fn trust_is_explicit() -> bool {
-    let s = current();
-    s.trusted_proxies_set || s.enforced.header.is_some()
+impl ClientIpSettings {
+    pub fn enforced_client_ip(&self, peer: &RequestPeer) -> Option<IpAddr> {
+        peer.peer
+            .map(|p| resolve_client_ip(p, &peer.headers, &self.enforced))
+    }
+
+    /// Proxies were named, and not the whole private range: with every private address trusted,
+    /// any host on that network can name its own client address.
+    pub fn trust_is_explicit(&self) -> bool {
+        self.trusted_proxies_set
+            && !nets(PRIVATE).all(|p| self.enforced.trusted.iter().any(|t| t.contains(&p)))
+    }
+
+    /// Whether `peer` sends this request on its own behalf: it is loopback or a trusted proxy and
+    /// carries no forwarding header this trust would read. A relayed request is never that, even
+    /// when its forwarding header cannot be read and its client address falls back to the peer.
+    pub fn is_own_request(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
+        let forwards = match &self.enforced.header {
+            Some(h) => headers.contains_key(h),
+            None => headers.contains_key("x-forwarded-for"),
+        };
+        let peer = canonical(peer);
+        !forwards && (peer.is_loopback() || self.enforced.is_trusted(peer))
+    }
+}
+
+/// A request's TCP peer and headers, for checks that resolve its client address under a trust
+/// other than the one in force.
+pub struct RequestPeer {
+    pub peer: Option<IpAddr>,
+    pub headers: HeaderMap,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestPeer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(RequestPeer {
+            peer: peer_of(&parts.extensions).map(canonical),
+            headers: parts.headers.clone(),
+        })
+    }
+}
+
+/// The TCP peer of a request, `None` without connect info.
+pub fn peer(extensions: &Extensions) -> Option<IpAddr> {
+    peer_of(extensions).map(canonical)
 }
 
 pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig) -> IpAddr {

@@ -1736,15 +1736,19 @@ pub async fn sync_global_settings_declarative(
     crate::global_settings::parse_mcp_external_idp(desired.get(idp_key))
         .map_err(|e| anyhow::anyhow!("{idp_key}: {e}"))?;
 
-    // No request here to check the lockout against: a list written from config is the
-    // operator's to keep reachable.
-    let allowlist_key = crate::global_settings::INSTANCE_IP_ALLOWLIST_SETTING;
-    if current.get(allowlist_key) != desired.get(allowlist_key) {
-        crate::instance_ip_allowlist::check_enable(desired.get(allowlist_key))
-            .map_err(|e| anyhow::anyhow!("{allowlist_key}: {e}"))?;
-    }
-
     let mut diff = diff_global_settings(current, desired, ApplyMode::Replace);
+    // No request here to check a lockout against: a list written from config is the
+    // operator's to keep reachable.
+    let ip_allowlist_written: std::collections::HashMap<&str, Option<serde_json::Value>> = diff
+        .upserts
+        .iter()
+        .map(|(k, v)| (k.as_str(), Some(v.clone())))
+        .chain(diff.deletes.iter().map(|k| (k.as_str(), None)))
+        .filter(|(k, _)| crate::instance_ip_allowlist::concerns(k))
+        .collect();
+    crate::instance_ip_allowlist::check_settings_write(db, &ip_allowlist_written, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let roles_key = crate::global_settings::WORKSPACE_ROLES_SETTING;
     let roles_written = diff.upserts.iter().any(|(k, _)| k == roles_key)
         || diff.deletes.iter().any(|k| k == roles_key);

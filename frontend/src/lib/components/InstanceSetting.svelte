@@ -650,7 +650,7 @@
 				{:else if setting.fieldType == 'mcp_external_idp'}
 					<McpExternalIdp {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'instance_ip_allowlist'}
-					<InstanceIpAllowlist {values} disabled={!$enterpriseLicense} />
+					<InstanceIpAllowlist {values} licensed={!!$enterpriseLicense} />
 				{:else if setting.fieldType == 'critical_error_channels'}
 					<CriticalAlertChannels {values} {openSmtpSettings} {oauths} />
 				{:else if setting.fieldType == 'otel'}
