@@ -106,7 +106,6 @@ pub struct ClientIpSettings {
     /// `None` when it is the enforced view.
     attributed: Option<ClientIpConfig>,
     trusted_proxies_set: bool,
-    trust_cloudflare: bool,
 }
 
 impl ClientIpSettings {
@@ -116,28 +115,22 @@ impl ClientIpSettings {
         header: Option<HeaderName>,
         cloud_hosted: bool,
     ) -> Self {
-        let (enforced, attributed) = match trusted_proxies {
-            Some(v) => (ClientIpConfig::new(v, cloudflare, header), None),
-            None => {
-                let private = [LOOPBACK, PRIVATE].concat().join(",");
-                let enforced = if cloud_hosted {
-                    private.clone()
-                } else {
-                    LOOPBACK.join(",")
-                };
-                let attributed = (!cloud_hosted)
-                    .then(|| ClientIpConfig::new(&private, cloudflare, header.clone()));
-                (
-                    ClientIpConfig::new(&enforced, cloudflare, header),
-                    attributed,
-                )
-            }
+        let private = [LOOPBACK, PRIVATE].concat().join(",");
+        let (enforced_list, attributed_list) = match trusted_proxies {
+            Some(v) => (v.to_string(), v.to_string()),
+            None if cloud_hosted => (private.clone(), private),
+            None => (LOOPBACK.join(","), private),
         };
+        // Cloudflare never reaches the enforced view: a Worker sending to an origin outside a
+        // Cloudflare zone comes from the same ranges and may set CF-Connecting-IP itself, so only
+        // the origin's own proof of the zone (e.g. authenticated origin pulls) could vouch for it.
+        let enforced = ClientIpConfig::new(&enforced_list, false, header.clone());
+        let attributed = (cloudflare || attributed_list != enforced_list)
+            .then(|| ClientIpConfig::new(&attributed_list, cloudflare, header));
         Self {
             enforced,
             attributed,
             trusted_proxies_set: trusted_proxies.is_some(),
-            trust_cloudflare: cloudflare,
         }
     }
 
@@ -256,11 +249,11 @@ pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
         let mut parts: Vec<String> = c
             .trusted
             .iter()
-            .filter(|n| !s.trust_cloudflare || !nets(CLOUDFLARE).any(|cf| cf == **n))
+            .filter(|n| !c.cloudflare || !nets(CLOUDFLARE).any(|cf| cf == **n))
             .map(|n| n.to_string())
             .collect();
         parts.extend(c.hosts.iter().cloned());
-        if s.trust_cloudflare {
+        if c.cloudflare {
             parts.push("Cloudflare".to_string());
         }
         if parts.is_empty() {
@@ -609,11 +602,11 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
         enforced_client_ip: s_ip(&s.enforced),
         trusted_proxies_set: s.trusted_proxies_set,
         client_ip_header: s.enforced.header.as_ref().map(|h| h.to_string()),
-        enforced: trust_view(&s.enforced, s.trust_cloudflare),
+        enforced: trust_view(&s.enforced, s.enforced.cloudflare),
         attributed: s
             .attributed
             .as_ref()
-            .map(|a| trust_view(a, s.trust_cloudflare)),
+            .map(|a| trust_view(a, a.cloudflare)),
         forwarders,
     }
 }
@@ -715,34 +708,38 @@ mod tests {
             resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
             ip("162.158.1.1")
         );
+        for s in [unset(true), ClientIpSettings::new(Some("10.0.0.0/8"), true, None, false)] {
+            assert_eq!(
+                resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
+                ip("5.5.5.5")
+            );
+            // Cloudflare straight to the server.
+            assert_eq!(
+                resolve_client_ip(ip("162.158.1.1"), &h, s.attributed()),
+                ip("5.5.5.5")
+            );
+            // Any Worker can send from these ranges with a CF-Connecting-IP of its choosing: an
+            // allowlist sees the edge.
+            assert_eq!(
+                resolve_client_ip(ip("162.158.1.1"), &h, s.enforced()),
+                ip("162.158.1.1")
+            );
+        }
+        // A Worker's subrequest to a Cloudflare zone: it writes X-Forwarded-For, Cloudflare
+        // writes CF-Connecting-IP.
         let s = unset(true);
-        assert_eq!(
-            resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
-            ip("5.5.5.5")
-        );
-        // Cloudflare straight to the server.
-        assert_eq!(
-            resolve_client_ip(ip("162.158.1.1"), &h, s.enforced()),
-            ip("5.5.5.5")
-        );
-        let s = ClientIpSettings::new(Some("10.0.0.0/8"), true, None, false);
-        assert_eq!(
-            resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
-            ip("5.5.5.5")
-        );
-        // A Worker's subrequest: it writes X-Forwarded-For, Cloudflare writes CF-Connecting-IP.
         let h = headers(&[
             ("x-forwarded-for", b"5.5.5.5, 162.158.1.1"),
             ("cf-connecting-ip", b"2a06:98c0:3600::103"),
         ]);
         assert_eq!(
-            resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
+            resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
             ip("2a06:98c0:3600::103")
         );
         // Without it, the edge itself.
         let h = headers(&[("x-forwarded-for", b"5.5.5.5, 162.158.1.1")]);
         assert_eq!(
-            resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
+            resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
             ip("162.158.1.1")
         );
     }
