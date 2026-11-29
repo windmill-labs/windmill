@@ -339,9 +339,9 @@ Symbols, not line numbers, are cited: they drift less.
   trusted list, or Cloudflare reaching token allowlists. A startup warning, the Client IP settings
   page and the token dialog point to
   `TRUSTED_PROXIES`, and audit entries keep `peer_ip` (when it differs) and `forwarded_for` (the
-  raw header) so a named address is told apart. A registry of the addresses Windmill's own
-  workers run jobs from was tried and dropped (#12753): NAT, interfaces added later and
-  standalone mode kept leaving addresses out. An explicit `TRUSTED_PROXIES` replaces the default:
+  raw header) so a named address is told apart. Excluding the addresses Windmill's own workers
+  run jobs from cannot close it: NAT, interfaces added after startup and standalone mode leave
+  addresses no worker can know it is seen from. An explicit `TRUSTED_PROXIES` replaces the default:
   comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
   resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
   Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
@@ -359,8 +359,9 @@ Symbols, not line numbers, are cited: they drift less.
   ingresses pass a client's own through. A CDN in front of the load balancer (CloudFront on
   app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in `TRUSTED_PROXIES`, or its edge
   address is the client. A peer sending forwarding headers that are not believed is logged once
-  an hour and listed on the instance settings' Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main
-  API server carries the peer: a router called without connect info (tests, internal dispatch)
+  an hour (at most 20 such warnings an hour per process) and listed on the instance settings'
+  Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main API server
+  carries the peer: a router called without connect info (tests, internal dispatch)
   sees `None`, and per-IP decisions skip or refuse it. A process that is neither a server, an MCP
   server nor an indexer (a worker, whose API its own jobs call over loopback) believes no
   forwarding header (`serve_local_jobs_only`): through loopback's trust a job could otherwise name

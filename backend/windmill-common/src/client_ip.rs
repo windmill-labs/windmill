@@ -267,10 +267,15 @@ pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
             parts.join(", ")
         }
     };
-    tracing::info!(
-        "Client IP: trusting {} as proxies",
-        describe(s.attributed())
-    );
+    match &s.attributed {
+        None => tracing::info!("Client IP: trusting {} as proxies", describe(&s.enforced)),
+        Some(a) => tracing::info!(
+            "Client IP: trusting {} as proxies for audit entries and login rate limits, {} for \
+             token IP allowlists",
+            describe(a),
+            describe(&s.enforced)
+        ),
+    }
     if !s.trusted_proxies_set {
         tracing::warn!(
             "Client IP: TRUSTED_PROXIES is unset, so any host on the private network, a Windmill \
