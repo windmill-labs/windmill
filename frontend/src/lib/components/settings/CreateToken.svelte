@@ -398,8 +398,8 @@
 			bind:access={() => mcpAccess, setMcpAccess}
 		>
 			{#snippet afterAccess()}
-				{#if canCarryAdmin && !mcpSuperAdmin}
-					{@render adminToggle()}
+				{#if canCarryAdmin}
+					{@render adminToggle(mcpSuperAdmin)}
 				{/if}
 				{#if $superadmin}
 					<Toggle
@@ -458,16 +458,29 @@
 	</div>
 {/snippet}
 
-{#snippet adminToggle()}
-	<Toggle
-		bind:checked={carryAdmin}
-		options={{
-			right: 'Workspace admin rights',
-			rightTooltip:
-				'The token carries your admin rights in the workspaces it reaches, within its scopes. Off, it acts as a regular member there.'
-		}}
-		size="xs"
-	/>
+{#snippet adminToggle(inSuperadmin: boolean)}
+	{#if inSuperadmin}
+		<Toggle
+			checked
+			disabled
+			options={{
+				right: 'Workspace admin rights',
+				rightTooltip:
+					'Included in superadmin rights: the token is admin in every workspace it reaches.'
+			}}
+			size="xs"
+		/>
+	{:else}
+		<Toggle
+			bind:checked={carryAdmin}
+			options={{
+				right: 'Workspace admin rights',
+				rightTooltip:
+					'The token carries your admin rights in the workspaces it reaches, within its scopes. Off, it acts as a regular member there.'
+			}}
+			size="xs"
+		/>
+	{/if}
 {/snippet}
 
 {#snippet scopesBoundRights(scoped: boolean, mcp: boolean)}
@@ -675,8 +688,8 @@
 
 			{#if canCarryAdmin || $superadmin}
 				<div class="mt-4 flex flex-col gap-2">
-					{#if canCarryAdmin && !carrySuperAdmin}
-						{@render adminToggle()}
+					{#if canCarryAdmin}
+						{@render adminToggle(carrySuperAdmin)}
 					{/if}
 					{#if $superadmin}
 						<Toggle

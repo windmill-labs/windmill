@@ -24,6 +24,10 @@ const MAX_FOLDERS: usize = 50;
 const MAX_ASSETS: usize = 20;
 const MAX_WORKSPACES: i64 = 50;
 
+/// MCP scopes that serve the session toolset, which acts on the whole workspace. The others
+/// name runnables (`scripts`, `flows`, `favorites`), endpoints, hub scripts or workspaces.
+const MCP_SESSION_ACCESS: &[&str] = &["all", "session", "read_only", "read_run"];
+
 /// Workspace actions only an admin can take, by the scope that would let a token attempt them.
 const ADMIN_ONLY: &[(&str, &str)] = &[
     ("workspaces:write", "change workspace settings"),
@@ -140,8 +144,8 @@ fn scope_paths(scope: &str) -> Option<Option<Vec<String>>> {
         // The session toolsets act on the whole workspace.
         "mcp" => match parts.get(1).copied() {
             Some("scripts" | "flows") => 2,
-            Some("endpoints" | "hub") | None => return None,
-            Some(_) => return Some(None),
+            Some(access) if MCP_SESSION_ACCESS.contains(&access) => return Some(None),
+            _ => return None,
         },
         "jobs" if parts.get(1) == Some(&"run") => 3,
         _ => {
@@ -194,9 +198,8 @@ fn reaches_item(scopes: Option<&[String]>, domain: &str, path: &str) -> bool {
         // The domain the scope names items of, and where its path patterns start.
         let (scope_domain, from) = match parts.as_slice() {
             ["*"] => return true,
-            ["mcp", "endpoints" | "hub", ..] => return false,
             ["mcp", kind @ ("scripts" | "flows"), ..] => (*kind, 2),
-            ["mcp", ..] => return true,
+            ["mcp", access, ..] => return MCP_SESSION_ACCESS.contains(access),
             ["jobs", "run", kind @ ("scripts" | "flows"), ..] => (*kind, 3),
             [d, _, ..] => (*d, 2),
             _ => return false,
@@ -224,7 +227,7 @@ fn may_write(scopes: Option<&[String]>, read_only: bool) -> bool {
                 let mut parts = s.split(':');
                 match (parts.next(), parts.next()) {
                     (Some("*"), _) => true,
-                    (Some("mcp"), Some(access)) => !matches!(access, "read_only" | "read_run"),
+                    (Some("mcp"), Some(access)) => matches!(access, "all" | "session"),
                     (_, Some(action)) => action == "write",
                     _ => false,
                 }
@@ -254,6 +257,31 @@ fn admin_only_actions(scopes: Option<&[String]>, read_only: bool) -> Vec<String>
         .collect()
 }
 
+/// `mcp:favorites` stands for the caller's favorite scripts and flows in that workspace.
+async fn expand_favorites(
+    db: &DB,
+    w_id: &str,
+    username: &str,
+    scopes: Option<&[String]>,
+) -> Result<Option<Vec<String>>> {
+    let Some(scopes) = scopes else {
+        return Ok(None);
+    };
+    let mut out: Vec<String> = scopes.iter().filter(|s| *s != "mcp:favorites").cloned().collect();
+    if out.len() < scopes.len() {
+        let favorites = sqlx::query!(
+            r#"SELECT favorite_kind::text AS "kind!", path FROM favorite
+               WHERE usr = $1 AND workspace_id = $2 AND favorite_kind IN ('script', 'flow')"#,
+            username,
+            w_id
+        )
+        .fetch_all(db)
+        .await?;
+        out.extend(favorites.into_iter().map(|f| format!("mcp:{}s:{}", f.kind, f.path)));
+    }
+    Ok(Some(out))
+}
+
 async fn workspace_reliance(
     db: &DB,
     w_id: &str,
@@ -261,7 +289,8 @@ async fn workspace_reliance(
     email: &str,
     req: &AdminRelianceRequest,
 ) -> Result<WorkspaceAdminReliance> {
-    let scopes = req.scopes.as_deref();
+    let expanded = expand_favorites(db, w_id, username, req.scopes.as_deref()).await?;
+    let scopes = expanded.as_deref();
     let reach = PathReach::of(scopes);
     let groups = get_groups_for_user(w_id, username, email, db).await?;
     let memberships = get_folders_for_user(w_id, username, &groups, db).await?;
@@ -558,6 +587,7 @@ mod tests {
             Some(PathReach::All)
         );
         assert_eq!(PathReach::of(Some(&s(&["mcp:all"]))), Some(PathReach::All));
+        assert_eq!(PathReach::of(Some(&s(&["mcp:workspaces:a,b"]))), None);
         let r =
             PathReach::of(Some(&s(&["scripts:read:f/etl/*", "jobs:run:flows:u/me/x"]))).unwrap();
         assert!(r.covers_prefix("f/etl/"));
@@ -625,5 +655,6 @@ mod tests {
         assert!(may_write(Some(&s(&["scripts:write:f/x/*"])), false));
         assert!(may_write(Some(&s(&["mcp:all"])), false));
         assert!(!may_write(Some(&s(&["mcp:read_run"])), false));
+        assert!(!may_write(Some(&s(&["mcp:scripts:f/x/y"])), false));
     }
 }

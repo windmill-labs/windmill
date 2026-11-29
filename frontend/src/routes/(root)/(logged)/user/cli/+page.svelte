@@ -158,9 +158,20 @@
 			</p>
 		</div>
 	{/if}
-	{#if (isAdminSomewhere && !carrySuperAdmin) || $superadmin}
+	{#if isAdminSomewhere}
 		<div class="flex flex-col gap-2 pt-4">
-			{#if isAdminSomewhere && !carrySuperAdmin}
+			{#if carrySuperAdmin}
+				<Toggle
+					checked
+					disabled
+					options={{
+						right: 'Workspace admin rights',
+						rightTooltip:
+							'Included in superadmin rights: the CLI is admin in every workspace it reaches.'
+					}}
+					size="xs"
+				/>
+			{:else}
 				<Toggle
 					bind:checked={carryAdmin}
 					options={{
