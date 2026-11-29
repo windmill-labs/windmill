@@ -39,7 +39,8 @@ record describes.
 - **Client IP default proxy trust** (`backend/windmill-common/src/client_ip.rs`,
   `docs/auth-surface.md` → "The client IP"): with `TRUSTED_PROXIES` unset, the private ranges are
   trusted as proxies, token IP allowlists included, so a host on the private network can name its
-  own client address. Setting `TRUSTED_PROXIES` closes it.
+  own client address. Setting `TRUSTED_PROXIES` to the actual proxies' addresses (not `private`)
+  closes it.
 
 ## Severity triage
 

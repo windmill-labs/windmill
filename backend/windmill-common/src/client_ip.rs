@@ -12,9 +12,9 @@
 //! address, an allowlisted one included. That is the trade-off: a leaked IP-restricted token stays
 //! restricted for an outsider, whose requests come through the ingress, not for an insider who can
 //! run a job or reach the network. It is decided, not overlooked: the server warns at startup, the
-//! Client IP settings page and the token dialog point to `TRUSTED_PROXIES`, which closes it, and
-//! audit entries keep the peer and the raw header (`request_origin.rs`) so a named address is told
-//! apart. See `docs/auth-surface.md`. A finding is a change that widens it: a public range trusted
+//! Client IP settings page and the token dialog point to `TRUSTED_PROXIES`, which closes it when
+//! it names the actual proxies rather than `private`, and audit entries keep the peer and the raw
+//! header (`request_origin.rs`) so a named address is told apart. See `docs/auth-surface.md`. A finding is a change that widens it: a public range trusted
 //! by default, forwarding headers believed from a peer outside the trusted list, or Cloudflare
 //! reaching the enforced view.
 //!
