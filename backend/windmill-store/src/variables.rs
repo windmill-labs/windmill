@@ -85,9 +85,13 @@ pub fn workspaced_service() -> Router {
 
 async fn list_contextual_variables(
     Path(w_id): Path<String>,
-    ApiAuthed { username, email, .. }: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Vec<ContextualVariable>> {
+    // The list carries the workspace's environment variables with their values, which
+    // belong to no single path.
+    check_scopes(&authed, || "variables:read".to_string())?;
+    let ApiAuthed { username, email, .. } = authed;
     Ok(Json(
         get_reserved_variables(
             &db.into(),

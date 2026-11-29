@@ -253,7 +253,13 @@ function assertAiEngineFreeAppShell() {
 		generateBundle(_options, bundle) {
 			if (!isClientBuild(bundle)) return
 			for (const entry of entries) {
-				assertStaticClosureExcludes(this, bundle, entry, forbidden, 'sessionRuntimeRegistry.svelte.ts')
+				assertStaticClosureExcludes(
+					this,
+					bundle,
+					entry,
+					forbidden,
+					'sessionRuntimeRegistry.svelte.ts'
+				)
 			}
 		}
 	}
@@ -556,6 +562,13 @@ const config = {
 						{
 							name: 'gen-config',
 							test: /[\\/]src[\\/]lib[\\/]gen[\\/]core[\\/]OpenAPI\.ts$/,
+							priority: 1
+						},
+						// Imported by the generated client and by the public app routes alike, and
+						// importing nothing: left alone they land in a chunk those routes may not load.
+						{
+							name: 'url-helpers',
+							test: /[\\/]src[\\/]lib[\\/](apiPathParams|navigationTarget)\.ts$/,
 							priority: 1
 						},
 						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/ }

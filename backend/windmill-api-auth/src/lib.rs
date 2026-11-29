@@ -11,6 +11,7 @@ pub mod composed;
 #[cfg(feature = "private")]
 pub mod ee;
 pub mod ee_oss;
+pub mod request_site;
 pub mod scopes;
 #[cfg(all(feature = "private", feature = "enterprise"))]
 mod token_ip_allowlist_ee;
@@ -465,7 +466,7 @@ where
 {
     if let Some(scopes) = authed.scopes.as_ref() {
         let mut is_scoped_token = false;
-        let required_scope = ScopeDefinition::from_scope_string(&required())?;
+        let required_scope = ScopeDefinition::from_required_scope_string(&required())?;
         for scope in scopes {
             if !scope.starts_with("if_jobs:filter_tags:") {
                 if !is_scoped_token {
@@ -473,7 +474,7 @@ where
                 }
 
                 match ScopeDefinition::from_scope_string(scope) {
-                    Ok(scope) if scope.includes(&required_scope) => return Ok(()),
+                    Ok(scope) if scope.grants(&required_scope) => return Ok(()),
                     _ => {}
                 }
             }
@@ -807,11 +808,11 @@ pub fn build_scope_path_predicate(
             return true;
         }
         let required =
-            match ScopeDefinition::from_scope_string(&format!("{}:{}:{}", domain, action, path)) {
+            match ScopeDefinition::from_required_scope_string(&format!("{domain}:{action}:{path}")) {
                 Ok(r) => r,
                 Err(_) => return false,
             };
-        parsed.iter().any(|s| s.includes(&required))
+        parsed.iter().any(|s| s.grants(&required))
     }
 }
 
@@ -1942,6 +1943,33 @@ mod tests {
         assert!(require_owner_of_path(&alice, "u/bob/script").is_err());
         // The user's own namespace resolves.
         assert!(require_owner_of_path(&alice, "u/alice/script").is_ok());
+    }
+
+    #[test]
+    fn check_scopes_reads_the_required_path_literally() {
+        let authed = authed_with_scopes(Some(vec![
+            "jobs:run:scripts:u/alice/ping",
+            "resources:read:f/team/*",
+        ]));
+        assert!(check_scopes(&authed, || "jobs:run:scripts:u/alice/ping".into()).is_ok());
+        assert!(check_scopes(&authed, || "resources:read:f/team/db".into()).is_ok());
+        for required in [
+            "jobs:run:scripts:hub/1/x,u/alice/ping",
+            "jobs:run:scripts:hub/1/x,*",
+            "jobs:run:scripts:*",
+            "jobs:run:scripts:u/*",
+            "resources:read:CUSTOM_INSTANCE_DB/x,f/team/db",
+            "resources:read:*",
+            "resources:read:f/*",
+        ] {
+            assert!(
+                check_scopes(&authed, || required.to_string()).is_err(),
+                "{required}"
+            );
+        }
+        let allowed = build_scope_path_predicate(&authed, "resources", "read");
+        assert!(!allowed("x,f/team/db"));
+        assert!(!allowed("*"));
     }
 
     #[test]

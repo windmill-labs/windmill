@@ -770,14 +770,20 @@ async fn logout(
 }
 
 async fn is_valid_logout_redirect(rd: &str) -> bool {
-    // Allow relative paths (same-origin redirects)
-    if rd.starts_with('/') && !rd.starts_with("//") {
-        return true;
+    if rd.starts_with('/') {
+        return same_origin_rd(Some(rd.to_string())).is_some();
+    }
+    if rd.chars().any(|c| c.is_ascii_control()) {
+        return false;
     }
     let parsed = match url::Url::parse(rd) {
         Ok(u) => u,
         Err(_) => return false,
     };
+    // Before the host check: `javascript://windmill.dev/...` has host `windmill.dev`.
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     let host: &str = match parsed.host_str() {
         Some(h) => h,
         None => return false,
@@ -2968,7 +2974,9 @@ async fn verify_password_login<'c>(
 
     match row {
         Some((email, hash, super_admin, totp_enabled))
-            if argon2.verify_password(password.as_bytes(), hash.as_str()).is_ok() =>
+            if argon2
+                .verify_password(password.as_bytes(), hash.as_str())
+                .is_ok() =>
         {
             Ok((tx, PasswordAccount { email, super_admin, totp_enabled }))
         }
@@ -3019,9 +3027,15 @@ async fn start_password_session(
     account: &PasswordAccount,
     cookies: Cookies,
 ) -> Result<String> {
-    let token =
-        create_session_token(&account.email, account.super_admin, None, false, &mut tx, cookies)
-            .await?;
+    let token = create_session_token(
+        &account.email,
+        account.super_admin,
+        None,
+        false,
+        &mut tx,
+        cookies,
+    )
+    .await?;
     let audit_author = AuditAuthor {
         token_prefix: Some(safe_token_prefix(&token)),
         ..login_audit_author(&account.email)
@@ -3056,7 +3070,8 @@ async fn login(
     }
 
     let email = email.to_lowercase();
-    let (mut tx, account) = verify_password_login(&db, client_ip, &argon2, &email, &password).await?;
+    let (mut tx, account) =
+        verify_password_login(&db, client_ip, &argon2, &email, &password).await?;
 
     // Asked only once the password matched, so whether an account has a second factor is not
     // disclosed to someone who does not know its password.
@@ -3068,7 +3083,9 @@ async fn login(
             return Err(reject_totp_code(tx, &account.email).await);
         }
     } else if crate::totp::required() {
-        return Err(Error::BadRequest(crate::totp::TOTP_SETUP_REQUIRED.to_string()));
+        return Err(Error::BadRequest(
+            crate::totp::TOTP_SETUP_REQUIRED.to_string(),
+        ));
     }
     start_password_session(tx, &account, cookies).await
 }
@@ -3236,7 +3253,9 @@ async fn refresh_token(
     // A session from before the instance required a second factor is not renewed, so it ends
     // within one session lifetime and the next login goes through the setup.
     if crate::totp::required() && account.as_ref().is_some_and(|a| a.lacks_totp) {
-        return Err(Error::BadRequest(crate::totp::TOTP_SETUP_REQUIRED.to_string()));
+        return Err(Error::BadRequest(
+            crate::totp::TOTP_SETUP_REQUIRED.to_string(),
+        ));
     }
     let super_admin = account.is_some_and(|a| a.super_admin);
 
@@ -3760,6 +3779,21 @@ mod same_origin_rd_tests {
         assert!(!accepts("/\t/evil.example/"));
         assert!(!accepts("/x\r\nSet-Cookie: a=b"));
         assert!(!accepts("user/workspaces"));
+    }
+
+    #[tokio::test]
+    async fn logout_redirect_takes_same_origin_paths_and_web_urls_only() {
+        use super::is_valid_logout_redirect as ok;
+        assert!(ok("/user/login").await);
+        assert!(ok("https://app.windmill.dev/user/login").await);
+        assert!(!ok("/\\evil.example/").await);
+        assert!(!ok("/\t/evil.example/").await);
+        assert!(!ok("//evil.example/").await);
+        assert!(!ok("https://evil.example/").await);
+        assert!(!ok("javascript://windmill.dev/%0aalert(1)").await);
+        assert!(!ok("JAVASCRIPT://app.windmill.dev/%0aalert(1)").await);
+        assert!(!ok("data://windmill.dev/x").await);
+        assert!(!ok("https://app.windmill.dev/\r\nSet-Cookie: a=b").await);
     }
 }
 

@@ -3530,6 +3530,8 @@ async fn create_resource_type(
     Path(w_id): Path<String>,
     Json(resource_type): Json<CreateResourceType>,
 ) -> Result<(StatusCode, String)> {
+    // Resource types are shared by the whole workspace, so a path-scoped token cannot write them.
+    check_scopes(&authed, || "resources:write".to_string())?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -3641,6 +3643,7 @@ async fn delete_resource_type(
     Path((w_id, name)): Path<(String, String)>,
 ) -> Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
+    check_scopes(&authed, || "resources:write".to_string())?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -3705,6 +3708,7 @@ async fn update_resource_type(
     Path((w_id, name)): Path<(String, String)>,
     Json(ns): Json<EditResourceType>,
 ) -> Result<String> {
+    check_scopes(&authed, || "resources:write".to_string())?;
     use sql_builder::prelude::*;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,

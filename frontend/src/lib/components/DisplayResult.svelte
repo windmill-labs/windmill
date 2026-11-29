@@ -44,6 +44,12 @@
 	import Alert from './common/alert/Alert.svelte'
 	import AutoDataTable from './table/AutoDataTable.svelte'
 	import Markdown from 'svelte-exmarkdown'
+	import { markdownPlugins } from './markdownPlugins'
+	import {
+		approvalPageHref,
+		resumeRequestCredentials,
+		signedResumeUrl
+	} from '$lib/utils/approvalResultUrls'
 	import { markdownProse } from './markdownProse'
 	import Toggle from './Toggle.svelte'
 	import FileDownload from './common/fileDownload/FileDownload.svelte'
@@ -1162,27 +1168,45 @@
 							>
 						</Alert>
 					{/if}
-				{:else if !forceJson && resultKind === 'approval'}<div
-						class="flex flex-col gap-3 mt-2 mx-4"
-					>
-						<Button
-							variant="accent"
-							on:click={() =>
-								fetch(result['resume'], {
-									method: 'POST',
-									body: JSON.stringify({}),
-									headers: { 'Content-Type': 'application/json' }
-								})}
-						>
-							Resume</Button
-						>
-						<Button variant="default" destructive on:click={() => fetch(result['cancel'])}
-							>Cancel</Button
-						>
-						<div class="center-center"
-							><a rel="noreferrer" target="_blank" href={result['approvalPage']}>Approval Page</a
-							></div
-						>
+				{:else if !forceJson && resultKind === 'approval'}
+					{@const resumeUrl = signedResumeUrl(result['resume'], 'resume', window.location.href)}
+					{@const cancelUrl = signedResumeUrl(result['cancel'], 'cancel', window.location.href)}
+					{@const approvalHref = approvalPageHref(
+						result['approvalPage'],
+						window.location.href,
+						resumeUrl
+					)}
+					<div class="flex flex-col gap-3 mt-2 mx-4">
+						{#if resumeUrl && cancelUrl}
+							<Button
+								variant="accent"
+								on:click={() =>
+									fetch(resumeUrl, {
+										method: 'POST',
+										body: JSON.stringify({}),
+										headers: { 'Content-Type': 'application/json' },
+										credentials: resumeRequestCredentials(resumeUrl, window.location.href)
+									})}
+							>
+								Resume</Button
+							>
+							<Button
+								variant="default"
+								destructive
+								on:click={() =>
+									fetch(cancelUrl, {
+										credentials: resumeRequestCredentials(cancelUrl, window.location.href)
+									})}>Cancel</Button
+							>
+						{/if}
+						{#if approvalHref}
+							<div class="center-center"
+								><a rel="noreferrer" target="_blank" href={approvalHref}>Approval Page</a></div
+							>
+						{/if}
+						{#if !(resumeUrl && cancelUrl) && !approvalHref}
+							<span class="text-xs text-secondary">These are not Windmill approval links.</span>
+						{/if}
 					</div>
 				{:else if !forceJson && resultKind === 'materialized'}
 					{@const m = parseMaterializedResult(result)}
@@ -1419,7 +1443,7 @@
 					{/if}
 				{:else if !forceJson && resultKind === 'markdown'}
 					<div class={markdownProse.sm}>
-						<Markdown md={result?.md ?? result?.markdown} />
+						<Markdown md={result?.md ?? result?.markdown} plugins={markdownPlugins} />
 					</div>
 				{:else if largeObject || hasBigInt}
 					{#if result && typeof result === 'object' && 'file' in result}

@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.888.0
+  version: 1.889.1
   title: Windmill API
 
   contact:
@@ -10267,7 +10267,7 @@ paths:
                     - truncated
 
   /w/{workspace}/resources/mcp_tools/{path}:
-    get:
+    post:
       summary: get MCP tools from resource
       operationId: getMcpTools
       tags:
@@ -29740,6 +29740,47 @@ paths:
                 items:
                   $ref: "#/components/schemas/EndpointTool"
 
+  /mcp/gateway/oauth/server/client/{client_id}:
+    get:
+      summary: get an MCP client registered with Windmill's OAuth server
+      description: |
+        The name and redirect URIs a client registered itself with, for the consent page to
+        show from the server rather than from the authorization URL.
+      operationId: getMcpOAuthServerClient
+      tags:
+        - mcp_oauth
+      parameters:
+        - name: client_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the registered client
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - client_id
+                  - client_name
+                  - redirect_uris
+                  - created_at
+                properties:
+                  client_id:
+                    type: string
+                  client_name:
+                    type: string
+                    description: The name the client chose when it registered, unverified.
+                  redirect_uris:
+                    type: array
+                    items:
+                      type: string
+                  created_at:
+                    type: string
+                    format: date-time
+
   /mcp/oauth/discover:
     post:
       summary: discover MCP server OAuth metadata
@@ -40118,8 +40159,9 @@ components:
           description: >
             Publisher opt-in to app sandbox isolation (alpha). When true the app
             is isolated from each viewer's Windmill session. When false/absent
-            the app runs same-origin with the viewer's full session (the
-            default, pre-isolation behavior).
+            the app runs same-origin with the session of viewers who are members
+            of the app's workspace; anonymous viewers and everyone else always
+            get the isolated render.
         frontend_sdk_scopes:
           type: array
           items:
@@ -40520,7 +40562,7 @@ components:
             a different credential from the low-code embed token.
         sandbox:
           type: boolean
-          description: Publisher opted this app into sandbox isolation. When false the viewer runs the app same-origin with its full session.
+          description: Whether the viewer must render the app isolated, because the publisher opted in or because the viewer is not a member of the app's workspace. When false the viewer runs the app same-origin with its full session.
         app_path:
           type: string
           nullable: true
