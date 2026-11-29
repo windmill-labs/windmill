@@ -326,20 +326,32 @@ Symbols, not line numbers, are cited: they drift less.
   profile routes are cloud-gated; for the rest, cloud only adds quotas.
 - **`CREATE_WORKSPACE_REQUIRE_SUPERADMIN`** defaults to `true` when unset; only the literal
   `"true"` enables it when set.
-- **The client IP** (`windmill-common/src/client_ip.rs`, the `ClientIp` extractor) is the TCP
-  peer unless that peer is in `TRUSTED_PROXIES` (comma-separated CIDRs; unset means loopback,
-  plus the private ranges on cloud; empty or `none` trusts nothing). Audit entries record the
-  same address (`request_origin.rs` calls it), so a login refusal and its audit row agree. A
-  self-hosted instance behind a reverse proxy on a private address must list that proxy, or
-  the proxy is every request's client: trusting private ranges by default would let anyone on
-  the network in front name any address. Behind a trusted peer, `X-Forwarded-For`
-  is read from the right up to the first untrusted hop, or, with `CLIENT_IP_HEADER` set, only that
-  header (`CloudFront-Viewer-Address`, `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is
-  never read implicitly: Caddy and most ingresses pass a client's own through. A CDN in front of
-  the load balancer (CloudFront on app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in
-  `TRUSTED_PROXIES`, or its edge address is the client. On cloud, the private-range default
-  also trusts job containers that can reach the server directly. Only the main API server carries the peer: a router called without connect
-  info (tests, internal dispatch) sees `None`, and per-IP decisions skip or refuse it.
+- **The client IP** (`windmill-common/src/client_ip.rs`) is the TCP peer unless that peer is a
+  trusted proxy. It has two views, which differ only while `TRUSTED_PROXIES` is unset on a
+  self-hosted instance:
+  - *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`), read by token IP allowlists:
+    loopback only (plus the private ranges on cloud);
+  - *attributed* (`AttributedClientIp`, `request_origin.rs`), read by audit entries and the login
+    rate limit: loopback plus the private ranges, where the ingress or reverse proxy of a Helm or
+    compose deployment sits, so those record client addresses with nothing configured.
+
+  A host that reaches the server directly from a private address, a job's container included,
+  can name any attributed address, so it must never decide access: anything enforcing reads the
+  enforced view. Audit entries also keep `peer_ip` (when it differs) and `forwarded_for` (the
+  raw header) so such an entry is told apart. An explicit `TRUSTED_PROXIES` sets both views:
+  comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
+  resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
+  `TRUST_CLOUDFLARE=true` adds Cloudflare's published ranges, embedded in the code, to both.
+  Behind a trusted peer, `X-Forwarded-For` is read from the right up to the first untrusted hop,
+  or, with `CLIENT_IP_HEADER` set, only that header (`CloudFront-Viewer-Address`,
+  `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is never read implicitly: Caddy and most
+  ingresses pass a client's own through. A CDN in front of the load balancer (CloudFront on
+  app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in `TRUSTED_PROXIES`, or its edge
+  address is the client. A peer sending forwarding headers the attributed view does not believe
+  is logged once an hour, and both kinds of unbelieved forwarder are listed on the instance
+  settings' Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main
+  API server carries the peer: a router called without connect info (tests, internal dispatch)
+  sees `None`, and per-IP decisions skip or refuse it.
 - **`token.allowed_ips`** is EE. A CE build drops a stored list when it loads the token, so it
   neither checks the list nor passes it on, and refuses a request that sets one. An EE build
   keeps enforcing stored lists when its license lapses; only setting a new one needs a valid

@@ -38,6 +38,7 @@
 	import WorkspaceRegistries from './instanceSettings/WorkspaceRegistries.svelte'
 	import DbHealth from './instanceSettings/DbHealth.svelte'
 	import OidcSigningStatus from './instanceSettings/OidcSigningStatus.svelte'
+	import ClientIpStatus from './instanceSettings/ClientIpStatus.svelte'
 
 	interface Props {
 		tab?: string
@@ -1165,6 +1166,13 @@
 			{#if $enterpriseLicense}
 				<OidcSigningStatus />
 			{/if}
+		{:else if category == 'Client IP'}
+			<SettingsPageHeader
+				title="Client IP"
+				description="The address Windmill records as a request's client: in audit logs, for login rate limits and for token IP allowlists. Read-only: trusted proxies are configured with the TRUSTED_PROXIES, TRUST_CLOUDFLARE and CLIENT_IP_HEADER environment variables."
+				link="https://www.windmill.dev/docs/advanced/self_host#client-ip-behind-a-reverse-proxy"
+			/>
+			<ClientIpStatus />
 		{:else if category == 'Agent workers'}
 			<SettingsPageHeader
 				title="Agent workers"

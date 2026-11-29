@@ -149,6 +149,7 @@ pub fn global_service() -> Router {
         // `/envs` stays for callers that found the route in the code.
         .route("/local", get(get_local_settings))
         .route("/envs", get(get_local_settings))
+        .route("/client_ip_diagnostics", get(client_ip_diagnostics))
         .route(
             "/global/{key}",
             post(set_global_setting).get(get_global_setting),
@@ -800,6 +801,20 @@ pub async fn get_local_settings(
         }
     }
     Ok(Json(serde_json::Value::Object(settings)))
+}
+
+/// What the server believes about the caller's own request and the proxies it has seen, so a
+/// superadmin can tell whether client addresses are recorded or only the proxy's.
+async fn client_ip_diagnostics(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    parts: axum::http::request::Parts,
+) -> error::JsonResult<windmill_common::client_ip::ClientIpDiagnostics> {
+    require_super_admin(&db, &authed).await?;
+    Ok(Json(windmill_common::client_ip::diagnose(
+        &parts.extensions,
+        &parts.headers,
+    )))
 }
 
 #[derive(serde::Deserialize)]
