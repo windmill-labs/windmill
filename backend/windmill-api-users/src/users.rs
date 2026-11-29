@@ -2784,9 +2784,9 @@ pub async fn delete_workspace_user_internal(
     Ok(())
 }
 
-/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove non-admin members
-/// from the fork they created, so that adding the wrong collaborator is theirs to undo rather than
-/// an admin's. Never on a root workspace, and never against an admin of the fork — the counterpart
+/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove developers from
+/// the fork they created, so that adding the wrong collaborator is theirs to undo rather than an
+/// admin's. Never on a root workspace, and never against any other role of the fork — the counterpart
 /// of the add grant, whose bounds are spelled out on `add_user` in `windmill-api-workspaces`.
 ///
 /// `target_is_admin` must come from a row locked by the caller's deletion transaction: the grant
@@ -2811,6 +2811,26 @@ async fn authorize_fork_owner_delete_user(
         return Err(Error::PermissionDenied(format!(
             "as the creator of fork {w_id} you cannot remove {username_to_delete}, who is an admin \
              of it"
+        )));
+    }
+
+    // Only the developers the add grant could seat: removing a member an admin of the fork
+    // restricted would let the creator re-add them as a developer.
+    let target_role = sqlx::query_as::<_, (Option<String>, bool)>(
+        "SELECT workspace_role, operator FROM usr WHERE workspace_id = $1 AND username = $2",
+    )
+    .bind(w_id)
+    .bind(username_to_delete)
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(|(role, operator)| windmill_common::roles::resolve_role_name(role, operator));
+    if target_role
+        .as_deref()
+        .is_some_and(|r| r != windmill_common::roles::DEVELOPER_ROLE)
+    {
+        return Err(Error::PermissionDenied(format!(
+            "as the creator of fork {w_id} you can only remove developers; ask an admin of {w_id} \
+             to remove {username_to_delete}"
         )));
     }
 
