@@ -59,7 +59,9 @@
 		if (!ip || trustedProxiesFromEnv || trustedProxiesErrors(ip).length > 0) return undefined
 		return ip
 	}
-	function trustAction(ip: string | undefined) {
+	/** `keepDefault`: add the proxy to the private ranges trusted by default, rather than narrow
+	 * the trust to it alone, which is what the warning about that default asks for. */
+	function trustAction(ip: string | undefined, keepDefault: boolean) {
 		const t = trustable(ip)
 		if (!t) return []
 		return [
@@ -67,7 +69,7 @@
 				label: `Trust ${t}`,
 				variant: 'default' as const,
 				onClick: () => {
-					$values.trusted_proxies = appendTrustedProxy($values.trusted_proxies, t)
+					$values.trusted_proxies = appendTrustedProxy($values.trusted_proxies, t, keepDefault)
 				}
 			}
 		]
@@ -111,7 +113,7 @@
 			<Alert
 				type="warning"
 				title="Your own request came through a proxy Windmill does not trust"
-				actions={trustAction(status.peer ?? undefined)}
+				actions={trustAction(status.peer ?? undefined, true)}
 			>
 				It arrived from <code>{status.peer}</code> with the forwarding header
 				<code>{status.forwarding_header}</code>, so Windmill records <code>{status.peer}</code> as the
@@ -124,7 +126,7 @@
 			<Alert
 				type="warning"
 				title="Any host on your private network is trusted as a proxy"
-				actions={trustAction(ownProxy)}
+				actions={trustAction(ownProxy, false)}
 			>
 				No trusted proxies are configured, so Windmill believes the forwarding headers of every
 				private address, which is where your ingress or load balancer reaches it from. A host on

@@ -153,9 +153,15 @@ export function clientIpHeaderError(value: string | undefined): string | undefin
 	return undefined
 }
 
-/** `list` with `entry` appended, unless it already names it. */
-export function appendTrustedProxy(list: string | undefined, entry: string): string {
-	const entries = (list ?? '')
+/** `list` with `entry` appended, unless it already names it. An empty list stands for the
+ * default, `private`, which `keepDefault` keeps rather than replaces with `entry` alone. */
+export function appendTrustedProxy(
+	list: string | undefined,
+	entry: string,
+	keepDefault: boolean
+): string {
+	const base = list?.trim() ? list : keepDefault ? 'private' : ''
+	const entries = base
 		.split(',')
 		.map((s) => s.trim())
 		.filter((s) => s && s.toLowerCase() !== 'none')

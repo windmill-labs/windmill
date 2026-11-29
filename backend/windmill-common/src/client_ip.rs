@@ -208,7 +208,7 @@ impl ClientIpSettings {
             None => (stored.trust_cloudflare, false),
         };
         let (header, h_env) = match &env.header {
-            Some(h) => (Some(h.clone()), true),
+            Some(h) => (h.clone(), true),
             None => (stored.header.clone(), false),
         };
         let configuration = ClientIpConfiguration {
@@ -274,7 +274,7 @@ impl ClientIpSettings {
 struct EnvInputs {
     trusted_proxies: Option<String>,
     trust_cloudflare: Option<bool>,
-    header: Option<HeaderName>,
+    header: Option<Option<HeaderName>>,
 }
 
 /// `TRUSTED_PROXIES`: comma-separated IPs, CIDRs, hostnames and `private` (loopback plus the
@@ -288,16 +288,18 @@ static ENV: LazyLock<EnvInputs> = LazyLock::new(|| EnvInputs {
     trust_cloudflare: std::env::var("TRUST_CLOUDFLARE")
         .ok()
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")),
-    header: std::env::var("CLIENT_IP_HEADER")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .and_then(|v| match HeaderName::try_from(v.trim()) {
-            Ok(h) => Some(h),
-            Err(_) => {
-                tracing::error!("CLIENT_IP_HEADER: {v:?} is not a header name, ignoring it");
-                None
-            }
-        }),
+    // Set but empty or unreadable still fixes it, to X-Forwarded-For: the stored setting never
+    // takes over from a variable that is set.
+    header: std::env::var("CLIENT_IP_HEADER").ok().map(|v| {
+        if v.trim().is_empty() {
+            return None;
+        }
+        HeaderName::try_from(v.trim())
+            .map_err(|_| {
+                tracing::error!("CLIENT_IP_HEADER: {v:?} is not a header name, ignoring it")
+            })
+            .ok()
+    }),
 });
 
 /// The global settings' values, as stored.
