@@ -74,7 +74,7 @@ async fn test_mcp_resource_not_loaded_without_authorization(
     )
     .await;
     assert!(
-        msg.contains("don't have access"),
+        msg.contains("nothing grants you access"),
         "denial should come from the resource-RLS gate, not a connection error: {msg}"
     );
     // An unauthorized caller must be blocked before MCP client creation, so no
@@ -99,7 +99,7 @@ async fn test_mcp_resource_not_loaded_without_authorization(
     )
     .await;
     assert!(
-        !msg.contains("don't have access"),
+        !msg.contains("nothing grants you access"),
         "admin must clear the resource-RLS gate, not be denied: {msg}"
     );
     assert!(
