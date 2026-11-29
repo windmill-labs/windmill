@@ -156,5 +156,9 @@ rcgen.workspace = true
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemalloc-ctl = { optional = true, workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# `net` adds getifaddrs(3): a worker registers every private address its jobs could send from.
+nix = { workspace = true, features = ["net"] }
+
 [target.'cfg(windows)'.dependencies]
 sysinfo.workspace = true

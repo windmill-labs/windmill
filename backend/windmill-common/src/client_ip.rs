@@ -520,6 +520,27 @@ fn local_addresses(towards: &[SocketAddr]) -> Vec<IpAddr> {
     addrs
 }
 
+#[cfg(unix)]
+fn interface_addresses() -> Vec<IpAddr> {
+    let Ok(ifaddrs) = nix::ifaddrs::getifaddrs() else {
+        return vec![];
+    };
+    ifaddrs
+        .filter_map(|i| {
+            let a = i.address?;
+            a.as_sockaddr_in()
+                .map(|v| IpAddr::V4(v.ip().into()))
+                .or_else(|| a.as_sockaddr_in6().map(|v| IpAddr::V6(v.ip())))
+        })
+        .map(canonical)
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn interface_addresses() -> Vec<IpAddr> {
+    vec![]
+}
+
 /// From a worker process, whose jobs share its network namespace: registers the addresses a
 /// job's requests to a server would come from and keeps them registered for as long as the
 /// process lives, draining jobs included, then lets them lapse. Returns once every server excludes
@@ -543,7 +564,12 @@ pub async fn register_worker_addresses(db: DB, max_wait: Duration) {
             .iter()
             .filter_map(|a| a.parse::<SocketAddr>().ok()),
     );
-    let addrs = local_addresses(&towards);
+    let mut addrs = local_addresses(&towards);
+    // A job picks its own source address, a private one the routes above do not pick included.
+    addrs.extend(interface_addresses());
+    addrs.retain(|a| PRIVATE_NETS.iter().any(|n| n.contains(a)));
+    addrs.sort();
+    addrs.dedup();
     if addrs.is_empty() {
         return;
     }
