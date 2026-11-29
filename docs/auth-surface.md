@@ -336,8 +336,11 @@ Symbols, not line numbers, are cited: they drift less.
     compose deployment sits, so those record client addresses with nothing configured.
 
   A host that reaches the server directly from a private address, a job's container included,
-  can name any attributed address, so it must never decide access: anything enforcing reads the
-  enforced view. Audit entries also keep `peer_ip` (when it differs) and `forwarded_for` (the
+  can name any attributed address, so it must never grant access: token allowlists read the
+  enforced view. The login rate limit reads the attributed one on purpose: a private host can
+  then pick its per-IP bucket (the per-account and global tiers still bound it), where the
+  enforced view would put everyone behind the ingress in one bucket a single client exhausts for
+  all of them. Audit entries also keep `peer_ip` (when it differs) and `forwarded_for` (the
   raw header) so such an entry is told apart. An explicit `TRUSTED_PROXIES` sets both views:
   comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
   resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
