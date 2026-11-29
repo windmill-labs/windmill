@@ -129,10 +129,9 @@
 				No trusted proxies are configured, so Windmill believes the forwarding headers of every
 				private address, which is where your ingress or load balancer reaches it from. A host on
 				that network, a Windmill job included, can therefore name its own client address in audit
-				logs, for the login rate limit{#if $enterpriseLicense}
-					and for token IP allowlists: a leaked token stays restricted for an outsider, not for
-					someone who can run a job{/if}. List your proxies' addresses below to trust only them{#if ownProxy},
-					for example
+				logs, for the login rate limit{#if $enterpriseLicense}{' '}and for token IP allowlists: a
+					leaked token stays restricted for an outsider, not for someone who can run a job{/if}.
+				List your proxies' addresses below to trust only them{#if ownProxy}, for example
 					<code>{ownProxy}</code>, the proxy this page came through, or its subnet{/if}.
 			</Alert>
 		{/if}
