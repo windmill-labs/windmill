@@ -1616,6 +1616,13 @@ async fn update_user(
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
     let mut tx = db.begin().await?;
 
+    // What this request changes, for the audit entry: a super-admin grant must be visible in the
+    // audit log (and its stdout/OTEL copy), not just a parameterless "users.update".
+    let audit_super_admin = eu.is_super_admin.map(|b| b.to_string());
+    let audit_devops = eu.is_devops.map(|b| b.to_string());
+    let audit_disabled = eu.disabled.map(|b| b.to_string());
+    let audit_name_changed = eu.name.is_some();
+
     let mut new_super_admin: Option<bool> = None;
     if let Some(sa) = eu.is_super_admin {
         sqlx::query_scalar!(
@@ -1770,6 +1777,19 @@ async fn update_user(
         }
     }
 
+    let mut audit_params: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    if let Some(v) = audit_super_admin.as_deref() {
+        audit_params.insert("super_admin", v);
+    }
+    if let Some(v) = audit_devops.as_deref() {
+        audit_params.insert("devops", v);
+    }
+    if let Some(v) = audit_disabled.as_deref() {
+        audit_params.insert("disabled", v);
+    }
+    if audit_name_changed {
+        audit_params.insert("name_changed", "true");
+    }
     audit_log(
         &mut *tx,
         &authed,
@@ -1777,7 +1797,7 @@ async fn update_user(
         ActionKind::Update,
         "global",
         Some(&email_to_update),
-        None,
+        (!audit_params.is_empty()).then_some(audit_params),
     )
     .await?;
     tx.commit().await?;
