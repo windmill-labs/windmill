@@ -661,6 +661,26 @@ pub fn ensure_scopes_within(
             .map(|s| s.as_str())
             .collect();
 
+        // Some scopes narrow an MCP grant rather than add to it (`mcp:workspaces:`,
+        // `mcp:read_only`, `mcp:scripts:` beside `mcp:endpoints:`, a path cap the MCP proxy
+        // keeps), so a requested MCP grant must keep every scope the caller holds.
+        if requested_restrictions
+            .iter()
+            .any(|s| s.starts_with("mcp:") && s.as_str() != "mcp:session")
+        {
+            let requested: std::collections::HashSet<&str> =
+                requested_restrictions.iter().map(|s| s.as_str()).collect();
+            if let Some(missing) = caller_restrictions
+                .iter()
+                .find(|s| s.as_str() != "mcp:session" && !requested.contains(s.as_str()))
+            {
+                return Err(Error::PermissionDenied(format!(
+                    "A scope-restricted token can only grant MCP scopes together with every scope \
+                     it holds, including '{missing}'"
+                )));
+            }
+        }
+
         for requested in requested_restrictions {
             if requested.starts_with("mcp:") {
                 // `mcp:session` (windmill_mcp's SESSION_SCOPE) grants nothing: it only picks
@@ -2329,6 +2349,30 @@ mod tests {
             opt_scopes(Some(vec!["mcp:all", "mcp:session"])).as_deref()
         )
         .is_ok());
+    }
+
+    #[test]
+    fn mcp_grant_keeps_every_caller_scope() {
+        let fenced = authed_with_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write"]));
+        for requested in [
+            vec!["mcp:all"],
+            vec!["mcp:all", "users:write"],
+            vec!["mcp:all", "mcp:workspaces:a"],
+        ] {
+            assert!(ensure_scopes_within_caller(&fenced, opt_scopes(Some(requested)).as_deref())
+                .is_err());
+        }
+        assert!(ensure_scopes_within_caller(
+            &fenced,
+            opt_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write", "mcp:session"]))
+                .as_deref()
+        )
+        .is_ok());
+        // A grant without MCP scopes is held to ordinary containment.
+        assert!(
+            ensure_scopes_within_caller(&fenced, opt_scopes(Some(vec!["users:write"])).as_deref())
+                .is_ok()
+        );
     }
 
     #[test]
