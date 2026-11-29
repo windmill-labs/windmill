@@ -119,10 +119,11 @@ impl ClientIpConfig {
         }
     }
 
-    /// The client behind a Cloudflare edge is the one `CF-Connecting-IP` names, which Cloudflare
-    /// overwrites on every request, a Worker's subrequests included. Its `X-Forwarded-For` is not
-    /// walked further: any Cloudflare customer's Worker sends from these ranges with headers of
-    /// its own choosing.
+    /// The client behind a Cloudflare edge is the one `CF-Connecting-IP` names, and its
+    /// `X-Forwarded-For` is not walked further: any Cloudflare customer's Worker sends from these
+    /// ranges with headers of its own choosing. Cloudflare overwrites `CF-Connecting-IP` only on
+    /// requests to a Cloudflare zone, and a Worker calling the origin directly sets it itself, so
+    /// it is good for attribution only.
     fn behind_cloudflare(&self, hop: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
         if !self.cloudflare || !CLOUDFLARE_NETS.iter().any(|n| n.contains(&hop)) {
             return None;
