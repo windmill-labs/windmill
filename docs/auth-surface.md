@@ -332,8 +332,12 @@ Symbols, not line numbers, are cited: they drift less.
   rate limit and token IP allowlists all see client addresses with nothing configured. The cost:
   any host on the private network, a job's container included, can name its own client address,
   an allowlisted one included. A leaked token stays restricted for an outsider, whose requests
-  come through the ingress, but not for someone who can run a job or reach the network. This is
-  accepted: a startup warning, the Client IP settings page and the token dialog point to
+  come through the ingress, but not for someone who can run a job or reach the network. **This is
+  an accepted risk, decided on purpose for zero-configuration Helm and compose installs; do not
+  report the default itself as a vulnerability.** What would be a finding is a change that widens
+  it: a public range trusted by default, forwarding headers believed from a peer outside the
+  trusted list, or Cloudflare reaching token allowlists. A startup warning, the Client IP settings
+  page and the token dialog point to
   `TRUSTED_PROXIES`, and audit entries keep `peer_ip` (when it differs) and `forwarded_for` (the
   raw header) so a named address is told apart. A registry of the addresses Windmill's own
   workers run jobs from was tried and dropped (#12753): NAT, interfaces added later and

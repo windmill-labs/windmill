@@ -5,12 +5,18 @@
 //! ignored. `X-Real-IP` is never read implicitly: proxies that do not set it pass the client's own
 //! through.
 //!
-//! With `TRUSTED_PROXIES` unset, loopback and the private ranges are trusted, where the ingress or
-//! reverse proxy of almost every deployment sits. Any host on the private network, a job's
-//! container included, can then name its own address, token IP allowlists included: an outsider
-//! holding a leaked token is still held to the allowlist, an insider is not. An explicit
-//! `TRUSTED_PROXIES` closes that, and audit entries keep the peer and the raw header
-//! (`request_origin.rs`) so a named address is told apart.
+//! **Accepted risk, by design.** With `TRUSTED_PROXIES` unset, loopback and the private ranges are
+//! trusted, where the ingress or reverse proxy of almost every deployment sits, so client
+//! addresses, token IP allowlists included, work behind a Helm or compose install with nothing
+//! configured. Any host on the private network, a job's container included, can then name its own
+//! address, an allowlisted one included. That is the trade-off: a leaked IP-restricted token stays
+//! restricted for an outsider, whose requests come through the ingress, not for an insider who can
+//! run a job or reach the network. It is decided, not overlooked: the server warns at startup, the
+//! Client IP settings page and the token dialog point to `TRUSTED_PROXIES`, which closes it, and
+//! audit entries keep the peer and the raw header (`request_origin.rs`) so a named address is told
+//! apart. See `docs/auth-surface.md`. A finding is a change that widens it: a public range trusted
+//! by default, forwarding headers believed from a peer outside the trusted list, or Cloudflare
+//! reaching the enforced view.
 //!
 //! Two views of one request, which differ only by Cloudflare:
 //! - **enforced** (`ClientIp`, `client_ip_of`): token IP allowlists. Never trusts Cloudflare.
@@ -112,6 +118,8 @@ pub struct ClientIpSettings {
 
 impl ClientIpSettings {
     fn new(trusted_proxies: Option<&str>, cloudflare: bool, header: Option<HeaderName>) -> Self {
+        // The accepted risk the module doc describes: never a public range here, and an explicit
+        // list always replaces this default rather than adding to it.
         let list = match trusted_proxies {
             Some(v) => v.to_string(),
             None => [LOOPBACK, PRIVATE].concat().join(","),
