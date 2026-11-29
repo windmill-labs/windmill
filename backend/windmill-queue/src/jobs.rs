@@ -953,14 +953,26 @@ async fn restart_perpetual_run(
         None => {
             // That identity belongs to the code of the run's own version: another deployer's
             // code must not inherit it.
-            if run.version_on_behalf_of.as_deref().is_some_and(|obo| {
-                obo != windmill_common::users::username_to_permissioned_as(deployed_by)
+            if let Some(obo) = run.version_on_behalf_of.as_deref().filter(|obo| {
+                *obo != windmill_common::users::username_to_permissioned_as(deployed_by)
             }) {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: it runs as its version's \
                      on_behalf_of and the deployed version of {script_path} names none",
                     run.id
                 );
+                append_logs(
+                    &run.id,
+                    w_id,
+                    format!(
+                        "\nThis perpetual run keeps its current version: that version runs as \
+                         {obo}, and the version deployed by {deployed_by} sets no run on behalf \
+                         of. Redeploy with run on behalf of {obo}, have {obo} deploy it, or \
+                         cancel and restart the run.\n"
+                    ),
+                    &Connection::from(db.clone()),
+                )
+                .await;
                 return Ok(());
             }
             (
@@ -3737,7 +3749,7 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
     // `$res:` references, which is how the handler gets its token.
     let mut extra = omit_untrusted_interpolation(
         serde_json::from_value(serde_json::to_value(expiring)?)?,
-        "The following resource has been omitted for security reasons: ",
+        windmill_common::variables::UNRESOLVED_RESOURCE,
     );
 
     if let Some(args_v) = extra_args {
@@ -3898,10 +3910,7 @@ fn sanitize_result<T: Serialize + Send + Sync>(result: Json<&T>) -> HashMap<Stri
     let as_str = serde_json::to_string(result.0).unwrap_or_else(|_| "{}".to_string());
     let args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
         .unwrap_or_else(|_| [("error".to_string(), RawValue::from_string(as_str).unwrap())].into());
-    omit_untrusted_interpolation(
-        args,
-        "The following resource has been omitted for security reasons: ",
-    )
+    omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
 }
 
 // #[derive(Serialize)]
@@ -6615,10 +6624,7 @@ impl PushArgsOwned {
     /// some trigger pushes carry args their author wrote, whose references must resolve.
     pub fn omit_untrusted_interpolation(self) -> Self {
         let omit = |args| {
-            omit_untrusted_interpolation(
-                args,
-                "The following resource has been omitted for security reasons: ",
-            )
+            omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
         };
         PushArgsOwned { args: omit(self.args), extra: self.extra.map(omit) }
     }

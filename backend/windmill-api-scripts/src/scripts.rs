@@ -1699,8 +1699,8 @@ async fn create_script_internal<'c>(
     .is_some()
     {
         return Err(Error::BadRequest(
-            "A script with same hash (hence same path, description, summary, content) already \
-             exists!"
+            "A version with the same hash (same content, settings, run-as identity and deployer) \
+             already exists for this path."
                 .to_owned(),
         ));
     };

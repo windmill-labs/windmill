@@ -297,7 +297,7 @@ async fn test_app_script_run_derives_path(db: Pool<Postgres>) -> anyhow::Result<
     let status = resp.status();
     assert_eq!(
         status,
-        401,
+        409,
         "a row the deployed version does not name must not run: {}",
         resp.text().await?
     );
@@ -415,7 +415,7 @@ async fn test_run_mode_id_less_code_with_lite(db: Pool<Postgres>) -> anyhow::Res
     let status = resp.status();
     assert_eq!(
         status,
-        401,
+        409,
         "id-less code must not run as a non-SQL language: {}",
         resp.text().await?
     );
@@ -424,7 +424,7 @@ async fn test_run_mode_id_less_code_with_lite(db: Pool<Postgres>) -> anyhow::Res
     let status = resp.status();
     assert_eq!(
         status,
-        401,
+        409,
         "a deployed row's code must not run id-less: {}",
         resp.text().await?
     );

@@ -97,6 +97,9 @@ export async function main(
 		return output
 	}
 
+	console.log(
+		"Dependencies are installed without lifecycle scripts, and the build runs without the job's WM_* variables."
+	)
 	if (hasPackageJson) {
 		// Installed here rather than left to the CLI so it can be --ignore-scripts:
 		// the app's dependencies are compiled, never run, so a package's lifecycle
@@ -214,6 +217,12 @@ const BUNFIG_INSTALL_KEYS = [
 	'linkWorkspacePackages'
 ]
 
+function bunfigRule(ignored: string[]): string {
+	const keys = BUNFIG_INSTALL_KEYS.join(', ')
+	const dropped = ignored.length > 0 ? `; ignored: ${ignored.join(', ')}` : ''
+	return `Server builds use only these [install] keys of bunfig.toml: ${keys}${dropped}. For other settings, build locally with \`wmill app bundle\`.`
+}
+
 /** The app's bunfig reduced to the allowed `[install]` keys, or undefined if none is set. */
 function registryOnlyBunfig(content: string): string | undefined {
 	let parsed: any
@@ -224,7 +233,7 @@ function registryOnlyBunfig(content: string): string | undefined {
 	}
 	const install = parsed?.install
 	if (install === null || typeof install !== 'object') {
-		console.log("ignoring the app's bunfig.toml: it has no [install] settings")
+		console.log(`ignoring the app's bunfig.toml: it has no [install] settings. ${bunfigRule([])}`)
 		return undefined
 	}
 	const lines = Object.keys(install)
@@ -233,7 +242,7 @@ function registryOnlyBunfig(content: string): string | undefined {
 	const dropped = Object.keys(parsed).filter((k) => k !== 'install')
 	dropped.push(...Object.keys(install).filter((k) => !BUNFIG_INSTALL_KEYS.includes(k)))
 	if (dropped.length > 0) {
-		console.log(`ignoring bunfig.toml settings: ${dropped.join(', ')}`)
+		console.log(bunfigRule(dropped))
 	}
 	return lines.length > 0 ? `[install]\n${lines.join('\n')}\n` : undefined
 }

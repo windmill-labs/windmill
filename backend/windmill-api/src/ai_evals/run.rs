@@ -595,7 +595,9 @@ pub async fn run_experiment(
         {
             return Err(Error::BadRequest(format!(
                 "Case {} of eval dataset {} holds $var:, $jsonvar:, $res: or $encrypted: \
-                 references or a $WM_* variable name, which an eval run does not resolve",
+                 references or a $WM_* variable name, which an eval run does not resolve. Put \
+                 the value itself in the case, or read the variable inside the script being \
+                 evaluated.",
                 index + 1,
                 payload.dataset
             )));

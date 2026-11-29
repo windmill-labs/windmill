@@ -402,7 +402,7 @@ pub async fn eval_timeout_quickjs_within(
     // task" errors on subsequent requests from the main runtime.
     let handle = tokio::runtime::Handle::current();
     let deadline = std::time::Instant::now() + timeout;
-    tokio::time::timeout(
+    let evaluated = tokio::time::timeout(
         timeout,
         tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
@@ -428,7 +428,29 @@ pub async fn eval_timeout_quickjs_within(
             "The expression evaluation `{expr}` took too long to execute (>{}ms)",
             timeout.as_millis()
         )
-    })??
+    })?;
+    evaluated?.map_err(
+        |e| match bracket_lookup_hint(&expr, flow_input.as_deref()) {
+            Some(hint) => anyhow::anyhow!("{e}. {hint}"),
+            None => e,
+        },
+    )
+}
+
+/// For a failed `flow_input.<key>` whose `<key>` names an argument the literal lookup did not
+/// take: how to read that argument.
+#[cfg(feature = "quickjs")]
+fn bracket_lookup_hint(
+    expr: &str,
+    flow_input: Option<&HashMap<String, Box<RawValue>>>,
+) -> Option<String> {
+    let key = expr
+        .strip_prefix(FLOW_INPUT_PREFIX)?
+        .strip_prefix(DOT_PATTERN)?;
+    flow_input?.contains_key(key).then(|| {
+        let quoted = serde_json::to_string(key).unwrap_or_default();
+        format!("The flow has an argument named {quoted}: read it with flow_input[{quoted}].")
+    })
 }
 
 /// Default memory cap, in bytes, for a single flow step-input transform eval
@@ -1513,6 +1535,27 @@ mod tests {
         assert_eval("obj.value", env.clone(), json!(42)).await;
         assert_eval("obj.nested.deep.property", env.clone(), json!("found")).await;
         assert_eval("obj['name']", env.clone(), json!("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_dot_lookup_names_the_bracket_form() {
+        let fi = mappable_rc::Marc::new(HashMap::from([(
+            "a=b".to_string(),
+            to_raw_value(&json!("argument")),
+        )]));
+        let err = eval_timeout_quickjs(
+            "flow_input.a=b".to_string(),
+            HashMap::new(),
+            Some(fi),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(r#"read it with flow_input["a=b"]"#), "{err}");
     }
 
     // =====================================================================

@@ -4873,9 +4873,13 @@ async fn execute_component(
                     }
                 });
                 if refused {
-                    return Err(Error::NotAuthorized(format!(
-                        "This runnable is not part of the deployed version of app {path}, reload the app"
-                    )));
+                    return Err(Error::Generic(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "This runnable is not part of the deployed version of app {path} \
+                             (the app was redeployed since this page loaded). Reload the app."
+                        ),
+                    ));
                 }
             }
 
@@ -6877,12 +6881,11 @@ async fn build_args(
             untrusted.insert(k, v);
         }
     }
-    safe_args.extend(
-        omit_untrusted_interpolation(
-            untrusted,
-            "The following resource has been omitted for security reasons, to allow it, toggle: 'Allow resources from users' on that field input: ",
-        ),
-    );
+    safe_args.extend(omit_untrusted_interpolation(
+        untrusted,
+        "The following resource reference was not resolved; to allow it, toggle 'Allow resources \
+             from users' on that field input: ",
+    ));
     for k in sensitive_inputs {
         let Some(v) = safe_args.get(k) else { continue };
         let raw = v.get();
