@@ -3511,8 +3511,6 @@ pub(crate) struct PgDumpOptions<'a> {
     pub(crate) exclude_tables: &'a [&'a str],
     /// A `--filter` file of what else to leave out (pg_dump 17+).
     pub(crate) filter: Option<&'a std::path::Path>,
-    /// Dump as of a snapshot another session exported, rather than one of its own.
-    pub(crate) snapshot: Option<&'a str>,
     /// Write an archive for `pg_restore` rather than a `psql` script. `no_owner` and `no_acl` then
     /// apply when restoring it ([`pg_restore_script`]).
     pub(crate) archive: bool,
@@ -3558,9 +3556,6 @@ fn pg_dump_command(
     .arg(dump_path);
     if let Some(filter) = opts.filter {
         cmd.arg("--filter").arg(filter);
-    }
-    if let Some(snapshot) = opts.snapshot {
-        cmd.arg(format!("--snapshot={snapshot}"));
     }
     if opts.schema_only {
         cmd.arg("--schema-only");
@@ -3663,12 +3658,10 @@ pub(crate) async fn pg_restore_list(archive: &DumpFile) -> Result<String> {
         .map_err(|e| Error::internal_err(format!("pg_restore listed a non-UTF-8 entry: {e}")))
 }
 
-/// A [`PgDumpOptions::archive`] dump as a script [`pg_import_dump`] replays: one `section`
-/// (`pre-data`, `data` or `post-data`) or all of it, restricted to the entries `list` keeps
-/// ([`pg_restore_list`]'s format) when given.
+/// A [`PgDumpOptions::archive`] dump as a script [`pg_import_dump`] replays, restricted to the
+/// entries `list` keeps ([`pg_restore_list`]'s format) when given.
 pub(crate) async fn pg_restore_script(
     archive: &DumpFile,
-    section: Option<&str>,
     list: Option<&std::path::Path>,
     no_owner: bool,
     no_acl: bool,
@@ -3676,9 +3669,6 @@ pub(crate) async fn pg_restore_script(
     let script = DumpFile::new()?;
     let mut cmd = tokio::process::Command::new("pg_restore");
     cmd.arg("--file").arg(&script.path);
-    if let Some(section) = section {
-        cmd.arg(format!("--section={section}"));
-    }
     if let Some(list) = list {
         cmd.arg("--use-list").arg(list);
     }
@@ -4462,7 +4452,7 @@ async fn import_pg_database(
     } else {
         None
     };
-    let mut extensions =
+    let extensions =
         crate::datatable_extensions::read_extension_plan(&db, &source_pg, schema_only).await?;
     let dump = extensions.dump(&source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
@@ -4472,7 +4462,7 @@ async fn import_pg_database(
     // The target's role creates any extension it lacks. A cluster administrator creates them only
     // with a database, before anyone may write to it, and this target was created by an earlier
     // request.
-    extensions.restore(&db, dump, &target_pg).await?;
+    extensions.restore(&db, &dump, &target_pg).await?;
     if let Some(applied) = applied {
         crate::datatable_migrations::write_applied_migrations(&db, &target_pg, &applied).await?;
     }
