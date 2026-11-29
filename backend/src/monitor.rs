@@ -332,6 +332,11 @@ pub async fn initial_load(
                 .await
             },
         );
+        pass.setting(
+            windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
+            false,
+            |v| async move { windmill_common::instance_ip_allowlist::apply_setting(v.as_ref()) },
+        );
         pass.setting(API_BASE_URL_SETTING, false, |v| async move {
             apply_api_base_url(v)
         });

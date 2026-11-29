@@ -2106,6 +2106,16 @@ async fn process_notify_event(
                 windmill_common::global_settings::MCP_EXTERNAL_IDP_SETTING => {
                     crate::monitor::load_mcp_external_idp(db).await;
                 }
+                windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING => {
+                    match windmill_common::global_settings::load_value_from_global_settings(
+                        db, payload,
+                    )
+                    .await
+                    {
+                        Ok(v) => windmill_common::instance_ip_allowlist::apply_setting(v.as_ref()),
+                        Err(e) => tracing::error!("Error loading {payload}: {e:#}"),
+                    }
+                }
                 API_BASE_URL_SETTING => {
                     load_api_base_url(db).await;
                 }

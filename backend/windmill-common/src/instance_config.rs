@@ -1736,6 +1736,14 @@ pub async fn sync_global_settings_declarative(
     crate::global_settings::parse_mcp_external_idp(desired.get(idp_key))
         .map_err(|e| anyhow::anyhow!("{idp_key}: {e}"))?;
 
+    // No request here to check the lockout against: a list written from config is the
+    // operator's to keep reachable.
+    let allowlist_key = crate::global_settings::INSTANCE_IP_ALLOWLIST_SETTING;
+    if current.get(allowlist_key) != desired.get(allowlist_key) {
+        crate::instance_ip_allowlist::check_enable(desired.get(allowlist_key))
+            .map_err(|e| anyhow::anyhow!("{allowlist_key}: {e}"))?;
+    }
+
     let mut diff = diff_global_settings(current, desired, ApplyMode::Replace);
     let roles_key = crate::global_settings::WORKSPACE_ROLES_SETTING;
     let roles_written = diff.upserts.iter().any(|(k, _)| k == roles_key)

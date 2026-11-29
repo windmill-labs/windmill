@@ -396,3 +396,20 @@ Symbols, not line numbers, are cited: they drift less.
   approve and `login_links` refuse a restricted caller, since what they lead to is a session
   with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
   already passed the check) and JWTs the server mints for its own loopback calls.
+- **The instance IP allowlist** (`instance_ip_allowlist` setting, EE, `instance_ip_allowlist_ee.rs`)
+  refuses an `/api/` request before routing and authentication when its *enforced* client IP is
+  not listed; static assets and `/.well-known/` are not checked. Never the attributed view: behind
+  Cloudflare it sees the edge, and only Cloudflare Access or authenticated origin pulls restrict
+  an origin there. Enabling needs a valid license and explicit trust (trusted proxies or a client
+  IP header): under the private-range default any host on that network names its own address.
+  The settings handlers refuse a list that leaves out the saving request's own address; the
+  instance config sync has no request and skips that check. Turning it off is always allowed, a
+  lapsed license keeps a stored list enforced, and a CE build ignores one. Always passing:
+  requests with no connect info (in-process dispatch), a worker process's own API, loopback, the
+  trusted proxies themselves, and a request whose bearer is a valid job JWT (`job_id` set), which
+  is how jobs reach `BASE_INTERNAL_URL` from addresses no server can know; a job token proves no
+  more than running code on a worker, which already reaches the API. Everything else outside the
+  list passes only through a named exemption (webhooks, HTTP routes, native triggers and Slack/
+  Teams callbacks, public apps, health, agent worker protocol) or a listed path prefix, matched on
+  whole segments. Recovery: `INSTANCE_IP_ALLOWLIST_DISABLED=true` and a restart, or setting
+  `enabled` to false in `global_settings`, which every server reloads within seconds.

@@ -325,6 +325,31 @@ async fn set_request_client(
     windmill_common::trigger_history::scope_client(client, next.run(req)).await
 }
 
+/// Refuses, before routing and authentication, a request from an address the instance IP
+/// allowlist does not admit.
+async fn enforce_instance_ip_allowlist(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(ip) = windmill_common::instance_ip_allowlist::refused(
+        req.uri().path(),
+        req.uri().query(),
+        req.extensions(),
+        req.headers(),
+    )
+    .await
+    {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::FORBIDDEN,
+            format!(
+                "This Windmill instance does not accept requests from {ip}: it is not in the \
+                 instance IP allowlist."
+            ),
+        ));
+    }
+    next.run(req).await
+}
+
 /// Scope the request in its origin (client address and user agent), recorded on the audit
 /// entries it writes. A request routed in-process has no connect info and keeps the origin
 /// of the request that routed it.
@@ -1276,7 +1301,8 @@ pub async fn run_server(
             }
         })
         .fallback(static_assets::static_handler)
-        .layer(middleware_stack);
+        .layer(middleware_stack)
+        .layer(axum::middleware::from_fn(enforce_instance_ip_allowlist));
 
     let app = if disable_response_logs {
         app

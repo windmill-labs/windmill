@@ -683,6 +683,21 @@ pub fn serve_local_jobs_only() {
     LOCAL_JOBS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn serves_local_jobs_only() -> bool {
+    LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `ip` is one of the proxies the enforced view trusts.
+pub fn is_trusted_proxy(ip: IpAddr) -> bool {
+    current().enforced.is_trusted(canonical(ip))
+}
+
+/// Whether the trusted proxies were named rather than left to the private-range default.
+pub fn trust_is_explicit() -> bool {
+    let s = current();
+    s.trusted_proxies_set || s.enforced.header.is_some()
+}
+
 pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig) -> IpAddr {
     let peer = canonical(peer);
     if LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) || !cfg.is_trusted(peer) {

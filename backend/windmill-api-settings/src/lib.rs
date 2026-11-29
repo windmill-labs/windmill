@@ -37,6 +37,9 @@ use windmill_audit::{
 use windmill_common::hub_resource_types::{self, SyncSource};
 use windmill_common::utils::HTTP_CLIENT_PERMISSIVE as HTTP_CLIENT;
 use windmill_common::DB;
+use windmill_common::{
+    client_ip::ClientIp, global_settings::INSTANCE_IP_ALLOWLIST_SETTING, instance_ip_allowlist,
+};
 
 use ee_oss::validate_license_key;
 use windmill_common::usernames::generate_instance_username_for_all_users;
@@ -862,12 +865,20 @@ async fn workspace_fairness_settings_allowed() -> bool {
 pub async fn set_global_setting(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    ClientIp(client_ip): ClientIp,
     Path(key): Path<String>,
     Json(value): Json<Value>,
 ) -> error::Result<()> {
     require_super_admin(&db, &authed).await?;
     let value = value.value.unwrap_or(serde_json::Value::Null);
+    if key == INSTANCE_IP_ALLOWLIST_SETTING {
+        instance_ip_allowlist::check_write(Some(&value), client_ip)
+            .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
+    }
     set_global_setting_internal(&db, key.clone(), value.clone()).await?;
+    if key == INSTANCE_IP_ALLOWLIST_SETTING {
+        instance_ip_allowlist::log_write(Some(&value));
+    }
     audit_setting_write(&db, &authed, &key, Some(&value), None).await
 }
 
@@ -1338,6 +1349,10 @@ async fn run_setting_pre_write_hook(
             windmill_common::global_settings::parse_mcp_external_idp(Some(value))
                 .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
         }
+        INSTANCE_IP_ALLOWLIST_SETTING => {
+            instance_ip_allowlist::parse_setting(Some(value))
+                .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
+        }
         MAX_TOKEN_EXPIRATION_DAYS_SETTING => {
             windmill_common::global_settings::parse_max_token_expiration_days(Some(value))
                 .map_err(|e| {
@@ -1424,6 +1439,7 @@ async fn get_instance_config_yaml(
 async fn set_instance_config(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    ClientIp(client_ip): ClientIp,
     Json(desired): Json<InstanceConfig>,
 ) -> error::Result<()> {
     require_super_admin(&db, &authed).await?;
@@ -1468,10 +1484,26 @@ async fn set_instance_config(
         }
 
         for (key, value) in &settings_diff.upserts {
+            if key.as_str() == INSTANCE_IP_ALLOWLIST_SETTING {
+                instance_ip_allowlist::check_write(Some(value), client_ip)
+                    .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
+            }
             if key != EXTERNAL_INSTANCE_PG_SETTING {
                 run_setting_pre_write_hook(&db, key, value).await?;
             }
         }
+        let allowlist_written = settings_diff
+            .upserts
+            .iter()
+            .find(|(k, _)| k.as_str() == INSTANCE_IP_ALLOWLIST_SETTING)
+            .map(|(_, v)| Some(v.clone()))
+            .or_else(|| {
+                settings_diff
+                    .deletes
+                    .iter()
+                    .any(|k| k.as_str() == INSTANCE_IP_ALLOWLIST_SETTING)
+                    .then_some(None)
+            });
         if settings_diff
             .deletes
             .iter()
@@ -1494,6 +1526,9 @@ async fn set_instance_config(
 
         if ai_config_changed {
             bump_instance_ai_config_revision();
+        }
+        if let Some(v) = &allowlist_written {
+            instance_ip_allowlist::log_write(v.as_ref());
         }
         for key in settings_diff
             .upserts

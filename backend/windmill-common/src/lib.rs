@@ -82,6 +82,10 @@ pub mod guest_jwt;
 pub mod hub_resource_types;
 pub mod indexer;
 pub mod instance_config;
+pub mod instance_ip_allowlist_oss;
+pub use instance_ip_allowlist_oss as instance_ip_allowlist;
+#[cfg(all(feature = "private", feature = "enterprise"))]
+mod instance_ip_allowlist_ee;
 pub mod job_metrics;
 pub mod log_context;
 pub mod materialization;
