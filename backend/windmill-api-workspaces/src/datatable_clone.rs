@@ -28,13 +28,13 @@ use windmill_common::workspaces::{
 use windmill_common::{PgDatabase, DB};
 
 use crate::datatable_acl::connect_with_notices;
-use crate::datatable_extensions::{read_extension_plan, ExtensionPlan};
+use crate::datatable_extensions::{read_extension_plan, ExtensionPlan, PlannedDump};
 use crate::datatable_migrations::{
     lock_migration_runs_on, read_applied_migrations, write_applied_migrations, AppliedMigrations,
 };
 use crate::datatable_permissions::ensure_reaches_governing_datatable;
 use crate::workspaces::{
-    copy_database_settings, create_database_on_server, ensure_datatable_is_clonable, DumpFile,
+    copy_database_settings, create_database_on_server, ensure_datatable_is_clonable,
 };
 
 /// A database this request created and filled for the data tables of the fork on one source
@@ -468,7 +468,7 @@ async fn make_copy(
     // Ownership never carries over: the restore runs as the target's connection user. Grants do,
     // except on a cluster Windmill manages, which plants its own and where the replay below is what
     // reproduces the roles'.
-    let extensions = read_extension_plan(db, &server, schema_only).await?;
+    let mut extensions = read_extension_plan(db, &server, schema_only).await?;
     let dump = extensions.dump(&server, schema_only, managed).await?;
     let applied = match migrations_lock {
         Some(client) => Some(read_applied_migrations(&client).await?),
@@ -516,7 +516,7 @@ async fn make_copy(
         &governing,
         &server,
         &target,
-        &dump,
+        dump,
         &extensions,
         applied.as_ref(),
     )
@@ -558,7 +558,7 @@ async fn fill(
     governing: &GoverningDatatable,
     source: &PgDatabase,
     target: &PgDatabase,
-    dump: &DumpFile,
+    dump: PlannedDump,
     extensions: &ExtensionPlan,
     applied: Option<&AppliedMigrations>,
 ) -> Result<bool> {
