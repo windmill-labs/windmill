@@ -8714,15 +8714,20 @@ pub async fn run_workflow_as_code(
                 run_query.timeout,
                 None,
             ),
+            // The version the parent runs, not the path's latest: the parent's identity was
+            // granted to that version's code.
             JobKind::Script => {
+                let hash = job.script_hash.ok_or_else(|| {
+                    error::Error::BadRequest(format!("job {job_id} runs no script version"))
+                })?;
                 let userdb_authed =
                     UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
-                let script = RunnableRef::from_path(job.script_path(), false)?;
-                script_path_to_payload(
-                    &script,
-                    RunOrigin::Deployed,
-                    Some(userdb_authed),
-                    db.clone(),
+                let script_info =
+                    get_script_info_for_hash(Some(userdb_authed), &db, &w_id, hash.0).await?;
+                windmill_common::jobs::script_info_to_payload(
+                    script_info,
+                    job.script_path(),
+                    &db,
                     &w_id,
                     run_query.skip_preprocessor,
                 )
