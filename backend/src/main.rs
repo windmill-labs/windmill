@@ -1303,6 +1303,16 @@ Windmill Community Edition {GIT_VERSION}
                         worker_internal_server_killpill_rx,
                         base_internal_url.clone(),
                     )?;
+                    // Jobs run in this process's network namespace: while TRUSTED_PROXIES is
+                    // unset, the servers must stop believing this address before the first one.
+                    if let Connection::Sql(ref db) = conn {
+                        windmill_common::client_ip::register_worker_addresses(
+                            db.clone(),
+                            Duration::from_secs(10),
+                            killpill_rx.resubscribe(),
+                        )
+                        .await;
+                    }
                     let mut workers = vec![];
 
                     for i in 0..num_workers {

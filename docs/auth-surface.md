@@ -335,9 +335,21 @@ Symbols, not line numbers, are cited: they drift less.
     rate limit: loopback plus the private ranges, where the ingress or reverse proxy of a Helm or
     compose deployment sits, so those record client addresses with nothing configured.
 
-  A host that reaches the server directly from a private address, a job's container included,
-  can name any attributed address, so it must never grant access: token allowlists read the
-  enforced view. The login rate limit reads the attributed one on purpose: a private host can
+  A view that trusts private ranges by default never trusts the addresses Windmill's own
+  processes that run user code register in `client_ip_non_proxy`:
+  - **Workers** upsert, over their database connection, the source address of their route to
+    the database and of their default route, hold their first job until every server has polled
+    it (2s poll), refresh it every 30s and delete it on shutdown. They cannot register over HTTP:
+    their jobs call the worker's own API.
+  - **The debugger** (`windmill_extra`) has no database, so it calls
+    `POST /api/client_ip/non_proxy` before serving sessions. That endpoint registers only the
+    caller's own peer. It refuses a request carrying a forwarding header, and a peer whose
+    forwarding headers this process has believed, since either way the peer is a proxy.
+
+  A registration lapses 90s unrefreshed, since a dead pod's address may next be an ingress's.
+  Agent workers do not register, and neither does any other host on the private network: those
+  can still name any attributed address, so the attributed view must never grant access. Token
+  allowlists read the enforced view. The login rate limit reads the attributed one on purpose: a private host can
   then pick its per-IP bucket (the per-account and global tiers still bound it), where the
   enforced view would put everyone behind the ingress in one bucket a single client exhausts for
   all of them. Audit entries also keep `peer_ip` (when it differs) and `forwarded_for` (the

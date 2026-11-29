@@ -447,7 +447,7 @@ pub async fn run_server(
 ) -> anyhow::Result<()> {
     let user_db = UserDB::new(db.clone());
 
-    windmill_common::client_ip::init(killpill_rx.resubscribe()).await;
+    windmill_common::client_ip::init(db.clone(), killpill_rx.resubscribe()).await;
 
     for x in [&*HUB_CACHE_DIR] {
         DirBuilder::new()
@@ -1189,6 +1189,7 @@ pub async fn run_server(
                 })
                 .route("/version", get(git_v))
                 .route("/client_ip", get(client_ip))
+                .route("/client_ip/non_proxy", post(register_non_proxy))
                 .nest("/health/status", health::status_service())
                 .route("/min_keep_alive_version", get(min_keep_alive_version))
                 .route("/uptodate", get(is_up_to_date))
@@ -1442,6 +1443,19 @@ async fn client_ip(
     windmill_common::client_ip::ClientIp(ip): windmill_common::client_ip::ClientIp,
 ) -> String {
     ip.map(|ip| ip.to_string()).unwrap_or_default()
+}
+
+/// Registers the caller's own address as one whose forwarding headers are never believed. The
+/// debugger calls it, so a debug session cannot name its client address while `TRUSTED_PROXIES`
+/// is unset. Unauthenticated: a caller can only name itself.
+async fn register_non_proxy(
+    Extension(db): Extension<DB>,
+    req: axum::extract::Request,
+) -> windmill_common::error::JsonResult<windmill_common::client_ip::NonProxyRegistration> {
+    Ok(Json(
+        windmill_common::client_ip::register_non_proxy(&db, req.extensions(), req.headers())
+            .await?,
+    ))
 }
 
 async fn min_keep_alive_version() -> Json<serde_json::Value> {

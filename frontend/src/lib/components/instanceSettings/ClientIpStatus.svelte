@@ -77,6 +77,12 @@
 					{describe(status.enforced)}
 				</div>
 			{/if}
+			{#if status.non_proxies}
+				<div>
+					<span class="text-secondary">Never trusted, as Windmill workers or debuggers:</span>
+					{status.non_proxies.length ? status.non_proxies.join(', ') : 'none registered yet'}
+				</div>
+			{/if}
 			{#if status.client_ip_header}
 				<div>
 					<span class="text-secondary">Client IP header:</span>
@@ -110,7 +116,9 @@
 						<tr>
 							<Cell first><span class="font-mono text-xs">{f.peer}</span></Cell>
 							<Cell>
-								{#if f.attributed_only}
+								{#if f.non_proxy}
+									<Badge color="gray">Nothing (Windmill worker)</Badge>
+								{:else if f.attributed_only}
 									<Badge color="blue">Audit and rate limits</Badge>
 								{:else}
 									<Badge color="red">Nothing</Badge>
@@ -125,7 +133,8 @@
 			<div class="text-2xs text-secondary">
 				Seen by the server answering this page since it started. A peer believed by nothing is
 				recorded as the client: either a proxy missing from <code>TRUSTED_PROXIES</code>
-				or a client sending forwarding headers of its own, which are ignored.
+				or a client sending forwarding headers of its own, which are ignored. A Windmill worker or
+				debugger there means a job sent them.
 			</div>
 		{:else}
 			<div class="text-xs text-secondary">

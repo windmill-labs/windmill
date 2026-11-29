@@ -61,6 +61,38 @@ paths:
               schema:
                 type: string
 
+  /client_ip/non_proxy:
+    post:
+      summary: register the caller's address as never a proxy
+      description: |
+        Records the caller's own peer address as one whose forwarding headers are never believed
+        while TRUSTED_PROXIES is unset. Called by Windmill's debugger, which runs user code;
+        workers register through the database. A caller can only name itself. A request carrying
+        a forwarding header is refused, and so is a peer whose forwarding headers the server has
+        believed: either way the peer is a proxy.
+      operationId: registerNonProxy
+      tags:
+        - settings
+      security: []
+      responses:
+        "200":
+          description: whether the address was registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  registered:
+                    type: boolean
+                  known_for_secs:
+                    type: number
+                    nullable: true
+                  reason:
+                    type: string
+                    nullable: true
+                required:
+                  - registered
+
   /health/status:
     get:
       summary: health status
@@ -35203,6 +35235,12 @@ components:
           nullable: true
         enforced:
           $ref: "#/components/schemas/ClientIpTrustView"
+        non_proxies:
+          description: addresses registered by workers and the debugger, never trusted as proxies while TRUSTED_PROXIES is unset
+          type: array
+          nullable: true
+          items:
+            type: string
         attributed:
           description: absent when it is the enforced view
           allOf:
@@ -35218,6 +35256,9 @@ components:
               attributed_only:
                 type: boolean
                 description: audit entries and the login rate limit believe its forwarding headers, token IP allowlists do not
+              non_proxy:
+                type: boolean
+                description: a registered worker or debugger address, whose forwarding headers a job may have written
               last_seen:
                 type: string
                 format: date-time
@@ -35226,6 +35267,7 @@ components:
             required:
               - peer
               - attributed_only
+              - non_proxy
               - last_seen
               - requests
       required:
@@ -35350,7 +35392,7 @@ components:
           type: string
         client_ip:
           type: string
-          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. A host that reaches the server directly from a private address can name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
+          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Windmill's own workers and debugger register their addresses, which are never trusted, so a job cannot name its address here; another host that reaches the server directly from a private address can, and peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
         user_agent:
           type: string
           description: User-Agent header of the request.

@@ -1005,6 +1005,21 @@ mod tests {
     }
 
     #[test]
+    fn registered_worker_addresses_are_never_proxies() {
+        let h = headers(&[("x-forwarded-for", b"5.5.5.5")]);
+        // The set is process-wide: no other test uses 10.9.9.9.
+        NON_PROXIES.store(Arc::new(HashSet::from([ip("10.9.9.9")])));
+        let s = unset(false);
+        assert_eq!(resolve_client_ip(ip("10.9.9.9"), &h, s.attributed()), ip("10.9.9.9"));
+        assert_eq!(resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()), ip("5.5.5.5"));
+        let cloud = ClientIpSettings::new(None, false, None, true);
+        assert_eq!(resolve_client_ip(ip("10.9.9.9"), &h, cloud.enforced()), ip("10.9.9.9"));
+        // An explicit list is the admin's own.
+        let s = ClientIpSettings::new(Some("10.0.0.0/8"), false, None, false);
+        assert_eq!(resolve_client_ip(ip("10.9.9.9"), &h, s.enforced()), ip("5.5.5.5"));
+    }
+
+    #[test]
     fn public_peer_is_the_client() {
         let s = unset(false);
         let h = headers(&[("x-forwarded-for", b"10.0.0.9")]);
