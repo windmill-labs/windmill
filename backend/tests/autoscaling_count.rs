@@ -7,13 +7,15 @@ use sqlx::{Pool, Postgres};
 use windmill_autoscaling::apply_all_autoscaling;
 
 async fn setup(db: &Pool<Postgres>) -> anyhow::Result<()> {
-    sqlx::query(
+    let updated = sqlx::query(
         r#"UPDATE config SET config = config || '{"autoscaling": {"enabled": true, "min_workers": 2,
              "max_workers": 12, "integration": {"type": "dryrun"}}}'::jsonb
            WHERE name = 'worker__default'"#,
     )
     .execute(db)
-    .await?;
+    .await?
+    .rows_affected();
+    assert_eq!(updated, 1, "the default worker group config is seeded");
     Ok(())
 }
 
@@ -79,5 +81,30 @@ async fn above_max_applies_max_once_per_cooldown(db: Pool<Postgres>) -> anyhow::
         .await?;
     tick(&db).await?;
     assert_eq!(self::events(&db).await?.len(), 2);
+    Ok(())
+}
+
+/// A group restarting in place marks every worker draining while its pods remain replicas.
+#[sqlx::test(migrations = "./migrations")]
+async fn restarting_group_is_not_scaled_below_last_applied(db: Pool<Postgres>) -> anyhow::Result<()> {
+    setup(&db).await?;
+    sqlx::query(
+        "INSERT INTO autoscaling_event (worker_group, event_type, desired_workers, reason)
+         VALUES ('default', 'scaleout', 10, 'planted')",
+    )
+    .execute(&db)
+    .await?;
+    plant_workers(&db, 1, false).await?;
+    plant_workers(&db, 9, true).await?;
+
+    tick(&db).await?;
+    assert_eq!(events(&db).await?.len(), 1);
+
+    sqlx::query("UPDATE autoscaling_event SET applied_at = applied_at - interval '10 minutes'")
+        .execute(&db)
+        .await?;
+    tick(&db).await?;
+    let events = events(&db).await?;
+    assert_eq!(events.last().map(|e| e.0), Some(10), "{events:?}");
     Ok(())
 }
