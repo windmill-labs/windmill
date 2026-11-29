@@ -36,7 +36,8 @@
 		rawAppStorageKey,
 		rawAppCtx,
 		readRawAppStorage,
-		applyRawAppStorageOp
+		applyRawAppStorageOp,
+		uiBuilderFiles
 	} from './utils'
 	import { runDomQueryOnHtml, type RawAppDomQuery, type RawAppDomRequester } from './rawAppDom'
 	import InlinePrompt from '../copilot/chat/InlinePrompt.svelte'
@@ -1078,9 +1079,7 @@ addEventListener('message', function (e) {
 		iframeFiles = { ...newFiles }
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = Object.fromEntries(
-			Object.entries(newFiles).filter(([path, _]) => !path.endsWith('/'))
-		)
+		const files = uiBuilderFiles(newFiles)
 		target.postMessage(
 			{
 				type: 'setFiles',
@@ -1098,9 +1097,7 @@ addEventListener('message', function (e) {
 		const focus = iframeFocusPending === pathToSelect
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = Object.fromEntries(
-			Object.entries(newFiles).filter(([path, _]) => !path.endsWith('/'))
-		)
+		const files = uiBuilderFiles(newFiles)
 		target.postMessage(
 			{
 				type: 'setFilesAndSelect',

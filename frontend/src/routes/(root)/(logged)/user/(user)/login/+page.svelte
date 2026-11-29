@@ -21,7 +21,7 @@
 	import LoginHeading from '$lib/components/LoginHeading.svelte'
 	import { onMount } from 'svelte'
 	import { refreshSuperadmin } from '$lib/refreshUser'
-	import { isValidLogoutRedirect, toSameOriginRelativePath } from '$lib/logoutRedirect'
+	import { isValidLogoutRedirect, toRedirectTarget } from '$lib/logoutRedirect'
 	import { confirmPendingLoginMethod } from '$lib/lastLoginMethod'
 	import { parseAccountSettingsHash } from '$lib/components/sidebar/settings'
 
@@ -34,12 +34,11 @@
 		localStorage.removeItem('rd')
 	}
 	const rawRd = page.url.searchParams.get('rd') ?? rdFromStorage
-	// Reduce same-origin full URLs (e.g. the page URL persisted from
+	// Reduces same-origin full URLs (e.g. the page URL persisted from
 	// PublicApp.svelte's /a/[...path]) to relative paths so the post-login
-	// redirect can honor them. Without this, rd falls into the
-	// `startsWith('http')` branch and gets bounced to '/' (or worse, hung).
-	const sameOriginRd = toSameOriginRelativePath(rawRd)
-	const rd = sameOriginRd ?? rawRd
+	// redirect can honor them, and drops anything that is not a valid target:
+	// a signed-in visitor is redirected without seeing the form.
+	const rd = toRedirectTarget(rawRd) ?? undefined
 
 	let firstTime = $state(false)
 	// A third-party login creates the account on first use, so the page only offers sign-up

@@ -5,6 +5,16 @@ Symbols, not line numbers, are cited: they drift less.
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
   an existing cookie silently wins over it.
+- **The cookie counts only on requests from the instance's own origin**
+  (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
+  sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header
+  (plain http, old Safari), `Origin`, then `Referer`, must name the request's `Host`,
+  `X-Forwarded-Host` or `BASE_URL` host (ports ignored); with none of the three the request is
+  not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
+  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
+  are not covered except by `CrossSiteGetGuard` (Hub script runs). `same-site` is foreign: the
+  `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
+  (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
   some rows: the delete trigger (`notify_token_invalidation`, last replaced in
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every

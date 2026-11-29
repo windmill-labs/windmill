@@ -1,6 +1,6 @@
 //! Regression test for the MCP token-exfiltration vulnerability.
 //!
-//! `GET /api/w/{w}/resources/mcp_tools/{path}` builds an MCP client from a
+//! `POST /api/w/{w}/resources/mcp_tools/{path}` builds an MCP client from a
 //! resource whose `token` field is a `$var:` reference. Before the fix the token
 //! was resolved with `get_secret_value_as_admin` on the bare DB pool — no RLS,
 //! no audit — so any workspace member who could read an MCP *resource* could
@@ -38,9 +38,9 @@ fn client() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-async fn get(base: &str, path: &str, token: &str) -> (reqwest::StatusCode, String) {
+async fn list_tools(base: &str, path: &str, token: &str) -> (reqwest::StatusCode, String) {
     let resp = client()
-        .get(format!("{base}/{path}"))
+        .post(format!("{base}/{path}"))
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await
@@ -100,7 +100,7 @@ async fn test_mcp_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow::Result<()
     //      able to resolve the locked secret. They are denied (401) at the
     //      variable-RLS gate, before any MCP connection is attempted, and the
     //      secret never appears in the response.
-    let (status, body) = get(&base, path, "SECRET_TOKEN_3").await;
+    let (status, body) = list_tools(&base, path, "SECRET_TOKEN_3").await;
     assert_eq!(
         status,
         reqwest::StatusCode::UNAUTHORIZED,
@@ -125,7 +125,7 @@ async fn test_mcp_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow::Result<()
     //      resolves and the request only fails later at the connect/SSRF step.
     //      A different failure mode (not 401, reaches the connection) proves the
     //      legitimate read still works.
-    let (status, body) = get(&base, path, "SECRET_TOKEN").await;
+    let (status, body) = list_tools(&base, path, "SECRET_TOKEN").await;
     assert_ne!(
         status,
         reqwest::StatusCode::UNAUTHORIZED,

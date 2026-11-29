@@ -40,7 +40,11 @@
 	import Password from './Password.svelte'
 	import TextInput from './text_input/TextInput.svelte'
 	import { sameTopDomainOrigin } from '$lib/cookies'
-	import { isValidLogoutRedirect, toSameOriginRelativePath } from '$lib/logoutRedirect'
+	import {
+		isValidLogoutRedirect,
+		toRedirectTarget,
+		toSameOriginRelativePath
+	} from '$lib/logoutRedirect'
 	import InputError from './InputError.svelte'
 	import {
 		loginErrorDetail,
@@ -434,8 +438,9 @@
 	async function redirectUser() {
 		// Reduce same-origin full URLs to relative paths so deep links from
 		// e.g. /a/[...path] (which carry the full URL as rd) still navigate
-		// correctly instead of falling through to the cross-origin branch.
-		let resolvedRd = toSameOriginRelativePath(rd) ?? rd
+		// correctly instead of falling through to the cross-origin branch. A value that is
+		// not a valid target is dropped rather than handed to `goto`.
+		let resolvedRd = toRedirectTarget(rd) ?? undefined
 		if (resolvedRd?.startsWith('http')) {
 			if (isValidLogoutRedirect(resolvedRd)) {
 				window.location.href = resolvedRd
@@ -911,8 +916,8 @@
 				{#if enrollSetup && enrollOptional}
 					<h2 class="text-sm font-semibold text-emphasis">Set up two-factor authentication</h2>
 					<p class="text-xs text-secondary">
-						Protect {email} with a code from an authenticator app on top of its password. You can
-						also do this later from your user settings.
+						Protect {email} with a code from an authenticator app on top of its password. You can also
+						do this later from your user settings.
 					</p>
 				{:else if enrollSetup}
 					<h2 class="text-sm font-semibold text-emphasis">Set up two-factor authentication</h2>

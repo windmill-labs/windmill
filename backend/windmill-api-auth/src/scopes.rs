@@ -251,6 +251,11 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
         return ScopeAction::Run;
     }
 
+    // Lists a resource's tools; a POST only so that a navigation cannot reach it.
+    if method.eq_ignore_ascii_case("POST") && route_path.contains("/resources/mcp_tools/") {
+        return ScopeAction::Read;
+    }
+
     match method.to_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ScopeAction::Read,
         "POST" | "PUT" | "PATCH" | "DELETE" => ScopeAction::Write,

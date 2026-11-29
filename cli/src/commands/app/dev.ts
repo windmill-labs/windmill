@@ -50,6 +50,7 @@ import {
   hasFolderSuffix,
   loadNonDottedPathsSetting,
 } from "../../utils/resource_folders.ts";
+import { isAllowedHostHeader, isJobId } from "../../utils/dev_server_access.ts";
 import {
   createRecorderShellHTML,
   DEV_RECORDER_BUNDLE,
@@ -993,8 +994,28 @@ async function dev(opts: DevOptions, appFolder?: string) {
     res.end(createHTML("/dist/bundle.js", "/dist/bundle.css", appCtx));
   });
 
-  // Create WebSocket server on the same HTTP server
-  const wss = new WebSocketServer({ server });
+  // Its messages run runnables, SQL and API calls with the CLI's token, and a
+  // browser lets a page of any origin open `ws://localhost:<port>`: only the
+  // page this server serves, reached under a name DNS cannot re-point, may
+  // upgrade.
+  const wss = new WebSocketServer({
+    server,
+    verifyClient: (info: { req: http.IncomingMessage }) => {
+      const { origin, host: hostHeader } = info.req.headers;
+      if (
+        isOwnOrigin(origin, hostHeader) &&
+        isAllowedHostHeader(hostHeader, host)
+      ) {
+        return true;
+      }
+      log.warn(
+        colors.yellow(
+          `[WebSocket] Refused connection from origin ${JSON.stringify(origin)} (host ${JSON.stringify(hostHeader)})`,
+        ),
+      );
+      return false;
+    },
+  });
 
   // SQL migration state (defined here so it's accessible in WebSocket handler)
   const sqlToApplyPath = path.join(process.cwd(), "sql_to_apply");
@@ -1201,6 +1222,18 @@ async function dev(opts: DevOptions, appFolder?: string) {
           const result = await waitForJob(workspaceId, uuid);
           return { uuid, result };
         };
+
+        if (
+          (type === "waitJob" || type === "getJob" || type === "streamJob") &&
+          !isJobId(jobId)
+        ) {
+          respond(
+            type === "streamJob" ? "streamJobRes" : "backendRes",
+            { message: `Invalid job id: ${JSON.stringify(jobId)}` },
+            true,
+          );
+          return;
+        }
 
         switch (type) {
           case "backend": {

@@ -5,13 +5,18 @@
 <script lang="ts">
 	import { page } from '$app/state'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
-	import { Button } from '$lib/components/common'
+	import { Badge, Button } from '$lib/components/common'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import McpAccessPicker, { type McpAccess } from '$lib/components/mcp/McpAccessPicker.svelte'
-	import { UserService, WorkspaceService } from '$lib/gen'
-	import { listEveryWorkspace } from '$lib/mcpAuth'
+	import {
+		McpOauthService,
+		UserService,
+		WorkspaceService,
+		type GetMcpOauthServerClientResponse
+	} from '$lib/gen'
+	import { listEveryWorkspace, parseScopeParam } from '$lib/mcpAuth'
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
 	import Copy from 'lucide-svelte/icons/copy'
@@ -21,12 +26,23 @@
 	let isGateway = page.url.searchParams.get('gateway') === 'true'
 	let workspaceId = $state(page.url.searchParams.get('workspace_id') || '')
 	let clientId = page.url.searchParams.get('client_id') || ''
-	let clientName = page.url.searchParams.get('client_name') || 'Unknown Client'
 	let redirectUri = page.url.searchParams.get('redirect_uri') || ''
+	// The name and redirect URIs come from the client's registration, not from the URL: anyone
+	// can link here, and the client picked its own name when it registered itself.
+	let client = $state<GetMcpOauthServerClientResponse>()
+	let clientLookupFailed = $state(false)
+	const clientName = $derived(client?.client_name ?? '')
+	const redirectRegistered = $derived(client?.redirect_uris.includes(redirectUri) ?? false)
+	McpOauthService.getMcpOauthServerClient({ clientId })
+		.then((c) => (client = c))
+		.catch((e) => {
+			// Logged out: the root layout is already sending the browser to the login page.
+			if (e?.status === 401) return
+			clientLookupFailed = true
+		})
 	// What the client asked for seeds the access picker; what is approved is the picker's.
-	const askedScopes = (page.url.searchParams.get('scope') || 'mcp:all')
-		.split(' ')
-		.filter((s) => s.startsWith('mcp:'))
+	const parsedScopes = parseScopeParam(page.url.searchParams.get('scope') || 'mcp:all')
+	const askedScopes = (parsedScopes ?? []).filter((s) => s.startsWith('mcp:'))
 	// Both narrowings at once is a client requesting every scope it was offered, not a choice.
 	const requestedScopes =
 		askedScopes.includes('mcp:all') &&
@@ -45,9 +61,20 @@
 	// browser-executable schemes here too — this also neutralizes any client rows
 	// registered before the backend fix.
 	const DISALLOWED_REDIRECT_SCHEMES = ['javascript:', 'data:', 'vbscript:', 'blob:', 'file:']
+	// The code lands on `redirectUri` as a top-level GET, so this instance's own API is no
+	// callback either.
+	function isOwnApiUrl(url: URL): boolean {
+		if (url.origin !== window.location.origin) return false
+		try {
+			return /^\/+api(\/|$)/i.test(decodeURIComponent(url.pathname))
+		} catch {
+			return true
+		}
+	}
 	function isSafeRedirectUri(uri: string): boolean {
 		try {
-			return !DISALLOWED_REDIRECT_SCHEMES.includes(new URL(uri).protocol.toLowerCase())
+			const url = new URL(uri)
+			return !DISALLOWED_REDIRECT_SCHEMES.includes(url.protocol.toLowerCase()) && !isOwnApiUrl(url)
 		} catch {
 			return false
 		}
@@ -72,7 +99,12 @@
 		}
 	}
 	const loopbackRedirect = redirectUriValid && isLoopbackUri(redirectUri)
-	const redirectOrigin = redirectUriValid ? new URL(redirectUri).origin : ''
+	// Where the code goes. A private-use scheme (vscode://, cursor://) has an opaque origin.
+	function redirectDestination(uri: string): string {
+		const url = new URL(uri)
+		return url.origin !== 'null' ? url.origin : `${url.protocol}//${url.host}`
+	}
+	const redirectOrigin = redirectUriValid ? redirectDestination(redirectUri) : ''
 
 	let loading = $state(false)
 	let success = $state(false)
@@ -145,7 +177,7 @@
 	}
 
 	function onDeny() {
-		if (!redirectUriValid) return
+		if (!redirectUriValid || !redirectRegistered) return
 		// Redirect to client with error
 		const params = new URLSearchParams({
 			error: 'access_denied',
@@ -158,7 +190,7 @@
 	}
 
 	async function onApprove() {
-		if (!redirectUriValid) return
+		if (!redirectUriValid || !redirectRegistered) return
 		if (!grantsWorkspace) {
 			sendUserToast('Please select a workspace', true)
 			return
@@ -223,6 +255,20 @@
 	<CenteredModal title="Authorization Request">
 		<p class="text-center text-sm text-primary"> Error: invalid or unsafe redirect_uri </p>
 	</CenteredModal>
+{:else if clientLookupFailed || (client && !redirectRegistered)}
+	<CenteredModal title="Authorization Request">
+		<p class="text-center text-sm text-primary">
+			Error: unknown client, or a redirect_uri it did not register
+		</p>
+	</CenteredModal>
+{:else if !client}
+	<CenteredModal title="Authorization Request">
+		<p class="text-center text-sm text-secondary">Loading...</p>
+	</CenteredModal>
+{:else if !parsedScopes}
+	<CenteredModal title="Authorization Request">
+		<p class="text-center text-sm text-primary">Error: invalid scope</p>
+	</CenteredModal>
 {:else if !isGateway && !workspaceId}
 	<CenteredModal title="Authorization Request">
 		<p class="text-center text-sm text-primary">Error: missing workspace_id</p>
@@ -276,8 +322,9 @@
 				{/if}
 			</div>
 		{:else}
-			<p class="text-center text-sm text-primary mb-6">
+			<p class="text-center text-sm text-primary mb-2">
 				<span class="font-semibold text-accent">{clientName}</span>
+				<Badge color="yellow" small>Unverified app</Badge>
 				is requesting access to
 				{#if isGateway}
 					your Windmill workspaces.
@@ -287,12 +334,15 @@
 					workspace.
 				{/if}
 			</p>
-			{#if loopbackRedirect}
-				<p class="text-center text-xs text-secondary -mt-4 mb-6">
-					After you approve, {clientName} receives the sign-in at
-					<span class="font-mono">{redirectOrigin}</span>, an address on this computer.
-				</p>
-			{/if}
+			<p class="text-center text-xs text-secondary mb-2">
+				After you approve, the sign-in is sent to
+				<span class="font-mono font-semibold text-emphasis break-all">{redirectOrigin}</span
+				>{#if loopbackRedirect}, an address on this computer{/if}.
+			</p>
+			<p class="text-center text-2xs text-tertiary mb-6">
+				The app registered itself under this name, and Windmill has not checked who runs it. Approve
+				only if you started this sign-in and you recognize the address above.
+			</p>
 
 			{#if isGateway}
 				<div class="mb-6 flex flex-col gap-2">
