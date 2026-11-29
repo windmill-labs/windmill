@@ -2674,7 +2674,7 @@ async fn create_script_internal<'c>(
         .await?;
 
         let schedule = sqlx::query_as::<_, Schedule>(
-            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
+            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND script_path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
             .bind(&ns.path)
             .bind(&p_path)
             .bind(&w_id)
