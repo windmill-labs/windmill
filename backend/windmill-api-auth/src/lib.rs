@@ -488,7 +488,7 @@ where
         if is_scoped_token {
             let required = required_scope.as_string();
             let hint = if holds_path_scoped {
-                path_scoped_hint(&required_scope.domain, &required)
+                path_scoped_hint(&required)
             } else {
                 String::new()
             };
@@ -501,18 +501,11 @@ where
 }
 
 /// Appended when the token holds a path-scoped form of a scope the request needs whole.
-fn path_scoped_hint(domain: &str, required: &str) -> String {
-    if domain == "resources" && required.starts_with("resources:write") {
-        format!(
-            ". Resource types have no path, so a path-scoped {required}:<path> does not grant \
-             this; add {required}."
-        )
-    } else {
-        format!(
-            ". This request covers every path, so a path-scoped {required}:<path> does not grant \
-             it; add {required}."
-        )
-    }
+fn path_scoped_hint(required: &str) -> String {
+    format!(
+        ". This request is not limited to one path, so a path-scoped {required}:<path> does not \
+         grant it; add {required}."
+    )
 }
 
 /// A trigger or schedule runs what it names as its owner, in a background job that carries no

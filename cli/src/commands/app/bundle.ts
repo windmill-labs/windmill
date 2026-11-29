@@ -282,29 +282,37 @@ export async function ensureNodeModules(
   const targetDir = appDir ?? process.cwd();
   const nodeModulesPath = path.join(targetDir, "node_modules");
 
+  const runNpm = async (args: string[]) => {
+    const code = await new Promise<number>((resolve, reject) => {
+      const npm = spawn("npm", args, {
+        cwd: targetDir,
+        stdio: "inherit",
+        shell: true,
+      });
+      npm.on("close", (code) => resolve(code ?? 0));
+      npm.on("error", reject);
+    });
+    if (code !== 0) {
+      throw new Error(`npm ${args[0]} failed with exit code ${code}`);
+    }
+  };
+
   if (!fs.existsSync(nodeModulesPath)) {
     const args = runInstallScripts ? ["install"] : ["install", "--ignore-scripts"];
     log.info(
       colors.yellow(`📦 node_modules not found, running npm ${args.join(" ")}...`)
     );
-    const code = await new Promise<number>((resolve, reject) => {
-      const npmInstall = spawn("npm", args, {
-        cwd: targetDir,
-        stdio: "inherit",
-        shell: true,
-      });
-      npmInstall.on("close", (code) => resolve(code ?? 0));
-      npmInstall.on("error", reject);
-    });
-    if (code !== 0) {
-      throw new Error(`npm install failed with exit code ${code}`);
-    }
+    await runNpm(args);
     log.info(colors.green("✅ npm install completed"));
     if (!runInstallScripts) {
       log.info(
         `Lifecycle scripts were skipped. If a package needs its install script, run \`npm install\` in ${targetDir} first, or pass --run-install-scripts.`
       );
     }
+  } else if (runInstallScripts) {
+    // node_modules may come from an earlier install that skipped them.
+    log.info(colors.yellow("📦 running npm rebuild to run install scripts..."));
+    await runNpm(["rebuild"]);
   }
 }
 
