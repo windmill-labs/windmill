@@ -4822,8 +4822,9 @@ async fn execute_component(
 
             // The policy key covers only an inline script's own code, not the lock and modules
             // its `app_script` row runs with, so it cannot tell the deployed row from an older
-            // one (or from id-less code, which runs with neither). Once the deployed version has
-            // its lite value, a deployed row's code runs only through that row, and id-less code
+            // one (or from id-less code, which runs with neither). A row runs only if the deployed
+            // version names it, in its lite value or, until that exists, its full value. Once the
+            // lite value exists, a deployed row's code runs only through that row, and id-less code
             // only as the database studio's runtime-built queries, which have no row. Those are
             // limited to the languages it emits: the pin covers content, not language, and the
             // policy also pins frontend scripts, which must never run as e.g. bash.
@@ -4848,11 +4849,13 @@ async fn execute_component(
                             WHERE s.app = a.id AND s.code_sha256 = $4::text
                                 AND jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',
                                     jsonb_build_object('id', s.id)))
-                        ELSE coalesce(jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',
+                        ELSE coalesce(jsonb_path_exists(coalesce(l.value, v.value::jsonb),
+                            '$.**.inlineScript.id ? (@ == $id)',
                             jsonb_build_object('id', $3::bigint)), false)
                         END as \"may_run!\"
                     FROM app a
                     LEFT JOIN app_version_lite l ON l.id = a.versions[array_upper(a.versions, 1)]
+                    LEFT JOIN app_version v ON v.id = a.versions[array_upper(a.versions, 1)]
                     WHERE a.path = $1 AND a.workspace_id = $2",
                     path,
                     &w_id,
@@ -4862,7 +4865,14 @@ async fn execute_component(
                 .fetch_optional(&db)
                 .await?;
                 let may_run = payload.id.is_some() || id_less_sql;
-                if deployed.is_some_and(|d| d.has_lite && !(may_run && d.may_run)) {
+                let refused = deployed.is_some_and(|d| {
+                    if d.has_lite {
+                        !(may_run && d.may_run)
+                    } else {
+                        payload.id.is_some() && !d.may_run
+                    }
+                });
+                if refused {
                     return Err(Error::NotAuthorized(format!(
                         "This runnable is not part of the deployed version of app {path}, reload the app"
                     )));

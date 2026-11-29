@@ -771,7 +771,8 @@ where
 /// Carries the authority of the deploy, which every caller has authorized: it cancels and pushes
 /// runs at `script_path` without an `Authed` of its own. A replacement runs as the deployed
 /// version's identity when it names one and otherwise as the identity of the run it replaces, and
-/// a run only moves to a tag that identity may use.
+/// a run only moves to a tag that identity may use. A run that has its identity from its own
+/// version's `on_behalf_of` only moves when the deploy names one too or comes from that identity.
 ///
 /// Errors are logged, never returned: a deploy stands whatever happens to the runs of its earlier
 /// versions.
@@ -856,7 +857,7 @@ async fn restart_perpetual_runs_at_path(
         "SELECT q.id AS \"id!\", j.created_by, j.permissioned_as, j.permissioned_as_email, \
          j.trigger, j.trigger_kind AS \"trigger_kind: TriggerKindLabel\", j.preprocessed, \
          j.args AS \"args: sqlx::types::Json<HashMap<String, Box<RawValue>>>\", \
-         p.job_token_scopes AS \"job_token_scopes?\" \
+         p.job_token_scopes AS \"job_token_scopes?\", s.on_behalf_of AS version_on_behalf_of \
          FROM v2_job_queue q JOIN v2_job j USING (id) \
          JOIN script s ON s.workspace_id = j.workspace_id AND s.hash = j.runnable_id \
          LEFT JOIN job_perms p ON p.job_id = q.id \
@@ -925,6 +926,8 @@ struct PerpetualRunToRestart {
     args: Option<sqlx::types::Json<HashMap<String, Box<RawValue>>>>,
     /// Its effective token scopes: the replacement never holds a wider token.
     job_token_scopes: Option<Vec<String>>,
+    /// The identity its own version runs as, if that version names one.
+    version_on_behalf_of: Option<String>,
 }
 
 /// What every run at the path moves to.
@@ -947,10 +950,24 @@ async fn restart_perpetual_run(
     let RestartOnVersion { payload, tag, timeout, dedicated_worker, on_behalf_of } = version;
     let (email, permissioned_as) = match on_behalf_of {
         Some(obo) => (obo.email.clone(), obo.permissioned_as.clone()),
-        None => (
-            run.permissioned_as_email.clone(),
-            run.permissioned_as.clone(),
-        ),
+        None => {
+            // That identity belongs to the code of the run's own version: another deployer's
+            // code must not inherit it.
+            if run.version_on_behalf_of.as_deref().is_some_and(|obo| {
+                obo != windmill_common::users::username_to_permissioned_as(deployed_by)
+            }) {
+                tracing::warn!(
+                    "Perpetual run {} stays on its version: it runs as its version's \
+                     on_behalf_of and the deployed version of {script_path} names none",
+                    run.id
+                );
+                return Ok(());
+            }
+            (
+                run.permissioned_as_email.clone(),
+                run.permissioned_as.clone(),
+            )
+        }
     };
     let args = run.args.clone().map(|args| args.0).unwrap_or_default();
     // The run's own tag was checked when the loop started; the deployed version's has not

@@ -278,18 +278,43 @@ async fn test_app_script_run_derives_path(db: Pool<Postgres>) -> anyhow::Result<
     .fetch_one(&db)
     .await?;
 
-    let resp = authed(
-        client().post(format!("{ws}/apps_u/execute_component/{app_path}")),
-        "SECRET_TOKEN_2",
+    let run = || {
+        authed(
+            client().post(format!("{ws}/apps_u/execute_component/{app_path}")),
+            "SECRET_TOKEN_2",
+        )
+        .json(&json!({
+            "args": {},
+            "component": "comp",
+            "id": script_id,
+            "raw_code": { "language": "python3", "content": "", "path": CALLER_PATH }
+        }))
+        .send()
+    };
+
+    // Before its lite value exists, the deployed version's full value says which rows it runs.
+    let resp = run().await?;
+    let status = resp.status();
+    assert_eq!(
+        status,
+        401,
+        "a row the deployed version does not name must not run: {}",
+        resp.text().await?
+    );
+    sqlx::query(
+        "UPDATE app_version SET value = $2::jsonb::json
+         WHERE id = (SELECT versions[array_upper(versions, 1)] FROM app WHERE path = $1)",
     )
-    .json(&json!({
-        "args": {},
-        "component": "comp",
-        "id": script_id,
-        "raw_code": { "language": "python3", "content": "", "path": CALLER_PATH }
-    }))
-    .send()
+    .bind(app_path)
+    .bind(
+        json!({ "grid": [{ "data": { "componentInput": { "runnable": {
+        "inlineScript": { "id": script_id, "language": "python3" }
+    } } } }] }),
+    )
+    .execute(&db)
     .await?;
+
+    let resp = run().await?;
     let status = resp.status();
     let body = resp.text().await?;
     assert_eq!(

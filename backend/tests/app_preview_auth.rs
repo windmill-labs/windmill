@@ -315,8 +315,8 @@ async fn test_app_preview_authorization(db: Pool<Postgres>) -> anyhow::Result<()
     // 11. `raw_code` carrying an `app_script` `id` from another app must not run
     //     against this Viewer app: the row carries its own modules and lock, which
     //     would run under `vapp`'s identity. Here `999777` belongs to
-    //     `u/test-user/private`, not to the targeted `vapp`, so the id lookup
-    //     (scoped to the app) refuses it before any Viewer default applies.
+    //     `u/test-user/private`, not to the targeted `vapp`, whose deployed version
+    //     names no such row, so it is refused before any Viewer default applies.
     let resp = authed(
         client().post(format!("{base}/u/test-user/vapp")),
         "OPERATOR_TOKEN",
@@ -340,8 +340,8 @@ async fn test_app_preview_authorization(db: Pool<Postgres>) -> anyhow::Result<()
         "run-mode raw_code with another app's app_script id must be rejected against a Viewer app (got {status}): {body}"
     );
     assert!(
-        body.contains("does not belong to app u/test-user/vapp"),
-        "rejection must be the app scoping of the app_script id, got: {body}"
+        body.contains("not part of the deployed version of app u/test-user/vapp"),
+        "rejection must be the deployed version check of the app_script id, got: {body}"
     );
 
     // 12. Path confinement: the scope picker mints `apps:run:<path>` /
