@@ -240,8 +240,7 @@ pub async fn script_path_to_payload<'e>(
             )
         } else {
             let script_info =
-                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path)
-                    .await?;
+                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path).await?;
             script_info_to_payload(script_info, script_path, &db, w_id, skip_preprocessor).await?
         };
     Ok((
@@ -255,6 +254,9 @@ pub async fn script_path_to_payload<'e>(
 }
 
 /// The payload, tag, retention, timeout and identity a run of one script version gets.
+///
+/// Reads through `db` and authorizes nothing: callers must already have authorized the caller
+/// for `w_id` and for the version `script_info` was read from, as the run routes do.
 pub async fn script_info_to_payload(
     script_info: ScriptHashInfo<super::scripts::ScriptRunnableSettingsHandle>,
     script_path: &str,
