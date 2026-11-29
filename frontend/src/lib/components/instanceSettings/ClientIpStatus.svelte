@@ -18,7 +18,15 @@
 		return e ? (e.body ?? e.message ?? String(e)) : undefined
 	})
 
-	let attributedOnly = $derived(status?.forwarders.filter((f) => f.attributed_only) ?? [])
+	// Only private peers are worth naming in TRUSTED_PROXIES: an attributed-only public one is a
+	// Cloudflare edge, shared with every Cloudflare customer, which no allowlist may trust.
+	const PRIVATE_V4 = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
+	function isPrivate(ip: string): boolean {
+		return PRIVATE_V4.test(ip) || /^f[cd][0-9a-f]{2}:/i.test(ip)
+	}
+	let privateAttributedOnly = $derived(
+		status?.forwarders.filter((f) => f.attributed_only && isPrivate(f.peer)) ?? []
+	)
 	let ownRequestUntrusted = $derived(
 		status?.forwarding_header != undefined && status.client_ip === status.peer
 	)
@@ -85,13 +93,14 @@
 			{/if}
 		</div>
 
-		{#if $enterpriseLicense && status.attributed && attributedOnly.length > 0}
+		{#if $enterpriseLicense && !status.trusted_proxies_set && privateAttributedOnly.length > 0}
 			<Alert type="info" title="Token IP allowlists see the proxy's address">
 				<code>TRUSTED_PROXIES</code> is unset, so audit entries and the login rate limit believe the
 				proxies on private addresses, but token IP allowlists do not: a host on a private network
 				could name any address. To restrict tokens by client address, set
 				<code>TRUSTED_PROXIES</code> to your proxies' addresses (for example
-				<code>{attributedOnly[0].peer}</code>, or the subnet of your load balancer).
+				<code>{privateAttributedOnly[0].peer}</code>, or the subnet of your load balancer). Never
+				list Cloudflare's ranges there: use <code>TRUST_CLOUDFLARE</code>.
 			</Alert>
 		{/if}
 
