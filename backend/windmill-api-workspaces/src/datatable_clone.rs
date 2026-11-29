@@ -469,7 +469,7 @@ async fn make_copy(
     // except on a cluster Windmill manages, which plants its own and where the replay below is what
     // reproduces the roles'.
     let extensions = read_extension_plan(db, &server, schema_only).await?;
-    let dump = extensions.dump(&server, schema_only, managed).await?;
+    let dump = extensions.dump(db, &server, schema_only, managed).await?;
     let applied = match migrations_lock {
         Some(client) => Some(read_applied_migrations(&client).await?),
         None => None,

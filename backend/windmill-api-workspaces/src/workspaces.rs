@@ -4454,7 +4454,7 @@ async fn import_pg_database(
     };
     let extensions =
         crate::datatable_extensions::read_extension_plan(&db, &source_pg, schema_only).await?;
-    let dump = extensions.dump(&source_pg, schema_only, no_acl).await?;
+    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,

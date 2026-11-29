@@ -198,6 +198,7 @@ impl ExtensionPlan {
     /// carries over, as the restore runs as the target's connection user.
     pub(crate) async fn dump(
         &self,
+        db: &DB,
         source: &PgDatabase,
         schema_only: bool,
         no_acl: bool,
@@ -219,6 +220,16 @@ impl ExtensionPlan {
             },
         )
         .await?;
+        // A hypertable made since the plan was read would be dumped as a plain table without its
+        // chunks. One made after the dump's snapshot is not in the dump at all.
+        if self.extensions.iter().any(|e| e.name == TIMESCALEDB) {
+            let (client, connection) = source.connect(Some(db)).await?;
+            let join_handle = tokio::spawn(async move { connection.await });
+            let refused = refuse_hypertables(&client, &source.dbname).await;
+            drop(client);
+            windmill_common::shutdown_pg_connection(join_handle).await?;
+            refused?;
+        }
         let list = self.restore_list(&archive).await?;
         pg_restore_script(
             &archive,
