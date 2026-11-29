@@ -53,7 +53,15 @@ export async function main(
 		await fs.mkdir(path.dirname(abs), { recursive: true })
 		await fs.writeFile(abs, content)
 	}
+	// bun reads `bunfig.toml` from the build directory, and its settings (install scanners,
+	// preloads) load modules from the app. The build is the deployer's job, and the app's
+	// files may have been written by someone else.
+	const bunfig = path.join(dir, 'bunfig.toml')
 	for (const [p, content] of Object.entries(files ?? {})) {
+		if (target(p) === bunfig) {
+			console.log("ignoring the app's bunfig.toml")
+			continue
+		}
 		await write(p, content)
 	}
 	// `ui/` next to the app is where `wmill app bundle` looks for the shared UI.
@@ -66,8 +74,13 @@ export async function main(
 	// Piped rather than inherited so the output can go in the error too, then
 	// echoed either way — the job's log is where someone looks to see what the
 	// build did.
+	// The install and the build read the app's files (an `.npmrc` expands `${VAR}`), so they
+	// get the worker's environment without the job's own credentials.
+	const env = Object.fromEntries(
+		Object.entries(process.env).filter(([k]) => !k.startsWith('WM_'))
+	)
 	const spawn = (argv: string[]) => {
-		const proc = Bun.spawnSync(argv, { cwd: dir, stdout: 'pipe', stderr: 'pipe' })
+		const proc = Bun.spawnSync(argv, { cwd: dir, env, stdout: 'pipe', stderr: 'pipe' })
 		const output = proc.stdout.toString() + proc.stderr.toString()
 		console.log(output)
 		return { ok: proc.exitCode === 0, output }
