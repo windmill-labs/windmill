@@ -466,6 +466,7 @@ where
 {
     if let Some(scopes) = authed.scopes.as_ref() {
         let mut is_scoped_token = false;
+        let mut holds_path_scoped = false;
         let required_scope = ScopeDefinition::from_required_scope_string(&required())?;
         for scope in scopes {
             if !scope.starts_with("if_jobs:filter_tags:") {
@@ -475,19 +476,43 @@ where
 
                 match ScopeDefinition::from_scope_string(scope) {
                     Ok(scope) if scope.grants(&required_scope) => return Ok(()),
+                    Ok(scope) if required_scope.resource.is_none() && scope.resource.is_some() => {
+                        let unpathed = ScopeDefinition { resource: None, ..scope };
+                        holds_path_scoped |= unpathed.grants(&required_scope);
+                    }
                     _ => {}
                 }
             }
         }
 
         if is_scoped_token {
+            let required = required_scope.as_string();
+            let hint = if holds_path_scoped {
+                path_scoped_hint(&required_scope.domain, &required)
+            } else {
+                String::new()
+            };
             return Err(Error::PermissionDenied(format!(
-                "Required scope: {}",
-                required_scope.as_string()
+                "Required scope: {required}{hint}"
             )));
         }
     }
     Ok(())
+}
+
+/// Appended when the token holds a path-scoped form of a scope the request needs whole.
+fn path_scoped_hint(domain: &str, required: &str) -> String {
+    if domain == "resources" && required.starts_with("resources:write") {
+        format!(
+            ". Resource types have no path, so a path-scoped {required}:<path> does not grant \
+             this; add {required}."
+        )
+    } else {
+        format!(
+            ". This request covers every path, so a path-scoped {required}:<path> does not grant \
+             it; add {required}."
+        )
+    }
 }
 
 /// A trigger or schedule runs what it names as its owner, in a background job that carries no
@@ -676,7 +701,8 @@ pub fn ensure_scopes_within(
             {
                 return Err(Error::PermissionDenied(format!(
                     "A scope-restricted token can only grant MCP scopes together with every scope \
-                     it holds, including '{missing}'"
+                     it holds, including '{missing}'. Request the MCP scopes together with \
+                     '{missing}', or create the token from your session."
                 )));
             }
         }
@@ -1990,6 +2016,19 @@ mod tests {
         let allowed = build_scope_path_predicate(&authed, "resources", "read");
         assert!(!allowed("x,f/team/db"));
         assert!(!allowed("*"));
+    }
+
+    #[test]
+    fn check_scopes_names_the_whole_scope_a_path_scoped_token_lacks() {
+        let authed = authed_with_scopes(Some(vec!["variables:read:u/alice/x"]));
+        let err = check_scopes(&authed, || "variables:read".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("add variables:read."), "{err}");
+        let err = check_scopes(&authed, || "resources:write".into())
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("path-scoped"), "{err}");
     }
 
     #[test]

@@ -1107,8 +1107,11 @@ impl<B: McpBackend> Runner<B> {
                 None => false,
             };
             if !listed {
-                return Err(ErrorData::internal_error(
-                    format!("Access denied: tool '{name}' is outside this token's selection"),
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "Hub tool '{name}' is not in this token's selection. Add mcp:hub:<app> \
+                         (e.g. mcp:hub:slack) or use mcp:all."
+                    ),
                     None,
                 ));
             }
