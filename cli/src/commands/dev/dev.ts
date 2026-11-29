@@ -276,9 +276,14 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
   // Paths the dev socket reads and writes come from its client: a message
   // names a file, and a flow.yaml (which a message can rewrite) names its
   // `!inline` files and the scripts it calls. None may resolve outside the
-  // checkout.
+  // checkout. Relative paths resolve against the cwd, which can spell the
+  // checkout differently from its realpath (a Windows 8.3 short name such as
+  // `RUNNER~1`, a symlinked parent), so either spelling counts as inside.
+  const cwd = process.cwd();
+  const isInCheckout = (p: string) =>
+    isWithinFolder(base, p) || isWithinFolder(cwd, p);
   function inCheckout(p: string): string {
-    if (!isWithinFolder(base, p)) {
+    if (!isInCheckout(p)) {
       throw new Error(`${p} is outside of ${base}`);
     }
     return p;
@@ -291,7 +296,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     });
     // Outside the checkout is not a local script: the deployed one is used.
     return (p: string) =>
-      isWithinFolder(base, p) ? read(p) : Promise.resolve(undefined);
+      isInCheckout(p) ? read(p) : Promise.resolve(undefined);
   };
 
   // Resolve relative imports from local (not-yet-deployed) content so dev-page
