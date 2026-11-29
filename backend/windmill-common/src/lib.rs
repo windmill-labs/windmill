@@ -2736,57 +2736,25 @@ pub fn get_latest_deployed_hash_for_path<'e>(
     async move {
         let cache_key = (w_id.to_string(), script_path.to_string());
         let use_cache = !DEPLOYED_SCRIPT_CACHE_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
-        let mut computed_hash = None;
+        // Resolved without the caller's RLS: the cache serves every caller, with an identity or
+        // none, so it must hold the path's deployed version, not the newest one a caller sees.
         let hash = match DEPLOYED_SCRIPT_HASH_CACHE
             .get(&cache_key)
-            .filter(|_| use_cache)
+            .filter(|cached| use_cache && cached.expires_at > std::time::Instant::now())
         {
-            Some(cached_hash)
-                if cached_hash.expires_at > std::time::Instant::now()
-                    && db.as_ref().is_none_or(|x| {
-                        let r = HASH_PERMS_CACHE
-                            .check_perms_in_cache(x.authed, ScriptHash(cached_hash.id));
-                        computed_hash = Some(r.1);
-                        return r.0;
-                    }) =>
-            {
+            Some(cached_hash) => {
                 tracing::debug!(
                     "Using cached script hash {} for {script_path}",
                     cached_hash.id
                 );
                 cached_hash.id
             }
-            _ => {
+            None => {
                 tracing::debug!("Fetching script hash for {script_path}");
-                let latest = if let Some(db) = db {
-                    let authed = db.authed;
-                    let mut conn = db.acquire().await?;
-                    let latest =
-                        get_latest_deployed_script_hash(&mut *conn, script_path, w_id).await?;
-                    if let Some(hash) = latest.hash {
-                        HASH_PERMS_CACHE.insert(
-                            computed_hash.unwrap_or_else(|| PermsCache::compute_hash(authed)),
-                            ScriptHash(hash),
-                        );
-                    } else {
-                        // Release the user-db connection first: holding it while taking a
-                        // second one from the same pool starves the pool under a burst of
-                        // requests for paths the caller cannot see.
-                        drop(conn);
-                        let mut conn = db2.acquire().await?;
-                        let exists = get_latest_script_hash(&mut *conn, script_path, w_id)
-                            .await?
-                            .is_some();
-                        if exists {
-                            return Err(Error::NotAuthorized(format!("You are not authorized to access this script: {script_path} (but it exists). Your permissions are: {:?}", authed)));
-                        }
-                    }
-                    latest
-                } else {
+                let latest = {
                     let mut conn = db2.acquire().await?;
                     get_latest_deployed_script_hash(&mut *conn, script_path, w_id).await?
                 };
-
                 let hash = utils::not_found_if_none(latest.hash, "script", script_path)?;
                 if use_cache {
                     let ttl = if latest.pending_lock {
@@ -2802,10 +2770,30 @@ pub fn get_latest_deployed_hash_for_path<'e>(
                         },
                     );
                 }
-
                 hash
             }
         };
+
+        if let Some(db) = db {
+            let authed = db.authed;
+            let (cached, authed_hash) =
+                HASH_PERMS_CACHE.check_perms_in_cache(authed, ScriptHash(hash));
+            if !cached {
+                let mut conn = db.acquire().await?;
+                let visible = sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM script WHERE hash = $1 AND workspace_id = $2)",
+                    hash,
+                    w_id
+                )
+                .fetch_one(&mut *conn)
+                .await?
+                .unwrap_or(false);
+                if !visible {
+                    return Err(Error::NotAuthorized(format!("You are not authorized to access this script: {script_path} (but it exists). Your permissions are: {:?}", authed)));
+                }
+                HASH_PERMS_CACHE.insert(authed_hash, ScriptHash(hash));
+            }
+        }
 
         get_script_info_for_hash(None, &db2, w_id, hash).await
     }
