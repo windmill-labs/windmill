@@ -11,6 +11,7 @@
 	import { superadmin, userStore, usersWorkspaceStore, workspaceStore } from '$lib/stores'
 	import { parseMaxTokenExpirationDays } from '$lib/tokenExpiration'
 	import { parseHttpUrl } from '$lib/logoutRedirect'
+	import AdminRelianceNotice from '$lib/components/settings/AdminRelianceNotice.svelte'
 
 	const rawPort = Number(page.url.searchParams.get('port'))
 	const port = rawPort == 0 || Number.isNaN(rawPort) ? 80 : rawPort
@@ -181,6 +182,14 @@
 					size="xs"
 				/>
 			{/if}
+		</div>
+	{/if}
+	{#if isAdminSomewhere && !carryAdmin && !carrySuperAdmin}
+		<div class="pt-4">
+			<AdminRelianceNotice
+				workspaceIds={reach === 'workspace' && cliWorkspace ? [cliWorkspace] : undefined}
+				scopes={undefined}
+			/>
 		</div>
 	{/if}
 	{#if callbackUrl && !isLoopback(callbackUrl.hostname)}

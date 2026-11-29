@@ -148,7 +148,12 @@ Symbols, not line numbers, are cited: they drift less.
   tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
   stores the `super_admin` request on its code and refresh rows, and each exchange re-checks
   `password`. A new path minting a token must ask the same questions, or it reaches a different
-  set of workspaces than the others.
+  set of workspaces than the others. What withholding admin costs is reported, not enforced,
+  in `windmill-api/src/admin_reliance.rs`: `POST /tokens/admin_reliance` lists what a token of
+  given scopes reaches only through the caller's admin role (the token forms and the inspector
+  show it), and `hint_withheld_admin` appends a hint to a workspace route's refusal when the
+  credential withholds admin its owner holds there. A new admin-only action belongs in its
+  `ADMIN_ONLY` list.
 - **Editing a token widens it only as far as the caller could mint it**
   (`tokens/update_scopes`, `tokens/update_limits` for expiration and `allowed_ips`). Narrowing is
   always allowed; a change that widens any of them (scopes outside the stored ones, a later or

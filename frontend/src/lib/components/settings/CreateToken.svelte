@@ -18,6 +18,7 @@
 	import TokenInspector from './TokenInspector.svelte'
 	import CollapseLink from '../CollapseLink.svelte'
 	import ScopesPicker from './ScopesPicker.svelte'
+	import AdminRelianceNotice from './AdminRelianceNotice.svelte'
 	import { parseMaxTokenExpirationDays } from '$lib/tokenExpiration'
 
 	import TextInput from '../text_input/TextInput.svelte'
@@ -307,15 +308,12 @@
 	)
 	const mcpReachesWorkspaces = $derived(mcpAllWorkspaces || mcpWorkspaces.length > 0)
 	const tokenWorkspaceId = $derived(
-		mcpCreationMode
-			? mcpBoundWorkspace
-			: newTokenReach === 'all'
-				? undefined
-				: newTokenWorkspace
+		mcpCreationMode ? mcpBoundWorkspace : newTokenReach === 'all' ? undefined : newTokenWorkspace
 	)
 	// Offered to who holds admin rights here; the server holds the token within the owner's
 	// rights in each workspace, so this only hides a switch that would do nothing.
 	const canCarryAdmin = $derived(!!$userStore?.is_admin || !!$superadmin)
+	const standardScopes = $derived(scopes ?? pickedScopes ?? undefined)
 	const tokenWorkspaceItems = $derived(workspaces.map((w) => ({ label: w.name, value: w.id })))
 	const workspacesScope = $derived(
 		mcpCreationMode && !mcpAllWorkspaces && mcpWorkspaces.length > 1
@@ -414,6 +412,9 @@
 						size="xs"
 					/>
 				{/if}
+				{#if carryAdmin || mcpSuperAdmin}
+					{@render scopesBoundRights(true, true)}
+				{/if}
 			{/snippet}
 		</McpAccessPicker>
 		{#if !mcpOnly}
@@ -438,6 +439,12 @@
 				>
 			</div>
 		{/if}
+		{#if canCarryAdmin && !carryAdmin && !mcpSuperAdmin}
+			<AdminRelianceNotice
+				workspaceIds={mcpAllWorkspaces ? undefined : mcpWorkspaces}
+				scopes={mcpScopes}
+			/>
+		{/if}
 		<div class="flex">
 			<Button
 				onclick={() => createToken(true)}
@@ -457,10 +464,25 @@
 		options={{
 			right: 'Workspace admin rights',
 			rightTooltip:
-				'The token carries your admin rights in the workspaces it reaches. Off, it acts as a regular member there.'
+				'The token carries your admin rights in the workspaces it reaches, within its scopes. Off, it acts as a regular member there.'
 		}}
 		size="xs"
 	/>
+{/snippet}
+
+{#snippet scopesBoundRights(scoped: boolean, mcp: boolean)}
+	<p class="text-2xs text-hint">
+		{#if mcp}
+			Its access above still applies: these rights reach items you are not a member of, only through
+			the tools that access allows.
+		{:else if scoped}
+			Its scopes still apply: these rights reach items you are not a member of, only for what the
+			scopes allow. They add nothing the scopes leave out.
+		{:else}
+			With no scopes, the token can do everything these rights let you do. Pick scopes below to
+			bound it.
+		{/if}
+	</p>
 {/snippet}
 
 {#snippet mcpWorkspacePicker()}
@@ -617,7 +639,6 @@
 						</p>
 					{/if}
 				</div>
-
 			</div>
 
 			{#if !lockWorkspace}
@@ -668,6 +689,9 @@
 							size="xs"
 						/>
 					{/if}
+					{#if carryAdmin || carrySuperAdmin}
+						{@render scopesBoundRights((standardScopes?.length ?? 0) > 0, false)}
+					{/if}
 				</div>
 			{/if}
 
@@ -707,6 +731,16 @@
 						workspaceId={scopeWorkspaceId}
 						bind:value={pickedScopes}
 						bind:readOnly
+					/>
+				</div>
+			{/if}
+
+			{#if canCarryAdmin && !carryAdmin && !carrySuperAdmin}
+				<div class="mt-4">
+					<AdminRelianceNotice
+						workspaceIds={tokenWorkspaceId ? [tokenWorkspaceId] : undefined}
+						scopes={standardScopes}
+						{readOnly}
 					/>
 				</div>
 			{/if}
