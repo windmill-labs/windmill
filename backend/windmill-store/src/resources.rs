@@ -25,7 +25,7 @@ use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCh
 
 use crate::secret_backend_ext::rename_vault_secret;
 use crate::var_resource_cache::{auth_identity, cache_resource, get_cached_resource};
-use crate::variables::{describe_authed, describe_extra_perms};
+use crate::variables::{access_denied_message, folder_perms_of};
 use windmill_common::utils::{
     check_proper_path, check_proper_type_name, escape_ilike_pattern, sanitize_db_error,
     BulkDeleteRequest,
@@ -737,33 +737,14 @@ pub async fn explain_resource_perm_error(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Resource {} not found", path)))?;
-    if path.starts_with("f/") {
-        let folder = path.split("/").nth(1).ok_or_else(|| {
-            Error::BadRequest(format!(
-                "path {} should have at least 2 components separated by /",
-                path
-            ))
-        })?;
-        let folder_extra_perms = sqlx::query_scalar!(
-            "SELECT extra_perms from folder WHERE name = $1 AND workspace_id = $2",
-            folder,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?;
-        return Err(Error::NotAuthorized(format!(
-            "Resource exists but you don't have access to it:\nresource perms: {}\nfolder perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_extra_perms(folder_extra_perms.as_ref()),
-            describe_authed(Some(authed))
-        )));
-    } else {
-        return Err(Error::NotAuthorized(format!(
-            "Resource exists but you don't have access to it:\nresource perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_authed(Some(authed))
-        )));
-    }
+    let folder_perms = folder_perms_of(path, w_id, db).await?;
+    Err(Error::NotAuthorized(access_denied_message(
+        "resource",
+        path,
+        &extra_perms,
+        folder_perms.as_ref().map(Option::as_ref),
+        Some(authed),
+    )))
 }
 
 async fn custom_component(

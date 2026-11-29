@@ -66,6 +66,7 @@ use windmill_common::{utils::GIT_VERSION, INSTANCE_NAME};
 use crate::scim_oss::has_scim_token;
 use windmill_common::error::AppError;
 
+mod admin_reliance;
 mod ai;
 #[cfg(feature = "private")]
 mod ai_free_tier_ee;
@@ -477,6 +478,7 @@ pub async fn run_server(
         .layer(Extension(auth_cache.clone()))
         .layer(Extension(job_index_reader))
         .layer(Extension(log_index_reader))
+        .layer(axum::middleware::from_fn(admin_reliance::hint_withheld_admin))
         // .layer(Extension(index_writer))
         .layer(axum::middleware::from_fn(session_hint::mirror_session_cookie))
         .layer(CookieManagerLayer::new())
