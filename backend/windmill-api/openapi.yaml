@@ -45,10 +45,10 @@ paths:
     get:
       summary: get the caller's IP address
       description: |
-        The address of the client making the request, as Windmill resolves it for per-IP checks such
-        as token IP allowlists: forwarding headers are believed only from the proxies in
-        TRUSTED_PROXIES. Behind a proxy that is not listed, this is the proxy's address. Empty when
-        the server cannot tell.
+        The address of the client making the request, as token IP allowlists see it: forwarding
+        headers are believed only from the proxies in TRUSTED_PROXIES, or, when it is unset, from
+        loopback and the private ranges, never from Cloudflare. Behind a proxy that is not trusted,
+        this is the proxy's address. Empty when the server cannot tell.
       operationId: getClientIp
       tags:
         - settings
@@ -2286,6 +2286,25 @@ paths:
           content:
             application/json:
               schema: {}
+
+  /settings/client_ip_diagnostics:
+    get:
+      summary: what the server believes about the caller's client IP and the proxies it has seen
+      description: |
+        Superadmin only. How the server resolves the client address of this very request, which
+        proxies it trusts for token IP allowlists (enforced) and, when it differs by Cloudflare, for
+        audit entries and login rate limits (attributed), and the peers whose forwarding headers
+        were not believed, as seen by the server process answering.
+      operationId: getClientIpDiagnostics
+      tags:
+        - setting
+      responses:
+        "200":
+          description: client IP diagnostics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientIpDiagnostics"
 
   /settings/smtp_configured:
     get:
@@ -35132,6 +35151,88 @@ components:
         ws_specific:
           type: boolean
 
+    ClientIpTrustView:
+      type: object
+      properties:
+        networks:
+          type: array
+          items:
+            type: string
+        hosts:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              addresses:
+                type: array
+                items:
+                  type: string
+            required:
+              - name
+              - addresses
+        cloudflare:
+          type: boolean
+      required:
+        - networks
+        - hosts
+        - cloudflare
+
+    ClientIpDiagnostics:
+      type: object
+      properties:
+        peer:
+          type: string
+          nullable: true
+        forwarding_header:
+          type: string
+          nullable: true
+        client_ip:
+          type: string
+          nullable: true
+          description: as audit entries and the login rate limit record it
+        enforced_client_ip:
+          type: string
+          nullable: true
+          description: as token IP allowlists see it
+        trusted_proxies_set:
+          type: boolean
+        client_ip_header:
+          type: string
+          nullable: true
+        enforced:
+          $ref: "#/components/schemas/ClientIpTrustView"
+        attributed:
+          description: absent when it is the enforced view, which it differs from only by Cloudflare
+          allOf:
+            - $ref: "#/components/schemas/ClientIpTrustView"
+          nullable: true
+        forwarders:
+          type: array
+          items:
+            type: object
+            properties:
+              peer:
+                type: string
+              attributed_only:
+                type: boolean
+                description: a Cloudflare edge, believed by audit entries and the login rate limit, never by token IP allowlists
+              last_seen:
+                type: string
+                format: date-time
+              requests:
+                type: integer
+            required:
+              - peer
+              - attributed_only
+              - last_seen
+              - requests
+      required:
+        - trusted_proxies_set
+        - enforced
+        - forwarders
+
     AuditLog:
       type: object
       properties:
@@ -35249,10 +35350,16 @@ components:
           type: string
         client_ip:
           type: string
-          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable (loopback by default, plus the private ranges on Windmill Cloud), so behind a reverse proxy this is the proxy's address until it is listed. Absent on entries no request stands behind.
+          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
         user_agent:
           type: string
           description: User-Agent header of the request.
+        peer_ip:
+          type: string
+          description: Address the connection itself came from, when it is not client_ip (the proxy that forwarded the request).
+        forwarded_for:
+          type: string
+          description: The forwarding header as the request carried it (CLIENT_IP_HEADER when set, else X-Forwarded-For), whether or not its sender was trusted.
       required:
         - workspace_id
         - id

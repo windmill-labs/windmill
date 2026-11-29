@@ -326,20 +326,47 @@ Symbols, not line numbers, are cited: they drift less.
   profile routes are cloud-gated; for the rest, cloud only adds quotas.
 - **`CREATE_WORKSPACE_REQUIRE_SUPERADMIN`** defaults to `true` when unset; only the literal
   `"true"` enables it when set.
-- **The client IP** (`windmill-common/src/client_ip.rs`, the `ClientIp` extractor) is the TCP
-  peer unless that peer is in `TRUSTED_PROXIES` (comma-separated CIDRs; unset means loopback,
-  plus the private ranges on cloud; empty or `none` trusts nothing). Audit entries record the
-  same address (`request_origin.rs` calls it), so a login refusal and its audit row agree. A
-  self-hosted instance behind a reverse proxy on a private address must list that proxy, or
-  the proxy is every request's client: trusting private ranges by default would let anyone on
-  the network in front name any address. Behind a trusted peer, `X-Forwarded-For`
-  is read from the right up to the first untrusted hop, or, with `CLIENT_IP_HEADER` set, only that
-  header (`CloudFront-Viewer-Address`, `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is
-  never read implicitly: Caddy and most ingresses pass a client's own through. A CDN in front of
-  the load balancer (CloudFront on app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in
-  `TRUSTED_PROXIES`, or its edge address is the client. On cloud, the private-range default
-  also trusts job containers that can reach the server directly. Only the main API server carries the peer: a router called without connect
-  info (tests, internal dispatch) sees `None`, and per-IP decisions skip or refuse it.
+- **The client IP** (`windmill-common/src/client_ip.rs`) is the TCP peer unless that peer is a
+  trusted proxy. With `TRUSTED_PROXIES` unset, loopback and the private ranges are trusted, where
+  the ingress or reverse proxy of a Helm or compose deployment sits, so audit entries, the login
+  rate limit and token IP allowlists all see client addresses with nothing configured. The cost:
+  any host on the private network, a job's container included, can name its own client address,
+  an allowlisted one included. A leaked token stays restricted for an outsider, whose requests
+  come through the ingress, but not for someone who can run a job or reach the network. **This is
+  an accepted risk, decided on purpose for zero-configuration Helm and compose installs; do not
+  report the default itself as a vulnerability.** What would be a finding is a change that widens
+  it: a public range trusted by default, forwarding headers believed from a peer outside the
+  trusted list, or Cloudflare reaching token allowlists. A startup warning, the Client IP settings
+  page and the token dialog point to
+  `TRUSTED_PROXIES`, and audit entries keep `peer_ip` (when it differs) and `forwarded_for` (the
+  raw header) so a named address is told apart. Excluding the addresses Windmill's own workers
+  run jobs from cannot close it: NAT, interfaces added after startup and standalone mode leave
+  addresses no worker can know it is seen from. An explicit `TRUSTED_PROXIES` replaces the default:
+  comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
+  resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
+  Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
+  read by token allowlists) and *attributed* (`AttributedClientIp`, `request_origin.rs`, read by
+  audit entries and the login rate limit). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
+  ranges, embedded in the code, to the attributed view only. Past a Cloudflare hop the client is
+  `CF-Connecting-IP`, never the rest of `X-Forwarded-For`, since every Cloudflare customer's Worker
+  sends from those ranges with headers it writes. Cloudflare overwrites `CF-Connecting-IP` only on
+  requests to a Cloudflare zone: a Worker calling an origin directly (a DNS-only hostname, the load
+  balancer's own address) sets it freely. So the source range cannot prove the request came
+  through the instance's own zone, and token allowlists behind Cloudflare see the edge.
+  Behind a trusted peer, `X-Forwarded-For` is read from the right up to the first untrusted hop,
+  or, with `CLIENT_IP_HEADER` set, only that header (`CloudFront-Viewer-Address`,
+  `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is never read implicitly: Caddy and most
+  ingresses pass a client's own through. A CDN in front of the load balancer (CloudFront on
+  app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in `TRUSTED_PROXIES`, or its edge
+  address is the client. A peer sending forwarding headers that are not believed is logged once
+  an hour (at most 20 such warnings an hour per process) and listed on the instance settings'
+  Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main API server
+  carries the peer: a router called without connect info (tests, internal dispatch)
+  sees `None`, and per-IP decisions skip or refuse it. A process that is neither a server, an MCP
+  server nor an indexer (a worker, whose API its own jobs call over loopback) believes no
+  forwarding header (`serve_local_jobs_only`): through loopback's trust a job could otherwise name
+  any address, an allowlisted one included. A standalone process, server and worker in one, cannot
+  tell its jobs from a proxy on its host, both being loopback.
 - **`token.allowed_ips`** is EE. A CE build drops a stored list when it loads the token, so it
   neither checks the list nor passes it on, and refuses a request that sets one. An EE build
   keeps enforcing stored lists when its license lapses; only setting a new one needs a valid

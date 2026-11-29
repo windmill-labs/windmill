@@ -927,6 +927,8 @@ pub const ENV_SETTINGS: &[&str] = &[
     "SAML_METADATA",
     "INSTANCE_IS_DEV",
     "TRUSTED_PROXIES",
+    "TRUST_CLOUDFLARE",
+    "CLIENT_IP_HEADER",
     "OTEL_METRICS",
     "OTEL_TRACING",
     "OTEL_LOGS",

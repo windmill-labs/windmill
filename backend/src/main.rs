@@ -1262,6 +1262,9 @@ Windmill Community Edition {GIT_VERSION}
         #[cfg(all(feature = "private", feature = "enterprise"))]
         let otel_killpill_rx = killpill_rx.resubscribe();
 
+        if !(server_mode || mcp_mode || indexer_mode) {
+            windmill_common::client_ip::serve_local_jobs_only();
+        }
         let server_f = async {
             if !is_agent {
                 if let Some(db) = conn.as_sql() {

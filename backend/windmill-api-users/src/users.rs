@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
-use windmill_common::client_ip::ClientIp;
+use windmill_common::client_ip::{AttributedClientIp, ClientIp};
 
 use windmill_api_auth::ApiAuthed;
 
@@ -3096,7 +3096,7 @@ async fn start_password_session(
 
 #[allow(unreachable_code, unused_variables)]
 async fn login(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
@@ -3155,7 +3155,7 @@ struct LoginTotpSetup {
 }
 
 async fn login_totp_setup(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     Json(LoginTotpSetup { email, password }): Json<LoginTotpSetup>,
@@ -3181,7 +3181,7 @@ struct LoginRecoveryCodes {
 /// Turns the second factor on and starts the session in one step, so the account is never
 /// left logged in without it.
 async fn login_totp_enable(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
@@ -4195,7 +4195,7 @@ struct LoginLinkQuery {
 }
 
 async fn consume_login_link(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Path(token): Path<String>,

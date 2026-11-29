@@ -955,6 +955,7 @@ export const settings: Record<string, Setting[]> = {
 	],
 	'DB Health': [],
 	'OIDC signing': [],
+	'Client IP': [],
 	Registries: [
 		{
 			label: 'Instance Python Version',
@@ -1477,6 +1478,13 @@ export const instanceSettingsNavigationGroups = [
 				isEE: true
 			},
 			{
+				id: 'client_ip',
+				label: 'Client IP',
+				aiId: 'instance-settings-client-ip',
+				aiDescription:
+					'Which proxies are trusted to report the client address recorded in audit logs and used by login rate limits and token IP allowlists'
+			},
+			{
 				id: 'agent_workers',
 				label: 'Agent workers',
 				aiId: 'instance-settings-agent-workers',
@@ -1648,6 +1656,7 @@ export const tabToCategoryMap: Record<string, string> = {
 	websocket: 'WebSocket',
 	db_health: 'DB Health',
 	oidc_signing: 'OIDC signing',
+	client_ip: 'Client IP',
 	agent_workers: 'Agent workers',
 	lsp: 'LSP'
 }
@@ -1712,6 +1721,7 @@ export const categoryToTabMap: Record<string, string> = {
 	WebSocket: 'websocket',
 	'DB Health': 'db_health',
 	'OIDC signing': 'oidc_signing',
+	'Client IP': 'client_ip',
 	'Agent workers': 'agent_workers',
 	LSP: 'lsp'
 }

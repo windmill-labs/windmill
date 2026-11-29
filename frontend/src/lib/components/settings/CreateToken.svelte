@@ -720,7 +720,9 @@
 					/>
 					<p class="text-2xs text-hint">
 						IP addresses or CIDR ranges, separated by commas. Requests from any other address are
-						refused. Leave empty to allow any.
+						refused. Leave empty to allow any. Unless an instance admin lists the reverse proxies in
+						<code>TRUSTED_PROXIES</code>, a host on the instance's private network, a job included,
+						can claim an allowed address.
 					</p>
 					{#if clientIp}
 						<div class="flex items-center gap-2 text-2xs text-secondary">
