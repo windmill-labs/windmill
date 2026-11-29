@@ -1021,6 +1021,11 @@ async fn run_setting_post_write_hook(db: &DB, key: &str) -> error::Result<()> {
     if key == WORKSPACE_ROLES_SETTING {
         windmill_common::roles::after_instance_roles_write(db).await?;
     }
+    // The other servers apply it on the settings change event; this one at once, so the page
+    // that saved it reads the new trust back.
+    if windmill_common::client_ip::SETTING_KEYS.contains(&key) {
+        windmill_common::client_ip::reload(db).await;
+    }
     Ok(())
 }
 
@@ -1032,6 +1037,10 @@ async fn run_setting_pre_write_hook(
     value: &serde_json::Value,
 ) -> error::Result<()> {
     match key {
+        k if windmill_common::client_ip::SETTING_KEYS.contains(&k) => {
+            windmill_common::client_ip::validate_setting(k, value)
+                .map_err(|e| error::Error::BadRequest(format!("{k}: {e}")))?;
+        }
         #[cfg(feature = "oauth2")]
         windmill_common::global_settings::OAUTH_SETTING => {
             let previous = windmill_common::global_settings::load_value_from_global_settings(

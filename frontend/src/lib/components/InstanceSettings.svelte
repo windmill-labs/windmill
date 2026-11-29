@@ -1169,10 +1169,10 @@
 		{:else if category == 'Client IP'}
 			<SettingsPageHeader
 				title="Client IP"
-				description="The address Windmill records as a request's client: in audit logs, for login rate limits and for token IP allowlists. Read-only: trusted proxies are configured with the TRUSTED_PROXIES, TRUST_CLOUDFLARE and CLIENT_IP_HEADER environment variables."
+				description="The address Windmill records as a request's client: in audit logs, for login rate limits and for token IP allowlists. Forwarding headers are believed only from the proxies trusted here. The TRUSTED_PROXIES, TRUST_CLOUDFLARE and CLIENT_IP_HEADER environment variables, when set, take precedence."
 				link="https://www.windmill.dev/docs/advanced/self_host#client-ip-behind-a-reverse-proxy"
 			/>
-			<ClientIpStatus />
+			<ClientIpStatus {values} {loading} />
 		{:else if category == 'Agent workers'}
 			<SettingsPageHeader
 				title="Agent workers"
@@ -1210,7 +1210,7 @@
 		<div class="flex-col flex gap-6 pb-6">
 			{#each settings[category] as setting}
 				<!-- slack connect is handled with the alert channels settings, smtp_connect is handled in InstanceSetting -->
-				{#if setting.fieldType != 'slack_connect' && !(quickSetup && setting.hideInQuickSetup) && !(quickSetup && category === 'Core' && setting.key === 'license_key') && !(setting.key === 'mcp_external_idp' && authSubTab !== 'sso')}
+				{#if setting.fieldType != 'slack_connect' && setting.fieldType != 'client_ip' && !(quickSetup && setting.hideInQuickSetup) && !(quickSetup && category === 'Core' && setting.key === 'license_key') && !(setting.key === 'mcp_external_idp' && authSubTab !== 'sso')}
 					<InstanceSetting
 						{openSmtpSettings}
 						on:closeDrawer={() => closeDrawer?.()}

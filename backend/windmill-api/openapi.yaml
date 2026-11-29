@@ -35208,6 +35208,37 @@ components:
           allOf:
             - $ref: "#/components/schemas/ClientIpTrustView"
           nullable: true
+        configuration:
+          description: what the trust is built from; a value whose environment variable is set cannot be changed from the settings
+          type: object
+          properties:
+            trusted_proxies:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+            trust_cloudflare:
+              type: object
+              properties:
+                value:
+                  type: boolean
+                from_env:
+                  type: boolean
+              required: [value, from_env]
+            client_ip_header:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+          required: [trusted_proxies, trust_cloudflare, client_ip_header]
         forwarders:
           type: array
           items:
@@ -35230,6 +35261,7 @@ components:
               - requests
       required:
         - trusted_proxies_set
+        - configuration
         - enforced
         - forwarders
 

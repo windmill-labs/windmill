@@ -2078,6 +2078,9 @@ async fn process_notify_event(
                 REQUIRE_TOTP_SETTING => {
                     load_require_totp(db).await;
                 }
+                k if windmill_common::client_ip::SETTING_KEYS.contains(&k) => {
+                    windmill_common::client_ip::reload(db).await;
+                }
                 windmill_common::global_settings::WORKSPACE_ROLES_SETTING => {
                     windmill_common::roles::invalidate_all_roles_cache();
                 }
