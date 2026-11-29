@@ -6696,10 +6696,17 @@ async fn insert_resume_job<'c>(
     approved: bool,
     tx: &mut Transaction<'c, Postgres>,
 ) -> error::Result<()> {
-    // The approver, possibly anonymous, writes this payload, and later steps receive it as
-    // `resume`, interpolated with the flow's own token.
-    if windmill_common::variables::untrusted_arg_interpolates(&value.to_string()) {
-        let what = if approved {
+    // The approver, possibly anonymous, writes this payload and the approver name, and later
+    // steps receive them as `resume` and `approvers`, interpolated with the flow's own token.
+    let approver_interpolates = approver.as_ref().is_some_and(|a| {
+        windmill_common::variables::untrusted_arg_interpolates(&serde_json::json!(a).to_string())
+    });
+    if approver_interpolates
+        || windmill_common::variables::untrusted_arg_interpolates(&value.to_string())
+    {
+        let what = if approver_interpolates {
+            "The approver name"
+        } else if approved {
             "The resume payload"
         } else {
             "The denial reason"
@@ -7827,6 +7834,7 @@ async fn batch_rerun_handle_job(
         .and_then(serde_json::Value::as_object)
         .and_then(|s| s.get("properties"))
         .and_then(serde_json::Value::as_object);
+    let mut replaced = std::collections::HashSet::new();
     for (property_name, transform) in input_transforms {
         let schema_has_key = schema
             .map(|s| s.contains_key(property_name))
@@ -7837,14 +7845,33 @@ async fn batch_rerun_handle_job(
         match transform {
             InputTransform::Static { value } => {
                 args.insert(property_name.clone(), value.clone());
+                replaced.insert(property_name);
             }
             InputTransform::Javascript { expr } => {
                 args.insert(
                     property_name.clone(),
                     batch_rerun_compute_js_expression(expr.clone(), job.clone()).await?,
                 );
+                replaced.insert(property_name);
             }
             InputTransform::Ai => {}
+        }
+    }
+
+    // The re-run resolves its args with the caller's token, so references written by whoever
+    // started the source job must not carry over.
+    if job.created_by != authed.username {
+        if let Some(name) = args.iter().find_map(|(k, v)| {
+            (!replaced.contains(k)
+                && windmill_common::variables::untrusted_arg_interpolates(v.get()))
+            .then_some(k)
+        }) {
+            return Err(Error::BadRequest(format!(
+                "Job {} was started by {}: its argument `{name}` holds $var:, $jsonvar:, $res: \
+                 or $encrypted: references or a $WM_* variable name, which a re-run by another \
+                 user cannot carry over",
+                job.id, job.created_by
+            )));
         }
     }
 
