@@ -360,7 +360,11 @@ Symbols, not line numbers, are cited: they drift less.
   is logged once an hour, and both kinds of unbelieved forwarder are listed on the instance
   settings' Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main
   API server carries the peer: a router called without connect info (tests, internal dispatch)
-  sees `None`, and per-IP decisions skip or refuse it.
+  sees `None`, and per-IP decisions skip or refuse it. A process that is neither a server, an MCP
+  server nor an indexer (a worker, whose API its own jobs call over loopback) believes no
+  forwarding header (`serve_local_jobs_only`): through loopback's trust a job could otherwise name
+  any address, an allowlisted one included. A standalone process, server and worker in one, cannot
+  tell its jobs from a proxy on its host, both being loopback.
 - **`token.allowed_ips`** is EE. A CE build drops a stored list when it loads the token, so it
   neither checks the list nor passes it on, and refuses a request that sets one. An EE build
   keeps enforcing stored lists when its license lapses; only setting a new one needs a valid

@@ -244,6 +244,10 @@ async fn resolve_hosts(cfg: &ClientIpConfig) {
 /// Logs what the server trusts and, for hostnames in `TRUSTED_PROXIES`, resolves them before
 /// the server accepts requests, then keeps them resolved until `killpill`.
 pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
+    if LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("Client IP: this process serves only its own jobs, no caller is a proxy");
+        return;
+    }
     let s = &*CLIENT_IP_SETTINGS;
     let describe = |c: &ClientIpConfig| {
         let mut parts: Vec<String> = c
@@ -381,9 +385,18 @@ fn parse_addr_then_port(bytes: &[u8]) -> Option<IpAddr> {
     ip.parse::<IpAddr>().ok().map(canonical)
 }
 
+/// Set in a process whose API only its own jobs call: a worker, listening on loopback by default.
+/// No caller there is a proxy, and loopback's trust would let a job name any address, an
+/// allowlisted one included.
+static LOCAL_JOBS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn serve_local_jobs_only() {
+    LOCAL_JOBS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig) -> IpAddr {
     let peer = canonical(peer);
-    if !cfg.is_trusted(peer) {
+    if LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) || !cfg.is_trusted(peer) {
         return peer;
     }
     if let Some(name) = &cfg.header {
