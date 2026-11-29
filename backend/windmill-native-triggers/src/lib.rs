@@ -597,9 +597,19 @@ pub struct OAuthConfig {
     pub base_url_configured: bool,
 }
 
+const ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV: &str = "ALLOW_PRIVATE_NEXTCLOUD_URLS";
+
+lazy_static::lazy_static! {
+    /// Private Nextcloud servers a connection's resource may name, as a host, host:port or
+    /// CIDR list (`true` for every private host), like the other `ALLOW_PRIVATE_*` settings.
+    static ref ALLOW_PRIVATE_NEXTCLOUD_URLS: windmill_common::ssrf::PrivateHostAllowance =
+        windmill_common::ssrf::PrivateHostAllowance::from_env(ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV);
+}
+
 /// The client for a call to `url`. A server only a connection's resource names may be anyone's
-/// choice, so it must be public, is connected to at the address that was checked, and may not
-/// redirect elsewhere. A server on a private network is configured by an admin as the client's.
+/// choice, so it must be public or allowed by `ALLOW_PRIVATE_NEXTCLOUD_URLS`, is connected to at
+/// the address that was checked, and may not redirect elsewhere. The server an admin configured
+/// as the client's needs neither.
 async fn client_for(
     oauth_config: &OAuthConfig,
     url: &str,
@@ -608,15 +618,24 @@ async fn client_for(
     if oauth_config.base_url.is_empty() || oauth_config.base_url_configured {
         return Ok(std::borrow::Cow::Borrowed(&*HTTP_CLIENT));
     }
-    let target = windmill_common::ssrf::validate_url_for_ssrf(url)
-        .await
-        .map_err(|e| {
-            Error::BadRequest(format!(
-                "The {display_name} server {} cannot be used: {e}. A server on a private network \
-                 must be the one an admin configured for the {display_name} integration.",
-                oauth_config.base_url
-            ))
-        })?;
+    let target =
+        windmill_common::ssrf::validate_url_for_ssrf_allowing(url, &ALLOW_PRIVATE_NEXTCLOUD_URLS)
+            .await
+            .map_err(|e| {
+                let hint = match e {
+                    windmill_common::ssrf::SsrfValidationError::Private { .. } => format!(
+                        " To use a server on a private network, configure it as the \
+                         {display_name} integration's server, or add its host (host, host:port \
+                         or CIDR range) to the comma-separated {ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV} \
+                         environment variable."
+                    ),
+                    _ => String::new(),
+                };
+                Error::BadRequest(format!(
+                    "The {display_name} server {} cannot be used: {e}.{hint}",
+                    oauth_config.base_url
+                ))
+            })?;
     let client = target
         .apply_dns_pinning(windmill_common::utils::configure_client(
             reqwest::ClientBuilder::new(),
