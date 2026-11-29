@@ -425,8 +425,10 @@ pub trait External: Send + Sync + 'static {
             Some(connection_path),
         )
         .await?;
+        let client = client_for(&oauth_config, url, Self::DISPLAY_NAME).await?;
 
         let result = make_http_request(
+            &client,
             url,
             method.clone(),
             headers.clone(),
@@ -449,17 +451,17 @@ pub trait External: Send + Sync + 'static {
 
                 let access_token = refresh_connection(db, workspace_id, &oauth_config)
                     .await
-                .map_err(|f| {
-                    self.external_error(
-                        f.rejected.then_some(StatusCode::UNAUTHORIZED),
-                        format!(
-                            "the stored credentials could not be refreshed: {}",
-                            f.message
-                        ),
-                    )
-                })?;
+                    .map_err(|f| {
+                        self.external_error(
+                            f.rejected.then_some(StatusCode::UNAUTHORIZED),
+                            format!(
+                                "the stored credentials could not be refreshed: {}",
+                                f.message
+                            ),
+                        )
+                    })?;
 
-                make_http_request(url, method, headers, body.as_ref(), &access_token)
+                make_http_request(&client, url, method, headers, body.as_ref(), &access_token)
                     .await
                     .map_err(|e| self.external_api_error(e))
             }
@@ -590,16 +592,71 @@ pub struct OAuthConfig {
     /// own `baseUrl` belongs to.
     #[serde(default)]
     pub managed: bool,
+    /// `base_url` is the server an admin configured for the workspace's or the instance's client.
+    #[serde(default)]
+    pub base_url_configured: bool,
+}
+
+const ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV: &str = "ALLOW_PRIVATE_NEXTCLOUD_URLS";
+
+lazy_static::lazy_static! {
+    /// Private Nextcloud servers a connection's resource may name, as a host, host:port or
+    /// CIDR list (`true` for every private host), like the other `ALLOW_PRIVATE_*` settings.
+    static ref ALLOW_PRIVATE_NEXTCLOUD_URLS: windmill_common::ssrf::PrivateHostAllowance =
+        windmill_common::ssrf::PrivateHostAllowance::from_env(ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV);
+}
+
+/// The client for a call to `url`. A server only a connection's resource names may be anyone's
+/// choice, so it must be public or allowed by `ALLOW_PRIVATE_NEXTCLOUD_URLS`, is connected to at
+/// the address that was checked, and may not redirect elsewhere. The server an admin configured
+/// as the client's needs neither.
+async fn client_for(
+    oauth_config: &OAuthConfig,
+    url: &str,
+    display_name: &str,
+) -> Result<std::borrow::Cow<'static, reqwest::Client>> {
+    if oauth_config.base_url.is_empty() || oauth_config.base_url_configured {
+        return Ok(std::borrow::Cow::Borrowed(&*HTTP_CLIENT));
+    }
+    let target =
+        windmill_common::ssrf::validate_url_for_ssrf_allowing(url, &ALLOW_PRIVATE_NEXTCLOUD_URLS)
+            .await
+            .map_err(|e| {
+                let hint = match e {
+                    windmill_common::ssrf::SsrfValidationError::Private { .. } => format!(
+                        " To use a server on a private network, configure it as the \
+                         {display_name} integration's server, or add its host (host, host:port \
+                         or CIDR range) to the comma-separated {ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV} \
+                         environment variable."
+                    ),
+                    _ => String::new(),
+                };
+                Error::BadRequest(format!(
+                    "The {display_name} server {} cannot be used: {e}.{hint}",
+                    oauth_config.base_url
+                ))
+            })?;
+    let client = target
+        .apply_dns_pinning(windmill_common::utils::configure_client(
+            reqwest::ClientBuilder::new(),
+        ))
+        .user_agent("windmill/beta")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| Error::internal_err(format!("building the {display_name} client: {e}")))?;
+    Ok(std::borrow::Cow::Owned(client))
 }
 
 pub async fn make_http_request<T: DeserializeOwned + Send, B: Serialize>(
+    client: &reqwest::Client,
     url: &str,
     method: Method,
     headers: Option<HashMap<String, String>>,
     body: Option<&B>,
     access_token: &str,
 ) -> std::result::Result<T, HttpRequestError> {
-    let client = &*HTTP_CLIENT;
     let mut request = client.request(method, url);
 
     request = request
@@ -781,6 +838,30 @@ pub(crate) fn instance_base_url(entry: &serde_json::Value) -> String {
     }
 }
 
+/// Whether `base_url` is the server of the workspace's or the instance's client, both set by an
+/// admin, rather than one a connection's resource names.
+async fn is_admin_configured_base_url(
+    db: &DB,
+    workspace_id: &str,
+    service_name: ServiceName,
+    base_url: &str,
+) -> Result<bool> {
+    let base_url = base_url.trim_end_matches('/');
+    let same = |url: &str| url.trim_end_matches('/') == base_url;
+    // No integration (or failing to read it) leaves the server to the stricter check.
+    if let Ok(integration) = get_workspace_integration(db, workspace_id, service_name).await {
+        if integration.oauth_data["base_url"]
+            .as_str()
+            .is_some_and(same)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(instance_oauth_entry(db, service_name)
+        .await?
+        .is_some_and(|entry| same(&instance_base_url(&entry))))
+}
+
 /// Assemble the credentials of one connection: the resource of the service's type at
 /// `connection_path` and the token variable at the same path.
 ///
@@ -857,9 +938,12 @@ pub async fn decrypt_oauth_data<T: DeserializeOwned>(
             .unwrap_or_default(),
         _ => String::new(),
     };
+    let base_url_configured = !base_url.is_empty()
+        && is_admin_configured_base_url(db, workspace_id, service_name, &base_url).await?;
 
     let assembled = json!({
         "base_url": base_url,
+        "base_url_configured": base_url_configured,
         "access_token": access_token,
         "refresh_token": row.refresh_token,
         "connection_path": connection_path,

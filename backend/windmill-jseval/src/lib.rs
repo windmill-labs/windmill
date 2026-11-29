@@ -128,6 +128,66 @@ fn add_closing_bracket(s: &str) -> String {
     s
 }
 
+/// Characters a key needs to compare, choose or quote: an argument name holding them that is
+/// also valid JavaScript is read as the expression.
+#[cfg(feature = "quickjs")]
+const CHOICE_CHARS: &[char] = &['"', '\'', '`', '\\', '?', '|', '&', '<', '>', '!'];
+
+/// The editors write `flow_input.<name>` for any argument name (`first name`, `customer:email`,
+/// `amount (USD)`), which only this literal lookup resolves. It must not cover an expression
+/// doing more than reading one (`flow_input.a == "x" ? b : c`, or `flow_input.a.b` reading into
+/// an argument `a`): an argument named after the whole expression would replace its value. A
+/// name that is not valid JavaScript after `flow_input.` cannot be such an expression.
+fn is_literal_dot_key(key: &str, obj: Option<&HashMap<String, Box<RawValue>>>) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    if key.is_empty() {
+        return false;
+    }
+    if key.chars().all(is_ident) {
+        return true;
+    }
+    let (leading_name, rest) = key.split_at(key.find(|c: char| !is_ident(c)).unwrap_or(key.len()));
+    let reads_into_argument =
+        rest.starts_with('.') && obj.is_some_and(|obj| obj.contains_key(leading_name));
+    #[cfg(feature = "quickjs")]
+    {
+        if !parses_as_expression(&format!("{FLOW_INPUT_PREFIX}.{key}")) {
+            return true;
+        }
+        !reads_into_argument && !key.contains(CHOICE_CHARS) && !key.contains("==")
+    }
+    #[cfg(not(feature = "quickjs"))]
+    {
+        const EXPRESSION_CHARS: &[char] = &[
+            '"', '\'', '`', '\\', '?', ':', '(', ')', '[', ']', '{', '}', '=', '!', '<', '>', '|',
+            '&', ',', ';',
+        ];
+        !key.contains(EXPRESSION_CHARS) && !reads_into_argument
+    }
+}
+
+/// Whether `expr` compiles in either shape the evaluator runs it in: returned from an async
+/// function, or as its body. Compiled as a module that is never evaluated, so nothing in it
+/// runs; a failure to set up the check counts as compiling, the stricter answer.
+#[cfg(feature = "quickjs")]
+fn parses_as_expression(expr: &str) -> bool {
+    let Ok(runtime) = rquickjs::Runtime::new() else {
+        return true;
+    };
+    let Ok(context) = rquickjs::Context::full(&runtime) else {
+        return true;
+    };
+    // The line breaks keep a `//` in `expr` from commenting out the rest of the wrapper.
+    [
+        format!("(async function() {{ return {expr}\n; }});"),
+        format!("(async function() {{ {expr}\n }});"),
+    ]
+    .into_iter()
+    .any(|source| {
+        context.with(|ctx| rquickjs::Module::declare(ctx, "flow_input_key", source).is_ok())
+    })
+}
+
 pub fn try_exact_property_access(
     expr: &str,
     flow_input: Option<&mappable_rc::Marc<HashMap<String, Box<RawValue>>>>,
@@ -149,7 +209,7 @@ pub fn try_exact_property_access(
         let suffix = &expr[access_pattern_pos..];
         let maybe_key_name = if suffix.starts_with(DOT_PATTERN) {
             let key_name_pos = DOT_PATTERN.len();
-            Some(&suffix[key_name_pos..])
+            Some(&suffix[key_name_pos..]).filter(|key| is_literal_dot_key(key, obj))
         } else if suffix.starts_with(START_BRACKET_PATTERN) {
             let key_name_pos = START_BRACKET_PATTERN.len();
             let suffix = &suffix[key_name_pos..];
@@ -161,7 +221,7 @@ pub fn try_exact_property_access(
                     let end_key_name_pos = expr.len() - END_BRACKET_PATTERN.len();
                     &expr[start_key_name_pos..end_key_name_pos]
                 })
-                .filter(|s| s.len() > 0);
+                .filter(|s| s.len() > 0 && !s.contains(['"', '\\']));
             flow_arg_name
         } else {
             None
@@ -1345,6 +1405,62 @@ mod tests {
         let result = try_exact_property_access("flow_env.ENV", None, Some(&fe));
         assert!(result.is_some());
         assert_eq!(result.unwrap().get(), "\"production\"");
+    }
+
+    #[test]
+    fn test_try_exact_property_access_only_reads_one_argument() {
+        let expr_key = r#"region == "eu" ? "a" : "b""#;
+        let bracket_key = r#"x"] || flow_input["y"#;
+        let mut fi = HashMap::new();
+        for key in [
+            expr_key,
+            bracket_key,
+            "first name",
+            "my-arg",
+            "customer.email",
+            "pinned",
+            "pinned.field",
+            "first",
+            "customer:email",
+            "amount (USD)",
+            "a=b",
+            "amount",
+            "my",
+        ] {
+            fi.insert(key.to_string(), to_raw_value(&json!("argument")));
+        }
+        let fi = mappable_rc::Marc::new(fi);
+
+        for expr in [
+            format!("flow_input.{expr_key}"),
+            format!("flow_input[\"{bracket_key}\"]"),
+            "flow_input.pinned.field".to_string(),
+        ] {
+            assert!(try_exact_property_access(&expr, Some(&fi), None).is_none());
+        }
+        for expr in [
+            "flow_input.first name",
+            "flow_input.my-arg",
+            "flow_input.customer.email",
+            "flow_input.customer:email",
+            "flow_input.amount (USD)",
+            "flow_input.a=b",
+        ] {
+            assert!(
+                try_exact_property_access(expr, Some(&fi), None).is_some(),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parses_as_expression() {
+        assert!(parses_as_expression(
+            r#"flow_input.region == "eu" ? "a" : "b""#
+        ));
+        assert!(parses_as_expression("flow_input.amount (USD)"));
+        assert!(!parses_as_expression("flow_input.customer:email"));
+        assert!(!parses_as_expression("flow_input.first name"));
     }
 
     #[test]
@@ -3145,7 +3261,9 @@ mod tests {
             Some(deadline),
         )
         .await;
-        let err = err.expect_err("an endless script must be interrupted").to_string();
+        let err = err
+            .expect_err("an endless script must be interrupted")
+            .to_string();
         assert!(err.contains("took too long"), "unexpected error: {err}");
     }
 
