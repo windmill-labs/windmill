@@ -1205,7 +1205,10 @@
 							>
 						{/if}
 						{#if !(resumeUrl && cancelUrl) && !approvalHref}
-							<span class="text-xs text-secondary">These are not Windmill approval links.</span>
+							<span class="text-xs text-secondary"
+								>Resume and Cancel buttons appear for the URLs returned by getResumeUrls(); return
+								them unchanged.</span
+							>
 						{/if}
 					</div>
 				{:else if !forceJson && resultKind === 'materialized'}
