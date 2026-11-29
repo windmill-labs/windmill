@@ -364,6 +364,14 @@ async fn set_postgres_trigger_config(
     else {
         return Err(Error::BadRequest("Invalid postgres config".to_string()));
     };
+    // The listener streams the database's changes as the saver, so this takes the scope the
+    // trigger and slot routes take on the same resource.
+    check_scopes(&authed, || {
+        format!(
+            "postgres_triggers:write:{}",
+            postgres_config.postgres_resource_path
+        )
+    })?;
 
     if postgres_config.basic_mode.unwrap_or(false) {
         let mut pg_connection = get_default_pg_connection(
