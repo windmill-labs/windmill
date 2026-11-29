@@ -1107,6 +1107,11 @@ async fn delete_variable(
     )
     .fetch_optional(&mut *tx)
     .await?;
+    // The resource at the same path goes with the variable, so a scoped token needs write access
+    // to it too. Erroring rolls the whole delete back.
+    if deleted_linked_resource.is_some() {
+        check_scopes(&authed, || format!("resources:write:{}", path))?;
+    }
 
     if let Some(var_data) = trash_var {
         let mut trash_data = serde_json::json!({"row": var_data});
@@ -1297,6 +1302,9 @@ async fn delete_variables_bulk(
     )
     .fetch_all(&mut *tx)
     .await?;
+    for rpath in &deleted_resource_paths {
+        check_scopes(&authed, || format!("resources:write:{}", rpath))?;
+    }
 
     sqlx::query!(
         "DELETE FROM ws_specific WHERE workspace_id = $1 AND item_kind = 'variable' AND path = ANY($2)",
@@ -1521,7 +1529,6 @@ async fn update_variable(
             check_path_conflict(&db, &w_id, &npath).await?;
             require_owner_of_path(&authed, path)?;
 
-            // Handle Vault secret rename if the variable is a secret stored in Vault
             let current_var = sqlx::query!(
                 "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
                 path,
@@ -1530,6 +1537,22 @@ async fn update_variable(
             .fetch_optional(&mut *tx)
             .await?;
 
+            // Locked so the value written back below is the one stored now, not one a concurrent
+            // resource write has since replaced.
+            let linked_resource = sqlx::query_scalar!(
+                "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+                path,
+                w_id
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            // The resource at the same path moves with the variable.
+            if linked_resource.is_some() {
+                check_scopes(&authed, || format!("resources:write:{}", path))?;
+                check_scopes(&authed, || format!("resources:write:{}", npath))?;
+            }
+
+            // Handle Vault secret rename if the variable is a secret stored in Vault
             if let Some(var) = current_var {
                 if var.is_secret && is_http_store_stored_value(&var.value) {
                     return Err(http_store_rename_error(path));
@@ -1552,32 +1575,20 @@ async fn update_variable(
                 }
             }
 
-            let mut v = sqlx::query_scalar!(
-                "SELECT value FROM resource  WHERE path = $1 AND workspace_id = $2",
-                path,
-                w_id
-            )
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
-
-            if let Some(old_v) = v {
-                v = Some(replace_path(
-                    old_v,
-                    &format!("$var:{path}"),
-                    &format!("$var:{npath}"),
-                ))
+            if let Some(v) = linked_resource {
+                let v = v.map(|old_v| {
+                    replace_path(old_v, &format!("$var:{path}"), &format!("$var:{npath}"))
+                });
+                sqlx::query!(
+                    "UPDATE resource SET path = $1, value = $2, edited_at = now() WHERE path = $3 AND workspace_id = $4",
+                    npath,
+                    v,
+                    path,
+                    w_id
+                )
+                .execute(&mut *tx)
+                .await?;
             }
-
-            sqlx::query!(
-                "UPDATE resource SET path = $1, value = $2, edited_at = now() WHERE path = $3 AND workspace_id = $4",
-                npath,
-                v,
-                path,
-                w_id
-            )
-            .execute(&mut *tx)
-            .await?;
 
             sqlx::query!(
                 "UPDATE native_trigger SET connection_path = $1 WHERE workspace_id = $2 AND connection_path = $3",

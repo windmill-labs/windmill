@@ -803,6 +803,11 @@ async fn get_resource_value_interpolated(
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:read:{}", path))?;
 
+    if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+        return custom_instance_db_value(&authed, &db, dbname)
+            .await
+            .map(|v| Json(Some(v)));
+    }
     let db_with_opt_authed =
         DbWithOptAuthed::from_authed(&authed, db.clone(), Some(user_db.clone()));
     get_resource_value_interpolated_internal(
@@ -817,6 +822,35 @@ async fn get_resource_value_interpolated(
     .map(|success| Json(success))
 }
 
+/// The instance database's own credentials for `CUSTOM_INSTANCE_DB/<dbname>`. Only reachable from
+/// a route where the caller names that path in their own request: a lookup made on someone's
+/// behalf (an app's inputs resolved as its viewer, a resource value's references) must never
+/// reach it, so `get_resource_value_interpolated_internal` does not serve it.
+pub async fn custom_instance_db_value(
+    authed: &ApiAuthed,
+    db: &DB,
+    dbname: &str,
+) -> Result<serde_json::Value> {
+    // A job's WM_TOKEN must never reach this superadmin-only path even if it runs on behalf of a
+    // superadmin. Read the job provenance from the *authenticated* identity, never a
+    // caller-supplied `job_id` param.
+    if authed.job_id.is_some() {
+        return Err(Error::NotAuthorized(
+            "CUSTOM_INSTANCE_DB cannot be resolved from a job token ($WM_TOKEN)".to_string(),
+        ));
+    }
+    if authed.super_admin_withheld {
+        return Err(Error::NotAuthorized(
+            "CUSTOM_INSTANCE_DB requires a token carrying superadmin rights".to_string(),
+        ));
+    }
+    require_super_admin_email(db, &authed.email).await?;
+    let mut pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
+    pg_creds.dbname = dbname.to_string();
+    serde_json::to_value(&pg_creds)
+        .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))
+}
+
 pub async fn get_resource_value_interpolated_internal<'a>(
     db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
     workspace: &str,
@@ -825,33 +859,6 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     token_for_context: Option<&str>,
     allow_cache: bool,
 ) -> Result<Option<serde_json::Value>> {
-    // This is a special syntax to help debugging custom instance databases
-    if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
-        // A job's WM_TOKEN must never reach this superadmin-only path even if it
-        // runs on behalf of a superadmin (GHSA-hfh4-cx4h-3fcr). Read the job
-        // provenance from the *authenticated* identity, never the caller-supplied
-        // `job_id` param (which comes from an untrusted query string).
-        if db_with_opt_authed.authed().and_then(|a| a.job_id).is_some() {
-            return Err(Error::NotAuthorized(
-                "CUSTOM_INSTANCE_DB cannot be resolved from a job token ($WM_TOKEN)".to_string(),
-            ));
-        }
-        if db_with_opt_authed
-            .authed()
-            .is_some_and(|a| a.super_admin_withheld)
-        {
-            return Err(Error::NotAuthorized(
-                "CUSTOM_INSTANCE_DB requires a token carrying superadmin rights".to_string(),
-            ));
-        }
-        require_super_admin_email(db_with_opt_authed.db(), &db_with_opt_authed.email()).await?;
-        let mut pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
-        pg_creds.dbname = dbname.to_string();
-        let pg_creds = serde_json::to_value(&pg_creds)
-            .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))?;
-        return Ok(Some(pg_creds));
-    }
-
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
@@ -2244,6 +2251,10 @@ async fn update_resource(
             .await?;
 
             if let Some(var) = linked_var {
+                // The variable moves with the resource, so a scoped token needs write access to it
+                // at both paths.
+                check_scopes(&authed, || format!("variables:write:{}", path))?;
+                check_scopes(&authed, || format!("variables:write:{}", npath))?;
                 if var.is_secret {
                     // Check if this is a Vault-stored secret and rename it
                     if let Some(new_value) =
@@ -2614,17 +2625,21 @@ async fn resolve_agent_on_behalf_of(
 }
 
 /// Held until the write commits: whether a value is resolved as an agent's depends on the type
-/// read after this, and a concurrent retype into an agent must not land between the two.
+/// read after this, and a concurrent retype into an agent must not land between the two. A
+/// missing row is refused rather than passed over: nothing would be locked, and a resource
+/// created meanwhile would take a write judged against no type at all.
 async fn lock_resource_row(
     tx: &mut Transaction<'_, Postgres>,
     w_id: &str,
     path: &str,
 ) -> Result<()> {
-    sqlx::query("SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE")
-        .bind(w_id)
-        .bind(path)
-        .execute(&mut **tx)
-        .await?;
+    let locked =
+        sqlx::query("SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE")
+            .bind(w_id)
+            .bind(path)
+            .fetch_optional(&mut **tx)
+            .await?;
+    not_found_if_none(locked, "Resource", path)?;
     Ok(())
 }
 
