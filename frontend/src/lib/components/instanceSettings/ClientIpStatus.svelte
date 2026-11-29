@@ -125,7 +125,7 @@
 						<tr>
 							<Cell first><span class="font-mono text-xs">{f.peer}</span></Cell>
 							<Cell>
-								{#if f.non_proxy && f.requests >= 100}
+								{#if f.proxy_on_worker}
 									<Badge color="yellow">Nothing (Windmill worker, or a proxy on its host?)</Badge>
 								{:else if f.non_proxy}
 									<Badge color="gray">Nothing (Windmill worker)</Badge>

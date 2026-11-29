@@ -35259,6 +35259,9 @@ components:
               non_proxy:
                 type: boolean
                 description: a registered worker or debugger address, whose forwarding headers a job may have written
+              proxy_on_worker:
+                type: boolean
+                description: a registered address forwarding on so many requests it is likely a reverse proxy sharing a worker's address
               last_seen:
                 type: string
                 format: date-time
@@ -35268,6 +35271,7 @@ components:
               - peer
               - attributed_only
               - non_proxy
+              - proxy_on_worker
               - last_seen
               - requests
       required:

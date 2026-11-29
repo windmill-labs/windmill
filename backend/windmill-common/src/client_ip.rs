@@ -468,7 +468,10 @@ pub async fn register_non_proxy(
         return skip("only a private address the default trusts can be registered");
     }
     if !NON_PROXIES.load().contains(&peer) && NON_PROXIES.load().len() >= MAX_NON_PROXIES {
-        return refuse("too many registered addresses");
+        return Err(crate::error::Error::Generic(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "too many registered addresses, retry once some lapse".to_string(),
+        ));
     }
     {
         let recent = RECENT_REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -533,9 +536,10 @@ pub async fn register_worker_addresses(db: DB, max_wait: Duration) {
             towards.extend(a);
         }
     }
-    // The default route, for a server the database host's route does not lead through.
+    // The default route, for a server the database host's route does not lead through. The
+    // documentation ranges are never a local subnet, whose broadcast address connect() refuses.
     towards.extend(
-        ["10.255.255.255:9", "[fd00::ffff]:9"]
+        ["192.0.2.1:9", "[2001:db8::1]:9"]
             .iter()
             .filter_map(|a| a.parse::<SocketAddr>().ok()),
     );
@@ -748,7 +752,7 @@ const MAX_FORWARDERS: usize = 64;
 const MAX_WARNINGS_PER_HOUR: usize = 20;
 /// Forwarded requests from a registered worker address past which it is more likely a proxy on
 /// the same host than a job.
-pub const PROXY_ON_WORKER_REQUESTS: u64 = 100;
+const PROXY_ON_WORKER_REQUESTS: u64 = 100;
 
 struct Seen {
     last_seen: chrono::DateTime<chrono::Utc>,
@@ -867,6 +871,9 @@ pub struct ForwarderSeen {
     pub attributed_only: bool,
     /// A registered worker or debugger address, whose forwarding headers a job may have written.
     pub non_proxy: bool,
+    /// A registered address that forwards on so many requests it is likely a reverse proxy
+    /// sharing a worker's address, and demoted with it.
+    pub proxy_on_worker: bool,
     pub last_seen: chrono::DateTime<chrono::Utc>,
     pub requests: u64,
 }
@@ -927,6 +934,8 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
                 peer: p.to_string(),
                 attributed_only: s.attributed().is_trusted(*p),
                 non_proxy: s.attributed().is_non_proxy(*p),
+                proxy_on_worker: s.attributed().is_non_proxy(*p)
+                    && v.requests >= PROXY_ON_WORKER_REQUESTS,
                 last_seen: v.last_seen,
                 requests: v.requests,
             })

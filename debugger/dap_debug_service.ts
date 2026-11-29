@@ -1267,22 +1267,29 @@ if (config.debug) {
 // registered here, so a session cannot name its own. Sessions are served once the registration
 // has reached every server (two of their 2s polls), or after 10s if the server cannot be reached.
 // The server lets a registration lapse after 90s unrefreshed.
-type Registration = 'registered' | 'done' | 'retry'
+// 'unneeded': the server does not want it (explicit TRUSTED_PROXIES, a proxy in between, a
+// server older than registration). Refreshed anyway, since the next server answering may differ,
+// as in a rolling upgrade.
+type Registration = 'registered' | 'unneeded' | 'retry'
+let lastOutcome = ''
+function logOnChange(outcome: string, log: () => void) {
+	if (outcome !== lastOutcome) log()
+	lastOutcome = outcome
+}
 async function registerNonProxy(
 	timeoutMs: number
 ): Promise<{ state: Registration; knownForSecs?: number }> {
-	if (!WINDMILL_BASE_URL) return { state: 'done' }
+	if (!WINDMILL_BASE_URL) return { state: 'unneeded' }
 	const url = `${WINDMILL_BASE_URL.replace(/\/$/, '')}/api/client_ip/non_proxy`
 	try {
 		// The signal also bounds the body reads below.
 		const res = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(timeoutMs) })
-		// 404/405: a server that predates registration. 400: the server is reached through a
-		// proxy, which is the address it sees, and that one must stay trusted.
 		if (res.status === 404 || res.status === 405 || res.status === 400) {
-			if (res.status === 400) {
-				logger.info(`This container's address cannot be registered: ${await res.text()}`)
-			}
-			return { state: 'done' }
+			const text = res.status === 400 ? await res.text() : 'the server predates registration'
+			logOnChange(`unneeded ${text}`, () =>
+				logger.info(`This container's address cannot be registered: ${text}`)
+			)
+			return { state: 'unneeded' }
 		}
 		if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
 		const body = (await res.json()) as {
@@ -1291,12 +1298,17 @@ async function registerNonProxy(
 			reason?: string
 		}
 		if (!body.registered) {
-			logger.info(`This container's address needs no registration: ${body.reason}`)
-			return { state: 'done' }
+			logOnChange(`unneeded ${body.reason}`, () =>
+				logger.info(`This container's address needs no registration: ${body.reason}`)
+			)
+			return { state: 'unneeded' }
 		}
+		logOnChange('registered', () => logger.info("Registered this container's address"))
 		return { state: 'registered', knownForSecs: body.known_for_secs ?? 0 }
 	} catch (e) {
-		logger.warn(`Could not register this container's address with the server: ${e}`)
+		logOnChange(`retry ${e}`, () =>
+			logger.warn(`Could not register this container's address with the server: ${e}`)
+		)
 		return { state: 'retry' }
 	}
 }
@@ -1310,11 +1322,7 @@ async function registerNonProxy(
 	if (first.state === 'registered') {
 		await Bun.sleep(Math.max(0, 4 - (first.knownForSecs ?? 0)) * 1000)
 	}
-	if (first.state !== 'done') {
-		const refresh = setInterval(async () => {
-			if ((await registerNonProxy(10_000)).state === 'done') clearInterval(refresh)
-		}, 30_000)
-	}
+	setInterval(() => void registerNonProxy(10_000), 30_000)
 }
 
 const server = Bun.serve({
