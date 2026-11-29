@@ -3377,28 +3377,33 @@ pub(crate) async fn resolve_pg_source_checked_with_kind(
         managed_kind = kind;
         connection
     } else if let Some(path) = source.strip_prefix("$res:") {
-        let db_with_authed = windmill_common::db::DbWithOptAuthed::from_authed(
-            authed,
-            db.clone(),
-            Some(user_db.clone()),
-        );
-        let value = windmill_store::resources::get_resource_value_interpolated_internal(
-            &db_with_authed,
-            w_id,
-            path,
-            None,
-            None,
-            false,
-        )
-        .await?;
+        check_scopes(authed, || format!("resources:read:{}", path))?;
+        if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+            windmill_store::resources::custom_instance_db_value(authed, db, dbname).await?
+        } else {
+            let db_with_authed = windmill_common::db::DbWithOptAuthed::from_authed(
+                authed,
+                db.clone(),
+                Some(user_db.clone()),
+            );
+            let value = windmill_store::resources::get_resource_value_interpolated_internal(
+                &db_with_authed,
+                w_id,
+                path,
+                None,
+                None,
+                false,
+            )
+            .await?;
 
-        match value {
-            Some(v) => v,
-            None => {
-                return Err(Error::NotAuthorized(format!(
-                    "Resource '{}' not found or you do not have access to it",
-                    path
-                )));
+            match value {
+                Some(v) => v,
+                None => {
+                    return Err(Error::NotAuthorized(format!(
+                        "Resource '{}' not found or you do not have access to it",
+                        path
+                    )));
+                }
             }
         }
     } else {
