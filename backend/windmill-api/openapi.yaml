@@ -40326,12 +40326,17 @@ components:
           description: the caller's username in the workspace
           type: string
         folders:
-          description: folders within the scopes the caller is not a member of (first 50)
+          description: folders within the scopes the caller cannot read, or write to when `folders_write` (first 50)
           type: array
           items:
             type: string
         folders_total:
           type: integer
+        folders_write:
+          description: |
+            the folders are ones the caller cannot write to (the token can change items),
+            rather than ones they cannot read
+          type: boolean
         other_users_items:
           description: items under other users' paths not shared with the caller
           type: integer
@@ -40364,6 +40369,7 @@ components:
         - username
         - folders
         - folders_total
+        - folders_write
         - other_users_items
         - assets
         - admin_only

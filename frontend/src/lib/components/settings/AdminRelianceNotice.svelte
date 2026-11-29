@@ -80,9 +80,8 @@
 					{#if r.folders_total > 0}
 						<div class="flex flex-col gap-1">
 							<span>
-								{r.folders_total === 1
-									? 'A folder you are not a member of:'
-									: `${r.folders_total} folders you are not a member of:`}
+								{r.folders_total === 1 ? 'A folder' : `${r.folders_total} folders`}
+								{r.folders_write ? 'you cannot write to:' : 'you are not a member of:'}
 							</span>
 							<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
 								{#each r.folders as folder (folder)}

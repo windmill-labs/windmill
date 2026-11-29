@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::{extract::Request, middleware::Next, response::Response, Extension, Json};
-use http::{header::CONTENT_TYPE, StatusCode};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use windmill_api_auth::{
     auth::maybe_get_workspace_id_from_path, ApiAuthed, AuthCache, OptJobAuthed,
@@ -13,7 +13,7 @@ use windmill_api_auth::{
 use windmill_common::{
     auth::{get_folders_for_user, get_groups_for_user},
     client_ip::client_ip_of,
-    error::{Error, JsonResult, Result},
+    error::{Error, JsonResult, Result, ServerError},
     scopes::ScopeDefinition,
     DB,
 };
@@ -58,9 +58,13 @@ pub(crate) struct WorkspaceAdminReliance {
     workspace_id: String,
     /// The caller's username there, which a folder grant names.
     username: String,
-    /// Folders within the scopes the caller is not a member of, first `MAX_FOLDERS` by name.
+    /// Folders within the scopes the caller cannot read (or write, see `folders_write`), first
+    /// `MAX_FOLDERS` by name.
     folders: Vec<String>,
     folders_total: usize,
+    /// The folders are ones the caller cannot write to, rather than cannot read: the token can
+    /// change items.
+    folders_write: bool,
     /// Scripts, flows, apps, resources and variables under other users' `u/` paths, not shared
     /// with the caller, within the scopes.
     other_users_items: i64,
@@ -179,11 +183,53 @@ fn scope_runnables(scope: &str) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// Whether the scopes reach the item of `domain` (`scripts`, `flows`, `apps`, `resources` or
+/// `variables`) at `path`.
+fn reaches_item(scopes: Option<&[String]>, domain: &str, path: &str) -> bool {
+    let Some(scopes) = scopes else {
+        return true;
+    };
+    scopes.iter().any(|scope| {
+        let parts: Vec<&str> = scope.split(':').collect();
+        // The domain the scope names items of, and where its path patterns start.
+        let (scope_domain, from) = match parts.as_slice() {
+            ["*"] => return true,
+            ["mcp", "endpoints" | "hub", ..] => return false,
+            ["mcp", kind @ ("scripts" | "flows"), ..] => (*kind, 2),
+            ["mcp", ..] => return true,
+            ["jobs", "run", kind @ ("scripts" | "flows"), ..] => (*kind, 3),
+            [d, _, ..] => (*d, 2),
+            _ => return false,
+        };
+        if scope_domain != domain {
+            return false;
+        }
+        let resource = parts.get(from..).map(|p| p.join(":")).unwrap_or_default();
+        resource.is_empty() || resource.split(',').any(|p| pattern_matches(p, path))
+    })
+}
+
 fn pattern_matches(pattern: &str, path: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(head) => path.starts_with(head),
         None => pattern == path,
     }
+}
+
+/// Whether the token can change items, so a folder it can only read still costs it access.
+fn may_write(scopes: Option<&[String]>, read_only: bool) -> bool {
+    !read_only
+        && scopes.is_none_or(|scopes| {
+            scopes.iter().any(|s| {
+                let mut parts = s.split(':');
+                match (parts.next(), parts.next()) {
+                    (Some("*"), _) => true,
+                    (Some("mcp"), Some(access)) => !matches!(access, "read_only" | "read_run"),
+                    (_, Some(action)) => action == "write",
+                    _ => false,
+                }
+            })
+        })
 }
 
 fn admin_only_actions(scopes: Option<&[String]>, read_only: bool) -> Vec<String> {
@@ -218,11 +264,17 @@ async fn workspace_reliance(
     let scopes = req.scopes.as_deref();
     let reach = PathReach::of(scopes);
     let groups = get_groups_for_user(w_id, username, email, db).await?;
-    let member_folders: Vec<String> = get_folders_for_user(w_id, username, &groups, db)
-        .await?
-        .into_iter()
-        .map(|(name, _, _)| name)
+    let memberships = get_folders_for_user(w_id, username, &groups, db).await?;
+    let member_folders: Vec<String> = memberships
+        .iter()
+        .map(|(name, _, _)| name.clone())
         .collect();
+    let writable_folders: Vec<&str> = memberships
+        .iter()
+        .filter(|(_, write, owner)| *write || *owner)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    let writes = may_write(scopes, req.read_only);
     let mut perms: Vec<String> = groups.iter().map(|g| format!("g/{g}")).collect();
     perms.push(format!("u/{username}"));
 
@@ -235,7 +287,14 @@ async fn workspace_reliance(
         .fetch_all(db)
         .await?
         .into_iter()
-        .filter(|f| !member_folders.contains(f) && reach.covers_prefix(&format!("f/{f}/")))
+        .filter(|f| {
+            let short = if writes {
+                !writable_folders.contains(&f.as_str())
+            } else {
+                !member_folders.contains(f)
+            };
+            short && reach.covers_prefix(&format!("f/{f}/"))
+        })
         .collect();
     }
     let folders_total = folders.len();
@@ -246,25 +305,31 @@ async fn workspace_reliance(
         .is_some_and(|r| r.covers_other_users(username))
     {
         let own = format!("u/{username}/");
-        sqlx::query_scalar!(
-            r#"SELECT
-                (SELECT count(DISTINCT path) FROM script WHERE workspace_id = $1 AND NOT archived
-                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3)
-              + (SELECT count(*) FROM flow WHERE workspace_id = $1 AND NOT archived
-                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3)
-              + (SELECT count(*) FROM app WHERE workspace_id = $1
-                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3)
-              + (SELECT count(*) FROM resource WHERE workspace_id = $1
-                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3)
-              + (SELECT count(*) FROM variable WHERE workspace_id = $1
-                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3)
-              AS "count!""#,
+        sqlx::query!(
+            r#"SELECT 'scripts' AS "domain!", path AS "path!" FROM script WHERE workspace_id = $1 AND NOT archived
+                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3
+               UNION
+               SELECT 'flows', path FROM flow WHERE workspace_id = $1 AND NOT archived
+                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3
+               UNION ALL
+               SELECT 'apps', path FROM app WHERE workspace_id = $1
+                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3
+               UNION ALL
+               SELECT 'resources', path FROM resource WHERE workspace_id = $1
+                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3
+               UNION ALL
+               SELECT 'variables', path FROM variable WHERE workspace_id = $1
+                    AND starts_with(path, 'u/') AND NOT starts_with(path, $2) AND NOT extra_perms ?| $3
+               LIMIT 10000"#,
             w_id,
             own,
             &perms[..],
         )
-        .fetch_one(db)
+        .fetch_all(db)
         .await?
+        .into_iter()
+        .filter(|item| reaches_item(scopes, &item.domain, &item.path))
+        .count() as i64
     } else {
         0
     };
@@ -310,21 +375,24 @@ async fn workspace_reliance(
         .collect();
         if !candidates.is_empty() {
             let paths: Vec<String> = candidates.iter().map(|a| a.path.clone()).collect();
-            let shared = sqlx::query_scalar!(
-                r#"SELECT path AS "path!" FROM resource
+            let shared: Vec<(String, String)> = sqlx::query!(
+                r#"SELECT 'resource' AS "kind!", path AS "path!" FROM resource
                      WHERE workspace_id = $1 AND path = ANY($2) AND extra_perms ?| $3
                    UNION
-                   SELECT path FROM variable
+                   SELECT 'variable', path FROM variable
                      WHERE workspace_id = $1 AND path = ANY($2) AND extra_perms ?| $3"#,
                 w_id,
                 &paths[..],
                 &perms[..],
             )
             .fetch_all(db)
-            .await?;
+            .await?
+            .into_iter()
+            .map(|r| (r.kind, r.path))
+            .collect();
             assets = candidates
                 .into_iter()
-                .filter(|a| !shared.contains(&a.path))
+                .filter(|a| !shared.iter().any(|(k, p)| *k == a.kind && *p == a.path))
                 .take(MAX_ASSETS)
                 .collect();
         }
@@ -335,6 +403,7 @@ async fn workspace_reliance(
         username: username.to_string(),
         folders,
         folders_total,
+        folders_write: writes,
         other_users_items,
         assets,
         admin_only: admin_only_actions(scopes, req.read_only),
@@ -396,9 +465,10 @@ fn reads_as_refusal(body: &str) -> bool {
     .any(|k| body.contains(k))
 }
 
-/// Appends [`WITHHELD_ADMIN_HINT`] to a workspace route's refusal when the credential withholds
-/// admin rights its owner holds there. Resolved only once a request has been refused, so
-/// requests that succeed pay nothing beyond reading the header.
+/// Appends [`WITHHELD_ADMIN_HINT`] to a workspace route's refusal (an [`Error`] response, never a
+/// body a job chose) when the credential withholds admin rights its owner holds there.
+/// Resolved only once a request has been refused, so requests that succeed pay nothing beyond
+/// reading the header.
 pub(crate) async fn hint_withheld_admin(req: Request, next: Next) -> Response {
     let token = req
         .headers()
@@ -423,10 +493,7 @@ pub(crate) async fn hint_withheld_admin(req: Request, next: Next) -> Response {
             | StatusCode::UNAUTHORIZED
             | StatusCode::FORBIDDEN
             | StatusCode::NOT_FOUND
-    ) || !res
-        .headers()
-        .get(CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"))
+    ) || res.extensions().get::<ServerError>().is_none()
     {
         return res;
     }
@@ -529,5 +596,34 @@ mod tests {
             admin_only_actions(Some(&s(&["workspaces:write"])), false),
             vec!["change workspace settings".to_string()]
         );
+    }
+
+    #[test]
+    fn item_reach_follows_domain_and_path() {
+        let sc = s(&["scripts:read:u/alice/x", "mcp:flows:u/bob/*"]);
+        assert!(reaches_item(Some(&sc), "scripts", "u/alice/x"));
+        assert!(!reaches_item(Some(&sc), "scripts", "u/bob/y"));
+        assert!(!reaches_item(Some(&sc), "resources", "u/alice/x"));
+        assert!(reaches_item(Some(&sc), "flows", "u/bob/y"));
+        assert!(reaches_item(
+            Some(&s(&["variables:read"])),
+            "variables",
+            "u/bob/v"
+        ));
+        assert!(reaches_item(Some(&s(&["mcp:all"])), "apps", "u/bob/a"));
+        assert!(reaches_item(None, "apps", "u/bob/a"));
+    }
+
+    #[test]
+    fn write_access_follows_the_scopes() {
+        assert!(may_write(None, false));
+        assert!(!may_write(None, true));
+        assert!(!may_write(
+            Some(&s(&["scripts:read", "jobs:run:scripts"])),
+            false
+        ));
+        assert!(may_write(Some(&s(&["scripts:write:f/x/*"])), false));
+        assert!(may_write(Some(&s(&["mcp:all"])), false));
+        assert!(!may_write(Some(&s(&["mcp:read_run"])), false));
     }
 }

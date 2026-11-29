@@ -484,27 +484,46 @@ async fn get_value(
 /// The grants alone can't explain a denial: a job started on behalf of another
 /// user is authorized as that user, so the error has to name who was actually
 /// asking or it reads as a grant bug.
-pub(crate) fn describe_authed(authed: Option<&(impl Authable + Sync)>) -> String {
-    match authed {
-        Some(authed) => format!(
-            "username: {}, email: {}, groups: {:?}, folders: {:?}",
-            authed.username(),
-            authed.email(),
-            authed.groups(),
-            authed.folders()
-        ),
-        None => "unauthenticated".to_string(),
-    }
+fn describe_authed(authed: Option<&(impl Authable + Sync)>) -> String {
+    let Some(authed) = authed else {
+        return "You are not signed in.".to_string();
+    };
+    let groups = if authed.groups().is_empty() {
+        "none".to_string()
+    } else {
+        authed.groups().join(", ")
+    };
+    let folders = if authed.folders().is_empty() {
+        "none".to_string()
+    } else {
+        authed
+            .folders()
+            .iter()
+            .map(|(name, write, owner)| {
+                let level = if *owner {
+                    "owner"
+                } else if *write {
+                    "read & write"
+                } else {
+                    "read only"
+                };
+                format!("f/{name} ({level})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "You are acting as {} ({}).\n- your groups: {groups}\n- your folders: {folders}",
+        authed.username(),
+        authed.email(),
+    )
 }
 
 /// `extra_perms` maps a `u/<user>` or `g/<group>` to whether it may write; the raw `true` /
 /// `false` reads as allowed / denied, so name the access level instead.
-pub(crate) fn describe_extra_perms(perms: Option<&Value>) -> String {
-    let Some(perms) = perms else {
-        return "folder not found".to_string();
-    };
+fn describe_extra_perms(perms: &Value) -> String {
     let Some(map) = perms.as_object().filter(|m| !m.is_empty()) else {
-        return "none".to_string();
+        return "nobody".to_string();
     };
     map.iter()
         .map(|(grantee, can_write)| match can_write.as_bool() {
@@ -514,6 +533,51 @@ pub(crate) fn describe_extra_perms(perms: Option<&Value>) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Why the caller cannot read an item that exists: who holds access to it, who the caller
+/// acted as, and whom to ask. `kind` is `resource` or `variable`; `folder_perms` is read only
+/// for an `f/` path, `None` inside it when the folder does not exist.
+pub(crate) fn access_denied_message(
+    kind: &str,
+    path: &str,
+    item_perms: &Value,
+    folder_perms: Option<Option<&Value>>,
+    authed: Option<&(impl Authable + Sync)>,
+) -> String {
+    let mut parts = path.splitn(3, '/');
+    let (space, name) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    let mut who = format!(
+        "- shared on the {kind}: {}",
+        describe_extra_perms(item_perms)
+    );
+    let ask = if space == "f" {
+        match folder_perms.flatten() {
+            Some(perms) => {
+                who.push_str(&format!(
+                    "\n- on folder f/{name}: {}",
+                    describe_extra_perms(perms)
+                ));
+                format!("an owner of folder f/{name} or a workspace admin")
+            }
+            None => {
+                who.push_str(&format!("\n- folder f/{name} does not exist"));
+                "a workspace admin".to_string()
+            }
+        }
+    } else {
+        who.push_str(&format!("\n- its owner: u/{name}"));
+        format!("u/{name} or a workspace admin")
+    };
+    format!(
+        "you cannot read the {kind} {path}. It exists, but nothing grants you access to it.\n\n\
+         Who has access:\n{who}\n\n{}\n\n\
+         To get access, ask {ask} to share it with you or with a group you are in.",
+        describe_authed(authed)
+    )
 }
 
 /// Including the variable's and its folder's `extra_perms` in the error is intended, not a
@@ -533,33 +597,36 @@ async fn explain_variable_perm_error(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Variable {} not found", path)))?;
-    if path.starts_with("f/") {
-        let folder = path.split("/").nth(1).ok_or_else(|| {
-            Error::BadRequest(format!(
-                "path {} should have at least 2 components separated by /",
-                path
-            ))
-        })?;
-        let folder_extra_perms = sqlx::query_scalar!(
+    let folder_perms = folder_perms_of(path, w_id, db).await?;
+    Err(Error::NotAuthorized(access_denied_message(
+        "variable",
+        path,
+        &extra_perms,
+        folder_perms.as_ref().map(Option::as_ref),
+        authed,
+    )))
+}
+
+/// For an `f/` path, its folder's `extra_perms` (`None` inside when the folder is gone);
+/// `None` for any other path.
+pub(crate) async fn folder_perms_of(
+    path: &str,
+    w_id: &str,
+    db: &sqlx::Pool<Postgres>,
+) -> windmill_common::error::Result<Option<Option<Value>>> {
+    let Some(rest) = path.strip_prefix("f/") else {
+        return Ok(None);
+    };
+    let folder = rest.split('/').next().unwrap_or_default();
+    Ok(Some(
+        sqlx::query_scalar!(
             "SELECT extra_perms from folder WHERE name = $1 AND workspace_id = $2",
             folder,
             w_id
         )
         .fetch_optional(db)
-        .await?;
-        return Err(Error::NotAuthorized(format!(
-            "Variable exists but you don't have access to it:\nvariable perms: {}\nfolder perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_extra_perms(folder_extra_perms.as_ref()),
-            describe_authed(authed)
-        )));
-    } else {
-        return Err(Error::NotAuthorized(format!(
-            "Variable exists but you don't have access to it:\nvariable perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_authed(authed)
-        )));
-    }
+        .await?,
+    ))
 }
 
 async fn exists_variable(
