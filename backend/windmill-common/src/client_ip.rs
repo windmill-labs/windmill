@@ -5,16 +5,17 @@
 //! ignored. `X-Real-IP` is never read implicitly: proxies that do not set it pass the client's own
 //! through.
 //!
-//! Two views of one request, which differ only while `TRUSTED_PROXIES` is unset:
-//! - **enforced** (`ClientIp`, `client_ip_of`): token IP allowlists. Loopback only on a
-//!   self-hosted instance, since any private peer, a job's container included, could otherwise
-//!   name an allowed address.
-//! - **attributed** (`attributed_client_ip`): audit entries and the login rate limit. Also trusts
-//!   the private ranges, where the ingress or reverse proxy of almost every deployment sits. A
-//!   private peer can forge it, so audit entries also keep the peer and the raw header
-//!   (`request_origin.rs`).
+//! With `TRUSTED_PROXIES` unset, loopback and the private ranges are trusted, where the ingress or
+//! reverse proxy of almost every deployment sits. Any host on the private network, a job's
+//! container included, can then name its own address, token IP allowlists included: an outsider
+//! holding a leaked token is still held to the allowlist, an insider is not. An explicit
+//! `TRUSTED_PROXIES` closes that, and audit entries keep the peer and the raw header
+//! (`request_origin.rs`) so a named address is told apart.
 //!
-//! An explicit `TRUSTED_PROXIES` sets both views.
+//! Two views of one request, which differ only by Cloudflare:
+//! - **enforced** (`ClientIp`, `client_ip_of`): token IP allowlists. Never trusts Cloudflare.
+//! - **attributed** (`attributed_client_ip`): audit entries and the login rate limit. Trusts
+//!   Cloudflare with `TRUST_CLOUDFLARE`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -110,24 +111,16 @@ pub struct ClientIpSettings {
 }
 
 impl ClientIpSettings {
-    fn new(
-        trusted_proxies: Option<&str>,
-        cloudflare: bool,
-        header: Option<HeaderName>,
-        cloud_hosted: bool,
-    ) -> Self {
-        let private = [LOOPBACK, PRIVATE].concat().join(",");
-        let (enforced_list, attributed_list) = match trusted_proxies {
-            Some(v) => (v.to_string(), v.to_string()),
-            None if cloud_hosted => (private.clone(), private),
-            None => (LOOPBACK.join(","), private),
+    fn new(trusted_proxies: Option<&str>, cloudflare: bool, header: Option<HeaderName>) -> Self {
+        let list = match trusted_proxies {
+            Some(v) => v.to_string(),
+            None => [LOOPBACK, PRIVATE].concat().join(","),
         };
         // Cloudflare never reaches the enforced view: a Worker sending to an origin outside a
         // Cloudflare zone comes from the same ranges and may set CF-Connecting-IP itself, so only
         // the origin's own proof of the zone (e.g. authenticated origin pulls) could vouch for it.
-        let enforced = ClientIpConfig::new(&enforced_list, false, header.clone());
-        let attributed = (cloudflare || attributed_list != enforced_list)
-            .then(|| ClientIpConfig::new(&attributed_list, cloudflare, header));
+        let enforced = ClientIpConfig::new(&list, false, header.clone());
+        let attributed = cloudflare.then(|| ClientIpConfig::new(&list, true, header));
         Self {
             enforced,
             attributed,
@@ -167,7 +160,6 @@ pub static CLIENT_IP_SETTINGS: LazyLock<ClientIpSettings> = LazyLock::new(|| {
         std::env::var("TRUSTED_PROXIES").ok().as_deref(),
         cloudflare,
         header,
-        *crate::worker::CLOUD_HOSTED,
     )
 });
 
@@ -267,15 +259,16 @@ pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
             parts.join(", ")
         }
     };
-    match &s.attributed {
-        None => tracing::info!("Client IP: trusting {} as proxies", describe(&s.enforced)),
-        Some(a) => tracing::info!(
-            "Client IP: trusting {} as proxies for audit entries and login rate limits, {} for \
-             token IP allowlists. Set TRUSTED_PROXIES to your proxies' addresses to use one list \
-             for both.",
-            describe(a),
-            describe(&s.enforced)
-        ),
+    tracing::info!(
+        "Client IP: trusting {} as proxies",
+        describe(s.attributed())
+    );
+    if !s.trusted_proxies_set {
+        tracing::warn!(
+            "Client IP: TRUSTED_PROXIES is unset, so any host on the private network, a Windmill \
+             job included, can name its own client address, which token IP allowlists then \
+             accept. Set TRUSTED_PROXIES to your reverse proxies' addresses to trust only them."
+        );
     }
     let configs: Vec<&'static ClientIpConfig> = [Some(&s.enforced), s.attributed.as_ref()]
         .into_iter()
@@ -648,7 +641,7 @@ mod tests {
 
     /// `TRUSTED_PROXIES` unset on a self-hosted instance.
     fn unset(cloudflare: bool) -> ClientIpSettings {
-        ClientIpSettings::new(None, cloudflare, None, false)
+        ClientIpSettings::new(None, cloudflare, None)
     }
 
     fn defaults() -> ClientIpConfig {
@@ -656,31 +649,13 @@ mod tests {
     }
 
     #[test]
-    fn default_attributes_through_private_proxies_and_enforces_loopback_only() {
+    fn default_trusts_loopback_and_private_proxies() {
         let s = unset(false);
         let h = headers(&[("x-forwarded-for", b"5.5.5.5")]);
-        assert_eq!(
-            resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
-            ip("5.5.5.5")
-        );
-        assert_eq!(
-            resolve_client_ip(ip("172.18.0.4"), &h, s.attributed()),
-            ip("5.5.5.5")
-        );
-        assert_eq!(
-            resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
-            ip("10.0.0.1")
-        );
-        assert_eq!(
-            resolve_client_ip(ip("127.0.0.1"), &h, s.enforced()),
-            ip("5.5.5.5")
-        );
-        // Cloud trusts the private ranges in both views.
-        let s = ClientIpSettings::new(None, false, None, true);
-        assert_eq!(
-            resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
-            ip("5.5.5.5")
-        );
+        for peer in ["10.0.0.1", "172.18.0.4", "192.168.1.2", "127.0.0.1", "fd00::1"] {
+            assert_eq!(resolve_client_ip(ip(peer), &h, s.enforced()), ip("5.5.5.5"));
+        }
+        assert_eq!(resolve_client_ip(ip("100.64.0.1"), &h, s.enforced()), ip("100.64.0.1"));
     }
 
     #[test]
@@ -722,7 +697,7 @@ mod tests {
             resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
             ip("162.158.1.1")
         );
-        for s in [unset(true), ClientIpSettings::new(Some("10.0.0.0/8"), true, None, false)] {
+        for s in [unset(true), ClientIpSettings::new(Some("10.0.0.0/8"), true, None)] {
             assert_eq!(
                 resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
                 ip("5.5.5.5")
@@ -762,13 +737,13 @@ mod tests {
     fn explicit_trusted_proxies_set_both_views() {
         let h = headers(&[("x-forwarded-for", b"5.5.5.5")]);
         for v in ["none", ""] {
-            let s = ClientIpSettings::new(Some(v), false, None, false);
+            let s = ClientIpSettings::new(Some(v), false, None);
             for c in [s.attributed(), s.enforced()] {
                 assert_eq!(resolve_client_ip(ip("127.0.0.1"), &h, c), ip("127.0.0.1"));
                 assert_eq!(resolve_client_ip(ip("10.0.0.1"), &h, c), ip("10.0.0.1"));
             }
         }
-        let s = ClientIpSettings::new(Some("10.1.0.0/16"), false, None, false);
+        let s = ClientIpSettings::new(Some("10.1.0.0/16"), false, None);
         for c in [s.attributed(), s.enforced()] {
             assert_eq!(resolve_client_ip(ip("10.1.0.1"), &h, c), ip("5.5.5.5"));
             assert_eq!(resolve_client_ip(ip("10.2.0.1"), &h, c), ip("10.2.0.1"));

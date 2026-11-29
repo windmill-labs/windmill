@@ -46,9 +46,9 @@ paths:
       summary: get the caller's IP address
       description: |
         The address of the client making the request, as token IP allowlists see it: forwarding
-        headers are believed only from the proxies in TRUSTED_PROXIES (loopback when it is unset,
-        plus the private ranges on Windmill Cloud). Behind a proxy that is not listed, this is the
-        proxy's address. Empty when the server cannot tell.
+        headers are believed only from the proxies in TRUSTED_PROXIES, or, when it is unset, from
+        loopback and the private ranges, never from Cloudflare. Behind a proxy that is not trusted,
+        this is the proxy's address. Empty when the server cannot tell.
       operationId: getClientIp
       tags:
         - settings
@@ -2292,9 +2292,9 @@ paths:
       summary: what the server believes about the caller's client IP and the proxies it has seen
       description: |
         Superadmin only. How the server resolves the client address of this very request, which
-        proxies it trusts for audit entries and login rate limits (attributed) and for token IP
-        allowlists (enforced), and the peers that sent forwarding headers enforced trust does not
-        believe, as seen by the server process answering.
+        proxies it trusts for token IP allowlists (enforced) and, when it differs by Cloudflare, for
+        audit entries and login rate limits (attributed), and the peers whose forwarding headers
+        were not believed, as seen by the server process answering.
       operationId: getClientIpDiagnostics
       tags:
         - setting
@@ -35204,7 +35204,7 @@ components:
         enforced:
           $ref: "#/components/schemas/ClientIpTrustView"
         attributed:
-          description: absent when it is the enforced view
+          description: absent when it is the enforced view, which it differs from only by Cloudflare
           allOf:
             - $ref: "#/components/schemas/ClientIpTrustView"
           nullable: true
@@ -35217,7 +35217,7 @@ components:
                 type: string
               attributed_only:
                 type: boolean
-                description: audit entries and the login rate limit believe its forwarding headers, token IP allowlists do not
+                description: a Cloudflare edge, believed by audit entries and the login rate limit, never by token IP allowlists
               last_seen:
                 type: string
                 format: date-time
@@ -35350,7 +35350,7 @@ components:
           type: string
         client_ip:
           type: string
-          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. A host that reaches the server directly from a private address can name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
+          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
         user_agent:
           type: string
           description: User-Agent header of the request.

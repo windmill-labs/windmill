@@ -327,25 +327,23 @@ Symbols, not line numbers, are cited: they drift less.
 - **`CREATE_WORKSPACE_REQUIRE_SUPERADMIN`** defaults to `true` when unset; only the literal
   `"true"` enables it when set.
 - **The client IP** (`windmill-common/src/client_ip.rs`) is the TCP peer unless that peer is a
-  trusted proxy. It has two views, which differ only while `TRUSTED_PROXIES` is unset on a
-  self-hosted instance:
-  - *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`), read by token IP allowlists:
-    loopback only (plus the private ranges on cloud);
-  - *attributed* (`AttributedClientIp`, `request_origin.rs`), read by audit entries and the login
-    rate limit: loopback plus the private ranges, where the ingress or reverse proxy of a Helm or
-    compose deployment sits, so those record client addresses with nothing configured.
-
-  A host that reaches the server directly from a private address, a job's container included,
-  can name any attributed address, so it must never grant access: token allowlists read the
-  enforced view. The login rate limit reads the attributed one on purpose: a private host can
-  then pick its per-IP bucket (the per-account and global tiers still bound it), where the
-  enforced view would put everyone behind the ingress in one bucket a single client exhausts for
-  all of them. Audit entries also keep `peer_ip` (when it differs) and `forwarded_for` (the
-  raw header) so such an entry is told apart. An explicit `TRUSTED_PROXIES` sets both views:
+  trusted proxy. With `TRUSTED_PROXIES` unset, loopback and the private ranges are trusted, where
+  the ingress or reverse proxy of a Helm or compose deployment sits, so audit entries, the login
+  rate limit and token IP allowlists all see client addresses with nothing configured. The cost:
+  any host on the private network, a job's container included, can name its own client address,
+  an allowlisted one included. A leaked token stays restricted for an outsider, whose requests
+  come through the ingress, but not for someone who can run a job or reach the network. This is
+  accepted: a startup warning, the Client IP settings page and the token dialog point to
+  `TRUSTED_PROXIES`, and audit entries keep `peer_ip` (when it differs) and `forwarded_for` (the
+  raw header) so a named address is told apart. A registry of the addresses Windmill's own
+  workers run jobs from was tried and dropped (#12753): NAT, interfaces added later and
+  standalone mode kept leaving addresses out. An explicit `TRUSTED_PROXIES` replaces the default:
   comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
   resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
-  `TRUST_CLOUDFLARE=true` adds Cloudflare's published ranges, embedded in the code, to the
-  attributed view only, even with an explicit list. Past a Cloudflare hop the client is
+  Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
+  read by token allowlists) and *attributed* (`AttributedClientIp`, `request_origin.rs`, read by
+  audit entries and the login rate limit). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
+  ranges, embedded in the code, to the attributed view only. Past a Cloudflare hop the client is
   `CF-Connecting-IP`, never the rest of `X-Forwarded-For`, since every Cloudflare customer's Worker
   sends from those ranges with headers it writes. Cloudflare overwrites `CF-Connecting-IP` only on
   requests to a Cloudflare zone: a Worker calling an origin directly (a DNS-only hostname, the load
@@ -356,9 +354,8 @@ Symbols, not line numbers, are cited: they drift less.
   `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is never read implicitly: Caddy and most
   ingresses pass a client's own through. A CDN in front of the load balancer (CloudFront on
   app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in `TRUSTED_PROXIES`, or its edge
-  address is the client. A peer sending forwarding headers the attributed view does not believe
-  is logged once an hour, and both kinds of unbelieved forwarder are listed on the instance
-  settings' Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main
+  address is the client. A peer sending forwarding headers that are not believed is logged once
+  an hour and listed on the instance settings' Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main
   API server carries the peer: a router called without connect info (tests, internal dispatch)
   sees `None`, and per-IP decisions skip or refuse it. A process that is neither a server, an MCP
   server nor an indexer (a worker, whose API its own jobs call over loopback) believes no

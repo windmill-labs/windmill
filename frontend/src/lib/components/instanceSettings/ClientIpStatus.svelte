@@ -18,14 +18,19 @@
 		return e ? (e.body ?? e.message ?? String(e)) : undefined
 	})
 
-	// Only private peers are worth naming in TRUSTED_PROXIES: an attributed-only public one is a
-	// Cloudflare edge, shared with every Cloudflare customer, which no allowlist may trust.
+	// The proxy this very request came through, to name in TRUSTED_PROXIES: only a private one,
+	// since a public one trusted for attribution is a Cloudflare edge no allowlist may trust.
 	const PRIVATE_V4 = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
 	function isPrivate(ip: string): boolean {
 		return PRIVATE_V4.test(ip) || /^f[cd][0-9a-f]{2}:/i.test(ip)
 	}
-	let privateAttributedOnly = $derived(
-		status?.forwarders.filter((f) => f.attributed_only && isPrivate(f.peer)) ?? []
+	let ownProxy = $derived(
+		status?.peer &&
+			status.forwarding_header != undefined &&
+			status.client_ip !== status.peer &&
+			isPrivate(status.peer)
+			? status.peer
+			: undefined
 	)
 	let ownRequestUntrusted = $derived(
 		status?.forwarding_header != undefined && status.client_ip === status.peer
@@ -93,14 +98,17 @@
 			{/if}
 		</div>
 
-		{#if $enterpriseLicense && !status.trusted_proxies_set && privateAttributedOnly.length > 0}
-			<Alert type="info" title="Token IP allowlists see the proxy's address">
-				<code>TRUSTED_PROXIES</code> is unset, so audit entries and the login rate limit believe the
-				proxies on private addresses, but token IP allowlists do not: a host on a private network
-				could name any address. To restrict tokens by client address, set
-				<code>TRUSTED_PROXIES</code> to your proxies' addresses (for example
-				<code>{privateAttributedOnly[0].peer}</code>, or the subnet of your load balancer). Never
-				list Cloudflare's ranges there: use <code>TRUST_CLOUDFLARE</code>.
+		{#if !status.trusted_proxies_set}
+			<Alert type="warning" title="Any host on your private network is trusted as a proxy">
+				<code>TRUSTED_PROXIES</code> is unset, so Windmill believes the forwarding headers of every
+				private address, which is where your ingress or load balancer reaches it from. A host on that
+				network, a Windmill job included, can therefore name its own client address in audit logs, for
+				the login rate limit{#if $enterpriseLicense}
+					and for token IP allowlists: a leaked token stays restricted for an outsider, not for someone
+					who can run a job{/if}. Set <code>TRUSTED_PROXIES</code> (Helm:
+				<code>windmill.trustedProxies</code>) to your proxies' addresses to trust only them{#if ownProxy}, for example
+					<code>{ownProxy}</code>, the proxy this page came through, or its subnet{/if}. Never list
+				Cloudflare's ranges there: use <code>TRUST_CLOUDFLARE</code>.
 			</Alert>
 		{/if}
 
@@ -120,7 +128,7 @@
 							<Cell first><span class="font-mono text-xs">{f.peer}</span></Cell>
 							<Cell>
 								{#if f.attributed_only}
-									<Badge color="blue">Audit and rate limits</Badge>
+									<Badge color="blue">Audit and rate limits (Cloudflare)</Badge>
 								{:else}
 									<Badge color="red">Nothing</Badge>
 								{/if}
