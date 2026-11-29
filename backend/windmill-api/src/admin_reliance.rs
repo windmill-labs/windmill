@@ -220,26 +220,33 @@ fn pattern_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-/// Whether the token can change items, so a folder it can only read still costs it access.
-fn may_write(scopes: Option<&[String]>, read_only: bool) -> bool {
-    !read_only
-        && scopes.is_none_or(|scopes| {
-            // `mcp:all` with `mcp:read_only` or `mcp:read_run` is the Read levels of the toolset.
-            let mcp_narrowed = scopes
-                .iter()
-                .any(|s| s == "mcp:read_only" || s == "mcp:read_run");
-            scopes.iter().any(|s| {
-                let mut parts = s.split(':');
-                match (parts.next(), parts.next()) {
-                    (Some("*"), _) => true,
-                    (Some("mcp"), Some(access)) => {
-                        matches!(access, "all" | "session") && !mcp_narrowed
-                    }
-                    (_, Some(action)) => action == "write",
-                    _ => false,
-                }
-            })
+/// The item paths the token can change, so a folder there it can only read still costs it
+/// access. `None` when it changes no item.
+fn write_reach(scopes: Option<&[String]>, read_only: bool) -> Option<PathReach> {
+    if read_only {
+        return None;
+    }
+    let Some(scopes) = scopes else {
+        return Some(PathReach::All);
+    };
+    // `mcp:all` with `mcp:read_only` or `mcp:read_run` is the Read levels of the toolset.
+    let mcp_narrowed = scopes
+        .iter()
+        .any(|s| s == "mcp:read_only" || s == "mcp:read_run");
+    let writing: Vec<String> = scopes
+        .iter()
+        .filter(|s| {
+            let mut parts = s.split(':');
+            match (parts.next(), parts.next()) {
+                (Some("*"), _) => true,
+                (Some("mcp"), Some(access)) => matches!(access, "all" | "session") && !mcp_narrowed,
+                (_, Some(action)) => action == "write",
+                _ => false,
+            }
         })
+        .cloned()
+        .collect();
+    PathReach::of(Some(&writing))
 }
 
 fn admin_only_actions(scopes: Option<&[String]>, read_only: bool) -> Vec<String> {
@@ -274,7 +281,11 @@ async fn expand_favorites(
     let Some(scopes) = scopes else {
         return Ok(None);
     };
-    let mut out: Vec<String> = scopes.iter().filter(|s| *s != "mcp:favorites").cloned().collect();
+    let mut out: Vec<String> = scopes
+        .iter()
+        .filter(|s| *s != "mcp:favorites")
+        .cloned()
+        .collect();
     if out.len() < scopes.len() {
         let favorites = sqlx::query!(
             r#"SELECT favorite_kind::text AS "kind!", path FROM favorite
@@ -284,7 +295,11 @@ async fn expand_favorites(
         )
         .fetch_all(db)
         .await?;
-        out.extend(favorites.into_iter().map(|f| format!("mcp:{}s:{}", f.kind, f.path)));
+        out.extend(
+            favorites
+                .into_iter()
+                .map(|f| format!("mcp:{}s:{}", f.kind, f.path)),
+        );
     }
     Ok(Some(out))
 }
@@ -310,29 +325,37 @@ async fn workspace_reliance(
         .filter(|(_, write, owner)| *write || *owner)
         .map(|(name, _, _)| name.as_str())
         .collect();
-    let writes = may_write(scopes, req.read_only);
+    let writes = write_reach(scopes, req.read_only);
     let mut perms: Vec<String> = groups.iter().map(|g| format!("g/{g}")).collect();
     perms.push(format!("u/{username}"));
 
-    let mut folders = vec![];
+    // Each listed folder, and whether the token can change items there (so reading is not enough).
+    let mut listed: Vec<(String, bool)> = vec![];
     if let Some(reach) = &reach {
-        folders = sqlx::query_scalar!(
+        for f in sqlx::query_scalar!(
             "SELECT name FROM folder WHERE workspace_id = $1 ORDER BY name",
             w_id
         )
         .fetch_all(db)
         .await?
-        .into_iter()
-        .filter(|f| {
-            let short = if writes {
+        {
+            let prefix = format!("f/{f}/");
+            if !reach.covers_prefix(&prefix) {
+                continue;
+            }
+            let needs_write = writes.as_ref().is_some_and(|w| w.covers_prefix(&prefix));
+            let short = if needs_write {
                 !writable_folders.contains(&f.as_str())
             } else {
-                !member_folders.contains(f)
+                !member_folders.contains(&f)
             };
-            short && reach.covers_prefix(&format!("f/{f}/"))
-        })
-        .collect();
+            if short {
+                listed.push((f, needs_write));
+            }
+        }
     }
+    let folders_write = listed.iter().any(|(_, w)| *w);
+    let mut folders: Vec<String> = listed.into_iter().map(|(f, _)| f).collect();
     let folders_total = folders.len();
     folders.truncate(MAX_FOLDERS);
 
@@ -395,12 +418,12 @@ async fn workspace_reliance(
                 .any(|(kind, p)| *kind == a.usage_kind && pattern_matches(p, &a.usage_path))
         })
         .filter(|a| {
+            // A member reads their own space, folders they are in and their groups' `g/` paths.
+            let mut segments = a.path.splitn(3, '/');
+            let (space, name) = (segments.next(), segments.next().unwrap_or_default());
             !a.path.starts_with(&own)
-                && !a
-                    .path
-                    .strip_prefix("f/")
-                    .and_then(|p| p.split('/').next())
-                    .is_some_and(|f| member_folders.iter().any(|m| m == f))
+                && !(space == Some("f") && member_folders.iter().any(|m| m == name))
+                && !(space == Some("g") && groups.iter().any(|g| g == name))
         })
         .map(|a| AssetOutOfReach {
             runnable_kind: a.usage_kind,
@@ -433,7 +456,7 @@ async fn workspace_reliance(
         username: username.to_string(),
         folders,
         folders_total,
-        folders_write: writes,
+        folders_write,
         other_users_items,
         assets,
         admin_only: admin_only_actions(scopes, req.read_only),
@@ -654,16 +677,17 @@ mod tests {
 
     #[test]
     fn write_access_follows_the_scopes() {
-        assert!(may_write(None, false));
-        assert!(!may_write(None, true));
-        assert!(!may_write(
-            Some(&s(&["scripts:read", "jobs:run:scripts"])),
-            false
-        ));
-        assert!(may_write(Some(&s(&["scripts:write:f/x/*"])), false));
-        assert!(may_write(Some(&s(&["mcp:all"])), false));
-        assert!(!may_write(Some(&s(&["mcp:read_run"])), false));
-        assert!(!may_write(Some(&s(&["mcp:scripts:f/x/y"])), false));
-        assert!(!may_write(Some(&s(&["mcp:all", "mcp:read_only"])), false));
+        let w = |sc: &[&str]| write_reach(Some(&s(sc)), false);
+        assert_eq!(write_reach(None, false), Some(PathReach::All));
+        assert_eq!(write_reach(None, true), None);
+        assert_eq!(w(&["scripts:read", "jobs:run:scripts"]), None);
+        assert_eq!(w(&["mcp:all"]), Some(PathReach::All));
+        assert_eq!(w(&["mcp:read_run"]), None);
+        assert_eq!(w(&["mcp:scripts:f/x/y"]), None);
+        assert_eq!(w(&["mcp:all", "mcp:read_only"]), None);
+        // Writing reaches only where a write scope does, not every folder the token reads.
+        let mixed = w(&["scripts:read:f/etl/*", "variables:write:u/admin/*"]).unwrap();
+        assert!(!mixed.covers_prefix("f/etl/"));
+        assert!(w(&["scripts:write:f/x/*"]).unwrap().covers_prefix("f/x/"));
     }
 }
