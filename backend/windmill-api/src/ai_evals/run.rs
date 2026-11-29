@@ -582,6 +582,26 @@ pub async fn run_experiment(
         )));
     }
 
+    // Cases are written by anyone who can write the dataset, and the run resolves their values
+    // with the launcher's token.
+    for (index, case) in cases.iter().enumerate() {
+        let interpolates =
+            |json: &str| windmill_common::variables::untrusted_arg_interpolates(json);
+        if interpolates(&serde_json::to_string(&case.input)?)
+            || case
+                .expected
+                .as_ref()
+                .is_some_and(|e| interpolates(e.get()))
+        {
+            return Err(Error::BadRequest(format!(
+                "Case {} of eval dataset {} holds $var:, $jsonvar:, $res: or $encrypted: \
+                 references or a $WM_* variable name, which an eval run does not resolve",
+                index + 1,
+                payload.dataset
+            )));
+        }
+    }
+
     let case_count = cases.len();
     // Resolved through the caller's own db, so a run executes only runnables the caller may read,
     // and what resolving pinned is baked into the flow. Recorded per cell at launch rather than
