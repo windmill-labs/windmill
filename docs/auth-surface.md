@@ -344,7 +344,10 @@ Symbols, not line numbers, are cited: they drift less.
   raw header) so such an entry is told apart. An explicit `TRUSTED_PROXIES` sets both views:
   comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
   resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
-  `TRUST_CLOUDFLARE=true` adds Cloudflare's published ranges, embedded in the code, to both.
+  `TRUST_CLOUDFLARE=true` adds Cloudflare's published ranges, embedded in the code, to both. Past a
+  Cloudflare hop the client is `CF-Connecting-IP`, never the rest of `X-Forwarded-For`: every
+  Cloudflare customer's Worker sends from those ranges with headers it writes, and Cloudflare
+  overwrites only `CF-Connecting-IP`.
   Behind a trusted peer, `X-Forwarded-For` is read from the right up to the first untrusted hop,
   or, with `CLIENT_IP_HEADER` set, only that header (`CloudFront-Viewer-Address`,
   `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is never read implicitly: Caddy and most

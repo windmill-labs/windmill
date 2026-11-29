@@ -66,7 +66,10 @@ pub struct ClientIpConfig {
     hosts: Vec<String>,
     resolved: ArcSwap<Vec<(String, Vec<IpAddr>)>>,
     header: Option<HeaderName>,
+    cloudflare: bool,
 }
+
+static CLOUDFLARE_NETS: LazyLock<Vec<IpNet>> = LazyLock::new(|| nets(CLOUDFLARE).collect());
 
 impl ClientIpConfig {
     fn new(trusted_proxies: &str, cloudflare: bool, header: Option<HeaderName>) -> Self {
@@ -74,7 +77,22 @@ impl ClientIpConfig {
         if cloudflare {
             trusted.extend(nets(CLOUDFLARE));
         }
-        Self { trusted, hosts, resolved: ArcSwap::from_pointee(vec![]), header }
+        Self { trusted, hosts, resolved: ArcSwap::from_pointee(vec![]), header, cloudflare }
+    }
+
+    /// The client behind a Cloudflare edge is the one `CF-Connecting-IP` names, which Cloudflare
+    /// overwrites on every request, a Worker's subrequests included. Its `X-Forwarded-For` is not
+    /// walked further: any Cloudflare customer's Worker sends from these ranges with headers of
+    /// its own choosing.
+    fn behind_cloudflare(&self, hop: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
+        if !self.cloudflare || !CLOUDFLARE_NETS.iter().any(|n| n.contains(&hop)) {
+            return None;
+        }
+        let mut values = headers.get_all("cf-connecting-ip").iter();
+        Some(match (values.next(), values.next()) {
+            (Some(v), None) => parse_addr(v.as_bytes()).unwrap_or(hop),
+            _ => hop,
+        })
     }
 
     fn is_trusted(&self, ip: IpAddr) -> bool {
@@ -385,6 +403,9 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig
             _ => peer,
         };
     }
+    if let Some(client) = cfg.behind_cloudflare(peer, headers) {
+        return client;
+    }
     // Split on raw bytes: a field that is not valid UTF-8 must stay in the list as a hop we cannot
     // read, not vanish and let the fields around it shift into its place.
     let hops: Vec<&[u8]> = headers
@@ -399,6 +420,9 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig
             return client;
         };
         client = ip;
+        if let Some(client) = cfg.behind_cloudflare(ip, headers) {
+            return client;
+        }
         if !cfg.is_trusted(ip) {
             return ip;
         }
@@ -682,7 +706,10 @@ mod tests {
 
     #[test]
     fn cloudflare_in_front_of_a_private_load_balancer() {
-        let h = headers(&[("x-forwarded-for", b"5.5.5.5, 162.158.1.1")]);
+        let h = headers(&[
+            ("x-forwarded-for", b"6.6.6.6, 5.5.5.5, 162.158.1.1"),
+            ("cf-connecting-ip", b"5.5.5.5"),
+        ]);
         let s = unset(false);
         assert_eq!(
             resolve_client_ip(ip("10.0.0.1"), &h, s.attributed()),
@@ -702,6 +729,21 @@ mod tests {
         assert_eq!(
             resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
             ip("5.5.5.5")
+        );
+        // A Worker's subrequest: it writes X-Forwarded-For, Cloudflare writes CF-Connecting-IP.
+        let h = headers(&[
+            ("x-forwarded-for", b"5.5.5.5, 162.158.1.1"),
+            ("cf-connecting-ip", b"2a06:98c0:3600::103"),
+        ]);
+        assert_eq!(
+            resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
+            ip("2a06:98c0:3600::103")
+        );
+        // Without it, the edge itself.
+        let h = headers(&[("x-forwarded-for", b"5.5.5.5, 162.158.1.1")]);
+        assert_eq!(
+            resolve_client_ip(ip("10.0.0.1"), &h, s.enforced()),
+            ip("162.158.1.1")
         );
     }
 
