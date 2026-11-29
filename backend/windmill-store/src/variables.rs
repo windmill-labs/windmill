@@ -1529,9 +1529,8 @@ async fn update_variable(
             check_path_conflict(&db, &w_id, &npath).await?;
             require_owner_of_path(&authed, path)?;
 
-            // Variable row first, then the resource's: the order update_resource's rename takes.
             let current_var = sqlx::query!(
-                "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+                "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
                 path,
                 w_id
             )
