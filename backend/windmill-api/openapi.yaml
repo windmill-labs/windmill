@@ -35392,7 +35392,7 @@ components:
           type: string
         client_ip:
           type: string
-          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Windmill's own workers and debugger register their addresses, which are never trusted, so a job cannot name its address here; another host that reaches the server directly from a private address can, and peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
+          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Windmill's own worker processes and debugger register their addresses, which are never trusted, so a job on them cannot name its address here (a standalone process, server and worker in one, cannot tell its jobs from a proxy on its host); agent workers and any other host that reaches the server directly from a private address can, and peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
         user_agent:
           type: string
           description: User-Agent header of the request.

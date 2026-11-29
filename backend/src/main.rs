@@ -1309,7 +1309,6 @@ Windmill Community Edition {GIT_VERSION}
                         windmill_common::client_ip::register_worker_addresses(
                             db.clone(),
                             Duration::from_secs(10),
-                            killpill_rx.resubscribe(),
                         )
                         .await;
                     }

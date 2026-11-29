@@ -339,14 +339,20 @@ Symbols, not line numbers, are cited: they drift less.
   processes that run user code register in `client_ip_non_proxy`:
   - **Workers** upsert, over their database connection, the source address of their route to
     the database and of their default route, hold their first job until every server has polled
-    it (2s poll), refresh it every 30s and delete it on shutdown. They cannot register over HTTP:
+    it (2s poll) and refresh it every 30s, leaving it to lapse on shutdown since another worker
+    process on the host may share the address. They cannot register over HTTP:
     their jobs call the worker's own API.
   - **The debugger** (`windmill_extra`) has no database, so it calls
     `POST /api/client_ip/non_proxy` before serving sessions. That endpoint registers only the
-    caller's own peer. It refuses a request carrying a forwarding header, and a peer whose
-    forwarding headers this process has believed, since either way the peer is a proxy.
+    caller's own peer, and only a private one: a listed public range, Cloudflare's, is shared with
+    outsiders. It refuses a request carrying a forwarding header or `CF-Connecting-IP`, and a peer
+    whose forwarding headers this process has believed, since either way the peer is a proxy.
 
-  A registration lapses 90s unrefreshed, since a dead pod's address may next be an ingress's.
+  A registration lapses 90s unrefreshed, since a dead pod's address may next be an ingress's. A
+  reverse proxy sharing a worker's address (a host-network ingress on a worker's node, nginx on a
+  VM that also runs a worker) is demoted with it: a registered address sending forwarding headers
+  on 100 requests is warned about and flagged on the Client IP page, and an explicit
+  `TRUSTED_PROXIES` is the fix.
   Agent workers do not register, and neither does any other host on the private network: those
   can still name any attributed address, so the attributed view must never grant access. Token
   allowlists read the enforced view. The login rate limit reads the attributed one on purpose: a private host can

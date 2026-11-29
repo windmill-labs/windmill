@@ -1268,11 +1268,14 @@ if (config.debug) {
 // has reached every server (two of their 2s polls), or after 10s if the server cannot be reached.
 // The server lets a registration lapse after 90s unrefreshed.
 type Registration = 'registered' | 'done' | 'retry'
-async function registerNonProxy(): Promise<{ state: Registration; knownForSecs?: number }> {
+async function registerNonProxy(
+	timeoutMs: number
+): Promise<{ state: Registration; knownForSecs?: number }> {
 	if (!WINDMILL_BASE_URL) return { state: 'done' }
 	const url = `${WINDMILL_BASE_URL.replace(/\/$/, '')}/api/client_ip/non_proxy`
 	try {
-		const res = await fetch(url, { method: 'POST' })
+		// The signal also bounds the body reads below.
+		const res = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(timeoutMs) })
 		// 404/405: a server that predates registration. 400: the server is reached through a
 		// proxy, which is the address it sees, and that one must stay trusted.
 		if (res.status === 404 || res.status === 405 || res.status === 400) {
@@ -1299,17 +1302,17 @@ async function registerNonProxy(): Promise<{ state: Registration; knownForSecs?:
 }
 {
 	const deadline = Date.now() + 10_000
-	let first = await registerNonProxy()
-	while (first.state === 'retry' && Date.now() < deadline) {
+	let first = await registerNonProxy(10_000)
+	while (first.state === 'retry' && Date.now() + 2_000 < deadline) {
 		await Bun.sleep(2_000)
-		first = await registerNonProxy()
+		first = await registerNonProxy(Math.max(1, deadline - Date.now()))
 	}
 	if (first.state === 'registered') {
 		await Bun.sleep(Math.max(0, 4 - (first.knownForSecs ?? 0)) * 1000)
 	}
 	if (first.state !== 'done') {
 		const refresh = setInterval(async () => {
-			if ((await registerNonProxy()).state === 'done') clearInterval(refresh)
+			if ((await registerNonProxy(10_000)).state === 'done') clearInterval(refresh)
 		}, 30_000)
 	}
 }

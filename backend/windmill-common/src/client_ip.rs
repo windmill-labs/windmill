@@ -68,8 +68,8 @@ const HOST_REFRESH: Duration = Duration::from_secs(15);
 /// How often each server re-reads the registered addresses. A worker waits for two of these
 /// after registering a new address, so every server excludes it before its first job runs.
 const NON_PROXY_POLL: Duration = Duration::from_secs(2);
-/// A registration not refreshed for this long lapses, and a process removes its own on a clean
-/// shutdown: a dead pod's address may next belong to an ingress pod.
+/// A registration not refreshed for this long lapses: a dead pod's address may next belong to an
+/// ingress pod.
 const NON_PROXY_TTL_SECS: i64 = 90;
 const NON_PROXY_REFRESH: Duration = Duration::from_secs(30);
 /// Bounds what an unauthenticated registration can add, for a host with many addresses.
@@ -97,6 +97,7 @@ pub struct ClientIpConfig {
 }
 
 static CLOUDFLARE_NETS: LazyLock<Vec<IpNet>> = LazyLock::new(|| nets(CLOUDFLARE).collect());
+static PRIVATE_NETS: LazyLock<Vec<IpNet>> = LazyLock::new(|| nets(PRIVATE).collect());
 
 impl ClientIpConfig {
     fn new(
@@ -447,6 +448,7 @@ pub async fn register_non_proxy(
     let refuse = |msg: &str| Err(crate::error::Error::BadRequest(msg.to_string()));
     if headers.contains_key("x-forwarded-for")
         || headers.contains_key("forwarded")
+        || headers.contains_key("cf-connecting-ip")
         || c.header.as_ref().is_some_and(|h| headers.contains_key(h))
     {
         return refuse("a request that came through a proxy cannot register its peer");
@@ -460,8 +462,10 @@ pub async fn register_non_proxy(
     if peer.is_loopback() {
         return skip("loopback stays trusted, as the address of a proxy on the server's host");
     }
-    if !c.is_listed(peer) {
-        return skip("this address is never trusted as a proxy");
+    // Windmill's own processes reach the server from a private address. A listed public range,
+    // Cloudflare's above all, is shared with outsiders who must not demote it.
+    if !c.is_listed(peer) || !PRIVATE_NETS.iter().any(|n| n.contains(&peer)) {
+        return skip("only a private address the default trusts can be registered");
     }
     if !NON_PROXIES.load().contains(&peer) && NON_PROXIES.load().len() >= MAX_NON_PROXIES {
         return refuse("too many registered addresses");
@@ -514,15 +518,11 @@ fn local_addresses(towards: &[SocketAddr]) -> Vec<IpAddr> {
 }
 
 /// From a worker process, whose jobs share its network namespace: registers the addresses a
-/// job's requests to a server would come from, keeps them registered until `killpill`, then
-/// removes them. Returns once every server excludes them, or after `max_wait` if the database
-/// cannot be written. Registered whatever the servers' `TRUSTED_PROXIES`, which a worker cannot
+/// job's requests to a server would come from and keeps them registered for as long as the
+/// process lives, draining jobs included, then lets them lapse. Returns once every server excludes
+/// them, or after `max_wait` if the database cannot be written. Registered whatever the servers' `TRUSTED_PROXIES`, which a worker cannot
 /// see: a server with an explicit list ignores them.
-pub async fn register_worker_addresses(
-    db: DB,
-    max_wait: Duration,
-    mut killpill: tokio::sync::broadcast::Receiver<()>,
-) {
+pub async fn register_worker_addresses(db: DB, max_wait: Duration) {
     let mut towards: Vec<SocketAddr> = vec![];
     if let Some(host) = std::env::var("DATABASE_URL")
         .ok()
@@ -579,17 +579,9 @@ pub async fn register_worker_addresses(
             } else {
                 NON_PROXY_REFRESH
             };
-            tokio::select! {
-                _ = killpill.recv() => {
-                    let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-                    let _ = sqlx::query("DELETE FROM client_ip_non_proxy WHERE ip = ANY($1)")
-                        .bind(&addrs)
-                        .execute(&db)
-                        .await;
-                    return;
-                }
-                _ = tokio::time::sleep(retry) => {}
-            }
+            // Not stopped by the shutdown signal, after which jobs may still drain, nor deleted at
+            // exit: another worker process on this host may share the address.
+            tokio::time::sleep(retry).await;
         }
     });
     match tokio::time::timeout(max_wait, first_rx).await {
@@ -754,6 +746,9 @@ pub fn forwarding_header(headers: &HeaderMap) -> Option<String> {
 const WARN_EVERY: Duration = Duration::from_secs(3600);
 const MAX_FORWARDERS: usize = 64;
 const MAX_WARNINGS_PER_HOUR: usize = 20;
+/// Forwarded requests from a registered worker address past which it is more likely a proxy on
+/// the same host than a job.
+pub const PROXY_ON_WORKER_REQUESTS: u64 = 100;
 
 struct Seen {
     last_seen: chrono::DateTime<chrono::Utc>,
@@ -820,8 +815,13 @@ pub fn note_forwarder(peer: IpAddr, headers: &HeaderMap) {
     });
     entry.last_seen = chrono::Utc::now();
     entry.requests += 1;
-    // A registered worker's job may send such headers: ignoring them is the point.
-    if !untrusted || non_proxy || entry.last_warned.is_some_and(|w| now - w < WARN_EVERY) {
+    // A registered worker's job may send such headers now and then, and ignoring them is the
+    // point. A proxy sends them on every request: one sharing a worker's address is demoted.
+    let proxy_on_worker = non_proxy && entry.requests >= PROXY_ON_WORKER_REQUESTS;
+    if !untrusted
+        || (non_proxy && !proxy_on_worker)
+        || entry.last_warned.is_some_and(|w| now - w < WARN_EVERY)
+    {
         return;
     }
     entry.last_warned = Some(now);
@@ -830,6 +830,14 @@ pub fn note_forwarder(peer: IpAddr, headers: &HeaderMap) {
         return;
     }
     f.warnings.push(now);
+    if proxy_on_worker {
+        tracing::warn!(
+            "{peer} is a registered Windmill worker address, yet sends forwarding headers on many \
+             requests: if a reverse proxy shares this address, its clients are recorded as \
+             {peer}. Set TRUSTED_PROXIES to the proxy's address to trust it by name."
+        );
+        return;
+    }
     tracing::warn!(
         "Requests arrive with forwarding headers from {peer}, which is not in TRUSTED_PROXIES: \
          client IPs are recorded as {peer}. If it is your reverse proxy or load balancer, add it \

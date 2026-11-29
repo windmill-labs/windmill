@@ -116,7 +116,9 @@
 						<tr>
 							<Cell first><span class="font-mono text-xs">{f.peer}</span></Cell>
 							<Cell>
-								{#if f.non_proxy}
+								{#if f.non_proxy && f.requests >= 100}
+									<Badge color="yellow">Nothing (Windmill worker, or a proxy on its host?)</Badge>
+								{:else if f.non_proxy}
 									<Badge color="gray">Nothing (Windmill worker)</Badge>
 								{:else if f.attributed_only}
 									<Badge color="blue">Audit and rate limits</Badge>
@@ -134,7 +136,8 @@
 				Seen by the server answering this page since it started. A peer believed by nothing is
 				recorded as the client: either a proxy missing from <code>TRUSTED_PROXIES</code>
 				or a client sending forwarding headers of its own, which are ignored. A Windmill worker or
-				debugger there means a job sent them.
+				debugger there means a job sent them, unless it forwards on many requests: a reverse proxy
+				sharing a worker's address is then never trusted, so name it in <code>TRUSTED_PROXIES</code>.
 			</div>
 		{:else}
 			<div class="text-xs text-secondary">
