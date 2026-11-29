@@ -479,6 +479,14 @@ pub trait External: Send + Sync + 'static {
                     .unwrap_or_else(|| body.to_string()),
                 self.is_transient_response(*status, body),
             ),
+            HttpRequestError::Redirect { location, .. } => (
+                format!(
+                    "{} answered with a redirect to {location}; redirects are not followed, so \
+                     set the resource's baseUrl to the final address.",
+                    Self::DISPLAY_NAME
+                ),
+                false,
+            ),
             // A reqwest error names the request it was making, never why it failed: the reason
             // (refused, DNS, TLS) lives one link down the source chain.
             other => (error_source_chain(other), false),
@@ -625,9 +633,10 @@ async fn client_for(
                 let hint = match e {
                     windmill_common::ssrf::SsrfValidationError::Private { .. } => format!(
                         " To use a server on a private network, configure it as the \
-                         {display_name} integration's server, or add its host (host, host:port \
-                         or CIDR range) to the comma-separated {ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV} \
-                         environment variable."
+                         {display_name} integration's server (workspace settings → Integration \
+                         triggers, or instance settings → OAuth), or add its host (host, \
+                         host:port or CIDR range) to the comma-separated \
+                         {ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV} environment variable."
                     ),
                     _ => String::new(),
                 };
@@ -679,6 +688,14 @@ pub async fn make_http_request<T: DeserializeOwned + Send, B: Serialize>(
 
     let response = request.send().await?;
     let status = response.status();
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .map(|l| String::from_utf8_lossy(l.as_bytes()).into_owned())
+            .unwrap_or_else(|| "an unnamed address".to_string());
+        return Err(HttpRequestError::Redirect { status, location });
+    }
     let bytes = response.bytes().await?;
 
     if !status.is_success() {
@@ -699,6 +716,8 @@ pub enum HttpRequestError {
     Reqwest(reqwest::Error),
     Json(serde_json::Error),
     ApiError { status: StatusCode, body: String },
+    /// Only reached on a client that does not follow redirects.
+    Redirect { status: StatusCode, location: String },
 }
 
 impl std::fmt::Display for HttpRequestError {
@@ -709,6 +728,9 @@ impl std::fmt::Display for HttpRequestError {
             HttpRequestError::ApiError { status, body } => {
                 write!(f, "HTTP {} error: {}", status.as_u16(), body)
             }
+            HttpRequestError::Redirect { status, location } => {
+                write!(f, "HTTP {} redirect to {}", status.as_u16(), location)
+            }
         }
     }
 }
@@ -718,7 +740,7 @@ impl std::error::Error for HttpRequestError {
         match self {
             HttpRequestError::Reqwest(e) => Some(e),
             HttpRequestError::Json(e) => Some(e),
-            HttpRequestError::ApiError { .. } => None,
+            HttpRequestError::ApiError { .. } | HttpRequestError::Redirect { .. } => None,
         }
     }
 }
@@ -734,7 +756,8 @@ impl HttpRequestError {
         match self {
             HttpRequestError::Reqwest(e) => e.status(),
             HttpRequestError::Json(_) => None,
-            HttpRequestError::ApiError { status, .. } => Some(*status),
+            HttpRequestError::ApiError { status, .. }
+            | HttpRequestError::Redirect { status, .. } => Some(*status),
         }
     }
 }

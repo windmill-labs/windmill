@@ -7869,8 +7869,9 @@ async fn batch_rerun_handle_job(
             return Err(Error::BadRequest(format!(
                 "Job {} was started by {}: its argument `{name}` holds $var:, $jsonvar:, $res: \
                  or $encrypted: references or a $WM_* variable name, which a re-run by another \
-                 user cannot carry over",
-                job.id, job.created_by
+                 user cannot carry over. Ask {} to re-run it, or re-run it from the run form \
+                 with the argument filled in.",
+                job.id, job.created_by, job.created_by
             )));
         }
     }

@@ -111,7 +111,7 @@ async fn test_mcp_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow::Result<()
         "the locked secret must never leak to the developer: {body}"
     );
     assert!(
-        body.contains("don't have access"),
+        body.contains("nothing grants you access"),
         "denial should come from the variable-RLS gate, not a connection error: {body}"
     );
     // Pre-fix, the token was decrypted as admin and the handler proceeded to the
@@ -161,7 +161,7 @@ async fn test_mcp_call_tool_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow:
         "the locked secret must never leak to the developer: {resp}"
     );
     assert!(
-        resp.contains("don't have access"),
+        resp.contains("nothing grants you access"),
         "denial should come from the variable-RLS gate, not a connection error: {resp}"
     );
     assert!(

@@ -336,7 +336,7 @@ async fn test_app_preview_authorization(db: Pool<Postgres>) -> anyhow::Result<()
     let status = resp.status();
     let body = resp.text().await?;
     assert_eq!(
-        status, 401,
+        status, 409,
         "run-mode raw_code with another app's app_script id must be rejected against a Viewer app (got {status}): {body}"
     );
     assert!(

@@ -51,13 +51,13 @@ impl CrossSiteGetGuard {
             return Ok(runnable_id);
         };
         signal.log("refusing a GET Hub script run on the session cookie");
-        Err(Error::PermissionDenied(
+        Err(Error::PermissionDenied(format!(
             "a GET request from another site cannot run a Hub script with the session cookie, \
              which takes precedence over a `token` query parameter: pass the token in the \
              `Authorization` header, or open the link from the instance itself or from a browser \
-             with no Windmill session"
-                .to_string(),
-        ))
+             with no Windmill session. {}",
+            request_site::TRUSTED_ORIGINS_HINT
+        )))
     }
 }
 

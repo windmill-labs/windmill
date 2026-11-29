@@ -349,6 +349,7 @@ interface DevOptions extends GlobalOptions {
   entry?: string;
   open?: boolean;
   recording?: boolean;
+  runInstallScripts?: boolean;
 }
 
 async function dev(opts: DevOptions, appFolder?: string) {
@@ -514,7 +515,7 @@ async function dev(opts: DevOptions, appFolder?: string) {
 
   // Ensure node_modules exists
   const appDir = path.dirname(entryPoint) || process.cwd();
-  await ensureNodeModules(appDir);
+  await ensureNodeModules(appDir, opts.runInstallScripts);
 
   // In-memory cache of inferred schemas (runnableId -> schema)
   // Used to generate wmill.d.ts without modifying raw_app.yaml
@@ -1010,7 +1011,7 @@ async function dev(opts: DevOptions, appFolder?: string) {
       }
       log.warn(
         colors.yellow(
-          `[WebSocket] Refused connection from origin ${JSON.stringify(origin)} (host ${JSON.stringify(hostHeader)})`,
+          `[WebSocket] Refused connection from origin ${JSON.stringify(origin)} (host ${JSON.stringify(hostHeader)}). Open http://localhost:${port}, or start with --host <name> to accept that name.`,
         ),
       );
       return false;
@@ -1667,6 +1668,10 @@ const command = new Command()
     "Entry point file (default: index.ts for Svelte, index.tsx otherwise)",
   )
   .option("--no-open", "Don't automatically open the browser")
+  .option(
+    "--run-install-scripts",
+    "Run the dependencies' lifecycle scripts when installing node_modules",
+  )
   .option(
     "--recording",
     "Frame the app in a shell with a Record button, to capture a replayable session recording of the app under development",

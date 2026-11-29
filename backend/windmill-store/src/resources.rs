@@ -832,6 +832,18 @@ pub async fn custom_instance_db_value(
         .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))
 }
 
+/// Refuses `CUSTOM_INSTANCE_DB/<db>` on a lookup that is not the caller's own request for it.
+fn refuse_custom_instance_db(path: &str) -> Result<()> {
+    match path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+        Some(dbname) => Err(Error::BadRequest(format!(
+            "CUSTOM_INSTANCE_DB/{dbname} is resolved only when a superadmin requests it directly. \
+             It cannot be an app input or be referenced from another resource; create a \
+             postgresql resource with those credentials instead."
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub async fn get_resource_value_interpolated_internal<'a>(
     db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
     workspace: &str,
@@ -840,6 +852,7 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     token_for_context: Option<&str>,
     allow_cache: bool,
 ) -> Result<Option<serde_json::Value>> {
+    refuse_custom_instance_db(path)?;
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
@@ -1041,6 +1054,7 @@ pub async fn transform_json_value_tracked(
                     "Invalid resource path: {path}"
                 )));
             }
+            refuse_custom_instance_db(path)?;
             check_interpolation_scope(db_with_opt_authed, "resources", path, None)?;
             let mut tx: Transaction<'_, Postgres> = db_with_opt_authed.begin().await?;
             let v = sqlx::query_scalar!(
