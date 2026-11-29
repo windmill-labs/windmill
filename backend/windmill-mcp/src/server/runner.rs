@@ -1094,6 +1094,26 @@ impl<B: McpBackend> Runner<B> {
             }
         };
 
+        // A token narrower than `mcp:all` reaches the Hub scripts its `mcp:hub:` apps list.
+        if is_hub && !scope_config.all {
+            let listed = match scope_config.hub_apps.as_deref() {
+                Some(apps) => self
+                    .backend
+                    .list_hub_scripts(Some(apps))
+                    .await
+                    .map_err(|e| ErrorData::internal_error(e.message, None))?
+                    .iter()
+                    .any(|s| s.version_id.to_string() == path),
+                None => false,
+            };
+            if !listed {
+                return Err(ErrorData::internal_error(
+                    format!("Access denied: tool '{name}' is outside this token's selection"),
+                    None,
+                ));
+            }
+        }
+
         // Validate script/flow scope
         if !is_hub && scope_config.granular {
             if tool_type == "script" && !scope_config.is_allowed("script", &path) {
