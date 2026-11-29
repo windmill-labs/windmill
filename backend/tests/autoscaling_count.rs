@@ -108,3 +108,29 @@ async fn restarting_group_is_not_scaled_below_last_applied(db: Pool<Postgres>) -
     assert_eq!(events.last().map(|e| e.0), Some(10), "{events:?}");
     Ok(())
 }
+
+/// Idle restarted workers beside ones still draining must not make one scale-in remove the
+/// draining pods too.
+#[sqlx::test(migrations = "./migrations")]
+async fn partially_restarted_group_scales_in_one_step(db: Pool<Postgres>) -> anyhow::Result<()> {
+    setup(&db).await?;
+    sqlx::query(
+        "INSERT INTO autoscaling_event (worker_group, event_type, desired_workers, reason, applied_at)
+         VALUES ('default', 'scaleout', 10, 'planted', now() - interval '10 minutes')",
+    )
+    .execute(&db)
+    .await?;
+    plant_workers(&db, 4, false).await?;
+    plant_workers(&db, 6, true).await?;
+    sqlx::query(
+        "UPDATE worker_ping SET occupancy_rate_15s = 0, occupancy_rate_5m = 0, occupancy_rate_30m = 0",
+    )
+    .execute(&db)
+    .await?;
+
+    tick(&db).await?;
+
+    let events = events(&db).await?;
+    assert_eq!(events.last().map(|e| e.0), Some(8), "{events:?}");
+    Ok(())
+}
