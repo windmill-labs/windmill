@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use axum::{extract::Query, routing::get, Extension, Json, Router};
+use axum::{
+    extract::Query,
+    routing::{get, post},
+    Extension, Json, Router,
+};
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use windmill_api_auth::{
@@ -204,7 +208,7 @@ fn build_standard_scope_domains() -> Vec<ScopeDomain> {
 }
 
 lazy_static! {
-    static ref ALL_SCOPES: Vec<ScopeDomain> = {
+    pub(crate) static ref ALL_SCOPES: Vec<ScopeDomain> = {
         let mut groups = vec![ScopeDomain {
             name: "Jobs".to_string(),
             description: Some("Job management".to_string()),
@@ -301,6 +305,7 @@ pub fn global_service() -> Router {
     Router::new()
         .route("/list/scopes", get(get_all_available_scopes))
         .route("/introspect", get(introspect_token))
+        .route("/admin_reliance", post(crate::admin_reliance::admin_reliance))
 }
 
 #[derive(Deserialize)]

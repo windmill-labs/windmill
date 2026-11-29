@@ -7739,6 +7739,46 @@ paths:
               schema:
                 $ref: "#/components/schemas/TokenIntrospection"
 
+  /tokens/admin_reliance:
+    post:
+      summary: what a token would lose without its owner's workspace admin rights
+      description: |
+        For each workspace the caller administers among `workspace_ids` (every one when
+        omitted), what a token with these scopes reaches only through the caller's admin
+        role: folders they are not a member of, other users' items not shared with them,
+        resources the runnables the scopes name reference, and admin-only
+        actions the scopes allow. Workspaces with nothing to report are left out. Refused to
+        a credential that is scoped or withholds admin rights.
+      operationId: getTokenAdminReliance
+      tags:
+        - token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                workspace_ids:
+                  type: array
+                  items:
+                    type: string
+                scopes:
+                  type: array
+                  items:
+                    type: string
+                read_only:
+                  type: boolean
+      responses:
+        "200":
+          description: what each workspace would lose
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TokenAdminReliance"
+
   /users/tokens/create:
     post:
       summary: create token
@@ -40276,6 +40316,63 @@ components:
         - value
         - label
         - requires_resource_path
+
+    TokenAdminReliance:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        username:
+          description: the caller's username in the workspace
+          type: string
+        folders:
+          description: folders within the scopes the caller cannot read, or write to when `folders_write` (first 50)
+          type: array
+          items:
+            type: string
+        folders_total:
+          type: integer
+        folders_write:
+          description: |
+            the folders are ones the caller cannot write to (the token can change items),
+            rather than ones they cannot read
+          type: boolean
+        other_users_items:
+          description: items under other users' paths not shared with the caller
+          type: integer
+        assets:
+          description: resources the runnables named by the scopes reference
+          type: array
+          items:
+            type: object
+            properties:
+              runnable_kind:
+                type: string
+              runnable_path:
+                type: string
+              kind:
+                type: string
+              path:
+                type: string
+            required:
+              - runnable_kind
+              - runnable_path
+              - kind
+              - path
+        admin_only:
+          description: admin-only actions the scopes allow
+          type: array
+          items:
+            type: string
+      required:
+        - workspace_id
+        - username
+        - folders
+        - folders_total
+        - folders_write
+        - other_users_items
+        - assets
+        - admin_only
 
     TokenIntrospection:
       type: object
