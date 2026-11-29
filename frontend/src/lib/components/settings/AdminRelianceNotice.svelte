@@ -116,7 +116,7 @@
 						<div class="flex flex-col gap-0.5">
 							<span>What the token's scripts and flows use, outside your own access:</span>
 							<ul class="list-disc pl-4">
-								{#each r.assets as a (`${a.runnable_path}:${a.path}`)}
+								{#each r.assets as a (`${a.runnable_kind}:${a.runnable_path}:${a.kind}:${a.path}`)}
 									<li>
 										<code>{a.runnable_path}</code> uses {a.kind} <code>{a.path}</code>
 									</li>
@@ -140,7 +140,7 @@
 				</div>
 			{/each}
 			<p class="text-2xs text-secondary">
-				Resources and variables a script builds the path of at runtime are not checked.
+				Variables, and resources a script reads from a path built at runtime, are not checked.
 			</p>
 		</div>
 	</Alert>

@@ -7746,7 +7746,7 @@ paths:
         For each workspace the caller administers among `workspace_ids` (every one when
         omitted), what a token with these scopes reaches only through the caller's admin
         role: folders they are not a member of, other users' items not shared with them,
-        resources and variables the runnables the scopes name reference, and admin-only
+        resources the runnables the scopes name reference, and admin-only
         actions the scopes allow. Workspaces with nothing to report are left out. Refused to
         a credential that is scoped or withholds admin rights.
       operationId: getTokenAdminReliance
@@ -40341,7 +40341,7 @@ components:
           description: items under other users' paths not shared with the caller
           type: integer
         assets:
-          description: resources and variables the runnables named by the scopes reference
+          description: resources the runnables named by the scopes reference
           type: array
           items:
             type: object

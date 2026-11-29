@@ -72,7 +72,8 @@ pub(crate) struct WorkspaceAdminReliance {
     /// Scripts, flows, apps, resources and variables under other users' `u/` paths, not shared
     /// with the caller, within the scopes.
     other_users_items: i64,
-    /// Resources and variables that the runnables the scopes name reference in their code.
+    /// Resources that the runnables the scopes name reference in their code. The asset parsers
+    /// record no variables, so none are reported.
     assets: Vec<AssetOutOfReach>,
     admin_only: Vec<String>,
 }
@@ -223,11 +224,17 @@ fn pattern_matches(pattern: &str, path: &str) -> bool {
 fn may_write(scopes: Option<&[String]>, read_only: bool) -> bool {
     !read_only
         && scopes.is_none_or(|scopes| {
+            // `mcp:all` with `mcp:read_only` or `mcp:read_run` is the Read levels of the toolset.
+            let mcp_narrowed = scopes
+                .iter()
+                .any(|s| s == "mcp:read_only" || s == "mcp:read_run");
             scopes.iter().any(|s| {
                 let mut parts = s.split(':');
                 match (parts.next(), parts.next()) {
                     (Some("*"), _) => true,
-                    (Some("mcp"), Some(access)) => matches!(access, "all" | "session"),
+                    (Some("mcp"), Some(access)) => {
+                        matches!(access, "all" | "session") && !mcp_narrowed
+                    }
                     (_, Some(action)) => action == "write",
                     _ => false,
                 }
@@ -375,7 +382,7 @@ async fn workspace_reliance(
             r#"SELECT DISTINCT usage_kind::text AS "usage_kind!", usage_path, kind::text AS "kind!", path
                FROM asset
                WHERE workspace_id = $1 AND usage_kind IN ('script', 'flow')
-                 AND kind IN ('resource', 'variable')
+                 AND kind = 'resource'
                ORDER BY usage_path, path"#,
             w_id
         )
@@ -404,24 +411,18 @@ async fn workspace_reliance(
         .collect();
         if !candidates.is_empty() {
             let paths: Vec<String> = candidates.iter().map(|a| a.path.clone()).collect();
-            let shared: Vec<(String, String)> = sqlx::query!(
-                r#"SELECT 'resource' AS "kind!", path AS "path!" FROM resource
-                     WHERE workspace_id = $1 AND path = ANY($2) AND extra_perms ?| $3
-                   UNION
-                   SELECT 'variable', path FROM variable
-                     WHERE workspace_id = $1 AND path = ANY($2) AND extra_perms ?| $3"#,
+            let shared = sqlx::query_scalar!(
+                "SELECT path FROM resource
+                 WHERE workspace_id = $1 AND path = ANY($2) AND extra_perms ?| $3",
                 w_id,
                 &paths[..],
                 &perms[..],
             )
             .fetch_all(db)
-            .await?
-            .into_iter()
-            .map(|r| (r.kind, r.path))
-            .collect();
+            .await?;
             assets = candidates
                 .into_iter()
-                .filter(|a| !shared.iter().any(|(k, p)| *k == a.kind && *p == a.path))
+                .filter(|a| !shared.contains(&a.path))
                 .take(MAX_ASSETS)
                 .collect();
         }
@@ -552,8 +553,15 @@ pub(crate) async fn hint_withheld_admin(req: Request, next: Next) -> Response {
         return res;
     }
 
+    const MAX_HINTED_BODY: u64 = 64 * 1024;
+    if axum::body::HttpBody::size_hint(res.body())
+        .upper()
+        .is_none_or(|n| n > MAX_HINTED_BODY)
+    {
+        return res;
+    }
     let (mut parts, body) = res.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_HINTED_BODY as usize).await else {
         return Response::from_parts(parts, axum::body::Body::empty());
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -656,5 +664,6 @@ mod tests {
         assert!(may_write(Some(&s(&["mcp:all"])), false));
         assert!(!may_write(Some(&s(&["mcp:read_run"])), false));
         assert!(!may_write(Some(&s(&["mcp:scripts:f/x/y"])), false));
+        assert!(!may_write(Some(&s(&["mcp:all", "mcp:read_only"])), false));
     }
 }

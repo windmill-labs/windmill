@@ -195,7 +195,7 @@
 				</div>
 			</div>
 
-			{#if result.admin_withheld && !result.job_id && result.email === $userStore?.email}
+			{#if result.admin_withheld && !result.super_admin && !result.job_id && result.email === $userStore?.email}
 				<AdminRelianceNotice
 					workspaceIds={result.workspace_ids ??
 						(result.workspace_id ? [result.workspace_id] : undefined)}
