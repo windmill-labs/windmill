@@ -6821,10 +6821,14 @@ async fn fetch_pushed_flow_version(
             if lite {
                 match cache::flow::fetch_version_lite($e, version).await {
                     Ok(data) => Ok(data),
-                    Err(_) => cache::flow::fetch_version($e, version).await,
+                    Err(_) => cache::flow::fetch_version($e, version)
+                        .await
+                        .and_then(cache::flow::as_run_version),
                 }
             } else {
-                cache::flow::fetch_version($e, version).await
+                cache::flow::fetch_version($e, version)
+                    .await
+                    .and_then(cache::flow::as_run_version)
             }
         };
     }
@@ -9151,7 +9155,9 @@ pub async fn fetch_restart_flow_version(
             "flow version {version} is not a version of flow {flow_path} in workspace {workspace_id}"
         )));
     }
-    cache::flow::fetch_version(db, version).await
+    cache::flow::fetch_version(db, version)
+        .await
+        .and_then(cache::flow::as_run_version)
 }
 
 // A restart copies the steps before the restart step as completed, and the worker only gates the
