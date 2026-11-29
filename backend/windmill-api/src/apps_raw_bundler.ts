@@ -53,13 +53,17 @@ export async function main(
 		await fs.mkdir(path.dirname(abs), { recursive: true })
 		await fs.writeFile(abs, content)
 	}
-	// bun reads `bunfig.toml` from the build directory, and its settings (install scanners,
-	// preloads) load modules from the app. The build is the deployer's job, and the app's
-	// files may have been written by someone else.
+	// bun reads `bunfig.toml` from the build directory, and some of its settings (install
+	// scanners, preloads, plugins) load modules from the app. The build is the deployer's job,
+	// and the app's files may have been written by someone else, so only the settings that say
+	// where packages come from are kept.
 	const bunfig = path.join(dir, 'bunfig.toml')
 	for (const [p, content] of Object.entries(files ?? {})) {
 		if (target(p) === bunfig) {
-			console.log("ignoring the app's bunfig.toml")
+			const kept = registryOnlyBunfig(content)
+			if (kept !== undefined) {
+				await write(p, kept)
+			}
 			continue
 		}
 		await write(p, content)
@@ -192,4 +196,55 @@ export async function main(
 	// a deployment can set far below the 500MB default.
 	const gz = (s: string) => Buffer.from(Bun.gzipSync(Buffer.from(s, 'utf8'))).toString('base64')
 	return { js_gz: gz(js), css_gz: gz(css), triggerables_v2 }
+}
+
+/** `[install]` keys that only say where packages come from and how to resolve them. */
+const BUNFIG_INSTALL_KEYS = [
+	'registry',
+	'scopes',
+	'cafile',
+	'ca',
+	'exact',
+	'optional',
+	'dev',
+	'peer',
+	'production',
+	'frozenLockfile',
+	'saveTextLockfile',
+	'linkWorkspacePackages'
+]
+
+/** The app's bunfig reduced to the allowed `[install]` keys, or undefined if none is set. */
+function registryOnlyBunfig(content: string): string | undefined {
+	let parsed: any
+	try {
+		parsed = Bun.TOML.parse(content)
+	} catch (e) {
+		throw new Error(`the app's bunfig.toml is not valid TOML: ${e}`)
+	}
+	const install = parsed?.install
+	if (install === null || typeof install !== 'object') {
+		console.log("ignoring the app's bunfig.toml: it has no [install] settings")
+		return undefined
+	}
+	const lines = Object.keys(install)
+		.filter((k) => BUNFIG_INSTALL_KEYS.includes(k))
+		.map((k) => `${JSON.stringify(k)} = ${tomlValue(install[k])}`)
+	const dropped = Object.keys(parsed).filter((k) => k !== 'install')
+	dropped.push(...Object.keys(install).filter((k) => !BUNFIG_INSTALL_KEYS.includes(k)))
+	if (dropped.length > 0) {
+		console.log(`ignoring bunfig.toml settings: ${dropped.join(', ')}`)
+	}
+	return lines.length > 0 ? `[install]\n${lines.join('\n')}\n` : undefined
+}
+
+function tomlValue(v: unknown): string {
+	if (typeof v === 'string') return JSON.stringify(v)
+	if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+	if (Array.isArray(v)) return `[${v.map(tomlValue).join(', ')}]`
+	if (v !== null && typeof v === 'object') {
+		const entries = Object.entries(v).map(([k, x]) => `${JSON.stringify(k)} = ${tomlValue(x)}`)
+		return `{ ${entries.join(', ')} }`
+	}
+	throw new Error(`unsupported bunfig.toml value: ${JSON.stringify(v)}`)
 }
