@@ -304,6 +304,9 @@
 		tooBigInfo = undefined
 		const apiPath = result === 'WINDMILL_TOO_BIG' ? resultApiPath : undefined
 		if (!apiPath) return
+		// The placeholder is drawn again (the view showed another result, then this one), so the
+		// elements loaded before are no longer shown: Load starts over from the first.
+		if (!untrack(() => tooBigLoaded.loading)) tooBigLoaded = { values: [], loading: false }
 		let stale = false
 		fetchResultAt(apiPath, 'file.filename').then(
 			(name) => {
@@ -395,10 +398,14 @@
 			}
 		}
 		const list = await fetchResultShape(workspace, id, 'render_all')
-		const items = list?.items ?? []
+		// A `render_all` that is not a list, or a list whose shape could not be read, loads whole
+		if (list?.type !== 'array' || list.item_count === undefined) {
+			return { length: root.length, parts: [] }
+		}
+		const items = list.items ?? []
 		return {
 			length: root.length,
-			itemCount: list?.item_count ?? items.length,
+			itemCount: list.item_count,
 			renderAll: true,
 			parts: items.map((item, index) => ({
 				path: `render_all.${index}`,
@@ -566,7 +573,11 @@
 				console.debug('size of object', size)
 				// Otherwise, check if the result is too large (10kb) for json
 
-				if (size > TABLE_MAX_SIZE) {
+				// An image, file, pdf or html result is drawn whatever its size
+				if (
+					size > TABLE_MAX_SIZE &&
+					!(keys.length === 1 && NO_SIZE_LIMIT_KINDS.includes(keys[0]))
+				) {
 					largeObject = true
 					if (Array.isArray(result) && isTableRowObject(result)) {
 						download_as_csv = true
