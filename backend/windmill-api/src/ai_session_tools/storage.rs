@@ -324,15 +324,19 @@ async fn query_s3_table(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     // One row past the page says whether more rows match.
     params.push(("limit", Some((limit + 1).to_string())));
     let file = path_enc(key);
-    let chunk = ctx
+    let mut chunk = ctx
         .get(&query_path(
             ctx.ws(&format!("job_helpers/{endpoint}/{file}")),
             &params,
         ))
         .await?;
-    let mut columns = array(chunk.get("columns")).to_vec();
-    let mut column_types = array(chunk.get("column_types")).to_vec();
-    let mut rows = array(chunk.get("rows")).to_vec();
+    let mut take = |field: &str| match chunk.get_mut(field).map(Value::take) {
+        Some(Value::Array(values)) => values,
+        _ => vec![],
+    };
+    let mut columns = take("columns");
+    let mut column_types = take("column_types");
+    let mut rows = take("rows");
     let more_rows = rows.len() as u64 > limit;
     rows.truncate(limit as usize);
     if let Some(wanted) = args
