@@ -117,6 +117,7 @@ pub const MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING: &str = "mcp_disable_token_query
 /// An external OIDC issuer whose access tokens the MCP endpoints accept, and the OAuth clients
 /// of that issuer they serve. Read and validated by [`parse_mcp_external_idp`].
 pub const MCP_EXTERNAL_IDP_SETTING: &str = "mcp_external_idp";
+pub const INSTANCE_IP_ALLOWLIST_SETTING: &str = "instance_ip_allowlist";
 /// Ceiling, in days, on how far ahead a token minted through `POST /users/tokens/create` or
 /// `POST /users/tokens/impersonate` may expire; a request asking for more, or for no
 /// expiration at all, is shortened to it rather than refused. On those routes only: server-side

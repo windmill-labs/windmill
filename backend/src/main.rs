@@ -1630,6 +1630,7 @@ Windmill Community Edition {GIT_VERSION}
                             _ = killpill_rx.recv() => return,
                             _ = tokio::time::sleep(Duration::from_secs(*LISTEN_NEW_EVENTS_INTERVAL_SEC)) => {
                                 windmill_common::client_ip::reload(&db).await;
+                                windmill_common::instance_ip_allowlist::reload(&db).await;
                             }
                         }
                     }
@@ -2105,6 +2106,9 @@ async fn process_notify_event(
                 }
                 windmill_common::global_settings::MCP_EXTERNAL_IDP_SETTING => {
                     crate::monitor::load_mcp_external_idp(db).await;
+                }
+                windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING => {
+                    windmill_common::instance_ip_allowlist::reload(db).await;
                 }
                 API_BASE_URL_SETTING => {
                     load_api_base_url(db).await;

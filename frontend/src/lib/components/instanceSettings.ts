@@ -85,6 +85,7 @@ export interface Setting {
 		| 'accent_color'
 		| 'agent_workload_identity_issuers'
 		| 'mcp_external_idp'
+		| 'instance_ip_allowlist'
 		| 'workspace_roles'
 		/** Drawn by the Client IP page itself, beside what the server reports it trusts. */
 		| 'client_ip'
@@ -978,6 +979,16 @@ export const settings: Record<string, Setting[]> = {
 			fieldType: 'client_ip',
 			storage: 'setting',
 			isValid: (v: unknown) => clientIpHeaderError(v) === undefined
+		},
+		{
+			label: 'IP allowlist',
+			description:
+				'Refuse every API request whose client address is not listed, before it is authenticated.',
+			key: 'instance_ip_allowlist',
+			fieldType: 'instance_ip_allowlist',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
 		}
 	],
 	Registries: [

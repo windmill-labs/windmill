@@ -320,6 +320,11 @@ pub async fn initial_load(
         // Every mode: a worker's API is served too, and the trust must be in place before the
         // server accepts requests.
         pass.action(windmill_common::client_ip::reload(db));
+        pass.setting(
+            windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
+            false,
+            |v| async move { windmill_common::instance_ip_allowlist::apply_setting(v.as_ref()) },
+        );
         pass.setting(API_BASE_URL_SETTING, false, |v| async move {
             apply_api_base_url(v)
         });

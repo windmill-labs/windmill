@@ -1745,6 +1745,15 @@ pub async fn sync_global_settings_declarative(
             .await
             .map_err(|e| anyhow::anyhow!("{roles_key}: {e}"))?;
     }
+    // No request here to check a lockout against: a list written from config is the
+    // operator's to keep reachable.
+    let ip_allowlist_written = crate::instance_ip_allowlist::take_concerned(&mut diff);
+    crate::instance_ip_allowlist::write_checked(db, &ip_allowlist_written, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for (key, value) in &ip_allowlist_written {
+        observer.setting_written(key, value.as_ref()).await?;
+    }
     crate::external_instance_pg::write_external_instance_pg_from_diff(db, &mut diff, observer)
         .await?;
     apply_settings_diff(db, &diff, observer).await?;

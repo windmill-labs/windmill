@@ -740,6 +740,75 @@ pub fn serve_local_jobs_only() {
     LOCAL_JOBS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn serves_local_jobs_only() -> bool {
+    LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The trust the given stored values would put in force, environment overrides included and
+/// its hostnames resolved, so a write can be checked against what it would change.
+pub async fn settings_with(
+    trusted_proxies: Option<&serde_json::Value>,
+    trust_cloudflare: Option<&serde_json::Value>,
+    client_ip_header: Option<&serde_json::Value>,
+) -> Arc<ClientIpSettings> {
+    let s = ClientIpSettings::from_env_and_stored(&Stored::from_values(
+        trusted_proxies,
+        trust_cloudflare,
+        client_ip_header,
+    ));
+    resolve_all_hosts(&s).await;
+    Arc::new(s)
+}
+
+impl ClientIpSettings {
+    pub fn enforced_client_ip(&self, peer: &RequestPeer) -> Option<IpAddr> {
+        peer.peer
+            .map(|p| resolve_client_ip(p, &peer.headers, &self.enforced))
+    }
+
+    /// What the instance IP allowlist needs: no trusted network is a whole private block or wider
+    /// (the default included), since every host of a trusted network can name its own client
+    /// address, and when that is a private block that is the network a job runs on.
+    pub fn trust_is_explicit(&self) -> bool {
+        !self.private_ranges_trusted
+    }
+
+    /// Whether `peer` sends this request on its own behalf: it is loopback or a trusted proxy and
+    /// carries no forwarding header this trust would read. A relayed request is never that, even
+    /// when its forwarding header cannot be read and its client address falls back to the peer.
+    pub fn is_own_request(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
+        let forwards = match &self.enforced.header {
+            Some(h) => headers.contains_key(h),
+            None => headers.contains_key("x-forwarded-for"),
+        };
+        let peer = canonical(peer);
+        !forwards && (peer.is_loopback() || self.enforced.is_trusted(peer))
+    }
+}
+
+/// A request's TCP peer and headers, for checks that resolve its client address under a trust
+/// other than the one in force.
+pub struct RequestPeer {
+    pub peer: Option<IpAddr>,
+    pub headers: HeaderMap,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestPeer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(RequestPeer {
+            peer: peer_of(&parts.extensions).map(canonical),
+            headers: parts.headers.clone(),
+        })
+    }
+}
+
+/// The TCP peer of a request, `None` without connect info.
+pub fn peer(extensions: &Extensions) -> Option<IpAddr> {
+    peer_of(extensions).map(canonical)
+}
+
 pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig) -> IpAddr {
     let peer = canonical(peer);
     if LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) || !cfg.is_trusted(peer) {
@@ -1242,6 +1311,26 @@ mod tests {
         let p = parse_trusted_proxies("0.0.0.0/0, 104.16.0.0/12, 10.0.0.1", true);
         assert_eq!(p.trusted, vec!["10.0.0.1/32".parse::<IpNet>().unwrap()]);
         assert_eq!(p.errors.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn explicit_trust_names_no_whole_private_block() {
+        let t = |v: Option<&'static str>| async move {
+            settings_with(v.map(serde_json::Value::from).as_ref(), None, None)
+                .await
+                .trust_is_explicit()
+        };
+        assert!(t(Some("10.1.2.3")).await);
+        assert!(t(Some("10.244.0.0/16")).await);
+        for broad in [
+            None,
+            Some("private"),
+            Some("10.0.0.0/8"),
+            Some("10.0.0.0/7"),
+            Some("10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"),
+        ] {
+            assert!(!t(broad).await, "{broad:?}");
+        }
     }
 
     #[tokio::test]

@@ -396,3 +396,31 @@ Symbols, not line numbers, are cited: they drift less.
   approve and `login_links` refuse a restricted caller, since what they lead to is a session
   with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
   already passed the check) and JWTs the server mints for its own loopback calls.
+- **The instance IP allowlist** (`instance_ip_allowlist` setting, EE, `instance_ip_allowlist_ee.rs`)
+  refuses an `/api/` request before routing and authentication when its *enforced* client IP is
+  not listed; static assets and `/.well-known/` are not checked. Never the attributed view: behind
+  Cloudflare it sees the edge, and only Cloudflare Access or authenticated origin pulls restrict
+  an origin there. It may be in force only under named trusted proxies none of which covers a whole
+  private block (`ClientIpSettings::trust_is_explicit`: `private`, `10.0.0.0/8` or wider are refused,
+  and a client IP header alone does not count): every host of a trusted network names its own address. Every write
+  of the list or of the trust settings, per key, bulk or the declarative sync, goes through
+  `write_checked`: in one transaction holding an advisory lock, on one connection, it reads what is
+  stored, resolves the trust the write would put in force (`client_ip::settings_with`), refuses a
+  result that leaves the writing request's own address out under that trust (unless the list always
+  passes that request), and writes. The Client IP page saves each key as its own request, and two
+  writes checked apart would each be checked against the other's old value.
+  Turning the list off is always allowed; the license is checked only when the list is written, a
+  lapsed license keeps a stored list enforced, and a CE build ignores one. Always passing: requests
+  with no connect info (in-process dispatch), a worker process's own API, a loopback peer or trusted
+  proxy sending on its own behalf (`is_own_request`: no forwarding header it would read; a relayed
+  request is judged on the address it resolves to, since an unreadable header falls back to the
+  proxy's), and a request whose bearer is a valid job JWT (`job_id` set), which is how jobs reach
+  `BASE_INTERNAL_URL` from addresses no server can know; a job token proves no more than running
+  code on a worker, which already reaches the API. Everything else outside the list passes only
+  through a named exemption (webhooks, which native trigger deliveries call too; HTTP routes;
+  GitHub/GitLab webhooks, GCP/Azure pushes and Slack/Teams callbacks; public apps, with
+  `ee_license` but not `users/whoami`; health; the agent worker protocol, its routes named one by
+  one so the superadmin ones beside them stay behind the list) or a listed path prefix, matched on whole
+  segments, never on the query. Recovery: `INSTANCE_IP_ALLOWLIST_DISABLED=true` and a restart, or
+  setting `enabled` to false in `global_settings`, which every server, MCP ones included, reloads
+  within seconds.
