@@ -169,6 +169,9 @@
 	}
 
 	let eGui: HTMLDivElement | undefined = $state()
+	// A remount (a new separator) builds a new grid in the same element: the previous one is
+	// destroyed, or it stays on top showing the old columns.
+	let gridApi: GridApi | undefined
 
 	let error: string | undefined = $state(undefined)
 	async function mountGrid() {
@@ -181,7 +184,8 @@
 					csvSeparator: csv ? csvSeparatorChar : undefined
 				})) as any
 
-				createGrid(
+				gridApi?.destroy()
+				gridApi = createGrid(
 					eGui,
 					{
 						rowModelType: 'infinite',
