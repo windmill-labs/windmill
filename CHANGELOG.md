@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.892.0](https://github.com/windmill-labs/windmill/compare/v1.891.0...v1.892.0) (2026-11-30)
+
+
+### Features
+
+* instance-wide IP allowlist on the Client IP settings page ([#12756](https://github.com/windmill-labs/windmill/issues/12756)) ([d62b195](https://github.com/windmill-labs/windmill/commit/d62b195f481c149dd20facaead07a92feda29d9f))
+* make client IP trust settable from the instance settings ([#12755](https://github.com/windmill-labs/windmill/issues/12755)) ([de14e74](https://github.com/windmill-labs/windmill/commit/de14e74ec0e0d461072e4c3ee21083abdec7705d))
+
 ## [1.891.0](https://github.com/windmill-labs/windmill/compare/v1.890.0...v1.891.0) (2026-11-29)
 
 
