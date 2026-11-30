@@ -94,7 +94,8 @@ function network(n: Net): bigint {
 	return (n.addr >> host) << host
 }
 
-function contains(n: Net, other: Net): boolean {
+/** Whether `n` contains `other`'s network address: either containing the other is an overlap. */
+function containsAddr(n: Net, other: Net): boolean {
 	if (n.v6 !== other.v6) return false
 	const host = BigInt((n.v6 ? 128 : 32) - n.prefix)
 	return network(n) >> host === network(other) >> host
@@ -129,7 +130,7 @@ export function trustedProxiesErrors(value: string | undefined): string[] {
 				errors.push(`${s} trusts every address, so any client could name its own`)
 				continue
 			}
-			const cf = CLOUDFLARE_NETS.find(([, c]) => contains(c, net) || contains(net, c))
+			const cf = CLOUDFLARE_NETS.find(([, c]) => containsAddr(c, net) || containsAddr(net, c))
 			if (cf) {
 				errors.push(`${s} overlaps Cloudflare's range ${cf[0]}: turn on Trust Cloudflare instead`)
 			}
@@ -162,7 +163,7 @@ const PRIVATE_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7
 function coversPrivateRange(entry: string): boolean {
 	if (entry.toLowerCase() === 'private') return true
 	const net = parseNet(entry)
-	return net !== undefined && PRIVATE_NETS.some((p) => contains(net, p))
+	return net !== undefined && PRIVATE_NETS.some((p) => net.prefix <= p.prefix && containsAddr(net, p))
 }
 
 /** `list` with `entry` appended, unless it already names it. An empty list stands for the

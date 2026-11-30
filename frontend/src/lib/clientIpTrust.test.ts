@@ -39,5 +39,9 @@ describe('appendTrustedProxy', () => {
 		// Narrowing drops whatever still trusts a whole private range.
 		expect(appendTrustedProxy('private, 1.2.3.4', '10.0.0.5', false)).toBe('1.2.3.4, 10.0.0.5')
 		expect(appendTrustedProxy('10.0.0.0/8, caddy', '10.0.0.5', false)).toBe('caddy, 10.0.0.5')
+		// A subnet inside a private range is a list of proxies, kept.
+		expect(appendTrustedProxy('192.168.0.0/24, 0.0.0.0/1', '10.0.0.5', false)).toBe(
+			'192.168.0.0/24, 10.0.0.5'
+		)
 	})
 })
