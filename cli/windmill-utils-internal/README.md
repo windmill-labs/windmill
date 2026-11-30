@@ -32,7 +32,9 @@ npm run build
 
 ### Publishing
 
-To publish the package:
+Bump the version in `package.json` and `package-lock.json`. The next Windmill release publishes it (`.github/workflows/npm_on_release.yml`). The frontend pins a published version, so move its pin in `frontend/package.json` after that.
+
+To publish without waiting for a release, as a maintainer of the npm org:
 
 ```bash
 ./publish.sh
