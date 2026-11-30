@@ -818,12 +818,12 @@ async fn client_ip_diagnostics(
     )))
 }
 
-/// Whether trusted proxies are configured, for whoever is restricting a token to IP addresses:
-/// without them, a host on the private network can claim an allowed one. Any signed-in user, not
+/// Whether a whole private range is trusted as proxies, for whoever is restricting a token to IP
+/// addresses: a host on that network can then claim an allowed one. Any signed-in user, not
 /// anonymous callers, who would learn whether forwarding headers from inside are believed.
 async fn client_ip_trust(_authed: ApiAuthed) -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "trusted_proxies_set": windmill_common::client_ip::trusted_proxies_set()
+        "private_ranges_trusted": windmill_common::client_ip::private_ranges_trusted()
     }))
 }
 

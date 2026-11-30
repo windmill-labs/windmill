@@ -103,9 +103,9 @@
 	// The address this browser calls from, as the server's IP checks resolve it.
 	let clientIp = $state<string | undefined>(undefined)
 	let clientIpRequested = false
-	// Without trusted proxies, any private address is believed when it names a client: an
-	// allowlist then holds only against callers outside the instance's network.
-	let trustedProxiesSet = $state<boolean | undefined>(undefined)
+	// While a whole private range is trusted, any host there is believed when it names a client:
+	// an allowlist then holds only against callers outside the instance's network.
+	let privateRangesTrusted = $state<boolean | undefined>(undefined)
 	$effect(() => {
 		if ($enterpriseLicense && !clientIpRequested) {
 			clientIpRequested = true
@@ -113,7 +113,7 @@
 				.then((ip) => (clientIp = ip.trim() || undefined))
 				.catch(() => {})
 			SettingService.getClientIpTrust()
-				.then((t) => (trustedProxiesSet = t.trusted_proxies_set))
+				.then((t) => (privateRangesTrusted = t.private_ranges_trusted))
 				.catch(() => {})
 		}
 	})
@@ -728,10 +728,10 @@
 						IP addresses or CIDR ranges, separated by commas. Requests from any other address are
 						refused. Leave empty to allow any.
 					</p>
-					{#if trustedProxiesSet === false && allowedIps.length > 0}
+					{#if privateRangesTrusted && allowedIps.length > 0}
 						<Alert type="warning" size="xs" title="Insiders can claim an allowed address">
-							No trusted proxies are configured on this instance, so a host on its private network, a
-							job included, can name its own client address. The allowlist holds against callers
+							This instance trusts a whole private range as proxies, so a host on its private network,
+							a job included, can name its own client address. The allowlist holds against callers
 							outside that network only. An instance admin can list the reverse proxies on the Client
 							IP instance settings page.
 						</Alert>

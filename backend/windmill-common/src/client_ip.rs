@@ -144,6 +144,10 @@ pub struct ClientIpSettings {
     /// `None` when it is the enforced view.
     attributed: Option<ClientIpConfig>,
     trusted_proxies_set: bool,
+    /// A whole private range is trusted (the default, `private`, or e.g. `10.0.0.0/8`): any host
+    /// on that network can then name its own client address. Listing the proxies themselves is
+    /// what closes it, not setting some value.
+    private_ranges_trusted: bool,
     configuration: ClientIpConfiguration,
 }
 
@@ -186,12 +190,15 @@ impl ClientIpSettings {
         // Cloudflare never reaches the enforced view: a Worker sending to an origin outside a
         // Cloudflare zone comes from the same ranges and may set CF-Connecting-IP itself, so only
         // the origin's own proof of the zone (e.g. authenticated origin pulls) could vouch for it.
+        let private_ranges_trusted =
+            nets(PRIVATE).any(|p| trusted.iter().any(|t| t.contains(&p)));
         let enforced = ClientIpConfig::new(trusted.clone(), hosts.clone(), false, header.clone());
         let attributed = cloudflare.then(|| ClientIpConfig::new(trusted, hosts, true, header));
         Self {
             enforced,
             attributed,
             trusted_proxies_set: trusted_proxies.is_some(),
+            private_ranges_trusted,
             configuration,
         }
     }
@@ -499,13 +506,13 @@ async fn resolve_all_hosts(s: &ClientIpSettings) {
 
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn warn_if_default(s: &ClientIpSettings) {
-    if !s.trusted_proxies_set {
+fn warn_if_private_trusted(s: &ClientIpSettings) {
+    if s.private_ranges_trusted {
         tracing::warn!(
-            "Client IP: no trusted proxies are configured, so any host on the private network, a \
-             Windmill job included, can name its own client address, which token IP allowlists \
-             then accept. Set them on the Client IP instance settings page (or with \
-             TRUSTED_PROXIES) to your reverse proxies' addresses to trust only them."
+            "Client IP: a whole private range is trusted as proxies, so any host on the private \
+             network, a Windmill job included, can name its own client address, which token IP \
+             allowlists then accept. List your reverse proxies' addresses on the Client IP \
+             instance settings page (or in TRUSTED_PROXIES) to trust only them."
         );
     }
 }
@@ -520,7 +527,7 @@ pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
     }
     let s = CLIENT_IP_SETTINGS.load_full();
     tracing::info!("Client IP: {}", s.describe());
-    warn_if_default(&s);
+    warn_if_private_trusted(&s);
     resolve_all_hosts(&s).await;
     STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
     tokio::spawn(async move {
@@ -563,10 +570,10 @@ fn warn_if_shadowed(stored: &Stored) {
     }
 }
 
-/// Whether trusted proxies are configured, in the environment or the settings: when not, any
-/// host on the private network can name its own client address.
-pub fn trusted_proxies_set() -> bool {
-    current().trusted_proxies_set
+/// Whether a whole private range is trusted as proxies, so that any host on the private network
+/// can name its own client address.
+pub fn private_ranges_trusted() -> bool {
+    current().private_ranges_trusted
 }
 
 /// Rebuilds the trust from the global settings' values, as read, and swaps it in.
@@ -601,7 +608,7 @@ pub async fn apply_stored(
     }
     if STARTED.load(std::sync::atomic::Ordering::Relaxed) {
         tracing::info!("Client IP: settings changed, now {}", next.describe());
-        warn_if_default(&next);
+        warn_if_private_trusted(&next);
     }
     if next.configs().any(|c| !c.hosts.is_empty()) {
         tokio::spawn(async move { resolve_all_hosts(&next).await });
@@ -880,6 +887,7 @@ pub struct ClientIpDiagnostics {
     pub client_ip: Option<String>,
     pub enforced_client_ip: Option<String>,
     pub trusted_proxies_set: bool,
+    pub private_ranges_trusted: bool,
     pub client_ip_header: Option<String>,
     pub enforced: TrustView,
     pub attributed: Option<TrustView>,
@@ -939,6 +947,7 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
         client_ip: s_ip(s.attributed()),
         enforced_client_ip: s_ip(&s.enforced),
         trusted_proxies_set: s.trusted_proxies_set,
+        private_ranges_trusted: s.private_ranges_trusted,
         client_ip_header: s.enforced.header.as_ref().map(|h| h.to_string()),
         enforced: trust_view(&s.enforced, s.enforced.cloudflare),
         attributed: s
@@ -1232,8 +1241,13 @@ mod tests {
         assert_eq!(resolve_client_ip(ip("10.1.0.1"), &h, s.enforced()), ip("10.1.0.1"));
         assert_eq!(resolve_client_ip(ip("10.2.0.1"), &h, s.enforced()), ip("5.5.5.5"));
         assert!(!s.configuration.trusted_proxies.from_env);
+        assert!(!s.private_ranges_trusted);
+        // Set, but still trusting every private host: the exposure, not the value, is what counts.
+        apply_stored(Some(&v("private, 1.2.3.4")), None, None).await;
+        assert!(current().private_ranges_trusted);
         apply_stored(None, None, None).await;
         assert!(!current().trusted_proxies_set);
+        assert!(current().private_ranges_trusted);
     }
 
     #[test]

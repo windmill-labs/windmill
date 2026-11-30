@@ -2289,26 +2289,26 @@ paths:
 
   /settings/client_ip_trust:
     get:
-      summary: whether trusted proxies are configured
+      summary: whether a whole private range is trusted as proxies
       description: |
-        Any signed-in user. False while neither TRUSTED_PROXIES nor the trusted_proxies setting is
-        set: forwarding headers are then believed from any private address, so a host on the
-        instance's private network can claim an address a token's allowlist accepts.
+        Any signed-in user. True while a whole private range is trusted as proxies (the default
+        with nothing configured, `private`, or a range such as 10.0.0.0/8): a host on the
+        instance's private network can then claim an address a token's allowlist accepts.
       operationId: getClientIpTrust
       tags:
         - setting
       responses:
         "200":
-          description: whether trusted proxies are configured
+          description: whether a whole private range is trusted as proxies
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  trusted_proxies_set:
+                  private_ranges_trusted:
                     type: boolean
                 required:
-                  - trusted_proxies_set
+                  - private_ranges_trusted
 
   /settings/client_ip_diagnostics:
     get:
@@ -35221,6 +35221,9 @@ components:
           description: as token IP allowlists see it
         trusted_proxies_set:
           type: boolean
+        private_ranges_trusted:
+          type: boolean
+          description: a whole private range is trusted, so any host on the private network can name its own client address
         client_ip_header:
           type: string
           nullable: true
@@ -35284,6 +35287,7 @@ components:
               - requests
       required:
         - trusted_proxies_set
+        - private_ranges_trusted
         - configuration
         - enforced
         - forwarders

@@ -122,14 +122,16 @@
 			</Alert>
 		{/if}
 
-		{#if !status.trusted_proxies_set}
+		{#if status.private_ranges_trusted}
 			<Alert
 				type="warning"
 				title="Any host on your private network is trusted as a proxy"
 				actions={trustAction(ownProxy, false)}
 			>
-				No trusted proxies are configured, so Windmill believes the forwarding headers of every
-				private address, which is where your ingress or load balancer reaches it from. A host on
+				{status.trusted_proxies_set
+					? 'The trusted proxies include a whole private range'
+					: 'No trusted proxies are configured'}, so Windmill believes the forwarding headers of every
+				address in it, which is where your ingress or load balancer reaches it from. A host on
 				that network, a Windmill job included, can therefore name its own client address in audit
 				logs, for the login rate limit{#if $enterpriseLicense}{' '}and for token IP allowlists: a
 					leaked token stays restricted for an outsider, not for someone who can run a job{/if}.
