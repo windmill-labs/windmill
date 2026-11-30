@@ -615,20 +615,36 @@ pub async fn apply_stored(
     }
 }
 
-/// Reads the global settings and applies them: on a settings change, and on the server that
-/// wrote it, right after the write.
+/// Reads the global settings and applies them: at startup, on a settings change, and on the
+/// server that wrote it, right after the write. Reads and applies one reload at a time: a page
+/// saves its changed keys concurrently, and a snapshot read before another key's write landed
+/// must not be applied after the one read once it did. A failed read is retried, since the
+/// settings change event that triggered it is not delivered again.
 pub async fn reload(db: &crate::DB) {
-    let mut values = Vec::with_capacity(SETTING_KEYS.len());
-    for key in SETTING_KEYS {
-        match crate::global_settings::load_value_from_global_settings(db, key).await {
-            Ok(v) => values.push(v),
-            Err(e) => {
-                tracing::error!("Client IP: could not read the {key} setting: {e:#}");
-                return;
+    static RELOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = RELOAD.lock().await;
+    let mut wait = Duration::from_millis(500);
+    for attempt in 1..=4 {
+        match read_stored(db).await {
+            Ok(v) => return apply_stored(v[0].as_ref(), v[1].as_ref(), v[2].as_ref()).await,
+            Err(e) if attempt < 4 => {
+                tracing::warn!("Client IP: could not read the settings, retrying: {e:#}");
+                tokio::time::sleep(wait).await;
+                wait *= 4;
             }
+            Err(e) => tracing::error!(
+                "Client IP: could not read the settings, the trust in force is unchanged: {e:#}"
+            ),
         }
     }
-    apply_stored(values[0].as_ref(), values[1].as_ref(), values[2].as_ref()).await;
+}
+
+async fn read_stored(db: &crate::DB) -> crate::error::Result<Vec<Option<serde_json::Value>>> {
+    let mut values = Vec::with_capacity(SETTING_KEYS.len());
+    for key in SETTING_KEYS {
+        values.push(crate::global_settings::load_value_from_global_settings(db, key).await?);
+    }
+    Ok(values)
 }
 
 /// The client address of a request as token IP allowlists see it: `None` when the server was not
