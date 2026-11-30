@@ -33,7 +33,7 @@ import {
 } from "./script_common.ts";
 import { dbtGeneratedDirs, isUnderGeneratedDir, isBundledModuleFile, getModuleFolderSuffix, isModuleEntryPoint, scriptPathToRemotePath } from "./resource_folders.ts";
 import { findCodebase, yamlOptions } from "../commands/sync/sync.ts";
-import { generateHash, readInlinePathSync, getHeaders, readTextFile, readTextFileSync } from "./utils.ts";
+import { generateHash, inlinePathWithin, readInlinePathSync, getHeaders, readTextFile, readTextFileSync } from "./utils.ts";
 import { DBT_DESCRIPTOR_NAME, isMissingDbtDescriptor } from "./resource_folders.ts";
 import { detectAuthGatewayChallenge } from "./http_guards.ts";
 
@@ -169,9 +169,10 @@ export async function filterWorkspaceDependenciesForScripts(
 
     // Resolve !inline reference to actual content
     if (content.startsWith("!inline ")) {
-      const filePath = folder + sep + content.replace("!inline ", "");
       try {
-        content = await readTextFile(filePath);
+        content = await readTextFile(
+          inlinePathWithin(content.replace("!inline ", ""), folder),
+        );
       } catch {
         continue;
       }

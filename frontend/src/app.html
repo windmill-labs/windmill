@@ -159,6 +159,12 @@
 				var pub = /^\/public\/([^/]+)\/([^/]+)\/?$/.exec(path)
 				var custom = /^\/a\/(.+?)\/?$/.exec(path)
 				if (!pub && !custom && !/^\/public\//.test(path)) return
+				// fetch() resolves encoded dot segments and separators, which would take these
+				// URLs outside their route; such paths are left to the page, which refuses them.
+				if (/%2e|%2f|%5c|\\/i.test(path)) {
+					pub = null
+					custom = null
+				}
 				// Dark as PublicApp decides it, painted before any stylesheet so that a dark app
 				// does not load over a white page.
 				var dark = false

@@ -108,7 +108,9 @@
 	{:else}
 		<Alert type="warning" title="Not isolated" size="xs">
 			The app's frontend code runs with each viewer's full Windmill permissions. A future version
-			will ask viewers to approve this. Keep isolation off only if the app needs it.
+			will ask viewers to approve this. Keep isolation off only if the app needs it. Viewers who are
+			not members of this workspace (public link, guests, other workspaces) always get the isolated
+			render, whatever this setting says. Test a public app from a private window.
 		</Alert>
 	{/if}
 {/snippet}
@@ -232,7 +234,7 @@
 						<SettingToggle
 							setting="sandbox"
 							label="Sandbox isolation"
-							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. On by default for new apps. Turn it off only if the app needs IndexedDB, third-party sign-in or OAuth redirects."
+							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. On by default for new apps. Turn it off only if the app needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
 							checked={composeOnlyApps || policy.sandbox == true}
 							disabled={composeOnlyApps}
 							hint={composeOnlyApps || policy.sandbox != true ? sandboxHint : undefined}

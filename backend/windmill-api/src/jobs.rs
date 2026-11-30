@@ -6696,10 +6696,17 @@ async fn insert_resume_job<'c>(
     approved: bool,
     tx: &mut Transaction<'c, Postgres>,
 ) -> error::Result<()> {
-    // The approver, possibly anonymous, writes this payload, and later steps receive it as
-    // `resume`, interpolated with the flow's own token.
-    if windmill_common::variables::untrusted_arg_interpolates(&value.to_string()) {
-        let what = if approved {
+    // The approver, possibly anonymous, writes this payload and the approver name, and later
+    // steps receive them as `resume` and `approvers`, interpolated with the flow's own token.
+    let approver_interpolates = approver.as_ref().is_some_and(|a| {
+        windmill_common::variables::untrusted_arg_interpolates(&serde_json::json!(a).to_string())
+    });
+    if approver_interpolates
+        || windmill_common::variables::untrusted_arg_interpolates(&value.to_string())
+    {
+        let what = if approver_interpolates {
+            "The approver name"
+        } else if approved {
             "The resume payload"
         } else {
             "The denial reason"
@@ -7827,6 +7834,7 @@ async fn batch_rerun_handle_job(
         .and_then(serde_json::Value::as_object)
         .and_then(|s| s.get("properties"))
         .and_then(serde_json::Value::as_object);
+    let mut replaced = std::collections::HashSet::new();
     for (property_name, transform) in input_transforms {
         let schema_has_key = schema
             .map(|s| s.contains_key(property_name))
@@ -7837,14 +7845,34 @@ async fn batch_rerun_handle_job(
         match transform {
             InputTransform::Static { value } => {
                 args.insert(property_name.clone(), value.clone());
+                replaced.insert(property_name);
             }
             InputTransform::Javascript { expr } => {
                 args.insert(
                     property_name.clone(),
                     batch_rerun_compute_js_expression(expr.clone(), job.clone()).await?,
                 );
+                replaced.insert(property_name);
             }
             InputTransform::Ai => {}
+        }
+    }
+
+    // The re-run resolves its args with the caller's token, so references written by whoever
+    // started the source job must not carry over.
+    if job.created_by != authed.username {
+        if let Some(name) = args.iter().find_map(|(k, v)| {
+            (!replaced.contains(k)
+                && windmill_common::variables::untrusted_arg_interpolates(v.get()))
+            .then_some(k)
+        }) {
+            return Err(Error::BadRequest(format!(
+                "Job {} was started by {}: its argument `{name}` holds $var:, $jsonvar:, $res: \
+                 or $encrypted: references or a $WM_* variable name, which a re-run by another \
+                 user cannot carry over. Ask {} to re-run it, or re-run it from the run form \
+                 with the argument filled in.",
+                job.id, job.created_by, job.created_by
+            )));
         }
     }
 
@@ -8714,15 +8742,20 @@ pub async fn run_workflow_as_code(
                 run_query.timeout,
                 None,
             ),
+            // The version the parent runs, not the path's latest: the parent's identity was
+            // granted to that version's code.
             JobKind::Script => {
+                let hash = job.script_hash.ok_or_else(|| {
+                    error::Error::BadRequest(format!("job {job_id} runs no script version"))
+                })?;
                 let userdb_authed =
                     UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
-                let script = RunnableRef::from_path(job.script_path(), false)?;
-                script_path_to_payload(
-                    &script,
-                    RunOrigin::Deployed,
-                    Some(userdb_authed),
-                    db.clone(),
+                let script_info =
+                    get_script_info_for_hash(Some(userdb_authed), &db, &w_id, hash.0).await?;
+                windmill_common::jobs::script_info_to_payload(
+                    script_info,
+                    job.script_path(),
+                    &db,
                     &w_id,
                     run_query.skip_preprocessor,
                 )
@@ -10038,8 +10071,18 @@ async fn run_preview_script(
 ) -> error::Result<(StatusCode, String)> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    // A deferred run would outlive the running job the exemption keys off.
+    // A deferred run would outlive the running job the exemption keys off. The other fields
+    // choose code other than `content` (a deployed script, its modules, a dedicated worker),
+    // which the exemption's checks never see.
     let datatable_query = run_query.get_scheduled_for(&db).await?.is_none()
+        && matches!(preview.kind, None | Some(PreviewKind::Code))
+        && preview.script_hash.is_none()
+        && preview.path.is_none()
+        && preview.lock.is_none()
+        && preview.modules.is_none()
+        && preview.temp_script_refs.is_none()
+        && preview.flow_path.is_none()
+        && preview.dedicated_worker.is_none()
         && operator_may_run_datatable_query(
             &db,
             &w_id,
@@ -10948,6 +10991,7 @@ async fn add_batch_jobs(
     Json(batch_info): Json<BatchInfo>,
 ) -> error::JsonResult<Vec<Uuid>> {
     require_super_admin(&db, &authed).await?;
+    check_scopes(&authed, || "jobs:run".to_string())?;
 
     let mut job_token_scopes: Option<Vec<String>> = None;
     let (
@@ -13862,6 +13906,9 @@ mod approval_view_gate_tests {
             credential_expiry: None,
             mcp_client: None,
             capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+            allowed_ips: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
         }
     }
 

@@ -1681,7 +1681,14 @@ async fn create_script_internal<'c>(
     // it carries a first deploy's lineage, so redeploying content the path has held
     // before collides with that archived version instead of superseding it. The
     // folder-derived `on_behalf_of` set further up is likewise covered by the hash.
-    let hash = ScriptHash(hash_script(&ns));
+    // The resolved identity and the deployer are hashed too: script info is cached by
+    // (workspace id, hash) with no expiry, and a workspace id can be reused after deletion,
+    // so the same request deployed there by someone else must not land on the old entry.
+    let hash = ScriptHash(hash_script((
+        &ns,
+        resolved_on_behalf_of.as_deref(),
+        &authed.username,
+    )));
     if sqlx::query_scalar!(
         "SELECT 1 FROM script WHERE hash = $1 AND workspace_id = $2",
         hash.0,
@@ -1692,8 +1699,8 @@ async fn create_script_internal<'c>(
     .is_some()
     {
         return Err(Error::BadRequest(
-            "A script with same hash (hence same path, description, summary, content) already \
-             exists!"
+            "A version with the same hash (same content, settings, run-as identity and deployer) \
+             already exists for this path."
                 .to_owned(),
         ));
     };
@@ -2674,7 +2681,7 @@ async fn create_script_internal<'c>(
         .await?;
 
         let schedule = sqlx::query_as::<_, Schedule>(
-            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
+            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND script_path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
             .bind(&ns.path)
             .bind(&p_path)
             .bind(&w_id)
@@ -3666,6 +3673,7 @@ async fn toggle_workspace_error_handler(
 }
 
 async fn get_tokened_raw_script_by_path(
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
     Extension(user_db): Extension<UserDB>,
     Extension(db): Extension<DB>,
     Extension(cache): Extension<Arc<AuthCache>>,
@@ -3673,7 +3681,7 @@ async fn get_tokened_raw_script_by_path(
     Query(query): Query<RawScriptByPathQuery>,
 ) -> Result<StringWithLength> {
     let authed = cache
-        .get_authed(Some(w_id.clone()), &token)
+        .get_authed(Some(w_id.clone()), &token, client_ip)
         .await
         .ok_or_else(|| Error::NotAuthorized("Invalid token".to_string()))?;
     return raw_script_by_path(
