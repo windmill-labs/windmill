@@ -1050,7 +1050,9 @@
 {:else if is_render_all}
 	<div class="flex flex-col w-full gap-2">
 		{#if !noControls}
-			<div class="flex flex-row items-center justify-between gap-2">
+			<!-- Wraps, so in a narrow pane (a flow step's node panel) the toolbar takes its own line
+			instead of running out of the pane -->
+			<div class="flex flex-row flex-wrap items-center justify-between gap-2">
 				<div class="text-primary text-sm">
 					<ToggleButtonGroup
 						selected={globalForceJson ? 'json' : 'pretty'}
@@ -1077,11 +1079,13 @@
 				/>
 			</div>
 		{/if}
-		<div class="flex flex-col w-full gap-3">
+		<!-- A size container: below 400px (a flow step's node panel) the element cards drop their
+		border and padding, whose width an element as wide as the pane would no longer fit in -->
+		<div class="flex flex-col w-full gap-3 [container-type:inline-size]">
 			{#each result['render_all'] as res, i}
 				<!-- Drops the 160px floor a result pane keeps, so a short element hugs its content -->
 				<div
-					class="rounded-md border p-3 min-w-0 [&>div]:min-h-0 [&>div>div.grow]:overflow-x-auto [&>div>div.grow]:pb-2"
+					class="min-w-0 [@container(min-width:400px)]:rounded-md [@container(min-width:400px)]:border [@container(min-width:400px)]:p-3 [&>div]:min-h-0 [&>div>div.grow]:overflow-x-auto [&>div>div.grow]:pb-2"
 				>
 					<DisplayResult
 						{noControls}
@@ -1815,7 +1819,25 @@
 										</Tooltip>
 									</span>
 								</div>
-							{:else if download_as_csv || !toolbarDownloads}
+							{:else}
+								<!-- Over DISPLAY_MAX_SIZE, a table, chart or document is drawn as this JSON tree
+								instead; the note says why. -->
+								<div class="text-2xs text-secondary mb-2">
+									Shown as JSON: over 50,000 characters
+									<Tooltip
+										small
+										documentationLink="https://www.windmill.dev/docs/core_concepts/persistent_storage#object-storage-for-large-data-s3-r2-minio-azure-blob"
+									>
+										Results over 50,000 characters are shown as JSON rather than as a table, chart
+										or document.
+										<br /><br />
+										For large outputs, we recommend workspace object storage (S3): write the file there
+										and return <code>{'{ "s3": "path/to/key" }'}</code>, and the file is previewed
+										by type.
+									</Tooltip>
+								</div>
+							{/if}
+							{#if !notSent && (download_as_csv || !toolbarDownloads)}
 								<div class="flex flex-row gap-2 mb-2">
 									{#if download_as_csv}
 										<Button
@@ -1840,7 +1862,7 @@
 							{/if}
 						{/if}
 						{#if result && result != 'WINDMILL_TOO_BIG'}
-							<ObjectViewer json={result} />
+							<ObjectViewer json={result} wideRows />
 						{/if}
 					{/if}
 				{:else if typeof result === 'string' && result.length > 0}

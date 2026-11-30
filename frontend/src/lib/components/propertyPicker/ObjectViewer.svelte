@@ -51,6 +51,10 @@
 		connecting?: boolean
 		metaData?: Snippet<[any]>
 		editKey?: Snippet<[any]>
+		/** Keep each value on its key's line and widen the tree to its widest row, scrolling
+		 * sideways. Off, a long value wraps, which narrow panels (the flow pickers) rely on to
+		 * avoid a horizontal scrollbar. */
+		wideRows?: boolean
 	}
 
 	let {
@@ -67,7 +71,8 @@
 		expandedEvenOnLevel0 = undefined,
 		connecting = false,
 		metaData,
-		editKey
+		editKey,
+		wideRows = false
 	}: Props = $props()
 
 	let jsonFiltered = $state(untrack(() => json))
@@ -281,48 +286,57 @@
 	{/if}
 
 	{#if level == 0}
-		<!-- Sticky, so it stays at the right edge when a wide value scrolls the viewer sideways. No
-		height, so it overlays the first line rather than taking room on it, which pushed a long
-		first value onto the next line. -->
-		<div class="float-right sticky right-0 z-[1] h-0 overflow-visible">
-			<div class="bg-surface rounded-md">
-				{#if searchOpen}
-					<div class="px-1 relative">
-						<input
-							onkeydown={(event) => {
-								if ((event as KeyboardEvent)?.key === 'Escape') {
-									clearSearch()
-								}
-								event.stopPropagation()
-							}}
-							type="text"
-							class="!h-6 !text-2xs mt-0.5"
-							bind:value={search}
-							placeholder="Search..."
-							bind:this={searchInput}
-						/>
-						<button
-							class="absolute right-2 top-1 rounded-full hover:bg-surface-hover focus:bg-surface-hover text-secondary p-0.5"
-							onclick={() => {
+		{#snippet searchControl()}
+			{#if searchOpen}
+				<div class="px-1 relative">
+					<input
+						onkeydown={(event) => {
+							if ((event as KeyboardEvent)?.key === 'Escape') {
 								clearSearch()
-							}}><X size={12} /></button
-						>
-					</div>
-				{:else}
-					<Button
-						color="light"
-						size="xs3"
-						iconOnly
-						btnClasses="text-primary hover:text-primary"
-						startIcon={{ icon: Search }}
-						on:click={() => {
-							searchOpen = true
-							tick().then(() => searchInput?.focus())
+							}
+							event.stopPropagation()
 						}}
-					></Button>
-				{/if}
+						type="text"
+						class="!h-6 !text-2xs mt-0.5"
+						bind:value={search}
+						placeholder="Search..."
+						bind:this={searchInput}
+					/>
+					<button
+						class="absolute right-2 top-1 rounded-full hover:bg-surface-hover focus:bg-surface-hover text-secondary p-0.5"
+						onclick={() => {
+							clearSearch()
+						}}><X size={12} /></button
+					>
+				</div>
+			{:else}
+				<Button
+					color="light"
+					size="xs3"
+					iconOnly
+					btnClasses="text-primary hover:text-primary"
+					startIcon={{ icon: Search }}
+					on:click={() => {
+						searchOpen = true
+						tick().then(() => searchInput?.focus())
+					}}
+				></Button>
+			{/if}
+		{/snippet}
+		{#if wideRows}
+			<!-- Sticky, so it stays at the right edge when a wide value scrolls the viewer sideways. No
+			height, so it overlays the first line rather than taking room on it, which pushed a long
+			first value onto the next line. -->
+			<div class="float-right sticky right-0 z-[1] h-0 overflow-visible">
+				<div class="bg-surface rounded-md">
+					{@render searchControl()}
+				</div>
 			</div>
-		</div>
+		{:else}
+			<div class="float-right">
+				{@render searchControl()}
+			</div>
+		{/if}
 	{/if}
 
 	{#if keys.length > 0}
@@ -480,11 +494,15 @@
 
 {#if level === 0}
 	<ContextMenu items={menuItems}>
-		<!-- As wide as the widest row, so a long value widens every row (and its hover) instead of
-		running past it, and the sticky search button has the full width to stay in -->
-		<div class="w-max min-w-full">
+		{#if wideRows}
+			<!-- As wide as the widest row, so a long value widens every row (and its hover) instead of
+			running past it, and the sticky search button has the full width to stay in -->
+			<div class="w-max min-w-full">
+				{@render viewerContent()}
+			</div>
+		{:else}
 			{@render viewerContent()}
-		</div>
+		{/if}
 	</ContextMenu>
 {:else}
 	{@render viewerContent()}
