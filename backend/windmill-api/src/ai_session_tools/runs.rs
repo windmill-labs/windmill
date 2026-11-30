@@ -2397,10 +2397,16 @@ async fn read_run(ctx: &Ctx<'_>, args: &Value, card: bool) -> ToolResult {
                 }
             }
         }
-        match big_image_result(ctx, id, job, entries.first()).await {
-            Some(image) => {
+        let whole = big_image_result(ctx, id, job, entries.first()).await;
+        if let Some(result) = whole.as_ref().or(job.get("result")) {
+            if let Some(image) = read_card_image(ctx, result).await {
+                details.insert("image".into(), image);
+            }
+        }
+        match whole {
+            Some(whole) => {
                 let mut job = job.clone();
-                job["result"] = image;
+                job["result"] = whole;
                 report_run(ctx, id, Some(&job), details);
             }
             None => report_run(ctx, id, Some(job), details),
@@ -2437,8 +2443,8 @@ fn too_big_image<'a>(result: Option<&Value>, root: Option<&'a Value>) -> Option<
         .then_some((kind, root["result_length"].as_u64()?))
 }
 
-/// The job read swaps a result past ~90 KB for a marker, so an image under the card's cap
-/// is read again by its one field. The step tree's head of the result says which it is.
+/// The job read swaps a result past ~90 KB for a marker, so the card reads an image again
+/// by its one field. The step tree's head of the result says which it is.
 async fn big_image_result(
     ctx: &Ctx<'_>,
     id: &str,
@@ -2446,10 +2452,34 @@ async fn big_image_result(
     root: Option<&Value>,
 ) -> Option<Value> {
     let (kind, length) = too_big_image(job.get("result"), root)?;
-    if length > CARD_IMAGE_CHARS as u64 + 64 {
+    // An SVG is drawn from its markup, never from a copy.
+    let max = if kind == "svg" {
+        CARD_IMAGE_CHARS
+    } else {
+        MAX_SOURCE_CHARS
+    };
+    if length > max as u64 + 64 {
         return None;
     }
     read_whole_image(ctx, id, kind, length).await.ok().flatten()
+}
+
+/// The image the card draws for a result `card_image` leaves out: an inline image past the
+/// card's size, from a JPEG copy, and a file in object storage, read as the caller.
+async fn read_card_image(ctx: &Ctx<'_>, result: &Value) -> Option<Value> {
+    let read = match image_refs(result).as_slice() {
+        [ImageRef::Inline { data, .. }] if data.len() > CARD_IMAGE_CHARS => {
+            decode_inline_image(data, CARD_FIT).await
+        }
+        // A list of files is named and linked: the card draws one image.
+        [ImageRef::S3 { key, storage }] if !result.is_array() => {
+            read_s3_image(ctx, key, *storage, CARD_FIT).await
+        }
+        _ => return None,
+    };
+    let image = read.ok()?.image;
+    let kind = image.mime_type.strip_prefix("image/")?;
+    Some(json!({ "type": kind, "data": image.data }))
 }
 
 /// A swapped result read again by its one field `kind`, `length` being the result's text in
@@ -2506,6 +2536,7 @@ const MAX_IMAGE_SIDE: u32 = 8000;
 /// The longest side of the JPEG copy handed for an image past either limit: the most Claude
 /// reads, which scales a larger image down itself.
 const COPY_SIDE: u32 = 2576;
+const MODEL_FIT: Fit = Fit { max_bytes: MAX_IMAGE_BYTES, copy_side: COPY_SIDE };
 /// The largest file read to be copied, and its base64 in characters.
 const MAX_SOURCE_BYTES: usize = 30_000_000;
 const MAX_SOURCE_CHARS: usize = MAX_SOURCE_BYTES / 3 * 4;
@@ -2522,6 +2553,14 @@ const MAX_IMAGES: usize = 4;
 const MAX_IMAGES_BYTES: usize = 2 * MAX_IMAGE_BYTES;
 /// The object storage files the run page draws as an image, and GIFs, which models read.
 const IMAGE_EXTENSIONS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
+
+/// What an image handed on must fit in: as it is, within `max_bytes` and `MAX_IMAGE_SIDE`;
+/// past either, as a JPEG copy at most `copy_side` on its longest side, within `max_bytes`.
+#[derive(Clone, Copy)]
+struct Fit {
+    max_bytes: usize,
+    copy_side: u32,
+}
 
 /// Where an image result's bytes are.
 #[derive(Debug, PartialEq)]
@@ -2756,8 +2795,8 @@ struct Attachment {
 /// One image as the model is handed it, or why not.
 async fn read_image(ctx: &Ctx<'_>, image: &ImageRef<'_>) -> Result<Attachment, Unattached> {
     match *image {
-        ImageRef::Inline { data, .. } => decode_inline_image(data).await,
-        ImageRef::S3 { key, storage } => read_s3_image(ctx, key, storage).await,
+        ImageRef::Inline { data, .. } => decode_inline_image(data, MODEL_FIT).await,
+        ImageRef::S3 { key, storage } => read_s3_image(ctx, key, storage, MODEL_FIT).await,
     }
 }
 
@@ -2780,12 +2819,12 @@ async fn read_swapped_image(
         }
     };
     Some(match inline_image(&whole) {
-        Some(ImageRef::Inline { data, .. }) => decode_inline_image(data).await,
+        Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, MODEL_FIT).await,
         _ => Err(not_image("its content is not base64")),
     })
 }
 
-async fn decode_inline_image(data: &str) -> Result<Attachment, Unattached> {
+async fn decode_inline_image(data: &str, fit: Fit) -> Result<Attachment, Unattached> {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
     use base64::Engine;
     let data: String = data.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
@@ -2793,15 +2832,15 @@ async fn decode_inline_image(data: &str) -> Result<Attachment, Unattached> {
         .decode(&data)
         .or_else(|_| STANDARD_NO_PAD.decode(&data))
         .map_err(|_| not_image("its content is not base64"))?;
-    image_from_bytes(bytes).await
+    image_from_bytes(bytes, fit).await
 }
 
 /// A file within the limits as it is, a file past them as a JPEG copy. The header is read
 /// outside the decode slot, so an image within the limits never waits for another's copy.
-async fn image_from_bytes(bytes: Vec<u8>) -> Result<Attachment, Unattached> {
+async fn image_from_bytes(bytes: Vec<u8>, fit: Fit) -> Result<Attachment, Unattached> {
     let (bytes, format, as_is) = blocking(move || {
         let format = image_format(&bytes)?;
-        let as_is = image_as_is(&bytes, format)?;
+        let as_is = image_as_is(&bytes, format, fit)?;
         Ok((bytes, format, as_is))
     })
     .await?;
@@ -2812,7 +2851,7 @@ async fn image_from_bytes(bytes: Vec<u8>) -> Result<Attachment, Unattached> {
     blocking(move || {
         // Held until the decoding ends, also when the answer is no longer awaited.
         let _slot = slot;
-        image_copy(&bytes, format)
+        image_copy(&bytes, format, fit)
     })
     .await
 }
@@ -2834,12 +2873,16 @@ fn image_format(bytes: &[u8]) -> Result<image::ImageFormat, Unattached> {
 }
 
 /// The file itself, when it is within the limits.
-fn image_as_is(bytes: &[u8], format: image::ImageFormat) -> Result<Option<Attachment>, Unattached> {
+fn image_as_is(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    fit: Fit,
+) -> Result<Option<Attachment>, Unattached> {
     use base64::Engine;
     let (width, height) = image_reader(bytes, format)
         .into_dimensions()
         .map_err(|_| not_image("its width and height cannot be read"))?;
-    if bytes.len() > MAX_IMAGE_BYTES || width.max(height) > MAX_IMAGE_SIDE {
+    if bytes.len() > fit.max_bytes || width.max(height) > MAX_IMAGE_SIDE {
         return Ok(None);
     }
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -2869,9 +2912,13 @@ fn image_reader(
     reader
 }
 
-/// A JPEG copy of an image, at most `COPY_SIDE` on its longest side and its quality lowered
-/// until it is within `MAX_IMAGE_BYTES`.
-fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Unattached> {
+/// A JPEG copy of an image, at most `fit.copy_side` on its longest side and its quality
+/// lowered until it is within `fit.max_bytes`.
+fn image_copy(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    fit: Fit,
+) -> Result<Attachment, Unattached> {
     use base64::Engine;
     use image::codecs::jpeg::JpegEncoder;
     use image::metadata::Orientation;
@@ -2892,8 +2939,8 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
     }
     .unwrap_or(Orientation::NoTransforms);
     let mut pixels = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
-    if width.max(height) > COPY_SIDE {
-        pixels = pixels.thumbnail(COPY_SIDE, COPY_SIDE);
+    if width.max(height) > fit.copy_side {
+        pixels = pixels.thumbnail(fit.copy_side, fit.copy_side);
     }
     // The copy keeps no EXIF data, so a photo taken sideways is turned as viewers show it.
     pixels.apply_orientation(orientation);
@@ -2912,7 +2959,7 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
         JpegEncoder::new_with_quality(&mut jpeg, quality)
             .encode_image(&pixels)
             .map_err(|error| unreadable(format!("its copy cannot be encoded: {error}")))?;
-        if jpeg.len() <= MAX_IMAGE_BYTES {
+        if jpeg.len() <= fit.max_bytes {
             let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
             let (copy_width, copy_height) = pixels.dimensions();
             let copy =
@@ -2923,7 +2970,7 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
     }
     let why = format!(
         "larger than {} MB even as a JPEG copy",
-        MAX_IMAGE_BYTES as f64 / 1e6
+        fit.max_bytes as f64 / 1e6
     );
     Err(Unattached { key: "too_large", why })
 }
@@ -2957,6 +3004,7 @@ async fn read_s3_image(
     ctx: &Ctx<'_>,
     key: &str,
     storage: Option<&str>,
+    fit: Fit,
 ) -> Result<Attachment, Unattached> {
     if !cfg!(all(feature = "private", feature = "parquet")) {
         let why = "reading object storage needs Windmill Enterprise Edition";
@@ -2970,7 +3018,7 @@ async fn read_s3_image(
         enc(key)
     ));
     match ctx.get_bytes(&route, MAX_SOURCE_BYTES).await {
-        Ok(Some(bytes)) => image_from_bytes(bytes.into()).await,
+        Ok(Some(bytes)) => image_from_bytes(bytes.into(), fit).await,
         Ok(None) => Err(too_large()),
         Err(error) => Err(unreadable(format!(
             "object storage answered: {}",
@@ -3246,9 +3294,10 @@ pub(super) async fn show_runs(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
 const CARD_RESULT_CHARS: usize = 1500;
 /// A loop's iterations the card lists, the latest ones: the rest are on the run page.
 const CARD_ITERATIONS: usize = 10;
-/// Past this an image result is named and linked rather than drawn: every refresh of the
-/// card carries it again.
+/// The most base64 the card draws an image from: every refresh of the card carries it
+/// again. A larger image is drawn from a JPEG copy, a larger SVG named and linked.
 const CARD_IMAGE_CHARS: usize = 1_000_000;
+const CARD_FIT: Fit = Fit { max_bytes: CARD_IMAGE_CHARS / 4 * 3, copy_side: 1600 };
 /// What the job read returns in place of a result too big to send.
 const TOO_BIG: &str = "WINDMILL_TOO_BIG";
 /// The card's `result` for a result too large to store.
@@ -4213,12 +4262,12 @@ mod tests {
         // A `{"png": ...}` holding a JPEG goes out as one, unchanged but for its line breaks.
         let data = base64::engine::general_purpose::STANDARD.encode(jpeg(3, 2));
         let wrapped = format!("{}\n{}", &data[..8], &data[8..]);
-        let sent = decode_inline_image(&wrapped).await.unwrap();
+        let sent = decode_inline_image(&wrapped, MODEL_FIT).await.unwrap();
         assert_eq!(
             (sent.image.mime_type, sent.image.data.as_str(), sent.copy),
             ("image/jpeg", data.as_str(), None)
         );
-        let page = decode_inline_image("PGh0bWw+").await;
+        let page = decode_inline_image("PGh0bWw+", MODEL_FIT).await;
         assert!(matches!(page, Err(Unattached { key: "not_image", .. })));
     }
 
@@ -4228,7 +4277,7 @@ mod tests {
         let exif = b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
         let file = jpeg(9000, 10);
         let sideways = [&file[..2], exif.as_slice(), &file[2..]].concat();
-        let sent = image_from_bytes(sideways).await.unwrap();
+        let sent = image_from_bytes(sideways.clone(), MODEL_FIT).await.unwrap();
         assert_eq!(
             sent.copy.as_deref(),
             Some("a 3x2576 JPEG copy of the 10x9000 px file")
@@ -4238,18 +4287,21 @@ mod tests {
             (sent.image.mime_type, copy.width(), copy.height()),
             ("image/jpeg", 3, 2576)
         );
+        // The card draws a smaller copy.
+        let drawn = decoded(&image_from_bytes(sideways, CARD_FIT).await.unwrap());
+        assert_eq!(drawn.height(), 1600);
 
         // Transparent parts are drawn over white.
         let mut png = Vec::new();
         image::RgbaImage::new(9000, 2)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let copy = decoded(&image_from_bytes(png).await.unwrap()).to_rgb8();
+        let copy = decoded(&image_from_bytes(png, MODEL_FIT).await.unwrap()).to_rgb8();
         assert!(copy.pixels().all(|pixel| pixel.0.iter().all(|&c| c > 250)));
 
         // An image too large to decode is refused from its header: a 10000x10000 GIF.
         let gif = b"GIF89a\x10\x27\x10\x27\0\0\0,\0\0\0\0\x10\x27\x10\x27\0\x02\x02\x44\x01\0;";
-        let refused = image_from_bytes(gif.to_vec()).await;
+        let refused = image_from_bytes(gif.to_vec(), MODEL_FIT).await;
         assert!(matches!(refused, Err(Unattached { key: "too_large", .. })));
     }
 
@@ -4282,7 +4334,7 @@ mod tests {
             encoder
                 .write_image(&[0; 6], 2, 1, image::ExtendedColorType::Rgb8)
                 .unwrap();
-            image_copy(&webp, image::ImageFormat::WebP)
+            image_copy(&webp, image::ImageFormat::WebP, MODEL_FIT)
                 .unwrap()
                 .copy
                 .unwrap()
