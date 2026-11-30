@@ -25,6 +25,12 @@ describe('dbColumnKind', () => {
 		expect(dbColumnKind('bigint unsigned')).toBe('number')
 		expect(dbColumnKind('bit')).toBe('boolean')
 	})
+
+	it('matches arrays of numbers as text, which a number comparison cannot', () => {
+		expect(dbColumnKind('integer[]')).toBe('text')
+		expect(dbColumnKind('_int4')).toBe('text')
+		expect(dbColumnKind('ARRAY<INT64>')).toBe('text')
+	})
 })
 
 describe('renderColumnFilter', () => {
@@ -79,5 +85,10 @@ describe('renderDbTableFilters', () => {
 				'duckdb'
 			)
 		).toBe(`(contains(lower(CAST("first name" AS VARCHAR)), 'al b')) AND ("id" = 2)`)
+	})
+
+	it('keeps letters of any script in a key', () => {
+		const schema = buildDbTableFilterSchema([col('ünïcødé 名前', 'text')])
+		expect(schema.keyOfColumn['ünïcødé 名前']).toBe('ünïcødé_名前')
 	})
 })

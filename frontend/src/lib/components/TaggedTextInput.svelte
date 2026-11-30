@@ -26,6 +26,11 @@
 	let contentEditableDiv: HTMLDivElement
 	let isUpdating = false
 
+	/** A fresh global copy of `regex` for an exec loop, keeping its other flags (`u`, `i`). */
+	function globalCopy(regex: RegExp): RegExp {
+		return new RegExp(regex, regex.flags.includes('g') ? regex.flags : regex.flags + 'g')
+	}
+
 	$effect(() => {
 		if (!value.trim() && value !== '') value = ''
 	})
@@ -70,7 +75,7 @@
 		// Find all highlight matches in the raw text
 		const hlMatches: Array<{ start: number; end: number; classes: string }> = []
 		for (const hl of highlights) {
-			const regex = new RegExp(hl.regex, 'g')
+			const regex = globalCopy(hl.regex)
 			let m
 			while ((m = regex.exec(rawText)) !== null) {
 				hlMatches.push({ start: m.index, end: m.index + m[0].length, classes: hl.classes })
@@ -111,7 +116,7 @@
 		const matches: Array<{ start: number; end: number; tagIndex: number }> = []
 
 		tags.forEach((tag, tagIndex) => {
-			const regex = new RegExp(tag.regex, 'g')
+			const regex = globalCopy(tag.regex)
 			let match
 			while ((match = regex.exec(text)) !== null) {
 				matches.push({
@@ -251,7 +256,7 @@
 		// Find all tag positions
 		const tagPositions: Array<{ start: number; end: number }> = []
 		for (const tag of tags) {
-			const regex = new RegExp(tag.regex, 'g')
+			const regex = globalCopy(tag.regex)
 			let match
 			while ((match = regex.exec(value)) !== null) {
 				tagPositions.push({
@@ -293,7 +298,7 @@
 		let currentTag: { id: string } | null = null
 
 		for (const tag of tags) {
-			const regex = new RegExp(tag.regex, 'g')
+			const regex = globalCopy(tag.regex)
 			let match
 			while ((match = regex.exec(value)) !== null) {
 				const start = match.index
