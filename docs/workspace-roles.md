@@ -54,8 +54,9 @@ would go there too. It is not part of `RoleCapabilitiesPatch`, so no role settin
 When `hub` is non-empty, naming `hub/<id>/…` asks the Hub (`hub_script_meta`, `GET
 {hub}/scripts/access_meta`, cached 5 minutes per version, with the private Hub's fallback to the
 public one for ids below `PRIVATE_HUB_MIN_VERSION`), and allows it when the version's `app` (from
-the Hub, never the path) is listed at `write`, or at `read` and the version is read-only, and the
-script is approved and this version was ever approved. A version with no flag can write. Refused
+the Hub, never the path) is listed at `write`, or at `read` and the script is read-only, and the
+script is approved and this version was ever approved. An approver marks the whole script read-only,
+and the Hub reports it on each of its versions; a script with no flag can write. Refused
 otherwise, saying which: integration not allowed, script can write but is allowed at read,
 version not approved or not on the Hub, or the Hub unreachable or too old to answer. An empty
 list refuses without asking. Hub flows stay code-only. The UI offers less than the server

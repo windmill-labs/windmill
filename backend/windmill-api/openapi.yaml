@@ -42300,7 +42300,7 @@ components:
     HubAccess:
       type: string
       enum: [read, write]
-      description: What a role without code may do with the Hub scripts of one integration. `read` allows only versions the Hub approved as read-only; `write` implies `read`.
+      description: What a role without code may do with the Hub scripts of one integration. `read` allows only the scripts an approver marked read-only on the Hub; `write` implies `read`.
 
     HubAccessList:
       type: object

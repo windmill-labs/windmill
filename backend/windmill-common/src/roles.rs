@@ -45,7 +45,7 @@ pub enum AuthorLevel {
 }
 
 /// What a role without `code` may do with the Hub scripts of one integration. `Write` implies
-/// `Read`: `Read` allows only versions the Hub approved as read-only. See
+/// `Read`: `Read` allows only the scripts an approver marked read-only. See
 /// [`crate::jobs::check_can_name_runnable`].
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]

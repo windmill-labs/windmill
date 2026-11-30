@@ -674,7 +674,8 @@ pub struct HubScriptMeta {
     pub version_id: i32,
     /// The integration, as the Hub spells it ("Slack" and "slack" both occur).
     pub app: String,
-    /// Absent on a version the Hub never flagged, which counts as able to write.
+    /// Whether an approver marked the script read-only; the Hub reports it on each of its versions.
+    /// Absent counts as able to write.
     #[serde(default)]
     pub read_only: bool,
     pub script_approved: bool,
