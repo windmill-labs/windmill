@@ -51,6 +51,10 @@
 		connecting?: boolean
 		metaData?: Snippet<[any]>
 		editKey?: Snippet<[any]>
+		/** Keep each value on its key's line and widen the tree to its widest row, scrolling
+		 * sideways. Off, a long value wraps, which narrow panels (the flow pickers) rely on to
+		 * avoid a horizontal scrollbar. */
+		wideRows?: boolean
 	}
 
 	let {
@@ -67,7 +71,8 @@
 		expandedEvenOnLevel0 = undefined,
 		connecting = false,
 		metaData,
-		editKey
+		editKey,
+		wideRows = false
 	}: Props = $props()
 
 	let jsonFiltered = $state(untrack(() => json))
@@ -281,7 +286,7 @@
 	{/if}
 
 	{#if level == 0}
-		<div class="float-right">
+		{#snippet searchControl()}
 			{#if searchOpen}
 				<div class="px-1 relative">
 					<input
@@ -317,7 +322,21 @@
 					}}
 				></Button>
 			{/if}
-		</div>
+		{/snippet}
+		{#if wideRows}
+			<!-- Sticky, so it stays at the right edge when a wide value scrolls the viewer sideways. No
+			height, so it overlays the first line rather than taking room on it, which pushed a long
+			first value onto the next line. -->
+			<div class="float-right sticky right-0 z-[1] h-0 overflow-visible">
+				<div class="bg-surface rounded-md">
+					{@render searchControl()}
+				</div>
+			</div>
+		{:else}
+			<div class="float-right">
+				{@render searchControl()}
+			</div>
+		{/if}
 	{/if}
 
 	{#if keys.length > 0}
@@ -475,7 +494,15 @@
 
 {#if level === 0}
 	<ContextMenu items={menuItems}>
-		{@render viewerContent()}
+		{#if wideRows}
+			<!-- As wide as the widest row, so a long value widens every row (and its hover) instead of
+			running past it, and the sticky search button has the full width to stay in -->
+			<div class="w-max min-w-full">
+				{@render viewerContent()}
+			</div>
+		{:else}
+			{@render viewerContent()}
+		{/if}
 	</ContextMenu>
 {:else}
 	{@render viewerContent()}

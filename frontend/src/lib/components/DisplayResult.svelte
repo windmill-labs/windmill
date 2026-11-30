@@ -30,11 +30,17 @@
 		PanelRightOpen,
 		Table2,
 		Braces,
+		Brackets,
 		Highlighter,
 		ArrowDownFromLine,
 		Database,
+		Eye,
+		FileImage,
+		FileText,
 		Loader2
 	} from 'lucide-svelte'
+	import Tooltip from './Tooltip.svelte'
+	import MeltTooltip from './meltComponents/Tooltip.svelte'
 	import DataTestsResult from './DataTestsResult.svelte'
 	import Portal from '$lib/components/Portal.svelte'
 	import DisplayResultControlBar from './DisplayResultControlBar.svelte'
@@ -61,9 +67,7 @@
 	import MapResult from './MapResult.svelte'
 	import ChartResult from './display/ChartResult.svelte'
 	import { isChartResult } from './display/displayCatalog'
-	import DownloadCsv from './table/DownloadCsv.svelte'
 	import { convertJsonToCsv } from './table/tableUtils'
-	import Tooltip from './Tooltip.svelte'
 	import HighlightTheme from './HighlightTheme.svelte'
 	import type { DisplayResultUi } from './custom_ui'
 	import { getContext, hasContext, createEventDispatcher, onDestroy, untrack } from 'svelte'
@@ -298,8 +302,12 @@
 	}
 	$effect(() => {
 		tooBigFilename = undefined
+		tooBigInfo = undefined
 		const apiPath = result === 'WINDMILL_TOO_BIG' ? resultApiPath : undefined
 		if (!apiPath) return
+		// The placeholder is drawn again (the view showed another result, then this one), so the
+		// elements loaded before are no longer shown: Load starts over from the first.
+		if (!untrack(() => tooBigLoaded.loading)) tooBigLoaded = { values: [], loading: false }
 		let stale = false
 		fetchResultAt(apiPath, 'file.filename').then(
 			(name) => {
@@ -307,19 +315,173 @@
 			},
 			() => {}
 		)
+		// `nodeId` reads a flow step's collected results, which have no row of their own.
+		if (workspaceId && jobId && !nodeId) {
+			readTooBigShape(workspaceId, jobId).then(
+				(shape) => {
+					if (!stale && shape) tooBigInfo = { apiPath, ...shape }
+				},
+				() => {}
+			)
+		}
 		return () => (stale = true)
 	})
+	type ResultShape = {
+		type: string
+		length: number
+		keys?: string[]
+		item_count?: number
+		items?: { length: number; keys?: string[] }[]
+	}
+	/** A part of a large result: the image of an image result (read under its key and wrapped
+	 *  back), or an element of a `render_all`. */
+	type TooBigPart = {
+		path: string
+		index?: number
+		length: number
+		imageKind?: string
+		wrap?: string
+	}
+	/** `render_all` elements read per click, and listed before the rest are counted */
+	const TOO_BIG_PAGE_SIZE = 10
+	const TOO_BIG_LISTED = 5
+	type TooBigShape = {
+		length: number
+		/** The image of an image result, or the `render_all` elements the shape lists (the first 100) */
+		parts: TooBigPart[]
+		/** Element count, when the result is a list or a `render_all` */
+		itemCount?: number
+		renderAll?: boolean
+	}
+	let tooBigInfo = $state<({ apiPath: string } & TooBigShape) | undefined>(undefined)
+	// Read only on a click: a view is mounted for every loop iteration stepped through and every
+	// run card of a chat, and each would download the result. Tied to the result it was read
+	// from, so a new result never shows the previous one's elements.
+	type TooBigLoaded = {
+		apiPath?: string
+		shape?: TooBigShape
+		/** The `render_all` elements read so far */
+		values: unknown[]
+		loading: boolean
+	}
+	let tooBigLoaded = $state<TooBigLoaded>({ values: [], loading: false })
+	function imageKindOf(keys: string[] | undefined): string | undefined {
+		return keys?.length === 1 && IMG_KINDS.includes(keys[0]) ? keys[0] : undefined
+	}
+	async function fetchResultShape(
+		workspace: string,
+		id: string,
+		jsonPath?: string
+	): Promise<ResultShape | undefined> {
+		const query = jsonPath ? `?json_path=${jsonPath}` : ''
+		const r = await fetchViaClient(
+			appendViewToken(`/w/${workspace}/jobs_u/completed/get_result_shape/${id}${query}`)
+		)
+		return r.ok ? r.json() : undefined
+	}
+	async function readTooBigShape(workspace: string, id: string): Promise<TooBigShape | undefined> {
+		const root = await fetchResultShape(workspace, id)
+		if (!root) return
+		const rootImage = imageKindOf(root.keys)
+		if (rootImage) {
+			return {
+				length: root.length,
+				parts: [{ path: rootImage, length: root.length, imageKind: rootImage, wrap: rootImage }]
+			}
+		}
+		// Only a `render_all` is split into its elements, as it is drawn element by element when
+		// small. A bare list is drawn as a table, which needs every row, so it loads whole.
+		if (!(root.keys?.length === 1 && root.keys[0] === 'render_all')) {
+			return {
+				length: root.length,
+				parts: [],
+				itemCount: root.type === 'array' ? root.item_count : undefined
+			}
+		}
+		const list = await fetchResultShape(workspace, id, 'render_all')
+		// A `render_all` that is not a list, or a list whose shape could not be read, loads whole
+		if (list?.type !== 'array' || list.item_count === undefined) {
+			return { length: root.length, parts: [] }
+		}
+		const items = list.items ?? []
+		return {
+			length: root.length,
+			itemCount: list.item_count,
+			renderAll: true,
+			parts: items.map((item, index) => ({
+				path: `render_all.${index}`,
+				index,
+				length: item.length,
+				imageKind: imageKindOf(item.keys)
+			}))
+		}
+	}
+	function formatSize(chars: number): string {
+		return chars >= 1_000_000
+			? `${(chars / 1_000_000).toFixed(1)} MB`
+			: `${Math.max(1, Math.round(chars / 1000))} KB`
+	}
+	/** Size of the `render_all` elements `from` to `to`, when the shape lists them all */
+	function tooBigPageSize(shape: TooBigShape, from: number, to: number): number | undefined {
+		if (shape.parts.length < to) return undefined
+		return shape.parts.slice(from, to).reduce((n, p) => n + p.length, 0)
+	}
+	/** Reads the whole result, its image, or the next page of its `render_all`, and draws what was
+	 *  read in place of the placeholder, as a result under the limit is drawn (Pretty/JSON toggle
+	 *  included). A new result from the parent wins. */
+	async function loadTooBig(apiPath: string, shape: TooBigShape | undefined) {
+		const current: TooBigLoaded =
+			tooBigLoaded.apiPath === apiPath
+				? tooBigLoaded
+				: { apiPath, shape, values: [], loading: false }
+		if (current.loading) return
+		tooBigLoaded = { ...current, loading: true }
+		try {
+			let next: unknown
+			let values = current.values
+			if (shape?.renderAll && shape.itemCount !== undefined) {
+				const from = values.length
+				const to = Math.min(shape.itemCount, from + TOO_BIG_PAGE_SIZE)
+				const page = await Promise.all(
+					Array.from({ length: to - from }, (_, i) =>
+						fetchResultAt(apiPath, `render_all.${from + i}`)
+					)
+				)
+				values = [...values, ...page]
+				next = { render_all: values }
+			} else {
+				const part = shape?.parts[0]
+				const value = part
+					? await fetchResultAt(apiPath, part.path)
+					: await fetchViaClient(apiPath).then((r) => {
+							if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
+							return r.json()
+						})
+				next = part?.wrap ? { [part.wrap]: value } : value
+			}
+			if (resultApiPath !== apiPath || tooBigLoaded.apiPath !== apiPath) return
+			tooBigLoaded = { ...tooBigLoaded, values }
+			result = next
+		} catch (e) {
+			sendUserToast(`Could not load the result: ${e instanceof Error ? e.message : e}`, true)
+		} finally {
+			if (tooBigLoaded.apiPath === apiPath) tooBigLoaded = { ...tooBigLoaded, loading: false }
+		}
+	}
+	function base64ToBytes(content: string): Uint8Array<ArrayBuffer> {
+		const bin = atob(content)
+		// Filled byte by byte: a per-character array is several times the file's size
+		const bytes = new Uint8Array(bin.length)
+		for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+		return bytes
+	}
 	async function downloadTooBigFile(apiPath: string, name: string) {
 		downloadingTooBigFile = true
 		try {
 			const content = await fetchResultAt(apiPath, 'file.content')
 			if (typeof content !== 'string' || !content) throw new Error('the result has no file content')
-			const bin = atob(content)
-			// Filled byte by byte: a per-character array is several times the file's size
-			const bytes = new Uint8Array(bin.length)
-			for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
 			// A blob, not a data: URL, which browsers cap well below a large file's size
-			downloadBlob(new Blob([bytes]), name)
+			downloadBlob(new Blob([base64ToBytes(content)]), name)
 		} catch (e) {
 			sendUserToast(`Download failed: ${e instanceof Error ? e.message : e}`, true)
 		} finally {
@@ -354,8 +516,14 @@
 
 	let showMaterializedPreview = $state(true)
 	let is_render_all = $state(false)
+	/** `roughSizeOfObject` of the result: UTF-16 bytes, two per character. */
+	let loadedResultBytes = $state(0)
 	let download_as_csv = $state(false)
 	function inferResultKind(result: any) {
+		// Reset first: the same view is reused across results (the runs page's preview), and the
+		// early returns below would keep a previous `render_all` or table's flags.
+		is_render_all = false
+		download_as_csv = false
 		if (typeof result === 'string' && result.match(/s3:\/\/[^/]*\/.+/)) {
 			largeObject = true
 			return 's3object'
@@ -393,7 +561,8 @@
 				// same too-big handling as any other oversized result.
 				if (parseAgentResult(result)) {
 					is_render_all = false
-					largeObject = roughSizeOfObject(result) > DISPLAY_MAX_SIZE
+					loadedResultBytes = roughSizeOfObject(result)
+					largeObject = loadedResultBytes > DISPLAY_MAX_SIZE
 					return 'aiagent'
 				}
 
@@ -401,10 +570,15 @@
 					keys.length == 1 && keys.includes('render_all') && Array.isArray(result['render_all'])
 
 				let size = roughSizeOfObject(result)
+				loadedResultBytes = size
 				console.debug('size of object', size)
 				// Otherwise, check if the result is too large (10kb) for json
 
-				if (size > TABLE_MAX_SIZE) {
+				// An image, file, pdf or html result is drawn whatever its size
+				if (
+					size > TABLE_MAX_SIZE &&
+					!(keys.length === 1 && NO_SIZE_LIMIT_KINDS.includes(keys[0]))
+				) {
 					largeObject = true
 					if (Array.isArray(result) && isTableRowObject(result)) {
 						download_as_csv = true
@@ -888,37 +1062,79 @@
 {:else if is_render_all}
 	<div class="flex flex-col w-full gap-2">
 		{#if !noControls}
-			<div class="text-primary text-sm">
-				<ToggleButtonGroup
-					selected={globalForceJson ? 'json' : 'pretty'}
-					on:selected={(ev) => {
-						globalForceJson = ev.detail === 'json'
-					}}
-				>
-					{#snippet children({ item })}
-						<ToggleButton value="pretty" label="Pretty" icon={Highlighter} {item} />
-						<ToggleButton value="json" label="JSON" icon={Braces} {item} />
-					{/snippet}
-				</ToggleButtonGroup>
-			</div>
-		{/if}
-		<div class="flex flex-col w-full gap-10">
-			{#each result['render_all'] as res, i}
-				<DisplayResult
-					{noControls}
-					result={res}
-					resultPath={resultPath ? [...resultPath, 'render_all', i] : null}
-					{markupTrust}
+			<!-- Wraps, so in a narrow pane (a flow step's node panel) the toolbar takes its own line
+			instead of running out of the pane -->
+			<div class="flex flex-row flex-wrap items-center justify-between gap-2">
+				<div class="text-primary text-sm">
+					<ToggleButtonGroup
+						selected={globalForceJson ? 'json' : 'pretty'}
+						on:selected={(ev) => {
+							globalForceJson = ev.detail === 'json'
+						}}
+					>
+						{#snippet children({ item })}
+							<ToggleButton value="pretty" label="Pretty" icon={Highlighter} {item} />
+							<ToggleButton value="json" label="JSON" icon={Braces} {item} />
+						{/snippet}
+					</ToggleButtonGroup>
+				</div>
+				<DisplayResultControlBar
+					{customUi}
 					{filename}
-					{disableExpand}
+					{workspaceId}
 					{jobId}
 					{nodeId}
-					{workspaceId}
-					{appPath}
-					forceJson={globalForceJson}
-					hideAsJson={true}
+					{result}
+					{disableTooltips}
+					{disableExpand}
+					on:open-drawer={() => openDrawer()}
 				/>
+			</div>
+		{/if}
+		<!-- A size container: below 400px (a flow step's node panel) the element cards drop their
+		border and padding, whose width an element as wide as the pane would no longer fit in -->
+		<div class="flex flex-col w-full gap-3 [container-type:inline-size]">
+			{#each result['render_all'] as res, i}
+				<!-- Drops the 160px floor a result pane keeps, so a short element hugs its content -->
+				<div
+					class="min-w-0 [@container(min-width:400px)]:rounded-md [@container(min-width:400px)]:border [@container(min-width:400px)]:p-3 [&>div]:min-h-0 [&>div>div.grow]:overflow-x-auto [&>div>div.grow]:pb-2"
+				>
+					<DisplayResult
+						{noControls}
+						result={res}
+						resultPath={resultPath ? [...resultPath, 'render_all', i] : null}
+						{markupTrust}
+						{filename}
+						{disableExpand}
+						{jobId}
+						{nodeId}
+						{workspaceId}
+						{appPath}
+						forceJson={globalForceJson}
+						hideAsJson={true}
+					/>
+				</div>
 			{/each}
+			{#if tooBigLoaded.apiPath === resultApiPath && tooBigLoaded.shape?.itemCount !== undefined && tooBigLoaded.values.length < tooBigLoaded.shape.itemCount}
+				{@const shape = tooBigLoaded.shape}
+				{@const done = tooBigLoaded.values.length}
+				{@const next = Math.min(shape.itemCount ?? 0, done + TOO_BIG_PAGE_SIZE)}
+				{@const nextSize = tooBigPageSize(shape, done, next)}
+				<div class="flex flex-row flex-wrap items-center justify-center gap-3 py-2">
+					<span class="text-xs text-secondary">{done} of {shape.itemCount} loaded</span>
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						disabled={tooBigLoaded.loading}
+						startIcon={{ icon: tooBigLoaded.loading ? Loader2 : Eye }}
+						onclick={() => {
+							if (resultApiPath) loadTooBig(resultApiPath, shape)
+						}}
+					>
+						Load {next - done} more{nextSize ? ` (${formatSize(nextSize)})` : ''}
+					</Button>
+				</div>
+			{/if}
 		</div>
 	</div>
 {:else if resultKind === 'nondisplayable'}
@@ -1445,50 +1661,206 @@
 							>
 						</div>
 					{:else}
-						{#if tooBigFilename && resultApiPath}
-							<div class="flex">
-								<Button
-									onclick={() => downloadTooBigFile(resultApiPath!, tooBigFilename!)}
-									disabled={downloadingTooBigFile}
-									startIcon={{ icon: Download }}
-									variant="subtle"
-									unifiedSize="sm"
-								>
-									Download {tooBigFilename}
-								</Button>
-							</div>
-						{/if}
 						{#if largeObject}
-							<div class="text-xs text-emphasis"
-								>{#if resultApiPath && shouldDownloadViaClient()}
-									<button onclick={() => downloadViaClient(resultApiPath!, resultDownloadName)}>
-										Download {filename ? '' : 'as JSON'}
-									</button>
+							{@const notSent = result === 'WINDMILL_TOO_BIG'}
+							{@const info = tooBigInfo?.apiPath === resultApiPath ? tooBigInfo : undefined}
+							{@const loaded = tooBigLoaded.apiPath === resultApiPath ? tooBigLoaded : undefined}
+							{@const size = notSent ? info?.length : loadedResultBytes / 2}
+							<!-- Not beside this component's own toolbar, whose download icon saves the same JSON. An
+								external toolbar may have no download (the flow output picker's mock), so it keeps it. -->
+							{@const toolbarDownloads =
+								toolbarLocation === 'self' && customUi?.disableDownload !== true}
+							{#snippet downloadJson(variant: 'default' | 'subtle')}
+								{#if resultApiPath && shouldDownloadViaClient()}
+									<Button
+										onclick={() => downloadViaClient(resultApiPath!, resultDownloadName)}
+										startIcon={{ icon: Download }}
+										{variant}
+										unifiedSize="sm"
+									>
+										Download JSON
+									</Button>
 								{:else}
-									<a download={resultDownloadName} href={resultDownloadHref}>
-										Download {filename ? '' : 'as JSON'}
-									</a>
+									<Button
+										href={resultDownloadHref}
+										download={resultDownloadName}
+										startIcon={{ icon: Download }}
+										{variant}
+										unifiedSize="sm"
+									>
+										Download JSON
+									</Button>
 								{/if}
-								{#if download_as_csv}
-									<DownloadCsv
-										getContent={() => convertJsonToCsv(result)}
-										customText="Download as CSV"
-									/>
-								{/if}
-							</div>
-
-							<div class="mt-1 mb-2">
-								<Alert
-									size="xs"
-									title="Large result detected"
-									type="warning"
-									tooltip="We recommend using persistent object storage for large result. See docs for setting up an object storage service integration using s3 or any other s3 compatible services."
-									documentationLink="https://www.windmill.dev/docs/core_concepts/persistent_storage#object-storage-for-large-data-s3-r2-minio-azure-blob"
-								/>
-							</div>
+							{/snippet}
+							{#if notSent}
+								<!-- One placeholder for any result over the limit: the elements of a `render_all`,
+									or the whole result as one row. Loading draws it as a result under the limit. -->
+								{@const parts = info?.parts ?? []}
+								{@const count = info?.renderAll ? (info.itemCount ?? 0) : 0}
+								{@const firstPage = Math.min(count, TOO_BIG_PAGE_SIZE)}
+								{@const loadSize = info?.renderAll ? tooBigPageSize(info, 0, firstPage) : size}
+								<div
+									class="mt-2 mb-2 rounded-md border border-dashed px-4 py-6 flex flex-col items-center gap-4"
+								>
+									{#snippet partRows(rows: TooBigPart[])}
+										{#each rows as part (part.path)}
+											{@const Icon = part.imageKind ? FileImage : Braces}
+											<li class="flex flex-row items-center gap-2 text-xs whitespace-nowrap">
+												<Icon size={16} class="shrink-0 text-secondary" />
+												<span class="font-medium text-emphasis"
+													>{part.imageKind ? `${part.imageKind.toUpperCase()} image` : 'JSON'}</span
+												>
+												<span class="text-secondary">{formatSize(part.length)}</span>
+											</li>
+										{/each}
+									{/snippet}
+									<ul class="flex flex-col gap-1.5">
+										{#if parts.length}
+											{@render partRows(parts.slice(0, TOO_BIG_LISTED))}
+											{#if Math.max(parts.length, count) > TOO_BIG_LISTED}
+												{@const rest = parts.slice(TOO_BIG_LISTED)}
+												{@const images = rest.filter((p) => p.imageKind).length}
+												{@const json = rest.length - images}
+												<!-- The shape lists the first 100 elements: the rest are only counted -->
+												{@const unlisted = Math.max(
+													0,
+													count - Math.max(parts.length, TOO_BIG_LISTED)
+												)}
+												<li class="text-xs text-secondary pl-6">
+													<MeltTooltip
+														placement="bottom-start"
+														class="underline decoration-dotted cursor-default"
+														customBgClass="bg-surface-secondary w-56"
+													>
+														<!-- A fixed width: a box sized to its rows leaves no room for a scrollbar that
+														takes width, which then wraps or scrolls them sideways -->
+														+{[
+															images ? `${images} ${images === 1 ? 'image' : 'images'}` : '',
+															json ? `${json} JSON` : '',
+															unlisted ? `${unlisted} more` : ''
+														]
+															.filter(Boolean)
+															.join(', ')}
+														{#snippet text()}
+															<ul class="flex flex-col gap-1.5">
+																{@render partRows(rest)}
+															</ul>
+														{/snippet}
+													</MeltTooltip>
+												</li>
+											{/if}
+										{:else}
+											{@const Icon = tooBigFilename
+												? FileText
+												: info?.itemCount !== undefined
+													? Brackets
+													: Braces}
+											<li class="flex flex-row items-center gap-2 text-xs whitespace-nowrap">
+												<Icon size={16} class="shrink-0 text-secondary" />
+												<span class="font-medium text-emphasis"
+													>{tooBigFilename ??
+														(info?.itemCount !== undefined
+															? `List of ${info.itemCount} ${info.itemCount === 1 ? 'item' : 'items'}`
+															: 'JSON')}</span
+												>
+												{#if size}
+													<span class="text-secondary">{formatSize(size)}</span>
+												{/if}
+											</li>
+										{/if}
+									</ul>
+									<div class="flex flex-row flex-wrap justify-center gap-2">
+										<Button
+											variant="default"
+											unifiedSize="sm"
+											disabled={!resultApiPath || loaded?.loading}
+											startIcon={{ icon: loaded?.loading ? Loader2 : Eye }}
+											onclick={() => {
+												if (!resultApiPath) return
+												loadTooBig(resultApiPath, info)
+											}}
+										>
+											{count > TOO_BIG_PAGE_SIZE
+												? `Load first ${TOO_BIG_PAGE_SIZE}`
+												: count > 1
+													? 'Load all'
+													: 'Load'}{loadSize ? ` (${formatSize(loadSize)})` : ''}
+										</Button>
+										{#if tooBigFilename && resultApiPath}
+											<Button
+												onclick={() => downloadTooBigFile(resultApiPath!, tooBigFilename!)}
+												disabled={downloadingTooBigFile}
+												startIcon={{ icon: Download }}
+												variant="subtle"
+												unifiedSize="sm"
+											>
+												Download
+											</Button>
+										{/if}
+										{#if !toolbarDownloads}
+											{@render downloadJson('subtle')}
+										{/if}
+									</div>
+									<span class="text-2xs text-secondary">
+										Over the 90 KB display limit
+										<Tooltip
+											small
+											documentationLink="https://www.windmill.dev/docs/core_concepts/persistent_storage#object-storage-for-large-data-s3-r2-minio-azure-blob"
+										>
+											Results over 90 KB are kept with the job but not loaded with it, so they
+											appear here only after you click Load.
+											<br /><br />
+											For large outputs such as images, files or big tables, we recommend workspace object
+											storage (S3): write the file there and return
+											<code>{'{ "s3": "path/to/key" }'}</code>. The job then stores only the path,
+											and the file is previewed right away, by type, with no Load step.
+										</Tooltip>
+									</span>
+								</div>
+							{:else}
+								<!-- Over DISPLAY_MAX_SIZE, a table, chart or document is drawn as this JSON tree
+								instead; the note says why. -->
+								<div class="text-2xs text-secondary mb-2">
+									Shown as JSON: over 50,000 characters
+									<Tooltip
+										small
+										documentationLink="https://www.windmill.dev/docs/core_concepts/persistent_storage#object-storage-for-large-data-s3-r2-minio-azure-blob"
+									>
+										Results over 50,000 characters are shown as JSON rather than as a table, chart
+										or document.
+										<br /><br />
+										For large outputs, we recommend workspace object storage (S3): write the file there
+										and return <code>{'{ "s3": "path/to/key" }'}</code>, and the file is previewed
+										by type.
+									</Tooltip>
+								</div>
+							{/if}
+							{#if !notSent && (download_as_csv || !toolbarDownloads)}
+								<div class="flex flex-row gap-2 mb-2">
+									{#if download_as_csv}
+										<Button
+											onclick={() =>
+												downloadBlob(
+													new Blob([convertJsonToCsv(result)], {
+														type: 'text/csv;charset=utf-8;'
+													}),
+													'data.csv'
+												)}
+											startIcon={{ icon: Download }}
+											variant="default"
+											unifiedSize="sm"
+										>
+											Download CSV
+										</Button>
+									{/if}
+									{#if !toolbarDownloads}
+										{@render downloadJson('subtle')}
+									{/if}
+								</div>
+							{/if}
 						{/if}
 						{#if result && result != 'WINDMILL_TOO_BIG'}
-							<ObjectViewer json={result} />
+							<ObjectViewer json={result} wideRows />
 						{/if}
 					{/if}
 				{:else if typeof result === 'string' && result.length > 0}
@@ -1527,63 +1899,64 @@
 			<div class="text-primary text-xs">No result: {toJsonStr(result)}</div>
 		{/if}
 	</div>
+{/if}
 
-	{#if !disableExpand && !noControls}
-		<Drawer bind:this={jsonViewer} bind:open={drawerOpen} size="900px">
-			<DrawerContent title="Expanded Result" on:close={jsonViewer.closeDrawer}>
-				{#snippet actions()}
-					{#if customUi?.disableDownload !== true}
-						{#if resultApiPath && shouldDownloadViaClient()}
-							<Button
-								on:click={() => downloadViaClient(resultApiPath!, resultDownloadName)}
-								startIcon={{ icon: Download }}
-								variant="subtle"
-								unifiedSize="md"
-							>
-								Download
-							</Button>
-						{:else}
-							<Button
-								download={resultDownloadName}
-								href={resultDownloadHref}
-								startIcon={{ icon: Download }}
-								variant="subtle"
-								unifiedSize="md"
-							>
-								Download
-							</Button>
-						{/if}
+<!-- Outside the result kinds above, so a `render_all` can expand too -->
+{#if !disableExpand && !noControls}
+	<Drawer bind:this={jsonViewer} bind:open={drawerOpen} size="900px">
+		<DrawerContent title="Expanded Result" on:close={jsonViewer.closeDrawer}>
+			{#snippet actions()}
+				{#if customUi?.disableDownload !== true}
+					{#if resultApiPath && shouldDownloadViaClient()}
+						<Button
+							on:click={() => downloadViaClient(resultApiPath!, resultDownloadName)}
+							startIcon={{ icon: Download }}
+							variant="subtle"
+							unifiedSize="md"
+						>
+							Download
+						</Button>
+					{:else}
+						<Button
+							download={resultDownloadName}
+							href={resultDownloadHref}
+							startIcon={{ icon: Download }}
+							variant="subtle"
+							unifiedSize="md"
+						>
+							Download
+						</Button>
 					{/if}
-					<Button
-						on:click={() => copyToClipboard(toJsonStr(result))}
-						variant="subtle"
-						unifiedSize="md"
-						startIcon={{
-							icon: ClipboardCopy
-						}}
-					>
-						Copy to clipboard
-					</Button>
-				{/snippet}
-				<DisplayResult
-					{noControls}
-					{result}
-					{resultPath}
-					{markupTrust}
-					{filename}
-					{jobId}
-					{nodeId}
-					{workspaceId}
-					{appPath}
-					{hideAsJson}
-					{forceJson}
-					disableExpand={true}
-				/>
-			</DrawerContent>
-		</Drawer>
+				{/if}
+				<Button
+					on:click={() => copyToClipboard(toJsonStr(result))}
+					variant="subtle"
+					unifiedSize="md"
+					startIcon={{
+						icon: ClipboardCopy
+					}}
+				>
+					Copy to clipboard
+				</Button>
+			{/snippet}
+			<DisplayResult
+				{noControls}
+				{result}
+				{resultPath}
+				{markupTrust}
+				{filename}
+				{jobId}
+				{nodeId}
+				{workspaceId}
+				{appPath}
+				{hideAsJson}
+				{forceJson}
+				disableExpand={true}
+			/>
+		</DrawerContent>
+	</Drawer>
 
-		<Portal name="s3filepicker">
-			<S3FilePicker bind:this={s3FileViewer} readOnlyMode={true} />
-		</Portal>
-	{/if}
+	<Portal name="s3filepicker">
+		<S3FilePicker bind:this={s3FileViewer} readOnlyMode={true} />
+	</Portal>
 {/if}
