@@ -535,17 +535,49 @@ pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
     });
 }
 
+/// Names the stored settings an environment variable overrides, once per distinct set: the
+/// settings are read again on every reload, every few seconds on an MCP server.
+fn warn_if_shadowed(stored: &Stored) {
+    static LAST: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
+    let env = &*ENV;
+    let mut shadowed = vec![];
+    if env.trusted_proxies.is_some() && stored.trusted_proxies.is_some() {
+        shadowed.push("TRUSTED_PROXIES");
+    }
+    if env.trust_cloudflare.is_some_and(|e| e != stored.trust_cloudflare) {
+        shadowed.push("TRUST_CLOUDFLARE");
+    }
+    if env.header.is_some() && stored.header.is_some() {
+        shadowed.push("CLIENT_IP_HEADER");
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != shadowed {
+        if !shadowed.is_empty() && !LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "Client IP: {} set in the environment, which overrides the value stored on the \
+                 Client IP instance settings page",
+                shadowed.join(", ")
+            );
+        }
+        *last = shadowed;
+    }
+}
+
+/// Whether trusted proxies are configured, in the environment or the settings: when not, any
+/// host on the private network can name its own client address.
+pub fn trusted_proxies_set() -> bool {
+    current().trusted_proxies_set
+}
+
 /// Rebuilds the trust from the global settings' values, as read, and swaps it in.
 pub async fn apply_stored(
     trusted_proxies: Option<&serde_json::Value>,
     trust_cloudflare: Option<&serde_json::Value>,
     client_ip_header: Option<&serde_json::Value>,
 ) {
-    let next = Arc::new(ClientIpSettings::from_env_and_stored(&Stored::from_values(
-        trusted_proxies,
-        trust_cloudflare,
-        client_ip_header,
-    )));
+    let stored = Stored::from_values(trusted_proxies, trust_cloudflare, client_ip_header);
+    warn_if_shadowed(&stored);
+    let next = Arc::new(ClientIpSettings::from_env_and_stored(&stored));
     let prev = CLIENT_IP_SETTINGS.load_full();
     if prev.configuration == next.configuration {
         return;

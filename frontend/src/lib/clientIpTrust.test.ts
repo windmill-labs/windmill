@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clientIpHeaderError, trustedProxiesErrors } from './clientIpTrust'
+import { appendTrustedProxy, clientIpHeaderError, trustedProxiesErrors } from './clientIpTrust'
 
 // The same inputs as `stored_trusted_proxies_refuse_what_is_not_a_proxy` in `client_ip.rs`:
 // the form must refuse exactly what the server refuses.
@@ -27,5 +27,14 @@ describe('trustedProxiesErrors', () => {
 	it('refuses X-Forwarded-For as the client IP header', () => {
 		expect(clientIpHeaderError('X-Forwarded-For')).toBeDefined()
 		expect(clientIpHeaderError('CF-Connecting-IP')).toBeUndefined()
+	})
+})
+
+describe('appendTrustedProxy', () => {
+	it('adds to the default private trust or narrows it, as asked', () => {
+		expect(appendTrustedProxy(undefined, '1.2.3.4', true)).toBe('private, 1.2.3.4')
+		expect(appendTrustedProxy('', '10.0.0.5', false)).toBe('10.0.0.5')
+		expect(appendTrustedProxy('none', '1.2.3.4', true)).toBe('1.2.3.4')
+		expect(appendTrustedProxy('10.0.0.0/8, caddy', 'caddy', true)).toBe('10.0.0.0/8, caddy')
 	})
 })
