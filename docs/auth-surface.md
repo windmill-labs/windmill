@@ -404,11 +404,11 @@ Symbols, not line numbers, are cited: they drift less.
   private block (`ClientIpSettings::trust_is_explicit`: `private`, `10.0.0.0/8` or wider are refused,
   and a client IP header alone does not count): every host of a trusted network names its own address. Every write
   of the list or of the trust settings, per key, bulk or the declarative sync, goes through
-  `check_settings_write`, which resolves the trust it would put in force (`client_ip::settings_with`)
-  and, for a request, refuses a result that leaves the writer's own address out under that trust,
-  unless the writer is a request the list always passes. The check and the write run under one
-  advisory lock (`serialized`): the Client IP page saves each key as its own request, and two
-  unserialized writes would each be checked against the other's old value.
+  `write_checked`: in one transaction holding an advisory lock, on one connection, it reads what is
+  stored, resolves the trust the write would put in force (`client_ip::settings_with`), refuses a
+  result that leaves the writing request's own address out under that trust (unless the list always
+  passes that request), and writes. The Client IP page saves each key as its own request, and two
+  writes checked apart would each be checked against the other's old value.
   Turning the list off is always allowed; the license is checked only when the list is written, a
   lapsed license keeps a stored list enforced, and a CE build ignores one. Always passing: requests
   with no connect info (in-process dispatch), a worker process's own API, a loopback peer or trusted

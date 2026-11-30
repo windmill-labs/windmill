@@ -34,48 +34,68 @@ pub async fn reload(db: &crate::DB) {
     }
 }
 
-/// Runs `write` (which reads the stored settings, checks them with [`check_settings_write`] and
-/// writes) under a lock every server takes for it: two concurrent writes, the Client IP page
-/// saving the trust and the list as separate requests included, would otherwise each be checked
-/// against the other's old value and together store what neither check saw.
-pub async fn serialized<T>(
-    db: &crate::DB,
-    write: impl std::future::Future<Output = crate::error::Result<T>>,
-) -> crate::error::Result<T> {
-    let mut tx = db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('instance_ip_allowlist_write'))")
-        .execute(&mut *tx)
-        .await?;
-    let out = write.await;
-    tx.commit().await?;
-    out
-}
-
 /// Whether a write to `key` can change whether the stored allowlist may stay in force.
 pub fn concerns(key: &str) -> bool {
     key == INSTANCE_IP_ALLOWLIST_SETTING || crate::client_ip::SETTING_KEYS.contains(&key)
 }
 
-/// Checks a write of the allowlist or of the client IP trust against what it leaves stored:
-/// the list that would be in force, under the trust that would be, with the writing request's
-/// address resolved under that trust (`None` for the instance config sync, which has no
-/// request). `written` maps each written key to its new value, `None` when it is cleared.
-pub async fn check_settings_write(
+/// Moves the allowlist and trust keys out of `diff`, for [`write_checked`] to write.
+pub fn take_concerned(
+    diff: &mut crate::instance_config::SettingsDiff,
+) -> HashMap<String, Option<serde_json::Value>> {
+    let mut taken = HashMap::new();
+    diff.upserts.retain(|k, v| {
+        let c = concerns(k);
+        if c {
+            taken.insert(k.clone(), Some(v.clone()));
+        }
+        !c
+    });
+    diff.deletes.retain(|k| {
+        let c = concerns(k);
+        if c {
+            taken.insert(k.clone(), None);
+        }
+        !c
+    });
+    taken
+}
+
+/// The only writer of the allowlist and the client IP trust. In one transaction holding a lock
+/// every server takes for it, reads what is stored, checks what the write would leave in force
+/// (the list, under the trust it would put in force, with `request` resolved under that trust;
+/// `None` for the declarative sync, which has no request), and writes. Two writes checked apart,
+/// such as the Client IP page saving the trust and the list as separate requests, would each be
+/// checked against the other's old value and together store what neither check saw. One
+/// connection only: the write holds no second one while it waits for the pool.
+/// `written` maps each written key to its new value, `None` when it is cleared.
+pub async fn write_checked(
     db: &crate::DB,
-    written: &HashMap<&str, Option<serde_json::Value>>,
+    written: &HashMap<String, Option<serde_json::Value>>,
     request: Option<&crate::client_ip::RequestPeer>,
 ) -> crate::error::Result<()> {
-    if !written.keys().any(|k| concerns(k)) {
+    if written.is_empty() {
         return Ok(());
     }
-    let mut values = HashMap::new();
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('instance_ip_allowlist_write'))")
+        .execute(&mut *tx)
+        .await?;
+    let mut values: HashMap<&str, Option<serde_json::Value>> = HashMap::new();
     for key in [INSTANCE_IP_ALLOWLIST_SETTING]
         .into_iter()
         .chain(crate::client_ip::SETTING_KEYS.iter().copied())
     {
         let value = match written.get(key) {
             Some(v) => v.clone(),
-            None => crate::global_settings::load_value_from_global_settings(db, key).await?,
+            None => {
+                sqlx::query_scalar::<_, serde_json::Value>(
+                    "SELECT value FROM global_settings WHERE name = $1",
+                )
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
         };
         values.insert(key, value.filter(|v| !v.is_null()));
     }
@@ -93,7 +113,32 @@ pub async fn check_settings_write(
         written.contains_key(INSTANCE_IP_ALLOWLIST_SETTING),
     )
     .await
-    .map_err(|e| crate::error::Error::BadRequest(format!("{INSTANCE_IP_ALLOWLIST_SETTING}: {e}")))
+    .map_err(|e| {
+        crate::error::Error::BadRequest(format!("{INSTANCE_IP_ALLOWLIST_SETTING}: {e}"))
+    })?;
+    for (key, value) in written {
+        match value {
+            Some(v) => {
+                sqlx::query(
+                    "INSERT INTO global_settings (name, value) VALUES ($1, $2) \
+                     ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                )
+                .bind(key)
+                .bind(v)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM global_settings WHERE name = $1")
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tracing::info!("Wrote global setting {key}");
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(all(feature = "private", feature = "enterprise"))]
