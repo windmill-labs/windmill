@@ -8766,8 +8766,8 @@ Each shape is an object with that one key (plus \`filename\` for a file, and an 
 ## Large results
 
 A result stored above about 90 KB is not sent with the run: the run page and the editors offer it
-as a JSON download, with a Load button that draws it on request. A \`render_all\` lists its elements
-with their type and size, and loads them ten at a time. To have a large result previewed without a
+as a JSON download, with a Load button that draws it on request. A \`render_all\` lists up to 100 of
+its elements with their type and size, counts the rest, and loads them ten at a time. To have a large result previewed without a
 click, write the content to the workspace storage and return \`{ "s3": "path/to/key" }\`, which is
 previewed by type; for a generated image, also keep it small (a JPEG, or fewer pixels) when it only
 needs to be looked at.
