@@ -64,6 +64,7 @@ mod data;
 mod deploy;
 mod flows;
 mod guidance;
+mod images;
 #[cfg(feature = "mcp")]
 mod instructions;
 mod items;
@@ -255,10 +256,10 @@ pub(crate) fn session_tools(access: SessionAccess) -> impl Iterator<Item = ToolI
 pub(super) type ToolResult = Result<String, String>;
 
 /// An image the model reads beside a tool's text: an MCP `image` content block.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(crate) struct ToolImage {
     /// Standard base64.
     pub data: String,
-    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub mime_type: &'static str,
 }
 
