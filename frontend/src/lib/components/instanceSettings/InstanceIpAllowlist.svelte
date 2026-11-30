@@ -59,7 +59,7 @@
 	)
 	let status = $derived(diagnostics.current)
 	let ownIp = $derived(status?.enforced_client_ip ?? undefined)
-	let trustExplicit = $derived(status?.trust_is_explicit ?? true)
+	let trustExplicit = $derived(status ? !status.private_ranges_trusted : true)
 	let disabled = $derived(!licensed)
 
 	function lines(s: string): string[] {

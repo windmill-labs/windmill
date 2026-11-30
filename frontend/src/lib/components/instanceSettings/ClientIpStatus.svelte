@@ -59,7 +59,9 @@
 		if (!ip || trustedProxiesFromEnv || trustedProxiesErrors(ip).length > 0) return undefined
 		return ip
 	}
-	function trustAction(ip: string | undefined) {
+	/** `keepDefault`: add the proxy to the private ranges trusted by default, rather than narrow
+	 * the trust to it alone, which is what the warning about that default asks for. */
+	function trustAction(ip: string | undefined, keepDefault: boolean) {
 		const t = trustable(ip)
 		if (!t) return []
 		return [
@@ -67,7 +69,7 @@
 				label: `Trust ${t}`,
 				variant: 'default' as const,
 				onClick: () => {
-					$values.trusted_proxies = appendTrustedProxy($values.trusted_proxies, t)
+					$values.trusted_proxies = appendTrustedProxy($values.trusted_proxies, t, keepDefault)
 				}
 			}
 		]
@@ -85,13 +87,20 @@
 	}
 </script>
 
-{#snippet fromEnv(variable: string, value: string)}
+{#snippet fromEnv(variable: string, value: string, stored: unknown)}
 	<div class="text-xs text-primary">
-		<code>{value}</code>
+		{#if value}<code>{value}</code>{:else}<span class="text-secondary">empty</span>{/if}
 		<div class="text-2xs text-secondary mt-1">
 			Set by the <code>{variable}</code> environment variable of the server{#if variable === 'TRUSTED_PROXIES'}{' '}(Helm:
 				<code>windmill.trustedProxies</code>){/if}, which takes precedence. Unset it to edit it
 			here.
+			{#if stored !== undefined && stored !== null && stored !== ''}
+				A value is also saved here (<code>{typeof stored === 'boolean'
+						? stored
+							? 'on'
+							: 'off'
+						: String(stored)}</code>); it applies once the variable is unset.
+			{/if}
 		</div>
 	</div>
 {/snippet}
@@ -111,7 +120,7 @@
 			<Alert
 				type="warning"
 				title="Your own request came through a proxy Windmill does not trust"
-				actions={trustAction(status.peer ?? undefined)}
+				actions={trustAction(status.peer ?? undefined, true)}
 			>
 				It arrived from <code>{status.peer}</code> with the forwarding header
 				<code>{status.forwarding_header}</code>, so Windmill records <code>{status.peer}</code> as the
@@ -120,14 +129,16 @@
 			</Alert>
 		{/if}
 
-		{#if !status.trusted_proxies_set}
+		{#if status.private_ranges_trusted}
 			<Alert
 				type="warning"
 				title="Any host on your private network is trusted as a proxy"
-				actions={trustAction(ownProxy)}
+				actions={trustAction(ownProxy, false)}
 			>
-				No trusted proxies are configured, so Windmill believes the forwarding headers of every
-				private address, which is where your ingress or load balancer reaches it from. A host on
+				{status.trusted_proxies_set
+					? 'The trusted proxies include a whole private range'
+					: 'No trusted proxies are configured'}, so Windmill believes the forwarding headers of every
+				address in it, which is where your ingress or load balancer reaches it from. A host on
 				that network, a Windmill job included, can therefore name its own client address in audit
 				logs, for the login rate limit{#if $enterpriseLicense}{' '}and for token IP allowlists: a
 					leaked token stays restricted for an outsider, not for someone who can run a job{/if}.
@@ -187,7 +198,11 @@
 					Trust Cloudflare.
 				</div>
 				{#if trustedProxiesFromEnv}
-					{@render fromEnv('TRUSTED_PROXIES', configuration.trusted_proxies.value ?? '')}
+					{@render fromEnv(
+						'TRUSTED_PROXIES',
+						configuration.trusted_proxies.value ?? '',
+						$values.trusted_proxies
+					)}
 				{:else}
 					<TextInput
 						inputProps={{
@@ -213,7 +228,11 @@
 					customer's Worker sends from those ranges with headers of its choosing.
 				</div>
 				{#if configuration.trust_cloudflare.from_env}
-					{@render fromEnv('TRUST_CLOUDFLARE', String(configuration.trust_cloudflare.value))}
+					{@render fromEnv(
+						'TRUST_CLOUDFLARE',
+						String(configuration.trust_cloudflare.value),
+						$values.trust_cloudflare
+					)}
 				{:else}
 					<Toggle
 						bind:checked={$values.trust_cloudflare}
@@ -234,7 +253,11 @@
 					the edge sets it on every request, or clients can name their own address.
 				</div>
 				{#if configuration.client_ip_header.from_env}
-					{@render fromEnv('CLIENT_IP_HEADER', configuration.client_ip_header.value ?? '')}
+					{@render fromEnv(
+						'CLIENT_IP_HEADER',
+						configuration.client_ip_header.value ?? '',
+						$values.client_ip_header
+					)}
 				{:else}
 					<TextInput
 						inputProps={{ type: 'text', id: 'client_ip_header', placeholder: 'X-Forwarded-For' }}

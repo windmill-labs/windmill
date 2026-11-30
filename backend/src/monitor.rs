@@ -319,19 +319,7 @@ pub async fn initial_load(
         );
         // Every mode: a worker's API is served too, and the trust must be in place before the
         // server accepts requests.
-        pass.settings(
-            windmill_common::client_ip::SETTING_KEYS,
-            false,
-            |v| async move {
-                let get = |k| v.get(k).and_then(|v| v.as_ref());
-                windmill_common::client_ip::apply_stored(
-                    get(windmill_common::client_ip::TRUSTED_PROXIES_SETTING),
-                    get(windmill_common::client_ip::TRUST_CLOUDFLARE_SETTING),
-                    get(windmill_common::client_ip::CLIENT_IP_HEADER_SETTING),
-                )
-                .await
-            },
-        );
+        pass.action(windmill_common::client_ip::reload(db));
         pass.setting(
             windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
             false,

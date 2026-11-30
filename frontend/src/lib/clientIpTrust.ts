@@ -94,7 +94,8 @@ function network(n: Net): bigint {
 	return (n.addr >> host) << host
 }
 
-function contains(n: Net, other: Net): boolean {
+/** Whether `n` contains `other`'s network address: either containing the other is an overlap. */
+function containsAddr(n: Net, other: Net): boolean {
 	if (n.v6 !== other.v6) return false
 	const host = BigInt((n.v6 ? 128 : 32) - n.prefix)
 	return network(n) >> host === network(other) >> host
@@ -115,7 +116,9 @@ function isHostname(s: string): boolean {
 }
 
 /** Why each entry of a `trusted_proxies` value is refused, empty when it can be saved. */
-export function trustedProxiesErrors(value: string | undefined): string[] {
+export function trustedProxiesErrors(value: unknown): string[] {
+	if (value === undefined || value === null) return []
+	if (typeof value !== 'string') return ['must be text: a comma-separated list']
 	if (!value || value.trim().toLowerCase() === 'none') return []
 	const errors: string[] = []
 	for (const s of value
@@ -129,7 +132,7 @@ export function trustedProxiesErrors(value: string | undefined): string[] {
 				errors.push(`${s} trusts every address, so any client could name its own`)
 				continue
 			}
-			const cf = CLOUDFLARE_NETS.find(([, c]) => contains(c, net) || contains(net, c))
+			const cf = CLOUDFLARE_NETS.find(([, c]) => containsAddr(c, net) || containsAddr(net, c))
 			if (cf) {
 				errors.push(`${s} overlaps Cloudflare's range ${cf[0]}: turn on Trust Cloudflare instead`)
 			}
@@ -143,8 +146,10 @@ export function trustedProxiesErrors(value: string | undefined): string[] {
 }
 
 /** Why a `client_ip_header` value is refused, if it is. */
-export function clientIpHeaderError(value: string | undefined): string | undefined {
-	const v = value?.trim()
+export function clientIpHeaderError(value: unknown): string | undefined {
+	if (value === undefined || value === null) return undefined
+	if (typeof value !== 'string') return 'must be text: a header name'
+	const v = value.trim()
 	if (!v) return undefined
 	if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(v)) return `${v} is not a header name`
 	if (v.toLowerCase() === 'x-forwarded-for') {
@@ -153,12 +158,32 @@ export function clientIpHeaderError(value: string | undefined): string | undefin
 	return undefined
 }
 
-/** `list` with `entry` appended, unless it already names it. */
-export function appendTrustedProxy(list: string | undefined, entry: string): string {
-	const entries = (list ?? '')
+const PRIVATE_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7'].map(
+	(n) => parseNet(n)!
+)
+
+/** Whether a trusted proxies entry trusts a whole private range, as the server's
+ * `private_ranges_trusted` counts it. */
+function coversPrivateRange(entry: string): boolean {
+	if (entry.toLowerCase() === 'private') return true
+	const net = parseNet(entry)
+	return net !== undefined && PRIVATE_NETS.some((p) => net.prefix <= p.prefix && containsAddr(net, p))
+}
+
+/** `list` with `entry` appended, unless it already names it. An empty list stands for the
+ * default, `private`. `keepDefault` keeps that trust; otherwise the result is narrowed to the
+ * listed proxies, dropping every entry that trusts a whole private range. */
+export function appendTrustedProxy(
+	list: string | undefined,
+	entry: string,
+	keepDefault: boolean
+): string {
+	const base = list?.trim() ? list : keepDefault ? 'private' : ''
+	const entries = base
 		.split(',')
 		.map((s) => s.trim())
 		.filter((s) => s && s.toLowerCase() !== 'none')
+		.filter((s) => keepDefault || !coversPrivateRange(s))
 	if (!entries.includes(entry)) entries.push(entry)
 	return entries.join(', ')
 }

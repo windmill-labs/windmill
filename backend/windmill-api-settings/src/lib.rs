@@ -153,6 +153,7 @@ pub fn global_service() -> Router {
         .route("/local", get(get_local_settings))
         .route("/envs", get(get_local_settings))
         .route("/client_ip_diagnostics", get(client_ip_diagnostics))
+        .route("/client_ip_trust", get(client_ip_trust))
         .route(
             "/global/{key}",
             post(set_global_setting).get(get_global_setting),
@@ -818,6 +819,15 @@ async fn client_ip_diagnostics(
         &parts.extensions,
         &parts.headers,
     )))
+}
+
+/// Whether a whole private range is trusted as proxies, for whoever is restricting a token to IP
+/// addresses: a host on that network can then claim an allowed one. Any signed-in user, not
+/// anonymous callers, who would learn whether forwarding headers from inside are believed.
+async fn client_ip_trust(_authed: ApiAuthed) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "private_ranges_trusted": windmill_common::client_ip::private_ranges_trusted()
+    }))
 }
 
 #[derive(serde::Deserialize)]

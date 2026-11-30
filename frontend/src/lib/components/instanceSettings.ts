@@ -965,7 +965,7 @@ export const settings: Record<string, Setting[]> = {
 			key: 'trusted_proxies',
 			fieldType: 'client_ip',
 			storage: 'setting',
-			isValid: (v: unknown) => typeof v !== 'string' || trustedProxiesErrors(v).length === 0
+			isValid: (v: unknown) => trustedProxiesErrors(v).length === 0
 		},
 		{
 			label: 'Trust Cloudflare',
@@ -978,7 +978,7 @@ export const settings: Record<string, Setting[]> = {
 			key: 'client_ip_header',
 			fieldType: 'client_ip',
 			storage: 'setting',
-			isValid: (v: unknown) => typeof v !== 'string' || clientIpHeaderError(v) === undefined
+			isValid: (v: unknown) => clientIpHeaderError(v) === undefined
 		},
 		{
 			label: 'IP allowlist',
