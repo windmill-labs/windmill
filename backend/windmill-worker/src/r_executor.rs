@@ -313,6 +313,9 @@ suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
     let mut lock_file = File::open(&lock_path).await?;
     let mut lock = String::new();
     lock_file.read_to_string(&mut lock).await?;
+    if custom_repo.is_some() {
+        lock = strip_repo_credentials(lock);
+    }
 
     // Cache the lockfile
     if let Some(db) = conn.as_sql() {
@@ -336,6 +339,41 @@ suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
     )
     .await;
     Ok(lock)
+}
+
+/// `renv::snapshot` records the `repos` option in the lockfile, which is stored as the
+/// script's lock and readable by anyone who can see the script: credentials in the mirror
+/// URL must not reach it. `install` takes the credentialed URL from the setting instead.
+fn strip_repo_credentials(lock: String) -> String {
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&lock) else {
+        return lock;
+    };
+    let mut changed = false;
+    if let Some(repos) = json
+        .get_mut("R")
+        .and_then(|r| r.get_mut("Repositories"))
+        .and_then(|r| r.as_array_mut())
+    {
+        for repo in repos {
+            let Some(url) = repo.get("URL").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            let Ok(mut parsed) = url::Url::parse(url) else {
+                continue;
+            };
+            if parsed.username().is_empty() && parsed.password().is_none() {
+                continue;
+            }
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            repo["URL"] = serde_json::Value::String(parsed.to_string());
+            changed = true;
+        }
+    }
+    if !changed {
+        return lock;
+    }
+    serde_json::to_string_pretty(&json).unwrap_or(lock)
 }
 
 struct RenvPackage {
