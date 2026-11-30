@@ -30,6 +30,10 @@ pub struct AuditLog {
     pub client_ip: Option<String>,
     #[sqlx(default)]
     pub user_agent: Option<String>,
+    #[sqlx(default)]
+    pub peer_ip: Option<String>,
+    #[sqlx(default)]
+    pub forwarded_for: Option<String>,
 }
 
 #[derive(Deserialize)]

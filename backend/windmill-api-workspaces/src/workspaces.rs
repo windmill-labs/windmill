@@ -3377,28 +3377,33 @@ pub(crate) async fn resolve_pg_source_checked_with_kind(
         managed_kind = kind;
         connection
     } else if let Some(path) = source.strip_prefix("$res:") {
-        let db_with_authed = windmill_common::db::DbWithOptAuthed::from_authed(
-            authed,
-            db.clone(),
-            Some(user_db.clone()),
-        );
-        let value = windmill_store::resources::get_resource_value_interpolated_internal(
-            &db_with_authed,
-            w_id,
-            path,
-            None,
-            None,
-            false,
-        )
-        .await?;
+        check_scopes(authed, || format!("resources:read:{}", path))?;
+        if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+            windmill_store::resources::custom_instance_db_value(authed, db, dbname).await?
+        } else {
+            let db_with_authed = windmill_common::db::DbWithOptAuthed::from_authed(
+                authed,
+                db.clone(),
+                Some(user_db.clone()),
+            );
+            let value = windmill_store::resources::get_resource_value_interpolated_internal(
+                &db_with_authed,
+                w_id,
+                path,
+                None,
+                None,
+                false,
+            )
+            .await?;
 
-        match value {
-            Some(v) => v,
-            None => {
-                return Err(Error::NotAuthorized(format!(
-                    "Resource '{}' not found or you do not have access to it",
-                    path
-                )));
+            match value {
+                Some(v) => v,
+                None => {
+                    return Err(Error::NotAuthorized(format!(
+                        "Resource '{}' not found or you do not have access to it",
+                        path
+                    )));
+                }
             }
         }
     } else {
@@ -3464,7 +3469,7 @@ pub(crate) struct DumpFile {
 }
 
 impl DumpFile {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let dir = std::path::Path::new("/tmp/windmill");
         std::fs::create_dir_all(dir)
             .map_err(|e| Error::internal_err(format!("Failed to create /tmp/windmill: {}", e)))?;
@@ -3509,6 +3514,11 @@ impl Drop for DumpFile {
 pub(crate) struct PgDumpOptions<'a> {
     pub(crate) schema_only: bool,
     pub(crate) exclude_tables: &'a [&'a str],
+    /// A `--filter` file of what else to leave out (pg_dump 17+).
+    pub(crate) filter: Option<&'a std::path::Path>,
+    /// Write an archive for `pg_restore` rather than a `psql` script. `no_owner` and `no_acl` then
+    /// apply when restoring it ([`pg_restore_script`]).
+    pub(crate) archive: bool,
     /// Leave out `ALTER ... OWNER TO`.
     pub(crate) no_owner: bool,
     /// Leave out `GRANT`, `REVOKE` and `ALTER DEFAULT PRIVILEGES`.
@@ -3542,7 +3552,16 @@ fn pg_dump_command(
     let user = pg_db.login_name();
 
     let mut cmd = tokio::process::Command::new("pg_dump");
-    cmd.arg("--format=plain").arg("--file").arg(dump_path);
+    cmd.arg(if opts.archive {
+        "--format=custom"
+    } else {
+        "--format=plain"
+    })
+    .arg("--file")
+    .arg(dump_path);
+    if let Some(filter) = opts.filter {
+        cmd.arg("--filter").arg(filter);
+    }
     if opts.schema_only {
         cmd.arg("--schema-only");
     }
@@ -3576,12 +3595,37 @@ fn pg_dump_command(
     Ok((cmd, root_cert))
 }
 
+/// `--filter` is pg_dump 17's: an older client would refuse it as an unknown option.
+async fn ensure_pg_dump_filters() -> Result<()> {
+    let output = tokio::process::Command::new("pg_dump")
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to execute pg_dump: {}", e)))?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let major = version.split_whitespace().find_map(|word| {
+        let digits: String = word.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    match major {
+        Some(major) if major >= 17 => Ok(()),
+        _ => Err(Error::BadRequest(format!(
+            "Copying a database that uses extensions needs pg_dump 17 or later on the Windmill \
+             server, which has {}",
+            version.trim()
+        ))),
+    }
+}
+
 /// Run pg_dump against a PgDatabase, writing output to a temp file on disk.
 /// Returns a DumpFile handle; the file is deleted when the handle is dropped.
 pub(crate) async fn pg_dump_database(
     pg_db: &PgDatabase,
     opts: PgDumpOptions<'_>,
 ) -> Result<DumpFile> {
+    if opts.filter.is_some() {
+        ensure_pg_dump_filters().await?;
+    }
     let dump_file = DumpFile::new()?;
 
     let (mut cmd, _root_cert) = pg_dump_command(pg_db, opts, &dump_file.path)?;
@@ -3597,6 +3641,61 @@ pub(crate) async fn pg_dump_database(
     }
 
     Ok(dump_file)
+}
+
+/// What a [`PgDumpOptions::archive`] dump holds, one entry a line as `pg_restore --list` prints
+/// it: `<id>; <catalog oid> <object oid> <type> <schema> <name> <owner>`, `;` starting a comment.
+pub(crate) async fn pg_restore_list(archive: &DumpFile) -> Result<String> {
+    let output = tokio::process::Command::new("pg_restore")
+        .arg("--list")
+        .arg(&archive.path)
+        .output()
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to execute pg_restore: {}", e)))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::internal_err(format!(
+            "pg_restore failed: {}",
+            stderr
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| Error::internal_err(format!("pg_restore listed a non-UTF-8 entry: {e}")))
+}
+
+/// A [`PgDumpOptions::archive`] dump as a script [`pg_import_dump`] replays, restricted to the
+/// entries `list` keeps ([`pg_restore_list`]'s format) when given.
+pub(crate) async fn pg_restore_script(
+    archive: &DumpFile,
+    list: Option<&std::path::Path>,
+    no_owner: bool,
+    no_acl: bool,
+) -> Result<DumpFile> {
+    let script = DumpFile::new()?;
+    let mut cmd = tokio::process::Command::new("pg_restore");
+    cmd.arg("--file").arg(&script.path);
+    if let Some(list) = list {
+        cmd.arg("--use-list").arg(list);
+    }
+    if no_owner {
+        cmd.arg("--no-owner");
+    }
+    if no_acl {
+        cmd.arg("--no-privileges");
+    }
+    let output = cmd
+        .arg(&archive.path)
+        .output()
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to execute pg_restore: {}", e)))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::internal_err(format!(
+            "pg_restore failed: {}",
+            stderr
+        )));
+    }
+    Ok(script)
 }
 
 /// Whether `line` still belongs to the preamble pg_dump emits before the first
@@ -4116,6 +4215,7 @@ async fn create_pg_database(
                 &req.target_dbname,
                 "datatable",
                 Some(&w_id),
+                &[],
             )
             .await?;
         } else {
@@ -4124,6 +4224,7 @@ async fn create_pg_database(
                 &req.target_dbname,
                 "datatable",
                 Some(&w_id),
+                &[],
             )
             .await?;
         }
@@ -4356,16 +4457,17 @@ async fn import_pg_database(
     } else {
         None
     };
-    let dump_file = pg_dump_database(
-        &source_pg,
-        PgDumpOptions { schema_only, no_owner: true, no_acl, ..Default::default() },
-    )
-    .await?;
+    let extensions =
+        crate::datatable_extensions::read_extension_plan(&db, &source_pg, schema_only).await?;
+    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
     };
-    pg_import_dump(&target_pg, &dump_file).await?;
+    // The target's role creates any extension it lacks. A cluster administrator creates them only
+    // with a database, before anyone may write to it, and this target was created by an earlier
+    // request.
+    extensions.restore(&db, &dump, &target_pg).await?;
     if let Some(applied) = applied {
         crate::datatable_migrations::write_applied_migrations(&db, &target_pg, &applied).await?;
     }
@@ -10201,6 +10303,8 @@ async fn create_workspace_fork(
     // re-using a taken (possibly archived) fork id reports the actual
     // conflict instead of a misleading "maximum number of workspaces" error.
     check_fork_w_id_conflict(&db, &nw.id).await?;
+    // Before the leftover cleanups below, which act on the parent's storages and catalogs.
+    enforce_fork_allowed(&db, &authed, &parent_workspace_id).await?;
     purge_stale_fork_diff_state(&db, &nw.id).await?;
     // A previously deleted fork with this id may have left ducklake namespaces behind if its
     // physical cleanup failed after the delete committed (registry rows are the durable
@@ -10224,11 +10328,16 @@ async fn create_workspace_fork(
         .map(|i| i.msg.as_str())
         .collect();
     if !blocking.is_empty() {
-        return Err(Error::BadRequest(format!(
-            "a previously deleted workspace with id '{}' left ducklake namespaces that could \
-             not be cleaned up: {}; retry once the catalog is reachable again",
+        tracing::error!(
+            "creating fork {}: leftover ducklake cleanup failed: {}",
             nw.id,
             blocking.join("; ")
+        );
+        return Err(Error::BadRequest(format!(
+            "a previously deleted workspace with id '{}' left ducklake namespaces that could \
+             not be cleaned up (details in the server logs); retry once the catalog is \
+             reachable again",
+            nw.id
         )));
     }
     for i in &leftover_issues {
@@ -10250,18 +10359,22 @@ async fn create_workspace_fork(
         crate::workspaces_extra::purge_fork_storages_unless_live(&db, &nw.id, leftover_storages)
             .await?;
     if !storage_issues.is_empty() {
-        return Err(Error::BadRequest(format!(
-            "a previously deleted workspace with id '{}' left objects in its fork prefix that \
-             could not be deleted: {}; retry once the storage is reachable again",
+        tracing::error!(
+            "creating fork {}: leftover storage purge failed: {}",
             nw.id,
             storage_issues.join("; ")
+        );
+        return Err(Error::BadRequest(format!(
+            "a previously deleted workspace with id '{}' left objects in its fork prefix that \
+             could not be deleted (details in the server logs); retry once the storage is \
+             reachable again",
+            nw.id
         )));
     }
 
     #[cfg(not(feature = "enterprise"))]
     _check_nb_of_workspaces(&db).await?;
 
-    enforce_fork_allowed(&db, &authed, &parent_workspace_id).await?;
     enforce_isolated_forks(&db, &authed, &parent_workspace_id, &nw).await?;
 
     if nw.is_dev_workspace {

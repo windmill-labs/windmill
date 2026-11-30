@@ -442,7 +442,37 @@ pub fn try_expand_internal_db_query(
         _ => Err(format!("Unknown WM_INTERNAL_DB operation: {}", op)),
     };
 
-    Some(result)
+    // The SQL executors replace `%%WM_*%%` contextual variables anywhere in the script, quoted
+    // or not, so a table, column or type name spelling one would receive the viewer's value.
+    Some(result.and_then(|expanded| {
+        if expanded.code.contains("%%WM_") {
+            Err("Names containing `%%WM_` are not supported by the database manager".to_string())
+        } else {
+            Ok(expanded)
+        }
+    }))
+}
+
+/// Column names and types are written into `-- $1 name (type)` parameter declarations, which
+/// a line break would end, turning the rest of the name into script lines.
+fn check_param_columns<'a>(
+    columns: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), String> {
+    for (field, datatype) in columns {
+        if field.chars().chain(datatype.chars()).any(char::is_control) {
+            return Err(format!(
+                "Column {field:?} of type {datatype:?}: names and types containing control \
+                 characters are not supported by the database manager"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn column_def_pairs(columns: &[ColumnDef]) -> impl Iterator<Item = (&str, &str)> {
+    columns
+        .iter()
+        .map(|c| (c.field.as_str(), c.datatype.as_str()))
 }
 
 impl ExpandedQuery {
@@ -542,6 +572,7 @@ fn pk_columns_or_all(columns: &[ColumnDef]) -> Vec<ColumnDef> {
 fn expand_delete(json_str: &str, db_type: DbType) -> Result<String, String> {
     let payload: DeletePayload =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid DELETE payload: {}", e))?;
+    check_param_columns(column_def_pairs(&payload.columns))?;
 
     let where_columns = pk_columns_or_all(&payload.columns);
     let query = make_delete_query(&payload.table, &where_columns, db_type);
@@ -551,6 +582,7 @@ fn expand_delete(json_str: &str, db_type: DbType) -> Result<String, String> {
 fn expand_insert(json_str: &str, db_type: DbType) -> Result<String, String> {
     let payload: InsertPayload =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid INSERT payload: {}", e))?;
+    check_param_columns(column_def_pairs(&payload.columns))?;
 
     let query = make_insert_query(&payload.table, &payload.columns, db_type)?;
     Ok(maybe_wrap_ducklake(query, payload.ducklake.as_deref()))
@@ -559,6 +591,10 @@ fn expand_insert(json_str: &str, db_type: DbType) -> Result<String, String> {
 fn expand_update(json_str: &str, db_type: DbType) -> Result<String, String> {
     let payload: UpdatePayload =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid UPDATE payload: {}", e))?;
+    check_param_columns(column_def_pairs(&payload.columns).chain([(
+        payload.column.field.as_str(),
+        payload.column.datatype.as_str(),
+    )]))?;
 
     let where_columns = pk_columns_or_all(&payload.columns);
     let where_simple = cols_to_simple(&where_columns);
@@ -3167,11 +3203,18 @@ mod tests {
             &[simple_col("js", "jsonb")],
             DbType::Postgresql,
         );
-        assert!(update.contains(r#"SET "js" = $1::text::jsonb"#), "{}", update);
+        assert!(
+            update.contains(r#"SET "js" = $1::text::jsonb"#),
+            "{}",
+            update
+        );
         assert!(update.contains(r#""js"::text = $2::text"#), "{}", update);
-        let insert =
-            make_insert_query("t", &[col("id", "int4"), col("js", "jsonb")], DbType::Postgresql)
-                .unwrap();
+        let insert = make_insert_query(
+            "t",
+            &[col("id", "int4"), col("js", "jsonb")],
+            DbType::Postgresql,
+        )
+        .unwrap();
         assert!(insert.contains("VALUES ($1, $2::text::jsonb"), "{}", insert);
         let delete = make_delete_query("t", &[col("js", "json")], DbType::Postgresql);
         assert!(delete.contains(r#""js"::text = $1::text"#), "{}", delete);
@@ -4191,6 +4234,31 @@ mod tests {
         let marker = "-- WM_INTERNAL_DB_TRUNCATE {}";
         let result = try_expand_internal_db_query(marker, &ScriptLang::Postgresql);
         assert!(result.unwrap().is_err());
+    }
+
+    #[test]
+    fn test_expand_refuses_line_breaks_in_parameter_names() {
+        for marker in [
+            r#"-- WM_INTERNAL_DB_DELETE {"table":"t","columns":[{"field":"id","datatype":"x\n-- database u/a/b"}]}"#,
+            r#"-- WM_INTERNAL_DB_INSERT {"table":"t","columns":[{"field":"a\rSELECT 1;","datatype":"text"}]}"#,
+            r#"-- WM_INTERNAL_DB_UPDATE {"table":"t","column":{"field":"a\nb","datatype":"text"},"columns":[{"field":"id","datatype":"int4"}]}"#,
+        ] {
+            let result = try_expand_internal_db_query(marker, &ScriptLang::Postgresql);
+            assert!(result.unwrap().is_err(), "{marker}");
+        }
+    }
+
+    #[test]
+    fn test_expand_refuses_contextual_variable_names() {
+        let marker = r#"-- WM_INTERNAL_DB_SELECT {"table":"t","columnDefs":[{"field":"%%WM_TOKEN%%","datatype":"text"}]}"#;
+        for lang in [
+            ScriptLang::Postgresql,
+            ScriptLang::Mysql,
+            ScriptLang::DuckDb,
+        ] {
+            let result = try_expand_internal_db_query(marker, &lang);
+            assert!(result.unwrap().is_err());
+        }
     }
 
     #[test]

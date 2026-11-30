@@ -164,10 +164,15 @@
 	}
 
 	let eGui: HTMLDivElement | undefined = $state()
+	// A remount (a new separator) builds a new grid in the same element: the previous one is
+	// destroyed, or it stays on top showing the old columns.
+	let gridApi: GridApi | undefined
+	let mounts = 0
 
 	let error: string | undefined = $state(undefined)
 	async function mountGrid() {
 		if (eGui) {
+			const mount = ++mounts
 			try {
 				const csv = s3resource.endsWith('.csv')
 
@@ -175,8 +180,11 @@
 					limit: 0,
 					csvSeparator: csv ? csvSeparatorChar : undefined
 				})) as any
+				// The separator changed again while this one loaded: the later mount owns the grid.
+				if (mount !== mounts) return
 
-				createGrid(
+				gridApi?.destroy()
+				gridApi = createGrid(
 					eGui,
 					{
 						rowModelType: 'infinite',
@@ -213,6 +221,7 @@
 				)
 				error = undefined
 			} catch (e) {
+				if (mount !== mounts) return
 				error = e.body
 				console.error(e)
 			}
@@ -244,7 +253,7 @@
 					<select class="h-8" bind:value={csvSeparatorChar} onchange={(e) => mountGrid()}>
 						<option value=",">,</option>
 						<option value=";">;</option>
-						<option value="\t">\t</option>
+						<option value={'\t'}>\t</option>
 						<option value="|">|</option>
 					</select>
 				</div>

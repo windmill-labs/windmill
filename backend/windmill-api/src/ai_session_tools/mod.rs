@@ -429,7 +429,7 @@ impl Ctx<'_> {
             .get_or_try_init(|| mint_caller_jwt(self.w_id, self.auth, scopes))
             .await
             .map_err(|e| e.to_string())?;
-        let mut request = crate::HTTP_CLIENT
+        let mut request = CALLER_HTTP_CLIENT
             .request(method, url)
             .header("Authorization", format!("Bearer {token}"))
             .timeout(timeout);
@@ -698,6 +698,23 @@ pub(super) fn matches_glob(subject: &str, glob: &str) -> bool {
     }
     pattern.push('$');
     regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(subject))
+}
+
+lazy_static::lazy_static! {
+    /// For requests that carry a caller JWT minted for one route: a response can be
+    /// shaped by a job (`wm_status_code`/`wm_headers`), and following its `Location`
+    /// would resend that JWT to a route the scopes were never computed for.
+    pub(crate) static ref CALLER_HTTP_CLIENT: reqwest::Client =
+        windmill_common::utils::configure_client(
+            reqwest::ClientBuilder::new()
+                .user_agent("windmill/beta")
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .danger_accept_invalid_certs(std::env::var("ACCEPT_INVALID_CERTS").is_ok()),
+        )
+        .build()
+        .unwrap();
 }
 
 /// A JWT that acts as `api_authed`, carrying `scopes`; `None` is the caller's full rights.

@@ -15,8 +15,10 @@
 	const MIN_COL_WIDTH = 60
 	const DEFAULT_COL_WIDTH = 150
 	const MAX_AUTO_COL_WIDTH = 400
-	// Header padding plus its sort and key icons.
-	const HEADER_CHROME = 48
+	// Header padding, its key and sort icons with their gaps, and the cell's right border.
+	const HEADER_CHROME = 49
+	// A pinned header's pin icon with its gap, and the thicker border at the pinned block's edge.
+	const PIN_CHROME = 17
 	const CELL_PADDING = 18
 	// A double click starts with a click: following a foreign key waits this long
 	// so the double click can edit the cell instead.
@@ -398,12 +400,16 @@
 		const next = { ...widths }
 		for (const col of columns) {
 			if (only ? !only.includes(col.field) : sizedColumns.has(col.field)) continue
-			let w = textWidth(col.field, `600 12px ${family}`) + HEADER_CHROME
+			let w =
+				textWidth(col.field, `600 12px ${family}`) +
+				HEADER_CHROME +
+				(pinned[col.field] ? PIN_CHROME : 0)
 			for (const row of rows) {
 				const text = formatCell(row[col.field]).slice(0, 200) || 'NULL'
 				w = Math.max(w, textWidth(text, `400 12px ${family}`) + CELL_PADDING)
 			}
-			next[col.field] = Math.round(Math.min(MAX_AUTO_COL_WIDTH, Math.max(MIN_COL_WIDTH, w)))
+			// Rounded up: a label a fraction of a pixel wider than its cell is cut.
+			next[col.field] = Math.ceil(Math.min(MAX_AUTO_COL_WIDTH, Math.max(MIN_COL_WIDTH, w)))
 			sizedColumns.add(col.field)
 		}
 		widths = next

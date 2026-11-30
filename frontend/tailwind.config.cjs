@@ -552,7 +552,8 @@ const config = {
 				'spin-counter-clockwise': 'spin-counter-clockwise 1s linear infinite',
 				'zoom-in': 'zoom-in 0.25s ease-in-out',
 				'fade-out': 'fade-out 1s ease-in-out',
-				shake: 'shake 0.2s linear both'
+				shake: 'shake 0.2s linear both',
+				'ring-fade': 'ring-fade 1.6s ease-in-out infinite'
 			},
 			keyframes: {
 				'spin-counter-clockwise': {
@@ -569,6 +570,10 @@ const config = {
 				'fade-out': {
 					'0%': { opacity: '1' },
 					'100%': { opacity: '0' }
+				},
+				'ring-fade': {
+					'0%, 100%': { opacity: '1' },
+					'50%': { opacity: '0.2' }
 				}
 			}
 		}

@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.889.1
+  version: 1.893.0
   title: Windmill API
 
   contact:
@@ -45,10 +45,10 @@ paths:
     get:
       summary: get the caller's IP address
       description: |
-        The address of the client making the request, as Windmill resolves it for per-IP checks such
-        as token IP allowlists: forwarding headers are believed only from the proxies in
-        TRUSTED_PROXIES. Behind a proxy that is not listed, this is the proxy's address. Empty when
-        the server cannot tell.
+        The address of the client making the request, as token IP allowlists see it: forwarding
+        headers are believed only from the proxies in TRUSTED_PROXIES, or, when it is unset, from
+        loopback and the private ranges, never from Cloudflare. Behind a proxy that is not trusted,
+        this is the proxy's address. Empty when the server cannot tell.
       operationId: getClientIp
       tags:
         - settings
@@ -2286,6 +2286,48 @@ paths:
           content:
             application/json:
               schema: {}
+
+  /settings/client_ip_trust:
+    get:
+      summary: whether a whole private range is trusted as proxies
+      description: |
+        Any signed-in user. True while a whole private range is trusted as proxies (the default
+        with nothing configured, `private`, or a range such as 10.0.0.0/8): a host on the
+        instance's private network can then claim an address a token's allowlist accepts.
+      operationId: getClientIpTrust
+      tags:
+        - setting
+      responses:
+        "200":
+          description: whether a whole private range is trusted as proxies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  private_ranges_trusted:
+                    type: boolean
+                required:
+                  - private_ranges_trusted
+
+  /settings/client_ip_diagnostics:
+    get:
+      summary: what the server believes about the caller's client IP and the proxies it has seen
+      description: |
+        Superadmin only. How the server resolves the client address of this very request, which
+        proxies it trusts for token IP allowlists (enforced) and, when it differs by Cloudflare, for
+        audit entries and login rate limits (attributed), and the peers whose forwarding headers
+        were not believed, as seen by the server process answering.
+      operationId: getClientIpDiagnostics
+      tags:
+        - setting
+      responses:
+        "200":
+          description: client IP diagnostics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientIpDiagnostics"
 
   /settings/smtp_configured:
     get:
@@ -7738,6 +7780,46 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TokenIntrospection"
+
+  /tokens/admin_reliance:
+    post:
+      summary: what a token would lose without its owner's workspace admin rights
+      description: |
+        For each workspace the caller administers among `workspace_ids` (every one when
+        omitted), what a token with these scopes reaches only through the caller's admin
+        role: folders they are not a member of, other users' items not shared with them,
+        resources the runnables the scopes name reference, and admin-only
+        actions the scopes allow. Workspaces with nothing to report are left out. Refused to
+        a credential that is scoped or withholds admin rights.
+      operationId: getTokenAdminReliance
+      tags:
+        - token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                workspace_ids:
+                  type: array
+                  items:
+                    type: string
+                scopes:
+                  type: array
+                  items:
+                    type: string
+                read_only:
+                  type: boolean
+      responses:
+        "200":
+          description: what each workspace would lose
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TokenAdminReliance"
 
   /users/tokens/create:
     post:
@@ -30547,9 +30629,10 @@ components:
       name: filters
       description: >
         JSON object, column name to filter. A number column takes an optional comparison
-        operator and a number (`>=10`), a boolean column a boolean, and any other column a
-        case-insensitive substring, or `=value` for an exact match. A `search_term` without
-        a `search_col` matches any column, case-insensitively.
+        operator and a number (`>=10`), a boolean column `true` or `false` (a boolean or that
+        string), and any other column a case-insensitive substring, or `=value` for an exact
+        match. Any other value on a boolean column, or an unknown column, is a 400. A
+        `search_term` without a `search_col` matches any column, case-insensitively.
       in: query
       schema:
         type: string
@@ -35092,6 +35175,124 @@ components:
         ws_specific:
           type: boolean
 
+    ClientIpTrustView:
+      type: object
+      properties:
+        networks:
+          type: array
+          items:
+            type: string
+        hosts:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              addresses:
+                type: array
+                items:
+                  type: string
+            required:
+              - name
+              - addresses
+        cloudflare:
+          type: boolean
+      required:
+        - networks
+        - hosts
+        - cloudflare
+
+    ClientIpDiagnostics:
+      type: object
+      properties:
+        peer:
+          type: string
+          nullable: true
+        forwarding_header:
+          type: string
+          nullable: true
+        client_ip:
+          type: string
+          nullable: true
+          description: as audit entries and the login rate limit record it
+        enforced_client_ip:
+          type: string
+          nullable: true
+          description: as token IP allowlists see it
+        trusted_proxies_set:
+          type: boolean
+        private_ranges_trusted:
+          type: boolean
+          description: a whole private range is trusted, so any host on the private network can name its own client address
+        client_ip_header:
+          type: string
+          nullable: true
+        enforced:
+          $ref: "#/components/schemas/ClientIpTrustView"
+        attributed:
+          description: absent when it is the enforced view, which it differs from only by Cloudflare
+          allOf:
+            - $ref: "#/components/schemas/ClientIpTrustView"
+          nullable: true
+        configuration:
+          description: what the trust is built from; a value whose environment variable is set cannot be changed from the settings
+          type: object
+          properties:
+            trusted_proxies:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+            trust_cloudflare:
+              type: object
+              properties:
+                value:
+                  type: boolean
+                from_env:
+                  type: boolean
+              required: [value, from_env]
+            client_ip_header:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+          required: [trusted_proxies, trust_cloudflare, client_ip_header]
+        forwarders:
+          type: array
+          items:
+            type: object
+            properties:
+              peer:
+                type: string
+              attributed_only:
+                type: boolean
+                description: a Cloudflare edge, believed by audit entries and the login rate limit, never by token IP allowlists
+              last_seen:
+                type: string
+                format: date-time
+              requests:
+                type: integer
+            required:
+              - peer
+              - attributed_only
+              - last_seen
+              - requests
+      required:
+        - trusted_proxies_set
+        - private_ranges_trusted
+        - configuration
+        - enforced
+        - forwarders
+
     AuditLog:
       type: object
       properties:
@@ -35209,10 +35410,16 @@ components:
           type: string
         client_ip:
           type: string
-          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable (loopback by default, plus the private ranges on Windmill Cloud), so behind a reverse proxy this is the proxy's address until it is listed. Absent on entries no request stands behind.
+          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
         user_agent:
           type: string
           description: User-Agent header of the request.
+        peer_ip:
+          type: string
+          description: Address the connection itself came from, when it is not client_ip (the proxy that forwarded the request).
+        forwarded_for:
+          type: string
+          description: The forwarding header as the request carried it (CLIENT_IP_HEADER when set, else X-Forwarded-For), whether or not its sender was trusted.
       required:
         - workspace_id
         - id
@@ -40276,6 +40483,63 @@ components:
         - value
         - label
         - requires_resource_path
+
+    TokenAdminReliance:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        username:
+          description: the caller's username in the workspace
+          type: string
+        folders:
+          description: folders within the scopes the caller cannot read, or write to when `folders_write` (first 50)
+          type: array
+          items:
+            type: string
+        folders_total:
+          type: integer
+        folders_write:
+          description: |
+            the folders are ones the caller cannot write to (the token can change items),
+            rather than ones they cannot read
+          type: boolean
+        other_users_items:
+          description: items under other users' paths not shared with the caller
+          type: integer
+        assets:
+          description: resources the runnables named by the scopes reference
+          type: array
+          items:
+            type: object
+            properties:
+              runnable_kind:
+                type: string
+              runnable_path:
+                type: string
+              kind:
+                type: string
+              path:
+                type: string
+            required:
+              - runnable_kind
+              - runnable_path
+              - kind
+              - path
+        admin_only:
+          description: admin-only actions the scopes allow
+          type: array
+          items:
+            type: string
+      required:
+        - workspace_id
+        - username
+        - folders
+        - folders_total
+        - folders_write
+        - other_users_items
+        - assets
+        - admin_only
 
     TokenIntrospection:
       type: object

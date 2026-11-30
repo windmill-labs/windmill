@@ -165,9 +165,23 @@ pub fn check_route_access(
         format!("{}:{}", required_domain.as_str(), required_action.as_str())
     };
 
+    let path_scoped_job_read = required_domain == ScopeDomain::Jobs
+        && required_action == ScopeAction::Read
+        && token_scopes.iter().any(|s| {
+            ScopeDefinition::from_scope_string(s).is_ok_and(|scope| {
+                scope.domain == "jobs"
+                    && scope.action == "read"
+                    && job_read_scope_paths(&scope).is_some()
+            })
+        });
+    let hint = if path_scoped_job_read {
+        " This route is not limited to given job paths, so a path-scoped jobs:read:<path> does \
+         not grant it; add jobs:read."
+    } else {
+        ""
+    };
     Err(Error::PermissionDenied(format!(
-        "Access denied. Required scope: {}",
-        scope_display
+        "Access denied. Required scope: {scope_display}.{hint}"
     )))
 }
 
