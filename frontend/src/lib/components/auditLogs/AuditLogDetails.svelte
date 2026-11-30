@@ -62,6 +62,30 @@
 						</span>
 					</div>
 				{/if}
+				{#if log.client_ip}
+					<div class="flex flex-col gap-1">
+						<span class="font-semibold text-xs text-emphasis">Client IP</span>
+						<span class="text-xs break-all">{log.client_ip}</span>
+					</div>
+				{/if}
+				{#if log.peer_ip}
+					<div class="flex flex-col gap-1">
+						<span class="font-semibold text-xs text-emphasis">Forwarded by</span>
+						<span class="text-xs break-all">{log.peer_ip}</span>
+					</div>
+				{/if}
+				{#if log.forwarded_for}
+					<div class="flex flex-col gap-1">
+						<span class="font-semibold text-xs text-emphasis">Forwarding header</span>
+						<span class="text-xs break-all font-mono">{log.forwarded_for}</span>
+					</div>
+				{/if}
+				{#if log.user_agent}
+					<div class="flex flex-col gap-1">
+						<span class="font-semibold text-xs text-emphasis">User agent</span>
+						<span class="text-xs break-all">{log.user_agent}</span>
+					</div>
+				{/if}
 				<div class="flex flex-col gap-1">
 					<span class="font-semibold text-xs text-emphasis">Parameters</span>
 					<div class="text-xs p-2 bg-surface-secondary rounded-md overflow-x-auto">

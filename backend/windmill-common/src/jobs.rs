@@ -240,55 +240,8 @@ pub async fn script_path_to_payload<'e>(
             )
         } else {
             let script_info =
-                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path)
-                    .await?
-                    .prefetch_cached(&db)
-                    .await?;
-            let on_behalf_of = script_info.on_behalf_of(w_id, &db).await?;
-            let ScriptHashInfo {
-                hash,
-                tag,
-                runnable_settings:
-                    super::scripts::ScriptRunnableSettingsInline {
-                        concurrency_settings,
-                        debouncing_settings,
-                    },
-                cache_ttl,
-                cache_ignore_s3_path,
-                language,
-                dedicated_worker,
-                priority,
-                delete_after_use,
-                delete_after_secs,
-                timeout,
-                has_preprocessor,
-                labels,
-                job_token_scopes,
-                ..
-            } = script_info;
-
-            (
-                JobPayload::ScriptHash {
-                    hash: ScriptHash(hash),
-                    path: script_path.to_owned(),
-                    cache_ttl,
-                    cache_ignore_s3_path,
-                    language,
-                    dedicated_worker,
-                    priority,
-                    apply_preprocessor: !skip_preprocessor.unwrap_or(false)
-                        && has_preprocessor.unwrap_or(false),
-                    debouncing_settings,
-                    concurrency_settings,
-                    labels,
-                    job_token_scopes,
-                },
-                tag,
-                delete_after_use,
-                delete_after_secs,
-                timeout,
-                on_behalf_of,
-            )
+                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path).await?;
+            script_info_to_payload(script_info, script_path, &db, w_id, skip_preprocessor).await?
         };
     Ok((
         job_payload,
@@ -296,6 +249,69 @@ pub async fn script_path_to_payload<'e>(
         delete_after_use,
         delete_after_secs,
         script_timeout,
+        on_behalf_of,
+    ))
+}
+
+/// The payload, tag, retention, timeout and identity a run of one script version gets.
+///
+/// Reads through `db` and authorizes nothing: callers must already have authorized the caller
+/// for `w_id` and for the version `script_info` was read from, as the run routes do.
+pub async fn script_info_to_payload(
+    script_info: ScriptHashInfo<super::scripts::ScriptRunnableSettingsHandle>,
+    script_path: &str,
+    db: &DB,
+    w_id: &str,
+    skip_preprocessor: Option<bool>,
+) -> error::Result<(
+    JobPayload,
+    Option<Tag>,
+    Option<bool>,
+    Option<i32>,
+    Option<i32>,
+    Option<OnBehalfOf>,
+)> {
+    let script_info = script_info.prefetch_cached(db).await?;
+    let on_behalf_of = script_info.on_behalf_of(w_id, db).await?;
+    let ScriptHashInfo {
+        hash,
+        tag,
+        runnable_settings:
+            super::scripts::ScriptRunnableSettingsInline { concurrency_settings, debouncing_settings },
+        cache_ttl,
+        cache_ignore_s3_path,
+        language,
+        dedicated_worker,
+        priority,
+        delete_after_use,
+        delete_after_secs,
+        timeout,
+        has_preprocessor,
+        labels,
+        job_token_scopes,
+        ..
+    } = script_info;
+
+    Ok((
+        JobPayload::ScriptHash {
+            hash: ScriptHash(hash),
+            path: script_path.to_owned(),
+            cache_ttl,
+            cache_ignore_s3_path,
+            language,
+            dedicated_worker,
+            priority,
+            apply_preprocessor: !skip_preprocessor.unwrap_or(false)
+                && has_preprocessor.unwrap_or(false),
+            debouncing_settings,
+            concurrency_settings,
+            labels,
+            job_token_scopes,
+        },
+        tag,
+        delete_after_use,
+        delete_after_secs,
+        timeout,
         on_behalf_of,
     ))
 }

@@ -28,13 +28,13 @@ use windmill_common::workspaces::{
 use windmill_common::{PgDatabase, DB};
 
 use crate::datatable_acl::connect_with_notices;
+use crate::datatable_extensions::{read_extension_plan, ExtensionPlan};
 use crate::datatable_migrations::{
     lock_migration_runs_on, read_applied_migrations, write_applied_migrations, AppliedMigrations,
 };
 use crate::datatable_permissions::ensure_reaches_governing_datatable;
 use crate::workspaces::{
-    copy_database_settings, create_database_on_server, ensure_datatable_is_clonable,
-    pg_dump_database, pg_import_dump, DumpFile, PgDumpOptions,
+    copy_database_settings, create_database_on_server, ensure_datatable_is_clonable, DumpFile,
 };
 
 /// A database this request created and filled for the data tables of the fork on one source
@@ -468,16 +468,16 @@ async fn make_copy(
     // Ownership never carries over: the restore runs as the target's connection user. Grants do,
     // except on a cluster Windmill manages, which plants its own and where the replay below is what
     // reproduces the roles'.
-    let dump = pg_dump_database(
-        &server,
-        PgDumpOptions { schema_only, no_owner: true, no_acl: managed, ..Default::default() },
-    )
-    .await?;
+    let extensions = read_extension_plan(db, &server, schema_only).await?;
+    let dump = extensions.dump(db, &server, schema_only, managed).await?;
     let applied = match migrations_lock {
         Some(client) => Some(read_applied_migrations(&client).await?),
         None => None,
     };
 
+    // On a cluster Windmill manages, its administrator creates the copy's extensions with the
+    // database, before the copy's role may write to it. On a server of the workspace's own, the
+    // role creates them itself when the dump is restored.
     match source_database.resource_type {
         DataTableCatalogResourceType::Instance => {
             windmill_common::create_custom_instance_database(
@@ -485,6 +485,7 @@ async fn make_copy(
                 request.dbname,
                 "datatable",
                 Some(parent_w_id),
+                &extensions.database_extensions(),
             )
             .await?
         }
@@ -496,6 +497,7 @@ async fn make_copy(
                 request.dbname,
                 "datatable",
                 Some(parent_w_id),
+                &extensions.database_extensions(),
             )
             .await?;
             tx.commit().await?;
@@ -515,6 +517,7 @@ async fn make_copy(
         &server,
         &target,
         &dump,
+        &extensions,
         applied.as_ref(),
     )
     .await;
@@ -556,9 +559,10 @@ async fn fill(
     source: &PgDatabase,
     target: &PgDatabase,
     dump: &DumpFile,
+    extensions: &ExtensionPlan,
     applied: Option<&AppliedMigrations>,
 ) -> Result<bool> {
-    pg_import_dump(target, dump).await?;
+    extensions.restore(db, dump, target).await?;
     if let Some(applied) = applied {
         write_applied_migrations(db, target, applied).await?;
     }

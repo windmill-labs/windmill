@@ -626,6 +626,25 @@ pub mod flow {
         });
         fut.map_ok(|Entry(data)| data)
     }
+
+    /// A full version (from [`fetch_version`]) shaped as its lite row would be for running it:
+    /// a trailing suspend or sleep only takes effect through the virtual step after it, which
+    /// the dependency job writes into the lite row. Running from the full version without it
+    /// would end the flow at the suspended step.
+    pub fn as_run_version(data: Arc<FlowData>) -> error::Result<Arc<FlowData>> {
+        let needs_virtual = data
+            .value()
+            .modules
+            .last()
+            .is_some_and(|m| m.sleep.is_some() || m.suspend.is_some());
+        if !needs_virtual {
+            return Ok(data);
+        }
+        let mut value = data.value().clone();
+        crate::flows::add_virtual_items_if_necessary(&mut value.modules);
+        let raw_flow = data.extras().reattach(&value)?;
+        Ok(Arc::new(FlowData::from_raw(raw_flow)?))
+    }
 }
 
 pub mod script {
@@ -988,7 +1007,9 @@ pub mod job {
                 (Flow, Some(id)) | (SingleStepFlow, Some(id)) => {
                     match flow::fetch_version_lite(db, id).await {
                         Ok(raw_flow) => Ok(raw_flow),
-                        Err(_) => flow::fetch_version(db, id).await,
+                        Err(_) => flow::fetch_version(db, id)
+                            .await
+                            .and_then(flow::as_run_version),
                     }
                 }
                 _ => Err(error::Error::internal_err(format!(
@@ -1342,6 +1363,24 @@ const _: () = {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn full_flow_version_runs_its_trailing_suspend() {
+        let raw = serde_json::value::to_raw_value(&json!({
+            "modules": [
+                {"id": "a", "value": {"type": "identity"}},
+                {"id": "b", "value": {"type": "identity"}, "suspend": {"required_events": 1}}
+            ],
+            "notes": [{"id": "n"}]
+        }))
+        .unwrap();
+        let run = flow::as_run_version(Arc::new(FlowData::from_raw(raw).unwrap())).unwrap();
+        let ids: Vec<_> = run.value().modules.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "b-v"]);
+        assert!(run.extras().notes.is_some());
+        let again = flow::as_run_version(run.clone()).unwrap();
+        assert!(Arc::ptr_eq(&run, &again));
+    }
 
     #[test]
     fn fs_cache_put_overwrites_without_stale_tail() {

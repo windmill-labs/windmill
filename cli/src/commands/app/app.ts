@@ -102,12 +102,10 @@ export function replaceInlineScripts(
         const o: Record<string, any> = v as any;
 
         if (o["content"] && o["content"].startsWith("!inline")) {
-          const basePath = localPath + o["content"].split(" ")[1];
-          o["content"] = readInlinePathSync(basePath);
+          o["content"] = readInlinePathSync(o["content"].split(" ")[1], localPath);
         }
         if (o["lock"] && o["lock"].startsWith("!inline")) {
-          const basePath = localPath + o["lock"].split(" ")[1];
-          o["lock"] = readInlinePathSync(basePath);
+          o["lock"] = readInlinePathSync(o["lock"].split(" ")[1], localPath);
         }
       } else {
         replaceInlineScripts(v, localPath, addType);

@@ -867,7 +867,7 @@ async fn push_subscriber(
     // the subscriber runs as its own deployer.
     let args = windmill_common::variables::omit_untrusted_interpolation(
         args,
-        "The following resource has been omitted for security reasons: ",
+        windmill_common::variables::UNRESOLVED_RESOURCE,
     );
 
     // Attribute the dispatched run to a synthetic user so audit logs reflect

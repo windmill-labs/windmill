@@ -10,6 +10,7 @@ use uuid::Uuid;
 use windmill_common::{
     client::AuthedClient,
     error::Error,
+    sensitive_log_masks,
     utils::calculate_hash,
     worker::{write_file, Connection, RlangAnnotations},
 };
@@ -26,11 +27,11 @@ use crate::{
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::{self},
-    is_sandboxing_enabled, nsjail_clone_newnet,
+    is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry_with_workspace_override,
     universal_pkg_installer::{
         par_install_language_dependencies_seq, DependencyGraph, InstallDeps, RequiredDependency,
     },
-    DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, R_CACHE_DIR,
+    CRAN_REPO_URL, DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, R_CACHE_DIR,
     TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
 };
 use windmill_common::scripts::ScriptLang;
@@ -45,6 +46,38 @@ lazy_static::lazy_static! {
             .map(|(k, v)| (k.to_lowercase(), v))
             .collect()
     };
+}
+
+const DEFAULT_CRAN_REPO_URL: &str = "https://cloud.r-project.org";
+
+/// The CRAN mirror configured for this workspace (or instance), if any.
+///
+/// renv echoes the full repository URL when a download fails, so credentials in it are
+/// registered with the job's log masks before any R process sees the URL.
+async fn configured_cran_repo_url(job_id: &Uuid, w_id: &str, conn: &Connection) -> Option<String> {
+    let repo = read_ee_registry_with_workspace_override(
+        CRAN_REPO_URL.read().await.clone(),
+        "cran_repo_url",
+        "CRAN repository url",
+        job_id,
+        w_id,
+        conn,
+    )
+    .await
+    .map(|s| s.trim().to_string())?;
+    if let Ok(parsed) = url::Url::parse(&repo) {
+        if let Some(password) = parsed.password() {
+            sensitive_log_masks::register_secret_for_job(
+                *job_id,
+                &format!("{}:{}", parsed.username(), password),
+            );
+            sensitive_log_masks::register_secret_for_job(*job_id, password);
+        } else if !parsed.username().is_empty() {
+            // A bare userinfo is commonly a token.
+            sensitive_log_masks::register_secret_for_job(*job_id, parsed.username());
+        }
+    }
+    Some(repo)
 }
 
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
@@ -208,8 +241,14 @@ pub async fn resolve<'a>(
         }
     }
 
-    // Check cache
-    let req_hash = format!("r-{}", calculate_hash(&packages));
+    let custom_repo = configured_cran_repo_url(job_id, w_id, conn).await;
+
+    // A mirror resolves its own versions, so it must not share a cache entry with CRAN.
+    let req_hash = match &custom_repo {
+        Some(repo) => format!("r-{}", calculate_hash(&format!("{packages}\n#repo:{repo}"))),
+        None => format!("r-{}", calculate_hash(&packages)),
+    };
+    let repo_url = custom_repo.as_deref().unwrap_or(DEFAULT_CRAN_REPO_URL);
     if let Some(db) = conn.as_sql() {
         if let Some(cached) = sqlx::query_scalar!(
             "SELECT lockfile FROM pip_resolution_cache WHERE hash = $1",
@@ -235,7 +274,7 @@ pub async fn resolve<'a>(
     // Disable renv's own package cache — Windmill manages its own install cache.
     let resolve_script = format!(
         r#"options(
-    repos = c(CRAN = "https://cloud.r-project.org"),
+    repos = c(CRAN = "{repo_url}"),
     renv.verbose = {verbose_r},
     renv.config.cache.enabled = FALSE,
     renv.config.restart.enabled = FALSE,
@@ -247,6 +286,7 @@ suppressMessages(renv::install(prompt = FALSE))
 suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
 "#,
         verbose_r = if verbose { "TRUE" } else { "FALSE" },
+        repo_url = escape_r_double_quoted(repo_url),
     );
 
     let mut file = File::create(format!("{}/resolve.r", job_dir)).await?;
@@ -290,6 +330,9 @@ suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
     let mut lock_file = File::open(&lock_path).await?;
     let mut lock = String::new();
     lock_file.read_to_string(&mut lock).await?;
+    if custom_repo.is_some() {
+        lock = strip_repo_credentials(lock);
+    }
 
     // Cache the lockfile
     if let Some(db) = conn.as_sql() {
@@ -313,6 +356,41 @@ suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
     )
     .await;
     Ok(lock)
+}
+
+/// `renv::snapshot` records the `repos` option in the lockfile, which is stored as the
+/// script's lock and readable by anyone who can see the script: credentials in the mirror
+/// URL must not reach it. `install` takes the credentialed URL from the setting instead.
+fn strip_repo_credentials(lock: String) -> String {
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&lock) else {
+        return lock;
+    };
+    let mut changed = false;
+    if let Some(repos) = json
+        .get_mut("R")
+        .and_then(|r| r.get_mut("Repositories"))
+        .and_then(|r| r.as_array_mut())
+    {
+        for repo in repos {
+            let Some(url) = repo.get("URL").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            let Ok(mut parsed) = url::Url::parse(url) else {
+                continue;
+            };
+            if parsed.username().is_empty() && parsed.password().is_none() {
+                continue;
+            }
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            repo["URL"] = serde_json::Value::String(parsed.to_string());
+            changed = true;
+        }
+    }
+    if !changed {
+        return lock;
+    }
+    serde_json::to_string_pretty(&json).unwrap_or(lock)
 }
 
 struct RenvPackage {
@@ -401,7 +479,7 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
         let repo_url = repo_urls
             .get(repo_name)
             .cloned()
-            .unwrap_or_else(|| "https://cloud.r-project.org".to_string());
+            .unwrap_or_else(|| DEFAULT_CRAN_REPO_URL.to_string());
 
         let mut dependencies = vec![];
         if let Some(imports) = pkg.get("Imports").and_then(|v| v.as_array()) {
@@ -440,11 +518,15 @@ async fn install<'a>(
         return Ok(lib_path);
     }
 
+    // The configured mirror wins over the URL recorded in the lockfile, so a lockfile
+    // resolved against CRAN still installs on an instance that can only reach the mirror.
+    let custom_repo =
+        configured_cran_repo_url(&args.job.id, &args.job.workspace_id, args.conn).await;
+
     #[derive(Clone, Debug)]
     struct RPackagePayload {
         pkg: String,
         version: String,
-        #[allow(dead_code)]
         repo_url: String,
     }
 
@@ -467,7 +549,9 @@ async fn install<'a>(
                 custom_payload: RPackagePayload {
                     pkg: renv_pkg.name.clone(),
                     version: renv_pkg.version.clone(),
-                    repo_url: renv_pkg.repo_url.clone(),
+                    repo_url: custom_repo
+                        .clone()
+                        .unwrap_or_else(|| renv_pkg.repo_url.clone()),
                 },
             },
             renv_pkg.dependencies.clone(),
@@ -535,12 +619,13 @@ async fn install<'a>(
                 .args(&[
                     "-e",
                     &format!(
-                        r#"options(renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = "{lib}", dependencies = FALSE)"#,
+                        r#"options(repos = c(CRAN = "{repo}"), renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = "{lib}", dependencies = FALSE)"#,
                         verbose_r = verbose_r,
                         install_verbose_r = install_verbose_r,
                         pkg = escape_r_double_quoted(&dependency.custom_payload.pkg),
                         version = escape_r_double_quoted(&dependency.custom_payload.version),
                         lib = escape_r_double_quoted(&install_lib),
+                        repo = escape_r_double_quoted(&dependency.custom_payload.repo_url),
                     ),
                     // install.packages fallback (no version pinning):
                     // &format!(
@@ -791,7 +876,9 @@ tryCatch({{
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_r_double_quoted, parse_renv_lock, validate_renv_package};
+    use super::{
+        escape_r_double_quoted, parse_renv_lock, strip_repo_credentials, validate_renv_package,
+    };
 
     #[test]
     fn test_validate_renv_package_accepts_real() {
@@ -848,5 +935,17 @@ mod tests {
         let pkgs = parse_renv_lock(lock).unwrap();
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "ggplot2");
+    }
+
+    #[test]
+    fn test_strip_repo_credentials() {
+        let lock = r#"{"R":{"Version":"4.4.1","Repositories":[{"Name":"CRAN","URL":"https://u:s3cret@nexus.example.com/repository/cran"}]},"Packages":{}}"#;
+        let stripped = strip_repo_credentials(lock.to_string());
+        assert!(!stripped.contains("s3cret") && !stripped.contains("u:"));
+        assert!(stripped.contains("https://nexus.example.com/repository/cran"));
+
+        let clean =
+            r#"{"R":{"Repositories":[{"Name":"CRAN","URL":"https://cloud.r-project.org"}]}}"#;
+        assert_eq!(strip_repo_credentials(clean.to_string()), clean);
     }
 }
