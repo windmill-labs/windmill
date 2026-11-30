@@ -27,6 +27,9 @@ describe('trustedProxiesErrors', () => {
 	it('refuses X-Forwarded-For as the client IP header', () => {
 		expect(clientIpHeaderError('X-Forwarded-For')).toBeDefined()
 		expect(clientIpHeaderError('CF-Connecting-IP')).toBeUndefined()
+		// YAML mode can put any JSON type here.
+		expect(clientIpHeaderError(42)).toBeDefined()
+		expect(trustedProxiesErrors(['10.0.0.1']).length).toBeGreaterThan(0)
 	})
 })
 

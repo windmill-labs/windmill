@@ -116,7 +116,9 @@ function isHostname(s: string): boolean {
 }
 
 /** Why each entry of a `trusted_proxies` value is refused, empty when it can be saved. */
-export function trustedProxiesErrors(value: string | undefined): string[] {
+export function trustedProxiesErrors(value: unknown): string[] {
+	if (value === undefined || value === null) return []
+	if (typeof value !== 'string') return ['must be text: a comma-separated list']
 	if (!value || value.trim().toLowerCase() === 'none') return []
 	const errors: string[] = []
 	for (const s of value
@@ -144,8 +146,10 @@ export function trustedProxiesErrors(value: string | undefined): string[] {
 }
 
 /** Why a `client_ip_header` value is refused, if it is. */
-export function clientIpHeaderError(value: string | undefined): string | undefined {
-	const v = value?.trim()
+export function clientIpHeaderError(value: unknown): string | undefined {
+	if (value === undefined || value === null) return undefined
+	if (typeof value !== 'string') return 'must be text: a header name'
+	const v = value.trim()
 	if (!v) return undefined
 	if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(v)) return `${v} is not a header name`
 	if (v.toLowerCase() === 'x-forwarded-for') {

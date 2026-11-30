@@ -457,9 +457,9 @@ pub fn validate_setting(key: &str, value: &serde_json::Value) -> Result<(), Stri
     use serde_json::Value;
     match (key, value) {
         (_, Value::Null) => Ok(()),
+        (_, Value::String(s)) if s.trim().is_empty() => Ok(()),
         (TRUST_CLOUDFLARE_SETTING, Value::Bool(_)) => Ok(()),
         (TRUST_CLOUDFLARE_SETTING, _) => Err("must be true or false".into()),
-        (_, Value::String(s)) if s.trim().is_empty() => Ok(()),
         (TRUSTED_PROXIES_SETTING, Value::String(s)) => validate_trusted_proxies(s),
         (CLIENT_IP_HEADER_SETTING, Value::String(s)) => parse_client_ip_header(s).map(|_| ()),
         _ => Err("must be a string".into()),
@@ -785,7 +785,11 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig
 /// The forwarding header a request carries, as written (`CLIENT_IP_HEADER` when set, else every
 /// `X-Forwarded-For` field), whether or not its peer is trusted.
 pub fn forwarding_header(headers: &HeaderMap) -> Option<String> {
-    let name = current()
+    forwarding_header_in(headers, &current())
+}
+
+fn forwarding_header_in(headers: &HeaderMap, s: &ClientIpSettings) -> Option<String> {
+    let name = s
         .enforced
         .header
         .clone()
@@ -959,7 +963,7 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
     forwarders.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
     ClientIpDiagnostics {
         peer: peer.map(|p| p.to_string()),
-        forwarding_header: forwarding_header(headers),
+        forwarding_header: forwarding_header_in(headers, &s),
         client_ip: s_ip(s.attributed()),
         enforced_client_ip: s_ip(&s.enforced),
         trusted_proxies_set: s.trusted_proxies_set,
