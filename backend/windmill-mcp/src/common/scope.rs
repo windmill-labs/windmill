@@ -67,8 +67,16 @@ impl McpScopeConfig {
     pub fn limited_by(mut self, limit: &McpLimit) -> Self {
         self.no_endpoints = true;
         self.endpoints.clear();
+        // Every limit leaves at most deployed runnables to run, which a Hub script is not.
+        self.hub_apps = None;
         match limit {
-            McpLimit::ReadAndRun => {}
+            McpLimit::ReadAndRun => {
+                // `all` reaches any Hub script by name; its `*` selection stays.
+                if self.all {
+                    self.all = false;
+                    self.granular = true;
+                }
+            }
             McpLimit::ReadOnly | McpLimit::Off => self.read_only = true,
             McpLimit::Runnables { scripts, flows } => {
                 // Favorites name no path: the listing's favorites join keeps narrowing them.
@@ -86,7 +94,6 @@ impl McpScopeConfig {
                 }
                 self.all = false;
                 self.granular = true;
-                self.hub_apps = None;
             }
         }
         self
@@ -431,6 +438,12 @@ mod tests {
 
         assert!(!parse(&["mcp:all", "mcp:read_run"]).limited_by(&limit).read_run);
         assert!(parse(&["mcp:all", "mcp:read_only"]).limited_by(&limit).read_only);
+
+        for scopes in [&["mcp:all"][..], &["mcp:scripts:f/a/*", "mcp:hub:slack"][..]] {
+            let runs = parse(scopes).limited_by(&McpLimit::ReadAndRun);
+            assert!(runs.is_allowed("script", "f/a/x") && !runs.read_only);
+            assert!(!runs.all && runs.hub_apps.is_none(), "{scopes:?}");
+        }
 
         let favorites = parse(&["mcp:favorites"]).limited_by(&limit);
         assert!(favorites.favorites && favorites.granular);

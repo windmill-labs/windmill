@@ -1108,10 +1108,6 @@ pub async fn validate_instance_roles_write(
             ))
         })?;
     }
-    log_mcp_role_changes(next.iter().map(|r| {
-        let before = current.iter().find(|c| c.name == r.name);
-        (before.and_then(|c| c.mcp.as_ref()), r.mcp.as_ref())
-    }));
     Ok(())
 }
 
@@ -1140,10 +1136,19 @@ pub fn log_mcp_role_changes<'a>(
 /// by billing on every replica, so it is rebuilt here rather than on the notify that drops the
 /// role caches.
 pub async fn after_instance_roles_write(db: &DB) -> Result<()> {
+    // What the write replaced: validating it read the cache.
+    let previous = cached_instance_roles();
     invalidate_all_roles_cache();
     let mut tx = db.begin().await?;
     sync_role_seats(&mut tx, None).await?;
     tx.commit().await?;
+    if let Some(previous) = previous {
+        let next = instance_roles(db).await?;
+        log_mcp_role_changes(next.iter().map(|r| {
+            let before = previous.iter().find(|c| c.name == r.name);
+            (before.and_then(|c| c.mcp.as_ref()), r.mcp.as_ref())
+        }));
+    }
     Ok(())
 }
 
