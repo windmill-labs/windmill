@@ -87,13 +87,20 @@
 	}
 </script>
 
-{#snippet fromEnv(variable: string, value: string)}
+{#snippet fromEnv(variable: string, value: string, stored: unknown)}
 	<div class="text-xs text-primary">
-		<code>{value}</code>
+		{#if value}<code>{value}</code>{:else}<span class="text-secondary">empty</span>{/if}
 		<div class="text-2xs text-secondary mt-1">
 			Set by the <code>{variable}</code> environment variable of the server{#if variable === 'TRUSTED_PROXIES'}{' '}(Helm:
 				<code>windmill.trustedProxies</code>){/if}, which takes precedence. Unset it to edit it
 			here.
+			{#if stored !== undefined && stored !== null && stored !== ''}
+				A value is also saved here (<code>{typeof stored === 'boolean'
+						? stored
+							? 'on'
+							: 'off'
+						: String(stored)}</code>); it applies once the variable is unset.
+			{/if}
 		</div>
 	</div>
 {/snippet}
@@ -191,7 +198,11 @@
 					Trust Cloudflare.
 				</div>
 				{#if trustedProxiesFromEnv}
-					{@render fromEnv('TRUSTED_PROXIES', configuration.trusted_proxies.value ?? '')}
+					{@render fromEnv(
+						'TRUSTED_PROXIES',
+						configuration.trusted_proxies.value ?? '',
+						$values.trusted_proxies
+					)}
 				{:else}
 					<TextInput
 						inputProps={{
@@ -217,7 +228,11 @@
 					customer's Worker sends from those ranges with headers of its choosing.
 				</div>
 				{#if configuration.trust_cloudflare.from_env}
-					{@render fromEnv('TRUST_CLOUDFLARE', String(configuration.trust_cloudflare.value))}
+					{@render fromEnv(
+						'TRUST_CLOUDFLARE',
+						String(configuration.trust_cloudflare.value),
+						$values.trust_cloudflare
+					)}
 				{:else}
 					<Toggle
 						bind:checked={$values.trust_cloudflare}
@@ -238,7 +253,11 @@
 					the edge sets it on every request, or clients can name their own address.
 				</div>
 				{#if configuration.client_ip_header.from_env}
-					{@render fromEnv('CLIENT_IP_HEADER', configuration.client_ip_header.value ?? '')}
+					{@render fromEnv(
+						'CLIENT_IP_HEADER',
+						configuration.client_ip_header.value ?? '',
+						$values.client_ip_header
+					)}
 				{:else}
 					<TextInput
 						inputProps={{ type: 'text', id: 'client_ip_header', placeholder: 'X-Forwarded-For' }}
