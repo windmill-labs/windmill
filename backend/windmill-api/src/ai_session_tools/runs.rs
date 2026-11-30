@@ -2513,6 +2513,10 @@ const MAX_SOURCE_CHARS: usize = MAX_SOURCE_BYTES / 3 * 4;
 /// photo. Decoding the largest peaks at about 400 MB, so a server decodes one at a time.
 const MAX_DECODED_BYTES: u64 = 256_000_000;
 static DECODE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// The most a decoder allocates besides the pixels, for the file's metadata mostly. A PNG's
+/// color profile is compressed, and the decoder's default allowance (512 MiB) lets a file of
+/// a few hundred KB inflate it to hundreds of MB.
+const MAX_METADATA_BYTES: u64 = 16_000_000;
 /// The images one answer carries at most, and their bytes together.
 const MAX_IMAGES: usize = 4;
 const MAX_IMAGES_BYTES: usize = 2 * MAX_IMAGE_BYTES;
@@ -2791,13 +2795,33 @@ async fn decode_inline_image(data: &str) -> Result<Attachment, Unattached> {
     image_from_bytes(bytes).await
 }
 
-/// A file within the limits as it is, typed by its bytes: the key or extension only says an
-/// image is worth reading, and a provider can refuse the whole request for an image whose
-/// bytes are not the type it is sent as. A file past them as a JPEG copy.
+/// A file within the limits as it is, a file past them as a JPEG copy. The header is read
+/// outside the decode slot, so an image within the limits never waits for another's copy.
 async fn image_from_bytes(bytes: Vec<u8>) -> Result<Attachment, Unattached> {
-    use base64::Engine;
-    use image::{ImageFormat, ImageReader};
-    let format = image::guess_format(&bytes)
+    let (bytes, format, as_is) = blocking(move || {
+        let format = image_format(&bytes)?;
+        let as_is = image_as_is(&bytes, format)?;
+        Ok((bytes, format, as_is))
+    })
+    .await?;
+    if let Some(attachment) = as_is {
+        return Ok(attachment);
+    }
+    let slot = DECODE_SLOT.acquire().await;
+    blocking(move || {
+        // Held until the decoding ends, also when the answer is no longer awaited.
+        let _slot = slot;
+        image_copy(&bytes, format)
+    })
+    .await
+}
+
+/// A file's type, read from its bytes: the key or extension only says an image is worth
+/// reading, and a provider can refuse the whole request for an image whose bytes are not the
+/// type it is sent as.
+fn image_format(bytes: &[u8]) -> Result<image::ImageFormat, Unattached> {
+    use image::ImageFormat;
+    image::guess_format(bytes)
         .ok()
         .filter(|format| {
             matches!(
@@ -2805,23 +2829,43 @@ async fn image_from_bytes(bytes: Vec<u8>) -> Result<Attachment, Unattached> {
                 ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
             )
         })
-        .ok_or_else(|| not_image("not a PNG, JPEG, GIF or WebP file"))?;
-    let (width, height) = ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+        .ok_or_else(|| not_image("not a PNG, JPEG, GIF or WebP file"))
+}
+
+/// The file itself, when it is within the limits.
+fn image_as_is(bytes: &[u8], format: image::ImageFormat) -> Result<Option<Attachment>, Unattached> {
+    use base64::Engine;
+    let (width, height) = image_reader(bytes, format)
         .into_dimensions()
         .map_err(|_| not_image("its width and height cannot be read"))?;
-    if bytes.len() <= MAX_IMAGE_BYTES && width.max(height) <= MAX_IMAGE_SIDE {
-        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let image = ToolImage { data, mime_type: format.to_mime_type() };
-        return Ok(Attachment { image, copy: None });
+    if bytes.len() > MAX_IMAGE_BYTES || width.max(height) > MAX_IMAGE_SIDE {
+        return Ok(None);
     }
-    let slot = DECODE_SLOT.acquire().await;
-    tokio::task::spawn_blocking(move || {
-        // Held until the decoding ends, also when the answer is no longer awaited.
-        let _slot = slot;
-        image_copy(&bytes, format)
-    })
-    .await
-    .unwrap_or_else(|_| Err(not_image("it cannot be decoded")))
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let image = ToolImage { data, mime_type: format.to_mime_type() };
+    Ok(Some(Attachment { image, copy: None }))
+}
+
+/// Work that takes CPU time, run off the async threads. A decoder that panics leaves the
+/// image out.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Unattached> + Send + 'static,
+) -> Result<T, Unattached> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| Err(not_image("it cannot be decoded")))
+}
+
+/// A reader whose decoder allocates at most `MAX_METADATA_BYTES` besides the pixels.
+fn image_reader(
+    bytes: &[u8],
+    format: image::ImageFormat,
+) -> image::ImageReader<std::io::Cursor<&[u8]>> {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_METADATA_BYTES);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader
 }
 
 /// A JPEG copy of an image, at most `COPY_SIDE` on its longest side and its quality lowered
@@ -2830,10 +2874,10 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
     use base64::Engine;
     use image::codecs::jpeg::JpegEncoder;
     use image::metadata::Orientation;
-    use image::{DynamicImage, ImageDecoder, ImageReader};
+    use image::{DynamicImage, ImageDecoder};
     let undecodable =
         |error: image::ImageError| not_image(&format!("it cannot be decoded: {error}"));
-    let mut decoder = ImageReader::with_format(std::io::Cursor::new(bytes), format)
+    let mut decoder = image_reader(bytes, format)
         .into_decoder()
         .map_err(undecodable)?;
     let (mut width, mut height) = decoder.dimensions();
@@ -4193,6 +4237,23 @@ mod tests {
         let gif = b"GIF89a\x10\x27\x10\x27\0\0\0,\0\0\0\0\x10\x27\x10\x27\0\x02\x02\x44\x01\0;";
         let refused = image_from_bytes(gif.to_vec()).await;
         assert!(matches!(refused, Err(Unattached { key: "too_large", .. })));
+    }
+
+    #[test]
+    fn a_color_profile_past_the_metadata_limit_is_dropped() {
+        use image::{ImageDecoder, ImageEncoder};
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder
+            .set_icc_profile(vec![0; MAX_METADATA_BYTES as usize + 1])
+            .unwrap();
+        encoder
+            .write_image(&[0; 3], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut decoder = image_reader(&png, image::ImageFormat::Png)
+            .into_decoder()
+            .unwrap();
+        assert_eq!(decoder.icc_profile().unwrap(), None);
     }
 
     #[test]
