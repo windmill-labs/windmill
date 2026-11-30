@@ -15,10 +15,16 @@
 	const MIN_COL_WIDTH = 60
 	const DEFAULT_COL_WIDTH = 150
 	const MAX_AUTO_COL_WIDTH = 400
-	// Header padding, its key and sort icons with their gaps, and the cell's right border.
-	const HEADER_CHROME = 49
+	// Header padding, the sort arrow with its gap (kept free so sorting never truncates the
+	// label), and the border.
+	const HEADER_CHROME = 34
+	// A key, link or join icon with its gap.
+	const HEADER_ICON_WIDTH = 16
 	// A pinned header's pin icon with its gap, and the thicker border at the pinned block's edge.
 	const PIN_CHROME = 17
+	// The filter button in a filterable column's header, with its margin.
+	const HEADER_FILTER_WIDTH = 24
+	const HEADER_FILTER_DEBOUNCE = 300
 	const CELL_PADDING = 18
 	// A double click starts with a click: following a foreign key waits this long
 	// so the double click can edit the cell instead.
@@ -45,6 +51,7 @@
 		Columns3,
 		EyeOff,
 		Download,
+		Filter,
 		KeyRound,
 		Link,
 		Merge,
@@ -107,6 +114,8 @@
 		joinTargets?: DbJoinTarget[]
 		/** Offered from the add-column button: adding a column to the table itself. */
 		onNewColumn?: () => void
+		/** Hides the button that downloads the loaded rows, for a file whose owner disabled downloads. */
+		disableDownload?: boolean
 	}
 	let {
 		dbTableOps,
@@ -116,7 +125,8 @@
 		onRowFilterApplied,
 		layoutStorageKey,
 		joinTargets,
-		onNewColumn
+		onNewColumn,
+		disableDownload = false
 	}: Props = $props()
 
 	const storedLayout = untrack(() =>
@@ -164,6 +174,65 @@
 	)
 	let columnFilters = $derived(columnFiltersOf(filters, filterSchema))
 	let hasFilters = $derived(!!quicksearch || !!filterWhere)
+	/** The column whose header filter is open, and the value typed there. A header filter
+	 * writes the same entry the search bar does, so each shows the other's filter. */
+	let headerFilter: { column: string; key: string; draft: string } | undefined = $state(undefined)
+	/** The typed value not yet written to `filters`. Written when typing pauses, and at once
+	 * when the popover closes or another column is typed in, so no keystroke is lost. */
+	let pendingHeaderFilter: { key: string; draft: string } | undefined
+	let headerFilterTimer: ReturnType<typeof setTimeout> | undefined
+	function setHeaderFilter(key: string, boolean: boolean, draft: string) {
+		const { [key]: current, ...rest } = filters
+		const trimmed = draft.trim()
+		const value = trimmed ? (boolean ? trimmed === 'true' : trimmed) : undefined
+		if (value === current) return
+		filters = value === undefined ? rest : { ...rest, [key]: value }
+	}
+	function flushHeaderFilter() {
+		clearTimeout(headerFilterTimer)
+		const pending = pendingHeaderFilter
+		pendingHeaderFilter = undefined
+		if (pending) setHeaderFilter(pending.key, false, pending.draft)
+	}
+	/** Filters as the reader types; a half-typed comparison such as `>` matches no row. */
+	function typeHeaderFilter(key: string, draft: string) {
+		if (pendingHeaderFilter && pendingHeaderFilter.key !== key) flushHeaderFilter()
+		if (headerFilter?.key === key) headerFilter.draft = draft
+		pendingHeaderFilter = { key, draft }
+		clearTimeout(headerFilterTimer)
+		headerFilterTimer = setTimeout(flushHeaderFilter, HEADER_FILTER_DEBOUNCE)
+	}
+	/** For a popover's content: Escape closes that popover only. Left to the window, it
+	 * would also close a drawer the table sits in. */
+	function escapeClosesOnly(close: () => void) {
+		return (e: KeyboardEvent) => {
+			if (e.key !== 'Escape') return
+			e.stopPropagation()
+			close()
+		}
+	}
+	/** Where focus goes when a header filter closes: back to its button, unless the click
+	 * that closed it put focus somewhere else (the search bar). */
+	function headerFilterCloseFocus(column: string): HTMLElement | null {
+		const active = document.activeElement
+		if (active && active !== document.body) return null
+		return (
+			scrollEl?.querySelector<HTMLElement>(
+				`[data-header-column="${CSS.escape(column)}"] [data-popover]`
+			) ?? null
+		)
+	}
+	function closeHeaderFilter() {
+		flushHeaderFilter()
+		headerFilter = undefined
+	}
+	/** The open popover's text: what was typed, unless the filter was changed from elsewhere
+	 * (the search bar, a chip removed) since. */
+	function headerFilterDraft(key: string): string {
+		const applied = filters[key] === undefined ? '' : String(filters[key])
+		const draft = headerFilter?.key === key ? headerFilter.draft : applied
+		return pendingHeaderFilter?.key === key || draft.trim() === applied ? draft : applied
+	}
 
 	$effect(() => {
 		const f = rowFilter
@@ -235,6 +304,9 @@
 			colDefs: dbTableOps.colDefs,
 			quicksearch,
 			filterWhere,
+			// Sources that filter rows themselves read the values: `>` and `abc` on a number
+			// column render the same SQL but are different requests.
+			columnFilters,
 			sort,
 			joins,
 			workspace: $operatingWorkspace,
@@ -245,18 +317,22 @@
 			// A refresh keeps the scroll position; a new query starts from the top.
 			const onlyRefreshed =
 				prevQuery && deepEqual({ ...query, refreshCount: 0 }, { ...prevQuery, refreshCount: 0 })
+			const onlySorted =
+				prevQuery && deepEqual({ ...query, sort: undefined }, { ...prevQuery, sort: undefined })
 			prevQuery = query
 			if (!onlyRefreshed && scrollEl) scrollEl.scrollTop = 0
-			reload()
+			reload(onlySorted)
 		})
 	})
 
-	function reload() {
+	/** `keepCount`: the rows are the same, only their order changed. */
+	function reload(keepCount = false) {
 		generation += 1
 		blocks = {}
 		endRow = undefined
-		rowCount = undefined
 		editing = undefined
+		if (keepCount && rowCount !== undefined) return
+		rowCount = undefined
 		if (!$operatingWorkspace) return
 		const gen = generation
 		dbTableOps
@@ -372,7 +448,10 @@
 		const sizedWidths = Object.fromEntries(
 			[...sizedColumns].filter((f) => widths[f] !== undefined).map((f) => [f, widths[f]])
 		)
-		if (Object.keys(sizedWidths).length) layout.widths = sizedWidths
+		if (Object.keys(sizedWidths).length) {
+			layout.widths = sizedWidths
+			layout.widthsFitFilterButton = true
+		}
 		if (Object.keys(pinned).length) layout.pinned = $state.snapshot(pinned)
 		if (joins.length) layout.joins = $state.snapshot(joins)
 		if (hidden.length) layout.hidden = $state.snapshot(hidden)
@@ -383,6 +462,8 @@
 	// ── Column widths ────────────────────────────────────────────────────────
 	let widths: Record<string, number> = $state({ ...storedLayout.widths })
 	let sizedColumns = new Set<string>(Object.keys(storedLayout.widths ?? {}))
+	// Widths saved before headers had a filter button can be too narrow for their label.
+	let widenStoredWidths = !storedLayout.widthsFitFilterButton
 	let autoSizedFor: ColumnDef[] | undefined
 
 	let measureCtx: CanvasRenderingContext2D | null | undefined
@@ -398,12 +479,23 @@
 		const family = getComputedStyle(scrollEl).fontFamily
 		const rows = loadedRows().slice(0, 300)
 		const next = { ...widths }
+		const headerWidth = (col: ColumnDef) =>
+			textWidth(col.field, `600 12px ${family}`) +
+			HEADER_CHROME +
+			(col.isprimarykey || fkByColumn[col.field] || joinedAliases.has(col.field)
+				? HEADER_ICON_WIDTH
+				: 0) +
+			(pinned[col.field] ? PIN_CHROME : 0) +
+			(filterSchema.keyOfColumn[col.field] ? HEADER_FILTER_WIDTH : 0)
 		for (const col of columns) {
-			if (only ? !only.includes(col.field) : sizedColumns.has(col.field)) continue
-			let w =
-				textWidth(col.field, `600 12px ${family}`) +
-				HEADER_CHROME +
-				(pinned[col.field] ? PIN_CHROME : 0)
+			if (only ? !only.includes(col.field) : sizedColumns.has(col.field)) {
+				if (!only && widenStoredWidths && next[col.field] !== undefined)
+					next[col.field] = Math.ceil(
+						Math.max(next[col.field], Math.min(MAX_AUTO_COL_WIDTH, headerWidth(col)))
+					)
+				continue
+			}
+			let w = headerWidth(col)
 			for (const row of rows) {
 				const text = formatCell(row[col.field]).slice(0, 200) || 'NULL'
 				w = Math.max(w, textWidth(text, `400 12px ${family}`) + CELL_PADDING)
@@ -412,6 +504,7 @@
 			next[col.field] = Math.ceil(Math.min(MAX_AUTO_COL_WIDTH, Math.max(MIN_COL_WIDTH, w)))
 			sizedColumns.add(col.field)
 		}
+		if (!only) widenStoredWidths = false
 		widths = next
 		saveLayout()
 	}
@@ -928,6 +1021,96 @@
 	{/if}
 {/snippet}
 
+{#snippet headerFilterButton(col: ColumnDef, key: string)}
+	{@const boolean = dbColumnKind(col.datatype) === 'boolean'}
+	{@const number = dbColumnKind(col.datatype) === 'number'}
+	{@const active = filters[key] !== undefined && filters[key] !== ''}
+	{@const open = headerFilter?.column === col.field}
+	<Popover
+		floatingConfig={{ strategy: 'fixed', placement: 'bottom-start' }}
+		closeFocus={() => headerFilterCloseFocus(col.field)}
+		bind:isOpen={
+			() => open,
+			(isOpen) => {
+				if (isOpen) {
+					flushHeaderFilter()
+					headerFilter = { column: col.field, key, draft: active ? String(filters[key]) : '' }
+				} else if (open) closeHeaderFilter()
+			}
+		}
+		class={twMerge(
+			'mr-1 flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-surface-hover',
+			active || open
+				? 'text-accent'
+				: 'text-secondary opacity-0 group-hover/header:opacity-100 focus-visible:opacity-100'
+		)}
+		triggerAttrs={{
+			'aria-label': `Filter ${col.field}`,
+			title: active ? `Filtered: ${filters[key]}` : `Filter ${col.field}`
+		}}
+	>
+		{#snippet trigger()}
+			<Filter size={12} />
+		{/snippet}
+		{#snippet content()}
+			<!-- svelte-ignore a11y_no_static_element_interactions -->
+			<div class="flex w-64 flex-col gap-2 p-3" onkeydown={escapeClosesOnly(closeHeaderFilter)}>
+				<span class="truncate text-xs font-semibold text-emphasis">Filter {col.field}</span>
+				{#if boolean}
+					<Select
+						items={[
+							{ label: 'true', value: 'true' },
+							{ label: 'false', value: 'false' }
+						]}
+						bind:value={
+							() => headerFilterDraft(key) || undefined,
+							(v) => {
+								if (headerFilter) headerFilter.draft = v ?? ''
+								setHeaderFilter(key, true, v ?? '')
+							}
+						}
+						placeholder="Value"
+						size="sm"
+					/>
+				{:else}
+					<TextInput
+						bind:value={() => headerFilterDraft(key), (v) => typeHeaderFilter(key, String(v ?? ''))}
+						size="sm"
+						inputProps={{
+							placeholder: number ? '10, >10, <=5' : 'Contains',
+							'aria-label': `Filter ${col.field}`,
+							onkeydown: (e: KeyboardEvent) => {
+								if (e.key === 'Enter') closeHeaderFilter()
+							}
+						}}
+					/>
+					<span class="text-2xs text-secondary">
+						{number
+							? 'A number, or a comparison: =, >, >=, <, <=, !='
+							: 'Rows whose value contains this text. Start with = for an exact match.'}
+					</span>
+				{/if}
+				{#if active}
+					<div class="flex justify-end">
+						<Button
+							variant="subtle"
+							unifiedSize="sm"
+							onClick={() => {
+								pendingHeaderFilter = undefined
+								clearTimeout(headerFilterTimer)
+								setHeaderFilter(key, boolean, '')
+								headerFilter = undefined
+							}}
+						>
+							Clear
+						</Button>
+					</div>
+				{/if}
+			</div>
+		{/snippet}
+	</Popover>
+{/snippet}
+
 {#snippet addColumnHeader()}
 	{#if canAddColumn}
 		<div
@@ -1041,18 +1224,23 @@
 />
 
 <div class="h-full relative flex flex-col">
-	<div class="flex justify-between items-center bg-surface-input pr-2">
-		<FilterSearchbar
-			class="grow rounded-none !border-0"
-			size="lg"
-			searchIconPosition="left"
-			dropdownMaxWidth={480}
-			dropdownOffsetY={1}
-			schema={filterSchema.schema}
-			bind:value={filters}
-			placeholder="Search, or filter by column..."
-		/>
-		<div class="flex shrink-0 items-center gap-2 text-xs text-secondary">
+	<div class="flex flex-wrap justify-between items-center bg-surface-input pr-2">
+		<!-- The search bar stops its mousedown, which an open header filter would take as an
+		     outside click; close that popover first so the bar gets the focus. -->
+		<div class="contents" onmousedowncapture={() => headerFilter && closeHeaderFilter()}>
+			<FilterSearchbar
+				class="grow min-w-48 rounded-none !border-0"
+				size="lg"
+				searchIconPosition="left"
+				dropdownMaxWidth={480}
+				dropdownOffsetY={1}
+				schema={filterSchema.schema}
+				bind:value={filters}
+				placeholder="Search, or filter by column..."
+			/>
+		</div>
+		<!-- Wraps under the search bar in a narrow panel rather than being cut off. -->
+		<div class="ml-auto flex shrink-0 items-center gap-2 pl-2 text-xs text-secondary">
 			{#if totalRows > 0 && endRow !== 0}
 				<span class="whitespace-nowrap">
 					{Math.min(firstVisible + 1, totalRows)}–{Math.min(lastVisible, totalRows)}
@@ -1061,14 +1249,16 @@
 					{/if}
 				</span>
 			{/if}
-			<Button
-				startIcon={{ icon: Download }}
-				variant="subtle"
-				unifiedSize="sm"
-				iconOnly
-				title="Download loaded rows as CSV"
-				onClick={downloadCsv}
-			/>
+			{#if !disableDownload}
+				<Button
+					startIcon={{ icon: Download }}
+					variant="subtle"
+					unifiedSize="sm"
+					iconOnly
+					title="Download loaded rows as CSV"
+					onClick={downloadCsv}
+				/>
+			{/if}
 			<div class="flex" bind:this={columnsAnchor}>
 				<Popover
 					floatingConfig={{ strategy: 'fixed', placement: 'bottom-end' }}
@@ -1088,7 +1278,12 @@
 						</Button>
 					{/snippet}
 					{#snippet content()}
-						<div class="flex w-60 flex-col py-1" data-testid="db-columns-picker">
+						<!-- svelte-ignore a11y_no_static_element_interactions -->
+						<div
+							class="flex w-60 flex-col py-1"
+							data-testid="db-columns-picker"
+							onkeydown={escapeClosesOnly(() => (columnsPickerOpen = false))}
+						>
 							<label
 								class="flex cursor-pointer items-center gap-2 border-b px-3 py-1.5 text-xs font-medium text-emphasis hover:bg-surface-hover"
 							>
@@ -1220,7 +1415,7 @@
 							{/if}
 							<div
 								class={twMerge(
-									'relative shrink-0 flex items-center border-r',
+									'group/header relative shrink-0 flex items-center border-r',
 									// Above the other header cells, whose resize handles sit at z-10.
 									pin ? 'sticky z-20 bg-surface-tertiary dark:bg-surface-input' : '',
 									// The pinned block's edge against the scrolling columns is a pixel thicker.
@@ -1257,6 +1452,9 @@
 										<Icon size={12} class="shrink-0 text-secondary" />
 									{/if}
 								</button>
+								{#if filterSchema.keyOfColumn[col.field]}
+									{@render headerFilterButton(col, filterSchema.keyOfColumn[col.field])}
+								{/if}
 								<!-- svelte-ignore a11y_no_static_element_interactions -->
 								<div
 									class="absolute -right-1 top-0 bottom-0 w-2 z-10 cursor-col-resize hover:bg-border-selected/50"

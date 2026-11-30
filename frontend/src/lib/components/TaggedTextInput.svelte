@@ -44,7 +44,9 @@
 			const currentText = getTextContent()
 			if (currentText !== value) {
 				updateDisplay(value)
-				if (!_preventCursorMoveOnNextSync) {
+				// Placing the caret focuses this input: never take focus from another field
+				// that wrote the value, such as a table's column filter.
+				if (!_preventCursorMoveOnNextSync && !typingElsewhere()) {
 					restoreCursor(value.length)
 					const cursorPos = getCursorPosition()
 					updateCurrentTag(cursorPos)
@@ -53,6 +55,15 @@
 		}
 		_preventCursorMoveOnNextSync = false
 	})
+
+	function typingElsewhere(): boolean {
+		const active = document.activeElement
+		return (
+			active instanceof HTMLElement &&
+			!contentEditableDiv.contains(active) &&
+			active.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])')
+		)
+	}
 
 	export function preventCursorMoveOnNextSync() {
 		_preventCursorMoveOnNextSync = true
