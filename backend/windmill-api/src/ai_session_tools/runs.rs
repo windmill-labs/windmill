@@ -2658,15 +2658,16 @@ async fn attach_result_images(
                 ImageRef::Inline { kind, .. } => Some(image_label(kind)),
                 ImageRef::S3 { .. } => None,
             };
-            let reads =
-                futures::future::join_all(refs.iter().take(MAX_IMAGES).map(|image| async move {
-                    let name = match image {
-                        ImageRef::S3 { key, .. } => Some(*key),
-                        ImageRef::Inline { .. } => None,
-                    };
-                    (name, read_image(ctx, image).await)
-                }))
-                .await;
+            // One after another: a file to copy is held whole, up to 30 MB, while it waits for
+            // the decode slot.
+            let mut reads = Vec::new();
+            for image in refs.iter().take(MAX_IMAGES) {
+                let name = match image {
+                    ImageRef::S3 { key, .. } => Some(*key),
+                    ImageRef::Inline { .. } => None,
+                };
+                reads.push((name, read_image(ctx, image).await));
+            }
             (label, refs.len(), reads)
         }
     };
@@ -2885,7 +2886,11 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
         let why = format!("{width}x{height} px, too large to decode");
         return Err(Unattached { key: "too_large", why });
     }
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let orientation = match format {
+        image::ImageFormat::WebP => webp_orientation(bytes),
+        _ => decoder.orientation().ok(),
+    }
+    .unwrap_or(Orientation::NoTransforms);
     let mut pixels = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
     if width.max(height) > COPY_SIDE {
         pixels = pixels.thumbnail(COPY_SIDE, COPY_SIDE);
@@ -2921,6 +2926,15 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
         MAX_IMAGE_BYTES as f64 / 1e6
     );
     Err(Unattached { key: "too_large", why })
+}
+
+/// A WebP's orientation, from its EXIF chunk. image's WebP decoder ignores `max_alloc`, and
+/// allocates an EXIF chunk at the length its header declares, up to 4 GB, before reading it,
+/// so the chunk is read through image-webp with the metadata limit.
+fn webp_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    decoder.set_memory_limit(MAX_METADATA_BYTES as usize);
+    image::metadata::Orientation::from_exif_chunk(&decoder.exif_metadata().ok()??)
 }
 
 /// An image's pixels as RGB, its transparent parts over white: a JPEG keeps no transparency,
@@ -4254,6 +4268,28 @@ mod tests {
             .into_decoder()
             .unwrap();
         assert_eq!(decoder.icc_profile().unwrap(), None);
+    }
+
+    #[test]
+    fn a_webp_exif_chunk_past_the_metadata_limit_is_not_read() {
+        use image::ImageEncoder;
+        // EXIF orientation 6: viewers turn the image a quarter turn clockwise.
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec();
+        let copy = |exif: &[u8]| {
+            let mut webp = Vec::new();
+            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+            encoder.set_exif_metadata(exif.to_vec()).unwrap();
+            encoder
+                .write_image(&[0; 6], 2, 1, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            image_copy(&webp, image::ImageFormat::WebP)
+                .unwrap()
+                .copy
+                .unwrap()
+        };
+        assert_eq!(copy(&exif), "a 1x2 JPEG copy of the 1x2 px file");
+        exif.resize(MAX_METADATA_BYTES as usize + 1, 0);
+        assert_eq!(copy(&exif), "a 2x1 JPEG copy of the 2x1 px file");
     }
 
     #[test]

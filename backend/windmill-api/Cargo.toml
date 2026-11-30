@@ -108,6 +108,7 @@ hex.workspace = true
 base64.workspace = true
 base32.workspace = true
 image.workspace = true
+image-webp.workspace = true
 serde_urlencoded.workspace = true
 serde_yml.workspace = true
 cron.workspace = true

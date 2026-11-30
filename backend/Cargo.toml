@@ -619,6 +619,7 @@ dashmap = "6.1.0"
 gosyn = "0.2.6"
 bytes = "1.4.0"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+image-webp = "0.2.4"
 gethostname = "0.4.3"
 # Not pinned exactly: the excluded `parsers/windmill-parser-wasm` workspace pins
 # =0.2.103 to match its vendored `cli/wasm/*` artifacts, yet path-depends on
