@@ -360,7 +360,7 @@ async fn test_deployed_app_s3_presigned_bypasses_gate(db: Pool<Postgres>) -> any
     Ok(())
 }
 
-/// Seed a completed job whose result carries an s3 object. `app_trigger` sets the
+/// Seed a completed job with `result`, which carries s3 objects. `app_trigger` sets the
 /// app-origination marker exactly as `execute_component` stamps it: `Some(app_path)`
 /// => `trigger_kind = 'app'` + `trigger = <app_path>` (an app-launched run);
 /// `None` => an ordinary direct `/jobs/run` (no app marker). `created_by` is the user
@@ -369,9 +369,8 @@ async fn seed_completed_job(
     db: &Pool<Postgres>,
     created_by: &str,
     app_trigger: Option<&str>,
-    s3_key: &str,
+    result: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let result = format!(r#"{{"s3":"{s3_key}"}}"#);
     sqlx::query(
         r#"
         WITH j AS (
@@ -437,10 +436,33 @@ async fn test_deployed_app_s3_onbehalf_flow_script_provenance(
 
     // Seed the produced-file jobs (all within the 3h window). The gate's `created_by`
     // filter uses "anonymous" for an unauthenticated caller.
-    seed_completed_job(&db, "anonymous", Some(FS_APP), OWN_KEY).await?;
-    seed_completed_job(&db, "test-user-2", Some(FS_APP), OTHER_CALLER_KEY).await?;
-    seed_completed_job(&db, "anonymous", Some(OTHER_APP), OTHER_APP_KEY).await?;
-    seed_completed_job(&db, "anonymous", None, FORGED_KEY).await?;
+    // A result that is a list of S3 objects, one of them in a secondary storage.
+    const LISTED_KEY: &str = "results/listed.csv";
+    const SECONDARY_KEY: &str = "results/secondary.csv";
+
+    seed_completed_job(&db, "anonymous", Some(FS_APP), json!({ "s3": OWN_KEY })).await?;
+    seed_completed_job(
+        &db,
+        "test-user-2",
+        Some(FS_APP),
+        json!({ "s3": OTHER_CALLER_KEY }),
+    )
+    .await?;
+    seed_completed_job(
+        &db,
+        "anonymous",
+        Some(OTHER_APP),
+        json!({ "s3": OTHER_APP_KEY }),
+    )
+    .await?;
+    seed_completed_job(&db, "anonymous", None, json!({ "s3": FORGED_KEY })).await?;
+    seed_completed_job(
+        &db,
+        "anonymous",
+        Some(FS_APP),
+        json!([{ "s3": LISTED_KEY }, { "s3": SECONDARY_KEY, "storage": "secondary" }]),
+    )
+    .await?;
 
     let denied = |body: &str| body.contains("is not accessible from this app");
     // Anonymous GET (borrows `ws`, reusable across calls: the URL is built before the
@@ -489,6 +511,26 @@ async fn test_deployed_app_s3_onbehalf_flow_script_provenance(
     assert!(
         denied(&body),
         "key produced by a different app must stay denied: {body}"
+    );
+
+    // Each object of a list result clears the gate, in the storage the result names only.
+    let body = anon_body(format!("download_s3_file/{FS_APP}?s3={LISTED_KEY}")).await;
+    assert!(
+        !denied(&body),
+        "a key from a list result must clear the gate: {body}"
+    );
+    let body = anon_body(format!(
+        "download_s3_file/{FS_APP}?s3={SECONDARY_KEY}&storage=secondary"
+    ))
+    .await;
+    assert!(
+        !denied(&body),
+        "a key in its own storage must clear the gate: {body}"
+    );
+    let body = anon_body(format!("download_s3_file/{FS_APP}?s3={SECONDARY_KEY}")).await;
+    assert!(
+        denied(&body),
+        "a key requested from another storage than its result's must stay denied: {body}"
     );
 
     Ok(())
