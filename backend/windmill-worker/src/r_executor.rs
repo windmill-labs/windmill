@@ -10,6 +10,7 @@ use uuid::Uuid;
 use windmill_common::{
     client::AuthedClient,
     error::Error,
+    sensitive_log_masks,
     utils::calculate_hash,
     worker::{write_file, Connection, RlangAnnotations},
 };
@@ -50,8 +51,11 @@ lazy_static::lazy_static! {
 const DEFAULT_CRAN_REPO_URL: &str = "https://cloud.r-project.org";
 
 /// The CRAN mirror configured for this workspace (or instance), if any.
+///
+/// renv echoes the full repository URL when a download fails, so credentials in it are
+/// registered with the job's log masks before any R process sees the URL.
 async fn configured_cran_repo_url(job_id: &Uuid, w_id: &str, conn: &Connection) -> Option<String> {
-    read_ee_registry_with_workspace_override(
+    let repo = read_ee_registry_with_workspace_override(
         CRAN_REPO_URL.read().await.clone(),
         "cran_repo_url",
         "CRAN repository url",
@@ -60,7 +64,20 @@ async fn configured_cran_repo_url(job_id: &Uuid, w_id: &str, conn: &Connection) 
         conn,
     )
     .await
-    .map(|s| s.trim().to_string())
+    .map(|s| s.trim().to_string())?;
+    if let Ok(parsed) = url::Url::parse(&repo) {
+        if let Some(password) = parsed.password() {
+            sensitive_log_masks::register_secret_for_job(
+                *job_id,
+                &format!("{}:{}", parsed.username(), password),
+            );
+            sensitive_log_masks::register_secret_for_job(*job_id, password);
+        } else if !parsed.username().is_empty() {
+            // A bare userinfo is commonly a token.
+            sensitive_log_masks::register_secret_for_job(*job_id, parsed.username());
+        }
+    }
+    Some(repo)
 }
 
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
@@ -859,7 +876,9 @@ tryCatch({{
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_r_double_quoted, parse_renv_lock, validate_renv_package};
+    use super::{
+        escape_r_double_quoted, parse_renv_lock, strip_repo_credentials, validate_renv_package,
+    };
 
     #[test]
     fn test_validate_renv_package_accepts_real() {
@@ -916,5 +935,17 @@ mod tests {
         let pkgs = parse_renv_lock(lock).unwrap();
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "ggplot2");
+    }
+
+    #[test]
+    fn test_strip_repo_credentials() {
+        let lock = r#"{"R":{"Version":"4.4.1","Repositories":[{"Name":"CRAN","URL":"https://u:s3cret@nexus.example.com/repository/cran"}]},"Packages":{}}"#;
+        let stripped = strip_repo_credentials(lock.to_string());
+        assert!(!stripped.contains("s3cret") && !stripped.contains("u:"));
+        assert!(stripped.contains("https://nexus.example.com/repository/cran"));
+
+        let clean =
+            r#"{"R":{"Repositories":[{"Name":"CRAN","URL":"https://cloud.r-project.org"}]}}"#;
+        assert_eq!(strip_repo_credentials(clean.to_string()), clean);
     }
 }
