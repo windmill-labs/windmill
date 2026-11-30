@@ -102,6 +102,14 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     .await;
     token(
         &db,
+        "ROLERUN_TOKEN",
+        admin,
+        &["mcp:all", "mcp:read_run"],
+        true,
+    )
+    .await;
+    token(
+        &db,
         "ROLESEL_TOKEN",
         admin,
         &["mcp:scripts:u/test-user/outside"],
@@ -125,7 +133,7 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
         json!({"access": "runnables", "scripts": ["u/test-user/in_set"]}),
     )
     .await;
-    for t in ["ROLEPLAIN_TOKEN", "ROLESESS_TOKEN"] {
+    for t in ["ROLEPLAIN_TOKEN", "ROLESESS_TOKEN", "ROLERUN_TOKEN"] {
         for url in [WORKSPACE, DEFAULT, GATEWAY] {
             assert_eq!(tools(port, url, t).await, ["in_set"], "{t} {url}");
         }

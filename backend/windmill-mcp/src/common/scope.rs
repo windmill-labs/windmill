@@ -79,6 +79,11 @@ impl McpScopeConfig {
                     self.scripts = intersect_patterns(&self.scripts, scripts);
                     self.flows = intersect_patterns(&self.flows, flows);
                 }
+                // `mcp:all mcp:read_run` runs any deployed runnable, so these too; the tools
+                // server otherwise reads `read_run` as read only.
+                if self.all {
+                    self.read_run = false;
+                }
                 self.all = false;
                 self.granular = true;
                 self.hub_apps = None;
@@ -423,6 +428,9 @@ mod tests {
         let both = selection.limited_by(&limit);
         assert_eq!(both.scripts, ["f/ops/sub/*", "f/a/x"]);
         assert!(both.flows.is_empty());
+
+        assert!(!parse(&["mcp:all", "mcp:read_run"]).limited_by(&limit).read_run);
+        assert!(parse(&["mcp:all", "mcp:read_only"]).limited_by(&limit).read_only);
 
         let favorites = parse(&["mcp:favorites"]).limited_by(&limit);
         assert!(favorites.favorites && favorites.granular);

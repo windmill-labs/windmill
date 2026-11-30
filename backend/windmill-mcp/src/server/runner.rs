@@ -683,12 +683,18 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         let mut scope_config =
             parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
         scope_config.no_endpoints |= no_endpoints;
+        // Refused in the single-workspace arm, so the refusal is audited as any other.
+        let mut refused = None;
         if let McpMode::Single(workspace_id) = &mode {
-            if let Some(limit) = self.backend.mcp_limit(&auth, workspace_id).await? {
-                if matches!(limit, McpLimit::Off | McpLimit::ReadOnly) {
-                    return Err(limit_refusal(workspace_id, &limit));
+            match self.backend.mcp_limit(&auth, workspace_id).await {
+                Ok(Some(limit)) => {
+                    if matches!(limit, McpLimit::Off | McpLimit::ReadOnly) {
+                        refused = Some(limit_refusal(workspace_id, &limit));
+                    }
+                    scope_config = scope_config.limited_by(&limit);
                 }
-                scope_config = scope_config.limited_by(&limit);
+                Ok(None) => {}
+                Err(e) => refused = Some(e),
             }
         }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
@@ -700,17 +706,21 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         // client for input, so the MRTR variants of `CallToolResponse` are never built.
         let result = match mode {
             McpMode::Single(workspace_id) => {
-                let result = self
-                    .call_tool_single(
-                        &auth,
-                        &workspace_id,
-                        &scope_config,
-                        read_only,
-                        request.name.clone(),
-                        args,
-                        &mcp_request,
-                    )
-                    .await;
+                let result = match refused {
+                    Some(e) => Err(e),
+                    None => {
+                        self.call_tool_single(
+                            &auth,
+                            &workspace_id,
+                            &scope_config,
+                            read_only,
+                            request.name.clone(),
+                            args,
+                            &mcp_request,
+                        )
+                        .await
+                    }
+                };
                 let refusal = result.as_ref().err().map(|e| e.message.as_ref());
                 self.backend
                     .after_tool_call(&auth, &workspace_id, &request.name, refusal)

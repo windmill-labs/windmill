@@ -74,6 +74,11 @@ async fn lapsed_license_freezes_roles(db: Pool<Postgres>) {
     check_frozen_overrides(&instance, &previous, &RoleOverrides::new())
         .expect("removing a workspace-only role stays open");
 
+    let mut capped_auditor = previous.clone();
+    capped_auditor.get_mut("auditor").unwrap().mcp =
+        Some(McpRoleSetting { access: McpRoleAccess::Off, ..Default::default() });
+    check_frozen_overrides(&instance, &capped_auditor, &previous)
+        .expect("removing a workspace-only role's MCP setting stays open");
     let mcp = |access: McpRoleAccess| {
         RoleOverrides::from([(
             "developer".to_string(),

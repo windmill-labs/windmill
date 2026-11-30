@@ -622,7 +622,14 @@ pub fn check_frozen_overrides(
         return Ok(());
     }
     for (name, o) in next {
-        if !instance.iter().any(|d| &d.name == name) && previous.get(name) != Some(o) {
+        let only_removes_mcp = o.mcp.is_none()
+            && previous
+                .get(name)
+                .is_some_and(|p| RoleOverride { mcp: None, ..p.clone() } == *o);
+        if !instance.iter().any(|d| &d.name == name)
+            && previous.get(name) != Some(o)
+            && !only_removes_mcp
+        {
             return Err(Error::BadRequest(format!(
                 "changing workspace role `{name}` requires a valid Windmill Enterprise Edition license"
             )));
