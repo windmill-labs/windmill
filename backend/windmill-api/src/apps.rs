@@ -6118,12 +6118,14 @@ async fn check_if_allowed_to_access_s3_file_from_app(
         keys.iter()
             .any(|key| key.s3_path == file_query.s3 && key.storage == file_query.storage)
     }) || {
+        // The result is the S3 object itself or a list of them.
         sqlx::query_scalar!(
             r#"SELECT EXISTS (
                 SELECT 1 FROM v2_job_completed c JOIN v2_job j USING (id)
                 WHERE j.workspace_id = $2
                     AND c.started_at > now() - interval '3 hours'
-                    AND c.result @> ('{"s3":"' || $1 ||  '"}')::jsonb
+                    AND (c.result @> jsonb_build_object('s3', $1::text)
+                        OR c.result @> jsonb_build_array(jsonb_build_object('s3', $1::text)))
                     AND j.trigger_kind = 'app'
                     AND j.trigger = $3
                     AND j.created_by = $4

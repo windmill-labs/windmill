@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                SELECT 1 FROM v2_job_completed c JOIN v2_job j USING (id)\n                WHERE j.workspace_id = $2\n                    AND c.started_at > now() - interval '3 hours'\n                    AND (c.result @> jsonb_build_object('s3', $1::text)\n                        OR c.result @> jsonb_build_array(jsonb_build_object('s3', $1::text)))\n                    AND j.trigger_kind = 'app'\n                    AND j.trigger = $3\n                    AND j.created_by = $4\n            )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "06426813f58b1210d423f7a94cd3e165c5c33ffacad0e5b52bea252feb1486c3"
+}
