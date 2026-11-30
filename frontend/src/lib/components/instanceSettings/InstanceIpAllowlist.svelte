@@ -59,14 +59,7 @@
 	)
 	let status = $derived(diagnostics.current)
 	let ownIp = $derived(status?.enforced_client_ip ?? undefined)
-	// Mirrors the server's rule: proxies named, and not the whole private range.
-	const PRIVATE_RANGES = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7']
-	let trustExplicit = $derived(
-		status
-			? status.trusted_proxies_set &&
-					!PRIVATE_RANGES.every((n) => status.enforced.networks.includes(n))
-			: true
-	)
+	let trustExplicit = $derived(status?.trust_is_explicit ?? true)
 	let disabled = $derived(!licensed)
 
 	function lines(s: string): string[] {
@@ -136,9 +129,9 @@
 <div class="flex flex-col gap-4 p-4 rounded-md border">
 	{#if !trustExplicit}
 		<Alert type="warning" title="Name your trusted proxies first">
-			The allowlist needs your reverse proxies named in Trusted proxies above, and saved, rather than
-			the whole private range: while every private address is trusted as a proxy, any host on that
-			network, a Windmill job included, could claim an allowlisted address.
+			The allowlist needs your reverse proxies named in Trusted proxies above, and saved, none of them
+			a whole private range such as 10.0.0.0/8: every host of a trusted network, a Windmill job
+			included, could claim an allowlisted address.
 		</Alert>
 	{/if}
 	{#if status?.attributed?.cloudflare}

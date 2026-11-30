@@ -709,11 +709,16 @@ impl ClientIpSettings {
             .map(|p| resolve_client_ip(p, &peer.headers, &self.enforced))
     }
 
-    /// Proxies were named, and not the whole private range: with every private address trusted,
-    /// any host on that network can name its own client address.
+    /// Proxies were named, and none of them is a whole private block or wider (`private`,
+    /// `10.0.0.0/8`, `0.0.0.0/0`): every host of a trusted network can name its own client
+    /// address, which is the whole network a job runs on when that is a private block.
     pub fn trust_is_explicit(&self) -> bool {
         self.trusted_proxies_set
-            && !nets(PRIVATE).all(|p| self.enforced.trusted.iter().any(|t| t.contains(&p)))
+            && !self
+                .enforced
+                .trusted
+                .iter()
+                .any(|t| nets(PRIVATE).any(|p| t.contains(&p)))
     }
 
     /// Whether `peer` sends this request on its own behalf: it is loopback or a trusted proxy and
@@ -915,6 +920,8 @@ pub struct ClientIpDiagnostics {
     pub client_ip: Option<String>,
     pub enforced_client_ip: Option<String>,
     pub trusted_proxies_set: bool,
+    /// [`ClientIpSettings::trust_is_explicit`]: what the instance IP allowlist needs.
+    pub trust_is_explicit: bool,
     pub client_ip_header: Option<String>,
     pub enforced: TrustView,
     pub attributed: Option<TrustView>,
@@ -974,6 +981,7 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
         client_ip: s_ip(s.attributed()),
         enforced_client_ip: s_ip(&s.enforced),
         trusted_proxies_set: s.trusted_proxies_set,
+        trust_is_explicit: s.trust_is_explicit(),
         client_ip_header: s.enforced.header.as_ref().map(|h| h.to_string()),
         enforced: trust_view(&s.enforced, s.enforced.cloudflare),
         attributed: s

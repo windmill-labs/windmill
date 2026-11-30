@@ -35198,6 +35198,9 @@ components:
           description: as token IP allowlists see it
         trusted_proxies_set:
           type: boolean
+        trust_is_explicit:
+          type: boolean
+          description: proxies named, none a whole private block or wider; what the instance IP allowlist needs
         client_ip_header:
           type: string
           nullable: true
@@ -35261,6 +35264,7 @@ components:
               - requests
       required:
         - trusted_proxies_set
+        - trust_is_explicit
         - configuration
         - enforced
         - forwarders

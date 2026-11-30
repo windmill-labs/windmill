@@ -877,9 +877,14 @@ pub async fn set_global_setting(
         let cleared = value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty());
         let written =
             std::collections::HashMap::from([(key.as_str(), (!cleared).then(|| value.clone()))]);
-        instance_ip_allowlist::check_settings_write(&db, &written, Some(&request)).await?;
+        instance_ip_allowlist::serialized(&db, async {
+            instance_ip_allowlist::check_settings_write(&db, &written, Some(&request)).await?;
+            set_global_setting_internal(&db, key.clone(), value.clone()).await
+        })
+        .await?;
+    } else {
+        set_global_setting_internal(&db, key.clone(), value.clone()).await?;
     }
-    set_global_setting_internal(&db, key.clone(), value.clone()).await?;
     if key == INSTANCE_IP_ALLOWLIST_SETTING {
         instance_ip_allowlist::log_write(Some(&value));
     }
@@ -1040,6 +1045,9 @@ async fn run_setting_post_write_hook(db: &DB, key: &str) -> error::Result<()> {
     // that saved it reads the new trust back.
     if windmill_common::client_ip::SETTING_KEYS.contains(&key) {
         windmill_common::client_ip::reload(db).await;
+    }
+    if key == INSTANCE_IP_ALLOWLIST_SETTING {
+        instance_ip_allowlist::reload(db).await;
     }
     Ok(())
 }
@@ -1447,8 +1455,18 @@ async fn set_instance_config(
     Json(desired): Json<InstanceConfig>,
 ) -> error::Result<()> {
     require_super_admin(&db, &authed).await?;
+    // Read, checked and written as one: see `instance_ip_allowlist::serialized`.
+    instance_ip_allowlist::serialized(&db, apply_instance_config(&db, &authed, &request, desired))
+        .await
+}
 
-    let current = InstanceConfig::from_db(&db)
+async fn apply_instance_config(
+    db: &DB,
+    authed: &ApiAuthed,
+    request: &RequestPeer,
+    desired: InstanceConfig,
+) -> error::Result<()> {
+    let current = InstanceConfig::from_db(db)
         .await
         .map_err(|e| error::Error::internal_err(e.to_string()))?;
 
@@ -1498,7 +1516,7 @@ async fn set_instance_config(
             .map(|(k, v)| (k.as_str(), Some(v.clone())))
             .chain(settings_diff.deletes.iter().map(|k| (k.as_str(), None)))
             .collect();
-        instance_ip_allowlist::check_settings_write(&db, &written, Some(&request)).await?;
+        instance_ip_allowlist::check_settings_write(db, &written, Some(request)).await?;
         let allowlist_written = settings_diff
             .upserts
             .iter()
@@ -1519,7 +1537,7 @@ async fn set_instance_config(
             run_setting_pre_write_hook(&db, WORKSPACE_ROLES_SETTING, &serde_json::Value::Null)
                 .await?;
         }
-        let auditor = InstanceConfigAuditor { db: &db, author: &authed, source: None };
+        let auditor = InstanceConfigAuditor { db, author: authed, source: None };
         // The external-instance write removes its own key from the diff.
         windmill_common::external_instance_pg::write_external_instance_pg_from_diff(
             &db,
@@ -1573,7 +1591,7 @@ async fn set_instance_config(
         instance_config::apply_configs_diff(
             &db,
             &configs_diff,
-            &InstanceConfigAuditor { db: &db, author: &authed, source: None },
+            &InstanceConfigAuditor { db, author: authed, source: None },
         )
         .await
         .map_err(|e| error::Error::internal_err(e.to_string()))?;

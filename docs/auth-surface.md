@@ -400,12 +400,15 @@ Symbols, not line numbers, are cited: they drift less.
   refuses an `/api/` request before routing and authentication when its *enforced* client IP is
   not listed; static assets and `/.well-known/` are not checked. Never the attributed view: behind
   Cloudflare it sees the edge, and only Cloudflare Access or authenticated origin pulls restrict
-  an origin there. It may be in force only under named trusted proxies that do not cover the whole
-  private range (`ClientIpSettings::trust_is_explicit`; a client IP header alone does not count):
-  otherwise any host on that network names its own address, or is passed as a proxy. Every write
+  an origin there. It may be in force only under named trusted proxies none of which covers a whole
+  private block (`ClientIpSettings::trust_is_explicit`: `private`, `10.0.0.0/8` or wider are refused,
+  and a client IP header alone does not count): every host of a trusted network names its own address. Every write
   of the list or of the trust settings, per key, bulk or the declarative sync, goes through
   `check_settings_write`, which resolves the trust it would put in force (`client_ip::settings_with`)
-  and, for a request, refuses a result that leaves the writer's own address out under that trust.
+  and, for a request, refuses a result that leaves the writer's own address out under that trust,
+  unless the writer is a request the list always passes. The check and the write run under one
+  advisory lock (`serialized`): the Client IP page saves each key as its own request, and two
+  unserialized writes would each be checked against the other's old value.
   Turning the list off is always allowed; the license is checked only when the list is written, a
   lapsed license keeps a stored list enforced, and a CE build ignores one. Always passing: requests
   with no connect info (in-process dispatch), a worker process's own API, a loopback peer or trusted
@@ -415,8 +418,9 @@ Symbols, not line numbers, are cited: they drift less.
   `BASE_INTERNAL_URL` from addresses no server can know; a job token proves no more than running
   code on a worker, which already reaches the API. Everything else outside the list passes only
   through a named exemption (webhooks, which native trigger deliveries call too; HTTP routes;
-  GitHub/GitLab webhooks, GCP/Azure pushes and Slack/Teams callbacks; public apps; health; the
-  agent worker protocol, not `create_agent_token`) or a listed path prefix, matched on whole
+  GitHub/GitLab webhooks, GCP/Azure pushes and Slack/Teams callbacks; public apps, with
+  `ee_license` but not `users/whoami`; health; the agent worker protocol, its routes named one by
+  one so the superadmin ones beside them stay behind the list) or a listed path prefix, matched on whole
   segments, never on the query. Recovery: `INSTANCE_IP_ALLOWLIST_DISABLED=true` and a restart, or
   setting `enabled` to false in `global_settings`, which every server, MCP ones included, reloads
   within seconds.
