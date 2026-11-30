@@ -2287,6 +2287,29 @@ paths:
             application/json:
               schema: {}
 
+  /settings/client_ip_trust:
+    get:
+      summary: whether a whole private range is trusted as proxies
+      description: |
+        Any signed-in user. True while a whole private range is trusted as proxies (the default
+        with nothing configured, `private`, or a range such as 10.0.0.0/8): a host on the
+        instance's private network can then claim an address a token's allowlist accepts.
+      operationId: getClientIpTrust
+      tags:
+        - setting
+      responses:
+        "200":
+          description: whether a whole private range is trusted as proxies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  private_ranges_trusted:
+                    type: boolean
+                required:
+                  - private_ranges_trusted
+
   /settings/client_ip_diagnostics:
     get:
       summary: what the server believes about the caller's client IP and the proxies it has seen
@@ -35198,6 +35221,9 @@ components:
           description: as token IP allowlists see it
         trusted_proxies_set:
           type: boolean
+        private_ranges_trusted:
+          type: boolean
+          description: a whole private range is trusted, so any host on the private network can name its own client address
         client_ip_header:
           type: string
           nullable: true
@@ -35208,6 +35234,37 @@ components:
           allOf:
             - $ref: "#/components/schemas/ClientIpTrustView"
           nullable: true
+        configuration:
+          description: what the trust is built from; a value whose environment variable is set cannot be changed from the settings
+          type: object
+          properties:
+            trusted_proxies:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+            trust_cloudflare:
+              type: object
+              properties:
+                value:
+                  type: boolean
+                from_env:
+                  type: boolean
+              required: [value, from_env]
+            client_ip_header:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+          required: [trusted_proxies, trust_cloudflare, client_ip_header]
         forwarders:
           type: array
           items:
@@ -35230,6 +35287,8 @@ components:
               - requests
       required:
         - trusted_proxies_set
+        - private_ranges_trusted
+        - configuration
         - enforced
         - forwarders
 

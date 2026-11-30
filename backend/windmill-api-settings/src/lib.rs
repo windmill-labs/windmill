@@ -150,6 +150,7 @@ pub fn global_service() -> Router {
         .route("/local", get(get_local_settings))
         .route("/envs", get(get_local_settings))
         .route("/client_ip_diagnostics", get(client_ip_diagnostics))
+        .route("/client_ip_trust", get(client_ip_trust))
         .route(
             "/global/{key}",
             post(set_global_setting).get(get_global_setting),
@@ -817,6 +818,15 @@ async fn client_ip_diagnostics(
     )))
 }
 
+/// Whether a whole private range is trusted as proxies, for whoever is restricting a token to IP
+/// addresses: a host on that network can then claim an allowed one. Any signed-in user, not
+/// anonymous callers, who would learn whether forwarding headers from inside are believed.
+async fn client_ip_trust(_authed: ApiAuthed) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "private_ranges_trusted": windmill_common::client_ip::private_ranges_trusted()
+    }))
+}
+
 #[derive(serde::Deserialize)]
 pub struct Value {
     pub value: Option<serde_json::Value>,
@@ -1021,6 +1031,11 @@ async fn run_setting_post_write_hook(db: &DB, key: &str) -> error::Result<()> {
     if key == WORKSPACE_ROLES_SETTING {
         windmill_common::roles::after_instance_roles_write(db).await?;
     }
+    // The other servers apply it on the settings change event; this one at once, so the page
+    // that saved it reads the new trust back.
+    if windmill_common::client_ip::SETTING_KEYS.contains(&key) {
+        windmill_common::client_ip::reload(db).await;
+    }
     Ok(())
 }
 
@@ -1032,6 +1047,10 @@ async fn run_setting_pre_write_hook(
     value: &serde_json::Value,
 ) -> error::Result<()> {
     match key {
+        k if windmill_common::client_ip::SETTING_KEYS.contains(&k) => {
+            windmill_common::client_ip::validate_setting(k, value)
+                .map_err(|e| error::Error::BadRequest(format!("{k}: {e}")))?;
+        }
         #[cfg(feature = "oauth2")]
         windmill_common::global_settings::OAUTH_SETTING => {
             let previous = windmill_common::global_settings::load_value_from_global_settings(

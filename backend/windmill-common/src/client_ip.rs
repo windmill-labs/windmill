@@ -65,6 +65,17 @@ const CLOUDFLARE: &[&str] = &[
 
 const HOST_REFRESH: Duration = Duration::from_secs(15);
 
+/// The global settings the trust is built from. Each is overridden by its environment variable
+/// (`TRUSTED_PROXIES`, `TRUST_CLOUDFLARE`, `CLIENT_IP_HEADER`) when that is set.
+pub const TRUSTED_PROXIES_SETTING: &str = "trusted_proxies";
+pub const TRUST_CLOUDFLARE_SETTING: &str = "trust_cloudflare";
+pub const CLIENT_IP_HEADER_SETTING: &str = "client_ip_header";
+pub const SETTING_KEYS: &[&str] = &[
+    TRUSTED_PROXIES_SETTING,
+    TRUST_CLOUDFLARE_SETTING,
+    CLIENT_IP_HEADER_SETTING,
+];
+
 pub struct ClientIpConfig {
     trusted: Vec<IpNet>,
     /// Hostnames in `TRUSTED_PROXIES` (a compose service such as `caddy`), re-resolved every
@@ -79,8 +90,12 @@ pub struct ClientIpConfig {
 static CLOUDFLARE_NETS: LazyLock<Vec<IpNet>> = LazyLock::new(|| nets(CLOUDFLARE).collect());
 
 impl ClientIpConfig {
-    fn new(trusted_proxies: &str, cloudflare: bool, header: Option<HeaderName>) -> Self {
-        let (mut trusted, hosts) = parse_trusted_proxies(trusted_proxies);
+    fn new(
+        mut trusted: Vec<IpNet>,
+        hosts: Vec<String>,
+        cloudflare: bool,
+        header: Option<HeaderName>,
+    ) -> Self {
         if cloudflare {
             trusted.extend(nets(CLOUDFLARE));
         }
@@ -109,31 +124,109 @@ impl ClientIpConfig {
     }
 }
 
+/// A value the trust is built from, and whether its environment variable set it, which makes
+/// the setting read-only on the Client IP page.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Configured<T> {
+    pub value: T,
+    pub from_env: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClientIpConfiguration {
+    pub trusted_proxies: Configured<Option<String>>,
+    pub trust_cloudflare: Configured<bool>,
+    pub client_ip_header: Configured<Option<String>>,
+}
+
 pub struct ClientIpSettings {
     enforced: ClientIpConfig,
     /// `None` when it is the enforced view.
     attributed: Option<ClientIpConfig>,
     trusted_proxies_set: bool,
+    /// A whole private range is trusted (the default, `private`, or e.g. `10.0.0.0/8`): any host
+    /// on that network can then name its own client address. Listing the proxies themselves is
+    /// what closes it, not setting some value.
+    private_ranges_trusted: bool,
+    configuration: ClientIpConfiguration,
 }
 
 impl ClientIpSettings {
+    #[cfg(test)]
     fn new(trusted_proxies: Option<&str>, cloudflare: bool, header: Option<HeaderName>) -> Self {
+        let configuration = ClientIpConfiguration {
+            trusted_proxies: Configured { value: trusted_proxies.map(str::to_string), from_env: true },
+            trust_cloudflare: Configured { value: cloudflare, from_env: true },
+            client_ip_header: Configured {
+                value: header.as_ref().map(|h| h.to_string()),
+                from_env: true,
+            },
+        };
+        Self::build(trusted_proxies, false, cloudflare, header, configuration)
+    }
+
+    /// `strict` (a stored setting rather than an environment variable) also drops the entries
+    /// [`validate_trusted_proxies`] refuses, should one reach the database without the check.
+    fn build(
+        trusted_proxies: Option<&str>,
+        strict: bool,
+        cloudflare: bool,
+        header: Option<HeaderName>,
+        configuration: ClientIpConfiguration,
+    ) -> Self {
         // The accepted risk the module doc describes: never a public range here, and an explicit
         // list always replaces this default rather than adding to it.
-        let list = match trusted_proxies {
-            Some(v) => v.to_string(),
-            None => [LOOPBACK, PRIVATE].concat().join(","),
+        let (trusted, hosts) = match trusted_proxies {
+            Some(v) => {
+                let p = parse_trusted_proxies(v, strict);
+                let source = if strict { "trusted_proxies setting" } else { "TRUSTED_PROXIES" };
+                for e in &p.errors {
+                    tracing::error!("{source}: ignoring {e}");
+                }
+                (p.trusted, p.hosts)
+            }
+            None => (nets(LOOPBACK).chain(nets(PRIVATE)).collect(), vec![]),
         };
         // Cloudflare never reaches the enforced view: a Worker sending to an origin outside a
         // Cloudflare zone comes from the same ranges and may set CF-Connecting-IP itself, so only
         // the origin's own proof of the zone (e.g. authenticated origin pulls) could vouch for it.
-        let enforced = ClientIpConfig::new(&list, false, header.clone());
-        let attributed = cloudflare.then(|| ClientIpConfig::new(&list, true, header));
+        let private_ranges_trusted =
+            nets(PRIVATE).any(|p| trusted.iter().any(|t| t.contains(&p)));
+        let enforced = ClientIpConfig::new(trusted.clone(), hosts.clone(), false, header.clone());
+        let attributed = cloudflare.then(|| ClientIpConfig::new(trusted, hosts, true, header));
         Self {
             enforced,
             attributed,
             trusted_proxies_set: trusted_proxies.is_some(),
+            private_ranges_trusted,
+            configuration,
         }
+    }
+
+    /// Each value from its environment variable when that is set, else from its global setting.
+    fn from_env_and_stored(stored: &Stored) -> Self {
+        let env = &*ENV;
+        let (trusted_proxies, tp_env) = match &env.trusted_proxies {
+            Some(v) => (Some(v.clone()), true),
+            None => (stored.trusted_proxies.clone(), false),
+        };
+        let (cloudflare, cf_env) = match env.trust_cloudflare {
+            Some(v) => (v, true),
+            None => (stored.trust_cloudflare, false),
+        };
+        let (header, h_env) = match &env.header {
+            Some(h) => (h.clone(), true),
+            None => (stored.header.clone(), false),
+        };
+        let configuration = ClientIpConfiguration {
+            trusted_proxies: Configured { value: trusted_proxies.clone(), from_env: tp_env },
+            trust_cloudflare: Configured { value: cloudflare, from_env: cf_env },
+            client_ip_header: Configured {
+                value: header.as_ref().map(|h| h.to_string()),
+                from_env: h_env,
+            },
+        };
+        Self::build(trusted_proxies.as_deref(), !tp_env, cloudflare, header, configuration)
     }
 
     pub fn enforced(&self) -> &ClientIpConfig {
@@ -143,6 +236,52 @@ impl ClientIpSettings {
     pub fn attributed(&self) -> &ClientIpConfig {
         self.attributed.as_ref().unwrap_or(&self.enforced)
     }
+
+    fn configs(&self) -> impl Iterator<Item = &ClientIpConfig> {
+        [Some(&self.enforced), self.attributed.as_ref()]
+            .into_iter()
+            .flatten()
+    }
+
+    fn describe(&self) -> String {
+        let describe = |c: &ClientIpConfig| {
+            let mut parts: Vec<String> = c
+                .trusted
+                .iter()
+                .filter(|n| !c.cloudflare || !CLOUDFLARE_NETS.contains(n))
+                .map(|n| n.to_string())
+                .collect();
+            parts.extend(c.hosts.iter().cloned());
+            if c.cloudflare {
+                parts.push("Cloudflare".to_string());
+            }
+            if parts.is_empty() {
+                "no proxy".to_string()
+            } else {
+                parts.join(", ")
+            }
+        };
+        let header = match &self.enforced.header {
+            Some(h) => format!(", reading the client from {h}"),
+            None => String::new(),
+        };
+        match &self.attributed {
+            None => format!("trusting {} as proxies{header}", describe(&self.enforced)),
+            Some(a) => format!(
+                "trusting {} as proxies for audit entries and login rate limits, {} for token IP \
+                 allowlists{header}",
+                describe(a),
+                describe(&self.enforced)
+            ),
+        }
+    }
+}
+
+/// The environment variables, read once: they outrank the global settings for good.
+struct EnvInputs {
+    trusted_proxies: Option<String>,
+    trust_cloudflare: Option<bool>,
+    header: Option<Option<HeaderName>>,
 }
 
 /// `TRUSTED_PROXIES`: comma-separated IPs, CIDRs, hostnames and `private` (loopback plus the
@@ -151,25 +290,69 @@ impl ClientIpSettings {
 /// `CLIENT_IP_HEADER`: a header such as `CloudFront-Viewer-Address`, `CF-Connecting-IP` or
 /// `X-Real-IP` that the trusted edge overwrites on every request, read instead of
 /// `X-Forwarded-For`.
-pub static CLIENT_IP_SETTINGS: LazyLock<ClientIpSettings> = LazyLock::new(|| {
-    let header = std::env::var("CLIENT_IP_HEADER")
+static ENV: LazyLock<EnvInputs> = LazyLock::new(|| EnvInputs {
+    trusted_proxies: std::env::var("TRUSTED_PROXIES").ok(),
+    trust_cloudflare: std::env::var("TRUST_CLOUDFLARE")
         .ok()
-        .filter(|v| !v.trim().is_empty())
-        .and_then(|v| match HeaderName::try_from(v.trim()) {
-            Ok(h) => Some(h),
-            Err(_) => {
-                tracing::error!("CLIENT_IP_HEADER: {v:?} is not a header name, ignoring it");
-                None
-            }
-        });
-    let cloudflare = std::env::var("TRUST_CLOUDFLARE")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-    ClientIpSettings::new(
-        std::env::var("TRUSTED_PROXIES").ok().as_deref(),
-        cloudflare,
-        header,
-    )
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")),
+    // Set but empty or unreadable still fixes it, to X-Forwarded-For: the stored setting never
+    // takes over from a variable that is set.
+    header: std::env::var("CLIENT_IP_HEADER").ok().map(|v| {
+        if v.trim().is_empty() {
+            return None;
+        }
+        HeaderName::try_from(v.trim())
+            .map_err(|_| {
+                tracing::error!("CLIENT_IP_HEADER: {v:?} is not a header name, ignoring it")
+            })
+            .ok()
+    }),
 });
+
+/// The global settings' values, as stored.
+#[derive(Default)]
+struct Stored {
+    trusted_proxies: Option<String>,
+    trust_cloudflare: bool,
+    header: Option<HeaderName>,
+}
+
+impl Stored {
+    fn from_values(
+        trusted_proxies: Option<&serde_json::Value>,
+        trust_cloudflare: Option<&serde_json::Value>,
+        header: Option<&serde_json::Value>,
+    ) -> Self {
+        let text = |v: Option<&serde_json::Value>| {
+            v.and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Stored {
+            trusted_proxies: text(trusted_proxies),
+            trust_cloudflare: trust_cloudflare.and_then(|v| v.as_bool()).unwrap_or(false),
+            header: text(header).and_then(|h| match parse_client_ip_header(&h) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    tracing::error!("client_ip_header setting: {e}, ignoring it");
+                    None
+                }
+            }),
+        }
+    }
+}
+
+/// Swapped whole when a setting changes ([`apply_stored`]), so a request reads one consistent
+/// trust. Until the settings are first read it holds the environment variables alone.
+static CLIENT_IP_SETTINGS: LazyLock<ArcSwap<ClientIpSettings>> = LazyLock::new(|| {
+    ArcSwap::from_pointee(ClientIpSettings::from_env_and_stored(&Stored::default()))
+});
+
+/// The trust in force now.
+pub fn current() -> arc_swap::Guard<Arc<ClientIpSettings>> {
+    CLIENT_IP_SETTINGS.load()
+}
 
 fn nets(list: &'static [&'static str]) -> impl Iterator<Item = IpNet> {
     list.iter()
@@ -187,27 +370,100 @@ fn is_hostname(s: &str) -> bool {
         })
 }
 
-fn parse_trusted_proxies(v: &str) -> (Vec<IpNet>, Vec<String>) {
-    let (mut trusted, mut hosts) = (vec![], vec![]);
+struct ParsedProxies {
+    trusted: Vec<IpNet>,
+    hosts: Vec<String>,
+    /// The entries left out, each with why.
+    errors: Vec<String>,
+}
+
+/// `strict` also refuses what would trust far more than a proxy: every address, or a range
+/// overlapping Cloudflare's, which any Cloudflare customer's Worker sends from and which
+/// `TRUST_CLOUDFLARE` admits to the attributed view only.
+fn parse_trusted_proxies(v: &str, strict: bool) -> ParsedProxies {
+    let mut p = ParsedProxies { trusted: vec![], hosts: vec![], errors: vec![] };
     if v.trim().eq_ignore_ascii_case("none") {
-        return (trusted, hosts);
+        return p;
     }
     for s in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if s.eq_ignore_ascii_case("private") {
-            trusted.extend(nets(LOOPBACK).chain(nets(PRIVATE)));
+            p.trusted.extend(nets(LOOPBACK).chain(nets(PRIVATE)));
         } else if let Some(net) = s
             .parse::<IpNet>()
             .ok()
             .or_else(|| s.parse::<IpAddr>().ok().map(IpNet::from))
         {
-            trusted.push(net);
-        } else if is_hostname(s) {
-            hosts.push(s.to_ascii_lowercase());
+            if strict && net.prefix_len() == 0 {
+                p.errors.push(format!(
+                    "{s:?}: it trusts every address, so any client could name its own"
+                ));
+            } else if let Some(cf) = strict
+                .then(|| {
+                    CLOUDFLARE_NETS
+                        .iter()
+                        .find(|cf| cf.contains(&net.network()) || net.contains(&cf.network()))
+                })
+                .flatten()
+            {
+                p.errors.push(format!(
+                    "{s:?}: it overlaps Cloudflare's range {cf}, which any Cloudflare customer's \
+                     Worker sends from; trust Cloudflare with TRUST_CLOUDFLARE instead"
+                ));
+            } else {
+                p.trusted.push(net);
+            }
+        } else if strict && s.eq_ignore_ascii_case("none") {
+            p.errors
+                .push("\"none\": it trusts no proxy only on its own, not among other entries".into());
+        } else if is_hostname(s)
+            && !(strict
+                && s.rsplit('.')
+                    .next()
+                    .is_some_and(|l| l.chars().all(|c| c.is_ascii_digit())))
+        {
+            p.hosts.push(s.to_ascii_lowercase());
         } else {
-            tracing::error!("TRUSTED_PROXIES: ignoring invalid entry {s:?}");
+            p.errors.push(format!(
+                "{s:?}: not an IP address, a CIDR, a hostname or \"private\""
+            ));
         }
     }
-    (trusted, hosts)
+    p
+}
+
+/// What a write of the `trusted_proxies` setting must pass: every entry is kept, none refused.
+pub fn validate_trusted_proxies(v: &str) -> Result<(), String> {
+    let p = parse_trusted_proxies(v, true);
+    if p.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(p.errors.join("; "))
+    }
+}
+
+fn parse_client_ip_header(v: &str) -> Result<HeaderName, String> {
+    let h = HeaderName::try_from(v.trim()).map_err(|_| format!("{v:?} is not a header name"))?;
+    // Read as one address, a multi-hop X-Forwarded-For would always fall back to the peer.
+    if h == "x-forwarded-for" {
+        return Err(
+            "X-Forwarded-For is read by default, from the right: leave the header empty".into(),
+        );
+    }
+    Ok(h)
+}
+
+/// Checks a write of one of [`SETTING_KEYS`]. `null` and an empty string clear the setting.
+pub fn validate_setting(key: &str, value: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    match (key, value) {
+        (_, Value::Null) => Ok(()),
+        (_, Value::String(s)) if s.trim().is_empty() => Ok(()),
+        (TRUST_CLOUDFLARE_SETTING, Value::Bool(_)) => Ok(()),
+        (TRUST_CLOUDFLARE_SETTING, _) => Err("must be true or false".into()),
+        (TRUSTED_PROXIES_SETTING, Value::String(s)) => validate_trusted_proxies(s),
+        (CLIENT_IP_HEADER_SETTING, Value::String(s)) => parse_client_ip_header(s).map(|_| ()),
+        _ => Err("must be a string".into()),
+    }
 }
 
 async fn resolve_hosts(cfg: &ClientIpConfig) {
@@ -242,70 +498,153 @@ async fn resolve_hosts(cfg: &ClientIpConfig) {
     cfg.resolved.store(Arc::new(resolved));
 }
 
+async fn resolve_all_hosts(s: &ClientIpSettings) {
+    for c in s.configs().filter(|c| !c.hosts.is_empty()) {
+        resolve_hosts(c).await;
+    }
+}
+
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn warn_if_private_trusted(s: &ClientIpSettings) {
+    if s.private_ranges_trusted {
+        tracing::warn!(
+            "Client IP: a whole private range is trusted as proxies, so any host on the private \
+             network, a Windmill job included, can name its own client address, which token IP \
+             allowlists then accept. List your reverse proxies' addresses on the Client IP \
+             instance settings page (or in TRUSTED_PROXIES) to trust only them."
+        );
+    }
+}
+
 /// Logs what the server trusts and, for hostnames in `TRUSTED_PROXIES`, resolves them before
-/// the server accepts requests, then keeps them resolved until `killpill`.
+/// the server accepts requests, then keeps those of the trust in force resolved until
+/// `killpill`.
 pub async fn init(mut killpill: tokio::sync::broadcast::Receiver<()>) {
     if LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         tracing::info!("Client IP: this process serves only its own jobs, no caller is a proxy");
         return;
     }
-    let s = &*CLIENT_IP_SETTINGS;
-    let describe = |c: &ClientIpConfig| {
-        let mut parts: Vec<String> = c
-            .trusted
-            .iter()
-            .filter(|n| !c.cloudflare || !nets(CLOUDFLARE).any(|cf| cf == **n))
-            .map(|n| n.to_string())
-            .collect();
-        parts.extend(c.hosts.iter().cloned());
-        if c.cloudflare {
-            parts.push("Cloudflare".to_string());
-        }
-        if parts.is_empty() {
-            "no proxy".to_string()
-        } else {
-            parts.join(", ")
-        }
-    };
-    match &s.attributed {
-        None => tracing::info!("Client IP: trusting {} as proxies", describe(&s.enforced)),
-        Some(a) => tracing::info!(
-            "Client IP: trusting {} as proxies for audit entries and login rate limits, {} for \
-             token IP allowlists",
-            describe(a),
-            describe(&s.enforced)
-        ),
-    }
-    if !s.trusted_proxies_set {
-        tracing::warn!(
-            "Client IP: TRUSTED_PROXIES is unset, so any host on the private network, a Windmill \
-             job included, can name its own client address, which token IP allowlists then \
-             accept. Set TRUSTED_PROXIES to your reverse proxies' addresses to trust only them."
-        );
-    }
-    let configs: Vec<&'static ClientIpConfig> = [Some(&s.enforced), s.attributed.as_ref()]
-        .into_iter()
-        .flatten()
-        .filter(|c| !c.hosts.is_empty())
-        .collect();
-    if configs.is_empty() {
-        return;
-    }
-    for c in &configs {
-        resolve_hosts(c).await;
-    }
+    let s = CLIENT_IP_SETTINGS.load_full();
+    tracing::info!("Client IP: {}", s.describe());
+    warn_if_private_trusted(&s);
+    resolve_all_hosts(&s).await;
+    STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = killpill.recv() => return,
                 _ = tokio::time::sleep(HOST_REFRESH) => {
-                    for c in &configs {
-                        resolve_hosts(c).await;
-                    }
+                    resolve_all_hosts(&CLIENT_IP_SETTINGS.load_full()).await;
                 }
             }
         }
     });
+}
+
+/// Names the stored settings an environment variable overrides, once per distinct set: the
+/// settings are read again on every reload, every few seconds on an MCP server.
+fn warn_if_shadowed(stored: &Stored) {
+    static LAST: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
+    let env = &*ENV;
+    let mut shadowed = vec![];
+    if env.trusted_proxies.is_some() && stored.trusted_proxies.is_some() {
+        shadowed.push("TRUSTED_PROXIES");
+    }
+    if env.trust_cloudflare.is_some_and(|e| e != stored.trust_cloudflare) {
+        shadowed.push("TRUST_CLOUDFLARE");
+    }
+    if env.header.is_some() && stored.header.is_some() {
+        shadowed.push("CLIENT_IP_HEADER");
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != shadowed {
+        if !shadowed.is_empty() && !LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "Client IP: {} set in the environment, which overrides the value stored on the \
+                 Client IP instance settings page",
+                shadowed.join(", ")
+            );
+        }
+        *last = shadowed;
+    }
+}
+
+/// Whether a whole private range is trusted as proxies, so that any host on the private network
+/// can name its own client address.
+pub fn private_ranges_trusted() -> bool {
+    current().private_ranges_trusted
+}
+
+/// Rebuilds the trust from the global settings' values, as read, and swaps it in.
+pub async fn apply_stored(
+    trusted_proxies: Option<&serde_json::Value>,
+    trust_cloudflare: Option<&serde_json::Value>,
+    client_ip_header: Option<&serde_json::Value>,
+) {
+    let stored = Stored::from_values(trusted_proxies, trust_cloudflare, client_ip_header);
+    warn_if_shadowed(&stored);
+    let next = Arc::new(ClientIpSettings::from_env_and_stored(&stored));
+    let prev = CLIENT_IP_SETTINGS.load_full();
+    if prev.configuration == next.configuration {
+        return;
+    }
+    // A name trusted before stays trusted at its known addresses until it is re-resolved, so
+    // a change elsewhere in the list leaves no window in which its proxy is not believed. Both
+    // views resolve the same names, so the enforced one seeds a newly added attributed one too.
+    let known = prev.enforced.resolved.load();
+    for n in next.configs() {
+        n.resolved.store(Arc::new(
+            known
+                .iter()
+                .filter(|(h, _)| n.hosts.contains(h))
+                .cloned()
+                .collect(),
+        ));
+    }
+    CLIENT_IP_SETTINGS.store(next.clone());
+    if LOCAL_JOBS_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("Client IP: settings changed, now {}", next.describe());
+        warn_if_private_trusted(&next);
+    }
+    if next.configs().any(|c| !c.hosts.is_empty()) {
+        tokio::spawn(async move { resolve_all_hosts(&next).await });
+    }
+}
+
+/// Reads the global settings and applies them: at startup, on a settings change, and on the
+/// server that wrote it, right after the write. Reads and applies one reload at a time: a page
+/// saves its changed keys concurrently, and a snapshot read before another key's write landed
+/// must not be applied after the one read once it did. A failed read is retried, since the
+/// settings change event that triggered it is not delivered again.
+pub async fn reload(db: &crate::DB) {
+    static RELOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = RELOAD.lock().await;
+    let mut wait = Duration::from_millis(500);
+    for attempt in 1..=4 {
+        match read_stored(db).await {
+            Ok(v) => return apply_stored(v[0].as_ref(), v[1].as_ref(), v[2].as_ref()).await,
+            Err(e) if attempt < 4 => {
+                tracing::warn!("Client IP: could not read the settings, retrying: {e:#}");
+                tokio::time::sleep(wait).await;
+                wait *= 4;
+            }
+            Err(e) => tracing::error!(
+                "Client IP: could not read the settings, the trust in force is unchanged: {e:#}"
+            ),
+        }
+    }
+}
+
+async fn read_stored(db: &crate::DB) -> crate::error::Result<Vec<Option<serde_json::Value>>> {
+    let mut values = Vec::with_capacity(SETTING_KEYS.len());
+    for key in SETTING_KEYS {
+        values.push(crate::global_settings::load_value_from_global_settings(db, key).await?);
+    }
+    Ok(values)
 }
 
 /// The client address of a request as token IP allowlists see it: `None` when the server was not
@@ -352,12 +691,12 @@ pub fn client_ip_of(extensions: &Extensions, headers: &HeaderMap) -> Option<IpAd
     Some(resolve_client_ip(
         peer,
         headers,
-        CLIENT_IP_SETTINGS.enforced(),
+        current().enforced(),
     ))
 }
 
 pub fn attributed_client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-    resolve_client_ip(peer, headers, CLIENT_IP_SETTINGS.attributed())
+    resolve_client_ip(peer, headers, current().attributed())
 }
 
 /// An IPv4 client of a dual-stack listener arrives as `::ffff:a.b.c.d`; compare it as IPv4 so
@@ -446,7 +785,11 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig
 /// The forwarding header a request carries, as written (`CLIENT_IP_HEADER` when set, else every
 /// `X-Forwarded-For` field), whether or not its peer is trusted.
 pub fn forwarding_header(headers: &HeaderMap) -> Option<String> {
-    let name = CLIENT_IP_SETTINGS
+    forwarding_header_in(headers, &current())
+}
+
+fn forwarding_header_in(headers: &HeaderMap, s: &ClientIpSettings) -> Option<String> {
+    let name = s
         .enforced
         .header
         .clone()
@@ -482,7 +825,7 @@ static FORWARDERS: LazyLock<Mutex<Forwarders>> = LazyLock::new(Default::default)
 /// are then recorded as that proxy's.
 pub fn note_forwarder(peer: IpAddr, headers: &HeaderMap) {
     let peer = canonical(peer);
-    let s = &*CLIENT_IP_SETTINGS;
+    let s = current();
     let forwarded = match &s.enforced.header {
         Some(h) => headers.contains_key(h),
         None => headers.contains_key("x-forwarded-for"),
@@ -564,9 +907,12 @@ pub struct ClientIpDiagnostics {
     pub client_ip: Option<String>,
     pub enforced_client_ip: Option<String>,
     pub trusted_proxies_set: bool,
+    pub private_ranges_trusted: bool,
     pub client_ip_header: Option<String>,
     pub enforced: TrustView,
     pub attributed: Option<TrustView>,
+    /// What the trust is built from, and which values the environment fixes.
+    pub configuration: ClientIpConfiguration,
     /// On this server process only, most recent first.
     pub forwarders: Vec<ForwarderSeen>,
 }
@@ -576,7 +922,7 @@ fn trust_view(c: &ClientIpConfig, cloudflare: bool) -> TrustView {
         networks: c
             .trusted
             .iter()
-            .filter(|n| !cloudflare || !nets(CLOUDFLARE).any(|cf| cf == **n))
+            .filter(|n| !cloudflare || !CLOUDFLARE_NETS.contains(n))
             .map(|n| n.to_string())
             .collect(),
         hosts: c
@@ -598,7 +944,7 @@ fn trust_view(c: &ClientIpConfig, cloudflare: bool) -> TrustView {
 }
 
 pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnostics {
-    let s = &*CLIENT_IP_SETTINGS;
+    let s = current();
     let peer = peer_of(extensions).map(canonical);
     let s_ip = |c: &ClientIpConfig| peer.map(|p| resolve_client_ip(p, headers, c).to_string());
     let mut forwarders: Vec<ForwarderSeen> = {
@@ -617,16 +963,18 @@ pub fn diagnose(extensions: &Extensions, headers: &HeaderMap) -> ClientIpDiagnos
     forwarders.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
     ClientIpDiagnostics {
         peer: peer.map(|p| p.to_string()),
-        forwarding_header: forwarding_header(headers),
+        forwarding_header: forwarding_header_in(headers, &s),
         client_ip: s_ip(s.attributed()),
         enforced_client_ip: s_ip(&s.enforced),
         trusted_proxies_set: s.trusted_proxies_set,
+        private_ranges_trusted: s.private_ranges_trusted,
         client_ip_header: s.enforced.header.as_ref().map(|h| h.to_string()),
         enforced: trust_view(&s.enforced, s.enforced.cloudflare),
         attributed: s
             .attributed
             .as_ref()
             .map(|a| trust_view(a, a.cloudflare)),
+        configuration: s.configuration.clone(),
         forwarders,
     }
 }
@@ -649,7 +997,8 @@ mod tests {
     }
 
     fn cfg(trusted: &str, header: Option<&'static str>) -> ClientIpConfig {
-        ClientIpConfig::new(trusted, false, header.map(HeaderName::from_static))
+        let p = parse_trusted_proxies(trusted, false);
+        ClientIpConfig::new(p.trusted, p.hosts, false, header.map(HeaderName::from_static))
     }
 
     /// `TRUSTED_PROXIES` unset on a self-hosted instance.
@@ -870,6 +1219,55 @@ mod tests {
             ("cloudfront-viewer-address", b"6.6.6.6:1"),
         ]);
         assert_eq!(resolve_client_ip(ip("10.0.0.1"), &h, &c), ip("10.0.0.1"));
+    }
+
+    #[test]
+    fn stored_trusted_proxies_refuse_what_is_not_a_proxy() {
+        assert!(validate_trusted_proxies("private, 10.1.2.3, 172.20.0.0/16, caddy, fd00::/8").is_ok());
+        assert!(validate_trusted_proxies("none").is_ok());
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.0/8, 104.16.0.0/12",
+            "162.158.1.1",
+            "2606:4700::/48",
+            "10.0.0.0/33",
+            "10.0.0.256",
+            "none, 10.0.0.1",
+            "not a host!",
+        ] {
+            assert!(validate_trusted_proxies(bad).is_err(), "{bad} accepted");
+        }
+        // Refused entries never reach the trust, even from a value that skipped the check.
+        let p = parse_trusted_proxies("0.0.0.0/0, 104.16.0.0/12, 10.0.0.1", true);
+        assert_eq!(p.trusted, vec!["10.0.0.1/32".parse::<IpNet>().unwrap()]);
+        assert_eq!(p.errors.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_swap_keeps_resolved_hosts_and_takes_effect() {
+        let v = |s: &str| serde_json::Value::String(s.to_string());
+        let h = headers(&[("x-forwarded-for", b"5.5.5.5")]);
+        apply_stored(Some(&v("caddy, 10.1.0.0/16")), None, None).await;
+        assert_eq!(resolve_client_ip(ip("10.1.0.1"), &h, current().enforced()), ip("5.5.5.5"));
+        assert_eq!(resolve_client_ip(ip("10.2.0.1"), &h, current().enforced()), ip("10.2.0.1"));
+        current()
+            .enforced()
+            .resolved
+            .store(Arc::new(vec![("caddy".to_string(), vec![ip("172.18.0.4")])]));
+        apply_stored(Some(&v("caddy, 10.2.0.0/16")), None, None).await;
+        let s = current();
+        assert_eq!(resolve_client_ip(ip("172.18.0.4"), &h, s.enforced()), ip("5.5.5.5"));
+        assert_eq!(resolve_client_ip(ip("10.1.0.1"), &h, s.enforced()), ip("10.1.0.1"));
+        assert_eq!(resolve_client_ip(ip("10.2.0.1"), &h, s.enforced()), ip("5.5.5.5"));
+        assert!(!s.configuration.trusted_proxies.from_env);
+        assert!(!s.private_ranges_trusted);
+        // Set, but still trusting every private host: the exposure, not the value, is what counts.
+        apply_stored(Some(&v("private, 1.2.3.4")), None, None).await;
+        assert!(current().private_ranges_trusted);
+        apply_stored(None, None, None).await;
+        assert!(!current().trusted_proxies_set);
+        assert!(current().private_ranges_trusted);
     }
 
     #[test]

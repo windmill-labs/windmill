@@ -317,6 +317,9 @@ pub async fn initial_load(
             false,
             |v| async move { apply_mcp_external_idp(v) },
         );
+        // Every mode: a worker's API is served too, and the trust must be in place before the
+        // server accepts requests.
+        pass.action(windmill_common::client_ip::reload(db));
         pass.setting(API_BASE_URL_SETTING, false, |v| async move {
             apply_api_base_url(v)
         });

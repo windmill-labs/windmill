@@ -8,7 +8,7 @@
 		usersWorkspaceStore,
 		type UserWorkspace
 	} from '$lib/stores'
-	import { Button, Skeleton } from '../common'
+	import { Alert, Button, Skeleton } from '../common'
 	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Toggle from '../Toggle.svelte'
 	import { SettingService, SettingsService, UserService, type NewToken } from '$lib/gen'
@@ -103,11 +103,17 @@
 	// The address this browser calls from, as the server's IP checks resolve it.
 	let clientIp = $state<string | undefined>(undefined)
 	let clientIpRequested = false
+	// While a whole private range is trusted, any host there is believed when it names a client:
+	// an allowlist then holds only against callers outside the instance's network.
+	let privateRangesTrusted = $state<boolean | undefined>(undefined)
 	$effect(() => {
 		if ($enterpriseLicense && !clientIpRequested) {
 			clientIpRequested = true
 			SettingsService.getClientIp()
 				.then((ip) => (clientIp = ip.trim() || undefined))
+				.catch(() => {})
+			SettingService.getClientIpTrust()
+				.then((t) => (privateRangesTrusted = t.private_ranges_trusted))
 				.catch(() => {})
 		}
 	})
@@ -720,10 +726,16 @@
 					/>
 					<p class="text-2xs text-hint">
 						IP addresses or CIDR ranges, separated by commas. Requests from any other address are
-						refused. Leave empty to allow any. Unless an instance admin lists the reverse proxies in
-						<code>TRUSTED_PROXIES</code>, a host on the instance's private network, a job included,
-						can claim an allowed address.
+						refused. Leave empty to allow any.
 					</p>
+					{#if privateRangesTrusted && allowedIps.length > 0}
+						<Alert type="warning" size="xs" title="Insiders can claim an allowed address">
+							This instance trusts a whole private range as proxies, so a host on its private network,
+							a job included, can name its own client address. The allowlist holds against callers
+							outside that network only. An instance admin can list the reverse proxies on the Client
+							IP instance settings page.
+						</Alert>
+					{/if}
 					{#if clientIp}
 						<div class="flex items-center gap-2 text-2xs text-secondary">
 							<span>Windmill sees this browser's IP as <code>{clientIp}</code></span>

@@ -8,6 +8,7 @@ import { parseCount } from '$lib/parseCount'
 import { writable } from 'svelte/store'
 import { OidcService } from '$lib/gen'
 import { workspaceRolesErrors } from '$lib/workspaceRoles'
+import { clientIpHeaderError, trustedProxiesErrors } from '$lib/clientIpTrust'
 import { deepEqual } from 'fast-equals'
 
 /**
@@ -85,6 +86,8 @@ export interface Setting {
 		| 'agent_workload_identity_issuers'
 		| 'mcp_external_idp'
 		| 'workspace_roles'
+		/** Drawn by the Client IP page itself, beside what the server reports it trusts. */
+		| 'client_ip'
 	storage: SettingStorage
 	advancedToggle?: {
 		label: string
@@ -955,7 +958,28 @@ export const settings: Record<string, Setting[]> = {
 	],
 	'DB Health': [],
 	'OIDC signing': [],
-	'Client IP': [],
+	'Client IP': [
+		{
+			label: 'Trusted proxies',
+			key: 'trusted_proxies',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => trustedProxiesErrors(v).length === 0
+		},
+		{
+			label: 'Trust Cloudflare',
+			key: 'trust_cloudflare',
+			fieldType: 'client_ip',
+			storage: 'setting'
+		},
+		{
+			label: 'Client IP header',
+			key: 'client_ip_header',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => clientIpHeaderError(v) === undefined
+		}
+	],
 	Registries: [
 		{
 			label: 'Instance Python Version',
