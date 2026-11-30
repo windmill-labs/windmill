@@ -1259,6 +1259,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_trust_names_no_whole_private_block() {
+        let t = |v: Option<&'static str>| async move {
+            settings_with(v.map(serde_json::Value::from).as_ref(), None, None)
+                .await
+                .trust_is_explicit()
+        };
+        assert!(t(Some("10.1.2.3")).await);
+        assert!(t(Some("10.244.0.0/16")).await);
+        for broad in [
+            None,
+            Some("private"),
+            Some("10.0.0.0/8"),
+            Some("10.0.0.0/7"),
+            Some("10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"),
+        ] {
+            assert!(!t(broad).await, "{broad:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_swap_keeps_resolved_hosts_and_takes_effect() {
         let v = |s: &str| serde_json::Value::String(s.to_string());
         let h = headers(&[("x-forwarded-for", b"5.5.5.5")]);

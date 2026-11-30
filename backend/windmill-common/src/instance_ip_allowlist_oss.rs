@@ -69,6 +69,9 @@ pub fn take_concerned(
 /// checked against the other's old value and together store what neither check saw. One
 /// connection only: the write holds no second one while it waits for the pool.
 /// `written` maps each written key to its new value, `None` when it is cleared.
+///
+/// AUTHORIZATION: checks nothing about the caller. Callers must have established that it may
+/// change instance settings (a superadmin, or the declarative sync) before calling.
 pub async fn write_checked(
     db: &crate::DB,
     written: &HashMap<String, Option<serde_json::Value>>,
