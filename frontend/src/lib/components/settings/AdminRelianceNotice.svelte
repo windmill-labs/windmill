@@ -88,8 +88,8 @@
 								</span>
 								<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
 									{#each r.folders as folder (folder)}
-										<span class="inline-flex items-center gap-1">
-											<code>f/{folder}</code>
+										<span class="inline-flex flex-wrap items-center gap-1">
+											<code class="break-all">f/{folder}</code>
 											<Button
 												variant="default"
 												unifiedSize="2xs"
