@@ -515,7 +515,7 @@ components:
           $ref: '#/components/schemas/AIProviderKind'
         resource:
           type: string
-          description: Resource reference in format '$res:{resource_path}' pointing to provider credentials
+          description: Resource reference in format '$res:{resource_path}' pointing to provider credentials, or '$ai_settings' to run on the models enabled in the workspace AI settings through the AI proxy
         model:
           type: string
           description: Model identifier (e.g., 'gpt-4', 'claude-3-opus-20240229', 'gemini-pro')
