@@ -167,10 +167,12 @@
 	// A remount (a new separator) builds a new grid in the same element: the previous one is
 	// destroyed, or it stays on top showing the old columns.
 	let gridApi: GridApi | undefined
+	let mounts = 0
 
 	let error: string | undefined = $state(undefined)
 	async function mountGrid() {
 		if (eGui) {
+			const mount = ++mounts
 			try {
 				const csv = s3resource.endsWith('.csv')
 
@@ -178,6 +180,8 @@
 					limit: 0,
 					csvSeparator: csv ? csvSeparatorChar : undefined
 				})) as any
+				// The separator changed again while this one loaded: the later mount owns the grid.
+				if (mount !== mounts) return
 
 				gridApi?.destroy()
 				gridApi = createGrid(
@@ -217,6 +221,7 @@
 				)
 				error = undefined
 			} catch (e) {
+				if (mount !== mounts) return
 				error = e.body
 				console.error(e)
 			}

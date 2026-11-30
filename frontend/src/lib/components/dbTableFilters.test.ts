@@ -44,9 +44,12 @@ describe('renderColumnFilter', () => {
 		expect(renderColumnFilter('name', 'varchar', '=Bob', 'mysql')).toBe("`name` = 'Bob'")
 	})
 
-	it('compares PostgreSQL json as text for an exact match', () => {
+	it('compares PostgreSQL json and arrays as text for an exact match', () => {
 		expect(renderColumnFilter('js', 'json', '={"a": 1}', 'postgresql')).toBe(
 			`CAST("js" AS TEXT) = '{"a": 1}'`
+		)
+		expect(renderColumnFilter('tags', 'integer[]', '=4999', 'postgresql')).toBe(
+			`CAST("tags" AS TEXT) = '4999'`
 		)
 	})
 

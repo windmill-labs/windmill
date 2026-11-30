@@ -26,9 +26,11 @@
 	let contentEditableDiv: HTMLDivElement
 	let isUpdating = false
 
-	/** A fresh global copy of `regex` for an exec loop, keeping its other flags (`u`, `i`). */
+	/** A fresh global copy of `regex` for an exec loop, keeping its other flags (`u`, `i`).
+	 * Not sticky: a sticky scan stops at the first text that is not a match. */
 	function globalCopy(regex: RegExp): RegExp {
-		return new RegExp(regex, regex.flags.includes('g') ? regex.flags : regex.flags + 'g')
+		const flags = regex.flags.replace('y', '')
+		return new RegExp(regex, flags.includes('g') ? flags : flags + 'g')
 	}
 
 	$effect(() => {
