@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { GranularAclService, TokenService, type TokenAdminReliance } from '$lib/gen'
 	import { Alert, Button } from '../common'
+	import CollapseLink from '../CollapseLink.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { resource } from 'runed'
 
@@ -59,6 +60,11 @@
 	}
 
 	const many = $derived(reliance.length > 1)
+
+	function foldersLabel(r: TokenAdminReliance) {
+		const count = r.folders_total === 1 ? 'A folder' : `${r.folders_total} folders`
+		return `${count} ${r.folders_write ? 'you cannot write to' : 'you are not a member of'}`
+	}
 </script>
 
 {#if reliance.length > 0}
@@ -81,11 +87,7 @@
 							<span class="font-semibold text-emphasis">In {r.workspace_id}</span>
 						{/if}
 						{#if r.folders_total > 0}
-							<div class="flex flex-col gap-1">
-								<span>
-									{r.folders_total === 1 ? 'A folder' : `${r.folders_total} folders`}
-									{r.folders_write ? 'you cannot write to:' : 'you are not a member of:'}
-								</span>
+							<CollapseLink text={foldersLabel(r)}>
 								<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
 									{#each r.folders as folder (folder)}
 										<span class="inline-flex flex-wrap items-center gap-1">
@@ -113,7 +115,7 @@
 										</span>
 									{/if}
 								</div>
-							</div>
+							</CollapseLink>
 						{/if}
 						{#if r.assets.length > 0}
 							<div class="flex flex-col gap-0.5">
