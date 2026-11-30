@@ -939,7 +939,8 @@ impl ModelPolicy {
                 .iter()
                 .any(|p| path.ends_with(p));
         if !generates {
-            if ["count_tokens", "input_tokens", "embeddings"]
+            // Decisions answer with short typed values and have no output-token field.
+            if ["count_tokens", "input_tokens", "embeddings", "decisions"]
                 .iter()
                 .any(|p| path.ends_with(p))
             {
@@ -2753,6 +2754,13 @@ mod tests {
                     "chat/completions",
                     &raw
                 )
+                .unwrap(),
+            raw
+        );
+        let raw = Bytes::from_static(br#"{"model":"gpt-4o","input":"x","questions":[]}"#);
+        assert_eq!(
+            policy
+                .limit_body("gpt-4o", &AIProvider::OpenAI, &Standard, "decisions", &raw)
                 .unwrap(),
             raw
         );
