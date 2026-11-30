@@ -29,6 +29,11 @@
   ],
   "author": "Ruben Fiszel",
   "license": "Apache 2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/windmill-labs/windmill.git",
+    "directory": "cli/windmill-utils-internal"
+  },
   "devDependencies": {
     "@types/node": "^24.2.0",
     "typescript": "^5.0.0"
