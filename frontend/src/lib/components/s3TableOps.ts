@@ -1,61 +1,7 @@
-import {
-	OpenAPI,
-	type LoadCsvPreviewData,
-	type LoadParquetPreviewData,
-	type LoadTableRowCountData,
-	type LoadTableRowCountResponse
-} from '$lib/gen'
-import { getHeaders, request } from '$lib/gen/core/request'
+import { HelpersService, OpenAPI } from '$lib/gen'
+import { getHeaders } from '$lib/gen/core/request'
 import { ColumnIdentity, type ColumnDef } from './apps/components/display/dbtable/utils'
 import type { IDbTableOps } from './dbOps'
-
-/** `job_helpers` routes that take the object key as their `{path}`. The generated client
- * encodes path params with `encodeURI`, which leaves a `#` or `?` in a key raw and so ends
- * the request path there; each key segment is encoded whole instead. */
-function getByKey<T>(
-	url: string,
-	data: { workspace: string; path: string },
-	query: Record<string, unknown>
-): Promise<T> {
-	return request(
-		{
-			...OpenAPI,
-			ENCODE_PATH: (value: string) => value.split('/').map(encodeURIComponent).join('/')
-		},
-		{ method: 'GET', url, path: { workspace: data.workspace, path: data.path }, query }
-	)
-}
-
-function tableQuery(data: LoadCsvPreviewData | LoadTableRowCountData) {
-	return {
-		search_col: data.searchCol,
-		search_term: data.searchTerm,
-		storage: data.storage,
-		s3_resource_path: data.s3ResourcePath,
-		csv_separator: data.csvSeparator,
-		csv_has_header: data.csvHasHeader,
-		filters: data.filters
-	}
-}
-
-/** `HelpersService.loadParquetPreview` / `loadCsvPreview`, for any object key. */
-export function loadS3TablePreview(
-	format: 'parquet' | 'csv',
-	data: LoadParquetPreviewData | LoadCsvPreviewData
-): Promise<unknown> {
-	return getByKey(`/w/{workspace}/job_helpers/load_${format}_preview/{path}`, data, {
-		...tableQuery(data),
-		offset: data.offset,
-		limit: data.limit,
-		sort_col: data.sortCol,
-		sort_desc: data.sortDesc
-	})
-}
-
-/** `HelpersService.loadTableRowCount`, for any object key. */
-export function loadS3TableCount(data: LoadTableRowCountData): Promise<LoadTableRowCountResponse> {
-	return getByKey('/w/{workspace}/job_helpers/load_table_count/{path}', data, tableQuery(data))
-}
 
 /** Files the server can page through as a table, without reading them whole. */
 export function serverTableFormat(fileKey: string): 'parquet' | 'csv' | undefined {
@@ -99,10 +45,8 @@ export function datatypeOf(arrowType: string | undefined): string {
 export async function s3TableOps(
 	source: S3TableSource
 ): Promise<{ ops: IDbTableOps; csvSeparator?: string }> {
-	const serverFormat = serverTableFormat(source.fileKey)
-	if (!serverFormat) throw new Error(`${source.fileKey} cannot be read as a table`)
-	// Typed rather than narrowed: a narrowing does not reach the hoisted `loadChunk`.
-	const format: 'parquet' | 'csv' = serverFormat
+	const format = serverTableFormat(source.fileKey)
+	if (!format) throw new Error(`${source.fileKey} cannot be read as a table`)
 	const common = {
 		workspace: source.workspace,
 		path: source.fileKey,
@@ -133,7 +77,9 @@ export async function s3TableOps(
 			sortCol: params.orderBy,
 			sortDesc: params.isDesc
 		}
-		return (await loadS3TablePreview(format, data)) as Chunk
+		return (await (format === 'parquet'
+			? HelpersService.loadParquetPreview(data)
+			: HelpersService.loadCsvPreview(data))) as Chunk
 	}
 
 	const head = await loadChunk({ offset: 0, limit: 0 })
@@ -143,7 +89,7 @@ export async function s3TableOps(
 		field,
 		datatype: datatypeOf(head.column_types?.[i]),
 		// The server cannot read a struct, map or union as text to filter it.
-		filterable: !/^(Struct|Map|Union)/.test(head.column_types?.[i] ?? ''),
+		filterable: !/^(Struct|Map|Union)/.test(head.column_types?.[i] ?? ""),
 		defaultvalue: '',
 		isprimarykey: false,
 		isidentity: ColumnIdentity.No,
@@ -156,7 +102,7 @@ export async function s3TableOps(
 		tableKey: source.fileKey.split('/').pop() ?? source.fileKey,
 		colDefs,
 		getCount: async ({ quicksearch, columnFilters }) => {
-			const res = await loadS3TableCount({
+			const res = await HelpersService.loadTableRowCount({
 				...common,
 				...csvOptions,
 				searchTerm: searchParam(quicksearch),
