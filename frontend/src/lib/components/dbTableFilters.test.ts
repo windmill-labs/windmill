@@ -25,6 +25,10 @@ describe('dbColumnKind', () => {
 		expect(dbColumnKind('bigint unsigned')).toBe('number')
 		expect(dbColumnKind('bit')).toBe('boolean')
 	})
+
+	it('filters an array of numbers as text', () => {
+		for (const t of ['integer[]', '_int4', 'ARRAY', 'INTEGER[]']) expect(dbColumnKind(t)).toBe('text')
+	})
 })
 
 describe('renderColumnFilter', () => {

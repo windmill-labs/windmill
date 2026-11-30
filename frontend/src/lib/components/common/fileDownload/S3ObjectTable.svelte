@@ -32,6 +32,8 @@
 	]
 	// DBTable's search bar, header row and body rows, in px.
 	const TOOLBAR_HEIGHT = 40
+	// Below about this width the toolbar wraps the row count and buttons under the search bar.
+	const TOOLBAR_WRAP_WIDTH = 480
 	const HEADER_HEIGHT = 30
 	const ROW_HEIGHT = 34
 	const SCROLLBAR = 12
@@ -42,6 +44,7 @@
 	let detectedSeparator: string | undefined = $state(undefined)
 	/** Rows in the whole file, kept while a search narrows them so the table keeps its height. */
 	let totalRows: number | undefined = $state(undefined)
+	let width = $state(0)
 
 	// JSON lines are read through the CSV route too, but have no separator or header row.
 	let isCsv = $derived(/\.(csv|tsv)$/i.test(s3object.s3))
@@ -60,7 +63,13 @@
 			? 240
 			: Math.min(
 					600,
-					Math.max(180, TOOLBAR_HEIGHT + HEADER_HEIGHT + totalRows * ROW_HEIGHT + SCROLLBAR)
+					Math.max(
+						180,
+						(width && width < TOOLBAR_WRAP_WIDTH ? 2 : 1) * TOOLBAR_HEIGHT +
+							HEADER_HEIGHT +
+							totalRows * ROW_HEIGHT +
+							SCROLLBAR
+					)
 				)
 	)
 
@@ -137,7 +146,12 @@
 		</div>
 	{/if}
 
-	<div class="overflow-hidden border rounded-md" style="height: {height}px" data-interactive>
+	<div
+		class="overflow-hidden border rounded-md"
+		style="height: {height}px"
+		bind:clientWidth={width}
+		data-interactive
+	>
 		{#await table}
 			<div class="flex h-full items-center justify-center gap-1 text-2xs text-secondary">
 				<Loader2 size={12} class="animate-spin" /> Loading table

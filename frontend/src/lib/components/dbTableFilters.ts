@@ -32,6 +32,8 @@ const BOOLEAN_TYPE = /^(bool|boolean|bit)\b/
 
 export function dbColumnKind(datatype: string | undefined): DbColumnKind {
 	const t = (datatype ?? '').trim().toLowerCase()
+	// An array of numbers (`integer[]`, Postgres's `_int4`) is matched as text, not compared.
+	if (t.endsWith(']') || t.startsWith('_') || t.startsWith('array')) return 'text'
 	if (NUMERIC_TYPE.test(t)) return 'number'
 	if (BOOLEAN_TYPE.test(t)) return 'boolean'
 	return 'text'
