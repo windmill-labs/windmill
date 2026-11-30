@@ -153,8 +153,21 @@ export function clientIpHeaderError(value: string | undefined): string | undefin
 	return undefined
 }
 
+const PRIVATE_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7'].map(
+	(n) => parseNet(n)!
+)
+
+/** Whether a trusted proxies entry trusts a whole private range, as the server's
+ * `private_ranges_trusted` counts it. */
+function coversPrivateRange(entry: string): boolean {
+	if (entry.toLowerCase() === 'private') return true
+	const net = parseNet(entry)
+	return net !== undefined && PRIVATE_NETS.some((p) => contains(net, p))
+}
+
 /** `list` with `entry` appended, unless it already names it. An empty list stands for the
- * default, `private`, which `keepDefault` keeps rather than replaces with `entry` alone. */
+ * default, `private`. `keepDefault` keeps that trust; otherwise the result is narrowed to the
+ * listed proxies, dropping every entry that trusts a whole private range. */
 export function appendTrustedProxy(
 	list: string | undefined,
 	entry: string,
@@ -165,6 +178,7 @@ export function appendTrustedProxy(
 		.split(',')
 		.map((s) => s.trim())
 		.filter((s) => s && s.toLowerCase() !== 'none')
+		.filter((s) => keepDefault || !coversPrivateRange(s))
 	if (!entries.includes(entry)) entries.push(entry)
 	return entries.join(', ')
 }

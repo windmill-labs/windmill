@@ -36,5 +36,8 @@ describe('appendTrustedProxy', () => {
 		expect(appendTrustedProxy('', '10.0.0.5', false)).toBe('10.0.0.5')
 		expect(appendTrustedProxy('none', '1.2.3.4', true)).toBe('1.2.3.4')
 		expect(appendTrustedProxy('10.0.0.0/8, caddy', 'caddy', true)).toBe('10.0.0.0/8, caddy')
+		// Narrowing drops whatever still trusts a whole private range.
+		expect(appendTrustedProxy('private, 1.2.3.4', '10.0.0.5', false)).toBe('1.2.3.4, 10.0.0.5')
+		expect(appendTrustedProxy('10.0.0.0/8, caddy', '10.0.0.5', false)).toBe('caddy, 10.0.0.5')
 	})
 })
