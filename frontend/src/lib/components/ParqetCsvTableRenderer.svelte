@@ -7,7 +7,8 @@
 	import 'ag-grid-community/styles/ag-theme-alpine.css'
 	import { twMerge } from 'tailwind-merge'
 	import DarkModeObserver from './DarkModeObserver.svelte'
-	import { AppService, HelpersService } from '$lib/gen'
+	import { AppService } from '$lib/gen'
+	import { loadS3TableCount, loadS3TablePreview } from './s3TableOps'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { enterpriseLicense } from '$lib/stores'
 	import { Download } from 'lucide-svelte'
@@ -66,7 +67,7 @@
 					storage,
 					...presignedParams()
 				})
-			: HelpersService.loadTableRowCount({
+			: loadS3TableCount({
 					workspace,
 					path: s3resource,
 					searchCol,
@@ -97,8 +98,12 @@
 			}
 			return csv ? AppService.appLoadCsvPreview(data) : AppService.appLoadParquetPreview(data)
 		}
-		const data = { workspace, path: s3resource, storage, ...args }
-		return csv ? HelpersService.loadCsvPreview(data) : HelpersService.loadParquetPreview(data)
+		return loadS3TablePreview(csv ? 'csv' : 'parquet', {
+			workspace,
+			path: s3resource,
+			storage,
+			...args
+		})
 	}
 
 	let lastSearch: string | undefined = undefined
@@ -244,7 +249,7 @@
 					<select class="h-8" bind:value={csvSeparatorChar} onchange={(e) => mountGrid()}>
 						<option value=",">,</option>
 						<option value=";">;</option>
-						<option value="\t">\t</option>
+						<option value={'\t'}>\t</option>
 						<option value="|">|</option>
 					</select>
 				</div>
