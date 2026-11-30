@@ -27,7 +27,7 @@
 		},
 		{ key: 'http_routes', label: 'HTTP routes', description: 'Every route under /api/r/.' },
 		{
-			key: 'native_triggers',
+			key: 'push_callbacks',
 			label: 'Push and chat callbacks',
 			description:
 				'GitHub and GitLab webhooks, GCP Pub/Sub and Azure Event Grid pushes, Slack and Teams callbacks. Native trigger deliveries are webhooks.'
@@ -76,22 +76,33 @@
 			.filter((l) => l)
 	}
 
+	type ExemptRule = { category?: string; path_prefix?: string; [field: string]: unknown }
+
 	function toForm(v: any): Form {
+		const rules: ExemptRule[] = v?.exempt ?? []
 		return {
 			enabled: v?.enabled ?? false,
 			allowed: (v?.allowed ?? []).join('\n'),
-			exempt: [...(v?.exempt ?? [])],
-			prefixes: (v?.exempt_path_prefixes ?? []).join('\n')
+			exempt: rules.flatMap((r) => (r.category ? [r.category] : [])),
+			prefixes: rules.flatMap((r) => (r.path_prefix ? [r.path_prefix] : [])).join('\n')
 		}
 	}
 
+	// Each rule is rebuilt from the stored one when it is still selected, so fields this form
+	// does not edit survive a save.
 	function serialize(f: Form): any | undefined {
 		const allowed = lines(f.allowed)
 		const prefixes = lines(f.prefixes)
 		if (!f.enabled && allowed.length === 0 && f.exempt.length === 0 && prefixes.length === 0) {
 			return undefined
 		}
-		return { enabled: f.enabled, allowed, exempt: f.exempt, exempt_path_prefixes: prefixes }
+		const stored: ExemptRule[] = $values[KEY]?.exempt ?? []
+		const exempt: ExemptRule[] = [
+			...f.exempt.map((c) => stored.find((r) => r.category === c) ?? { category: c }),
+			...prefixes.map((p) => stored.find((r) => r.path_prefix === p) ?? { path_prefix: p })
+		]
+		// Key order as jsonb stores it (shorter keys first), so an untouched list shows no diff.
+		return { exempt, allowed, enabled: f.enabled }
 	}
 
 	let form = $state<Form>(toForm(undefined))
