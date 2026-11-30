@@ -1,5 +1,15 @@
 import { SettingService, WorkspaceService } from '$lib/gen'
 
+/**
+ * The scope tokens of an OAuth `scope` parameter, split on spaces as the server splits them, or
+ * undefined when it holds anything but printable ASCII: the server refuses those, and a separator
+ * only one side honours (U+0085, a tab) would let the page show other scopes than the grant's.
+ */
+export function parseScopeParam(scope: string): string[] | undefined {
+	if (!/^[\x20-\x7e]*$/.test(scope)) return undefined
+	return scope.split(' ').filter((s) => s.length > 0)
+}
+
 /** Every live workspace of the instance, for a superadmin granting an MCP token their rights. */
 export async function listEveryWorkspace(): Promise<{ id: string; name: string }[]> {
 	const all: { id: string; name: string; deleted?: boolean }[] = []

@@ -75,8 +75,8 @@ use windmill_common::{
         OTEL_SETTING, OTEL_TRACES_RETENTION_SECS_SETTING, OTEL_TRACING_PROXY_SETTING,
         PIP_INDEX_URL_SETTING, POWERSHELL_REPO_PAT_SETTING, POWERSHELL_REPO_URL_SETTING,
         PREVIEW_TAGS_OVERRIDE_SETTING, REQUEST_SIZE_LIMIT_SETTING,
-        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, RETENTION_PERIOD_SECS_SETTING,
-        SAML_METADATA_SETTING, SANDBOX_IMAGE_CACHE_MAX_MB_SETTING,
+        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, REQUIRE_TOTP, REQUIRE_TOTP_SETTING,
+        RETENTION_PERIOD_SECS_SETTING, SAML_METADATA_SETTING, SANDBOX_IMAGE_CACHE_MAX_MB_SETTING,
         SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING, SANDBOX_IMAGE_MAX_SIZE_MB_SETTING,
         SANDBOX_IMAGE_PULL_POLICY_SETTING, SANDBOX_REGISTRY_AUTH_SETTING, SCIM_TOKEN_SETTING,
         SERVICE_LOG_RETENTION_SECS_SETTING, SMTP_SETTING, STORE_AUDIT_LOGS_S3_SETTING,
@@ -111,7 +111,7 @@ use windmill_common::{
     CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART, CRITICAL_ERROR_CHANNELS, DB, DEFAULT_HUB_BASE_URL,
     DEFAULT_OTEL_TRACES_RETENTION_SECS, DEFAULT_SERVICE_LOG_RETENTION_SECS, HUB_BASE_URL,
     JOB_RETENTION_SECS, JOB_RETENTION_SECS_OVERRIDES, JOB_RETENTION_SECS_OVERRIDES_LOADED,
-    METRICS_DEBUG_ENABLED, METRICS_ENABLED, MONITOR_LOGS_ON_OBJECT_STORE, OTEL_LOGS_ENABLED,
+    METRICS_DEBUG_ENABLED, METRICS_ENABLED, MONITOR_LOGS_ON_OBJECT_STORE, OtelAuditLogsExport, OTEL_AUDIT_LOGS_EXPORT, OTEL_LOGS_ENABLED, OTEL_LOGS_EXCLUDE_AUDIT,
     OTEL_METRICS_ENABLED, OTEL_TRACING_ENABLED, STORE_AUDIT_LOGS_S3,
 };
 use windmill_common::{
@@ -317,6 +317,14 @@ pub async fn initial_load(
             false,
             |v| async move { apply_mcp_external_idp(v) },
         );
+        // Every mode: a worker's API is served too, and the trust must be in place before the
+        // server accepts requests.
+        pass.action(windmill_common::client_ip::reload(db));
+        pass.setting(
+            windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
+            false,
+            |v| async move { windmill_common::instance_ip_allowlist::apply_setting(v.as_ref()) },
+        );
         pass.setting(API_BASE_URL_SETTING, false, |v| async move {
             apply_api_base_url(v)
         });
@@ -407,6 +415,9 @@ pub async fn initial_load(
             );
             pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
                 apply_disable_password_login(v)
+            });
+            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+                apply_require_totp(v)
             });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
@@ -802,6 +813,15 @@ pub fn apply_metrics_enabled(value: Option<serde_json::Value>) {
 struct OtelSetting {
     metrics_enabled: Option<bool>,
     logs_enabled: Option<bool>,
+    logs_exclude_audit: Option<bool>,
+    audit_logs_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "empty_as_none")]
+    audit_logs_endpoint: Option<String>,
+    #[serde(default, deserialize_with = "empty_as_none")]
+    audit_logs_headers: Option<String>,
+    #[serde(default, deserialize_with = "empty_as_none")]
+    audit_logs_protocol: Option<String>,
+    audit_logs_workspaces: Option<Vec<String>>,
     tracing_enabled: Option<bool>,
     #[serde(default, deserialize_with = "empty_as_none")]
     otel_exporter_otlp_endpoint: Option<String>,
@@ -837,6 +857,37 @@ pub async fn load_otel(db: &DB) {
 
                 OTEL_METRICS_ENABLED.store(metrics_enabled, Ordering::Relaxed);
                 OTEL_LOGS_ENABLED.store(logs_enabled, Ordering::Relaxed);
+
+                let env_bool = |var: &str| {
+                    std::env::var(var)
+                        .map(|x| x.parse::<bool>().unwrap_or(false))
+                        .unwrap_or(false)
+                };
+                let logs_exclude_audit = o
+                    .logs_exclude_audit
+                    .unwrap_or_else(|| env_bool("OTEL_LOGS_EXCLUDE_AUDIT"));
+                OTEL_LOGS_EXCLUDE_AUDIT.store(logs_exclude_audit, Ordering::Relaxed);
+                let audit_logs = OtelAuditLogsExport::new(
+                    o.audit_logs_enabled
+                        .unwrap_or_else(|| env_bool("OTEL_AUDIT_LOGS_ENABLED")),
+                    o.audit_logs_endpoint
+                        .or_else(|| std::env::var("OTEL_AUDIT_LOGS_ENDPOINT").ok()),
+                    o.audit_logs_headers
+                        .or_else(|| std::env::var("OTEL_AUDIT_LOGS_HEADERS").ok()),
+                    o.audit_logs_protocol
+                        .or_else(|| std::env::var("OTEL_AUDIT_LOGS_PROTOCOL").ok()),
+                    // A saved empty list means every workspace and does not fall back to the
+                    // environment, so clearing the list in the UI cannot bring an env list back.
+                    o.audit_logs_workspaces.or_else(|| {
+                        std::env::var("OTEL_AUDIT_LOGS_WORKSPACES")
+                            .ok()
+                            .map(|v| v.split(',').map(str::to_string).collect())
+                    }),
+                );
+                let audit_logs_endpoint = audit_logs.as_ref().map(|a| a.endpoint.clone());
+                if let Ok(mut export) = OTEL_AUDIT_LOGS_EXPORT.write() {
+                    *export = audit_logs;
+                }
                 OTEL_TRACING_ENABLED.store(tracing_enabled, Ordering::Relaxed);
 
                 let endpoint = if let Some(endpoint) = o.otel_exporter_otlp_endpoint {
@@ -867,7 +918,7 @@ pub async fn load_otel(db: &DB) {
                         std::env::set_var("OTEL_EXPORTER_OTLP_COMPRESSION", compression);
                     }
                 }
-                println!("OTEL settings loaded: tracing ({tracing_enabled}), logs ({logs_enabled}), metrics ({metrics_enabled}), endpoint ({:?}), headers defined: ({})",
+                println!("OTEL settings loaded: tracing ({tracing_enabled}), logs ({logs_enabled}, without audit: {logs_exclude_audit}), audit logs endpoint ({audit_logs_endpoint:?}), metrics ({metrics_enabled}), endpoint ({:?}), headers defined: ({})",
                 endpoint, headers.is_some());
             } else {
                 tracing::error!("Error deserializing otel settings");
@@ -1747,6 +1798,21 @@ pub async fn load_disable_password_login(db: &DB) {
     match load_value_from_global_settings(db, DISABLE_PASSWORD_LOGIN_SETTING).await {
         Ok(v) => apply_disable_password_login(v),
         Err(e) => tracing::error!("Error loading disable_password_login setting: {e:#}"),
+    };
+}
+
+pub async fn load_require_totp(db: &DB) {
+    match load_value_from_global_settings(db, REQUIRE_TOTP_SETTING).await {
+        Ok(v) => apply_require_totp(v),
+        Err(e) => tracing::error!("Error loading require_totp setting: {e:#}"),
+    };
+}
+
+pub fn apply_require_totp(value: Option<serde_json::Value>) {
+    match value {
+        Some(serde_json::Value::Bool(t)) => REQUIRE_TOTP.store(t, Ordering::Relaxed),
+        None => REQUIRE_TOTP.store(false, Ordering::Relaxed),
+        _ => (),
     };
 }
 

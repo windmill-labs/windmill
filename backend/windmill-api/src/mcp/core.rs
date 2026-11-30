@@ -18,7 +18,7 @@ use windmill_mcp::server::{
     RunOutcome, SessionAccess, Tool,
 };
 
-use crate::auth::AuthCache;
+use crate::auth::{AuthCache, Tokened};
 use crate::db::ApiAuthed;
 use crate::jobs::{
     result_to_response, run_wait_result_flow_by_path_internal,
@@ -500,12 +500,16 @@ impl McpBackend for WindmillBackend {
 
     async fn resolve_workspace_auth(
         &self,
-        token: &str,
+        token: &McpToken,
         workspace_id: &str,
     ) -> BackendResult<ApiAuthed> {
         let authed = self
             .auth_cache
-            .get_authed(Some(workspace_id.to_string()), token)
+            .get_authed(
+                Some(workspace_id.to_string()),
+                &token.token,
+                token.client_ip,
+            )
             .await
             .ok_or_else(|| {
                 ErrorData::invalid_params(
@@ -729,6 +733,11 @@ pub async fn extract_workspace_from_token(
     next: Next,
 ) -> Response {
     if let Some(token) = extract_gateway_token(&request) {
+        // `ApiAuthed` must resolve this same token: it otherwise picks its own, preferring
+        // the `token` cookie, while the session acts as the owner of `McpToken`.
+        request
+            .extensions_mut()
+            .insert(Tokened { token: token.clone() });
         let t_hash = hash_token(&token);
         match sqlx::query!(
             "SELECT workspace_id, scopes FROM token WHERE token_hash = $1 AND (expiration > NOW() OR expiration IS NULL)",
@@ -758,7 +767,13 @@ pub async fn extract_workspace_from_token(
                             .is_some_and(|s| s.iter().any(|scope| scope.starts_with("mcp:")));
                         if is_mcp {
                             request.extensions_mut().insert(MultiWorkspaceMcp);
-                            request.extensions_mut().insert(McpToken(token));
+                            let client_ip = windmill_common::client_ip::client_ip_of(
+                                request.extensions(),
+                                request.headers(),
+                            );
+                            request
+                                .extensions_mut()
+                                .insert(McpToken { token, client_ip });
                         }
                     }
                 }
