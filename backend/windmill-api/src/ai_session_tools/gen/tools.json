@@ -2732,6 +2732,99 @@
 		"read_only": true
 	},
 	{
+		"name": "query_s3_table",
+		"description": "Rows of a table file in the workspace's object storage: CSV, TSV, Parquet, or newline-delimited JSON (.jsonl, .ndjson). The server filters, searches, sorts and pages, so filter here rather than reading rows to find a value. Returns the columns and their types, the rows as objects, and `more` with the offset of the next page when more rows match.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"s3": {
+					"description": "Key of the file, as list_s3_files returns it in `s3`, e.g. `charts/sales.csv`.",
+					"type": "string"
+				},
+				"storage": {
+					"description": "Name of a secondary storage, as list_s3_files returns them in `storages`. Omit for the workspace's primary storage.",
+					"type": "string"
+				},
+				"columns": {
+					"description": "Columns to return, in this order. Omit for every column.",
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"search": {
+					"description": "Keep the rows where any column contains this text, ignoring case.",
+					"type": "string"
+				},
+				"filters": {
+					"description": "Keep the rows that match every filter, by column name. A number column takes a number or a comparison such as `\">=10\"` or `\"!=0\"`; a boolean column takes true or false; a text column takes a substring, matched ignoring case, or `\"=value\"` for an exact match.",
+					"type": "object",
+					"propertyNames": {
+						"type": "string"
+					},
+					"additionalProperties": {
+						"anyOf": [
+							{
+								"type": "string"
+							},
+							{
+								"type": "number"
+							},
+							{
+								"type": "boolean"
+							}
+						]
+					}
+				},
+				"sort": {
+					"description": "Sort the matching rows by one column, ascending unless `desc` is true.",
+					"type": "object",
+					"properties": {
+						"column": {
+							"type": "string"
+						},
+						"desc": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"column"
+					],
+					"additionalProperties": false
+				},
+				"offset": {
+					"description": "Matching rows to skip: pass `more.offset` from the previous call for the next page.",
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 9007199254740991
+				},
+				"limit": {
+					"description": "Max number of rows to return. Defaults to 50.",
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 500
+				},
+				"count": {
+					"description": "Also return `matching_rows`, the number of rows that match.",
+					"type": "boolean"
+				},
+				"csv_separator": {
+					"description": "Column separator of a CSV or TSV file. Detected when omitted.",
+					"type": "string"
+				},
+				"csv_has_header": {
+					"description": "Whether the first line of a CSV or TSV file names the columns. Defaults to true.",
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"s3"
+			],
+			"additionalProperties": false
+		},
+		"read_only": true
+	},
+	{
 		"name": "delete_s3_file",
 		"description": "Delete one file from the workspace's object storage. It cannot be undone: call it only when the user asked for that file to be deleted.",
 		"parameters": {

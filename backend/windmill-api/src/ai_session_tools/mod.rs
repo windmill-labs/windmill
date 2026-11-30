@@ -190,6 +190,7 @@ const OPEN_WORLD: &[&str] = &[
     "get_db_schema",
     "list_s3_files",
     "read_s3_file",
+    "query_s3_table",
     "delete_s3_file",
     "move_s3_file",
 ];

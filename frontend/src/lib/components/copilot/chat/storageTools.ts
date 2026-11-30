@@ -51,6 +51,55 @@ const readS3FileSchema = z.object({
 			"Also open the file in the side panel next to the chat. Only when the user asks to open or display the file itself: reading it to answer a question about it does not. Only Windmill's own chat has that panel; elsewhere the result's `link` opens the file."
 		)
 })
+const queryS3TableSchema = z.object({
+	s3: s3KeyArg,
+	storage: storageArg,
+	columns: z
+		.array(z.string())
+		.optional()
+		.describe('Columns to return, in this order. Omit for every column.'),
+	search: z
+		.string()
+		.optional()
+		.describe('Keep the rows where any column contains this text, ignoring case.'),
+	filters: z
+		.record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+		.optional()
+		.describe(
+			'Keep the rows that match every filter, by column name. A number column takes a number or a comparison such as `">=10"` or `"!=0"`; a boolean column takes true or false; a text column takes a substring, matched ignoring case, or `"=value"` for an exact match.'
+		),
+	sort: z
+		.object({ column: z.string(), desc: z.boolean().optional() })
+		.optional()
+		.describe('Sort the matching rows by one column, ascending unless `desc` is true.'),
+	offset: z
+		.number()
+		.int()
+		.min(0)
+		.optional()
+		.describe(
+			'Matching rows to skip: pass `more.offset` from the previous call for the next page.'
+		),
+	limit: z
+		.number()
+		.int()
+		.min(1)
+		.max(500)
+		.optional()
+		.describe('Max number of rows to return. Defaults to 50.'),
+	count: z
+		.boolean()
+		.optional()
+		.describe('Also return `matching_rows`, the number of rows that match.'),
+	csv_separator: z
+		.string()
+		.optional()
+		.describe('Column separator of a CSV or TSV file. Detected when omitted.'),
+	csv_has_header: z
+		.boolean()
+		.optional()
+		.describe('Whether the first line of a CSV or TSV file names the columns. Defaults to true.')
+})
 const deleteS3FileSchema = z.object({ s3: s3KeyArg, storage: storageArg })
 const moveS3FileSchema = z.object({
 	s3: s3KeyArg,
@@ -67,6 +116,11 @@ const readS3FileToolDef = createToolDef(
 	readS3FileSchema,
 	'read_s3_file',
 	"Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text, JSON or CSV file, the first rows of a Parquet file, or the image itself for a png, jpeg, gif or webp of up to 3.75 MB, which you then see. Other files return their metadata only."
+)
+const queryS3TableToolDef = createToolDef(
+	queryS3TableSchema,
+	'query_s3_table',
+	"Rows of a table file in the workspace's object storage: CSV, TSV, Parquet, or newline-delimited JSON (.jsonl, .ndjson). The server filters, searches, sorts and pages, so filter here rather than reading rows to find a value. Returns the columns and their types, the rows as objects, and `more` with the offset of the next page when more rows match."
 )
 const deleteS3FileToolDef = createToolDef(
 	deleteS3FileSchema,
@@ -139,6 +193,30 @@ export function getStorageTools(): SessionTool<{}>[] {
 					...(images.length > 0 ? { imageUrl: images[0].dataUrl } : {})
 				})
 				return JSON.stringify(result, null, 2)
+			}
+		},
+		{
+			requires: NONE,
+			def: queryS3TableToolDef,
+			planModeSafe: true,
+			lookup: true,
+			showDetails: true,
+			fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+				const parsed = queryS3TableSchema.parse(args)
+				const storage = parsed.storage === '_default_' ? undefined : parsed.storage || undefined
+				const name = `${parsed.s3}${storageLabel(storage)}`
+				toolCallbacks.setToolStatus(toolId, { content: `Querying ${name}...` })
+				const { text } = await runOnServer('query_s3_table', workspace, args)
+				const result = JSON.parse(text)
+				const rows = `${result.rows.length} row(s)`
+				const total = result.matching_rows != null ? ` of ${result.matching_rows}` : ''
+				const selected = parsed.search || Object.keys(parsed.filters ?? {}).length > 0
+				toolCallbacks.setToolStatus(toolId, {
+					content: `Queried ${name}: ${rows}${total}${selected ? ' matching' : ''}`,
+					result,
+					s3File: { s3: parsed.s3, ...(storage ? { storage } : {}) }
+				})
+				return text
 			}
 		},
 		{
