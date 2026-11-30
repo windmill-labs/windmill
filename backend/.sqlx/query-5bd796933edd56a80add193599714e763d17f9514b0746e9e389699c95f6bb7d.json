@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT display_name, owners, extra_perms, summary\n         FROM folder\n         WHERE workspace_id = $1 AND name = $2",
+  "query": "SELECT display_name, owners, extra_perms, summary, labels\n         FROM folder\n         WHERE workspace_id = $1 AND name = $2",
   "describe": {
     "columns": [
       {
@@ -22,6 +22,11 @@
         "ordinal": 3,
         "name": "summary",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "labels",
+        "type_info": "TextArray"
       }
     ],
     "parameters": {
@@ -34,8 +39,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "8039b459914ceefe0c0a31b97473a5522e47b4b2fd3ddeff8f221560bc9c6f57"
+  "hash": "5bd796933edd56a80add193599714e763d17f9514b0746e9e389699c95f6bb7d"
 }
