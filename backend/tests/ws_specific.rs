@@ -647,3 +647,102 @@ async fn test_bulk_delete_follows_what_rls_deleted(db: Pool<Postgres>) -> anyhow
 
     Ok(())
 }
+
+/// A variable and a resource at the same path are deleted and renamed together, so a token
+/// scoped to one kind must not move or delete the other through that pair.
+#[sqlx::test(fixtures("ws_specific"))]
+async fn test_scoped_token_needs_both_halves_of_a_linked_pair(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace");
+    let path = "u/test-user/pair";
+
+    for (kind, body) in [
+        (
+            "variables",
+            json!({ "path": path, "value": "v", "is_secret": false, "description": "" }),
+        ),
+        (
+            "resources",
+            json!({ "path": path, "value": { "a": 1 }, "resource_type": "object" }),
+        ),
+    ] {
+        let resp = authed(
+            client().post(format!("{base}/{kind}/create")),
+            "SECRET_TOKEN",
+        )
+        .json(&body)
+        .send()
+        .await?;
+        assert_eq!(resp.status(), 201, "create {kind}: {}", resp.text().await?);
+    }
+
+    let var_only = mint_scoped_token(port, vec!["variables:write:u/test-user/*"]).await?;
+    let res_only = mint_scoped_token(port, vec!["resources:write:u/test-user/*"]).await?;
+    let attempts = [
+        (
+            &var_only,
+            client().delete(format!("{base}/variables/delete/{path}")),
+            json!(null),
+        ),
+        (
+            &var_only,
+            client().delete(format!("{base}/variables/delete_bulk")),
+            json!({ "paths": [path] }),
+        ),
+        (
+            &var_only,
+            client().post(format!("{base}/variables/update/{path}")),
+            json!({ "path": "u/test-user/pair2" }),
+        ),
+        (
+            &res_only,
+            client().post(format!("{base}/resources/update/{path}")),
+            json!({ "path": "u/test-user/pair2" }),
+        ),
+    ];
+    for (token, req, body) in attempts {
+        let req = if body.is_null() { req } else { req.json(&body) };
+        let resp = authed(req, token).send().await?;
+        assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+    }
+
+    for table in ["variable", "resource"] {
+        let n: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE workspace_id = 'test-workspace' AND path = $1"
+        ))
+        .bind(path)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(n, 1, "the {table} must stay where it was");
+    }
+
+    // A token holding both scopes still renames the pair.
+    let both = mint_scoped_token(
+        port,
+        vec![
+            "variables:write:u/test-user/*",
+            "resources:write:u/test-user/*",
+        ],
+    )
+    .await?;
+    let resp = authed(
+        client().post(format!("{base}/variables/update/{path}")),
+        &both,
+    )
+    .json(&json!({ "path": "u/test-user/pair2" }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM resource WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/pair2'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(moved, 1);
+
+    Ok(())
+}

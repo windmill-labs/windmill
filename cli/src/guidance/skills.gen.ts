@@ -8913,12 +8913,14 @@ app related commands
   - \`--host <host:string>\` - Host to bind the dev server to
   - \`--entry <entry:string>\` - Entry point file (default: index.ts for Svelte, index.tsx otherwise)
   - \`--no-open\` - Don't automatically open the browser
+  - \`--run-install-scripts\` - Run the dependencies' lifecycle scripts when installing node_modules
   - \`--recording\` - Frame the app in a shell with a Record button, to capture a replayable session recording of the app under development
 - \`app lint [app_folder:string]\` - Lint a raw app folder to validate structure and buildability
   - \`--fix\` - Attempt to fix common issues (not implemented yet)
 - \`app bundle [app_folder:string]\` - Bundle a raw app folder to js/css without deploying it
   - \`--out <dir:string>\` - Directory to write bundle.js and bundle.css into (default: <app_folder>/dist)
   - \`--no-minify\` - Skip minification
+  - \`--run-install-scripts\` - Run the dependencies' lifecycle scripts when installing node_modules
 - \`app new\` - create a new raw app from a template
   - \`--summary <summary:string>\` - App summary (short description). Skips the prompt when provided. Triggers non-interactive mode.
   - \`--path <path:string>\` - App path (e.g., f/folder/my_app or u/username/my_app). Skips the prompt when provided. Triggers non-interactive mode.
@@ -9006,6 +9008,7 @@ Watch local file changes and live-reload the dev page for preview. Does NOT depl
 - \`--proxy-port <port:number>\` - Port for a localhost reverse proxy to the remote Windmill server
 - \`--path <path:string>\` - Watch a specific windmill path (e.g., u/admin/my_script or f/my_flow)
 - \`--no-open\` - Do not open the browser automatically
+- \`--host <host:string>\` - Address to bind the dev server to: a loopback address or 0.0.0.0 for every interface (default: 127.0.0.1, this machine only)
 
 ### digest
 
@@ -9585,6 +9588,10 @@ Manage API tokens
   - \`--all-workspaces\` - Do not bind the token to the current workspace: it then reaches every workspace you are a member of and instance-level endpoints
   - \`--admin\` - Carry your workspace admin rights (off by default)
   - \`--superadmin\` - Carry your superadmin rights (off by default)
+  - \`--scope <scope:string>\` - Restrict the token to this scope (e.g. jobs:run, scripts:read:f/folder/*). Repeatable. Omit for no scope restriction.
+- \`token update-scopes <token_prefix:string>\` - Replace the scopes of one of your tokens, by its prefix
+  - \`--scope <scope:string>\` - Scope the token is restricted to (e.g. jobs:run, scripts:read:f/folder/*). Repeatable; replaces all existing scopes.
+  - \`--clear\` - Remove every scope restriction (the token keeps its workspace binding and admin/superadmin rights)
 - \`token delete <token_prefix:string>\` - Delete a token by its prefix
 
 ### trash

@@ -252,6 +252,21 @@ fn supported_scopes() -> Vec<String> {
     scopes
 }
 
+/// Splits a requested scope into its scope tokens (RFC 6749 §3.3: separated by spaces).
+/// The consent page shows the scopes split on spaces alone, so any other separator or control
+/// character is refused: Rust's `split_whitespace` also splits on U+0085 and tabs, which would
+/// grant scope tokens the page displayed as part of another one.
+fn parse_scope_param(scope: &str) -> std::result::Result<Vec<String>, &'static str> {
+    if scope.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+        return Err("scope may only hold printable ASCII scope tokens separated by spaces");
+    }
+    Ok(scope
+        .split(' ')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// GET /.well-known/oauth-authorization-server/api/w/:workspace_id/mcp/oauth/server
 ///
 /// `client_base_url` serves what the MCP client calls itself, `base_url` the authorization
@@ -786,6 +801,16 @@ async fn oauth_authorize_inner(
         .into_response();
     }
 
+    if let Err(e) = parse_scope_param(params.scope.as_deref().unwrap_or_default()) {
+        return OAuthErrorRedirect::new(
+            &params.redirect_uri,
+            "invalid_scope",
+            Some(e),
+            params.state.as_deref(),
+        )
+        .into_response();
+    }
+
     let code_challenge = match &params.code_challenge {
         Some(challenge) if !challenge.is_empty() => challenge.as_str(),
         _ => {
@@ -837,7 +862,6 @@ async fn oauth_authorize_inner(
         serde_urlencoded::to_string(&[
             (mode_key, mode_value),
             ("client_id", params.client_id.as_str()),
-            ("client_name", client.client_name.as_str()),
             ("redirect_uri", params.redirect_uri.as_str()),
             ("scope", params.scope.as_deref().unwrap_or("mcp:all")),
             ("state", params.state.as_deref().unwrap_or("")),
@@ -952,11 +976,8 @@ async fn oauth_approve_inner(
 
     let code = format!("mcp-code-{}", rd_string(32));
 
-    let mut scopes: Vec<String> = form
-        .scope
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
+    let mut scopes =
+        parse_scope_param(&form.scope).map_err(|e| Error::BadRequest(e.to_string()))?;
     if scopes.iter().any(|s| s == "mcp:all") && !scopes.iter().any(|s| s == SESSION_SCOPE) {
         scopes.push(SESSION_SCOPE.to_string());
     }
@@ -1146,8 +1167,8 @@ pub async fn gateway_oauth_approve(
         workspace_ids.extend(form.workspace_id);
     }
     // A selection of scripts and flows names paths, which only mean something in one workspace.
-    if !scope.split_whitespace().any(|s| s == "mcp:all")
-        && (form.all_workspaces || workspace_ids.len() > 1)
+    let requested = parse_scope_param(&scope).map_err(|e| Error::BadRequest(e.to_string()))?;
+    if !requested.iter().any(|s| s == "mcp:all") && (form.all_workspaces || workspace_ids.len() > 1)
     {
         return Err(Error::BadRequest(
             "Selected scripts and flows come from one workspace: pick one".to_string(),
@@ -1189,6 +1210,33 @@ pub async fn gateway_oauth_approve(
         },
     )
     .await
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegisteredClient {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// GET /api/mcp/gateway/oauth/server/client/:client_id — what the consent page shows: the
+/// authorization URL's own copy of the client name is the client's to choose.
+pub async fn get_registered_client(
+    Extension(db): Extension<DB>,
+    _authed: ApiAuthed,
+    Path(client_id): Path<String>,
+) -> Result<Json<RegisteredClient>> {
+    let client = sqlx::query_as!(
+        RegisteredClient,
+        "SELECT client_id, client_name, redirect_uris, created_at FROM mcp_oauth_server_client
+         WHERE client_id = $1",
+        client_id
+    )
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::NotFound("Unknown client_id".to_string()))?;
+    Ok(Json(client))
 }
 
 /// Gateway approval form — same as ApprovalForm, plus the workspaces the token reaches:
@@ -1245,12 +1293,35 @@ pub fn gateway_unauthed_service() -> Router {
 /// Gateway OAuth endpoints that require authentication
 /// Mounted at /api/mcp/gateway/oauth/server (inside authenticated section)
 pub fn gateway_authed_service() -> Router {
-    Router::new().route("/approve", post(gateway_oauth_approve))
+    Router::new()
+        .route("/approve", post(gateway_oauth_approve))
+        .route("/client/{client_id}", get(get_registered_client))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_oauth_metadata, validate_redirect_uri};
+    use super::{build_oauth_metadata, parse_scope_param, validate_redirect_uri};
+
+    #[test]
+    fn scope_param_splits_on_spaces_only() {
+        assert_eq!(
+            parse_scope_param(" mcp:scripts:f/x/*  mcp:runnables_as_tools ").unwrap(),
+            vec!["mcp:scripts:f/x/*", "mcp:runnables_as_tools"]
+        );
+        assert_eq!(parse_scope_param("").unwrap(), Vec::<String>::new());
+        for scope in [
+            "mcp:scripts:f/x/*\u{85}mcp:all",
+            "mcp:scripts:f/x/*\tmcp:all",
+            "mcp:scripts:f/x/*\nmcp:all",
+            "mcp:scripts:f/x/*\u{a0}mcp:all",
+            "mcp:scripts:f/x/*\u{2028}mcp:all",
+        ] {
+            assert!(
+                parse_scope_param(scope).is_err(),
+                "expected {scope:?} to be refused"
+            );
+        }
+    }
 
     #[test]
     fn authorization_endpoint_stays_on_base_url() {

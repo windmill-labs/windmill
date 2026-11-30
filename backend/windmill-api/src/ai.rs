@@ -439,6 +439,11 @@ async fn resolve_provider_credentials(
             } else {
                 resource.platform
             };
+            let mut custom_headers = HashMap::with_capacity(resource.headers.len());
+            for (name, value) in resource.headers {
+                let value = resolve_var(value, db, w_id, user_db.as_ref(), authed).await?;
+                custom_headers.insert(name, value);
+            }
 
             Ok(ProviderCredentials {
                 provider: provider.clone(),
@@ -455,7 +460,7 @@ async fn resolve_provider_credentials(
                 anthropic_federation: None,
                 vertex_workload_identity,
                 platform,
-                custom_headers: resource.headers,
+                custom_headers,
             })
         }
         AIResource::AnthropicFederated(resource) => {

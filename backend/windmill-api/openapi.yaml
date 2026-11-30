@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.886.0
+  version: 1.893.0
   title: Windmill API
 
   contact:
@@ -45,10 +45,10 @@ paths:
     get:
       summary: get the caller's IP address
       description: |
-        The address of the client making the request, as Windmill resolves it for per-IP checks such
-        as token IP allowlists: forwarding headers are believed only from the proxies in
-        TRUSTED_PROXIES. Behind a proxy that is not listed, this is the proxy's address. Empty when
-        the server cannot tell.
+        The address of the client making the request, as token IP allowlists see it: forwarding
+        headers are believed only from the proxies in TRUSTED_PROXIES, or, when it is unset, from
+        loopback and the private ranges, never from Cloudflare. Behind a proxy that is not trusted,
+        this is the proxy's address. Empty when the server cannot tell.
       operationId: getClientIp
       tags:
         - settings
@@ -466,6 +466,89 @@ paths:
               schema:
                 type: string
 
+  /auth/login/totp/setup:
+    post:
+      security: []
+      summary: start the two-factor setup an instance requires, before a session exists
+      operationId: loginTotpSetup
+      tags:
+        - user
+      requestBody:
+        description: the credentials of a password account that has no second factor yet
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+              required:
+                - email
+                - password
+      responses:
+        "200":
+          description: the secret to register in an authenticator app
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret:
+                    type: string
+                  otpauth_url:
+                    type: string
+                required:
+                  - secret
+                  - otpauth_url
+
+  /auth/login/totp/enable:
+    post:
+      security: []
+      summary: turn on the second factor started by loginTotpSetup and log in
+      operationId: loginTotpEnable
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+                code:
+                  type: string
+              required:
+                - email
+                - password
+                - code
+      responses:
+        "200":
+          description: >
+            Two-factor authentication is on and the session cookie is set. Returns
+            the recovery codes, shown only once.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recovery_codes:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - recovery_codes
+
   /auth/logout:
     post:
       security: []
@@ -693,6 +776,199 @@ paths:
             text/plain:
               schema:
                 type: string
+
+  /users/totp:
+    get:
+      summary: get whether two-factor authentication is enabled for the current user
+      operationId: getTotpStatus
+      tags:
+        - user
+      responses:
+        "200":
+          description: two-factor status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  required:
+                    type: boolean
+                    description: whether the instance requires two-factor authentication for password logins
+                required:
+                  - enabled
+                  - required
+
+  /users/totp/setup:
+    post:
+      summary: start two-factor setup by generating a new authenticator secret
+      operationId: setupTotp
+      tags:
+        - user
+      requestBody:
+        description: the account's current password
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+              required:
+                - password
+      responses:
+        "200":
+          description: the secret to register in an authenticator app
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret:
+                    type: string
+                  otpauth_url:
+                    type: string
+                required:
+                  - secret
+                  - otpauth_url
+
+  /users/totp/enable:
+    post:
+      summary: enable two-factor authentication with a code from the secret generated by setup
+      operationId: enableTotp
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+              required:
+                - code
+      responses:
+        "200":
+          description: two-factor authentication enabled, with its recovery codes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recovery_codes:
+                    type: array
+                    description: single-use codes accepted in place of an authenticator code, shown only once
+                    items:
+                      type: string
+                required:
+                  - recovery_codes
+
+  /users/totp/recovery_codes:
+    post:
+      summary: replace the recovery codes, with a current code or a recovery code
+      operationId: regenerateTotpRecoveryCodes
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+              required:
+                - code
+      responses:
+        "200":
+          description: the new recovery codes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recovery_codes:
+                    type: array
+                    description: single-use codes accepted in place of an authenticator code, shown only once
+                    items:
+                      type: string
+                required:
+                  - recovery_codes
+
+  /users/totp/disable:
+    post:
+      summary: disable two-factor authentication with a current code or a recovery code
+      operationId: disableTotp
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+              required:
+                - code
+      responses:
+        "200":
+          description: two-factor authentication disabled
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /users/totp/reset/{user}:
+    post:
+      summary: remove the two-factor authentication of a user (require super admin)
+      operationId: resetTotpOfUser
+      tags:
+        - user
+      parameters:
+        - name: user
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: two-factor authentication removed
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /users/totp/enabled:
+    get:
+      summary: list the users who have two-factor authentication (require super admin)
+      operationId: listTotpEnabledUsers
+      tags:
+        - user
+      responses:
+        "200":
+          description: the emails of the users with two-factor authentication on
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  required:
+                    type: boolean
+                    description: whether the instance requires two-factor authentication for password logins
+                  users:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - required
+                  - users
 
   /users/set_password_of/{user}:
     post:
@@ -2010,6 +2286,48 @@ paths:
           content:
             application/json:
               schema: {}
+
+  /settings/client_ip_trust:
+    get:
+      summary: whether a whole private range is trusted as proxies
+      description: |
+        Any signed-in user. True while a whole private range is trusted as proxies (the default
+        with nothing configured, `private`, or a range such as 10.0.0.0/8): a host on the
+        instance's private network can then claim an address a token's allowlist accepts.
+      operationId: getClientIpTrust
+      tags:
+        - setting
+      responses:
+        "200":
+          description: whether a whole private range is trusted as proxies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  private_ranges_trusted:
+                    type: boolean
+                required:
+                  - private_ranges_trusted
+
+  /settings/client_ip_diagnostics:
+    get:
+      summary: what the server believes about the caller's client IP and the proxies it has seen
+      description: |
+        Superadmin only. How the server resolves the client address of this very request, which
+        proxies it trusts for token IP allowlists (enforced) and, when it differs by Cloudflare, for
+        audit entries and login rate limits (attributed), and the peers whose forwarding headers
+        were not believed, as seen by the server process answering.
+      operationId: getClientIpDiagnostics
+      tags:
+        - setting
+      responses:
+        "200":
+          description: client IP diagnostics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientIpDiagnostics"
 
   /settings/smtp_configured:
     get:
@@ -7426,6 +7744,83 @@ paths:
                 items:
                   $ref: "#/components/schemas/ScopeDomain"
 
+  /tokens/introspect:
+    get:
+      summary: describe the token presenting the request
+      description: |
+        Reports what the bearer credential of this request is: its row (label, expiry, bound
+        workspace, scopes, carried admin rights), the identity it acts as in `workspace`, and
+        whether the route layer would admit it on `method` `path`. Only the presented token is
+        ever described. Every token may call it, whatever its scopes.
+      operationId: introspectToken
+      tags:
+        - token
+      parameters:
+        - name: workspace
+          description: workspace to resolve the token's identity in
+          in: query
+          schema:
+            type: string
+        - name: path
+          description: |
+            route to check, either a full `/api/...` path or a path relative to
+            `/api/w/{workspace}/`
+          in: query
+          schema:
+            type: string
+        - name: method
+          description: HTTP method of the route to check (GET by default)
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: what the token is and may do
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenIntrospection"
+
+  /tokens/admin_reliance:
+    post:
+      summary: what a token would lose without its owner's workspace admin rights
+      description: |
+        For each workspace the caller administers among `workspace_ids` (every one when
+        omitted), what a token with these scopes reaches only through the caller's admin
+        role: folders they are not a member of, other users' items not shared with them,
+        resources the runnables the scopes name reference, and admin-only
+        actions the scopes allow. Workspaces with nothing to report are left out. Refused to
+        a credential that is scoped or withholds admin rights.
+      operationId: getTokenAdminReliance
+      tags:
+        - token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                workspace_ids:
+                  type: array
+                  items:
+                    type: string
+                scopes:
+                  type: array
+                  items:
+                    type: string
+                read_only:
+                  type: boolean
+      responses:
+        "200":
+          description: what each workspace would lose
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TokenAdminReliance"
+
   /users/tokens/create:
     post:
       summary: create token
@@ -7687,6 +8082,49 @@ paths:
               schema:
                 type: string
 
+  /users/tokens/update_limits/{token_prefix}:
+    post:
+      summary: update expiration and allowed IPs of an existing token (owner only)
+      description: |
+        Tightening (an earlier expiration, a narrower IP list) is always allowed on a token you
+        created. Widening is allowed only as far as the calling token could mint a new token
+        with the same rights, and a later expiration is capped by `max_token_expiration_days`.
+      operationId: updateTokenLimits
+      tags:
+        - user
+      parameters:
+        - name: token_prefix
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        description: fields left out are unchanged, null clears
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expiration:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: new expiration (null = never expires)
+                allowed_ips:
+                  type: array
+                  items:
+                    type: string
+                  nullable: true
+                  description: IPs or CIDRs the token may be used from (null = anywhere)
+      responses:
+        "200":
+          description: limits updated
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /users/tokens/update_label/{token_prefix}:
     post:
       summary: update label of an existing token (owner only)
@@ -7740,6 +8178,104 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/TruncatedToken"
+
+  /users/tokens/risk_counts:
+    get:
+      summary: count the caller's tokens carrying each risk
+      operationId: getTokenRiskCounts
+      tags:
+        - user
+      responses:
+        "200":
+          description: count per risk, over all the caller's tokens
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenRiskCounts"
+
+  /users/tokens/risk_counts_as_super_admin:
+    get:
+      summary: count every user's tokens carrying each risk (superadmin only)
+      operationId: getTokenRiskCountsAsSuperAdmin
+      tags:
+        - user
+      responses:
+        "200":
+          description: count per risk, over the whole instance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenRiskCounts"
+
+  /users/tokens/list_as_super_admin:
+    get:
+      summary: list every user's tokens, least recently used first (superadmin only, EE)
+      description: >
+        Tokens the server expires or renews on its own are left out. Pages are read with a cursor:
+        pass the last row's `last_used_at` and `token_prefix` to get the next page.
+      operationId: listTokensAsSuperAdmin
+      tags:
+        - user
+      parameters:
+        - name: flag
+          description: a risk to narrow to, `all` for every token, or omitted for tokens with any risk
+          in: query
+          schema:
+            type: string
+            enum: [all, superadmin, admin, all_workspaces, never_expires, unused]
+        - name: search
+          description: case-insensitive substring of the owner's email or the token's label
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          description: rows per page, 100 by default, at most 1000
+          in: query
+          schema:
+            type: integer
+        - name: after_last_used_at
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: after_token_prefix
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: one page of tokens
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TokenForReview"
+
+  /users/tokens/delete_as_super_admin/{email}/{token_prefix}:
+    delete:
+      summary: delete another user's token (superadmin only, EE)
+      operationId: deleteTokenAsSuperAdmin
+      tags:
+        - user
+      parameters:
+        - name: email
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: token_prefix
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: delete token
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /oidc/signing_status:
     get:
@@ -9813,7 +10349,7 @@ paths:
                     - truncated
 
   /w/{workspace}/resources/mcp_tools/{path}:
-    get:
+    post:
       summary: get MCP tools from resource
       operationId: getMcpTools
       tags:
@@ -29286,6 +29822,47 @@ paths:
                 items:
                   $ref: "#/components/schemas/EndpointTool"
 
+  /mcp/gateway/oauth/server/client/{client_id}:
+    get:
+      summary: get an MCP client registered with Windmill's OAuth server
+      description: |
+        The name and redirect URIs a client registered itself with, for the consent page to
+        show from the server rather than from the authorization URL.
+      operationId: getMcpOAuthServerClient
+      tags:
+        - mcp_oauth
+      parameters:
+        - name: client_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the registered client
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - client_id
+                  - client_name
+                  - redirect_uris
+                  - created_at
+                properties:
+                  client_id:
+                    type: string
+                  client_name:
+                    type: string
+                    description: The name the client chose when it registered, unverified.
+                  redirect_uris:
+                    type: array
+                    items:
+                      type: string
+                  created_at:
+                    type: string
+                    format: date-time
+
   /mcp/oauth/discover:
     post:
       summary: discover MCP server OAuth metadata
@@ -33886,6 +34463,12 @@ components:
           type: string
         password:
           type: string
+        totp_code:
+          type: string
+          description: >
+            Current code of the account's authenticator app, or one of its recovery codes. Required once the account has
+            two-factor authentication enabled; the login answers "Two-factor code required"
+            when it is missing and the password is correct.
       required:
         - email
         - password
@@ -34153,11 +34736,92 @@ components:
           description: IPs or CIDRs the token may be used from; absent when it may be used from anywhere.
           items:
             type: string
+        admin:
+          type: boolean
+          description: |
+            The token carries workspace admin rights: it was minted with them and its owner is an
+            admin of the workspace it is bound to (any workspace when unbound). Set by /users/tokens/list.
+        super_admin:
+          type: boolean
+          description: |
+            The token carries superadmin rights: it was minted with them (a session always is) and
+            its owner is a superadmin. Set by /users/tokens/list.
+        risks:
+          type: array
+          description: what a token review flags on this token; empty for a token the server manages on its own
+          items:
+            $ref: "#/components/schemas/TokenRisk"
       required:
         - token_prefix
         - created_at
         - last_used_at
         - read_only
+        - risks
+
+    TokenRisk:
+      type: string
+      description: >
+        superadmin / admin: minted with those rights (and the owner still an admin where the token
+        reaches), not narrowed by scopes or read-only mode. all_workspaces: not bound to a workspace.
+        never_expires: no expiration. unused: not used in over 90 days.
+      enum: [superadmin, admin, all_workspaces, never_expires, unused]
+
+    TokenRiskCounts:
+      type: object
+      properties:
+        superadmin:
+          type: integer
+        admin:
+          type: integer
+        all_workspaces:
+          type: integer
+        never_expires:
+          type: integer
+        unused:
+          type: integer
+      required:
+        - superadmin
+        - admin
+        - all_workspaces
+        - never_expires
+        - unused
+
+    TokenForReview:
+      type: object
+      properties:
+        email:
+          type: string
+        label:
+          type: string
+        expiration:
+          type: string
+          format: date-time
+        token_prefix:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+        scopes:
+          type: array
+          items:
+            type: string
+        workspace_id:
+          type: string
+        read_only:
+          type: boolean
+        risks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TokenRisk"
+      required:
+        - token_prefix
+        - created_at
+        - last_used_at
+        - read_only
+        - risks
 
     ExternalJwtToken:
       type: object
@@ -34511,6 +35175,124 @@ components:
         ws_specific:
           type: boolean
 
+    ClientIpTrustView:
+      type: object
+      properties:
+        networks:
+          type: array
+          items:
+            type: string
+        hosts:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              addresses:
+                type: array
+                items:
+                  type: string
+            required:
+              - name
+              - addresses
+        cloudflare:
+          type: boolean
+      required:
+        - networks
+        - hosts
+        - cloudflare
+
+    ClientIpDiagnostics:
+      type: object
+      properties:
+        peer:
+          type: string
+          nullable: true
+        forwarding_header:
+          type: string
+          nullable: true
+        client_ip:
+          type: string
+          nullable: true
+          description: as audit entries and the login rate limit record it
+        enforced_client_ip:
+          type: string
+          nullable: true
+          description: as token IP allowlists see it
+        trusted_proxies_set:
+          type: boolean
+        private_ranges_trusted:
+          type: boolean
+          description: a whole private range is trusted, so any host on the private network can name its own client address
+        client_ip_header:
+          type: string
+          nullable: true
+        enforced:
+          $ref: "#/components/schemas/ClientIpTrustView"
+        attributed:
+          description: absent when it is the enforced view, which it differs from only by Cloudflare
+          allOf:
+            - $ref: "#/components/schemas/ClientIpTrustView"
+          nullable: true
+        configuration:
+          description: what the trust is built from; a value whose environment variable is set cannot be changed from the settings
+          type: object
+          properties:
+            trusted_proxies:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+            trust_cloudflare:
+              type: object
+              properties:
+                value:
+                  type: boolean
+                from_env:
+                  type: boolean
+              required: [value, from_env]
+            client_ip_header:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+          required: [trusted_proxies, trust_cloudflare, client_ip_header]
+        forwarders:
+          type: array
+          items:
+            type: object
+            properties:
+              peer:
+                type: string
+              attributed_only:
+                type: boolean
+                description: a Cloudflare edge, believed by audit entries and the login rate limit, never by token IP allowlists
+              last_seen:
+                type: string
+                format: date-time
+              requests:
+                type: integer
+            required:
+              - peer
+              - attributed_only
+              - last_seen
+              - requests
+      required:
+        - trusted_proxies_set
+        - private_ranges_trusted
+        - configuration
+        - enforced
+        - forwarders
+
     AuditLog:
       type: object
       properties:
@@ -34628,10 +35410,16 @@ components:
           type: string
         client_ip:
           type: string
-          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable (loopback by default, plus the private ranges on Windmill Cloud), so behind a reverse proxy this is the proxy's address until it is listed. Absent on entries no request stands behind.
+          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
         user_agent:
           type: string
           description: User-Agent header of the request.
+        peer_ip:
+          type: string
+          description: Address the connection itself came from, when it is not client_ip (the proxy that forwarded the request).
+        forwarded_for:
+          type: string
+          description: The forwarding header as the request carried it (CLIENT_IP_HEADER when set, else X-Forwarded-For), whether or not its sender was trusted.
       required:
         - workspace_id
         - id
@@ -39578,8 +40366,9 @@ components:
           description: >
             Publisher opt-in to app sandbox isolation (alpha). When true the app
             is isolated from each viewer's Windmill session. When false/absent
-            the app runs same-origin with the viewer's full session (the
-            default, pre-isolation behavior).
+            the app runs same-origin with the session of viewers who are members
+            of the app's workspace; anonymous viewers and everyone else always
+            get the isolated render.
         frontend_sdk_scopes:
           type: array
           items:
@@ -39694,6 +40483,179 @@ components:
         - value
         - label
         - requires_resource_path
+
+    TokenAdminReliance:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        username:
+          description: the caller's username in the workspace
+          type: string
+        folders:
+          description: folders within the scopes the caller cannot read, or write to when `folders_write` (first 50)
+          type: array
+          items:
+            type: string
+        folders_total:
+          type: integer
+        folders_write:
+          description: |
+            the folders are ones the caller cannot write to (the token can change items),
+            rather than ones they cannot read
+          type: boolean
+        other_users_items:
+          description: items under other users' paths not shared with the caller
+          type: integer
+        assets:
+          description: resources the runnables named by the scopes reference
+          type: array
+          items:
+            type: object
+            properties:
+              runnable_kind:
+                type: string
+              runnable_path:
+                type: string
+              kind:
+                type: string
+              path:
+                type: string
+            required:
+              - runnable_kind
+              - runnable_path
+              - kind
+              - path
+        admin_only:
+          description: admin-only actions the scopes allow
+          type: array
+          items:
+            type: string
+      required:
+        - workspace_id
+        - username
+        - folders
+        - folders_total
+        - folders_write
+        - other_users_items
+        - assets
+        - admin_only
+
+    TokenIntrospection:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [session, api_token, jwt, external, superadmin_secret]
+        email:
+          type: string
+        username:
+          type: string
+        label:
+          type: string
+        token_prefix:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expiration:
+          type: string
+          format: date-time
+        workspace_id:
+          description: the one workspace the token is bound to; absent when it is not bound
+          type: string
+        workspace_ids:
+          description: the workspaces a signed token is bound to, when it names several
+          type: array
+          items:
+            type: string
+        scopes:
+          description: absent when the token is unrestricted
+          type: array
+          items:
+            type: string
+        read_only:
+          type: boolean
+        admin_withheld:
+          description: |
+            the token does not carry its owner's workspace admin rights; the rights it does hold
+            in a workspace are in `workspace`
+          type: boolean
+        super_admin:
+          description: |
+            whether the token reaches superadmin routes: its owner is a superadmin, and it is
+            neither a job token nor one that withholds those rights
+          type: boolean
+        allowed_ips:
+          type: array
+          items:
+            type: string
+        job_id:
+          type: string
+          format: uuid
+        workspace:
+          $ref: "#/components/schemas/TokenWorkspaceAccess"
+        route:
+          $ref: "#/components/schemas/TokenRouteCheck"
+      required:
+        - kind
+        - email
+        - username
+        - read_only
+        - admin_withheld
+        - super_admin
+
+    TokenWorkspaceAccess:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        usable:
+          description: whether the token is accepted in this workspace at all
+          type: boolean
+        is_admin:
+          type: boolean
+        is_operator:
+          type: boolean
+        groups:
+          type: array
+          items:
+            type: string
+        folders:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              write:
+                type: boolean
+              owner:
+                type: boolean
+            required:
+              - name
+              - write
+              - owner
+      required:
+        - workspace_id
+        - usable
+
+    TokenRouteCheck:
+      type: object
+      properties:
+        method:
+          type: string
+        path:
+          type: string
+        allowed:
+          type: boolean
+        reason:
+          description: why the route layer refuses the token, when it does
+          type: string
+      required:
+        - method
+        - path
+        - allowed
 
     ScopeDomain:
       type: object
@@ -39864,7 +40826,7 @@ components:
             a different credential from the low-code embed token.
         sandbox:
           type: boolean
-          description: Publisher opted this app into sandbox isolation. When false the viewer runs the app same-origin with its full session.
+          description: Whether the viewer must render the app isolated, because the publisher opted in or because the viewer is not a member of the app's workspace. When false the viewer runs the app same-origin with its full session.
         app_path:
           type: string
           nullable: true

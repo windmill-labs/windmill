@@ -850,6 +850,10 @@ pub async fn fork_subtree_height(db: &crate::DB, w_id: &str) -> Result<i64> {
 /// a narrow membership right over the fork; the callers own the exact bounds of that grant (see
 /// `add_user` in `windmill-api-workspaces`).
 ///
+/// The grant holds only while the creator is still an enabled developer (or admin) of the fork,
+/// read from the database rather than the session: a creator whom an admin of the fork restricted,
+/// or who left it, must not be able to seat developers, themselves included.
+///
 /// Unauthenticated helper: reads workspace hierarchy for any `w_id`, so callers must already be
 /// authorized for that workspace (or run in trusted server-side code). Takes any executor so that a
 /// caller can run it inside the transaction whose writes the grant authorizes.
@@ -858,16 +862,22 @@ pub async fn fork_owned_by<'e, E: sqlx::Executor<'e, Database = sqlx::Postgres>>
     w_id: &str,
     email: &str,
 ) -> Result<Option<String>> {
-    let parent = sqlx::query_scalar!(
-        "SELECT parent_workspace_id FROM workspace
-         WHERE id = $1 AND owner = $2 AND parent_workspace_id IS NOT NULL AND NOT deleted",
-        w_id,
-        email
+    let row = sqlx::query_as::<_, (Option<String>, bool, Option<String>, bool)>(
+        "SELECT w.parent_workspace_id, u.is_admin, u.workspace_role, u.operator
+         FROM workspace w
+         JOIN usr u ON u.workspace_id = w.id AND u.email = w.owner AND NOT u.disabled
+         WHERE w.id = $1 AND w.owner = $2 AND w.parent_workspace_id IS NOT NULL AND NOT w.deleted",
     )
+    .bind(w_id)
+    .bind(email)
     .fetch_optional(db)
     .await
     .map_err(|e| Error::internal_err(format!("checking fork ownership of {w_id}: {e:#}")))?;
-    Ok(parent.flatten())
+    let Some((parent, is_admin, workspace_role, operator)) = row else {
+        return Ok(None);
+    };
+    let role = crate::roles::resolve_role_name(workspace_role, operator);
+    Ok(parent.filter(|_| is_admin || role == crate::roles::DEVELOPER_ROLE))
 }
 
 /// Ids of every fork/dev workspace anywhere under `w_id` (excludes `w_id` itself), including live

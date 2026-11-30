@@ -2337,7 +2337,13 @@ async fn resolve_res_with_fallback(
     match (res, res_fallback_w_id) {
         (Ok(v), _) => Ok(v),
         (Err(e), None) => Err(e),
-        (Err(_), Some(fb)) => {
+        (Err(e), Some(fb)) => {
+            // The registry path was chosen in the deleted fork's settings, not the fallback
+            // workspace's, and resolution here checks no permission: only borrow a resource
+            // the fallback workspace's own storage or ducklake settings already use.
+            if !storage_settings_name_resource(db, fb, resource_path).await? {
+                return Err(e);
+            }
             windmill_common::workspaces::transform_json_value_unchecked(
                 &serde_json::Value::String(format!("$res:{resource_path}")),
                 fb,
@@ -2346,6 +2352,26 @@ async fn resolve_res_with_fallback(
             .await
         }
     }
+}
+
+async fn storage_settings_name_resource(db: &DB, w_id: &str, resource_path: &str) -> Result<bool> {
+    let settings = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT jsonb_build_array(large_file_storage, ducklake) FROM workspace_settings \
+         WHERE workspace_id = $1",
+    )
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    fn names(v: &serde_json::Value, path: &str) -> bool {
+        match v {
+            serde_json::Value::String(s) => s.strip_prefix("$res:").unwrap_or(s) == path,
+            serde_json::Value::Array(a) => a.iter().any(|v| names(v, path)),
+            serde_json::Value::Object(o) => o.values().any(|v| names(v, path)),
+            _ => false,
+        }
+    }
+    Ok(settings.is_some_and(|s| names(&s, resource_path)))
 }
 
 /// Delete every object under the fork's data prefix in the pre-resolved storage. Requires the
@@ -2538,7 +2564,7 @@ async fn require_prod_admin_for_dev_workspace(
         .fetch_optional(db)
         .await?
         .unwrap_or(false)
-        && !authed.admin_withheld;
+            && !authed.admin_withheld;
         if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(db, &authed).await? {
             return Err(Error::PermissionDenied(format!(
                 "Destroying dev workspace '{w_id}' or its data requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"

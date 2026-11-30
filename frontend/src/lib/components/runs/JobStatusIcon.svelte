@@ -9,11 +9,11 @@
 		Gauge,
 		Hourglass,
 		Moon,
-		Play,
 		ShieldQuestion,
 		Wrench,
 		X
 	} from 'lucide-svelte'
+	import RunningStatusIcon from './RunningStatusIcon.svelte'
 	import type { Job } from '$lib/gen'
 	import { isSuspended } from '../agentRequest'
 
@@ -92,7 +92,7 @@
 		</Badge>
 	{:else if 'running' in job && job.running}
 		<Badge color="yellow" {roundedFull} baseClass={roundedFull ? '' : '!px-1.5'}>
-			<Play size={14} />
+			<RunningStatusIcon />
 		</Badge>
 	{:else if 'running' in job && heldByConcurrency}
 		<Badge
