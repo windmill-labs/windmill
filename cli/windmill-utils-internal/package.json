@@ -1,5 +1,5 @@
 {
-  "name": "windmill-utils-internal",
+  "name": "@windmill-labs/utils-internal",
   "version": "1.8.7",
   "description": "Internal utility functions for Windmill",
   "main": "dist/cjs/index.js",
@@ -35,5 +35,8 @@
   },
   "files": [
     "dist/**/*"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

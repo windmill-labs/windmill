@@ -1,4 +1,4 @@
-# Windmill Utils Internal
+# @windmill-labs/utils-internal
 
 Internal TypeScript utility package for Windmill development tools and scripts.
 
