@@ -1297,6 +1297,10 @@ pub fn gateway_authed_service() -> Router {
     Router::new()
         .route("/approve", post(gateway_oauth_approve))
         .route("/client/{client_id}", get(get_registered_client))
+        .route(
+            "/workspace_access",
+            get(super::role_access::list_workspace_access),
+        )
 }
 
 #[cfg(test)]

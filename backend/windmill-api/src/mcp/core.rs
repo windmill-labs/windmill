@@ -572,7 +572,7 @@ impl McpBackend for WindmillBackend {
         auth: &ApiAuthed,
         workspaces: &[WorkspaceInfo],
         access: SessionAccess,
-    ) -> BackendResult<HashMap<String, &'static str>> {
+    ) -> BackendResult<HashMap<String, String>> {
         super::role_access::workspace_accesses(&self.db, &auth.email, workspaces, access).await
     }
 

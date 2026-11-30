@@ -293,7 +293,7 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
         auth: &Self::Auth,
         workspaces: &[WorkspaceInfo],
         access: SessionAccess,
-    ) -> BackendResult<HashMap<String, &'static str>>;
+    ) -> BackendResult<HashMap<String, String>>;
 
     /// The instructions a client reaching one workspace receives on connecting, built for
     /// this user and what the token lets them do.

@@ -1,0 +1,48 @@
+import type { McpWorkspaceAccess } from '$lib/gen'
+import type { McpAccess } from './McpAccessPicker.svelte'
+
+export type WorkspaceAccess = McpWorkspaceAccess['access']
+
+const LABELS: Record<WorkspaceAccess, string> = {
+	build_and_run: 'Build and run',
+	read_and_run: 'Read and run',
+	read_only: 'Read only',
+	runnables: 'Scripts and flows as tools',
+	off: 'Not available'
+}
+
+/** What a connection with the `picked` access gets in a workspace. */
+export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): string {
+	const { access, runnables } = workspace
+	if (access === 'off') return LABELS.off
+	if (picked === 'read') return access === 'runnables' ? LABELS.off : LABELS.read_only
+	if (access === 'runnables') {
+		if (runnables === undefined) return LABELS.runnables
+		return `${runnables} ${runnables === 1 ? 'script or flow' : 'scripts and flows'} as tools`
+	}
+	if (picked === 'read_run' && access === 'build_and_run') return LABELS.read_and_run
+	return LABELS[access]
+}
+
+export type ConnectionDefault = {
+	/** Every workspace, those joined later included. */
+	all: boolean
+	picked: string[]
+	/** Each workspace needs a connection of its own, so one is preselected. */
+	oneEach: boolean
+}
+
+/** The workspaces a connection on the global URL covers by default. Scripts and flows as tools
+ *  are served to a connection covering that workspace alone, so where a user has nothing else,
+ *  one workspace is preselected: all of them would leave the client without a tool. */
+export function defaultConnection(workspaces: McpWorkspaceAccess[]): ConnectionDefault {
+	const asTools = workspaces.filter((w) => w.access === 'runnables')
+	const session = workspaces.some((w) => w.access !== 'runnables' && w.access !== 'off')
+	if (session || asTools.length === 0) return { all: true, picked: [], oneEach: false }
+	return { all: false, picked: [asTools[0].id], oneEach: asTools.length > 1 }
+}
+
+/** Whether `workspace`, set to tools, needs its own connection next to the `covered` ones. */
+export function connectsSeparately(workspace: McpWorkspaceAccess, all: boolean, covered: string[]) {
+	return workspace.access === 'runnables' && (all || covered.length > 1)
+}

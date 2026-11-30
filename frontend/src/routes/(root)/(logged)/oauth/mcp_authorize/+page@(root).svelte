@@ -5,20 +5,28 @@
 <script lang="ts">
 	import { page } from '$app/state'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
-	import { Badge, Button } from '$lib/components/common'
+	import { Alert, Badge, Button } from '$lib/components/common'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import McpAccessPicker, { type McpAccess } from '$lib/components/mcp/McpAccessPicker.svelte'
+	import McpAccessPicker, {
+		mcpAccessOf,
+		type McpAccess
+	} from '$lib/components/mcp/McpAccessPicker.svelte'
+	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
+	import { defaultConnection } from '$lib/components/mcp/workspaceAccess'
+	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import {
 		McpOauthService,
 		UserService,
-		WorkspaceService,
-		type GetMcpOauthServerClientResponse
+		type GetMcpOauthServerClientResponse,
+		type McpWorkspaceAccess
 	} from '$lib/gen'
 	import { listEveryWorkspace, parseScopeParam } from '$lib/mcpAuth'
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
+	import ChevronDown from 'lucide-svelte/icons/chevron-down'
+	import ChevronRight from 'lucide-svelte/icons/chevron-right'
 	import Copy from 'lucide-svelte/icons/copy'
 	import Check from 'lucide-svelte/icons/check'
 
@@ -125,9 +133,31 @@
 	let pickedWorkspaces = $state<string[]>([])
 	let allWorkspaces = $state(false)
 	let loadingWorkspaces = $state(false)
+	// Each scripts-and-flows-as-tools workspace needs a connection of its own.
+	let oneEach = $state(false)
 	const grantsWorkspace = $derived(!isGateway || allWorkspaces || pickedWorkspaces.length > 0)
+	// What the user's role leaves a connection in each of their workspaces.
+	let workspaceAccess = $state<McpWorkspaceAccess[]>([])
+	const coveredIds = $derived(isGateway ? pickedWorkspaces : [workspaceId])
+	const coversAll = $derived(isGateway && allWorkspaces)
+	const covered = $derived(
+		workspaceAccess.filter((w) => coversAll || coveredIds.includes(w.id))
+	)
+	// A role that sets the access leaves nothing to choose; the fold only narrows the rest.
+	const accessIsSet = $derived(covered.length > 0 && covered.every((w) => w.limited))
+	const unavailable = $derived(
+		!coversAll && !superAdmin && covered.length > 0 && covered.every((w) => w.access === 'off')
+	)
+	let limitCollapsed = $state(mcpAccessOf(requestedScopes) === 'full')
+	function coverDefault() {
+		const initial = defaultConnection(workspaceAccess)
+		allWorkspaces = initial.all
+		pickedWorkspaces = initial.picked
+		oneEach = initial.oneEach
+	}
 	// Selected scripts and flows are listed per workspace, so a selection keeps one of them.
 	function setAccess(next: McpAccess | undefined) {
+		if (access === 'selected' && next !== 'selected') coverDefault()
 		access = next
 		if (next === 'selected') {
 			allWorkspaces = false
@@ -139,30 +169,26 @@
 		isGateway ? (pickedWorkspaces[0] ?? (allWorkspaces ? workspaces[0]?.value : '')) : workspaceId
 	)
 
-	if (isGateway) {
-		loadingWorkspaces = true
-		WorkspaceService.listUserWorkspaces()
-			.then((result) => {
-				memberWorkspaces = result.workspaces
-					.filter((w) => !w.disabled)
-					.map((w) => ({
-						value: w.id,
-						label: w.name
-					}))
-				// Auto-select if only one workspace
-				if (memberWorkspaces.length === 1) {
-					pickedWorkspaces = [memberWorkspaces[0].value]
-				}
-			})
-			.catch((e) => {
-				// Logged out: the root layout is already sending the browser to the login page.
-				if (e?.status === 401) return
-				sendUserToast('Failed to load workspaces', true)
-			})
-			.finally(() => {
-				loadingWorkspaces = false
-			})
-	}
+	loadingWorkspaces = true
+	McpOauthService.listMcpWorkspaceAccess()
+		.then((result) => {
+			workspaceAccess = result
+			memberWorkspaces = result.map((w) => ({ value: w.id, label: w.name }))
+			// A client asking for a selection of scripts and flows is held to one workspace.
+			if (mcpAccessOf(requestedScopes) === 'selected') {
+				pickedWorkspaces = result.length === 1 ? [result[0].id] : []
+			} else {
+				coverDefault()
+			}
+		})
+		.catch((e) => {
+			// Logged out: the root layout is already sending the browser to the login page.
+			if (e?.status === 401) return
+			sendUserToast('Failed to load workspaces', true)
+		})
+		.finally(() => {
+			loadingWorkspaces = false
+		})
 	UserService.globalWhoami()
 		.then((me) => (isSuperAdmin = me.super_admin))
 		.catch(() => {})
@@ -386,41 +412,71 @@
 							/>
 						{/if}
 					{/if}
+					{#if oneEach && access !== 'selected' && !allWorkspaces}
+						<Alert type="info" size="xs" title="One workspace per connection">
+							Your workspaces each offer chosen scripts and flows as tools. This connection covers the
+							one selected above. To use another, connect to its own URL:
+							<ul class="flex flex-col gap-1 mt-1">
+								{#each workspaceAccess.filter((w) => w.access === 'runnables' && !pickedWorkspaces.includes(w.id)) as w (w.id)}
+									<li><ClipboardPanel title={w.name} content={w.url} size="sm" /></li>
+								{/each}
+							</ul>
+						</Alert>
+					{/if}
 					{#if isSuperAdmin && !superAdmin && (access === 'selected' || !allWorkspaces)}
 						<p class="text-xs text-tertiary">
-							Showing workspaces you are a member of. Superadmin rights, under Access, opens the
-							rest.
+							Showing workspaces you are a member of. Superadmin rights opens the rest.
 						</p>
 					{/if}
 				</div>
 			{/if}
 
-			<div class="mb-6 flex flex-col gap-1">
-				<McpAccessPicker
-					workspaceId={scopeWorkspaceId ?? ''}
-					workspaces={isGateway
-						? allWorkspaces
-							? memberWorkspaces.map((w) => w.value)
-							: pickedWorkspaces
-						: [workspaceId]}
-					initialScopes={requestedScopes}
-					bind:scopes
-					bind:access={() => access, setAccess}
+			{#if access && access !== 'selected'}
+				<div class="mb-6">
+					<McpWorkspaceAccessList
+						workspaces={workspaceAccess}
+						covered={coveredIds}
+						all={coversAll}
+						{access}
+					/>
+				</div>
+			{/if}
+
+			{#if isSuperAdmin}
+				<div class="mb-6">
+					<Toggle
+						bind:checked={() => superAdmin, setSuperAdmin}
+						options={{
+							right: 'Superadmin rights',
+							rightTooltip:
+								'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
+						}}
+						size="xs"
+					/>
+				</div>
+			{/if}
+
+			<div class="mb-6" class:hidden={accessIsSet && access === 'full'}>
+				<Button
+					variant="subtle"
+					unifiedSize="sm"
+					btnClasses="mb-2"
+					startIcon={{ icon: limitCollapsed ? ChevronRight : ChevronDown }}
+					aria-expanded={!limitCollapsed}
+					onClick={() => (limitCollapsed = !limitCollapsed)}
 				>
-					{#snippet afterAccess()}
-						{#if isSuperAdmin}
-							<Toggle
-								bind:checked={() => superAdmin, setSuperAdmin}
-								options={{
-									right: 'Superadmin rights',
-									rightTooltip:
-										'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
-								}}
-								size="xs"
-							/>
-						{/if}
-					{/snippet}
-				</McpAccessPicker>
+					Limit access
+				</Button>
+				<!-- Hidden rather than unmounted: the picker writes the scopes to approve. -->
+				<div class:hidden={limitCollapsed}>
+					<McpAccessPicker
+						workspaceId={scopeWorkspaceId ?? ''}
+						initialScopes={requestedScopes}
+						fullLabel="No extra limit"
+						bind:scopes
+						bind:access={() => access, setAccess}
+					/>
+				</div>
 			</div>
 
 			<div class="flex flex-row justify-around gap-x-4">
@@ -428,7 +484,11 @@
 				<Button
 					variant="accent"
 					unifiedSize="lg"
-					disabled={loading || !grantsWorkspace || scopes.length === 0}
+					disabled={loading ||
+						loadingWorkspaces ||
+						!grantsWorkspace ||
+						unavailable ||
+						scopes.length === 0}
 					{loading}
 					onClick={onApprove}>Approve</Button
 				>

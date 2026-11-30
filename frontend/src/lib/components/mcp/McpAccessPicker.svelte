@@ -50,6 +50,8 @@
 		scopes?: string[]
 		access?: McpAccess
 		initialScopes?: string[]
+		/** Names the level that narrows nothing. */
+		fullLabel?: string
 		/** Rendered between the access choice and the tool list. */
 		afterAccess?: Snippet
 	}
@@ -60,6 +62,7 @@
 		scopes = $bindable(),
 		access = $bindable(),
 		initialScopes = [],
+		fullLabel = 'Build and run',
 		afterAccess
 	}: Props = $props()
 
@@ -120,7 +123,7 @@
 				<ToggleButton
 					{item}
 					value="full"
-					label="Build and run"
+					label={fullLabel}
 					tooltip="Everything you can do yourself: explore, write, test and deploy drafts, and run."
 				/>
 				<ToggleButton

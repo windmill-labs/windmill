@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte'
+	import { resource } from 'runed'
 	import {
 		enterpriseLicense,
 		superadmin,
@@ -11,7 +12,13 @@
 	import { Alert, Button, Skeleton } from '../common'
 	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Toggle from '../Toggle.svelte'
-	import { SettingService, SettingsService, UserService, type NewToken } from '$lib/gen'
+	import {
+		McpOauthService,
+		SettingService,
+		SettingsService,
+		UserService,
+		type NewToken
+	} from '$lib/gen'
 	import { listEveryWorkspace, mcpTokenUrlDisabled } from '$lib/mcpAuth'
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 	import TokenDisplay from './TokenDisplay.svelte'
@@ -365,8 +372,18 @@
 			''
 	)
 	// The server builds this URL's OAuth metadata from the same API base url, and a client
-	// rejects a mismatch. One URL whatever the access: the token's scopes decide which tools it gets.
-	const mcpUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
+	// rejects a mismatch. One URL whatever the access, as the token's scopes decide which tools it
+	// gets, but for a workspace whose role offers scripts and flows as tools: those are served to a
+	// connection to that workspace alone, which its own URL makes of any sign-in.
+	const mcpWorkspaceAccess = resource(
+		() => mcpCreationMode,
+		async (on) =>
+			on ? await McpOauthService.listMcpWorkspaceAccess().catch(() => []) : []
+	)
+	const mcpUrl = $derived(
+		mcpWorkspaceAccess.current?.find((w) => w.id === mcpBoundWorkspace && w.access === 'runnables')
+			?.url ?? `${apiBaseUrl('mcp')}/api/mcp`
+	)
 
 	$effect(() => {
 		const requestedMcpMode = mcpOnly || openWithMcpMode

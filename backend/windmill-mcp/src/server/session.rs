@@ -55,13 +55,22 @@ pub fn session_limit(workspace_id: &str, limit: &McpLimit) -> Result<SessionAcce
     }
 }
 
+/// The MCP URL connecting to this workspace alone.
+pub fn workspace_mcp_url(workspace_id: &str) -> String {
+    format!(
+        "{}/api/mcp/w/{workspace_id}/mcp",
+        windmill_common::global_settings::mcp_base_url()
+    )
+}
+
 /// Says what is allowed there instead, so the model does not retry.
 pub(super) fn limit_refusal(workspace_id: &str, limit: &McpLimit) -> ErrorData {
     let allowed = match limit {
         McpLimit::Off => "your role has no MCP access there".to_string(),
         McpLimit::Runnables { .. } => format!(
             "your role is limited there to chosen scripts and flows as tools, which a connection \
-             to that workspace's own MCP URL (/api/mcp/w/{workspace_id}/mcp) serves"
+             to that workspace's own MCP URL, {}, serves",
+            workspace_mcp_url(workspace_id)
         ),
         McpLimit::ReadOnly => "your role is limited there to reading, through /api/mcp".to_string(),
         McpLimit::ReadAndRun => {
@@ -433,7 +442,7 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
                 .map(|w| {
                     let mut entry = serde_json::json!({ "id": w.id, "name": w.name });
                     if let Some(access) = accesses.get(&w.id) {
-                        entry["access"] = (*access).into();
+                        entry["access"] = access.as_str().into();
                     }
                     entry
                 })
