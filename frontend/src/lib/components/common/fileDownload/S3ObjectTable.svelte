@@ -73,13 +73,14 @@
 				)
 	)
 
-	function recordingTotal(ops: IDbTableOps): IDbTableOps {
+	function recordingTotal(ops: IDbTableOps, source: Promise<unknown>): IDbTableOps {
 		return {
 			...ops,
 			getCount: async (params) => {
 				const n = await ops.getCount(params)
 				const filtered = !!params.quicksearch || Object.keys(params.columnFilters ?? {}).length > 0
-				if (!filtered) totalRows = n
+				// A count from a table the separator, header row or file replaced is not this one's.
+				if (!filtered && table === source) totalRows = n
 				return n
 			}
 		}
@@ -100,7 +101,11 @@
 			// A table superseded while loading must not label the current one.
 			if (table !== pending) return t as never
 			detectedSeparator = t.csvSeparator
-			return dbTable.then((m) => ({ ...t, ops: recordingTotal(t.ops), DBTable: m.default }))
+			return dbTable.then((m) => ({
+				...t,
+				ops: recordingTotal(t.ops, pending),
+				DBTable: m.default
+			}))
 		})
 		return pending
 	})
@@ -114,12 +119,12 @@
 					<span>Separator</span>
 					<Select
 						size="sm"
-						class="w-16"
+						class="w-20"
+						clearable
 						RightIcon={ChevronDown}
 						items={CSV_SEPARATORS}
 						bind:value={separator}
-						placeholder={CSV_SEPARATORS.find((s) => s.value === detectedSeparator)?.label ??
-							'Auto'}
+						placeholder={CSV_SEPARATORS.find((s) => s.value === detectedSeparator)?.label ?? 'Auto'}
 					/>
 				</div>
 				<Toggle size="xs" bind:checked={hasHeader} options={{ right: 'Header row' }} />

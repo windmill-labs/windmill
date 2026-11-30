@@ -27,7 +27,8 @@ describe('dbColumnKind', () => {
 	})
 
 	it('filters an array of numbers as text', () => {
-		for (const t of ['integer[]', '_int4', 'ARRAY', 'INTEGER[]']) expect(dbColumnKind(t)).toBe('text')
+		for (const t of ['integer[]', '_int4', 'ARRAY', 'INTEGER[]'])
+			expect(dbColumnKind(t)).toBe('text')
 	})
 })
 
@@ -45,6 +46,9 @@ describe('renderColumnFilter', () => {
 	it('compares PostgreSQL json as text for an exact match', () => {
 		expect(renderColumnFilter('js', 'json', '={"a": 1}', 'postgresql')).toBe(
 			`CAST("js" AS TEXT) = '{"a": 1}'`
+		)
+		expect(renderColumnFilter('tags', 'integer[]', '={1,2}', 'postgresql')).toBe(
+			`CAST("tags" AS TEXT) = '{1,2}'`
 		)
 	})
 
