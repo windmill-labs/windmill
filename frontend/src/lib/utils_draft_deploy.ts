@@ -42,6 +42,7 @@ import { TRIGGER_RUNTIME_IGNORE } from '$lib/utils_deployable'
 import { deployRawAppDraft } from '$lib/rawAppDeploy'
 import { canonicalRawAppDiffValue } from '$lib/components/raw_apps/utils'
 import { classicAppDraftParts } from '$lib/appDiffSides'
+import { asAppIcon } from '$lib/components/apps/appIcon'
 import {
 	appDraftSettings,
 	draftOrDeployedSettings,
@@ -201,7 +202,8 @@ export function canonicalDraftSideValue(kind: DraftKind, value: unknown): unknow
 			summary: parts.summary ?? '',
 			value: parts.value,
 			...(parts.policy ? { policy: policySettings(parts.policy) } : {}),
-			...(parts.labels ? { labels: parts.labels } : {})
+			...(parts.labels ? { labels: parts.labels } : {}),
+			...(parts.icon !== undefined ? { icon: asAppIcon(parts.icon) ?? null } : {})
 		}
 	}
 	if (kind === 'flow' && value !== null && typeof value === 'object') {
@@ -650,9 +652,17 @@ export async function deployDraft(
 			// Same as flows: draft-only apps have no app row → create;
 			// drafts on a deployed app update it.
 			if (draftOnly) {
-				await AppService.createApp({ workspace, requestBody })
+				await AppService.createApp({
+					workspace,
+					requestBody: { ...requestBody, icon: settings.icon ?? undefined }
+				})
 			} else {
-				await AppService.updateApp({ workspace, path, requestBody })
+				// `null` removes a deployed icon.
+				await AppService.updateApp({
+					workspace,
+					path,
+					requestBody: { ...requestBody, icon: settings.icon }
+				})
 			}
 		} else if (kind === 'variable') {
 			const { deployed, draft: d } = splitOverlay(await OVERLAY_GETTERS.variable!(workspace, path))

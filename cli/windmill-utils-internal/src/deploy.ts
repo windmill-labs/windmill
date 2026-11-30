@@ -522,6 +522,9 @@ export async function deployItem(
       // win: known and accepted, see `users::permissioned_as_from_email` in the backend.
       const app = {
         ...rawApp,
+        // An app without an icon reads back without the field, and an update without it keeps
+        // the target's, so a removed icon is sent as null.
+        icon: rawApp.icon ?? null,
         policy: {
           ...rawApp.policy,
           on_behalf_of: undefined,

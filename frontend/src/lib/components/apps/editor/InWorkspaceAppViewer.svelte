@@ -29,6 +29,10 @@
 	import { setOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
+	import { onDestroy } from 'svelte'
+	import AppIconBadge from '$lib/components/apps/AppIconBadge.svelte'
+	import { appIconFaviconHref, asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+	import { resetFavicon, setFavicon } from '$lib/favicon'
 
 	let {
 		workspace,
@@ -89,6 +93,24 @@
 	let executionMode = $state<string | undefined>(undefined)
 	/** From the lite read too: a sandboxed low-code app never fills `app`. */
 	let summary = $state<string | undefined>(undefined)
+	let icon = $state.raw<AppIcon | undefined>(undefined)
+
+	// The tab shows the app's icon while this viewer owns the page; an app without one keeps
+	// Windmill's.
+	let faviconShown = false
+	let destroyed = false
+	async function showIconInTab(next: AppIcon | undefined) {
+		const href = next ? await appIconFaviconHref(next, workspace, path) : undefined
+		// A later load, or leaving the page, settles the tab instead.
+		if (destroyed || next !== icon) return
+		if (href) setFavicon(href)
+		else if (faviconShown) resetFavicon()
+		faviconShown = !!href
+	}
+	onDestroy(() => {
+		destroyed = true
+		if (faviconShown) resetFavicon()
+	})
 	let editHref = $derived(`/${isRawApp ? 'apps_raw' : 'apps'}/edit/${path}?nodraft=true`)
 	let refresh: (() => void) | undefined
 
@@ -194,6 +216,8 @@
 			isRawApp = !!lite?.raw_app
 			executionMode = lite?.policy?.execution_mode ?? lite?.execution_mode
 			summary = lite?.summary || undefined
+			icon = asAppIcon(lite?.icon)
+			if (ownsPageHeader) void showIconInTab(icon)
 			// Only the route's own page is a visit; a session's preview tab opens it on its own.
 			if (ownsPageHeader && recordVisit) {
 				recentItems.record(workspace, {
@@ -206,6 +230,8 @@
 		} catch (_) {
 			appPerms = undefined
 			summary = undefined
+			icon = undefined
+			if (ownsPageHeader) void showIconInTab(undefined)
 		}
 	}
 
@@ -300,9 +326,15 @@
 
 <!-- The band names the app for whoever opened it, write access or not: the route alone registers
      no item, and the breadcrumb would fall back to the section name "Apps". -->
+{#snippet headerIcon(size: number)}
+	{#if icon}
+		<AppIconBadge {icon} {workspace} {path} {size} />
+	{/if}
+{/snippet}
+
 {#if ownsPageHeader}
 	<PageHeaderContent
-		item={{ kind: 'app', path, summary }}
+		item={{ kind: 'app', path, summary, icon: icon ? headerIcon : undefined }}
 		actions={(showEdit || showShare) && !menuHidden ? headerActions : undefined}
 		separator="always"
 	/>

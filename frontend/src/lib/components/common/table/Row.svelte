@@ -63,6 +63,8 @@
 			| 'data_pipeline'
 			| 'datatable_migration'
 		triggerKind?: string | undefined
+		/** Drawn in place of the kind icon, for an item with an icon of its own (an app's). */
+		icon?: import('svelte').Snippet
 		summary?: string | undefined
 		path: string
 		href?: string
@@ -100,6 +102,7 @@
 		aiDescription = undefined,
 		kind = 'script',
 		triggerKind = undefined,
+		icon,
 		summary = undefined,
 		path,
 		href = undefined,
@@ -226,7 +229,7 @@
 					rowSelection.active ? 'invisible' : 'group-hover/row:invisible'
 				)}
 			>
-				<RowIcon {kind} {triggerKind} />
+				{@render kindIcon()}
 			</div>
 			<Checkbox
 				class={twMerge(
@@ -276,10 +279,18 @@
 	</div>
 </div>
 
+{#snippet kindIcon()}
+	{#if icon}
+		{@render icon()}
+	{:else}
+		<RowIcon {kind} {triggerKind} />
+	{/if}
+{/snippet}
+
 {#snippet rowContent(withIcon: boolean)}
 	{#if withIcon}
 		<div class="shrink-0">
-			<RowIcon {kind} {triggerKind} />
+			{@render kindIcon()}
 		</div>
 	{/if}
 	<div class="grow min-w-0">

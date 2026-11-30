@@ -85,6 +85,8 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 	// it (see pageHeaderStages): measured here and in NavBreadcrumb, never guessed per page.
 	/** `gap-1` between the bar's boxes. */
 	const GAP = 4
+	/** The item's own icon before its summary, the breadcrumb's glyph size. */
+	const ITEM_ICON = 14
 	/** Actions that shrink or fill the bar have no width of their own to plan around: the trail
 	 *  leaves them this much and they take whatever is left. */
 	const FLEXIBLE_ACTIONS_RESERVE = 240
@@ -335,6 +337,9 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 				<span class="shrink-0 w-2 text-center text-hint/40 text-xs" aria-hidden="true"
 					>{stage.path || !summaryNamesItem ? '·' : '/'}</span
 				>
+				{#if item.icon}
+					<span class="shrink-0">{@render item.icon(ITEM_ICON)}</span>
+				{/if}
 				{#if item.summaryContent}
 					<!-- Read only while uncapped: capped, the box says how wide the bar let it be, not how
 				     wide the page's control wants to be. -->
@@ -417,6 +422,9 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 			<div class="absolute -left-[99999px] top-0 invisible" aria-hidden="true" inert>
 				<div class="flex items-center gap-1 w-max" bind:clientWidth={summaryFloorWidth}>
 					<span class="shrink-0 w-2 text-center text-hint/40 text-xs">·</span>
+					{#if item.icon}
+						<span class="shrink-0" style="width: {ITEM_ICON}px"></span>
+					{/if}
 					{#if item.summaryContent}
 						<span style="width: {Math.min(summaryContentWidth, FLOOR.summary)}px"></span>
 					{:else}

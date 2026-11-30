@@ -11,6 +11,9 @@
 	import { createEventDispatcher } from 'svelte'
 	import Button from '../button/Button.svelte'
 	import Row from './Row.svelte'
+	import RowIcon from './RowIcon.svelte'
+	import AppIconBadge from '$lib/components/apps/AppIconBadge.svelte'
+	import { asAppIcon } from '$lib/components/apps/appIcon'
 	import { selectMenuItems, type RowSelection } from './rowSelection'
 	import RowLabels from './RowLabels.svelte'
 	import AskAiRowButton from './AskAiRowButton.svelte'
@@ -70,6 +73,7 @@
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
+	const appIcon = $derived(asAppIcon(app.icon))
 
 	warmDeployUiSettings()
 	// A compose-only app role authors full-code apps, never low-code ones.
@@ -111,11 +115,24 @@
 	<AppDeploymentHistory bind:this={appDeploymentHistory} appPath={app.path} />
 {/if}
 
+{#snippet appIconBadge()}
+	{#if appIcon}
+		<AppIconBadge
+			icon={appIcon}
+			workspace={app.workspace_id ?? $workspaceStore ?? ''}
+			path={app.path}
+		>
+			{#snippet fallback()}<RowIcon kind="app" />{/snippet}
+		</AppIconBadge>
+	{/if}
+{/snippet}
+
 <Row
 	href={app.draft_only
 		? `/apps${app.raw_app ? '_raw' : ''}/edit/${app.path}`
 		: `/apps${app.raw_app ? '_raw' : ''}/get/${app.path}`}
 	kind="app"
+	icon={appIcon ? appIconBadge : undefined}
 	{keyboardSelected}
 	{marked}
 	path={(app as any).draft_path ?? app.path}
