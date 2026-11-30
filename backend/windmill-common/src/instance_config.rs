@@ -339,6 +339,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruby_repos: Option<StringOrSecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cran_repo_url: Option<StringOrSecretRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub powershell_repo_url: Option<StringOrSecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub powershell_repo_pat: Option<StringOrSecretRef>,
@@ -1216,6 +1218,7 @@ const SENSITIVE_SETTINGS: &[&str] = &[
     "npmrc",
     "maven_repos",
     "ruby_repos",
+    "cran_repo_url",
     "powershell_repo_pat",
     "workspace_registries",
     "sandbox_registry_auth",

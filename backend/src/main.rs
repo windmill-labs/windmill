@@ -8,8 +8,9 @@
 use anyhow::Context;
 use monitor::{
     flush_pending_log_files_to_object_store, load_base_url, load_otel,
-    reload_critical_alerts_on_db_oversize, reload_delete_logs_periodically_setting,
-    reload_indexer_config, reload_instance_python_version_setting, reload_maven_repos_setting,
+    reload_cran_repo_url_setting, reload_critical_alerts_on_db_oversize,
+    reload_delete_logs_periodically_setting, reload_indexer_config,
+    reload_instance_python_version_setting, reload_maven_repos_setting,
     reload_maven_settings_xml_setting, reload_no_default_maven_setting,
     reload_nuget_config_setting, reload_powershell_repo_pat_setting,
     reload_powershell_repo_url_setting, reload_ruby_repos_setting,
@@ -2066,6 +2067,9 @@ async fn process_notify_event(
                 MAVEN_SETTINGS_XML_SETTING => reload_maven_settings_xml_setting(conn).await,
                 NO_DEFAULT_MAVEN_SETTING => reload_no_default_maven_setting(conn).await,
                 RUBY_REPOS_SETTING => reload_ruby_repos_setting(conn).await,
+                windmill_common::global_settings::CRAN_REPO_URL_SETTING => {
+                    reload_cran_repo_url_setting(conn).await
+                }
                 CARGO_REGISTRIES_SETTING => reload_cargo_registries_setting(conn).await,
                 WORKSPACE_REGISTRIES_SETTING => reload_workspace_registries_setting(conn).await,
                 HUB_API_SECRET_SETTING => reload_hub_api_secret_setting(conn).await,

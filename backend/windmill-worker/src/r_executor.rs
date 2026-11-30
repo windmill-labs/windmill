@@ -26,11 +26,11 @@ use crate::{
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::{self},
-    is_sandboxing_enabled, nsjail_clone_newnet,
+    is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry_with_workspace_override,
     universal_pkg_installer::{
         par_install_language_dependencies_seq, DependencyGraph, InstallDeps, RequiredDependency,
     },
-    DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, R_CACHE_DIR,
+    CRAN_REPO_URL, DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, R_CACHE_DIR,
     TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
 };
 use windmill_common::scripts::ScriptLang;
@@ -45,6 +45,22 @@ lazy_static::lazy_static! {
             .map(|(k, v)| (k.to_lowercase(), v))
             .collect()
     };
+}
+
+const DEFAULT_CRAN_REPO_URL: &str = "https://cloud.r-project.org";
+
+/// The CRAN mirror configured for this workspace (or instance), if any.
+async fn configured_cran_repo_url(job_id: &Uuid, w_id: &str, conn: &Connection) -> Option<String> {
+    read_ee_registry_with_workspace_override(
+        CRAN_REPO_URL.read().await.clone(),
+        "cran_repo_url",
+        "CRAN repository url",
+        job_id,
+        w_id,
+        conn,
+    )
+    .await
+    .map(|s| s.trim().to_string())
 }
 
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
@@ -208,8 +224,14 @@ pub async fn resolve<'a>(
         }
     }
 
-    // Check cache
-    let req_hash = format!("r-{}", calculate_hash(&packages));
+    let custom_repo = configured_cran_repo_url(job_id, w_id, conn).await;
+
+    // A mirror resolves its own versions, so it must not share a cache entry with CRAN.
+    let req_hash = match &custom_repo {
+        Some(repo) => format!("r-{}", calculate_hash(&format!("{packages}\n#repo:{repo}"))),
+        None => format!("r-{}", calculate_hash(&packages)),
+    };
+    let repo_url = custom_repo.as_deref().unwrap_or(DEFAULT_CRAN_REPO_URL);
     if let Some(db) = conn.as_sql() {
         if let Some(cached) = sqlx::query_scalar!(
             "SELECT lockfile FROM pip_resolution_cache WHERE hash = $1",
@@ -235,7 +257,7 @@ pub async fn resolve<'a>(
     // Disable renv's own package cache — Windmill manages its own install cache.
     let resolve_script = format!(
         r#"options(
-    repos = c(CRAN = "https://cloud.r-project.org"),
+    repos = c(CRAN = "{repo_url}"),
     renv.verbose = {verbose_r},
     renv.config.cache.enabled = FALSE,
     renv.config.restart.enabled = FALSE,
@@ -247,6 +269,7 @@ suppressMessages(renv::install(prompt = FALSE))
 suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
 "#,
         verbose_r = if verbose { "TRUE" } else { "FALSE" },
+        repo_url = escape_r_double_quoted(repo_url),
     );
 
     let mut file = File::create(format!("{}/resolve.r", job_dir)).await?;
@@ -401,7 +424,7 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
         let repo_url = repo_urls
             .get(repo_name)
             .cloned()
-            .unwrap_or_else(|| "https://cloud.r-project.org".to_string());
+            .unwrap_or_else(|| DEFAULT_CRAN_REPO_URL.to_string());
 
         let mut dependencies = vec![];
         if let Some(imports) = pkg.get("Imports").and_then(|v| v.as_array()) {
@@ -440,11 +463,15 @@ async fn install<'a>(
         return Ok(lib_path);
     }
 
+    // The configured mirror wins over the URL recorded in the lockfile, so a lockfile
+    // resolved against CRAN still installs on an instance that can only reach the mirror.
+    let custom_repo =
+        configured_cran_repo_url(&args.job.id, &args.job.workspace_id, args.conn).await;
+
     #[derive(Clone, Debug)]
     struct RPackagePayload {
         pkg: String,
         version: String,
-        #[allow(dead_code)]
         repo_url: String,
     }
 
@@ -467,7 +494,9 @@ async fn install<'a>(
                 custom_payload: RPackagePayload {
                     pkg: renv_pkg.name.clone(),
                     version: renv_pkg.version.clone(),
-                    repo_url: renv_pkg.repo_url.clone(),
+                    repo_url: custom_repo
+                        .clone()
+                        .unwrap_or_else(|| renv_pkg.repo_url.clone()),
                 },
             },
             renv_pkg.dependencies.clone(),
@@ -535,12 +564,13 @@ async fn install<'a>(
                 .args(&[
                     "-e",
                     &format!(
-                        r#"options(renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = "{lib}", dependencies = FALSE)"#,
+                        r#"options(repos = c(CRAN = "{repo}"), renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = "{lib}", dependencies = FALSE)"#,
                         verbose_r = verbose_r,
                         install_verbose_r = install_verbose_r,
                         pkg = escape_r_double_quoted(&dependency.custom_payload.pkg),
                         version = escape_r_double_quoted(&dependency.custom_payload.version),
                         lib = escape_r_double_quoted(&install_lib),
+                        repo = escape_r_double_quoted(&dependency.custom_payload.repo_url),
                     ),
                     // install.packages fallback (no version pinning):
                     // &format!(
