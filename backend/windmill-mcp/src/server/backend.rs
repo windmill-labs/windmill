@@ -9,6 +9,7 @@ use rmcp::ErrorData;
 use serde_json::Value;
 use std::collections::HashMap;
 
+use crate::common::scope::McpLimit;
 use crate::common::types::{
     FlowInfo, HubScriptInfo, McpToken, ResourceInfo, ResourceType, SchemaType, ScriptInfo,
     WorkspaceInfo,
@@ -31,7 +32,8 @@ pub enum RunOutcome {
 
 /// What a v2 token may do: read, read and run deployed scripts, flows and agents
 /// (`mcp:read_run`), or everything its owner can.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordered, narrowest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionAccess {
     ReadOnly,
     ReadAndRun,
@@ -276,6 +278,23 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
     // Workspace server (`SessionRunner`): the AI-session toolset
     // ─────────────────────────────────────────────────────────────────
 
+    /// The limit the caller's role sets on MCP in `workspace_id`, `None` when it sets none. `auth`
+    /// is the caller's in that workspace. An error must refuse: the limit is unknown.
+    async fn mcp_limit(
+        &self,
+        auth: &Self::Auth,
+        workspace_id: &str,
+    ) -> BackendResult<Option<McpLimit>>;
+
+    /// What a connection with this access gets in each workspace, by id, for `list_workspaces`.
+    /// A workspace left out says nothing.
+    async fn workspace_accesses(
+        &self,
+        auth: &Self::Auth,
+        workspaces: &[WorkspaceInfo],
+        access: SessionAccess,
+    ) -> BackendResult<HashMap<String, &'static str>>;
+
     /// The instructions a client reaching one workspace receives on connecting, built for
     /// this user and what the token lets them do.
     async fn session_instructions(
@@ -294,7 +313,7 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
         auth: &Self::Auth,
         workspace_id: &str,
         access: SessionAccess,
-    ) -> String;
+    ) -> BackendResult<String>;
 
     /// The tools a token with this access is offered.
     fn session_tools(&self, access: SessionAccess) -> Vec<Tool>;

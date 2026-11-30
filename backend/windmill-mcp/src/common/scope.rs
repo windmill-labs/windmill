@@ -33,6 +33,19 @@ pub struct McpScopeConfig {
     pub no_endpoints: bool,
 }
 
+/// The most a member's workspace role lets an MCP connection do, whatever its token grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpLimit {
+    ReadAndRun,
+    ReadOnly,
+    /// These scripts and flows, one tool each, and nothing else.
+    Runnables {
+        scripts: Vec<String>,
+        flows: Vec<String>,
+    },
+    Off,
+}
+
 impl McpScopeConfig {
     /// How the token came to have endpoint tools, as a closed set of telemetry keys.
     pub fn endpoint_shape(&self) -> &'static str {
@@ -47,6 +60,31 @@ impl McpScopeConfig {
         } else {
             "selection_picked_endpoints"
         }
+    }
+
+    /// This token's grant held to a role's limit. A limited role gets no endpoint tools; a
+    /// selection intersects with the token's own, so each runnable left is one both allow.
+    pub fn limited_by(mut self, limit: &McpLimit) -> Self {
+        self.no_endpoints = true;
+        self.endpoints.clear();
+        match limit {
+            McpLimit::ReadAndRun => {}
+            McpLimit::ReadOnly | McpLimit::Off => self.read_only = true,
+            McpLimit::Runnables { scripts, flows } => {
+                // Favorites name no path: the listing's favorites join keeps narrowing them.
+                if self.favorites && !self.all {
+                    self.scripts = scripts.clone();
+                    self.flows = flows.clone();
+                } else {
+                    self.scripts = intersect_patterns(&self.scripts, scripts);
+                    self.flows = intersect_patterns(&self.flows, flows);
+                }
+                self.all = false;
+                self.granular = true;
+                self.hub_apps = None;
+            }
+        }
+        self
     }
 
     pub fn allows_workspace(&self, workspace_id: &str) -> bool {
@@ -151,6 +189,27 @@ fn resource_list_covers(caller: &[String], requested: &[String]) -> bool {
     requested
         .iter()
         .all(|req| caller.iter().any(|c| pattern_covers(c, req)))
+}
+
+/// The patterns matching exactly the paths both lists match: two patterns are nested or disjoint,
+/// so the narrower of each nested pair.
+fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in a {
+        for y in b {
+            let narrower = if pattern_covers(x, y) {
+                y
+            } else if pattern_covers(y, x) {
+                x
+            } else {
+                continue;
+            };
+            if !out.contains(narrower) {
+                out.push(narrower.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Directional: does the single caller pattern cover `requested`? `caller` may
@@ -345,6 +404,33 @@ fn resource_matches_pattern(resource_path: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_limit_narrows_and_never_widens() {
+        let parse = |scopes: &[&str]| {
+            parse_mcp_scopes(&scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        let limit = McpLimit::Runnables {
+            scripts: vec!["f/ops/*".to_string(), "f/a/x".to_string()],
+            flows: vec![],
+        };
+        let all = parse(&["mcp:all"]).limited_by(&limit);
+        assert!(all.is_allowed("script", "f/ops/check") && all.is_allowed("script", "f/a/x"));
+        assert!(!all.is_allowed("script", "f/b/x") && !all.is_allowed("flow", "f/ops/check"));
+        assert!(!all.is_allowed("endpoint", "listJobs") && all.no_endpoints && !all.all);
+
+        let selection = parse(&["mcp:scripts:f/ops/sub/*,f/b/x,f/a/*", "mcp:flows:*"]);
+        let both = selection.limited_by(&limit);
+        assert_eq!(both.scripts, ["f/ops/sub/*", "f/a/x"]);
+        assert!(both.flows.is_empty());
+
+        let favorites = parse(&["mcp:favorites"]).limited_by(&limit);
+        assert!(favorites.favorites && favorites.granular);
+        assert!(!favorites.is_allowed("script", "f/b/x"));
+        assert!(parse(&["mcp:endpoints:*"]).limited_by(&limit).scripts.is_empty());
+        assert!(parse(&["mcp:all", "mcp:hub:slack"]).limited_by(&limit).hub_apps.is_none());
+    }
+
 
     #[test]
     fn test_parse_legacy_scopes() {

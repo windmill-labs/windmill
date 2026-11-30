@@ -13,6 +13,7 @@ mod session;
 pub mod tools;
 
 // Re-export main types
+pub use crate::common::scope::McpLimit;
 pub use crate::common::types::{McpToken, MultiWorkspaceMcp, NoEndpointTools, WorkspaceInfo};
 pub use backend::{
     BackendResult, McpAuth, McpBackend, McpRequest, PathFilter, RunOutcome, SessionAccess,
@@ -22,7 +23,7 @@ pub use endpoints::{
     list_workspaces_tool, non_empty_body_fields, with_workspace_id_arg, EndpointTool,
 };
 pub use runner::{has_endpoint_path_policy, Runner, MAX_TOOL_RESULT_BYTES};
-pub use session::SessionRunner;
+pub use session::{admits, session_limit, SessionRunner};
 pub use tools::create_tool_from_item;
 
 // Re-export rmcp types for convenience

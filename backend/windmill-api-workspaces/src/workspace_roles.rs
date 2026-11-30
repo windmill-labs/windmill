@@ -91,11 +91,8 @@ pub(crate) async fn write_role_overrides(
 ) -> Result<()> {
     let instance = instance_roles(db).await?;
     roles::validate_overrides(&instance, &overrides)?;
-    roles::check_frozen_overrides(
-        &instance,
-        &roles::load_role_overrides(db, w_id).await?,
-        &overrides,
-    )?;
+    let previous_overrides = load_role_overrides(db, w_id).await?;
+    roles::check_frozen_overrides(&instance, &previous_overrides, &overrides)?;
 
     let previous = roles::workspace_roles(db, w_id).await?;
     let removed: Vec<String> = previous
@@ -161,6 +158,21 @@ pub(crate) async fn write_role_overrides(
     .await?;
     tx.commit().await?;
     roles::invalidate_workspace_roles_cache(w_id);
+    roles::log_mcp_role_changes(
+        previous_overrides
+            .keys()
+            .chain(
+                overrides
+                    .keys()
+                    .filter(|n| !previous_overrides.contains_key(*n)),
+            )
+            .map(|n| {
+                (
+                    previous_overrides.get(n).and_then(|o| o.mcp.as_ref()),
+                    overrides.get(n).and_then(|o| o.mcp.as_ref()),
+                )
+            }),
+    );
 
     handle_deployment_metadata(
         &authed.email,
@@ -280,7 +292,7 @@ pub(crate) async fn update_operator_settings(
 
     let entry = overrides.entry(OPERATOR_ROLE.to_string()).or_default();
     entry.capabilities = roles::diff_capabilities(&base, &target);
-    if entry.label.is_none() && entry.capabilities == Default::default() {
+    if *entry == Default::default() {
         overrides.remove(OPERATOR_ROLE);
     }
 

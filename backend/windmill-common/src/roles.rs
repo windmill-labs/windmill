@@ -342,6 +342,67 @@ pub fn legacy_operator_settings(c: &RoleCapabilities) -> serde_json::Value {
     })
 }
 
+/// What a role's members may do through MCP.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRoleAccess {
+    /// Whatever the role can do in Windmill. Stored explicitly by a workspace lifting the
+    /// instance's limit: an unset setting falls through instead.
+    #[default]
+    FollowRole,
+    ReadRun,
+    ReadOnly,
+    /// The scripts and flows of the setting, one tool each, and nothing else.
+    Runnables,
+    Off,
+}
+
+/// A role's MCP setting: a maximum for every connection of its members, workspace admins holding
+/// the role included. Apart from [`RoleCapabilities`], which it must not affect: seats and every
+/// authoring gate read those. EE only, see [`custom_roles_built`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpRoleSetting {
+    pub access: McpRoleAccess,
+    /// Paths as an `mcp:scripts:` scope names them: `*`, an exact path or a `<prefix>/*` subtree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<String>,
+}
+
+impl McpRoleSetting {
+    fn off() -> Self {
+        Self { access: McpRoleAccess::Off, ..Default::default() }
+    }
+
+    pub fn validate(&self, role: &str) -> Result<()> {
+        let runnables = self.access == McpRoleAccess::Runnables;
+        if runnables == (self.scripts.is_empty() && self.flows.is_empty()) {
+            return Err(Error::BadRequest(if runnables {
+                format!("role `{role}`: choose at least one script or flow to offer over MCP")
+            } else {
+                format!(
+                    "role `{role}`: MCP scripts and flows are only set with the `runnables` access"
+                )
+            }));
+        }
+        for path in self.scripts.iter().chain(&self.flows) {
+            let base = path.strip_suffix("/*").unwrap_or(path);
+            let usable = path == "*"
+                || (!base.contains(['*', ',', ' '])
+                    && ["u/", "f/", "g/"]
+                        .iter()
+                        .any(|p| base.len() > p.len() && base.starts_with(p)));
+            if !usable {
+                return Err(Error::BadRequest(format!(
+                    "role `{role}`: `{path}` is not a script or flow path: use `*`, a path, or `<folder path>/*`"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One entry of the instance's [`WORKSPACE_ROLES_SETTING`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RoleDefinition {
@@ -350,6 +411,9 @@ pub struct RoleDefinition {
     pub label: Option<String>,
     #[serde(default)]
     pub capabilities: RoleCapabilitiesPatch,
+    /// Unset falls through to the layer below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpRoleSetting>,
 }
 
 /// One entry of `workspace_settings.role_overrides`, keyed by role name. Naming a role the
@@ -360,6 +424,9 @@ pub struct RoleOverride {
     pub label: Option<String>,
     #[serde(default)]
     pub capabilities: RoleCapabilitiesPatch,
+    /// Unset falls through to the layer below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpRoleSetting>,
 }
 
 pub type RoleOverrides = HashMap<String, RoleOverride>;
@@ -377,9 +444,20 @@ pub struct EffectiveRole {
     pub name: String,
     pub label: String,
     pub capabilities: RoleCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpRoleSetting>,
     pub source: RoleSource,
     /// Whether the workspace overrides this role.
     pub overridden: bool,
+}
+
+impl EffectiveRole {
+    /// The role's MCP setting when it limits anything.
+    pub fn mcp_limit(&self) -> Option<&McpRoleSetting> {
+        self.mcp
+            .as_ref()
+            .filter(|m| m.access != McpRoleAccess::FollowRole)
+    }
 }
 
 /// Whether stored instance roles and workspace-only roles apply: on any EE build. A CE build has
@@ -409,11 +487,13 @@ pub fn default_instance_roles() -> Vec<RoleDefinition> {
             name: DEVELOPER_ROLE.to_string(),
             label: Some("Developer".to_string()),
             capabilities: RoleCapabilitiesPatch::default(),
+            mcp: None,
         },
         RoleDefinition {
             name: OPERATOR_ROLE.to_string(),
             label: Some("Operator".to_string()),
             capabilities: RoleCapabilitiesPatch::default(),
+            mcp: None,
         },
     ]
 }
@@ -453,6 +533,9 @@ pub fn parse_instance_roles(value: &serde_json::Value) -> Result<Vec<RoleDefinit
             return Err(Error::BadRequest(format!("duplicate role `{}`", r.name)));
         }
         RoleCapabilities::resolve(&r.name, &[&r.capabilities]).validate(&r.name)?;
+        if let Some(mcp) = &r.mcp {
+            mcp.validate(&r.name)?;
+        }
     }
     Ok(roles)
 }
@@ -476,6 +559,11 @@ pub fn effective_roles(
                 .unwrap_or_else(|| def.name.clone()),
             name: def.name.clone(),
             capabilities: caps,
+            mcp: ovr
+                .and_then(|o| o.mcp.as_ref())
+                .or(def.mcp.as_ref())
+                .filter(|_| custom_roles_built())
+                .cloned(),
             source: RoleSource::Instance,
             overridden: ovr.is_some(),
         });
@@ -492,6 +580,7 @@ pub fn effective_roles(
                 name: name.clone(),
                 label: o.label.clone().unwrap_or_else(|| name.clone()),
                 capabilities: caps,
+                mcp: o.mcp.clone(),
                 source: RoleSource::Workspace,
                 overridden: true,
             });
@@ -510,6 +599,11 @@ pub fn validate_overrides(instance: &[RoleDefinition], overrides: &RoleOverrides
             )));
         }
     }
+    for (name, o) in overrides {
+        if let Some(mcp) = &o.mcp {
+            mcp.validate(name)?;
+        }
+    }
     for r in effective_roles(instance, overrides)? {
         r.capabilities.validate(&r.name)?;
     }
@@ -517,7 +611,8 @@ pub fn validate_overrides(instance: &[RoleDefinition], overrides: &RoleOverrides
 }
 
 /// Refuses, while [`custom_roles_enabled`] is false, a `role_overrides` write that adds, edits or
-/// relabels a workspace-only role. Removing one, and overriding instance roles, stay allowed.
+/// relabels a workspace-only role, or that sets an MCP setting. Removing either, and overriding
+/// the capabilities of instance roles, stay allowed.
 pub fn check_frozen_overrides(
     instance: &[RoleDefinition],
     previous: &RoleOverrides,
@@ -530,6 +625,11 @@ pub fn check_frozen_overrides(
         if !instance.iter().any(|d| &d.name == name) && previous.get(name) != Some(o) {
             return Err(Error::BadRequest(format!(
                 "changing workspace role `{name}` requires a valid Windmill Enterprise Edition license"
+            )));
+        }
+        if o.mcp.is_some() && previous.get(name).map(|p| &p.mcp) != Some(&o.mcp) {
+            return Err(Error::BadRequest(format!(
+                "changing the MCP access of role `{name}` requires a valid Windmill Enterprise Edition license"
             )));
         }
     }
@@ -782,6 +882,37 @@ pub async fn caller_capabilities<A: Authable + ?Sized>(
     }
 }
 
+/// The MCP setting limiting the caller in `workspace_id`, `None` when nothing does. An error means
+/// the limit is unknown: refuse, since an unread limit is one the admin still relies on.
+///
+/// Reads the member's role only where some role carries a limit, so an unconfigured workspace
+/// costs the cached [`workspace_roles`] and Community nothing. Workspace admins are held to the
+/// role they carry; a superadmin who is no member carries none.
+pub async fn caller_mcp_limit<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+) -> Result<Option<McpRoleSetting>> {
+    if !custom_roles_built() {
+        return Ok(None);
+    }
+    let roles = workspace_roles(db, workspace_id).await?;
+    if !roles.iter().any(|r| r.mcp_limit().is_some()) {
+        return Ok(None);
+    }
+    Ok(
+        match member_role(db, workspace_id, authed.username()).await? {
+            Some(name) => match roles.iter().find(|r| r.name == name) {
+                Some(role) => role.mcp_limit().cloned(),
+                // A role no longer defined fails closed, as its capabilities do.
+                None => Some(McpRoleSetting::off()),
+            },
+            None if authed.is_admin() => None,
+            None => Some(McpRoleSetting::off()),
+        },
+    )
+}
+
 /// Whether the caller's role in `workspace_id` holds [`RoleCapabilities::fork`]. Read from the role
 /// even for an unrestricted caller, since withdrawing `fork` alone leaves a role unrestricted. A
 /// caller with no membership is left to the fork routes' other gates.
@@ -918,6 +1049,14 @@ pub async fn ensure_role_unused(db: &DB, w_id: Option<&str>, name: &str) -> Resu
     Ok(())
 }
 
+/// Whether `next` is `current` itself, or with some roles' MCP settings removed.
+fn only_removes_mcp(current: &[RoleDefinition], next: &[RoleDefinition]) -> bool {
+    current.len() == next.len()
+        && current.iter().zip(next).all(|(c, n)| {
+            c == n || (n.mcp.is_none() && RoleDefinition { mcp: None, ..c.clone() } == *n)
+        })
+}
+
 /// Checks a write of the `workspace_roles` setting (`None` or null resets to the defaults) before
 /// it is stored. Every writer of the setting must call it, the declarative config sync included.
 pub async fn validate_instance_roles_write(
@@ -929,8 +1068,12 @@ pub async fn validate_instance_roles_write(
         None | Some(serde_json::Value::Null) => default_instance_roles(),
         Some(v) => parse_instance_roles(v)?,
     };
-    // Resetting stays open so a downgraded instance can always drop the setting.
-    if !custom_roles_enabled() && *current != next && next != default_instance_roles() {
+    // Resetting stays open so a downgraded instance can always drop the setting, and so does
+    // removing an MCP setting.
+    if !custom_roles_enabled()
+        && !only_removes_mcp(&current, &next)
+        && next != default_instance_roles()
+    {
         return Err(Error::BadRequest(
             "changing workspace roles requires a valid Windmill Enterprise Edition license"
                 .to_string(),
@@ -958,7 +1101,32 @@ pub async fn validate_instance_roles_write(
             ))
         })?;
     }
+    log_mcp_role_changes(next.iter().map(|r| {
+        let before = current.iter().find(|c| c.name == r.name);
+        (before.and_then(|c| c.mcp.as_ref()), r.mcp.as_ref())
+    }));
     Ok(())
+}
+
+/// Counts the MCP settings a role write changes, as `(before, after)` per role.
+pub fn log_mcp_role_changes<'a>(
+    changes: impl Iterator<Item = (Option<&'a McpRoleSetting>, Option<&'a McpRoleSetting>)>,
+) {
+    for (before, after) in changes {
+        let access = after.map(|m| m.access);
+        if access == before.map(|m| m.access) {
+            continue;
+        }
+        let key = match access {
+            None => "unset",
+            Some(McpRoleAccess::FollowRole) => "follow_role",
+            Some(McpRoleAccess::ReadRun) => "read_run",
+            Some(McpRoleAccess::ReadOnly) => "read_only",
+            Some(McpRoleAccess::Runnables) => "runnables",
+            Some(McpRoleAccess::Off) => "off",
+        };
+        crate::feature_usage::log_feature_usage("mcp", "role_access", key);
+    }
 }
 
 /// Side effects of a stored `workspace_roles` write, owed by every writer. The seat table is read
