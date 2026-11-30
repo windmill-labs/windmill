@@ -1171,6 +1171,16 @@ export const settings: Record<string, Setting[]> = {
 			ee_only: ''
 		},
 		{
+			label: 'CRAN repository URL',
+			description:
+				'CRAN mirror R scripts resolve and install packages from, instead of https://cloud.r-project.org (e.g. a Nexus or Posit Package Manager proxy). Also settable with the <code>CRAN_REPO_URL</code> environment variable',
+			key: 'cran_repo_url',
+			fieldType: 'password',
+			placeholder: 'https://user:password@nexus.foo.com/repository/cran/',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
 			label: 'Cargo registries',
 			description: 'Write a .cargo/config.toml to set custom Cargo registries and credentials',
 			key: 'cargo_registries',
