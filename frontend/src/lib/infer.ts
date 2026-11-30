@@ -77,7 +77,7 @@ import wasmUrlAsset from 'windmill-parser-wasm-asset/windmill_parser_wasm_bg.was
 import initWacParser, { parse_workflow_as_code } from 'windmill-parser-wasm-wac'
 import wasmUrlWac from 'windmill-parser-wasm-wac/windmill_parser_wasm_bg.wasm?url'
 import { workspaceStore } from './stores.js'
-import { argSigToJsonSchemaType } from 'windmill-utils-internal'
+import { argSigToJsonSchemaType } from 'windmill-utils-internal/parse/parse-schema'
 import { type AssetWithAccessType } from './components/assets/lib.js'
 import { type ColumnLineage } from './components/assets/AssetGraph/parsePipelineAnnotations'
 

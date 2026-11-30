@@ -30,7 +30,7 @@ const NUMERIC_TYPE =
 	/^(u?(tiny|small|medium|big|huge)?int(eger)?\d*|(small|big)?serial\d*|numeric|decimal|dec|float\d*|double|real|number|money|smallmoney|bignumeric)\b/
 const BOOLEAN_TYPE = /^(bool|boolean|bit)\b/
 
-// `integer[]`, Postgres's `_int4`, `ARRAY`.
+/** `integer[]`, Postgres's `_int4`, `ARRAY<INT64>`. */
 function isArrayType(datatype: string | undefined): boolean {
 	const t = (datatype ?? '').trim().toLowerCase()
 	return t.endsWith(']') || t.startsWith('_') || t.startsWith('array')
@@ -49,8 +49,8 @@ const NUMERIC_FILTER = /^(>=|<=|!=|<>|>|<|=)?\s*(-?\d+(\.\d+)?([eE][+-]?\d+)?)$/
 
 export type DbTableFilterSchema = {
 	schema: FilterSchemaRec
-	/** Search bar key → column name. The bar only recognises `\w+` keys, so
-	 * other column names get a sanitized key. */
+	/** Search bar key → column name. A key is letters, digits and `_`, so other
+	 * column names get a sanitized key. */
 	columnOfKey: Record<string, string>
 	keyOfColumn: Record<string, string>
 }
@@ -61,7 +61,7 @@ export function buildDbTableFilterSchema(columns: ColumnDef[]): DbTableFilterSch
 	const keyOfColumn: Record<string, string> = {}
 	for (const col of columns) {
 		if (!col.field || col.filterable === false) continue
-		let base = col.field.replace(/\W+/g, '_') || 'column'
+		let base = col.field.replace(/[^\p{L}\p{N}_]+/gu, '_') || 'column'
 		if (base === FREE_TEXT_KEY) base = `${base}col`
 		let key = base
 		for (let i = 2; key in schema; i++) key = `${base}_${i}`
@@ -129,7 +129,8 @@ export function renderColumnFilter(
 					: `STRPOS(LOWER(${serialized}), ${renderDbLiteral(text.toLowerCase(), dbType)}) > 0`
 			}
 			if (!text.startsWith('=')) return renderDbContainsFilter(column, text, dbType)
-			// PostgreSQL `json` has no `=`, and an array only equals a `{...}` literal: compare as text.
+			// PostgreSQL `json` has no `=`, and an array would read the value as an array
+			// literal and fail on any other text: compare as the text the grid shows.
 			if (
 				dbType === 'postgresql' &&
 				(/^jsonb?$/i.test((datatype ?? '').trim()) || isArrayType(datatype))

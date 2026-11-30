@@ -18,7 +18,7 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	import Path from '$lib/components/Path.svelte'
 	import SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import Markdown from 'svelte-exmarkdown'
-	import { gfmPlugin } from 'svelte-exmarkdown/gfm'
+	import { markdownPlugins } from '$lib/components/markdownPlugins'
 	import { markdownProse } from '$lib/components/markdownProse'
 	import {
 		applySavedWorkspaceCopilotInfo,
@@ -893,7 +893,7 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 					<div class="{folderMode === 'view' ? 'block' : 'hidden'} {markdownProse.sm}">
 						<div class="border rounded-md p-3 overflow-auto space-y-2">
 							{#if folderContent.trim()}
-								<Markdown md={folderContent} plugins={[gfmPlugin()]} />
+								<Markdown md={folderContent} plugins={markdownPlugins} />
 							{:else}
 								<span class="text-xs text-hint">Empty.</span>
 							{/if}

@@ -18,8 +18,10 @@
 	// Header padding, the sort arrow with its gap (kept free so sorting never truncates the
 	// label), and the border.
 	const HEADER_CHROME = 34
-	// A key, link, join or pin icon with its gap.
+	// A key, link or join icon with its gap.
 	const HEADER_ICON_WIDTH = 16
+	// A pinned header's pin icon with its gap, and the thicker border at the pinned block's edge.
+	const PIN_CHROME = 17
 	// The filter button in a filterable column's header, with its margin.
 	const HEADER_FILTER_WIDTH = 24
 	const HEADER_FILTER_DEBOUNCE = 300
@@ -483,12 +485,12 @@
 			(col.isprimarykey || fkByColumn[col.field] || joinedAliases.has(col.field)
 				? HEADER_ICON_WIDTH
 				: 0) +
-			(pinned[col.field] ? HEADER_ICON_WIDTH : 0) +
+			(pinned[col.field] ? PIN_CHROME : 0) +
 			(filterSchema.keyOfColumn[col.field] ? HEADER_FILTER_WIDTH : 0)
 		for (const col of columns) {
 			if (only ? !only.includes(col.field) : sizedColumns.has(col.field)) {
 				if (!only && widenStoredWidths && next[col.field] !== undefined)
-					next[col.field] = Math.round(
+					next[col.field] = Math.ceil(
 						Math.max(next[col.field], Math.min(MAX_AUTO_COL_WIDTH, headerWidth(col)))
 					)
 				continue
@@ -498,7 +500,8 @@
 				const text = formatCell(row[col.field]).slice(0, 200) || 'NULL'
 				w = Math.max(w, textWidth(text, `400 12px ${family}`) + CELL_PADDING)
 			}
-			next[col.field] = Math.round(Math.min(MAX_AUTO_COL_WIDTH, Math.max(MIN_COL_WIDTH, w)))
+			// Rounded up: a label a fraction of a pixel wider than its cell is cut.
+			next[col.field] = Math.ceil(Math.min(MAX_AUTO_COL_WIDTH, Math.max(MIN_COL_WIDTH, w)))
 			sizedColumns.add(col.field)
 		}
 		if (!only) widenStoredWidths = false

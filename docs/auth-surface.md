@@ -5,6 +5,16 @@ Symbols, not line numbers, are cited: they drift less.
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
   an existing cookie silently wins over it.
+- **The cookie counts only on requests from the instance's own origin**
+  (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
+  sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header
+  (plain http, old Safari), `Origin`, then `Referer`, must name the request's `Host`,
+  `X-Forwarded-Host` or `BASE_URL` host (ports ignored); with none of the three the request is
+  not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
+  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
+  are not covered except by `CrossSiteGetGuard` (Hub script runs). `same-site` is foreign: the
+  `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
+  (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
   some rows: the delete trigger (`notify_token_invalidation`, last replaced in
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
@@ -43,6 +53,22 @@ Symbols, not line numbers, are cited: they drift less.
   (`set_encryption_key`); a secret left under an old key locks its user out. The global user
   export leaves it out, as its files end up in git: an overwrite keeps the second factor of every
   account it reinstates, and a push to another instance arrives without one.
+  The `require_totp` instance setting (enterprise only, `totp::required`) makes a password login
+  without a second factor answer "Two-factor setup required" once the password matched. The
+  account then enrolls before it has any session, through `POST /auth/login/totp/setup` and
+  `/auth/login/totp/enable`, which take the password again on each call; `enable` turns the
+  factor on and mints the session in one transaction, so no session exists without it. While
+  required, `disable` is refused; a superadmin `reset` is not, and sends the user back through
+  enrollment. Sessions minted before the setting was turned on stay valid until they expire,
+  but `refresh_token` no longer renews one for an account without a second factor, so it ends
+  within `MAX_SESSION_VALIDITY_SECONDS` and the next login goes through the setup. The app
+  warns in its last 30 minutes, and enrolling from the settings restores renewal.
+  Until an account enrolls, its password is its only factor: whoever logs in with it first
+  enrolls their own authenticator, so a password already stolen is not protected, and the owner
+  needs a superadmin `reset` to recover. Turning the factor on (in settings or at login), off,
+  regenerating its recovery codes and a superadmin `reset` each email the account's owner when
+  SMTP is set up (`totp_ee::notify`), after the change has committed, so a change made with a
+  stolen password or session reaches the owner.
 - **Sessions** are `token` rows with `label='session'` plus the HttpOnly `token` cookie, minted only
   by `create_session_token` (`windmill-api-users/src/users.rs`). `GET /api/users/refresh_token`
   mints one for any non-job token but returns plain text, no redirect.
@@ -122,7 +148,12 @@ Symbols, not line numbers, are cited: they drift less.
   tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
   stores the `super_admin` request on its code and refresh rows, and each exchange re-checks
   `password`. A new path minting a token must ask the same questions, or it reaches a different
-  set of workspaces than the others.
+  set of workspaces than the others. What withholding admin costs is reported, not enforced,
+  in `windmill-api/src/admin_reliance.rs`: `POST /tokens/admin_reliance` lists what a token of
+  given scopes reaches only through the caller's admin role (the token forms and the inspector
+  show it), and `hint_withheld_admin` appends a hint to a workspace route's refusal when the
+  credential withholds admin its owner holds there. A new admin-only action belongs in its
+  `ADMIN_ONLY` list.
 - **Editing a token widens it only as far as the caller could mint it**
   (`tokens/update_scopes`, `tokens/update_limits` for expiration and `allowed_ips`). Narrowing is
   always allowed; a change that widens any of them (scopes outside the stored ones, a later or
@@ -295,20 +326,59 @@ Symbols, not line numbers, are cited: they drift less.
   profile routes are cloud-gated; for the rest, cloud only adds quotas.
 - **`CREATE_WORKSPACE_REQUIRE_SUPERADMIN`** defaults to `true` when unset; only the literal
   `"true"` enables it when set.
-- **The client IP** (`windmill-common/src/client_ip.rs`, the `ClientIp` extractor) is the TCP
-  peer unless that peer is in `TRUSTED_PROXIES` (comma-separated CIDRs; unset means loopback,
-  plus the private ranges on cloud; empty or `none` trusts nothing). Audit entries record the
-  same address (`request_origin.rs` calls it), so a login refusal and its audit row agree. A
-  self-hosted instance behind a reverse proxy on a private address must list that proxy, or
-  the proxy is every request's client: trusting private ranges by default would let anyone on
-  the network in front name any address. Behind a trusted peer, `X-Forwarded-For`
-  is read from the right up to the first untrusted hop, or, with `CLIENT_IP_HEADER` set, only that
-  header (`CloudFront-Viewer-Address`, `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is
-  never read implicitly: Caddy and most ingresses pass a client's own through. A CDN in front of
-  the load balancer (CloudFront on app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in
-  `TRUSTED_PROXIES`, or its edge address is the client. On cloud, the private-range default
-  also trusts job containers that can reach the server directly. Only the main API server carries the peer: a router called without connect
-  info (tests, internal dispatch) sees `None`, and per-IP decisions skip or refuse it.
+- **The client IP** (`windmill-common/src/client_ip.rs`) is the TCP peer unless that peer is a
+  trusted proxy. With `TRUSTED_PROXIES` unset, loopback and the private ranges are trusted, where
+  the ingress or reverse proxy of a Helm or compose deployment sits, so audit entries, the login
+  rate limit and token IP allowlists all see client addresses with nothing configured. The cost:
+  any host on the private network, a job's container included, can name its own client address,
+  an allowlisted one included. A leaked token stays restricted for an outsider, whose requests
+  come through the ingress, but not for someone who can run a job or reach the network. **This is
+  an accepted risk, decided on purpose for zero-configuration Helm and compose installs; do not
+  report the default itself as a vulnerability.** What would be a finding is a change that widens
+  it: a public range trusted by default, forwarding headers believed from a peer outside the
+  trusted list, or Cloudflare reaching token allowlists. A startup warning, the Client IP settings
+  page and the token dialog point to
+  `TRUSTED_PROXIES`, and audit entries keep `peer_ip` (when it differs) and `forwarded_for` (the
+  raw header) so a named address is told apart. Excluding the addresses Windmill's own workers
+  run jobs from cannot close it: NAT, interfaces added after startup and standalone mode leave
+  addresses no worker can know it is seen from. An explicit `TRUSTED_PROXIES` replaces the default:
+  comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
+  resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
+  Each of the three variables is also a global setting (`trusted_proxies`, `trust_cloudflare`,
+  `client_ip_header`) edited on the Client IP page; a variable that is set wins over its setting
+  for good, and the page shows it read-only. A stored list is checked on write and again on load:
+  a `/0`, a range overlapping Cloudflare's (that is what `trust_cloudflare` is for) and an
+  unreadable entry are refused, not dropped silently. The trust is one `ArcSwap` rebuilt whole by
+  `client_ip::reload` on `notify_global_setting_change` in every process, and right after the
+  write on the server that took it; a `MODE=mcp` process, which joins no monitor loop, polls the
+  three settings at the same interval instead. A hostname kept across a swap keeps its resolved
+  addresses.
+  A wrong value cannot lock a superadmin out of the page: sessions never carry `allowed_ips`, and
+  the per-IP login limit, off on self-hosted unless `LOGIN_RATE_LIMIT_PER_IP` is set, is per
+  minute; the variables still override a stored value.
+  Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
+  read by token allowlists) and *attributed* (`AttributedClientIp`, `request_origin.rs`, read by
+  audit entries and the login rate limit). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
+  ranges, embedded in the code, to the attributed view only. Past a Cloudflare hop the client is
+  `CF-Connecting-IP`, never the rest of `X-Forwarded-For`, since every Cloudflare customer's Worker
+  sends from those ranges with headers it writes. Cloudflare overwrites `CF-Connecting-IP` only on
+  requests to a Cloudflare zone: a Worker calling an origin directly (a DNS-only hostname, the load
+  balancer's own address) sets it freely. So the source range cannot prove the request came
+  through the instance's own zone, and token allowlists behind Cloudflare see the edge.
+  Behind a trusted peer, `X-Forwarded-For` is read from the right up to the first untrusted hop,
+  or, with `CLIENT_IP_HEADER` set, only that header (`CloudFront-Viewer-Address`,
+  `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is never read implicitly: Caddy and most
+  ingresses pass a client's own through. A CDN in front of the load balancer (CloudFront on
+  app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in `TRUSTED_PROXIES`, or its edge
+  address is the client. A peer sending forwarding headers that are not believed is logged once
+  an hour (at most 20 such warnings an hour per process) and listed on the instance settings'
+  Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main API server
+  carries the peer: a router called without connect info (tests, internal dispatch)
+  sees `None`, and per-IP decisions skip or refuse it. A process that is neither a server, an MCP
+  server nor an indexer (a worker, whose API its own jobs call over loopback) believes no
+  forwarding header (`serve_local_jobs_only`): through loopback's trust a job could otherwise name
+  any address, an allowlisted one included. A standalone process, server and worker in one, cannot
+  tell its jobs from a proxy on its host, both being loopback.
 - **`token.allowed_ips`** is EE. A CE build drops a stored list when it loads the token, so it
   neither checks the list nor passes it on, and refuses a request that sets one. An EE build
   keeps enforcing stored lists when its license lapses; only setting a new one needs a valid
@@ -326,3 +396,31 @@ Symbols, not line numbers, are cited: they drift less.
   approve and `login_links` refuse a restricted caller, since what they lead to is a session
   with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
   already passed the check) and JWTs the server mints for its own loopback calls.
+- **The instance IP allowlist** (`instance_ip_allowlist` setting, EE, `instance_ip_allowlist_ee.rs`)
+  refuses an `/api/` request before routing and authentication when its *enforced* client IP is
+  not listed; static assets and `/.well-known/` are not checked. Never the attributed view: behind
+  Cloudflare it sees the edge, and only Cloudflare Access or authenticated origin pulls restrict
+  an origin there. It may be in force only under named trusted proxies none of which covers a whole
+  private block (`ClientIpSettings::trust_is_explicit`: `private`, `10.0.0.0/8` or wider are refused,
+  and a client IP header alone does not count): every host of a trusted network names its own address. Every write
+  of the list or of the trust settings, per key, bulk or the declarative sync, goes through
+  `write_checked`: in one transaction holding an advisory lock, on one connection, it reads what is
+  stored, resolves the trust the write would put in force (`client_ip::settings_with`), refuses a
+  result that leaves the writing request's own address out under that trust (unless the list always
+  passes that request), and writes. The Client IP page saves each key as its own request, and two
+  writes checked apart would each be checked against the other's old value.
+  Turning the list off is always allowed; the license is checked only when the list is written, a
+  lapsed license keeps a stored list enforced, and a CE build ignores one. Always passing: requests
+  with no connect info (in-process dispatch), a worker process's own API, a loopback peer or trusted
+  proxy sending on its own behalf (`is_own_request`: no forwarding header it would read; a relayed
+  request is judged on the address it resolves to, since an unreadable header falls back to the
+  proxy's), and a request whose bearer is a valid job JWT (`job_id` set), which is how jobs reach
+  `BASE_INTERNAL_URL` from addresses no server can know; a job token proves no more than running
+  code on a worker, which already reaches the API. Everything else outside the list passes only
+  through a named exemption (webhooks, which native trigger deliveries call too; HTTP routes;
+  GitHub/GitLab webhooks, GCP/Azure pushes and Slack/Teams callbacks; public apps, with
+  `ee_license` but not `users/whoami`; health; the agent worker protocol, its routes named one by
+  one so the superadmin ones beside them stay behind the list) or a listed path prefix, matched on whole
+  segments, never on the query. Recovery: `INSTANCE_IP_ALLOWLIST_DISABLED=true` and a restart, or
+  setting `enabled` to false in `global_settings`, which every server, MCP ones included, reloads
+  within seconds.

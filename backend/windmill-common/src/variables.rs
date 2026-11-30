@@ -63,7 +63,8 @@ pub fn omit_untrusted_interpolation(
                     to_raw_value(&d)
                 }
                 None => to_raw_value(
-                    &"This argument has been omitted for security reasons: it could not be checked",
+                    &"This argument was not passed: it could not be checked for variable or \
+                      resource references",
                 ),
             };
             (k, v)
@@ -74,11 +75,11 @@ pub fn omit_untrusted_interpolation(
 /// `text`, handed as a string to jobs that run under another identity than its writer's, with
 /// every reference rewritten as [`omit_untrusted_interpolation`] would.
 pub fn omit_untrusted_text(text: &str) -> String {
-    omitted(
-        text,
-        "The following resource has been omitted for security reasons: ",
-    )
+    omitted(text, UNRESOLVED_RESOURCE)
 }
+
+/// What replaces a `$res:` prefix the worker is not to resolve, before the path it named.
+pub const UNRESOLVED_RESOURCE: &str = "The following resource reference was not resolved: ";
 
 /// Without a `$`, spelled out or escaped, an argument holds no reference however jsonb rewrites
 /// it, so it needs no decoding, even one serde_json cannot read.
@@ -137,14 +138,14 @@ fn reserved(s: &str) -> Option<&str> {
 }
 
 fn omitted(s: &str, resource_omitted: &str) -> String {
-    let variable = "The following variable has been omitted for security reasons: ";
+    let variable = "The following variable reference was not resolved: ";
     if let Some(n) = reserved(s) {
         return format!("{variable}{n}");
     }
     RE_RES_VAR
         .replace_all(s, |c: &regex::Captures| match &c[1] {
             "res" => resource_omitted,
-            "encrypted" => "The following encrypted value has been omitted for security reasons: ",
+            "encrypted" => "The following encrypted value was not resolved: ",
             _ => variable,
         })
         .into_owned()
@@ -1124,7 +1125,7 @@ mod tests {
             let arg = serde_json::value::RawValue::from_string(s.to_string()).unwrap();
             omit_untrusted_interpolation(
                 [("a".to_string(), arg)].into(),
-                "The following resource has been omitted for security reasons: ",
+                super::UNRESOLVED_RESOURCE,
             )["a"]
                 .get()
                 .to_string()
@@ -1151,7 +1152,7 @@ mod tests {
                 !arg_needs_interpolation(&out) && !out.contains("$WM_"),
                 "{hit}: {out}"
             );
-            assert!(out.contains("omitted for security reasons"), "{hit}: {out}");
+            assert!(out.contains("was not resolved"), "{hit}: {out}");
         }
         assert!(omit(r#"{"n": 1e400, "r": "$var:x"}"#).contains("could not be checked"));
         assert_eq!(omit(r#"{"n": 1e400}"#), r#"{"n": 1e400}"#);

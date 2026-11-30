@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import { encodePathParam } from '$lib/apiPathParams'
 
 	import { OpenAPI } from '$lib/gen/core/OpenAPI'
 	import type { GuestEntry } from '$lib/gen/types.gen'
@@ -75,7 +76,9 @@
 			OpenAPI.TOKEN = 'jwt_ext_' + parsedSecret.jwt
 		}
 		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		return await publicGet(`/w/${workspace}/apps_u/embed_token/${parsedSecret.secret}${consent}`)
+		return await publicGet(
+			`/w/${encodePathParam('workspace', workspace)}/apps_u/embed_token/${encodePathParam('path', parsedSecret.secret)}${consent}`
+		)
 	}
 
 	// Viewer side: load the app + user using the embed token handed to the iframe.
@@ -83,7 +86,7 @@
 		// Neither waits on the other: `app.html` already requested both.
 		const userLoad = getUserExtOrUndefined(workspace)
 		const appLoad = publicGet<PublicAppValue>(
-			`/w/${workspace}/apps_u/public_app/${encodeURI(parsedSecret.secret)}`
+			`/w/${encodePathParam('workspace', workspace)}/apps_u/public_app/${encodePathParam('path', parsedSecret.secret)}`
 		)
 		appLoad.catch(() => {})
 		user = await userLoad
@@ -117,7 +120,7 @@
 		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
 				const entry = await publicGet<GuestEntry>(
-					`/w/${workspace}/apps_u/guest_entry/${encodeURI(parsedSecret.secret)}`
+					`/w/${encodePathParam('workspace', workspace)}/apps_u/guest_entry/${encodePathParam('path', parsedSecret.secret)}`
 				)
 				guestAppPath = `${workspace}/${entry.app_path}`
 				guestEntry = 'guest'
