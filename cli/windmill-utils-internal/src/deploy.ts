@@ -460,8 +460,6 @@ export async function deployItem(
             ...flow,
             // Sent even when unset: the backend keeps a restriction an omitted field leaves out.
             job_token_scopes: flow.job_token_scopes ?? null,
-            // Absent labels would keep the target's, so cleared ones are sent as [].
-            labels: flow.labels ?? [],
             preserve_on_behalf_of: preserveOnBehalfOf,
             on_behalf_of_email: onBehalfOf,
             // Usernames are per-workspace, so the source's principal names nobody in
@@ -524,8 +522,6 @@ export async function deployItem(
       // win: known and accepted, see `users::permissioned_as_from_email` in the backend.
       const app = {
         ...rawApp,
-        // Absent labels would keep the target's on update, so cleared ones are sent as [].
-        labels: rawApp.labels ?? [],
         policy: {
           ...rawApp.policy,
           on_behalf_of: undefined,
@@ -628,8 +624,9 @@ export async function deployItem(
             value: variable.value ?? "",
             is_secret: variable.is_secret,
             description: variable.description ?? "",
-            // Absent labels would keep the target's, so cleared ones are sent as [].
-            labels: variable.labels ?? [],
+            // No `?? []`: cleared labels read back as [], while absent ones may never have been
+            // copied into the fork, so defaulting them would wipe the target's.
+            labels: variable.labels,
             // `null` clears; absent would keep the target's stored date.
             value_valid_until: variable.value_valid_until ?? null,
           },
@@ -672,8 +669,7 @@ export async function deployItem(
             value,
             resource_type: resource.resource_type,
             description: resource.description ?? "",
-            // Absent labels would keep the target's, so cleared ones are sent as [].
-            labels: resource.labels ?? [],
+            labels: resource.labels,
             ...agentPreserve,
           },
         });

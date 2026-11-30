@@ -4,7 +4,7 @@ import { deployItem } from "../windmill-utils-internal/src/deploy.ts";
 // Variables, resources and folders are deployed from a body built field by field rather than
 // spread from the source item, so any field left out of it is silently dropped in the target.
 test("deployItem: carries labels for variables, resources and folders", async () => {
-  let labels: string[] | undefined = ["prod", "billing"];
+  const labels = ["prod", "billing"];
   const writes: [string, any][] = [];
   const provider = (exists: boolean) =>
     ({
@@ -65,25 +65,38 @@ test("deployItem: carries labels for variables, resources and folders", async ()
     "updateVariable",
   ]);
   for (const [, body] of writes) expect(body.labels).toEqual(labels);
-  // The compare page flags a difference in labels, and an update without them keeps the target's.
-  labels = undefined;
-  writes.length = 0;
-  for (const kind of ["variable", "resource", "folder"]) {
-    await deployItem(
-      provider(true),
-      kind as any,
-      kind === "folder" ? "f/x" : "f/x/i",
-      "src",
-      "dst",
-    );
-  }
-  expect(writes.length).toEqual(3);
-  for (const [, body] of writes) expect(body.labels).toEqual([]);
   // The compare page flags a folder whose display name differs, so dropping it leaves a
   // conflict no deploy can clear.
   for (const [fn, body] of writes) {
     if (fn.endsWith("Folder")) expect(body.display_name).toEqual("X folder");
     if (fn.endsWith("Resource")) expect(body.resource_type).toEqual("postgresql");
+  }
+});
+
+test("deployItem: keeps the target's labels when the source has none set", async () => {
+  // Forks can hold items whose labels were never copied; only an explicit [] is a clear.
+  for (const labels of [undefined, []]) {
+    const bodies: any[] = [];
+    const write = async (p: any) => void bodies.push(p.requestBody);
+    const provider = {
+      existsVariable: async () => true,
+      existsResource: async () => true,
+      existsFlowByPath: async () => true,
+      existsApp: async () => true,
+      getVariable: async () => ({ value: "v", is_secret: false, labels }),
+      getResource: async () => ({ value: {}, resource_type: "postgresql", labels }),
+      getFlowByPath: async () => ({ path: "f/x/i", value: { modules: [] }, labels }),
+      getAppByPath: async () => ({ path: "f/x/i", policy: {}, labels }),
+      updateVariable: write,
+      updateResource: write,
+      updateFlow: write,
+      updateApp: write,
+    } as any;
+    for (const kind of ["variable", "resource", "flow", "app"]) {
+      const result = await deployItem(provider, kind as any, "f/x/i", "src", "dst");
+      expect(result).toEqual({ success: true });
+    }
+    expect(bodies.map((b) => b.labels)).toEqual([labels, labels, labels, labels]);
   }
 });
 
