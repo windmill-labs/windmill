@@ -928,30 +928,37 @@
 	}
 	// The two below are also tied to the result: a rerun that writes the same key is a new file,
 	// and must not open with the previous run's filters or separator.
-	/** Keys of the markdown files shown as their source rather than rendered. */
-	let markdownSource: { result: unknown; keys: string[] } = $state.raw({
+	// Keyed by storage too: the same key in two storages is two files.
+	function s3FileId(s3object: { s3: string; storage?: string }) {
+		return `${s3object.storage ?? ''}\u0000${s3object.s3}`
+	}
+	/** The markdown files shown as their source rather than rendered, by `s3FileId`. */
+	let markdownSource: { result: unknown; ids: string[] } = $state.raw({
 		result: undefined,
-		keys: []
+		ids: []
 	})
-	let markdownSourceKeys = $derived(markdownSource.result === result ? markdownSource.keys : [])
+	let markdownSourceIds = $derived(markdownSource.result === result ? markdownSource.ids : [])
+	function showsMarkdownSource(s3object: { s3: string; storage?: string }) {
+		return markdownSourceIds.includes(s3FileId(s3object))
+	}
+	function setMarkdownSource(s3object: { s3: string; storage?: string }, source: boolean) {
+		const id = s3FileId(s3object)
+		markdownSource = {
+			result,
+			ids: source ? [...markdownSourceIds, id] : markdownSourceIds.filter((i) => i !== id)
+		}
+	}
 	// Not reactive: filled while rendering, each entry holding its own state.
 	let s3TableViews: { result: unknown; views: Map<string, S3TableView> } = {
 		result: undefined,
 		views: new Map()
 	}
-	// Keyed by storage too: the same key in two storages is two files.
 	function s3TableView(s3object: { s3: string; storage?: string }) {
 		if (s3TableViews.result !== result) s3TableViews = { result, views: new Map() }
-		const key = `${s3object.storage ?? ''}\u0000${s3object.s3}`
-		let view = s3TableViews.views.get(key)
-		if (!view) s3TableViews.views.set(key, (view = new S3TableView()))
+		const id = s3FileId(s3object)
+		let view = s3TableViews.views.get(id)
+		if (!view) s3TableViews.views.set(id, (view = new S3TableView()))
 		return view
-	}
-	function setMarkdownSource(key: string, source: boolean) {
-		markdownSource = {
-			result,
-			keys: source ? [...markdownSourceKeys, key] : markdownSourceKeys.filter((k) => k !== key)
-		}
 	}
 
 	const disableTooltips = hasContext('disableTooltips')
@@ -1131,7 +1138,7 @@
 			{workspaceId}
 			{appPath}
 			markdown={kind === 'markdown'}
-			markdownSource={markdownSourceKeys.includes(s3object.s3)}
+			markdownSource={showsMarkdownSource(s3object)}
 		/>
 	{/if}
 {/snippet}
@@ -1583,9 +1590,9 @@
 										{appPath}
 										onExplore={canExplore ? () => s3FileViewer?.open?.(s3object) : undefined}
 										markdownSource={s3PreviewKind(s3object.s3) === 'markdown'
-											? markdownSourceKeys.includes(s3object.s3)
+											? showsMarkdownSource(s3object)
 											: undefined}
-										onMarkdownSource={(source) => setMarkdownSource(s3object.s3, source)}
+										onMarkdownSource={(source) => setMarkdownSource(s3object, source)}
 									/>
 								</div>
 								{#if s3PreviewKind(s3object.s3)}
@@ -1617,9 +1624,9 @@
 												previewOpen={collapsible ? previewOpen : undefined}
 												onTogglePreview={() => toggleS3ListPreview(index)}
 												markdownSource={kind === 'markdown' && previewOpen
-													? markdownSourceKeys.includes(s3object.s3)
+													? showsMarkdownSource(s3object)
 													: undefined}
-												onMarkdownSource={(source) => setMarkdownSource(s3object.s3, source)}
+												onMarkdownSource={(source) => setMarkdownSource(s3object, source)}
 											/>
 										</div>
 										{#if kind !== undefined && (!collapsible || s3ListMounted.includes(index))}
