@@ -6500,7 +6500,6 @@ async fn compute_next_flow_transform(
         FlowModuleValue::WhileloopFlow {
             modules,
             modules_node,
-            squash,
             skip_failures,
             failure_threshold,
             ..
@@ -6536,7 +6535,8 @@ async fn compute_next_flow_transform(
             };
             let next_loop_idx = flow_jobs.len();
 
-            let start_runners = next_loop_idx == 0 && squash.unwrap_or(false);
+            // A squashed loop runs each iteration as a regular job, like any other loop.
+            let start_runners = false;
             next_loop_iteration(
                 flow,
                 status,
@@ -6573,7 +6573,6 @@ async fn compute_next_flow_transform(
             modules_node,
             iterator,
             parallel,
-            squash,
             iteration_label,
             skip_failures,
             failure_threshold,
@@ -6659,7 +6658,8 @@ async fn compute_next_flow_transform(
                 ForLoopStatus::NextIteration(mut ns) => {
                     ns.iteration_label = iteration_label;
                     ns.failure_threshold = failure_threshold;
-                    let start_runners = ns.index == 0 && squash.unwrap_or(false);
+                    // A squashed loop runs each iteration as a regular job, like any other loop.
+                    let start_runners = false;
                     next_loop_iteration(
                         flow,
                         status,
