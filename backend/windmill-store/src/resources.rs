@@ -679,7 +679,10 @@ async fn exists_resource(
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
-    check_scopes(&authed, || format!("resources:read:{}", path))?;
+    // Existence is metadata, which the `resources:run` grant of app embed and guest tokens
+    // covers (`resource_metadata_route_allowed`), so either action admits the path.
+    check_scopes(&authed, || format!("resources:read:{}", path))
+        .or_else(|e| check_scopes(&authed, || format!("resources:run:{}", path)).map_err(|_| e))?;
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",

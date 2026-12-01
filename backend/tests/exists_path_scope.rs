@@ -52,12 +52,12 @@ const ROUTES: [(&str, &str, &str, &str, &str); 7] = [
     ("folders", "folders/exists", "allowed", "other", "f/other"),
 ];
 
-async fn exists(port: u16, route: &str, path: &str) -> anyhow::Result<(u16, String)> {
+async fn exists(port: u16, token: &str, route: &str, path: &str) -> anyhow::Result<(u16, String)> {
     let resp = reqwest::Client::new()
         .get(format!(
             "http://localhost:{port}/api/w/test-workspace/{route}/{path}"
         ))
-        .header("Authorization", "Bearer SCOPED_TOKEN")
+        .header("Authorization", format!("Bearer {token}"))
         .send()
         .await?;
     Ok((resp.status().as_u16(), resp.text().await?))
@@ -88,12 +88,20 @@ async fn test_exists_endpoints_enforce_path_scope(db: Pool<Postgres>) -> anyhow:
     .bind(&scopes)
     .execute(&db)
     .await?;
+    // App embed and guest tokens reach resource metadata through `resources:run`.
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, scopes)
+         VALUES (encode(sha256('RUN_TOKEN'::bytea), 'hex'), 'RUN_TOKEN_', 'RUN_TOKEN',
+                 'test@windmill.dev', 'run', ARRAY['resources:run:f/allowed/*'])",
+    )
+    .execute(&db)
+    .await?;
 
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
 
     for (domain, route, inside, outside, required) in ROUTES {
-        let (status, body) = exists(port, route, inside).await?;
+        let (status, body) = exists(port, "SCOPED_TOKEN", route, inside).await?;
         assert_eq!(status, 200, "{route} in scope: {body}");
         let expected = if domain == "variables" {
             "true"
@@ -102,12 +110,17 @@ async fn test_exists_endpoints_enforce_path_scope(db: Pool<Postgres>) -> anyhow:
         };
         assert_eq!(body, expected, "{route} in scope");
 
-        let (status, body) = exists(port, route, outside).await?;
+        let (status, body) = exists(port, "SCOPED_TOKEN", route, outside).await?;
         assert_eq!(status, 403, "{route} out of scope: {body}");
         assert!(
             body.contains(&format!("Required scope: {domain}:read:{required}")),
             "{route} out of scope: {body}"
         );
     }
+
+    let (status, body) = exists(port, "RUN_TOKEN", "resources/exists", "f/allowed/v").await?;
+    assert_eq!((status, body.as_str()), (200, "false"), "run in scope");
+    let (status, body) = exists(port, "RUN_TOKEN", "resources/exists", "f/other/v").await?;
+    assert_eq!(status, 403, "run out of scope: {body}");
     Ok(())
 }
