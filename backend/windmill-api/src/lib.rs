@@ -66,6 +66,7 @@ use windmill_common::{utils::GIT_VERSION, INSTANCE_NAME};
 use crate::scim_oss::has_scim_token;
 use windmill_common::error::AppError;
 
+mod admin_reliance;
 mod ai;
 #[cfg(feature = "private")]
 mod ai_free_tier_ee;
@@ -90,6 +91,7 @@ mod azure_proxy_oss;
 mod capture;
 mod concurrency_groups;
 mod csrf;
+mod explicit_credential;
 mod db;
 mod db_health;
 mod dbt;
@@ -323,6 +325,30 @@ async fn set_request_client(
     windmill_common::trigger_history::scope_client(client, next.run(req)).await
 }
 
+/// Refuses, before routing and authentication, a request from an address the instance IP
+/// allowlist does not admit.
+async fn enforce_instance_ip_allowlist(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(ip) = windmill_common::instance_ip_allowlist::refused(
+        req.uri().path(),
+        req.extensions(),
+        req.headers(),
+    )
+    .await
+    {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::FORBIDDEN,
+            format!(
+                "This Windmill instance does not accept requests from {ip}: it is not in the \
+                 instance IP allowlist."
+            ),
+        ));
+    }
+    next.run(req).await
+}
+
 /// Scope the request in its origin (client address and user agent), recorded on the audit
 /// entries it writes. A request routed in-process has no connect info and keeps the origin
 /// of the request that routed it.
@@ -445,6 +471,8 @@ pub async fn run_server(
 ) -> anyhow::Result<()> {
     let user_db = UserDB::new(db.clone());
 
+    windmill_common::client_ip::init(killpill_rx.resubscribe()).await;
+
     for x in [&*HUB_CACHE_DIR] {
         DirBuilder::new()
             .recursive(true)
@@ -476,6 +504,7 @@ pub async fn run_server(
         .layer(Extension(auth_cache.clone()))
         .layer(Extension(job_index_reader))
         .layer(Extension(log_index_reader))
+        .layer(axum::middleware::from_fn(admin_reliance::hint_withheld_admin))
         // .layer(Extension(index_writer))
         .layer(axum::middleware::from_fn(session_hint::mirror_session_cookie))
         .layer(CookieManagerLayer::new())
@@ -1058,11 +1087,13 @@ pub async fn run_server(
                 })
                 .route(
                     "/w/{workspace_id}/jobs/slack_approval/{job_id}",
-                    get(slack_approvals::request_slack_approval),
+                    get(slack_approvals::request_slack_approval)
+                        .route_layer(axum::middleware::from_fn(explicit_credential::require_explicit_credential)),
                 )
                 .route(
                     "/w/{workspace_id}/jobs/teams_approval/{job_id}",
-                    get(teams_approvals_oss::request_teams_approval),
+                    get(teams_approvals_oss::request_teams_approval)
+                        .route_layer(axum::middleware::from_fn(explicit_credential::require_explicit_credential)),
                 )
                 .nest("/w/{workspace_id}/github_app", {
                     #[cfg(feature = "enterprise")]
@@ -1269,7 +1300,8 @@ pub async fn run_server(
             }
         })
         .fallback(static_assets::static_handler)
-        .layer(middleware_stack);
+        .layer(middleware_stack)
+        .layer(axum::middleware::from_fn(enforce_instance_ip_allowlist));
 
     let app = if disable_response_logs {
         app
@@ -1428,9 +1460,9 @@ async fn git_v() -> String {
     format!("CE {GIT_VERSION}")
 }
 
-/// The caller's address as every IP check sees it, so a device can learn what to put in a token's
-/// allowed IPs, and an admin can tell a proxy missing from `TRUSTED_PROXIES` (its own address
-/// comes back). Unauthenticated: it tells the caller only where it is calling from.
+/// The caller's address as token IP allowlists see it, so a device can learn what to put in a
+/// token's allowed IPs, and an admin can tell a proxy missing from `TRUSTED_PROXIES` (its own
+/// address comes back). Unauthenticated: it tells the caller only where it is calling from.
 async fn client_ip(
     windmill_common::client_ip::ClientIp(ip): windmill_common::client_ip::ClientIp,
 ) -> String {

@@ -30,6 +30,7 @@
 	import { onDestroy, onMount, setContext, untrack } from 'svelte'
 	import DarkModeToggle from '$lib/components/sidebar/DarkModeToggle.svelte'
 	import { page } from '$app/state'
+	import { isFromWindowEmbedder } from '$lib/utils/embedderMessage'
 	import { getUserExt } from '$lib/user'
 	import FlowPreviewButtons from './flows/header/FlowPreviewButtons.svelte'
 	import FlowModuleSchemaMap from './flows/map/FlowModuleSchemaMap.svelte'
@@ -271,8 +272,8 @@
 		modeInitialized = true
 	}
 
-	const el = (event) => {
-		// sendUserToast(`Received message from parent ${event.data.type}`, true)
+	const el = (event: MessageEvent) => {
+		if (!isFromWindowEmbedder(event)) return
 		if (event.data.type == 'runTest') {
 			runTest()
 			event.preventDefault()

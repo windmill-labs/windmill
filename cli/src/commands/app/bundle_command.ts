@@ -9,6 +9,7 @@ import { createBundle, detectFrameworks } from "./bundle.ts";
 interface BundleOptions {
   out?: string;
   minify?: boolean;
+  runInstallScripts?: boolean;
 }
 
 /** Every entry point a raw app may have, most specific first, with the
@@ -50,6 +51,7 @@ async function bundleApp(opts: BundleOptions, appFolder?: string) {
     // path against cwd — so name one that is ours to delete rather than let it
     // default to `dist`, which is very likely the caller's.
     outDir: `.wmill-bundle-${process.pid}`,
+    runInstallScripts: opts.runInstallScripts,
   });
 
   const outDir = path.resolve(opts.out ?? path.join(appDir, "dist"));
@@ -67,6 +69,10 @@ const command = new Command()
     "Directory to write bundle.js and bundle.css into (default: <app_folder>/dist)",
   )
   .option("--no-minify", "Skip minification")
+  .option(
+    "--run-install-scripts",
+    "Run the dependencies' lifecycle scripts when installing node_modules",
+  )
   .action(bundleApp as any);
 
 export default command;

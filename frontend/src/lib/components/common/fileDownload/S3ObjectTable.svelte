@@ -43,6 +43,8 @@
 	const COMPACT_WIDTH = 600
 	// DBTable's search bar, header row and body rows, in px.
 	const TOOLBAR_HEIGHT = 40
+	// Below about this width the toolbar wraps the row count and buttons under the search bar.
+	const TOOLBAR_WRAP_WIDTH = 480
 	const HEADER_HEIGHT = 30
 	const ROW_HEIGHT = 34
 	const SCROLLBAR = 12
@@ -101,17 +103,24 @@
 			? 240
 			: Math.min(
 					600,
-					Math.max(180, TOOLBAR_HEIGHT + HEADER_HEIGHT + view.totalRows * ROW_HEIGHT + SCROLLBAR)
+					Math.max(
+						180,
+						(width && width < TOOLBAR_WRAP_WIDTH ? 2 : 1) * TOOLBAR_HEIGHT +
+							HEADER_HEIGHT +
+							view.totalRows * ROW_HEIGHT +
+							SCROLLBAR
+					)
 				)
 	)
 
-	function recordingTotal(ops: IDbTableOps): IDbTableOps {
+	function recordingTotal(ops: IDbTableOps, source: Promise<unknown>): IDbTableOps {
 		return {
 			...ops,
 			getCount: async (params) => {
 				const n = await ops.getCount(params)
 				const filtered = !!params.quicksearch || Object.keys(params.columnFilters ?? {}).length > 0
-				if (!filtered) view.totalRows = n
+				// A count from a table the separator, header row or file replaced is not this one's.
+				if (!filtered && table === source) view.totalRows = n
 				return n
 			}
 		}
@@ -132,7 +141,11 @@
 			// A table superseded while loading must not label the current one.
 			if (table !== pending) return t as never
 			detectedSeparator = t.csvSeparator
-			return dbTable.then((m) => ({ ...t, ops: recordingTotal(t.ops), DBTable: m.default }))
+			return dbTable.then((m) => ({
+				...t,
+				ops: recordingTotal(t.ops, pending),
+				DBTable: m.default
+			}))
 		})
 		return pending
 	})

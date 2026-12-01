@@ -1,20 +1,35 @@
 <script lang="ts">
-	import { onMount, untrack } from 'svelte'
+	import { onMount } from 'svelte'
 	import { SettingService, UserService } from '$lib/gen'
 	import { page } from '$app/state'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
-	import { Button } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import Select from '$lib/components/select/Select.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import { superadmin, userStore, usersWorkspaceStore, workspaceStore } from '$lib/stores'
 	import { parseMaxTokenExpirationDays } from '$lib/tokenExpiration'
+	import { parseHttpUrl } from '$lib/logoutRedirect'
+	import AdminRelianceNotice from '$lib/components/settings/AdminRelianceNotice.svelte'
 
-	let port = $state(Number(page.url.searchParams.get('port')))
-	let host: string = page.url.searchParams.get('host') || 'localhost'
-	let scheme: string = page.url.searchParams.get('scheme') || 'http'
-	port = untrack(() => port) == 0 || Number.isNaN(untrack(() => port)) ? 80 : untrack(() => port)
+	const rawPort = Number(page.url.searchParams.get('port'))
+	const port = rawPort == 0 || Number.isNaN(rawPort) ? 80 : rawPort
+	const host = page.url.searchParams.get('host') || 'localhost'
+	const scheme = page.url.searchParams.get('scheme') || 'http'
+	// Exactly a scheme name: anything longer (`https://other.host/?`) would let the value
+	// itself pick the host the token is posted to, while the prompt shows `host`.
+	const callbackUrl =
+		scheme === 'http' || scheme === 'https'
+			? parseHttpUrl(`${scheme}://${host}:${port}`)
+			: undefined
+
+	// `host` may legitimately name a remote machine (a CLI run over SSH), so it is not refused,
+	// only flagged: the token then leaves the machine the user is sitting at.
+	function isLoopback(hostname: string): boolean {
+		const h = hostname.toLowerCase()
+		return h === 'localhost' || h === '[::1]' || /^127(\.\d{1,3}){3}$/.test(h)
+	}
 
 	const DEFAULT_DAYS = 30
 	const CHOICES_DAYS = [1, 7, 30, 90, 365]
@@ -70,6 +85,7 @@
 	const isAdminSomewhere = $derived(!!$userStore?.is_admin || !!$superadmin)
 
 	async function authorizeToken(): Promise<void> {
+		if (!callbackUrl) return
 		const username = $userStore?.username
 		// `cli-login:` is reserved in `is_user_token` (windmill-common): the CLI signs in again on
 		// its own once this token expires, so it must not email the user about it.
@@ -88,24 +104,26 @@
 			}
 		})
 
-		const url =
-			scheme +
-			'://' +
-			host +
-			':' +
-			port +
-			'?token=' +
-			newToken +
-			'&workspace=' +
-			(cliWorkspace ?? $workspaceStore)
-		window.location.href = url
+		const url = new URL(callbackUrl)
+		url.searchParams.set('token', newToken)
+		url.searchParams.set('workspace', cliWorkspace ?? $workspaceStore ?? '')
+		window.location.href = url.toString()
 	}
 </script>
 
 <CenteredModal title="Authorize login request" inPage>
-	<p class="text-center text-lg mb-6">
-		Token will be posted to {host == 'localhost' ? 'your local machine' : host} to port {port}
-	</p>
+	{#if callbackUrl}
+		<p class="text-center text-lg mb-6">
+			Token will be posted to {callbackUrl.hostname == 'localhost'
+				? 'your local machine'
+				: callbackUrl.hostname} to port {callbackUrl.port ||
+				(callbackUrl.protocol === 'https:' ? 443 : 80)}
+		</p>
+	{:else}
+		<Alert type="error" title="Invalid login request" class="mb-6">
+			This link does not name a valid http or https address to send the token to.
+		</Alert>
+	{/if}
 	<div class="flex flex-col gap-1">
 		<span class="text-xs font-semibold text-emphasis">Token expires in</span>
 		<Select
@@ -140,9 +158,20 @@
 			</p>
 		</div>
 	{/if}
-	{#if (isAdminSomewhere && !carrySuperAdmin) || $superadmin}
+	{#if isAdminSomewhere}
 		<div class="flex flex-col gap-2 pt-4">
-			{#if isAdminSomewhere && !carrySuperAdmin}
+			{#if carrySuperAdmin}
+				<Toggle
+					checked
+					disabled
+					options={{
+						right: 'Workspace admin rights',
+						rightTooltip:
+							'Included in superadmin rights: the CLI is admin in every workspace it reaches.'
+					}}
+					size="xs"
+				/>
+			{:else}
 				<Toggle
 					bind:checked={carryAdmin}
 					options={{
@@ -166,12 +195,24 @@
 			{/if}
 		</div>
 	{/if}
+	{#if isAdminSomewhere && !carryAdmin && !carrySuperAdmin}
+		<div class="pt-4">
+			<AdminRelianceNotice
+				workspaceIds={reach === 'workspace' && cliWorkspace ? [cliWorkspace] : undefined}
+				scopes={undefined}
+			/>
+		</div>
+	{/if}
+	{#if callbackUrl && !isLoopback(callbackUrl.hostname)}
+		<Alert type="warning" title="Token goes to another machine" class="mt-4">
+			This will send a new token to <b>{callbackUrl.host}</b>, not to your machine. Only continue if
+			you started this login from a CLI running on that host.
+		</Alert>
+	{/if}
 	<div class="flex flex-row justify-around pt-4 gap-x-1">
 		<Button variant="default" destructive unifiedSize="lg" href="/">Decline</Button>
-		<Button
-			variant="accent"
-			unifiedSize="lg"
-			onClick={authorizeToken}>Authorize</Button
+		<Button variant="accent" unifiedSize="lg" disabled={!callbackUrl} onClick={authorizeToken}
+			>Authorize</Button
 		>
 	</div>
 </CenteredModal>

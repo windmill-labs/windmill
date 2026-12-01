@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
-use windmill_common::client_ip::ClientIp;
+use windmill_common::client_ip::{AttributedClientIp, ClientIp};
 
 use windmill_api_auth::ApiAuthed;
 
@@ -189,6 +189,8 @@ pub fn global_service() -> Router {
 pub fn make_unauthed_service() -> Router {
     Router::new()
         .route("/login", post(login))
+        .route("/login/totp/setup", post(login_totp_setup))
+        .route("/login/totp/enable", post(login_totp_enable))
         .route("/logout", post(logout).get(logout))
         .route("/is_first_time_setup", get(is_first_time_setup))
         .route("/request_password_reset", post(request_password_reset))
@@ -768,14 +770,20 @@ async fn logout(
 }
 
 async fn is_valid_logout_redirect(rd: &str) -> bool {
-    // Allow relative paths (same-origin redirects)
-    if rd.starts_with('/') && !rd.starts_with("//") {
-        return true;
+    if rd.starts_with('/') {
+        return same_origin_rd(Some(rd.to_string())).is_some();
+    }
+    if rd.chars().any(|c| c.is_ascii_control()) {
+        return false;
     }
     let parsed = match url::Url::parse(rd) {
         Ok(u) => u,
         Err(_) => return false,
     };
+    // Before the host check: `javascript://windmill.dev/...` has host `windmill.dev`.
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     let host: &str = match parsed.host_str() {
         Some(h) => h,
         None => return false,
@@ -1608,6 +1616,13 @@ async fn update_user(
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
     let mut tx = db.begin().await?;
 
+    // What this request changes, for the audit entry: a super-admin grant must be visible in the
+    // audit log (and its stdout/OTEL copy), not just a parameterless "users.update".
+    let audit_super_admin = eu.is_super_admin.map(|b| b.to_string());
+    let audit_devops = eu.is_devops.map(|b| b.to_string());
+    let audit_disabled = eu.disabled.map(|b| b.to_string());
+    let audit_name_changed = eu.name.is_some();
+
     let mut new_super_admin: Option<bool> = None;
     if let Some(sa) = eu.is_super_admin {
         sqlx::query_scalar!(
@@ -1762,6 +1777,19 @@ async fn update_user(
         }
     }
 
+    let mut audit_params: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    if let Some(v) = audit_super_admin.as_deref() {
+        audit_params.insert("super_admin", v);
+    }
+    if let Some(v) = audit_devops.as_deref() {
+        audit_params.insert("devops", v);
+    }
+    if let Some(v) = audit_disabled.as_deref() {
+        audit_params.insert("disabled", v);
+    }
+    if audit_name_changed {
+        audit_params.insert("name_changed", "true");
+    }
     audit_log(
         &mut *tx,
         &authed,
@@ -1769,7 +1797,7 @@ async fn update_user(
         ActionKind::Update,
         "global",
         Some(&email_to_update),
-        None,
+        (!audit_params.is_empty()).then_some(audit_params),
     )
     .await?;
     tx.commit().await?;
@@ -2776,9 +2804,9 @@ pub async fn delete_workspace_user_internal(
     Ok(())
 }
 
-/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove non-admin members
-/// from the fork they created, so that adding the wrong collaborator is theirs to undo rather than
-/// an admin's. Never on a root workspace, and never against an admin of the fork — the counterpart
+/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove developers from
+/// the fork they created, so that adding the wrong collaborator is theirs to undo rather than an
+/// admin's. Never on a root workspace, and never against any other role of the fork — the counterpart
 /// of the add grant, whose bounds are spelled out on `add_user` in `windmill-api-workspaces`.
 ///
 /// `target_is_admin` must come from a row locked by the caller's deletion transaction: the grant
@@ -2803,6 +2831,26 @@ async fn authorize_fork_owner_delete_user(
         return Err(Error::PermissionDenied(format!(
             "as the creator of fork {w_id} you cannot remove {username_to_delete}, who is an admin \
              of it"
+        )));
+    }
+
+    // Only the developers the add grant could seat: removing a member an admin of the fork
+    // restricted would let the creator re-add them as a developer.
+    let target_role = sqlx::query_as::<_, (Option<String>, bool)>(
+        "SELECT workspace_role, operator FROM usr WHERE workspace_id = $1 AND username = $2",
+    )
+    .bind(w_id)
+    .bind(username_to_delete)
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(|(role, operator)| windmill_common::roles::resolve_role_name(role, operator));
+    if target_role
+        .as_deref()
+        .is_some_and(|r| r != windmill_common::roles::DEVELOPER_ROLE)
+    {
+        return Err(Error::PermissionDenied(format!(
+            "as the creator of fork {w_id} you can only remove developers; ask an admin of {w_id} \
+             to remove {username_to_delete}"
         )));
     }
 
@@ -2920,9 +2968,135 @@ async fn set_login_type(
     ))
 }
 
+struct PasswordAccount {
+    email: String,
+    super_admin: bool,
+    totp_enabled: bool,
+}
+
+fn login_audit_author(email: &str) -> AuditAuthor {
+    AuditAuthor {
+        email: email.to_string(),
+        username: email.to_string(),
+        username_override: None,
+        token_prefix: None,
+    }
+}
+
+/// The account a password login names, once its password matched, with the transaction the
+/// login continues in. A mismatch and an unknown email fail alike, and count against the login
+/// rate limit, which is checked before any connection is taken.
+async fn verify_password_login<'c>(
+    db: &DB,
+    client_ip: Option<std::net::IpAddr>,
+    argon2: &Argon2<'_>,
+    email: &str,
+    password: &str,
+) -> Result<(Transaction<'c, Postgres>, PasswordAccount)> {
+    if windmill_common::global_settings::DISABLE_PASSWORD_LOGIN
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(Error::BadRequest(
+            "Password login is disabled on this instance".to_string(),
+        ));
+    }
+
+    windmill_common::login_rate_limit::check_and_increment_login_attempt(client_ip, email)?;
+
+    let mut tx = db.begin().await?;
+    let row: Option<(String, String, bool, bool)> = sqlx::query_as(
+        "SELECT email, password_hash, super_admin, totp_secret IS NOT NULL FROM password \
+         WHERE email = $1 AND login_type = 'password' AND disabled = false",
+    )
+    .bind(email)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    match row {
+        Some((email, hash, super_admin, totp_enabled))
+            if argon2
+                .verify_password(password.as_bytes(), hash.as_str())
+                .is_ok() =>
+        {
+            Ok((tx, PasswordAccount { email, super_admin, totp_enabled }))
+        }
+        _ => {
+            audit_log(
+                &mut *tx,
+                &login_audit_author(email),
+                "users.login_failure",
+                ActionKind::Create,
+                "global",
+                None,
+                None,
+            )
+            .await?;
+            windmill_common::login_rate_limit::record_login_failure(email);
+            Err(Error::BadRequest("Invalid login".to_string()))
+        }
+    }
+}
+
+/// Audits a wrong two-factor code and commits, unlike a wrong password: the transaction holds
+/// the wrong-code count, and a guessed code must leave a trace.
+async fn reject_totp_code(mut tx: Transaction<'_, Postgres>, email: &str) -> Error {
+    let committed = async {
+        audit_log(
+            &mut *tx,
+            &login_audit_author(email),
+            "users.login_failure",
+            ActionKind::Create,
+            "global",
+            None,
+            Some([("reason", "invalid_totp_code")].into()),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(e) = committed {
+        return e;
+    }
+    windmill_common::login_rate_limit::record_login_failure(email);
+    Error::BadRequest(crate::totp::TOTP_INVALID.to_string())
+}
+
+async fn start_password_session(
+    mut tx: Transaction<'_, Postgres>,
+    account: &PasswordAccount,
+    cookies: Cookies,
+) -> Result<String> {
+    let token = create_session_token(
+        &account.email,
+        account.super_admin,
+        None,
+        false,
+        &mut tx,
+        cookies,
+    )
+    .await?;
+    let audit_author = AuditAuthor {
+        token_prefix: Some(safe_token_prefix(&token)),
+        ..login_audit_author(&account.email)
+    };
+    audit_log(
+        &mut *tx,
+        &audit_author,
+        "users.login",
+        ActionKind::Create,
+        "global",
+        Some(&truncate_token(&token)),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
 #[allow(unreachable_code, unused_variables)]
 async fn login(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
@@ -2936,112 +3110,95 @@ async fn login(
     }
 
     let email = email.to_lowercase();
+    let (mut tx, account) =
+        verify_password_login(&db, client_ip, &argon2, &email, &password).await?;
 
-    if windmill_common::global_settings::DISABLE_PASSWORD_LOGIN
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    // Asked only once the password matched, so whether an account has a second factor is not
+    // disclosed to someone who does not know its password.
+    if account.totp_enabled {
+        let Some(code) = totp_code.filter(|c| !c.trim().is_empty()) else {
+            return Err(Error::BadRequest(crate::totp::TOTP_REQUIRED.to_string()));
+        };
+        if !crate::totp::check_login_code(&mut tx, &db, &account.email, &code).await? {
+            return Err(reject_totp_code(tx, &account.email).await);
+        }
+    } else if crate::totp::required() {
         return Err(Error::BadRequest(
-            "Password login is disabled on this instance".to_string(),
+            crate::totp::TOTP_SETUP_REQUIRED.to_string(),
         ));
     }
+    start_password_session(tx, &account, cookies).await
+}
 
-    windmill_common::login_rate_limit::check_and_increment_login_attempt(client_ip, &email)?;
-
-    let mut tx = db.begin().await?;
-    let audit_author = AuditAuthor {
-        email: email.clone(),
-        username: email.clone(),
-        username_override: None,
-        token_prefix: None,
-    };
-    let email_w_h: Option<(String, String, bool, Option<String>)> = sqlx::query_as(
-        "SELECT email, password_hash, super_admin, totp_secret FROM password WHERE email = $1 \
-         AND login_type = 'password' AND disabled = false",
-    )
-    .bind(&email)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    if let Some((email, hash, super_admin, totp_secret)) = email_w_h {
-        if argon2
-            .verify_password(password.as_bytes(), hash.as_str())
-            .is_err()
-        {
-            audit_log(
-                &mut *tx,
-                &audit_author,
-                "users.login_failure",
-                ActionKind::Create,
-                "global",
-                None,
-                None,
-            )
-            .await?;
-            windmill_common::login_rate_limit::record_login_failure(&email);
-            Err(Error::BadRequest("Invalid login".to_string()))
-        } else {
-            // Asked only once the password matched, so whether an account has a second
-            // factor is not disclosed to someone who does not know its password.
-            if totp_secret.is_some() {
-                let Some(code) = totp_code.filter(|c| !c.trim().is_empty()) else {
-                    return Err(Error::BadRequest(crate::totp::TOTP_REQUIRED.to_string()));
-                };
-                if !crate::totp::check_login_code(&mut tx, &db, &email, &code).await? {
-                    // Committed, unlike a wrong password: it holds the wrong-code count, and a
-                    // guessed code must leave a trace.
-                    audit_log(
-                        &mut *tx,
-                        &audit_author,
-                        "users.login_failure",
-                        ActionKind::Create,
-                        "global",
-                        None,
-                        Some([("reason", "invalid_totp_code")].into()),
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    windmill_common::login_rate_limit::record_login_failure(&email);
-                    return Err(Error::BadRequest(crate::totp::TOTP_INVALID.to_string()));
-                }
-            }
-            let token =
-                create_session_token(&email, super_admin, None, false, &mut tx, cookies).await?;
-
-            let audit_author = AuditAuthor {
-                email: email.clone(),
-                username: email.clone(),
-                username_override: None,
-                token_prefix: Some(safe_token_prefix(&token)),
-            };
-
-            audit_log(
-                &mut *tx,
-                &audit_author,
-                "users.login",
-                ActionKind::Create,
-                "global",
-                Some(&truncate_token(&token)),
-                None,
-            )
-            .await?;
-
-            tx.commit().await?;
-            Ok(token)
-        }
-    } else {
-        audit_log(
-            &mut *tx,
-            &audit_author,
-            "users.login_failure",
-            ActionKind::Create,
-            "global",
-            None,
-            None,
-        )
-        .await?;
-        windmill_common::login_rate_limit::record_login_failure(&email);
-        Err(Error::BadRequest("Invalid login".to_string()))
+/// The account a login-time enrollment is for: one without a second factor, on an instance
+/// that requires it. Anyone else enrolls from their settings, inside a session.
+async fn verify_login_enrollment<'c>(
+    db: &DB,
+    client_ip: Option<std::net::IpAddr>,
+    argon2: &Argon2<'_>,
+    email: &str,
+    password: &str,
+) -> Result<(Transaction<'c, Postgres>, PasswordAccount)> {
+    let (tx, account) = verify_password_login(db, client_ip, argon2, email, password).await?;
+    if account.totp_enabled || !crate::totp::required() {
+        return Err(Error::BadRequest(
+            "Two-factor setup at login is only for accounts that must enroll".to_string(),
+        ));
     }
+    Ok((tx, account))
+}
+
+#[derive(Deserialize)]
+struct LoginTotpSetup {
+    email: String,
+    password: String,
+}
+
+async fn login_totp_setup(
+    AttributedClientIp(client_ip): AttributedClientIp,
+    Extension(db): Extension<DB>,
+    Extension(argon2): Extension<Arc<Argon2<'_>>>,
+    Json(LoginTotpSetup { email, password }): Json<LoginTotpSetup>,
+) -> JsonResult<crate::totp::TotpSetup> {
+    let email = email.to_lowercase();
+    let (tx, account) = verify_login_enrollment(&db, client_ip, &argon2, &email, &password).await?;
+    drop(tx);
+    Ok(Json(crate::totp::begin_setup(&db, &account.email).await?))
+}
+
+#[derive(Deserialize)]
+struct LoginTotpEnable {
+    email: String,
+    password: String,
+    code: String,
+}
+
+#[derive(Serialize)]
+struct LoginRecoveryCodes {
+    recovery_codes: Vec<String>,
+}
+
+/// Turns the second factor on and starts the session in one step, so the account is never
+/// left logged in without it.
+async fn login_totp_enable(
+    AttributedClientIp(client_ip): AttributedClientIp,
+    cookies: Cookies,
+    Extension(db): Extension<DB>,
+    Extension(argon2): Extension<Arc<Argon2<'_>>>,
+    Json(LoginTotpEnable { email, password, code }): Json<LoginTotpEnable>,
+) -> JsonResult<LoginRecoveryCodes> {
+    let email = email.to_lowercase();
+    let (mut tx, account) =
+        verify_login_enrollment(&db, client_ip, &argon2, &email, &password).await?;
+    let author = login_audit_author(&account.email);
+    let Some(recovery_codes) =
+        crate::totp::finish_setup(&mut tx, &db, &account.email, &code, &author).await?
+    else {
+        return Err(reject_totp_code(tx, &account.email).await);
+    };
+    start_password_session(tx, &account, cookies).await?;
+    crate::totp::notify(&account.email, crate::totp::TotpChange::Enabled);
+    Ok(Json(LoginRecoveryCodes { recovery_codes }))
 }
 
 #[derive(Deserialize)]
@@ -3126,13 +3283,21 @@ async fn refresh_token(
 
     let mut tx = db.begin().await?;
 
-    let super_admin = sqlx::query_scalar!(
-        "SELECT super_admin FROM password WHERE email = $1 AND disabled = false",
+    let account = sqlx::query!(
+        "SELECT super_admin, login_type = 'password' AND totp_secret IS NULL AS \"lacks_totp!\"
+         FROM password WHERE email = $1 AND disabled = false",
         &authed.email
     )
     .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(false);
+    .await?;
+    // A session from before the instance required a second factor is not renewed, so it ends
+    // within one session lifetime and the next login goes through the setup.
+    if crate::totp::required() && account.as_ref().is_some_and(|a| a.lacks_totp) {
+        return Err(Error::BadRequest(
+            crate::totp::TOTP_SETUP_REQUIRED.to_string(),
+        ));
+    }
+    let super_admin = account.is_some_and(|a| a.super_admin);
 
     let new_token = create_session_token(
         &authed.email,
@@ -3655,6 +3820,21 @@ mod same_origin_rd_tests {
         assert!(!accepts("/x\r\nSet-Cookie: a=b"));
         assert!(!accepts("user/workspaces"));
     }
+
+    #[tokio::test]
+    async fn logout_redirect_takes_same_origin_paths_and_web_urls_only() {
+        use super::is_valid_logout_redirect as ok;
+        assert!(ok("/user/login").await);
+        assert!(ok("https://app.windmill.dev/user/login").await);
+        assert!(!ok("/\\evil.example/").await);
+        assert!(!ok("/\t/evil.example/").await);
+        assert!(!ok("//evil.example/").await);
+        assert!(!ok("https://evil.example/").await);
+        assert!(!ok("javascript://windmill.dev/%0aalert(1)").await);
+        assert!(!ok("JAVASCRIPT://app.windmill.dev/%0aalert(1)").await);
+        assert!(!ok("data://windmill.dev/x").await);
+        assert!(!ok("https://app.windmill.dev/\r\nSet-Cookie: a=b").await);
+    }
 }
 
 /// Both provisioning writes reference `password(email)`; a typo'd address from the
@@ -4015,7 +4195,7 @@ struct LoginLinkQuery {
 }
 
 async fn consume_login_link(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Path(token): Path<String>,

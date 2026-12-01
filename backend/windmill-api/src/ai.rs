@@ -439,6 +439,11 @@ async fn resolve_provider_credentials(
             } else {
                 resource.platform
             };
+            let mut custom_headers = HashMap::with_capacity(resource.headers.len());
+            for (name, value) in resource.headers {
+                let value = resolve_var(value, db, w_id, user_db.as_ref(), authed).await?;
+                custom_headers.insert(name, value);
+            }
 
             Ok(ProviderCredentials {
                 provider: provider.clone(),
@@ -455,7 +460,7 @@ async fn resolve_provider_credentials(
                 anthropic_federation: None,
                 vertex_workload_identity,
                 platform,
-                custom_headers: resource.headers,
+                custom_headers,
             })
         }
         AIResource::AnthropicFederated(resource) => {
@@ -934,7 +939,8 @@ impl ModelPolicy {
                 .iter()
                 .any(|p| path.ends_with(p));
         if !generates {
-            if ["count_tokens", "input_tokens", "embeddings"]
+            // Decisions answer with short typed values and have no output-token field.
+            if ["count_tokens", "input_tokens", "embeddings", "decisions"]
                 .iter()
                 .any(|p| path.ends_with(p))
             {
@@ -2748,6 +2754,13 @@ mod tests {
                     "chat/completions",
                     &raw
                 )
+                .unwrap(),
+            raw
+        );
+        let raw = Bytes::from_static(br#"{"model":"gpt-4o","input":"x","questions":[]}"#);
+        assert_eq!(
+            policy
+                .limit_body("gpt-4o", &AIProvider::OpenAI, &Standard, "decisions", &raw)
                 .unwrap(),
             raw
         );

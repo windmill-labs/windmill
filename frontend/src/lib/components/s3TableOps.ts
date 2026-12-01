@@ -5,9 +5,9 @@ import type { IDbTableOps } from './dbOps'
 
 /** Files the server can page through as a table, without reading them whole. */
 export function serverTableFormat(fileKey: string): 'parquet' | 'csv' | undefined {
-	const key = fileKey.toLowerCase()
-	if (key.endsWith('.parquet')) return 'parquet'
-	if (/\.(csv|tsv|jsonl|ndjson)$/.test(key)) return 'csv'
+	// The parquet reader requires the lower-case extension; the CSV reader takes any case.
+	if (fileKey.endsWith('.parquet')) return 'parquet'
+	if (/\.(csv|tsv|jsonl|ndjson)$/i.test(fileKey)) return 'csv'
 	return undefined
 }
 

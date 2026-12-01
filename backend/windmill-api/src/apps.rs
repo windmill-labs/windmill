@@ -1703,6 +1703,7 @@ pub async fn build_embed_token_response(
     sdk_consent: bool,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
+    let sandbox = policy.sandbox || !viewer_is_workspace_member(db, w_id, opt_authed).await?;
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
     // visitor has no identity to mint against.
@@ -1742,7 +1743,7 @@ pub async fn build_embed_token_response(
             }
             _ => (None, None),
         }
-    } else if policy.sandbox {
+    } else if sandbox {
         let resp = mint_app_embed_token(db, w_id, app_path, opt_authed, job_id).await?;
         (resp.token, resp.expiration)
     } else {
@@ -1756,12 +1757,37 @@ pub async fn build_embed_token_response(
         token,
         expiration,
         raw_app,
-        sandbox: policy.sandbox,
+        sandbox,
         app_path: Some(app_path.to_string()),
         workspace_id: Some(w_id.to_string()),
         sdk_scopes,
         viewer_email,
     })
+}
+
+/// Whether the viewer belongs to the app's workspace, the only audience for whom an
+/// author's `sandbox: false` holds. Anyone else (anonymous, a guest, a superadmin of
+/// another workspace) holds a session the author has no business running code with,
+/// so the app renders isolated for them whatever its policy says.
+async fn viewer_is_workspace_member(
+    db: &DB,
+    w_id: &str,
+    opt_authed: Option<&ApiAuthed>,
+) -> Result<bool> {
+    let Some(authed) = opt_authed else {
+        return Ok(false);
+    };
+    if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
+        return Ok(false);
+    }
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled)",
+    )
+    .bind(w_id)
+    .bind(&authed.email)
+    .fetch_one(db)
+    .await?;
+    Ok(member)
 }
 
 #[derive(Deserialize)]
@@ -1825,9 +1851,9 @@ pub struct EmbedTokenResponse {
     /// and the embed token entirely — it loads the app with the page credential.
     #[serde(default)]
     pub raw_app: bool,
-    /// WIN-2006: publisher opted this app into sandbox isolation. When false the
-    /// viewer runs the app same-origin with its full session (the default,
-    /// pre-isolation behavior).
+    /// Whether the viewer must render the app isolated: the publisher opted in, or
+    /// the viewer is not a member of the app's workspace. When false the viewer runs
+    /// the app same-origin with its full session.
     #[serde(default)]
     pub sandbox: bool,
     /// WIN-2006: the resolved app path. The embedder uses it (together with
@@ -4796,8 +4822,9 @@ async fn execute_component(
 
             // The policy key covers only an inline script's own code, not the lock and modules
             // its `app_script` row runs with, so it cannot tell the deployed row from an older
-            // one (or from id-less code, which runs with neither). Once the deployed version has
-            // its lite value, a deployed row's code runs only through that row, and id-less code
+            // one (or from id-less code, which runs with neither). A row runs only if the deployed
+            // version names it, in its lite value or, until that exists, its full value. Once the
+            // lite value exists, a deployed row's code runs only through that row, and id-less code
             // only as the database studio's runtime-built queries, which have no row. Those are
             // limited to the languages it emits: the pin covers content, not language, and the
             // policy also pins frontend scripts, which must never run as e.g. bash.
@@ -4822,11 +4849,13 @@ async fn execute_component(
                             WHERE s.app = a.id AND s.code_sha256 = $4::text
                                 AND jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',
                                     jsonb_build_object('id', s.id)))
-                        ELSE coalesce(jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',
+                        ELSE coalesce(jsonb_path_exists(coalesce(l.value, v.value::jsonb),
+                            '$.**.inlineScript.id ? (@ == $id)',
                             jsonb_build_object('id', $3::bigint)), false)
                         END as \"may_run!\"
                     FROM app a
                     LEFT JOIN app_version_lite l ON l.id = a.versions[array_upper(a.versions, 1)]
+                    LEFT JOIN app_version v ON v.id = a.versions[array_upper(a.versions, 1)]
                     WHERE a.path = $1 AND a.workspace_id = $2",
                     path,
                     &w_id,
@@ -4836,10 +4865,21 @@ async fn execute_component(
                 .fetch_optional(&db)
                 .await?;
                 let may_run = payload.id.is_some() || id_less_sql;
-                if deployed.is_some_and(|d| d.has_lite && !(may_run && d.may_run)) {
-                    return Err(Error::NotAuthorized(format!(
-                        "This runnable is not part of the deployed version of app {path}, reload the app"
-                    )));
+                let refused = deployed.is_some_and(|d| {
+                    if d.has_lite {
+                        !(may_run && d.may_run)
+                    } else {
+                        payload.id.is_some() && !d.may_run
+                    }
+                });
+                if refused {
+                    return Err(Error::Generic(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "This runnable is not part of the deployed version of app {path} \
+                             (the app was redeployed since this page loaded). Reload the app."
+                        ),
+                    ));
                 }
             }
 
@@ -6118,20 +6158,27 @@ async fn check_if_allowed_to_access_s3_file_from_app(
         keys.iter()
             .any(|key| key.s3_path == file_query.s3 && key.storage == file_query.storage)
     }) || {
+        // The result is the S3 object itself or a list of them. The storage is matched with
+        // the key: the read goes to the requested storage as the author.
         sqlx::query_scalar!(
             r#"SELECT EXISTS (
                 SELECT 1 FROM v2_job_completed c JOIN v2_job j USING (id)
                 WHERE j.workspace_id = $2
                     AND c.started_at > now() - interval '3 hours'
-                    AND c.result @> ('{"s3":"' || $1 ||  '"}')::jsonb
                     AND j.trigger_kind = 'app'
                     AND j.trigger = $3
                     AND j.created_by = $4
+                    AND EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(CASE jsonb_typeof(c.result)
+                            WHEN 'array' THEN c.result ELSE jsonb_build_array(c.result) END) o
+                        WHERE o->>'s3' = $1 AND o->>'storage' IS NOT DISTINCT FROM $5
+                    )
             )"#,
             file_query.s3,
             w_id,
             path,
             creator,
+            file_query.storage,
         )
         .fetch_one(db)
         .await?
@@ -6846,12 +6893,11 @@ async fn build_args(
             untrusted.insert(k, v);
         }
     }
-    safe_args.extend(
-        omit_untrusted_interpolation(
-            untrusted,
-            "The following resource has been omitted for security reasons, to allow it, toggle: 'Allow resources from users' on that field input: ",
-        ),
-    );
+    safe_args.extend(omit_untrusted_interpolation(
+        untrusted,
+        "The following resource reference was not resolved; to allow it, toggle 'Allow resources \
+             from users' on that field input: ",
+    ));
     for k in sensitive_inputs {
         let Some(v) = safe_args.get(k) else { continue };
         let raw = v.get();
