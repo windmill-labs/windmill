@@ -456,11 +456,11 @@
 				</div>
 			{/if}
 
-			<div class="mb-6" class:hidden={accessIsSet && access === 'full'}>
+			<div class="mb-6 flex flex-col items-start" class:hidden={accessIsSet && access === 'full'}>
 				<Button
 					variant="subtle"
 					unifiedSize="sm"
-					btnClasses="mb-2"
+					btnClasses="mb-2 w-fit"
 					startIcon={{ icon: limitCollapsed ? ChevronRight : ChevronDown }}
 					aria-expanded={!limitCollapsed}
 					onClick={() => (limitCollapsed = !limitCollapsed)}
