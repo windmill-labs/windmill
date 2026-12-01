@@ -1046,7 +1046,8 @@ async fn test_exists_routes_enforce_path_scopes(db: Pool<Postgres>) -> anyhow::R
     sqlx::query(
         "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
          (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN', 'test@windmill.dev', 'scoped', true,
-          ARRAY['folders:read:f/allowed', 'scripts:read:f/allowed/*', 'flows:read:f/allowed/*', 'apps:read:f/allowed/*', 'schedules:read:f/allowed/*'])",
+          ARRAY['folders:read:f/allowed', 'scripts:read:f/allowed/*', 'flows:read:f/allowed/*', 'apps:read:f/allowed/*', 'schedules:read:f/allowed/*',
+                'variables:read:f/allowed/*', 'resources:read:f/allowed/*'])",
     )
     .execute(&db)
     .await?;
@@ -1057,6 +1058,8 @@ async fn test_exists_routes_enforce_path_scopes(db: Pool<Postgres>) -> anyhow::R
         ("flows/exists", "f/allowed/x", "f/private/x"),
         ("apps/exists", "f/allowed/x", "f/private/x"),
         ("schedules/exists", "f/allowed/x", "f/private/x"),
+        ("variables/exists", "f/allowed/x", "f/private/x"),
+        ("resources/exists", "f/allowed/x", "f/private/x"),
     ] {
         for (path, expected) in [(inside, 200), (outside, 403)] {
             let resp = client()
