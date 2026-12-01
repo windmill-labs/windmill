@@ -46,6 +46,24 @@ pub struct FlowStatus {
     /// the worker then walks the ancestors as usual.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_inherited_flow_env: bool,
+    /// On a root flow: the steps, at any depth, that failed and that the flow went past
+    /// because of `continue_on_error`. Capped at `MAX_CONTINUED_ON_ERROR` entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continued_on_error: Vec<ContinuedOnError>,
+    /// In a flow test run: deployed subflow path -> the flow value with the test's overrides
+    /// applied, run as a preview in place of the deployed subflow. Only the flow test route
+    /// writes it, and the worker passes it on only to flows that are part of the same test run:
+    /// a deployed subflow left as is, which may run as someone else, never gets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_subflows: Option<HashMap<String, serde_json::Value>>,
+}
+
+pub const MAX_CONTINUED_ON_ERROR: i32 = 100;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ContinuedOnError {
+    pub id: String,
+    pub job: Uuid,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -79,6 +97,14 @@ pub struct RestartedFrom {
     /// `restarted_from` becomes `*nested`, propagating any further levels of nesting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nested: Option<Box<RestartedFrom>>,
+    /// For a parallel ForLoop / BranchAll at `step_id`: keep the iterations (branches) that
+    /// succeeded and rerun only the others, each in its original slot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failed_only: bool,
+    /// With `failed_only`: resume each failed iteration at the step where it failed, keeping
+    /// the steps before it, rather than rerunning it from its first step.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub from_failed_step: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -88,6 +114,9 @@ pub struct Iterator {
     pub itered: Option<Vec<Box<serde_json::value::RawValue>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub itered_len: Option<usize>,
+    /// The loop's `failure_threshold`, evaluated once when the loop starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -110,6 +139,13 @@ pub enum BranchChosen {
 pub struct Approval {
     pub resume_id: u16,
     pub approver: String,
+    /// Kept on the step because the resume rows that also record it are deleted with the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// False for a rejection the flow continued past (`continue_on_disapprove_timeout`): the
+    /// step succeeds and lists who rejected it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -184,12 +220,14 @@ struct UntaggedFlowStatusModule {
     type_: String,
     id: Option<String>,
     count: Option<u16>,
+    home: Option<HomeListing>,
     progress: Option<u8>,
     job: Option<Uuid>,
     iterator: Option<Iterator>,
     flow_jobs: Option<Vec<Uuid>>,
     flow_jobs_success: Option<Vec<Option<bool>>>,
     flow_jobs_duration: Option<FlowJobsDuration>,
+    flow_jobs_labels: Option<Vec<Option<String>>>,
     branch_chosen: Option<BranchChosen>,
     branchall: Option<BranchAllStatus>,
     parallel: Option<bool>,
@@ -240,6 +278,12 @@ pub enum AgentAction {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HomeListing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_summary: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ApprovalCall {
     pub function_name: String,
     pub arguments: serde_json::Value,
@@ -255,6 +299,10 @@ pub enum FlowStatusModule {
         id: String,
         count: u16,
         job: Uuid,
+        /// Set while waiting on an approval step with `show_on_home`, so the Home list of
+        /// approvals reads it here rather than in each run's flow definition.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        home: Option<HomeListing>,
     },
     WaitingForExecutor {
         id: String,
@@ -273,6 +321,8 @@ pub enum FlowStatusModule {
         flow_jobs_success: Option<Vec<Option<bool>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         flow_jobs_duration: Option<FlowJobsDuration>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        flow_jobs_labels: Option<Vec<Option<String>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         branch_chosen: Option<BranchChosen>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,6 +346,8 @@ pub enum FlowStatusModule {
         #[serde(skip_serializing_if = "Option::is_none")]
         flow_jobs_duration: Option<FlowJobsDuration>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        flow_jobs_labels: Option<Vec<Option<String>>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         branch_chosen: Option<BranchChosen>,
         #[serde(default)]
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -317,6 +369,8 @@ pub enum FlowStatusModule {
         flow_jobs_success: Option<Vec<Option<bool>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         flow_jobs_duration: Option<FlowJobsDuration>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        flow_jobs_labels: Option<Vec<Option<String>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         branch_chosen: Option<BranchChosen>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -352,6 +406,7 @@ impl<'de> Deserialize<'de> for FlowStatusModule {
                 job: untagged
                     .job
                     .ok_or_else(|| serde::de::Error::missing_field("job"))?,
+                home: untagged.home,
             }),
             "WaitingForExecutor" => Ok(FlowStatusModule::WaitingForExecutor {
                 id: untagged
@@ -372,6 +427,7 @@ impl<'de> Deserialize<'de> for FlowStatusModule {
                 flow_jobs: untagged.flow_jobs,
                 flow_jobs_success: untagged.flow_jobs_success,
                 flow_jobs_duration: untagged.flow_jobs_duration,
+                flow_jobs_labels: untagged.flow_jobs_labels,
                 branch_chosen: untagged.branch_chosen,
                 branchall: untagged.branchall,
                 parallel: untagged.parallel.unwrap_or(false),
@@ -390,6 +446,7 @@ impl<'de> Deserialize<'de> for FlowStatusModule {
                 flow_jobs: untagged.flow_jobs,
                 flow_jobs_success: untagged.flow_jobs_success,
                 flow_jobs_duration: untagged.flow_jobs_duration,
+                flow_jobs_labels: untagged.flow_jobs_labels,
                 branch_chosen: untagged.branch_chosen,
                 approvers: untagged.approvers.unwrap_or_default(),
                 failed_retries: untagged.failed_retries.unwrap_or_default(),
@@ -407,6 +464,7 @@ impl<'de> Deserialize<'de> for FlowStatusModule {
                 flow_jobs: untagged.flow_jobs,
                 flow_jobs_success: untagged.flow_jobs_success,
                 flow_jobs_duration: untagged.flow_jobs_duration,
+                flow_jobs_labels: untagged.flow_jobs_labels,
                 branch_chosen: untagged.branch_chosen,
                 failed_retries: untagged.failed_retries.unwrap_or_default(),
                 agent_actions: untagged.agent_actions,
@@ -483,6 +541,15 @@ impl FlowStatusModule {
             FlowStatusModule::InProgress { flow_jobs_success, .. } => flow_jobs_success.clone(),
             FlowStatusModule::Success { flow_jobs_success, .. } => flow_jobs_success.clone(),
             FlowStatusModule::Failure { flow_jobs_success, .. } => flow_jobs_success.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn flow_jobs_labels(&self) -> Option<Vec<Option<String>>> {
+        match self {
+            FlowStatusModule::InProgress { flow_jobs_labels, .. } => flow_jobs_labels.clone(),
+            FlowStatusModule::Success { flow_jobs_labels, .. } => flow_jobs_labels.clone(),
+            FlowStatusModule::Failure { flow_jobs_labels, .. } => flow_jobs_labels.clone(),
             _ => None,
         }
     }
@@ -614,6 +681,8 @@ impl FlowStatus {
             chat_input_enabled: f.chat_input_enabled,
             memory_id: None,
             no_inherited_flow_env: false,
+            continued_on_error: vec![],
+            test_subflows: None,
         }
     }
 

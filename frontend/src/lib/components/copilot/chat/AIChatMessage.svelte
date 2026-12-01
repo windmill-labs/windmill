@@ -13,6 +13,7 @@
 	import { messageDraft, segments } from './chatDraft'
 	import { lineCountLabel } from './pasteTokens'
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
+	import { imageContentKey } from './files/imageFiles'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -178,6 +179,13 @@
 									src={image.dataUrl}
 									alt={image.name ?? 'attached image'}
 									class="max-h-40 max-w-[min(20rem,100%)] rounded-lg border border-border-light"
+									onOpen={chatHost.openImage
+										? () =>
+												chatHost.openImage?.(
+													{ kind: 'message', hash: imageContentKey(image.dataUrl) },
+													image.name ?? 'Image'
+												)
+										: undefined}
 								/>
 							{/each}
 						</div>
@@ -187,6 +195,7 @@
 					     files to go out). -->
 					{#if message.content.trim() !== ''}
 						<div
+							data-user-bubble={messageIndex}
 							class="text-xs px-3 py-2 w-fit max-w-[min(32rem,100%)] bg-surface-accent-selected text-accent rounded-lg relative group break-words"
 						>
 							{#each segments(messageDraft(message)) as seg}{#if seg.type === 'text'}<span

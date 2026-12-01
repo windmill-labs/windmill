@@ -541,10 +541,41 @@ pub struct ConstantDelay {
 #[serde(default)]
 pub struct ExponentialDelay {
     pub attempts: u32,
+    #[serde(deserialize_with = "deserialize_multiplier")]
     pub multiplier: u16,
     pub seconds: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub random_factor: Option<i8>,
+}
+
+/// Accepts exactly the integers `u16` does: older workers parse the stored retry as `u16`, so
+/// even `1.0` must stay refused. Only the error is reworded.
+fn deserialize_multiplier<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    struct Multiplier;
+    impl<'de> serde::de::Visitor<'de> for Multiplier {
+        type Value = u16;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a whole number from 0 to 65535")
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u16, E> {
+            u16::try_from(v).map_err(|_| E::custom(multiplier_error(v)))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u16, E> {
+            u16::try_from(v).map_err(|_| E::custom(multiplier_error(v)))
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<u16, E> {
+            Err(E::custom(multiplier_error(v)))
+        }
+    }
+    deserializer.deserialize_any(Multiplier)
+}
+
+fn multiplier_error(got: impl std::fmt::Display) -> String {
+    format!(
+        "exponential retry multiplier must be a whole number from 0 to 65535, got {got}. \
+         The delay before retry n is multiplier * seconds^n: the multiplier scales every delay, \
+         seconds sets how fast they grow"
+    )
 }
 
 impl Default for ExponentialDelay {
@@ -573,6 +604,10 @@ pub struct Suspend {
     pub continue_on_disapprove_timeout: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin: Option<ApprovalSkin>,
+    /// Lists the waiting step on its approvers' Home. Off unless set: an approval announced
+    /// elsewhere (a resume link sent to a chat) would otherwise sit there unanswered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_on_home: Option<bool>,
 }
 
 /// How an approval request is presented, on the approval page and in Slack/Teams messages.
@@ -1099,6 +1134,8 @@ pub enum FlowModuleValue {
         input_transforms: HashMap<String, InputTransform>,
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        tag_override: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         pass_flow_input_directly: Option<bool>,
     },
     ForloopFlow {
@@ -1113,6 +1150,13 @@ pub enum FlowModuleValue {
         parallelism: Option<InputTransform>,
         #[serde(skip_serializing_if = "Option::is_none")]
         squash: Option<bool>,
+        /// Evaluated once per iteration, with `flow_input.iter` set, into the text the run
+        /// viewers show for that iteration. Never fails the iteration.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iteration_label: Option<InputTransform>,
+        /// With `skip_failures`, the loop fails as soon as this many iterations have failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<InputTransform>,
     },
     WhileloopFlow {
         modules: Vec<FlowModule>,
@@ -1126,6 +1170,9 @@ pub enum FlowModuleValue {
         max_iterations: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         max_duration_secs: Option<u32>,
+        /// With `skip_failures`, the loop fails as soon as this many iterations have failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<InputTransform>,
     },
     BranchOne {
         branches: Vec<Branch>,
@@ -1239,6 +1286,9 @@ struct UntaggedFlowModuleValue {
     tool_inputs: Option<HashMap<String, HashMap<String, InputTransform>>>,
     pass_flow_input_directly: Option<bool>,
     squash: Option<bool>,
+    iteration_label: Option<InputTransform>,
+    #[serde(default, deserialize_with = "raw_value_to_input_transform::<_, u32>")]
+    failure_threshold: Option<InputTransform>,
     max_iterations: Option<u32>,
     max_duration_secs: Option<u32>,
     #[serde(flatten)]
@@ -1268,6 +1318,7 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 path: untagged
                     .path
                     .ok_or_else(|| serde::de::Error::missing_field("path"))?,
+                tag_override: untagged.tag_override,
                 pass_flow_input_directly: untagged.pass_flow_input_directly,
             }),
             "forloopflow" => Ok(FlowModuleValue::ForloopFlow {
@@ -1282,6 +1333,8 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 parallel: untagged.parallel.unwrap_or(false),
                 parallelism: untagged.parallelism,
                 squash: untagged.squash,
+                iteration_label: untagged.iteration_label,
+                failure_threshold: untagged.failure_threshold,
             }),
             "whileloopflow" => Ok(FlowModuleValue::WhileloopFlow {
                 modules: untagged
@@ -1292,6 +1345,7 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 squash: untagged.squash,
                 max_iterations: untagged.max_iterations,
                 max_duration_secs: untagged.max_duration_secs,
+                failure_threshold: untagged.failure_threshold,
             }),
             "branchone" => Ok(FlowModuleValue::BranchOne {
                 branches: untagged
@@ -1746,6 +1800,29 @@ mod tests {
         });
         let retry: Retry = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(serde_json::to_value(&retry).unwrap(), input);
+    }
+
+    #[test]
+    fn exponential_retry_multiplier_error_is_clear() {
+        for multiplier in [json!(0.4), json!(1.0), json!(70000), json!(-1)] {
+            let input =
+                json!({ "exponential": { "attempts": 3, "multiplier": multiplier, "seconds": 2 } });
+            let err = serde_json::from_value::<Retry>(input)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("retry multiplier must be a whole number"),
+                "{err}"
+            );
+        }
+        let input = json!({ "exponential": { "attempts": 3, "multiplier": 65535, "seconds": 2 } });
+        assert_eq!(
+            serde_json::from_value::<Retry>(input)
+                .unwrap()
+                .exponential
+                .multiplier,
+            65535
+        );
     }
 
     #[test]

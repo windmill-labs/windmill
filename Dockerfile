@@ -83,6 +83,8 @@ COPY /backend/windmill-api/build_openapi.sh /backend/windmill-api/build_openapi.
 COPY /system_prompts/auto-generated /system_prompts/auto-generated
 # The flow chat imports the chat SDK's source (svelte.config.js alias `windmill-chat`).
 COPY /chat-sdk/src /chat-sdk/src
+# Shared with the CLI (svelte.config.js alias `windmill-utils-internal`).
+COPY /cli/windmill-utils-internal/src /cli/windmill-utils-internal/src
 
 RUN cd /backend/windmill-api && . ./build_openapi.sh
 COPY /backend/parsers/windmill-parser-wasm/pkg/ /backend/parsers/windmill-parser-wasm/pkg/
@@ -335,7 +337,7 @@ COPY --from=builder /windmill/target/release/windmill ${APP}/windmill
 # DuckDB jobs run in this binary, which the worker looks for next to its own.
 COPY --from=windmill_duckdb_ffi_internal_builder /windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner ${APP}/windmill_duckdb_runner
 
-COPY --from=oven/bun:1.4.4 /usr/local/bin/bun /usr/bin/bun
+COPY --from=oven/bun:1.4.5 /usr/local/bin/bun /usr/bin/bun
 
 # Install windmill CLI
 RUN bun install -g windmill-cli \

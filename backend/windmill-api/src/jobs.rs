@@ -50,7 +50,7 @@ use windmill_common::runnable_settings::{
 use windmill_common::runtime_assets::{register_runtime_asset, InsertRuntimeAssetParams};
 use windmill_common::scripts::{ScriptModule, ScriptRunnableSettingsInline};
 use windmill_common::triggers::TriggerMetadata;
-use windmill_common::utils::{RunnableKind, WarnAfterExt};
+use windmill_common::utils::{PlainValue, RunnableKind, WarnAfterExt};
 use windmill_common::worker::{Connection, CLOUD_HOSTED, WINDMILL_DIR};
 use windmill_common::workspace_dependencies::{
     RawWorkspaceDependencies, MIN_VERSION_WORKSPACE_DEPENDENCIES,
@@ -291,6 +291,10 @@ pub fn workspaced_service() -> Router {
         )
         .route("/add_batch_jobs/{n}", post(add_batch_jobs))
         .route("/run/preview_flow", post(run_preview_flow_job))
+        .route(
+            "/run/flow_test/{*path}",
+            post(crate::flow_test::run_flow_test),
+        )
         .route("/run/agent/{*path}", post(crate::agent_runs::run_agent))
         .route(
             "/run_wait_result/preview_flow",
@@ -302,6 +306,14 @@ pub fn workspaced_service() -> Router {
         .route(
             "/recent_runs",
             get(crate::jobs_recent_runs::list_recent_runs),
+        )
+        .route(
+            "/recent_runs/hide",
+            post(crate::jobs_recent_runs::hide_recent_run_items),
+        )
+        .route(
+            "/recent_runs/unhide",
+            post(crate::jobs_recent_runs::unhide_recent_run_items),
         )
         .route("/asset_dispatch_edges", get(list_asset_dispatch_edges))
         .route(
@@ -397,6 +409,15 @@ pub fn workspaced_service() -> Router {
             get(get_result_by_id).layer(cors.clone()),
         )
         .route(
+            "/flow/approval_step_detail/{job_id}/{step_id}",
+            get(get_approval_step_detail),
+        )
+        .route(
+            "/flow/nested_approvals/{job_id}",
+            get(list_nested_approvals),
+        )
+        .route("/approvals/waiting", get(list_waiting_approvals))
+        .route(
             "/job_view_token/{id}",
             get(get_job_view_token).layer(cors.clone()),
         )
@@ -458,6 +479,10 @@ pub fn workspace_unauthed_service() -> Router {
         .route("/get_flow_debug_info/{id}", get(get_flow_job_debug_info))
         .route("/completed/get/{id}", get(get_completed_job))
         .route("/completed/get_result/{id}", get(get_completed_job_result))
+        .route(
+            "/completed/get_result_shape/{id}",
+            get(get_completed_job_result_shape),
+        )
         .route(
             "/completed/get_result_maybe/{id}",
             get(get_completed_job_result_maybe),
@@ -769,32 +794,51 @@ async fn cancel_job_api(
 async fn cancel_persistent_script_api(
     OptAuthed(opt_authed): OptAuthed,
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, script_path)): Path<(String, StripPath)>,
     Json(CancelJob { reason }): Json<CancelJob>,
 ) -> error::Result<()> {
-    let audit_author: AuditAuthor = match opt_authed {
-        Some(authed) => {
-            let path = script_path.to_path();
-            if !windmill_api_auth::scopes::job_cancel_path_confinement(authed.scopes.as_deref())
-                .is_none_or(|c| windmill_api_auth::scopes::cancel_confinement_admits(&c, path))
-            {
-                return Err(Error::NotFound(format!("Script {path} not found")));
-            }
-            (&authed).into()
-        }
-        None => {
-            return Err(Error::BadRequest(format!(
-                "Cancelling persistent script require to be logged in and member of {w_id}"
-            )))
-        }
+    let Some(authed) = opt_authed else {
+        return Err(Error::BadRequest(format!(
+            "Cancelling persistent script require to be logged in and member of {w_id}"
+        )));
     };
+    let path = script_path.to_path();
+    if !windmill_api_auth::scopes::job_cancel_path_confinement(authed.scopes.as_deref())
+        .is_none_or(|c| windmill_api_auth::scopes::cancel_confinement_admits(&c, path))
+    {
+        return Err(Error::NotFound(format!("Script {path} not found")));
+    }
+    let audit_author: AuditAuthor = (&authed).into();
 
+    let mut first_batch = true;
     let cancelled_job_ids = windmill_queue::cancel_persistent_script_jobs(
         &audit_author.username,
         reason,
-        script_path.to_path(),
+        path,
         &w_id,
         &db,
+        // The cancel runs on the root pool, so each run it reaches must pass the per-job check
+        // `/queue/cancel/{id}` applies. A denial in the first batch refuses the request; one in
+        // the later batch is a run someone else started after the first committed, so it is left
+        // running rather than failing a request whose first cancels already landed.
+        |ids| {
+            let strict = std::mem::replace(&mut first_batch, false);
+            let (db, user_db, authed, w_id) = (&db, &user_db, &authed, w_id.as_str());
+            async move {
+                let mut admitted = Vec::with_capacity(ids.len());
+                for id in ids {
+                    match require_job_cancel_access(db, user_db, authed, w_id, &id).await {
+                        Ok(()) => admitted.push(id),
+                        // Ended (and restarted) since the batch was read: the next batch has it.
+                        Err(Error::NotFound(_)) => {}
+                        Err(e) if strict => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                Ok(admitted)
+            }
+        },
     )
     .await?;
 
@@ -2327,7 +2371,7 @@ fn job_read_access_cache_key(authed: &ApiAuthed, w_id: &str, job_id: &Uuid) -> [
 
 /// [`require_job_read_access`] for callers (job-update poll / SSE) that haven't
 /// already loaded `created_by` — fetches it (root DB, by id+workspace) first.
-async fn require_job_update_read_access(
+pub(crate) async fn require_job_update_read_access(
     db: &DB,
     user_db: &UserDB,
     authed: &ApiAuthed,
@@ -4994,6 +5038,8 @@ async fn list_jobs(
             &w_id,
             &ListQueueQuery { order_desc: Some(true), ..lq.into() },
             qj_fields_ref,
+            // Uncapped and read in the same statement as the completed half: the runs page
+            // drops a listed queued job that neither half returns (useJobsLoader's syncer).
             Pagination { per_page: None, page: None },
             true,
             get_scope_tags(&authed),
@@ -5131,7 +5177,7 @@ async fn validate_approval_token(
 
 #[derive(Deserialize)]
 struct ResumeSuspendedBody {
-    payload: Option<serde_json::Value>,
+    payload: Option<PlainValue>,
     approval_token: Option<String>,
     approved: Option<bool>,
 }
@@ -5143,7 +5189,7 @@ async fn resume_suspended(
     Json(body): Json<ResumeSuspendedBody>,
 ) -> error::Result<StatusCode> {
     let approved = body.approved.unwrap_or(true);
-    let value = body.payload.unwrap_or(serde_json::Value::Null);
+    let value = body.payload.map_or(serde_json::Value::Null, |v| v.0);
 
     // Determine if we have a valid authed user or token
     let has_token = if let Some(ref token) = body.approval_token {
@@ -5314,6 +5360,8 @@ struct ApprovalInfo {
     step_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flow_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_events: Option<u32>,
     approvers: Vec<Approval>,
     /// Share-read-link token for the flow, minted only for callers allowed to view this
     /// approval. Lets an authenticated workspace-member approver open the run details of
@@ -5407,6 +5455,10 @@ fn approval_conditions_from_settings(suspend: &Suspend) -> Option<ApprovalCondit
 struct ApprovalStepView {
     skin: ApprovalSkin,
     summary: Option<String>,
+    required_events: Option<u32>,
+    /// The approval step's job: approvals sent to it count for this step, with those sent to
+    /// the flow itself. Rows for the flow's earlier steps stay until the run finishes.
+    job: Option<Uuid>,
 }
 
 async fn get_approval_info(
@@ -5495,7 +5547,8 @@ async fn get_approval_info(
                 .and_then(|m| m.get("skin"))
                 .and_then(|v| serde_json::from_value::<ApprovalSkin>(v.clone()).ok())
                 .unwrap_or_default();
-            let step = Some(ApprovalStepView { skin, summary: None });
+            let step =
+                Some(ApprovalStepView { skin, summary: None, required_events: None, job: None });
             (form, description, default_args, enums, run_ac, None, step)
         } else {
             let fs = row
@@ -5575,6 +5628,10 @@ async fn get_approval_info(
                     .and_then(|module| module.suspend.as_ref())
                     .and_then(approval_conditions_from_settings)
             });
+            let step_job_id = fs
+                .as_ref()
+                .and_then(|s| approval_step.and_then(|step| s.modules.get(step)))
+                .and_then(|m| m.job());
             let step = approval_module.map(|module| ApprovalStepView {
                 skin: module
                     .suspend
@@ -5582,13 +5639,11 @@ async fn get_approval_info(
                     .and_then(|s| s.skin)
                     .unwrap_or_default(),
                 summary: module.summary.clone().filter(|s| !s.trim().is_empty()),
+                required_events: module.suspend.as_ref().and_then(|s| s.required_events),
+                job: step_job_id,
             });
 
             // Fetch description, default_args, and enums from the step's completed job result
-            let step_job_id = fs
-                .as_ref()
-                .and_then(|s| approval_step.and_then(|step| s.modules.get(step)))
-                .and_then(|m| m.job());
             let (desc, default_args, enums) = if let Some(sjid) = step_job_id {
                 let result: Option<serde_json::Value> = sqlx::query_scalar(
                     "SELECT result FROM v2_job_completed WHERE id = $1 AND workspace_id = $2",
@@ -5610,6 +5665,8 @@ async fn get_approval_info(
         };
 
     let skin = step.as_ref().map(|s| s.skin).unwrap_or_default();
+    let required_events = step.as_ref().and_then(|s| s.required_events);
+    let step_job = step.as_ref().and_then(|s| s.job);
     let step_summary = step.and_then(|s| s.summary);
 
     let user_auth_required = approval_conditions
@@ -5644,22 +5701,27 @@ async fn get_approval_info(
             skin,
             step_summary: None,
             flow_summary: None,
+            required_events: None,
             approvers: vec![],
             view_token: None,
         }));
     }
 
     // Get existing approvers
-    let approvers: Vec<Approval> = sqlx::query_as::<_, (i32, Option<String>)>(
-        "SELECT resume_id, approver FROM resume_job WHERE flow = $1",
+    let approvers: Vec<Approval> = sqlx::query!(
+        "SELECT resume_id, approver, created_at, approved FROM resume_job
+         WHERE flow = $1 AND ($2::uuid IS NULL OR job IN ($1, $2))",
+        job_id,
+        step_job
     )
-    .bind(&job_id)
     .fetch_all(&db)
     .await?
     .into_iter()
-    .map(|(rid, approver)| Approval {
-        resume_id: rid as u16,
-        approver: approver.unwrap_or_else(|| "anonymous".to_string()),
+    .map(|r| Approval {
+        resume_id: r.resume_id as u16,
+        approver: r.approver.unwrap_or_else(|| "anonymous".to_string()),
+        approved_at: Some(r.created_at),
+        approved: Some(r.approved),
     })
     .collect();
 
@@ -5691,8 +5753,690 @@ async fn get_approval_info(
         skin,
         step_summary,
         flow_summary: row.flow_summary,
+        required_events,
         approvers,
         view_token,
+    }))
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalStepStatus {
+    /// The step has not finished running its own script yet.
+    NotReached,
+    Skipped,
+    /// The step failed before asking for approval.
+    Failed,
+    Waiting,
+    Resumed,
+    /// The run ended while waiting: denied, timed out or cancelled.
+    NotResumed,
+}
+
+#[derive(Serialize)]
+struct WaitingApproval {
+    /// The suspended flow, the one its approval page takes: the root run, or the branch, loop or
+    /// subflow run holding the step.
+    job_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_summary: Option<String>,
+    started_by: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+    approvals: i64,
+    required_approvals: i64,
+}
+
+#[derive(Serialize)]
+struct WaitingApprovals {
+    approvals: Vec<WaitingApproval>,
+    /// Every listed run, of which `approvals` holds the most recent.
+    total: usize,
+}
+
+// ponytail: scans the most recent suspended runs only; a workspace past this many waiting
+// approvals needs the approver check in SQL rather than in `can_approve_step`.
+const WAITING_APPROVALS_SCAN: i64 = 1000;
+const WAITING_APPROVALS_RETURNED: usize = 100;
+
+#[derive(Serialize)]
+struct NestedApproval {
+    job_id: Uuid,
+    subflows: Vec<String>,
+    step_id: String,
+    step_summary: Option<String>,
+    /// Fewer approvers than this on a step that went past: it timed out and continued.
+    required_events: u64,
+    approvers: Vec<Approval>,
+}
+
+#[derive(Serialize)]
+struct NestedApprovals {
+    approvals: Vec<NestedApproval>,
+    more: bool,
+}
+
+/// Whether a step can start a run holding an approval step: a subflow, whose steps its caller
+/// does not carry, or a loop or branch whose own steps hold one.
+fn may_hold_approval(step: &serde_json::Value) -> bool {
+    let holds = |modules: &serde_json::Value| {
+        modules
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m.get("suspend").is_some_and(|s| !s.is_null()) || may_hold_approval(m))
+    };
+    let branches = |v: &serde_json::Value| {
+        v["branches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|b| holds(&b["modules"]))
+    };
+    let v = &step["value"];
+    match v["type"].as_str() {
+        Some("flow") => true,
+        Some("forloopflow" | "whileloopflow") => holds(&v["modules"]),
+        Some("branchone") => holds(&v["default"]) || branches(v),
+        Some("branchall") => branches(v),
+        _ => false,
+    }
+}
+
+/// The ids of the steps under `modules`, at any depth, that may hold an approval. Read from a
+/// flow's full definition: a loop or branch run's own (`flow_node`) keeps nested loop and branch
+/// bodies as `modules_node` references, so its inline steps are not all of them. Step ids are
+/// unique across a flow, so its loop and branch runs look their steps up here.
+fn approval_holders(modules: &[serde_json::Value], out: &mut HashSet<String>) {
+    for m in modules {
+        if may_hold_approval(m) {
+            if let Some(id) = m["id"].as_str() {
+                out.insert(id.to_string());
+            }
+        }
+        let v = &m["value"];
+        let nested = std::iter::once(&v["modules"])
+            .chain(std::iter::once(&v["default"]))
+            .chain(v["branches"].as_array().into_iter().flatten().map(|b| &b["modules"]));
+        for body in nested {
+            approval_holders(body.as_array().map(Vec::as_slice).unwrap_or_default(), out);
+        }
+    }
+}
+
+// ponytail: a loop whose steps hold an approval has one per iteration; past this many nested
+// runs read, the rest stay on their own runs' pages.
+const NESTED_RUNS_READ: usize = 200;
+
+/// The approval steps that runs nested under a flow run (subflows, branch and loop runs, at any
+/// depth) went past. Who approved them is kept on those runs, not on the flow run. Only the
+/// runs started by a step that can hold an approval step are read, one level at a time.
+async fn list_nested_approvals(
+    OptViewToken(view_token): OptViewToken,
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, flow_id)): Path<(String, Uuid)>,
+) -> error::Result<Json<NestedApprovals>> {
+    let created_by = sqlx::query_scalar!(
+        "SELECT created_by FROM v2_job WHERE id = $1 AND workspace_id = $2",
+        flow_id,
+        w_id
+    )
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Job {flow_id} not found")))?;
+    require_job_read_access(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        &flow_id,
+        &created_by,
+        view_token.as_deref(),
+    )
+    .await?;
+
+    let modules = |v: &Option<serde_json::Value>| -> Vec<serde_json::Value> {
+        v.as_ref()
+            .and_then(|v| v.get("modules"))
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let scope_tags = get_scope_tags(&authed);
+    // Each run to read, with the subflow steps leading to it (none for the flow run itself) and,
+    // for a loop or branch run, the steps of its flow that may hold an approval.
+    type Holders = std::sync::Arc<HashSet<String>>;
+    let mut level: HashMap<Uuid, (Option<Vec<String>>, Option<Holders>)> =
+        HashMap::from([(flow_id, (None, None))]);
+    let mut seen: HashSet<Uuid> = HashSet::from([flow_id]);
+    let mut approvals = vec![];
+    let mut more = false;
+    while !level.is_empty() {
+        let ids: Vec<Uuid> = level.keys().copied().collect();
+        let rows = sqlx::query!(
+            r#"SELECT j.id, j.tag, j.kind = 'flownode' AS "is_node!",
+                      COALESCE(s.flow_status, c.flow_status) AS flow_status,
+                      COALESCE(j.raw_flow, fv.value, fn.flow) AS flow
+               FROM v2_job j
+               LEFT JOIN v2_job_status s ON s.id = j.id
+               LEFT JOIN v2_job_completed c ON c.id = j.id
+               LEFT JOIN flow_version fv
+                   ON j.raw_flow IS NULL AND j.kind = 'flow' AND fv.id = j.runnable_id
+               LEFT JOIN flow_node fn
+                   ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
+               WHERE j.id = ANY($1) AND j.workspace_id = $2"#,
+            &ids,
+            w_id
+        )
+        .fetch_all(&db)
+        .await?;
+        let mut next = HashMap::new();
+        for r in rows {
+            let (at, inherited) = level.get(&r.id).cloned().unwrap_or_default();
+            let defs = modules(&r.flow);
+            let holders = match inherited {
+                Some(h) if r.is_node => h,
+                _ => {
+                    let mut h = HashSet::new();
+                    approval_holders(&defs, &mut h);
+                    std::sync::Arc::new(h)
+                }
+            };
+            let statuses = modules(&r.flow_status);
+            // The read check admitted the flow run on its own tag only. A nested run outside
+            // the caller's tag scope is still walked through, so it cannot hide a descendant
+            // the caller could read directly, but its approvals are not returned.
+            let in_scope = scope_tags.as_ref().map_or(true, |t| t.contains(&r.tag.as_str()));
+            if let (Some(subflows), true) = (&at, in_scope) {
+                let flow_step = r.flow_status.as_ref().and_then(|f| f["step"].as_u64());
+                for (i, m) in statuses.iter().enumerate() {
+                    // A step `skip_if` skipped never asked for approval.
+                    if m["type"] != "Success" || m["skipped"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    let step_id = m["id"].as_str().unwrap_or_default();
+                    let def = defs.iter().find(|d| d["id"] == step_id);
+                    if !def.is_some_and(|d| !d["suspend"].is_null()) {
+                        continue;
+                    }
+                    let approvers: Vec<Approval> =
+                        serde_json::from_value(m["approvers"].clone()).unwrap_or_default();
+                    // No response and the flow moved past the step after it: it timed out and
+                    // continued. While it waits, `step` is that next step's index.
+                    if approvers.is_empty() && !flow_step.is_some_and(|s| s > i as u64 + 1) {
+                        continue;
+                    }
+                    let step_summary = def
+                        .and_then(|d| d["summary"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let required_events = def
+                        .and_then(|d| d["suspend"]["required_events"].as_u64())
+                        .unwrap_or(1);
+                    approvals.push(NestedApproval {
+                        job_id: r.id,
+                        subflows: subflows.clone(),
+                        step_id: step_id.to_string(),
+                        step_summary,
+                        required_events,
+                        approvers,
+                    });
+                }
+            }
+            for d in &defs {
+                let Some(step) = d["id"].as_str().filter(|s| holders.contains(*s)) else {
+                    continue;
+                };
+                let Some(status) = statuses.iter().find(|s| s["id"] == step) else {
+                    continue;
+                };
+                let mut subflows = at.clone().unwrap_or_default();
+                if d["value"]["type"] == "flow" {
+                    subflows.push(step.to_string());
+                }
+                // A subflow or branch run is the step's `job`, a loop's or a branch's runs its
+                // `flow_jobs`.
+                let started = std::iter::once(&status["job"])
+                    .chain(status["flow_jobs"].as_array().into_iter().flatten())
+                    .filter_map(|v| v.as_str()?.parse::<Uuid>().ok());
+                for child in started {
+                    if seen.len() > NESTED_RUNS_READ {
+                        more = true;
+                        break;
+                    }
+                    if seen.insert(child) {
+                        next.insert(child, (Some(subflows.clone()), Some(holders.clone())));
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    approvals.sort_by_key(|a| a.approvers.first().and_then(|a| a.approved_at));
+    Ok(Json(NestedApprovals { approvals, more }))
+}
+
+/// The runs waiting on an approval step set to show on Home that the caller can approve, by the
+/// same check the resume boundary runs. A step anyone holding its link can approve is listed
+/// only to those who can read its run, or every member would learn the names of flows they
+/// have no access to.
+async fn list_waiting_approvals(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path(w_id): Path<String>,
+) -> error::Result<Json<WaitingApprovals>> {
+    // A token confined to some tags reads no job outside them, here as in every job read.
+    let scope_tags =
+        get_scope_tags(&authed).map(|v| v.into_iter().map(str::to_string).collect::<Vec<_>>());
+    let rows = sqlx::query!(
+        r#"
+        SELECT j.id AS "id!",
+               COALESCE(j.root_job, j.parent_job, j.id) AS "root_job_id!",
+               j.runnable_path,
+               j.permissioned_as_email AS "email!",
+               j.created_by AS "created_by!",
+               j.created_at AS "created_at!",
+               COALESCE(rj.runnable_path, j.runnable_path) AS flow_path,
+               NULLIF(f.summary, '') AS flow_summary,
+               s.flow_status->'approval_conditions' AS approval_conditions,
+               NULLIF(w.m->'home'->>'step_summary', '') AS step_summary,
+               COALESCE((w.m->>'count')::bigint, 1) AS "required_approvals!",
+               -- Counted as the worker counts them: those sent to the approval step's job,
+               -- plus those sent to the flow itself.
+               (SELECT count(*) FROM resume_job r WHERE r.job IN (j.id, (w.m->>'job')::uuid))
+                   AS "approvals!",
+               EXISTS(SELECT 1 FROM resume_job r
+                      WHERE r.job IN (j.id, (w.m->>'job')::uuid) AND r.approver = $2)
+                   AS "approved_by_me!"
+        FROM v2_job_queue q
+        JOIN v2_job j ON j.id = q.id
+        JOIN v2_job_status s ON s.id = q.id
+        LEFT JOIN v2_job rj ON rj.id = COALESCE(j.root_job, j.parent_job)
+        LEFT JOIN flow f
+            ON f.workspace_id = j.workspace_id
+           AND f.path = COALESCE(rj.runnable_path, j.runnable_path)
+        -- The step waiting on the approval, which the worker marks `home` when the approval
+        -- step has `show_on_home`: only those are listed, since many approvals are announced
+        -- elsewhere (a resume link sent to a chat) and every admin and owner could give them.
+        CROSS JOIN LATERAL (
+            SELECT s.flow_status->'modules'->((s.flow_status->>'step')::int) AS m
+        ) w
+        WHERE q.workspace_id = $1
+          AND q.suspend > 0
+          AND w.m->>'type' = 'WaitingForEvents'
+          AND w.m->'home' IS NOT NULL
+          AND ($4::text[] IS NULL OR j.tag = ANY($4))
+        ORDER BY j.created_at DESC
+        LIMIT $3
+        "#,
+        &w_id,
+        &authed.username,
+        WAITING_APPROVALS_SCAN,
+        scope_tags.as_deref(),
+    )
+    .fetch_all(&db)
+    .await?;
+
+    let candidates: Vec<_> = rows
+        .into_iter()
+        .filter(|r| !r.approved_by_me)
+        .filter_map(|r| {
+            let ac = r
+                .approval_conditions
+                .as_ref()
+                .and_then(|v| serde_json::from_value::<ApprovalConditions>(v.clone()).ok());
+            let opt_authed = Some(authed.clone());
+            can_approve_step(&opt_authed, &ac, r.runnable_path.as_deref(), &r.email).then(|| {
+                let auth_required = ac.as_ref().is_some_and(|ac| ac.user_auth_required);
+                (r, auth_required)
+            })
+        })
+        .collect();
+
+    let root_ids: Vec<Uuid> = candidates
+        .iter()
+        .filter(|(_, auth_required)| !auth_required)
+        .map(|(r, _)| r.root_job_id)
+        .collect();
+    let readable: std::collections::HashSet<Uuid> = if root_ids.is_empty() {
+        Default::default()
+    } else {
+        let mut tx = user_db.begin(&authed).await?;
+        let ids = sqlx::query_scalar!("SELECT id FROM v2_job WHERE id = ANY($1)", &root_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        ids.into_iter().collect()
+    };
+
+    let listed: Vec<WaitingApproval> = candidates
+        .into_iter()
+        .filter_map(|(r, auth_required)| {
+            (auth_required || readable.contains(&r.root_job_id)).then(|| WaitingApproval {
+                job_id: r.id,
+                flow_path: r.flow_path,
+                flow_summary: r.flow_summary,
+                step_summary: r.step_summary,
+                started_by: r.created_by,
+                created_at: r.created_at,
+                approvals: r.approvals,
+                required_approvals: r.required_approvals,
+            })
+        })
+        .collect();
+    let total = listed.len();
+    let approvals = listed
+        .into_iter()
+        .take(WAITING_APPROVALS_RETURNED)
+        .collect();
+    Ok(Json(WaitingApprovals { approvals, total }))
+}
+
+#[derive(Serialize)]
+struct StepApproval {
+    resume_id: u16,
+    approver: String,
+    /// Known only while the run is live, as is `value`: a finished run keeps approver names and
+    /// times alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approved: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Serialize)]
+struct ApprovalStepDetail {
+    flow_id: Uuid,
+    step_id: String,
+    status: ApprovalStepStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_job: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_summary: Option<String>,
+    required_events: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspended_until: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    form_schema: Option<serde_json::Value>,
+    hide_cancel: bool,
+    continue_on_disapprove_timeout: bool,
+    skin: ApprovalSkin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_conditions: Option<ApprovalConditions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    can_approve: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_args: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enums: Option<serde_json::Value>,
+    approvals: Vec<StepApproval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<serde_json::Value>,
+}
+
+/// Where an approval step stands, from its status module and the one after it: while an
+/// approval is pending, the step after holds `WaitingForEvents` with the approval step's job.
+fn approval_step_status(
+    module: Option<&FlowStatusModule>,
+    next_module: Option<&FlowStatusModule>,
+    running: bool,
+    continue_on_disapprove_timeout: bool,
+    flow_error: Option<&serde_json::Value>,
+) -> ApprovalStepStatus {
+    let canceled = flow_error
+        .and_then(|e| e.get("name"))
+        .is_some_and(|n| n == "Canceled");
+    match module {
+        None
+        | Some(FlowStatusModule::WaitingForPriorSteps { .. })
+        // Held by an approval of the step before it.
+        | Some(FlowStatusModule::WaitingForEvents { .. })
+        | Some(FlowStatusModule::WaitingForExecutor { .. })
+        | Some(FlowStatusModule::InProgress { .. }) => ApprovalStepStatus::NotReached,
+        Some(FlowStatusModule::Failure { .. }) => ApprovalStepStatus::Failed,
+        Some(FlowStatusModule::Success { skipped: true, .. }) => ApprovalStepStatus::Skipped,
+        Some(FlowStatusModule::Success { job, approvers, .. }) => match next_module {
+            Some(FlowStatusModule::WaitingForEvents { job: waiting_on, .. })
+                if waiting_on == job =>
+            {
+                if running {
+                    ApprovalStepStatus::Waiting
+                } else {
+                    ApprovalStepStatus::NotResumed
+                }
+            }
+            // The worker has yet to pick up the step after it and suspend the run.
+            None | Some(FlowStatusModule::WaitingForPriorSteps { .. }) if running => {
+                ApprovalStepStatus::Waiting
+            }
+            // A denial or timeout that does not continue, or a cancel, fails the step after it
+            // without running it. The worker records approvers only when it moves on, and a
+            // step that continues on a timeout moves on with none: its next step can still
+            // fail unrun, on a branch predicate.
+            Some(FlowStatusModule::Failure { job: next_job, .. })
+                if next_job.is_nil()
+                    && approvers.is_empty()
+                    && (!continue_on_disapprove_timeout || canceled) =>
+            {
+                ApprovalStepStatus::NotResumed
+            }
+            _ => ApprovalStepStatus::Resumed,
+        },
+    }
+}
+
+/// The approval state of one step of a flow run, read in a single query. Only the run's own
+/// modules are searched: a step nested in a branch or loop is a module of that branch's or
+/// iteration's job, which is the id to pass for it.
+async fn get_approval_step_detail(
+    OptViewToken(view_token): OptViewToken,
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, flow_id, step_id)): Path<(String, Uuid, String)>,
+) -> error::Result<Json<ApprovalStepDetail>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        created_by: String,
+        runnable_path: Option<String>,
+        permissioned_as_email: String,
+        running: bool,
+        module: Option<serde_json::Value>,
+        next_module: Option<serde_json::Value>,
+        module_def: Option<serde_json::Value>,
+        run_approval_conditions: Option<serde_json::Value>,
+        suspend_until: Option<chrono::DateTime<chrono::Utc>>,
+        flow_error: Option<serde_json::Value>,
+        step_result: Option<serde_json::Value>,
+        resumes: serde_json::Value,
+    }
+    // `v2_job_status` holds the status of a live run only; a finished one's is on
+    // `v2_job_completed`. Resumes addressed to the run itself
+    // count toward any of its approval steps, as the worker counts them.
+    let row = sqlx::query_as::<_, Row>(
+        "SELECT j.created_by, j.runnable_path, j.permissioned_as_email,
+                s.id IS NOT NULL AS running,
+                m.module, m.next_module,
+                jsonb_path_query_first(
+                    COALESCE(j.raw_flow, fv.value, fn.flow),
+                    '$.modules[*] ? (@.id == $id)',
+                    jsonb_build_object('id', $3::text)
+                ) AS module_def,
+                s.flow_status->'approval_conditions' AS run_approval_conditions,
+                q.suspend_until,
+                c.result->'error' AS flow_error,
+                sj.result AS step_result,
+                COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'resume_id', r.resume_id, 'approver', r.approver,
+                        'approved', r.approved, 'value', r.value, 'created_at', r.created_at
+                    ) ORDER BY r.created_at)
+                    FROM resume_job r
+                    WHERE r.flow = j.id AND (r.job = j.id OR r.job = m.step_job)
+                ), '[]'::jsonb) AS resumes
+         FROM v2_job j
+         LEFT JOIN v2_job_status s ON s.id = j.id
+         LEFT JOIN v2_job_completed c ON c.id = j.id
+         LEFT JOIN v2_job_queue q ON q.id = j.id
+         LEFT JOIN flow_version fv
+             ON j.raw_flow IS NULL AND j.kind = 'flow' AND fv.id = j.runnable_id
+         LEFT JOIN flow_node fn
+             ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
+         LEFT JOIN LATERAL (
+             SELECT e.module,
+                    COALESCE(s.flow_status, c.flow_status)->'modules'->(e.idx::int) AS next_module,
+                    -- A step held by the approval before it carries that approval's job.
+                    CASE WHEN e.module->>'type' <> 'WaitingForEvents'
+                        THEN (e.module->>'job')::uuid END AS step_job
+             FROM jsonb_array_elements(COALESCE(s.flow_status, c.flow_status)->'modules')
+                 WITH ORDINALITY AS e(module, idx)
+             WHERE e.module->>'id' = $3
+             LIMIT 1
+         ) m ON true
+         LEFT JOIN v2_job_completed sj
+             ON sj.id = m.step_job AND sj.workspace_id = j.workspace_id
+         WHERE j.id = $1 AND j.workspace_id = $2",
+    )
+    .bind(&flow_id)
+    .bind(&w_id)
+    .bind(&step_id)
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Job {flow_id} not found")))?;
+
+    require_job_read_access(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        &flow_id,
+        &row.created_by,
+        view_token.as_deref(),
+    )
+    .await?;
+
+    let not_found = || {
+        Error::NotFound(format!(
+            "Step {step_id} is not a step of flow run {flow_id}. A step inside a branch or \
+             loop belongs to the branch's or iteration's run: pass that run's id instead."
+        ))
+    };
+    let module_def: FlowModule = row
+        .module_def
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(not_found)?;
+    // The worker holds a run only after a step with a positive `required_events`. A last step
+    // holds it too: the worker appends a virtual step after it (`add_virtual_items_if_necessary`),
+    // which the stored flow does not carry.
+    let suspend = module_def
+        .suspend
+        .as_ref()
+        .filter(|s| s.required_events.unwrap_or(0) > 0)
+        .ok_or_else(|| {
+            Error::BadRequest(format!("Step {step_id} is not an approval (suspend) step"))
+        })?;
+    let module: Option<FlowStatusModule> = row.module.and_then(|v| serde_json::from_value(v).ok());
+    let next_module: Option<FlowStatusModule> =
+        row.next_module.and_then(|v| serde_json::from_value(v).ok());
+
+    let step_job = module
+        .as_ref()
+        .filter(|m| !matches!(m, FlowStatusModule::WaitingForEvents { .. }))
+        .and_then(|m| m.job());
+    let status = approval_step_status(
+        module.as_ref(),
+        next_module.as_ref(),
+        row.running,
+        suspend.continue_on_disapprove_timeout.unwrap_or(false),
+        row.flow_error.as_ref(),
+    );
+
+    let live_resumes: Vec<StepApproval> =
+        serde_json::from_value::<Vec<serde_json::Value>>(row.resumes)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| StepApproval {
+                // Truncated as the worker records it on the finished step, so both agree.
+                resume_id: r.get("resume_id").and_then(|v| v.as_i64()).unwrap_or(0) as u16,
+                approver: r
+                    .get("approver")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("anonymous")
+                    .to_string(),
+                approved: r.get("approved").and_then(|v| v.as_bool()),
+                value: r.get("value").cloned(),
+                created_at: r
+                    .get("created_at")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
+            })
+            .collect();
+    let approvals = if !live_resumes.is_empty() {
+        live_resumes
+    } else if let Some(FlowStatusModule::Success { approvers, .. }) = &module {
+        approvers
+            .iter()
+            .map(|a| StepApproval {
+                resume_id: a.resume_id,
+                approver: a.approver.clone(),
+                approved: a.approved,
+                value: None,
+                created_at: a.approved_at,
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let waiting = status == ApprovalStepStatus::Waiting;
+    let approval_conditions = row
+        .run_approval_conditions
+        .filter(|_| waiting)
+        .and_then(|v| serde_json::from_value::<ApprovalConditions>(v).ok())
+        .or_else(|| approval_conditions_from_settings(suspend));
+    let can_approve = waiting.then(|| {
+        can_approve_step(
+            &Some(authed.clone()),
+            &approval_conditions,
+            row.runnable_path.as_deref(),
+            &row.permissioned_as_email,
+        )
+    });
+    let step_result_field = |k: &str| row.step_result.as_ref().and_then(|r| r.get(k).cloned());
+
+    Ok(Json(ApprovalStepDetail {
+        flow_id,
+        step_id,
+        step_job,
+        step_summary: module_def.summary.clone().filter(|s| !s.trim().is_empty()),
+        required_events: suspend.required_events.unwrap_or_default(),
+        timeout: suspend.timeout,
+        suspended_until: row.suspend_until.filter(|_| waiting),
+        form_schema: suspend.resume_form.clone(),
+        hide_cancel: suspend.hide_cancel.unwrap_or(false),
+        continue_on_disapprove_timeout: suspend.continue_on_disapprove_timeout.unwrap_or(false),
+        skin: suspend.skin.unwrap_or_default(),
+        approval_conditions,
+        can_approve,
+        description: step_result_field("description"),
+        default_args: step_result_field("default_args"),
+        enums: step_result_field("enums"),
+        approvals,
+        error: row
+            .flow_error
+            .filter(|_| status == ApprovalStepStatus::NotResumed),
+        status,
     }))
 }
 
@@ -5704,10 +6448,10 @@ pub async fn resume_suspended_job(
     Extension(db): Extension<DB>,
     Path((w_id, job_id, resume_id, secret)): Path<(String, Uuid, u32, String)>,
     Query(approver): Query<QueryApprover>,
-    QueryOrBody(value): QueryOrBody<serde_json::Value>,
+    QueryOrBody(value): QueryOrBody<PlainValue>,
 ) -> error::Result<StatusCode> {
     resume_suspended_job_internal(
-        value,
+        value.map(|v| v.0),
         db,
         w_id,
         job_id,
@@ -5959,10 +6703,17 @@ async fn insert_resume_job<'c>(
     approved: bool,
     tx: &mut Transaction<'c, Postgres>,
 ) -> error::Result<()> {
-    // The approver, possibly anonymous, writes this payload, and later steps receive it as
-    // `resume`, interpolated with the flow's own token.
-    if windmill_common::variables::untrusted_arg_interpolates(&value.to_string()) {
-        let what = if approved {
+    // The approver, possibly anonymous, writes this payload and the approver name, and later
+    // steps receive them as `resume` and `approvers`, interpolated with the flow's own token.
+    let approver_interpolates = approver.as_ref().is_some_and(|a| {
+        windmill_common::variables::untrusted_arg_interpolates(&serde_json::json!(a).to_string())
+    });
+    if approver_interpolates
+        || windmill_common::variables::untrusted_arg_interpolates(&value.to_string())
+    {
+        let what = if approver_interpolates {
+            "The approver name"
+        } else if approved {
             "The resume payload"
         } else {
             "The denial reason"
@@ -6136,10 +6887,10 @@ pub async fn cancel_suspended_job(
     Extension(db): Extension<DB>,
     Path((w_id, job_id, resume_id, secret)): Path<(String, Uuid, u32, String)>,
     Query(approver): Query<QueryApprover>,
-    QueryOrBody(value): QueryOrBody<serde_json::Value>,
+    QueryOrBody(value): QueryOrBody<PlainValue>,
 ) -> error::Result<StatusCode> {
     resume_suspended_job_internal(
-        value,
+        value.map(|v| v.0),
         db,
         w_id,
         job_id,
@@ -6241,6 +6992,8 @@ pub async fn get_suspended_job_flow(
         .map(|x| Approval {
             resume_id: x.resume_id as u16,
             approver: x.approver.unwrap_or_else(|| "anonymous".to_string()),
+            approved_at: None,
+            approved: None,
         })
         .collect()
     } else {
@@ -6833,18 +7586,18 @@ pub struct WorkflowTask {
 }
 
 #[derive(Deserialize)]
-struct PreviewFlow {
-    value: FlowValue,
-    path: Option<String>,
-    args: Option<HashMap<String, Box<JsonRawValue>>>,
-    tag: Option<String>,
-    restarted_from: Option<RestartedFrom>,
+pub(crate) struct PreviewFlow {
+    pub(crate) value: FlowValue,
+    pub(crate) path: Option<String>,
+    pub(crate) args: Option<HashMap<String, Box<JsonRawValue>>>,
+    pub(crate) tag: Option<String>,
+    pub(crate) restarted_from: Option<RestartedFrom>,
     /// Map of relative-import script path -> temp storage hash. Propagated to
     /// each flow step so inline-script relative imports resolve from
     /// not-yet-deployed local content instead of the deployed script.
-    temp_script_refs: Option<HashMap<String, String>>,
+    pub(crate) temp_script_refs: Option<HashMap<String, String>>,
     /// See `Preview::on_behalf_of`.
-    on_behalf_of: Option<String>,
+    pub(crate) on_behalf_of: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7088,6 +7841,7 @@ async fn batch_rerun_handle_job(
         .and_then(serde_json::Value::as_object)
         .and_then(|s| s.get("properties"))
         .and_then(serde_json::Value::as_object);
+    let mut replaced = std::collections::HashSet::new();
     for (property_name, transform) in input_transforms {
         let schema_has_key = schema
             .map(|s| s.contains_key(property_name))
@@ -7098,14 +7852,34 @@ async fn batch_rerun_handle_job(
         match transform {
             InputTransform::Static { value } => {
                 args.insert(property_name.clone(), value.clone());
+                replaced.insert(property_name);
             }
             InputTransform::Javascript { expr } => {
                 args.insert(
                     property_name.clone(),
                     batch_rerun_compute_js_expression(expr.clone(), job.clone()).await?,
                 );
+                replaced.insert(property_name);
             }
             InputTransform::Ai => {}
+        }
+    }
+
+    // The re-run resolves its args with the caller's token, so references written by whoever
+    // started the source job must not carry over.
+    if job.created_by != authed.username {
+        if let Some(name) = args.iter().find_map(|(k, v)| {
+            (!replaced.contains(k)
+                && windmill_common::variables::untrusted_arg_interpolates(v.get()))
+            .then_some(k)
+        }) {
+            return Err(Error::BadRequest(format!(
+                "Job {} was started by {}: its argument `{name}` holds $var:, $jsonvar:, $res: \
+                 or $encrypted: references or a $WM_* variable name, which a re-run by another \
+                 user cannot carry over. Ask {} to re-run it, or re-run it from the run form \
+                 with the argument filled in.",
+                job.id, job.created_by, job.created_by
+            )));
         }
     }
 
@@ -7379,6 +8153,14 @@ pub struct RestartFlowRequestBody {
     /// containers along the way.
     #[serde(default)]
     nested_path: Vec<NestedRestartStep>,
+    /// For a parallel ForLoop / BranchAll at `step_id`: rerun only the iterations
+    /// (branches) that did not succeed, keeping the others' results in their slots.
+    #[serde(default)]
+    failed_only: bool,
+    /// With `failed_only`: resume each failed iteration (branch) at the step where it failed
+    /// rather than rerunning it from its first step.
+    #[serde(default)]
+    from_failed_step: bool,
 }
 
 #[cfg(feature = "enterprise")]
@@ -7583,6 +8365,8 @@ async fn resolve_nested_restart(
         flow_version: None,
         branch_chosen: child_branch_chosen,
         nested: deeper_nested,
+        failed_only: false,
+        from_failed_step: false,
     };
 
     Ok((parent_branch_chosen, Some(Box::new(nested_chain))))
@@ -7600,9 +8384,25 @@ pub async fn restart_flow(
         branch_or_iteration_n,
         flow_version,
         nested_path,
+        failed_only,
+        from_failed_step,
     }): Json<RestartFlowRequestBody>,
 ) -> error::Result<(StatusCode, String)> {
     check_license_key_valid().await?;
+    // `failed_only` applies to the restart point: `step_id`, or the last `nested_path` entry.
+    let restart_point_n = nested_path
+        .last()
+        .map_or(branch_or_iteration_n, |s| s.branch_or_iteration_n);
+    if from_failed_step && !failed_only {
+        return Err(Error::BadRequest(
+            "from_failed_step only applies with failed_only".to_string(),
+        ));
+    }
+    if failed_only && restart_point_n.unwrap_or(0) != 0 {
+        return Err(Error::BadRequest(
+            "failed_only reruns a whole parallel step; it cannot be combined with an iteration to restart at".to_string(),
+        ));
+    }
 
     let mut tx = user_db.clone().begin(&authed).await?;
     let completed_job = sqlx::query!(
@@ -7642,7 +8442,8 @@ pub async fn restart_flow(
 
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
 
-    let (top_branch_chosen, nested_chain) = resolve_nested_restart(
+    let nested = !nested_path.is_empty();
+    let (top_branch_chosen, mut nested_chain) = resolve_nested_restart(
         &db,
         &w_id,
         job_id,
@@ -7652,6 +8453,15 @@ pub async fn restart_flow(
         flow_version.map(|v| (flow_path.as_str(), v)),
     )
     .await?;
+    let mut innermost = nested_chain.as_deref_mut();
+    while let Some(level) = innermost {
+        if level.nested.is_none() {
+            level.failed_only = failed_only;
+            level.from_failed_step = from_failed_step;
+            break;
+        }
+        innermost = level.nested.as_deref_mut();
+    }
 
     let tx = PushIsolationLevel::Isolated(user_db, authed.clone().into());
 
@@ -7667,6 +8477,8 @@ pub async fn restart_flow(
             flow_version,
             branch_chosen: top_branch_chosen,
             nested: nested_chain,
+            failed_only: failed_only && !nested,
+            from_failed_step: from_failed_step && !nested,
         },
         push_args,
         &authed.username,
@@ -7937,15 +8749,20 @@ pub async fn run_workflow_as_code(
                 run_query.timeout,
                 None,
             ),
+            // The version the parent runs, not the path's latest: the parent's identity was
+            // granted to that version's code.
             JobKind::Script => {
+                let hash = job.script_hash.ok_or_else(|| {
+                    error::Error::BadRequest(format!("job {job_id} runs no script version"))
+                })?;
                 let userdb_authed =
                     UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
-                let script = RunnableRef::from_path(job.script_path(), false)?;
-                script_path_to_payload(
-                    &script,
-                    RunOrigin::Deployed,
-                    Some(userdb_authed),
-                    db.clone(),
+                let script_info =
+                    get_script_info_for_hash(Some(userdb_authed), &db, &w_id, hash.0).await?;
+                windmill_common::jobs::script_info_to_payload(
+                    script_info,
+                    job.script_path(),
+                    &db,
                     &w_id,
                     run_query.skip_preprocessor,
                 )
@@ -9121,7 +9938,7 @@ async fn operator_may_run_datatable_query(
 
 /// Whether the caller's role may run code of its own: previews, dependency jobs, inline dynamic
 /// selects, resolving jobs.
-async fn role_can_code(db: &DB, w_id: &str, authed: &ApiAuthed) -> error::Result<bool> {
+pub(crate) async fn role_can_code(db: &DB, w_id: &str, authed: &ApiAuthed) -> error::Result<bool> {
     Ok(
         windmill_common::roles::caller_capabilities(db, w_id, authed)
             .await?
@@ -9131,7 +9948,7 @@ async fn role_can_code(db: &DB, w_id: &str, authed: &ApiAuthed) -> error::Result
 
 /// The refusal a member whose role cannot code gets from a preview route. Inside a job the caller
 /// never ran a preview themselves, so name the one thing the job's token may do.
-fn operator_preview_refusal(job_id: Option<Uuid>) -> error::Error {
+pub(crate) fn operator_preview_refusal(job_id: Option<Uuid>) -> error::Error {
     let reason = if job_id.is_some() {
         "Your role cannot run preview jobs in this workspace: from inside a job, a member \
          whose role cannot code may only run a wmill.datatable() query while that job is running"
@@ -9261,8 +10078,18 @@ async fn run_preview_script(
 ) -> error::Result<(StatusCode, String)> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    // A deferred run would outlive the running job the exemption keys off.
+    // A deferred run would outlive the running job the exemption keys off. The other fields
+    // choose code other than `content` (a deployed script, its modules, a dedicated worker),
+    // which the exemption's checks never see.
     let datatable_query = run_query.get_scheduled_for(&db).await?.is_none()
+        && matches!(preview.kind, None | Some(PreviewKind::Code))
+        && preview.script_hash.is_none()
+        && preview.path.is_none()
+        && preview.lock.is_none()
+        && preview.modules.is_none()
+        && preview.temp_script_refs.is_none()
+        && preview.flow_path.is_none()
+        && preview.dedicated_worker.is_none()
         && operator_may_run_datatable_query(
             &db,
             &w_id,
@@ -10045,22 +10872,22 @@ async fn push_flow_dependencies_job(
     // lock step from becoming the way to run code the write path refuses.
     if flows_level == AuthorLevel::Compose {
         validate_operator_composed_flow(&req.flow_value, &None, authed, db, user_db, w_id).await?;
-        // The job rewrites bookkeeping stored under `req.path` (dependency map, asset usages,
-        // lock error) even with `skip_flow_update`, so a builder must be able to write there.
-        crate::drafts::require_can_write_path(
-            authed,
-            db,
-            user_db,
-            w_id,
-            windmill_common::user_drafts::UserDraftItemKind::Flow,
-            &req.path,
-        )
-        .await
-        .map_err(|e| match e {
-            error::Error::NotAuthorized(msg) => error::Error::PermissionDenied(msg),
-            e => e,
-        })?;
     }
+    // The job rewrites bookkeeping stored under `req.path` (dependency map, asset usages,
+    // lock error) even with `skip_flow_update`, so the caller must be able to write there.
+    crate::drafts::require_can_write_path(
+        authed,
+        db,
+        user_db,
+        w_id,
+        windmill_common::user_drafts::UserDraftItemKind::Flow,
+        &req.path,
+    )
+    .await
+    .map_err(|e| match e {
+        error::Error::NotAuthorized(msg) => error::Error::PermissionDenied(msg),
+        e => e,
+    })?;
 
     if req.raw_deps.is_some() {
         return Err(error::Error::MigrationNeeded {
@@ -10171,6 +10998,7 @@ async fn add_batch_jobs(
     Json(batch_info): Json<BatchInfo>,
 ) -> error::JsonResult<Vec<Uuid>> {
     require_super_admin(&db, &authed).await?;
+    check_scopes(&authed, || "jobs:run".to_string())?;
 
     let mut job_token_scopes: Option<Vec<String>> = None;
     let (
@@ -10462,6 +11290,20 @@ async fn run_preview_flow_job(
     Query(run_query): Query<RunJobQuery>,
     Json(raw_flow): Json<PreviewFlow>,
 ) -> error::Result<(StatusCode, String)> {
+    push_preview_flow_job(authed, db, user_db, w_id, run_query, raw_flow, None).await
+}
+
+/// `test_subflows`: see `FlowStatus::test_subflows`, written with the job so no worker can
+/// start the run without it.
+pub(crate) async fn push_preview_flow_job(
+    authed: ApiAuthed,
+    db: DB,
+    user_db: UserDB,
+    w_id: String,
+    run_query: RunJobQuery,
+    raw_flow: PreviewFlow,
+    test_subflows: Option<HashMap<String, serde_json::Value>>,
+) -> error::Result<(StatusCode, String)> {
     let flows_level =
         check_operator_can_build(&db, &w_id, &authed, BuilderKind::Flows, "run preview jobs")
             .await?;
@@ -10586,6 +11428,18 @@ async fn run_preview_flow_job(
     // Set memory_id if provided (for agent memory)
     if let Some(memory_id) = run_query.memory_key(&w_id, &flow_path) {
         set_flow_memory_id(&mut tx, &w_id, uuid, memory_id).await?;
+    }
+
+    if let Some(test_subflows) = test_subflows.filter(|m| !m.is_empty()) {
+        sqlx::query!(
+            "UPDATE v2_job_status SET flow_status = jsonb_set(flow_status, '{test_subflows}', $2)
+             WHERE id = $1",
+            uuid,
+            sqlx::types::Json(test_subflows)
+                as sqlx::types::Json<HashMap<String, serde_json::Value>>
+        )
+        .execute(&mut *tx)
+        .await?;
     }
 
     tx.commit().await?;
@@ -12221,6 +13075,127 @@ async fn get_completed_job_result(
     Ok(Json(raw_result.result).into_response())
 }
 
+/// Elements listed by `get_result_shape`; the rest of a longer list is counted only.
+const RESULT_SHAPE_MAX_ITEMS: i64 = 100;
+/// Keys listed per object by `get_result_shape`.
+const RESULT_SHAPE_MAX_KEYS: i64 = 20;
+
+#[derive(Deserialize)]
+struct ResultShapeQuery {
+    json_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct ResultShapeItem {
+    length: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keys: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct ResultShape {
+    #[serde(rename = "type")]
+    type_: String,
+    length: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keys: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_count: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<ResultShapeItem>>,
+}
+
+/// The outline of a result too large to send inline: its JSON length, its keys, and the same
+/// for each element of a list, so a viewer can offer each part without reading the whole.
+async fn get_completed_job_result_shape(
+    OptViewToken(view_token): OptViewToken,
+    OptAuthed(opt_authed): OptAuthed,
+    opt_tokened: OptTokened,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, id)): Path<(String, Uuid)>,
+    Query(ResultShapeQuery { json_path }): Query<ResultShapeQuery>,
+) -> JsonResult<ResultShape> {
+    let tags = opt_authed
+        .as_ref()
+        .map(|authed| get_scope_tags(authed))
+        .flatten();
+    let path: Vec<&str> = json_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split('.').collect())
+        .unwrap_or_default();
+    let row = sqlx::query!(
+        r#"WITH v AS (
+                SELECT c.result #> $3 AS r, created_by
+                FROM v2_job_completed c JOIN v2_job USING (id)
+                WHERE c.id = $1 AND c.workspace_id = $2 AND ($4::text[] IS NULL OR tag = ANY($4))
+            )
+            SELECT
+                created_by AS "created_by!",
+                jsonb_typeof(r) AS "type",
+                length(r::text) AS "length",
+                CASE WHEN jsonb_typeof(r) = 'object' THEN
+                    ARRAY(SELECT jsonb_object_keys(r) LIMIT $6)
+                END AS "keys",
+                CASE WHEN jsonb_typeof(r) = 'array' THEN jsonb_array_length(r) END AS "item_count",
+                CASE WHEN jsonb_typeof(r) = 'array' THEN (
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'length', length(e::text),
+                        'keys', CASE WHEN jsonb_typeof(e) = 'object' THEN
+                            to_jsonb(ARRAY(SELECT jsonb_object_keys(e) LIMIT $6))
+                        END
+                    ) ORDER BY i)
+                    FROM jsonb_array_elements(r) WITH ORDINALITY AS t(e, i)
+                    WHERE i <= $5
+                ) END AS "items: sqlx::types::Json<Vec<ResultShapeItem>>"
+            FROM v"#,
+        id,
+        &w_id,
+        &path as &[&str],
+        tags.as_ref().map(|v| v.as_slice()) as Option<&[&str]>,
+        RESULT_SHAPE_MAX_ITEMS,
+        RESULT_SHAPE_MAX_KEYS,
+    )
+    .fetch_optional(&db)
+    .await?;
+    let row = not_found_if_none(row, "Completed Job", id.to_string())?;
+
+    require_opt_authed_job_read_access(
+        &db,
+        &user_db,
+        &opt_authed,
+        &w_id,
+        &id,
+        &row.created_by,
+        view_token.as_deref(),
+    )
+    .await?;
+
+    let Some(type_) = row.r#type else {
+        return Err(Error::NotFound(format!(
+            "no value at {} in the result of job {id}",
+            json_path.unwrap_or_default()
+        )));
+    };
+    log_job_view(
+        &db,
+        opt_authed.as_ref(),
+        opt_tokened.token.as_deref(),
+        &w_id,
+        &id,
+    )
+    .await?;
+
+    Ok(Json(ResultShape {
+        type_,
+        length: row.length.unwrap_or(0),
+        keys: row.keys,
+        item_count: row.item_count,
+        items: row.items.map(|items| items.0),
+    }))
+}
+
 #[derive(Deserialize)]
 struct CountByTagQuery {
     horizon_secs: Option<i64>,
@@ -12272,6 +13247,28 @@ struct CompletedJobResult {
 #[derive(Deserialize)]
 struct GetCompletedJobQuery {
     get_started: Option<bool>,
+    /// The caller is blocked until this job completes (the SDK wait helpers). Only such polls
+    /// may be failed for a same-tag deadlock; a plain status read never is.
+    wait_for_child: Option<bool>,
+}
+
+/// Why a job blocked on its own child's result should stop waiting: the child is stuck behind a
+/// same-tag deadlock. A failed check answers `None`, so the poll carries on.
+async fn waiting_parent_deadlock(
+    db: &DB,
+    child: Uuid,
+    authed: Option<&ApiAuthed>,
+    wait_for_child: Option<bool>,
+) -> Option<Error> {
+    if wait_for_child != Some(true) {
+        return None;
+    }
+    let caller = authed?.job_id?;
+    windmill_common::tag_deadlock::fail_fast_waiting_parent(db, child, Some(caller))
+        .await
+        .inspect_err(|e| tracing::warn!("same-tag deadlock check for job {child} failed: {e}"))
+        .ok()
+        .flatten()
 }
 
 async fn get_completed_job_result_maybe(
@@ -12281,7 +13278,7 @@ async fn get_completed_job_result_maybe(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path((w_id, id)): Path<(String, Uuid)>,
-    Query(GetCompletedJobQuery { get_started }): Query<GetCompletedJobQuery>,
+    Query(GetCompletedJobQuery { get_started, wait_for_child }): Query<GetCompletedJobQuery>,
 ) -> error::Result<Response> {
     let tags = opt_authed
         .as_ref()
@@ -12334,6 +13331,10 @@ async fn get_completed_job_result_maybe(
             is_skipped: Some(res.is_skipped),
         })
         .into_response())
+    } else if let Some(e) =
+        waiting_parent_deadlock(&db, id, opt_authed.as_ref(), wait_for_child).await
+    {
+        Err(e)
     } else if get_started.is_some_and(|x| x) {
         // No completed row yet — the job may be queued/running. Returning its
         // running-state still discloses information about a (possibly private) job, so
@@ -12965,6 +13966,54 @@ async fn get_otel_traces(
 }
 
 #[cfg(test)]
+mod approval_step_status_tests {
+    use super::*;
+
+    fn m(v: serde_json::Value) -> FlowStatusModule {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn denial_is_not_read_as_resumed() {
+        let job = "01a1eedb-e408-980c-2af6-e9ac192dc70f";
+        let approval =
+            m(serde_json::json!({"type": "Success", "id": "a", "job": job, "skipped": false}));
+        let waiting =
+            m(serde_json::json!({"type": "WaitingForEvents", "id": "b", "job": job, "count": 1}));
+        let next_failed = m(serde_json::json!({"type": "Failure", "id": "b", "job": Uuid::nil()}));
+        let next_ran = m(
+            serde_json::json!({"type": "Success", "id": "b", "job": Uuid::new_v4(), "skipped": false}),
+        );
+        let approved = m(serde_json::json!({"type": "Success", "id": "a", "job": job,
+            "skipped": false, "approvers": [{"resume_id": 1, "approver": "admin"}]}));
+
+        let status =
+            |next, running| approval_step_status(Some(&approval), next, running, false, None);
+        assert_eq!(status(Some(&waiting), true), ApprovalStepStatus::Waiting);
+        assert_eq!(
+            status(Some(&waiting), false),
+            ApprovalStepStatus::NotResumed
+        );
+        // Denied or cancelled while waiting.
+        assert_eq!(
+            status(Some(&next_failed), false),
+            ApprovalStepStatus::NotResumed
+        );
+        assert_eq!(status(Some(&next_ran), false), ApprovalStepStatus::Resumed);
+        // Approved, then the step after failed before running.
+        assert_eq!(
+            approval_step_status(Some(&approved), Some(&next_failed), false, false, None),
+            ApprovalStepStatus::Resumed
+        );
+        // Timed out and continued, then the step after failed before running.
+        assert_eq!(
+            approval_step_status(Some(&approval), Some(&next_failed), false, true, None),
+            ApprovalStepStatus::Resumed
+        );
+    }
+}
+
+#[cfg(test)]
 mod approval_view_gate_tests {
     use super::*;
 
@@ -12985,6 +14034,10 @@ mod approval_view_gate_tests {
             job_id: None,
             credential_expiry: None,
             mcp_client: None,
+            capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+            allowed_ips: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
         }
     }
 
@@ -13132,5 +14185,86 @@ mod approval_view_gate_tests {
         ));
         assert_eq!(login.unwrap().user_groups_required, ["approvers"]);
         assert!(from_settings(serde_json::json!({})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod nested_approvals_tests {
+    use super::{approval_holders, may_hold_approval};
+    use serde_json::json;
+
+    fn script(id: &str) -> serde_json::Value {
+        json!({"id": id, "value": {"type": "rawscript", "content": "", "language": "bun"}})
+    }
+
+    fn approval(id: &str) -> serde_json::Value {
+        let mut s = script(id);
+        s["suspend"] = json!({"required_events": 1});
+        s
+    }
+
+    #[test]
+    fn reads_only_steps_that_can_hold_an_approval() {
+        // A subflow's steps are not in its caller's definition: always followed.
+        assert!(may_hold_approval(
+            &json!({"id": "sub", "value": {"type": "flow", "path": "f/a/b"}})
+        ));
+        let lp = |modules| json!({"id": "l", "value": {"type": "forloopflow", "modules": modules}});
+        assert!(!may_hold_approval(&lp(json!([script("a")]))));
+        assert!(may_hold_approval(&lp(json!([script("a"), approval("b")]))));
+        // At any depth of inline loops.
+        assert!(may_hold_approval(&lp(json!([lp(json!([approval("b")]))]))));
+        assert!(may_hold_approval(
+            &json!({"id": "w", "value": {"type": "whileloopflow",
+            "modules": [{"id": "sub", "value": {"type": "flow", "path": "f/a/b"}}]}})
+        ));
+        let branches = |kind, default, branch| {
+            json!({"id": "br", "value": {"type": kind, "default": default,
+                "branches": [{"modules": branch}]}})
+        };
+        assert!(!may_hold_approval(&branches(
+            "branchone",
+            json!([script("a")]),
+            json!([script("b")])
+        )));
+        assert!(may_hold_approval(&branches(
+            "branchone",
+            json!([approval("a")]),
+            json!([])
+        )));
+        assert!(may_hold_approval(&branches(
+            "branchone",
+            json!([]),
+            json!([approval("b")])
+        )));
+        assert!(may_hold_approval(&branches(
+            "branchall",
+            json!(null),
+            json!([approval("b")])
+        )));
+        assert!(!may_hold_approval(&branches(
+            "branchall",
+            json!(null),
+            json!([script("b")])
+        )));
+        // A step's own suspend is the caller's own approval, not a nested one.
+        assert!(!may_hold_approval(&approval("a")));
+        // `"suspend": null` is not an approval step.
+        let mut nulled = script("a");
+        nulled["suspend"] = serde_json::Value::Null;
+        assert!(!may_hold_approval(&lp(json!([nulled]))));
+    }
+
+    #[test]
+    fn holders_reach_into_nested_loop_bodies() {
+        // A loop run's own definition keeps the inner loop as a `modules_node` reference, so
+        // the inner loop is found only from the flow's full definition.
+        let inner = json!({"id": "inner", "value": {"type": "forloopflow",
+            "modules": [approval("s")]}});
+        let outer = json!({"id": "outer", "value": {"type": "forloopflow",
+            "modules": [script("a"), inner]}});
+        let mut holders = std::collections::HashSet::new();
+        approval_holders(&[outer, script("z")], &mut holders);
+        assert_eq!(holders, ["outer", "inner"].map(String::from).into());
     }
 }

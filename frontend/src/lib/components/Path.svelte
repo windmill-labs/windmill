@@ -104,6 +104,8 @@
 		/** Show the "moving may break other items" warning on a rename. Off for items nothing
 		 *  can reference by path and whose dependents move with them (eval datasets). */
 		warnOnRename?: boolean
+		/** The error shown when the path is taken, for a caller that offers to overwrite it. */
+		takenError?: string
 	}
 
 	let {
@@ -124,7 +126,8 @@
 		workspaceOverride = undefined,
 		actingUser = undefined,
 		allowedExistingPath = undefined,
-		warnOnRename = true
+		warnOnRename = true,
+		takenError = 'path already used'
 	}: Props = $props()
 
 	let ws = $derived(workspaceOverride ?? $operatingWorkspace)
@@ -270,7 +273,7 @@
 				(path == '' || checkInitialPathExistence || path != initialPath) &&
 				(await pathExists(path, kind))
 			) {
-				error = 'path already used'
+				error = takenError
 			} else if (meta && validateName(meta)) {
 				error = ''
 			}
@@ -525,7 +528,9 @@
 								setDirty()
 								meta.ownerKind = v
 								if (v === 'folder') {
-									meta.owner = folders?.[0]?.name ?? ''
+									// Prefer a folder the user can write to: a read-only one cannot
+									// be picked in the list and saving in it is refused.
+									meta.owner = (folders.find((f) => f.write) ?? folders[0])?.name ?? ''
 								} else {
 									// 'group' is unreachable here (Select only offers user/folder)
 									// but validateName still accepts it for forward-compat.

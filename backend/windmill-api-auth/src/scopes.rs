@@ -165,9 +165,23 @@ pub fn check_route_access(
         format!("{}:{}", required_domain.as_str(), required_action.as_str())
     };
 
+    let path_scoped_job_read = required_domain == ScopeDomain::Jobs
+        && required_action == ScopeAction::Read
+        && token_scopes.iter().any(|s| {
+            ScopeDefinition::from_scope_string(s).is_ok_and(|scope| {
+                scope.domain == "jobs"
+                    && scope.action == "read"
+                    && job_read_scope_paths(&scope).is_some()
+            })
+        });
+    let hint = if path_scoped_job_read {
+        " This route is not limited to given job paths, so a path-scoped jobs:read:<path> does \
+         not grant it; add jobs:read."
+    } else {
+        ""
+    };
     Err(Error::PermissionDenied(format!(
-        "Access denied. Required scope: {}",
-        scope_display
+        "Access denied. Required scope: {scope_display}.{hint}"
     )))
 }
 
@@ -251,6 +265,11 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
         return ScopeAction::Run;
     }
 
+    // Lists a resource's tools; a POST only so that a navigation cannot reach it.
+    if method.eq_ignore_ascii_case("POST") && route_path.contains("/resources/mcp_tools/") {
+        return ScopeAction::Read;
+    }
+
     match method.to_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ScopeAction::Read,
         "POST" | "PUT" | "PATCH" | "DELETE" => ScopeAction::Write,
@@ -277,6 +296,7 @@ fn determine_kind_from_route(route_path: &str) -> Option<String> {
         // still classified by their kind.
         if route_path.starts_with("jobs/run/preview")
             || route_path.starts_with("jobs/run_wait_result/preview")
+            || route_path.starts_with("jobs/run/flow_test/")
         {
             return None;
         }
@@ -347,7 +367,7 @@ fn extract_domain_from_route(
 /// exports) and credential minting (`job_view_token`) are deliberately absent — those are
 /// `jobs:read`. Keep by-id read routes here in sync as they are added, or a run token
 /// loses the ability to follow its own run through them.
-const RUN_WHITELISTED_GET_PATHS: [&'static str; 32] = [
+const RUN_WHITELISTED_GET_PATHS: [&'static str; 35] = [
     "jobs_u/get_flow/",
     "jobs_u/get_root_job_id/",
     "jobs_u/get/",
@@ -361,6 +381,7 @@ const RUN_WHITELISTED_GET_PATHS: [&'static str; 32] = [
     "jobs_u/completed/get/",
     "jobs_u/completed/get_result/",
     "jobs_u/completed/get_result_maybe/",
+    "jobs_u/completed/get_result_shape/",
     "jobs_u/completed/get_timing/",
     "jobs_u/dispatch_events/",
     "jobs_u/getupdate/",
@@ -375,6 +396,8 @@ const RUN_WHITELISTED_GET_PATHS: [&'static str; 32] = [
     "jobs/flow/user_states/",
     "jobs/job_signature/",
     "jobs/wac_approval_urls/",
+    "jobs/flow/approval_step_detail/",
+    "jobs/flow/nested_approvals/",
     "jobs/completed/get/",
     "jobs/completed/get_result/",
     "jobs/completed/get_result_maybe/",
@@ -457,8 +480,9 @@ pub fn has_raw_app_sdk_sentinel(scopes: Option<&[String]>) -> bool {
 /// so reaching one would make a captured SDK token a full account takeover.
 fn is_request_supplied_code_route(suffix: &str) -> bool {
     // Prefixes, so the `_async` variants are covered too.
-    const CODE_ROUTES: [&str; 10] = [
+    const CODE_ROUTES: [&str; 11] = [
         "jobs/run/preview",
+        "jobs/run/flow_test",
         "jobs/run_inline/preview",
         "jobs/run_wait_result/preview",
         "jobs/run/preview_bundle",
@@ -531,7 +555,7 @@ fn app_embed_job_route_allowed(suffix: &str) -> bool {
     // `get_root_job_id` is intentionally absent: its handler has no access check at
     // all (returns any job's root id by id) and the app never calls it, so denying
     // it costs nothing and avoids leaking a foreign job's flow lineage.
-    const ALLOWED: [&str; 15] = [
+    const ALLOWED: [&str; 16] = [
         "jobs_u/get/",
         "jobs_u/getupdate/",
         "jobs_u/getupdate_sse/",
@@ -545,6 +569,7 @@ fn app_embed_job_route_allowed(suffix: &str) -> bool {
         "jobs_u/completed/get/",
         "jobs_u/completed/get_result/",
         "jobs_u/completed/get_result_maybe/",
+        "jobs_u/completed/get_result_shape/",
         "jobs_u/completed/get_timing/",
         "jobs_u/queue/cancel/",
     ];
@@ -572,7 +597,7 @@ fn resource_metadata_route_allowed(suffix: &str) -> bool {
 /// a direct `require_job_within_read_scope`. `jobs/result_by_id/` is absent because it
 /// resolves a node up through the enclosing flows, past the job the check admitted.
 /// A route added here without that check serves a path-scoped token every job.
-const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 25] = [
+const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 28] = [
     "jobs_u/get/",
     "jobs_u/get_logs/",
     "jobs_u/get_completed_logs_tail/",
@@ -584,6 +609,7 @@ const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 25] = [
     "jobs_u/completed/get/",
     "jobs_u/completed/get_result/",
     "jobs_u/completed/get_result_maybe/",
+    "jobs_u/completed/get_result_shape/",
     "jobs_u/completed/get_timing/",
     "jobs_u/dispatch_events/",
     "jobs_u/getupdate/",
@@ -591,6 +617,8 @@ const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 25] = [
     "jobs_u/get_log_file/",
     "jobs_u/get_flow/",
     "jobs_u/flow/approval_info/",
+    "jobs/flow/approval_step_detail/",
+    "jobs/flow/nested_approvals/",
     "jobs/run_progress/",
     "jobs/flow/user_states/",
     "jobs/completed/get/",
@@ -1339,13 +1367,17 @@ mod tests {
     #[test]
     fn jobs_run_reads_are_limited_to_the_by_id_poll_routes() {
         let job = "/api/w/test/jobs_u/completed/get_result/019ff012-6b1e-0d6b-fc0d-0c85d34d9cec";
+        let shape =
+            "/api/w/test/jobs_u/completed/get_result_shape/019ff012-6b1e-0d6b-fc0d-0c85d34d9cec";
         let list = "/api/w/test/jobs/list";
         for scope in ["jobs:run", "jobs:run:scripts:u/admin/script"] {
             // Following the run it started stays available...
-            assert!(
-                check_route_access(&[scope.to_string()], job, "GET").is_ok(),
-                "{scope} must reach the by-id job poll routes"
-            );
+            for route in [job, shape] {
+                assert!(
+                    check_route_access(&[scope.to_string()], route, "GET").is_ok(),
+                    "{scope} must reach the by-id job poll route {route}"
+                );
+            }
             // ...but a run grant is not a licence to enumerate the workspace's jobs.
             assert!(
                 check_route_access(&[scope.to_string()], list, "GET").is_err(),
@@ -1443,6 +1475,7 @@ mod tests {
         for route in [
             format!("jobs_u/get/{id}"),
             format!("jobs_u/completed/get_result/{id}"),
+            format!("jobs_u/completed/get_result_shape/{id}"),
             format!("jobs_u/getupdate_sse/{id}"),
             format!("jobs_u/flow/approval_info/{id}"),
             "jobs/list".to_string(),
@@ -1820,6 +1853,9 @@ mod tests {
             assert!(check_route_access(&["jobs:run:dependencies".into()], path, "POST").is_err());
         }
 
+        // Replaces flow steps with code named by job id, as a preview does.
+        assert!(is_request_supplied_code_route("jobs/run/flow_test/f/x/y"));
+
         // Preview/bundle runs have no deployed path and their handlers require the
         // broad `jobs:run` scope, so the derived scope must not carry a kind.
         for path in [
@@ -1828,6 +1864,7 @@ mod tests {
             "/api/w/ws/jobs/run/preview_flow",
             "/api/w/ws/jobs/run_wait_result/preview",
             "/api/w/ws/jobs/run_wait_result/preview_flow",
+            "/api/w/ws/jobs/run/flow_test/f/x/y",
         ] {
             assert_eq!(
                 scope_for_route("POST", path).as_deref(),

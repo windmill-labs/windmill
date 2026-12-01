@@ -37,6 +37,9 @@ use windmill_audit::{
 use windmill_common::hub_resource_types::{self, SyncSource};
 use windmill_common::utils::HTTP_CLIENT_PERMISSIVE as HTTP_CLIENT;
 use windmill_common::DB;
+use windmill_common::{
+    client_ip::RequestPeer, global_settings::INSTANCE_IP_ALLOWLIST_SETTING, instance_ip_allowlist,
+};
 
 use ee_oss::validate_license_key;
 use windmill_common::usernames::generate_instance_username_for_all_users;
@@ -149,6 +152,8 @@ pub fn global_service() -> Router {
         // `/envs` stays for callers that found the route in the code.
         .route("/local", get(get_local_settings))
         .route("/envs", get(get_local_settings))
+        .route("/client_ip_diagnostics", get(client_ip_diagnostics))
+        .route("/client_ip_trust", get(client_ip_trust))
         .route(
             "/global/{key}",
             post(set_global_setting).get(get_global_setting),
@@ -802,6 +807,29 @@ pub async fn get_local_settings(
     Ok(Json(serde_json::Value::Object(settings)))
 }
 
+/// What the server believes about the caller's own request and the proxies it has seen, so a
+/// superadmin can tell whether client addresses are recorded or only the proxy's.
+async fn client_ip_diagnostics(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    parts: axum::http::request::Parts,
+) -> error::JsonResult<windmill_common::client_ip::ClientIpDiagnostics> {
+    require_super_admin(&db, &authed).await?;
+    Ok(Json(windmill_common::client_ip::diagnose(
+        &parts.extensions,
+        &parts.headers,
+    )))
+}
+
+/// Whether a whole private range is trusted as proxies, for whoever is restricting a token to IP
+/// addresses: a host on that network can then claim an allowed one. Any signed-in user, not
+/// anonymous callers, who would learn whether forwarding headers from inside are believed.
+async fn client_ip_trust(_authed: ApiAuthed) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "private_ranges_trusted": windmill_common::client_ip::private_ranges_trusted()
+    }))
+}
+
 #[derive(serde::Deserialize)]
 pub struct Value {
     pub value: Option<serde_json::Value>,
@@ -824,7 +852,7 @@ pub async fn delete_global_setting(db: &DB, key: &str) -> error::Result<()> {
     Ok(())
 }
 /// Returns true when `key` is one of the workspace-fairness settings whose
-/// writes must be gated to cloud only.
+/// writes require an Enterprise license.
 fn is_workspace_fairness_setting(key: &str) -> bool {
     matches!(
         key,
@@ -847,12 +875,26 @@ async fn workspace_fairness_settings_allowed() -> bool {
 pub async fn set_global_setting(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    request: RequestPeer,
     Path(key): Path<String>,
     Json(value): Json<Value>,
 ) -> error::Result<()> {
     require_super_admin(&db, &authed).await?;
     let value = value.value.unwrap_or(serde_json::Value::Null);
-    set_global_setting_internal(&db, key.clone(), value.clone()).await?;
+    if instance_ip_allowlist::concerns(&key) {
+        // Validate the value itself first, so its own error is the one reported.
+        run_setting_pre_write_hook(&db, &key, &value).await?;
+        let cleared = value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty());
+        let written =
+            std::collections::HashMap::from([(key.clone(), (!cleared).then(|| value.clone()))]);
+        instance_ip_allowlist::write_checked(&db, &written, Some(&request)).await?;
+        run_setting_post_write_hook(&db, &key).await?;
+    } else {
+        set_global_setting_internal(&db, key.clone(), value.clone()).await?;
+    }
+    if key == INSTANCE_IP_ALLOWLIST_SETTING {
+        instance_ip_allowlist::log_write(Some(&value));
+    }
     audit_setting_write(&db, &authed, &key, Some(&value), None).await
 }
 
@@ -878,8 +920,18 @@ async fn audit_instance_action(
 pub async fn set_global_setting_internal(
     db: &DB,
     key: String,
-    value: serde_json::Value,
+    mut value: serde_json::Value,
 ) -> error::Result<()> {
+    if instance_config::contains_redacted_secret(&value) {
+        let current = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT value FROM global_settings WHERE name = $1",
+        )
+        .bind(&key)
+        .fetch_optional(db)
+        .await?;
+        instance_config::restore_redacted_secrets(&key, &mut value, current.as_ref())
+            .map_err(error::Error::BadRequest)?;
+    }
     let should_bump_instance_ai_revision = key == AI_CONFIG_SETTING;
     let value = if key == "retention_period_secs" {
         instance_config::clamp_retention_period(value)
@@ -996,6 +1048,14 @@ async fn run_setting_post_write_hook(db: &DB, key: &str) -> error::Result<()> {
     if key == WORKSPACE_ROLES_SETTING {
         windmill_common::roles::after_instance_roles_write(db).await?;
     }
+    // The other servers apply it on the settings change event; this one at once, so the page
+    // that saved it reads the new trust back.
+    if windmill_common::client_ip::SETTING_KEYS.contains(&key) {
+        windmill_common::client_ip::reload(db).await;
+    }
+    if key == INSTANCE_IP_ALLOWLIST_SETTING {
+        instance_ip_allowlist::reload(db).await;
+    }
     Ok(())
 }
 
@@ -1007,6 +1067,10 @@ async fn run_setting_pre_write_hook(
     value: &serde_json::Value,
 ) -> error::Result<()> {
     match key {
+        k if windmill_common::client_ip::SETTING_KEYS.contains(&k) => {
+            windmill_common::client_ip::validate_setting(k, value)
+                .map_err(|e| error::Error::BadRequest(format!("{k}: {e}")))?;
+        }
         #[cfg(feature = "oauth2")]
         windmill_common::global_settings::OAUTH_SETTING => {
             let previous = windmill_common::global_settings::load_value_from_global_settings(
@@ -1304,11 +1368,19 @@ async fn run_setting_pre_write_hook(
             windmill_common::global_settings::parse_mcp_external_idp(Some(value))
                 .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
         }
+        INSTANCE_IP_ALLOWLIST_SETTING => {
+            instance_ip_allowlist::parse_setting(Some(value))
+                .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
+        }
         MAX_TOKEN_EXPIRATION_DAYS_SETTING => {
             windmill_common::global_settings::parse_max_token_expiration_days(Some(value))
                 .map_err(|e| {
                     error::Error::BadRequest(format!("{MAX_TOKEN_EXPIRATION_DAYS_SETTING}: {e}"))
                 })?;
+        }
+        windmill_common::global_settings::RAW_APP_VERSIONS_TO_KEEP_SETTING => {
+            windmill_common::global_settings::parse_raw_app_versions_to_keep(Some(value))
+                .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
         }
         INSTANCE_BANNER_SETTING => {
             match value {
@@ -1344,12 +1416,22 @@ async fn run_setting_pre_write_hook(
 // Bulk instance config endpoints
 // ---------------------------------------------------------------------------
 
+/// Secrets are redacted on every settings read unless asked for by name, so that a superadmin
+/// token used to inspect the configuration (by a script, a CLI run or an AI assistant) does not
+/// copy every instance credential into its output.
+#[derive(Deserialize)]
+pub struct RevealSecrets {
+    #[serde(default)]
+    pub dangerously_reveal_secrets: bool,
+}
+
 async fn get_instance_config(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    Query(reveal): Query<RevealSecrets>,
 ) -> JsonResult<InstanceConfig> {
     require_super_admin(&db, &authed).await?;
-    let config = InstanceConfig::from_db_for_api(&db)
+    let config = InstanceConfig::from_db_for_api(&db, reveal.dangerously_reveal_secrets)
         .await
         .map_err(|e| error::Error::internal_err(e.to_string()))?;
     Ok(Json(config))
@@ -1358,9 +1440,10 @@ async fn get_instance_config(
 async fn get_instance_config_yaml(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    Query(reveal): Query<RevealSecrets>,
 ) -> error::Result<Response> {
     require_super_admin(&db, &authed).await?;
-    let config = InstanceConfig::from_db_for_api(&db)
+    let config = InstanceConfig::from_db_for_api(&db, reveal.dangerously_reveal_secrets)
         .await
         .map_err(|e| error::Error::internal_err(e.to_string()))?;
     let yaml = config
@@ -1375,17 +1458,30 @@ async fn get_instance_config_yaml(
 async fn set_instance_config(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    request: RequestPeer,
     Json(desired): Json<InstanceConfig>,
 ) -> error::Result<()> {
     require_super_admin(&db, &authed).await?;
+    apply_instance_config(&db, &authed, &request, desired).await
+}
 
-    let current = InstanceConfig::from_db(&db)
+async fn apply_instance_config(
+    db: &DB,
+    authed: &ApiAuthed,
+    request: &RequestPeer,
+    desired: InstanceConfig,
+) -> error::Result<()> {
+    let current = InstanceConfig::from_db(db)
         .await
         .map_err(|e| error::Error::internal_err(e.to_string()))?;
 
-    let desired_map = desired.global_settings.to_settings_map();
+    let mut desired_map = desired.global_settings.to_settings_map();
     if !desired_map.is_empty() {
         let current_map = current.global_settings.to_settings_map();
+        for (key, value) in desired_map.iter_mut() {
+            instance_config::restore_redacted_secrets(key, value, current_map.get(key))
+                .map_err(error::Error::BadRequest)?;
+        }
         let mut settings_diff =
             instance_config::diff_global_settings(&current_map, &desired_map, ApplyMode::Merge);
         let ai_config_changed = settings_diff
@@ -1427,7 +1523,13 @@ async fn set_instance_config(
             run_setting_pre_write_hook(&db, WORKSPACE_ROLES_SETTING, &serde_json::Value::Null)
                 .await?;
         }
-        let auditor = InstanceConfigAuditor { db: &db, author: &authed, source: None };
+        let ip_allowlist_written = instance_ip_allowlist::take_concerned(&mut settings_diff);
+        instance_ip_allowlist::write_checked(db, &ip_allowlist_written, Some(request)).await?;
+        let auditor = InstanceConfigAuditor { db, author: authed, source: None };
+        for (key, value) in &ip_allowlist_written {
+            instance_config::ConfigWriteObserver::setting_written(&auditor, key, value.as_ref())
+                .await?;
+        }
         // The external-instance write removes its own key from the diff.
         windmill_common::external_instance_pg::write_external_instance_pg_from_diff(
             &db,
@@ -1442,11 +1544,15 @@ async fn set_instance_config(
         if ai_config_changed {
             bump_instance_ai_config_revision();
         }
+        if let Some(v) = ip_allowlist_written.get(INSTANCE_IP_ALLOWLIST_SETTING) {
+            instance_ip_allowlist::log_write(v.as_ref());
+        }
         for key in settings_diff
             .upserts
             .iter()
             .map(|(k, _)| k)
             .chain(settings_diff.deletes.iter())
+            .chain(ip_allowlist_written.keys())
         {
             run_setting_post_write_hook(&db, key).await?;
         }
@@ -1478,7 +1584,7 @@ async fn set_instance_config(
         instance_config::apply_configs_diff(
             &db,
             &configs_diff,
-            &InstanceConfigAuditor { db: &db, author: &authed, source: None },
+            &InstanceConfigAuditor { db, author: authed, source: None },
         )
         .await
         .map_err(|e| error::Error::internal_err(e.to_string()))?;
@@ -1491,6 +1597,7 @@ pub async fn get_global_setting(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     Path(key): Path<String>,
+    Query(reveal): Query<RevealSecrets>,
 ) -> JsonResult<serde_json::Value> {
     if !key.starts_with("default_error_handler_")
         && !key.starts_with("default_recovery_handler_")
@@ -1519,6 +1626,9 @@ pub async fn get_global_setting(
         // would be refused, and they are usually not a superadmin. Not a secret: pointing
         // any MCP client at the instance discovers the same answer.
         && key != MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING
+        // A devops editing a worker group reads it to know whether a fairness reserve would
+        // ever pull a job.
+        && key != WORKSPACE_FAIRNESS_ENABLED_SETTING
     {
         require_super_admin(&db, &authed).await?;
     }
@@ -1532,7 +1642,11 @@ pub async fn get_global_setting(
         .await?
         .map(|x| x.value);
 
-    Ok(Json(value.unwrap_or_else(|| serde_json::Value::Null)))
+    let mut value = value.unwrap_or(serde_json::Value::Null);
+    if !reveal.dangerously_reveal_secrets {
+        instance_config::redact_setting_secrets(&key, &mut value);
+    }
+    Ok(Json(value))
 }
 
 #[cfg(feature = "enterprise")]
@@ -1565,6 +1679,7 @@ async fn github_app_stale_webhooks(
 async fn list_global_settings(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    Query(reveal): Query<RevealSecrets>,
 ) -> JsonResult<Vec<GlobalSetting>> {
     require_super_admin(&db, &authed).await?;
     let settings = sqlx::query_as!(GlobalSetting, "SELECT name, value FROM global_settings")
@@ -1572,6 +1687,12 @@ async fn list_global_settings(
         .await?
         .into_iter()
         .filter(|s| !instance_config::is_withheld_server_secret(&s.name))
+        .map(|mut s| {
+            if !reveal.dangerously_reveal_secrets {
+                instance_config::redact_setting_secrets(&s.name, &mut s.value);
+            }
+            s
+        })
         .collect();
 
     Ok(Json(settings))
@@ -1590,7 +1711,7 @@ pub async fn send_stats(Extension(db): Extension<DB>, authed: ApiAuthed) -> Resu
         &HTTP_CLIENT,
         &db,
         windmill_common::stats_oss::SendStatsReason::Manual,
-        false,
+        windmill_common::stats_oss::get_disable_stats_setting(&db).await,
     )
     .await?;
 
@@ -1631,7 +1752,7 @@ pub async fn get_stats(
     let stats = windmill_common::stats_oss::get_stats_payload(
         &db,
         &windmill_common::stats_oss::SendStatsReason::Manual,
-        false,
+        windmill_common::stats_oss::get_disable_stats_setting(&db).await,
     )
     .await?;
     let json =
@@ -2057,7 +2178,12 @@ async fn create_external_instance_pg_database(
     let tag = body.tag.as_deref().unwrap_or("datatable");
     let mut tx = db.begin().await?;
     windmill_common::external_instance_pg::create_external_instance_database_unchecked(
-        &db, &mut tx, &dbname, tag, None,
+        &db,
+        &mut tx,
+        &dbname,
+        tag,
+        None,
+        &[],
     )
     .await?;
     tx.commit().await?;

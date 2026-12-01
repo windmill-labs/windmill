@@ -6,6 +6,8 @@
 	import { thinkingPreferences } from './thinkingPreferences.svelte'
 	import CodeDisplay from './script/CodeDisplay.svelte'
 	import LinkRenderer from './LinkRenderer.svelte'
+	import MarkdownImage from './MarkdownImage.svelte'
+	import { messageS3Object } from './messageS3Object'
 	import {
 		extractCandidatePaths,
 		remarkWindmillPaths,
@@ -87,22 +89,15 @@
 
 	// A flow step can return a file rather than text; the raw JSON would be
 	// unreadable, so hand it to the result viewer instead of the markdown renderer.
-	const s3Object = $derived.by(() => {
-		if (!message.content.startsWith('{')) return undefined
-		try {
-			const parsed = JSON.parse(message.content)
-			return parsed?.type === 'windmill_s3_object' && parsed?.s3 ? parsed : undefined
-		} catch {
-			return undefined
-		}
-	})
+	const s3Object = $derived(messageS3Object(message.content))
 
 	const candidatePaths = $derived(extractCandidatePaths(message.content))
-	const reasoningPlugins = [gfmPlugin(), { renderer: { a: LinkRenderer } }]
+	const reasoningPlugins = [gfmPlugin(), { renderer: { a: LinkRenderer, img: MarkdownImage } }]
 	const rendererPlugin = {
 		renderer: {
 			pre: CodeDisplay,
-			a: LinkRenderer
+			a: LinkRenderer,
+			img: MarkdownImage
 		}
 	}
 

@@ -10,6 +10,7 @@
 
 <script lang="ts">
 	import { setContext, untrack } from 'svelte'
+	import { setImageOpener } from '$lib/components/common/image/imageOpener'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import type AIChat from '$lib/components/copilot/chat/AIChat.svelte'
 	import ComposerPlaceholder from '$lib/components/copilot/chat/ComposerPlaceholder.svelte'
@@ -36,14 +37,23 @@
 	import { sendUserToast } from '$lib/toast'
 	import { truncate } from '$lib/utils'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import { copilotInfo, copilotWorkspace } from '$lib/aiStore'
-	import { loadCopilot } from '$lib/components/copilot/loadCopilot'
-	import { Archive, ArchiveRestore, EllipsisVertical, GitFork, Pencil, Trash2 } from 'lucide-svelte'
+	import { loadWorkspaceCopilotInfo } from '$lib/aiStore'
+	import CloseButton from '$lib/components/common/CloseButton.svelte'
+	import {
+		AlertTriangle,
+		Archive,
+		ArchiveRestore,
+		EllipsisVertical,
+		GitFork,
+		Pencil,
+		Trash2
+	} from 'lucide-svelte'
 	import SessionChangesBar from './SessionChangesBar.svelte'
 	import { sessionHandEdits } from './sessionHandEdits.svelte'
 	import SessionShareButton from './SessionShareButton.svelte'
 	import {
 		deleteSessionsForWorkspace,
+		dismissReplacedModel,
 		getEffectiveWorkspaceId,
 		moveSessionToNewFork,
 		moveSessionToWorkspace,
@@ -52,7 +62,7 @@
 		getSessionDraftAttachments,
 		setSessionDraftAttachments,
 		peekSessionAutoSend,
-		getSessionAutoSendDomElement,
+		getSessionAutoSendPick,
 		takeSessionAutoSend,
 		reconcileAfterWorkspaceChange,
 		renameSession,
@@ -68,24 +78,32 @@
 	import { fixupUrlAfterWorkspaceSwitch } from '$lib/components/sidebar/workspaceSwitchUrl'
 	import { getOrCreateRuntime, removeSession } from './sessionRuntime.svelte'
 	import { splitterPointerCapture } from '$lib/utils/splitterPointerCapture'
+	import { overlayStack, setOverlayHost } from '$lib/components/common/overlayHost.svelte'
 	import { AIWorkMode } from '$lib/components/copilot/chat/workMode'
 	import { resolvePreviewTab } from './previewRouter'
 	import { whereIs } from './sessionPreviewTabs.svelte'
 
 	let {
 		sessionId,
-		headerInPage = false,
+		onScreen = false,
 		covered = false,
 		previewTabName
 	}: {
 		sessionId: string
-		/** True for the session the page is showing: its header rides the page header bar. */
-		headerInPage?: boolean
+		/** True for the session the sessions page is showing, with its route open: its header
+		 *  rides the page header bar, and only it may send, take focus or refetch its
+		 *  AI config. The page stays mounted, hidden, while the user is on other pages. */
+		onScreen?: boolean
 		/** True while the page holds this wrapper inert under an overlay, where nothing takes focus. */
 		covered?: boolean
 		/** The name the preview's tab strip shows for a tab, without its side marker. */
 		previewTabName: (tab: SessionPreviewTab) => string
 	} = $props()
+
+	// The overlays stay on the viewport and its stack. While this column is off screen they are
+	// not drawn and their window keys go quiet: a dialog left open would otherwise cover the
+	// page the user went to, and its Enter would confirm it there.
+	setOverlayHost({ el: () => undefined, drawers: overlayStack(), active: () => onScreen })
 
 	// Parent keys by sessionId; this wrapper only mounts when the session exists.
 	// Captured at script-init so we can synchronously bind context.
@@ -94,6 +112,7 @@
 
 	if (runtime) {
 		setContext<AIChatManager>('aiChatManager', runtime.manager)
+		setImageOpener((source, label) => runtime.manager.openImage?.(source, label))
 	}
 
 	// Reactive session reference (mutations to summary/target propagate via the $state proxy).
@@ -137,7 +156,7 @@
 	// an intent this wrapper will not claim — stale, or armed on a session the
 	// page is only keeping warm in the background — still gets a composer, whose
 	// mount-time empty draft would otherwise erase the prompt from the record.
-	const armedAtInit = sessionState.currentSessionId === sessionId && peekSessionAutoSend(sessionId)
+	const armedAtInit = untrack(() => onScreen) && peekSessionAutoSend(sessionId)
 
 	// The composer's text before AIChat mounts, typed into the placeholder, and then the real
 	// composer's initial draft.
@@ -171,18 +190,18 @@
 	// and the prompt to never be sent. Claimed only for the session the user
 	// landed on; a background wrapper would fire the turn off-screen.
 	$effect(() => {
-		if (sessionState.currentSessionId !== sessionId) return
+		if (!onScreen) return
 		if (!session?.autoSendDraftAt || !runtime) return
 		untrack(() => {
 			const prompt = getSessionDraftPrompt(sessionId)
-			const domElement = getSessionAutoSendDomElement(sessionId)
+			const pick = getSessionAutoSendPick(sessionId)
 			// takeSessionAutoSend clears the intent whether or not it is still
 			// fresh, so this cannot re-enter on the next dependency change.
 			if (!takeSessionAutoSend(sessionId) || !prompt) return
 			// sendOrQueue, not sendRequest: a reused session may already be mid-turn.
-			// The runtime's beforeSend awaits loadCopilot for the committed
-			// workspace, so this cannot race the model config on a cold session.
-			runtime.manager.sendOrQueue(prompt, domElement ? [domElement] : undefined)
+			// Each request awaits the config of the committed workspace, so this
+			// cannot race the model config on a cold session.
+			runtime.manager.sendOrQueue(prompt, pick ? [pick] : undefined)
 		})
 	})
 
@@ -190,19 +209,15 @@
 	// session running in a fork reads as that fork rather than as the navigation workspace.
 	const actingWorkspaceId = $derived(session ? getEffectiveWorkspaceId(session) : undefined)
 
-	// Load copilot config (models, providers) for the workspace the session acts
-	// on, not the navigation workspace — a session deliberately leaves
-	// $workspaceStore on the nav workspace, so keying off it would pick the model
-	// and provider from the wrong workspace's AI config for a fork-scoped session.
-	// Only the active session may write this: copilotInfo/copilotSessionModel are
-	// global, and warm background wrappers (each in their own workspace) would
-	// otherwise race to clobber the active chat's model config.
+	// Refetch the AI config of the session's workspace, not of the tab's, each time it comes on
+	// screen: it may have changed elsewhere, or have failed to load.
 	$effect(() => {
-		if (sessionState.currentSessionId !== sessionId) return
+		if (!onScreen) return
 		const ws = actingWorkspaceId ?? $workspaceStore
-		if (ws) {
-			loadCopilot(ws)
-		}
+		if (!ws) return
+		loadWorkspaceCopilotInfo(ws, true).catch((e) =>
+			console.error(`Failed to load the AI config of workspace ${ws}`, e)
+		)
 	})
 
 	let summaryInput: EditableInput | undefined = $state(undefined)
@@ -300,19 +315,20 @@
 	}
 
 	// Focus the chat input whenever this session is the active one.
-	// The textarea is disabled until copilotInfo loads (otherwise focus is
+	// The textarea is disabled until the session's AI config loads (otherwise focus is
 	// a silent no-op), so we wait for that too. Triggers on initial mount,
 	// warm-session switch via the picker, and the moment copilot finishes
 	// loading.
 	let aiChat: AIChat | undefined = $state(undefined)
 	$effect(() => {
-		if (sessionState.currentSessionId !== sessionId) {
-			// The user left for another session: coming back is an activation, which focuses.
+		if (!onScreen) {
+			// The user left for another session or page: coming back is an activation, which
+			// focuses.
 			handoff = undefined
 			return
 		}
 		if (!aiChat) return
-		if (!$copilotInfo.enabled) return
+		if (!runtime?.manager.aiInfo?.enabled) return
 		const chat = aiChat
 		const selection = handoff
 		handoff = undefined
@@ -321,15 +337,15 @@
 	})
 
 	// The real composer is disabled until the copilot config of the workspace it acts on is in,
-	// so the active session keeps the placeholder, which takes typing, until then. Latched: a
+	// so the active session keeps the placeholder, which takes typing, until then (or until that
+	// load fails, which would otherwise hide the transcript for good). Latched: a
 	// later config reload must not swap a mounted chat, and its transcript, back out.
 	let chatShown = false
 	const showChat = $derived.by(() => {
 		chatShown ||=
 			!!aiChatComponent.current &&
 			!placeholderComposing &&
-			(sessionState.currentSessionId !== sessionId ||
-				$copilotWorkspace === (actingWorkspaceId ?? $workspaceStore))
+			(!onScreen || !!runtime?.manager.aiInfo || !!runtime?.manager.aiInfoFailed)
 		return chatShown
 	})
 
@@ -627,11 +643,32 @@
 	{#snippet sessionEmptyHint()}<div class="flex-1 min-h-0"></div>{/snippet}
 
 	{#snippet inputPreface()}
-		<!-- gap-1 (4px) spaces the archived banner and the changes bar when both
+		<!-- gap-1 (4px) spaces the banners and the changes bar when several
 		     are visible. Each renders a single in-flow root (or nothing); the diff
 		     drawer is position:fixed, so it doesn't count as a flex item — no stray
 		     gap when only one shows. -->
 		<div class="flex flex-col gap-1">
+			{#if session.replacedModel && session.model}
+				{@const replaced = session.replacedModel}
+				{@const current = session.model}
+				<!-- Two providers can offer a model of the same name. -->
+				{@const sameName = replaced.model === current.model}
+				<div class="{bannerClass} bg-surface-tertiary" role="status">
+					<div class="flex flex-row items-center gap-2 min-w-0">
+						<AlertTriangle class="w-4 h-4 shrink-0 text-tertiary" />
+						<span class="text-primary min-w-0 break-words">
+							{replaced.model}{sameName ? ` (${replaced.provider})` : ''} is not available here. This
+							session now uses {current.model}{sameName ? ` (${current.provider})` : ''}.
+						</span>
+					</div>
+					<CloseButton
+						small
+						noBg
+						title="Dismiss"
+						onClick={() => dismissReplacedModel(session.id)}
+					/>
+				</div>
+			{/if}
 			{#if session.archived && !isUnavailable}
 				<!-- Unarchive is only meaningful when the workspace is still live:
 				     putSession refuses to resurrect a session whose workspace is gone,
@@ -655,6 +692,7 @@
 			{/if}
 			<SessionChangesBar
 				{session}
+				{onScreen}
 				onMove={(workspaceId) => moveAndActivate(workspaceId)}
 				onCreateForkAndMove={(fork) => createForkAndMove(fork)}
 				onArchive={() => archiveAndReset()}
@@ -761,7 +799,7 @@
 		/>
 	{/snippet}
 
-	{#if headerInPage}
+	{#if onScreen}
 		<!-- The chat's own header row is the page header on this route: the session's name is its
 		     breadcrumb, and the menu is its action. The workspace it acts on is named by the
 		     breadcrumb's own workspace part, the way every other route names it — a session in a
@@ -790,6 +828,7 @@
 							hideHeader
 							hideModeSelector
 							wideLayout
+							stickyUserMessage
 							initialInstructions={draftText}
 							onDraftChange={(text) => setSessionDraftPrompt(sessionId, text)}
 							initialAttachments={armedAtInit ? undefined : getSessionDraftAttachments(sessionId)}
@@ -824,7 +863,7 @@
 										? 'Ask followup'
 										: (previewedItemPlaceholder ?? composerPlaceholder)}
 									disabled={isUnavailable || !!session.archived}
-									autofocus={sessionState.currentSessionId === sessionId && !covered}
+									autofocus={onScreen && !covered}
 									onSelectionChange={(selection) => (handoff = selection ?? null)}
 									onCompositionChange={(composing) => (placeholderComposing = composing)}
 								/>

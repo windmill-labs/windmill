@@ -364,6 +364,14 @@ async fn set_postgres_trigger_config(
     else {
         return Err(Error::BadRequest("Invalid postgres config".to_string()));
     };
+    // The listener streams the database's changes as the saver, so this takes the scope the
+    // trigger and slot routes take on the same resource.
+    check_scopes(&authed, || {
+        format!(
+            "postgres_triggers:write:{}",
+            postgres_config.postgres_resource_path
+        )
+    })?;
 
     if postgres_config.basic_mode.unwrap_or(false) {
         let mut pg_connection = get_default_pg_connection(
@@ -568,6 +576,18 @@ async fn set_config(
         TriggerKind::Azure => set_azure_trigger_config(&w_id, authed.clone(), &db, nc).await?,
         _ => nc,
     };
+
+    // The listener runs a capture's `$script:`/`$flow:` URL as its saver, as it does a
+    // trigger's, so the URL takes the trigger save's Hub rule. A capture keeps nothing to compare.
+    #[cfg(feature = "websocket")]
+    if matches!(nc.trigger_kind, TriggerKind::Websocket) {
+        use windmill_api_auth::composed::check_new_hub_paths;
+        use windmill_trigger::TriggerCrud;
+        let config = serde_json::to_value(&nc.trigger_config)?;
+        let new = windmill_trigger_websocket::WebsocketTrigger::config_runnables(&config);
+        check_new_hub_paths(&new, &[], &authed, &db, &w_id).await?;
+        windmill_api_auth::check_run_scopes(&authed, &new)?;
+    }
 
     let mut tx = user_db.begin(&authed).await?;
     if matches!(nc.trigger_kind, TriggerKind::Postgres) {
@@ -1025,6 +1045,11 @@ pub async fn insert_capture_payload(
     preprocessor_args: PushArgsOwned,
     owner: &str,
 ) -> Result<()> {
+    // A capture is replayed as its tester's job, so it holds what the trigger would deliver.
+    let [main_args, preprocessor_args] = [main_args, preprocessor_args].map(|mut args| {
+        args.sanitize_untrusted();
+        args.omit_untrusted_interpolation()
+    });
     sqlx::query!(
         r#"
     INSERT INTO 

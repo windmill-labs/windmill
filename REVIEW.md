@@ -30,6 +30,18 @@ If the prompt context provides a `PR AUTHOR` (GitHub login) and the verdict is N
 - Read additional files only when the diff is not enough to validate a finding.
 - Do not modify any files.
 
+## Accepted risks
+
+Some security trade-offs are decided on purpose and recorded where the code they concern is
+documented. Do not report them as findings; do report a change that widens one beyond what its
+record describes.
+
+- **Client IP default proxy trust** (`backend/windmill-common/src/client_ip.rs`,
+  `docs/auth-surface.md` → "The client IP"): with `TRUSTED_PROXIES` unset, the private ranges are
+  trusted as proxies, token IP allowlists included, so a host on the private network can name its
+  own client address. Setting `TRUSTED_PROXIES` to the actual proxies' addresses (not `private`)
+  closes it.
+
 ## Severity triage
 
 Tag each finding with a severity. Always report P0 and P1. Report P2 only when the diff invites it (a new `pub fn`, a new module, a new exported component, a meaningful refactor).

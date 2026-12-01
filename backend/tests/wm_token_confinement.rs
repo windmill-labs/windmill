@@ -52,6 +52,7 @@ async fn wm_token(email: &str, is_admin: bool) -> String {
         scopes: None,
         token_prefix: None,
         mcp_client: None,
+        capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
     };
     create_jwt_token(
         authed,
@@ -1129,6 +1130,10 @@ async fn test_privilege_gates_reject_a_job_token_directly(
             job_id,
             credential_expiry: None,
             mcp_client: None,
+            capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+            allowed_ips: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
         }
     }
 
@@ -1224,6 +1229,45 @@ async fn test_privilege_gates_reject_a_job_token_directly(
         .is_ok(),
         "an unelevated job token is left to the confinement check, not refused here"
     );
+
+    Ok(())
+}
+
+/// A database source named by a `$res:` path is held to the token's resource scopes like any
+/// other read of that resource, the instance database included, even for a token carrying its
+/// owner's superadmin rights.
+#[sqlx::test(fixtures("preserve_on_behalf_of"))]
+async fn test_pg_source_is_held_to_resource_scopes(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api");
+
+    let resp = authed(
+        client().post(format!("{base}/users/tokens/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({
+        "label": "scoped",
+        "scopes": ["workspaces:write"],
+        "workspace_id": "test-workspace",
+        "super_admin": true,
+    }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201);
+    let scoped = resp.text().await?;
+
+    let resp = authed(
+        client().post(format!(
+            "{base}/w/test-workspace/workspaces/get_datatable_full_schema"
+        )),
+        &scoped,
+    )
+    .json(&json!({ "source": "$res:CUSTOM_INSTANCE_DB/windmill" }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
 
     Ok(())
 }

@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.873.0
+  version: 1.894.1
   title: Windmill API
 
   contact:
@@ -36,6 +36,26 @@ paths:
       responses:
         "200":
           description: git version of backend
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /client_ip:
+    get:
+      summary: get the caller's IP address
+      description: |
+        The address of the client making the request, as token IP allowlists see it: forwarding
+        headers are believed only from the proxies in TRUSTED_PROXIES, or, when it is unset, from
+        loopback and the private ranges, never from Cloudflare. Behind a proxy that is not trusted,
+        this is the proxy's address. Empty when the server cannot tell.
+      operationId: getClientIp
+      tags:
+        - settings
+      security: []
+      responses:
+        "200":
+          description: the caller's IP address
           content:
             text/plain:
               schema:
@@ -446,6 +466,89 @@ paths:
               schema:
                 type: string
 
+  /auth/login/totp/setup:
+    post:
+      security: []
+      summary: start the two-factor setup an instance requires, before a session exists
+      operationId: loginTotpSetup
+      tags:
+        - user
+      requestBody:
+        description: the credentials of a password account that has no second factor yet
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+              required:
+                - email
+                - password
+      responses:
+        "200":
+          description: the secret to register in an authenticator app
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret:
+                    type: string
+                  otpauth_url:
+                    type: string
+                required:
+                  - secret
+                  - otpauth_url
+
+  /auth/login/totp/enable:
+    post:
+      security: []
+      summary: turn on the second factor started by loginTotpSetup and log in
+      operationId: loginTotpEnable
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+                code:
+                  type: string
+              required:
+                - email
+                - password
+                - code
+      responses:
+        "200":
+          description: >
+            Two-factor authentication is on and the session cookie is set. Returns
+            the recovery codes, shown only once.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recovery_codes:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - recovery_codes
+
   /auth/logout:
     post:
       security: []
@@ -673,6 +776,199 @@ paths:
             text/plain:
               schema:
                 type: string
+
+  /users/totp:
+    get:
+      summary: get whether two-factor authentication is enabled for the current user
+      operationId: getTotpStatus
+      tags:
+        - user
+      responses:
+        "200":
+          description: two-factor status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  required:
+                    type: boolean
+                    description: whether the instance requires two-factor authentication for password logins
+                required:
+                  - enabled
+                  - required
+
+  /users/totp/setup:
+    post:
+      summary: start two-factor setup by generating a new authenticator secret
+      operationId: setupTotp
+      tags:
+        - user
+      requestBody:
+        description: the account's current password
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+              required:
+                - password
+      responses:
+        "200":
+          description: the secret to register in an authenticator app
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret:
+                    type: string
+                  otpauth_url:
+                    type: string
+                required:
+                  - secret
+                  - otpauth_url
+
+  /users/totp/enable:
+    post:
+      summary: enable two-factor authentication with a code from the secret generated by setup
+      operationId: enableTotp
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+              required:
+                - code
+      responses:
+        "200":
+          description: two-factor authentication enabled, with its recovery codes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recovery_codes:
+                    type: array
+                    description: single-use codes accepted in place of an authenticator code, shown only once
+                    items:
+                      type: string
+                required:
+                  - recovery_codes
+
+  /users/totp/recovery_codes:
+    post:
+      summary: replace the recovery codes, with a current code or a recovery code
+      operationId: regenerateTotpRecoveryCodes
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+              required:
+                - code
+      responses:
+        "200":
+          description: the new recovery codes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recovery_codes:
+                    type: array
+                    description: single-use codes accepted in place of an authenticator code, shown only once
+                    items:
+                      type: string
+                required:
+                  - recovery_codes
+
+  /users/totp/disable:
+    post:
+      summary: disable two-factor authentication with a current code or a recovery code
+      operationId: disableTotp
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+              required:
+                - code
+      responses:
+        "200":
+          description: two-factor authentication disabled
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /users/totp/reset/{user}:
+    post:
+      summary: remove the two-factor authentication of a user (require super admin)
+      operationId: resetTotpOfUser
+      tags:
+        - user
+      parameters:
+        - name: user
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: two-factor authentication removed
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /users/totp/enabled:
+    get:
+      summary: list the users who have two-factor authentication (require super admin)
+      operationId: listTotpEnabledUsers
+      tags:
+        - user
+      responses:
+        "200":
+          description: the emails of the users with two-factor authentication on
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  required:
+                    type: boolean
+                    description: whether the instance requires two-factor authentication for password logins
+                  users:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - required
+                  - users
 
   /users/set_password_of/{user}:
     post:
@@ -1903,6 +2199,7 @@ paths:
         - setting
       parameters:
         - $ref: "#/components/parameters/Key"
+        - $ref: "#/components/parameters/DangerouslyRevealSecrets"
       responses:
         "200":
           description: status
@@ -1989,6 +2286,48 @@ paths:
           content:
             application/json:
               schema: {}
+
+  /settings/client_ip_trust:
+    get:
+      summary: whether a whole private range is trusted as proxies
+      description: |
+        Any signed-in user. True while a whole private range is trusted as proxies (the default
+        with nothing configured, `private`, or a range such as 10.0.0.0/8): a host on the
+        instance's private network can then claim an address a token's allowlist accepts.
+      operationId: getClientIpTrust
+      tags:
+        - setting
+      responses:
+        "200":
+          description: whether a whole private range is trusted as proxies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  private_ranges_trusted:
+                    type: boolean
+                required:
+                  - private_ranges_trusted
+
+  /settings/client_ip_diagnostics:
+    get:
+      summary: what the server believes about the caller's client IP and the proxies it has seen
+      description: |
+        Superadmin only. How the server resolves the client address of this very request, which
+        proxies it trusts for token IP allowlists (enforced) and, when it differs by Cloudflare, for
+        audit entries and login rate limits (attributed), and the peers whose forwarding headers
+        were not believed, as seen by the server process answering.
+      operationId: getClientIpDiagnostics
+      tags:
+        - setting
+      responses:
+        "200":
+          description: client IP diagnostics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientIpDiagnostics"
 
   /settings/smtp_configured:
     get:
@@ -2717,6 +3056,8 @@ paths:
       operationId: listGlobalSettings
       tags:
         - setting
+      parameters:
+        - $ref: "#/components/parameters/DangerouslyRevealSecrets"
       responses:
         "200":
           description: list of settings
@@ -2760,6 +3101,8 @@ paths:
       operationId: getInstanceConfig
       tags:
         - setting
+      parameters:
+        - $ref: "#/components/parameters/DangerouslyRevealSecrets"
       responses:
         "200":
           description: full instance configuration
@@ -7401,6 +7744,83 @@ paths:
                 items:
                   $ref: "#/components/schemas/ScopeDomain"
 
+  /tokens/introspect:
+    get:
+      summary: describe the token presenting the request
+      description: |
+        Reports what the bearer credential of this request is: its row (label, expiry, bound
+        workspace, scopes, carried admin rights), the identity it acts as in `workspace`, and
+        whether the route layer would admit it on `method` `path`. Only the presented token is
+        ever described. Every token may call it, whatever its scopes.
+      operationId: introspectToken
+      tags:
+        - token
+      parameters:
+        - name: workspace
+          description: workspace to resolve the token's identity in
+          in: query
+          schema:
+            type: string
+        - name: path
+          description: |
+            route to check, either a full `/api/...` path or a path relative to
+            `/api/w/{workspace}/`
+          in: query
+          schema:
+            type: string
+        - name: method
+          description: HTTP method of the route to check (GET by default)
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: what the token is and may do
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenIntrospection"
+
+  /tokens/admin_reliance:
+    post:
+      summary: what a token would lose without its owner's workspace admin rights
+      description: |
+        For each workspace the caller administers among `workspace_ids` (every one when
+        omitted), what a token with these scopes reaches only through the caller's admin
+        role: folders they are not a member of, other users' items not shared with them,
+        resources the runnables the scopes name reference, and admin-only
+        actions the scopes allow. Workspaces with nothing to report are left out. Refused to
+        a credential that is scoped or withholds admin rights.
+      operationId: getTokenAdminReliance
+      tags:
+        - token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                workspace_ids:
+                  type: array
+                  items:
+                    type: string
+                scopes:
+                  type: array
+                  items:
+                    type: string
+                read_only:
+                  type: boolean
+      responses:
+        "200":
+          description: what each workspace would lose
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TokenAdminReliance"
+
   /users/tokens/create:
     post:
       summary: create token
@@ -7662,6 +8082,49 @@ paths:
               schema:
                 type: string
 
+  /users/tokens/update_limits/{token_prefix}:
+    post:
+      summary: update expiration and allowed IPs of an existing token (owner only)
+      description: |
+        Tightening (an earlier expiration, a narrower IP list) is always allowed on a token you
+        created. Widening is allowed only as far as the calling token could mint a new token
+        with the same rights, and a later expiration is capped by `max_token_expiration_days`.
+      operationId: updateTokenLimits
+      tags:
+        - user
+      parameters:
+        - name: token_prefix
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        description: fields left out are unchanged, null clears
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expiration:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: new expiration (null = never expires)
+                allowed_ips:
+                  type: array
+                  items:
+                    type: string
+                  nullable: true
+                  description: IPs or CIDRs the token may be used from (null = anywhere)
+      responses:
+        "200":
+          description: limits updated
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /users/tokens/update_label/{token_prefix}:
     post:
       summary: update label of an existing token (owner only)
@@ -7715,6 +8178,104 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/TruncatedToken"
+
+  /users/tokens/risk_counts:
+    get:
+      summary: count the caller's tokens carrying each risk
+      operationId: getTokenRiskCounts
+      tags:
+        - user
+      responses:
+        "200":
+          description: count per risk, over all the caller's tokens
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenRiskCounts"
+
+  /users/tokens/risk_counts_as_super_admin:
+    get:
+      summary: count every user's tokens carrying each risk (superadmin only)
+      operationId: getTokenRiskCountsAsSuperAdmin
+      tags:
+        - user
+      responses:
+        "200":
+          description: count per risk, over the whole instance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenRiskCounts"
+
+  /users/tokens/list_as_super_admin:
+    get:
+      summary: list every user's tokens, least recently used first (superadmin only, EE)
+      description: >
+        Tokens the server expires or renews on its own are left out. Pages are read with a cursor:
+        pass the last row's `last_used_at` and `token_prefix` to get the next page.
+      operationId: listTokensAsSuperAdmin
+      tags:
+        - user
+      parameters:
+        - name: flag
+          description: a risk to narrow to, `all` for every token, or omitted for tokens with any risk
+          in: query
+          schema:
+            type: string
+            enum: [all, superadmin, admin, all_workspaces, never_expires, unused]
+        - name: search
+          description: case-insensitive substring of the owner's email or the token's label
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          description: rows per page, 100 by default, at most 1000
+          in: query
+          schema:
+            type: integer
+        - name: after_last_used_at
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: after_token_prefix
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: one page of tokens
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TokenForReview"
+
+  /users/tokens/delete_as_super_admin/{email}/{token_prefix}:
+    delete:
+      summary: delete another user's token (superadmin only, EE)
+      operationId: deleteTokenAsSuperAdmin
+      tags:
+        - user
+      parameters:
+        - name: email
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: token_prefix
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: delete token
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /oidc/signing_status:
     get:
@@ -8311,6 +8872,37 @@ paths:
                 type: string
         "400":
           description: rule with this name already exists
+
+  /w/{workspace}/workspaces/password_login_members:
+    get:
+      summary: list the members other than service accounts that sign in with a password
+      operationId: listPasswordLoginMembers
+      tags:
+        - workspace
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: members signing in with a password, with their groups
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required:
+                    - username
+                    - email
+                    - groups
+                  properties:
+                    username:
+                      type: string
+                    email:
+                      type: string
+                    groups:
+                      type: array
+                      items:
+                        type: string
 
   /w/{workspace}/workspaces/protection_rules/{rule_name}:
     post:
@@ -8993,6 +9585,12 @@ paths:
                 variable:
                   $ref: "#/components/schemas/CreateVariable"
                   description: "The variable holding this account's access token. It is created with the account, in one transaction and with the same checks as createVariable, and linked to it so it refreshes through it."
+                is_workspace_integration:
+                  type: boolean
+                  description: "Issued by the workspace's own OAuth app, with `client` naming its service (google, github, nextcloud)."
+                replace:
+                  type: boolean
+                  description: "Reconnect: swap the token and account of the existing variable at variable.path in place, keeping its sharing and description."
               required:
                 - refresh_token
                 - expires_in
@@ -9182,13 +9780,21 @@ paths:
                       type: string
                     supports_client_credentials:
                       type: boolean
+                    supports_authorization_code:
+                      type: boolean
+                      description: The instance entry declares the authorization-code grant, so users can sign in with their own account when has_shared_credentials is also true.
                     has_shared_credentials:
                       type: boolean
-                      description: The instance entry holds a client id and secret users can connect with, for sign-in or as a shared service account. Whether client credentials are shared is get_connect's client_credentials_configured.
+                      description: The instance entry holds a client id and secret users can connect with, for sign-in or as a shared service account.
+                    shares_client_credentials:
+                      type: boolean
+                      description: Users may connect as the instance entry's own app with its shared client credentials, with no sign-in.
                   required:
                     - name
                     - supports_client_credentials
+                    - supports_authorization_code
                     - has_shared_credentials
+                    - shares_client_credentials
 
   /oauth/get_connect/{client}:
     get:
@@ -9743,7 +10349,7 @@ paths:
                     - truncated
 
   /w/{workspace}/resources/mcp_tools/{path}:
-    get:
+    post:
       summary: get MCP tools from resource
       operationId: getMcpTools
       tags:
@@ -11097,40 +11703,7 @@ paths:
               schema:
                 type: array
                 items:
-                  allOf:
-                    - $ref: "#/components/schemas/Script"
-                    - type: object
-                      properties:
-                        is_draft:
-                          type: boolean
-                          description: |
-                            True when the authed user has a draft for this
-                            script — either no deployed row exists at this
-                            path (draft-only) or the user saved a per-user
-                            draft on top of the deployed row.
-                        draft_path:
-                          type: string
-                          description: |
-                            User-typed path the editor has staged but not
-                            yet deployed. Surfaced for draft-only rows so
-                            the home list can render the meaningful name
-                            instead of the autogenerated
-                            `u/{user}/draft_{uuid}` URL path. Omitted
-                            when unchanged.
-                        draft_users:
-                          description: |
-                            Workspace users (including the authed user, and
-                            the legacy NULL-email row if any) who have a
-                            per-user draft at this path. Drives the home
-                            page's user-avatar circles inside the Draft
-                            badge. Omitted when no drafts exist.
-                          type: array
-                          items:
-                            type: object
-                            properties:
-                              username:
-                                type: string
-                                nullable: true
+                  $ref: "#/components/schemas/ListableScript"
 
   /w/{workspace}/scripts/list_paths:
     get:
@@ -13199,6 +13772,285 @@ paths:
             application/json:
               schema: {}
 
+  /w/{workspace}/jobs/flow/nested_approvals/{job_id}:
+    get:
+      summary: list the approvals given in runs nested under a flow run
+      description: >
+        List the approval steps that runs nested under a flow run (subflows, branch and
+        loop runs, at any depth) went past, with who approved or rejected each and when.
+        The flow run's own approval steps are not listed: they are in its flow status.
+        Only the runs started by a step that can hold an approval step are read: a
+        subflow, or a loop or branch whose steps hold one.
+      operationId: listNestedApprovals
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: job_id
+          in: path
+          required: true
+          description: id of the flow run
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: the nested approval steps, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - approvals
+                  - more
+                properties:
+                  approvals:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - job_id
+                        - subflows
+                        - step_id
+                        - required_events
+                        - approvers
+                      properties:
+                        job_id:
+                          type: string
+                          format: uuid
+                          description: the nested run the step belongs to
+                        subflows:
+                          type: array
+                          items:
+                            type: string
+                          description: >
+                            ids of the subflow steps leading to the nested run, outermost
+                            first. Step ids are unique across a flow, loop and branch steps
+                            included, so the first one (or the step itself) is a step of
+                            the flow run's own graph
+                        step_id:
+                          type: string
+                        step_summary:
+                          type: string
+                        required_events:
+                          type: integer
+                          description: >
+                            approvals the step required; fewer approvers means it timed out
+                            and the flow continued
+                        approvers:
+                          type: array
+                          items:
+                            type: object
+                            required:
+                              - resume_id
+                              - approver
+                            properties:
+                              resume_id:
+                                type: integer
+                              approver:
+                                type: string
+                              approved_at:
+                                type: string
+                                format: date-time
+                              approved:
+                                type: boolean
+                  more:
+                    type: boolean
+                    description: >
+                      more nested runs than are read, typically a loop with an approval in
+                      every iteration: their approvals are on those runs' own pages
+
+  /w/{workspace}/jobs/flow/approval_step_detail/{job_id}/{step_id}:
+    get:
+      summary: get the approval detail of one step of a flow run
+      description: >
+        Get the approval state of an approval (suspend) step of a flow run, by the
+        flow run id and the step id, in a single query: where the step stands, its
+        approval settings, the approvals received and, while it waits, whether the
+        caller can approve. Only the run's own steps are searched: for a step inside
+        a branch or loop, pass the id of the branch's or iteration's run.
+      operationId: getApprovalStepDetail
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: job_id
+          in: path
+          required: true
+          description: id of the flow run
+          schema:
+            type: string
+            format: uuid
+        - name: step_id
+          in: path
+          required: true
+          description: id of the approval step in the flow
+          schema:
+            type: string
+      responses:
+        "200":
+          description: approval step detail
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - flow_id
+                  - step_id
+                  - status
+                  - required_events
+                  - hide_cancel
+                  - continue_on_disapprove_timeout
+                  - skin
+                  - approvals
+                properties:
+                  flow_id:
+                    type: string
+                    format: uuid
+                  step_id:
+                    type: string
+                  status:
+                    type: string
+                    enum: [not_reached, skipped, failed, waiting, resumed, not_resumed]
+                    description: >
+                      not_reached: the step's own script has not finished yet.
+                      failed: the step failed before asking for approval.
+                      waiting: the run is suspended on this step.
+                      resumed: the run moved past this step.
+                      not_resumed: the run ended while waiting (denied, timed out or cancelled).
+                  step_job:
+                    type: string
+                    format: uuid
+                    description: the job of the approval step, once it ran
+                  step_summary:
+                    type: string
+                  required_events:
+                    type: integer
+                    description: number of approvals required to resume
+                  timeout:
+                    type: integer
+                    description: seconds the run waits for approvals
+                  suspended_until:
+                    type: string
+                    format: date-time
+                    description: when the wait times out, while waiting
+                  form_schema:
+                    description: form schema for the approval step
+                  hide_cancel:
+                    type: boolean
+                  continue_on_disapprove_timeout:
+                    type: boolean
+                  skin:
+                    type: string
+                    enum: [detailed, minimal]
+                  approval_conditions:
+                    type: object
+                    properties:
+                      user_auth_required:
+                        type: boolean
+                      user_groups_required:
+                        type: array
+                        items:
+                          type: string
+                      self_approval_disabled:
+                        type: boolean
+                    required:
+                      - user_auth_required
+                      - user_groups_required
+                      - self_approval_disabled
+                  can_approve:
+                    type: boolean
+                    description: whether the caller can approve, set only while waiting
+                  description:
+                    description: description returned by the approval step's script
+                  default_args:
+                    description: default form values returned by the approval step's script
+                  enums:
+                    description: form enums returned by the approval step's script
+                  approvals:
+                    type: array
+                    description: >
+                      approvals received. approved and value are known only while the run is
+                      live; a finished run keeps approver names and, for approvals recorded
+                      since it was kept, created_at.
+                    items:
+                      type: object
+                      required:
+                        - resume_id
+                        - approver
+                      properties:
+                        resume_id:
+                          type: integer
+                        approver:
+                          type: string
+                        approved:
+                          type: boolean
+                        value: {}
+                        created_at:
+                          type: string
+                          format: date-time
+                  error:
+                    description: the run's error, when status is not_resumed
+
+  /w/{workspace}/jobs/approvals/waiting:
+    get:
+      summary: list the runs waiting for an approval the caller can give
+      description: >
+        Runs suspended on an approval step the caller can approve, by the same check the
+        approval itself runs, newest first, excluding steps the caller already approved. A
+        step that does not require login is listed only to callers who can read its run.
+      operationId: listWaitingApprovals
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: runs waiting for the caller's approval
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals, total]
+                properties:
+                  approvals:
+                    type: array
+                    description: the most recent of the listed runs, at most 100
+                    items:
+                      type: object
+                      required:
+                        - job_id
+                        - started_by
+                        - created_at
+                        - approvals
+                        - required_approvals
+                      properties:
+                        job_id:
+                          type: string
+                          format: uuid
+                          description: >
+                            the suspended flow run, the one its approval page takes: the root
+                            run, or the branch, loop or subflow run holding the approval step
+                        flow_path:
+                          type: string
+                        flow_summary:
+                          type: string
+                        step_summary:
+                          type: string
+                        started_by:
+                          type: string
+                        created_at:
+                          type: string
+                          format: date-time
+                        approvals:
+                          type: integer
+                          description: approvals received so far
+                        required_approvals:
+                          type: integer
+                  total:
+                    type: integer
+                    description: how many runs are listed in all
+
   /w/{workspace}/jobs/job_view_token/{id}:
     get:
       summary: mint a read-only share token for a job
@@ -13354,6 +14206,14 @@ paths:
             homepage, whose matcher discards those queries too.
           schema:
             type: string
+        - name: search_any_order
+          in: query
+          description: >-
+            when true, each search term must appear anywhere in "summary (path)", in any
+            order, rather than in the order given, and terms are split on anything but
+            letters, digits and apostrophes in any script, not only ASCII ones.
+          schema:
+            type: boolean
         - $ref: "#/components/parameters/PerPage"
         - name: cursor
           in: query
@@ -14296,7 +15156,9 @@ paths:
                 user:
                   type: string
                 model:
-                  description: defaults to the AI config's default model
+                  description: >
+                    defaults to the AI config's default model. Must be enabled in the AI
+                    settings, or be the default, metadata or code-completion model.
                   $ref: "#/components/schemas/AIProviderModel"
                 max_tokens:
                   type: integer
@@ -15216,6 +16078,35 @@ paths:
                       type: object
                       additionalProperties: true
 
+  /w/{workspace}/ai_session_tools/secret_request/open:
+    post:
+      summary: read the secret request a request_secret link carries
+      description: The page an MCP client's request_secret link opens reads the card to draw from the link's signed token. Refused when the token is invalid, expired, or made for another user or workspace.
+      operationId: openSecretRequest
+      tags:
+        - ai
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - token
+              properties:
+                token:
+                  type: string
+      responses:
+        "200":
+          description: the card's request
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
   /w/{workspace}/ai/sessions/list:
     get:
       summary: list the calling user's AI session backups in the workspace object storage
@@ -15589,6 +16480,41 @@ paths:
                   share:
                     $ref: "#/components/schemas/SharedAiSessionInfo"
 
+  /w/{workspace}/ai/shared_sessions/list:
+    get:
+      summary: list the caller's shared AI sessions
+      description: >
+        The caller's own shares and the ones they opened by link, most recently shared or opened
+        first, without their snapshot. Capped at 500. `session_id` is set on the caller's own
+        shares only, `opened_at` on the others.
+      operationId: listSharedAiSessions
+      tags:
+        - ai
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the shares
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  allOf:
+                    - $ref: "#/components/schemas/SharedAiSessionInfo"
+                    - type: object
+                      properties:
+                        mine:
+                          type: boolean
+                        session_id:
+                          type: string
+                        opened_at:
+                          type: string
+                          format: date-time
+                          description: when the caller last opened this share by link
+                      required:
+                        - mine
+
   /w/{workspace}/ai/shared_sessions/set_public/{id}:
     post:
       summary: make a shared AI session public, or reserve it to workspace members
@@ -15651,6 +16577,7 @@ paths:
                     required:
                       - snapshot
                       - can_unshare
+                      - mine
                     properties:
                       snapshot:
                         type: object
@@ -15658,6 +16585,33 @@ paths:
                       can_unshare:
                         type: boolean
                         description: whether the caller authored the share or is a workspace admin
+                      mine:
+                        type: boolean
+                        description: whether the caller authored the share
+
+  /w/{workspace}/ai/shared_sessions/opened/{id}:
+    delete:
+      summary: remove a shared AI session from the caller's list
+      description: >
+        The share stays readable by link; opening it again lists it again.
+      operationId: forgetOpenedAiSession
+      tags:
+        - ai
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: removed from the list
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /w/{workspace}/ai/shared_sessions/delete/{id}:
     delete:
@@ -16870,6 +17824,7 @@ paths:
           in: query
           schema:
             type: string
+        - $ref: "#/components/parameters/TablePreviewFilters"
         - $ref: "#/components/parameters/S3Sig"
         - $ref: "#/components/parameters/S3Exp"
       responses:
@@ -16924,6 +17879,8 @@ paths:
           in: query
           schema:
             type: string
+        - $ref: "#/components/parameters/TablePreviewCsvHasHeader"
+        - $ref: "#/components/parameters/TablePreviewFilters"
         - $ref: "#/components/parameters/S3Sig"
         - $ref: "#/components/parameters/S3Exp"
       responses:
@@ -16958,6 +17915,12 @@ paths:
           in: query
           schema:
             type: string
+        - name: csv_separator
+          in: query
+          schema:
+            type: string
+        - $ref: "#/components/parameters/TablePreviewCsvHasHeader"
+        - $ref: "#/components/parameters/TablePreviewFilters"
         - $ref: "#/components/parameters/S3Sig"
         - $ref: "#/components/parameters/S3Exp"
       responses:
@@ -17235,6 +18198,12 @@ paths:
                 flow_version:
                   type: integer
                   description: specific flow version to use for restart (optional, uses current version if not specified)
+                failed_only:
+                  type: boolean
+                  description: for a parallel for-loop or branch-all at the restart point (`step_id`, or the last `nested_path` entry), keep the iterations (branches) that succeeded and rerun only the others from their first step, each in its original position. Cannot be combined with an iteration to restart at on that same step.
+                from_failed_step:
+                  type: boolean
+                  description: with `failed_only`, resume each failed iteration (branch) at the step where it failed, keeping the steps before it, rather than rerunning it from its first step.
                 nested_path:
                   type: array
                   description: path of additional steps to descend into AFTER `step_id`. Each entry represents one level of nesting inside the spawned child of the previous level's container (BranchOne / sequential ForLoop iteration / Subflow). When non-empty, the actual restart point is the LAST entry's step_id.
@@ -17585,6 +18554,60 @@ paths:
       responses:
         "201":
           description: flow dependencies job created
+          content:
+            text/plain:
+              schema:
+                type: string
+                format: uuid
+
+  /w/{workspace}/jobs/run/flow_test/{path}:
+    post:
+      summary: run a deployed flow with some steps overridden, for tests
+      description: >-
+        Runs the latest deployed version of the flow as a flow preview, with each step named
+        in `steps` either mocked (`{"return_value": ...}`) or replaced by a function of the
+        code of `caller_job_id` (`{"function": "<name>"}`), called with the step's inputs.
+        Needs the same rights as a flow preview.
+      operationId: runFlowTest
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+        - $ref: "#/components/parameters/NewJobId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                args:
+                  $ref: "#/components/schemas/ScriptArgs"
+                steps:
+                  type: object
+                  description: >-
+                    step id -> override. A step inside a subflow is named by the path of step
+                    ids to it, `sub:inner` for step `inner` of the subflow that step `sub` calls.
+                  additionalProperties:
+                    type: object
+                    properties:
+                      return_value:
+                        description: the step is skipped and returns this value
+                      function:
+                        type: string
+                        description: >-
+                          name of a function of the code of `caller_job_id` that runs instead
+                          of the step (exported, in TypeScript)
+                caller_job_id:
+                  type: string
+                  format: uuid
+                  description: >-
+                    the job whose code defines the replacing functions, usually the calling
+                    test; a script run or a script preview. Required with a `function` override.
+      responses:
+        "201":
+          description: job created
           content:
             text/plain:
               schema:
@@ -18504,6 +19527,11 @@ paths:
                                 type: integer
                             required: [id, status, ran_at]
                       required: [path, kind, status, failed_runs, runs]
+                  hidden_items:
+                    description: the items the caller hid, within the folder, whether or not they ran in the window; their runs are left out of items and of every count
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RecentRunHiddenItem"
                 required:
                   - window_hours
                   - capped
@@ -18512,6 +19540,51 @@ paths:
                   - failing_items
                   - running_items
                   - items
+                  - hidden_items
+
+  /w/{workspace}/jobs/recent_runs/hide:
+    post:
+      summary: hide items from the caller's recently run list
+      operationId: hideRecentRunItems
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecentRunItemRefs"
+      responses:
+        "200":
+          description: items hidden
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/jobs/recent_runs/unhide:
+    post:
+      summary: bring items back to the caller's recently run list
+      operationId: unhideRecentRunItems
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecentRunItemRefs"
+      responses:
+        "200":
+          description: items brought back
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /w/{workspace}/jobs/list:
     get:
@@ -19194,6 +20267,64 @@ paths:
             application/json:
               schema: {}
 
+  /w/{workspace}/jobs_u/completed/get_result_shape/{id}:
+    get:
+      summary: get the outline of a completed job's result
+      description: |
+        The JSON length and keys of a completed job's result, or of the value at `json_path`
+        in it, and the same for each of the first 100 elements of a list. Lets a viewer offer
+        the parts of a result too large to send inline without reading all of it.
+      operationId: getCompletedJobResultShape
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/JobId"
+        - name: json_path
+          description: dot-separated path into the result, as for getCompletedJobResult
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: result outline
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  type:
+                    type: string
+                    description: the JSON type of the value (object, array, string, ...)
+                  length:
+                    type: integer
+                    description: characters in the value's JSON text
+                  keys:
+                    type: array
+                    description: up to 20 of the keys, for an object
+                    items:
+                      type: string
+                  item_count:
+                    type: integer
+                    description: the number of elements, for a list
+                  items:
+                    type: array
+                    description: the first 100 elements, for a list
+                    items:
+                      type: object
+                      properties:
+                        length:
+                          type: integer
+                        keys:
+                          type: array
+                          items:
+                            type: string
+                      required:
+                        - length
+                required:
+                  - type
+                  - length
+
   /w/{workspace}/jobs_u/completed/get_result_maybe/{id}:
     get:
       summary: get completed job result if job is completed
@@ -19204,6 +20335,15 @@ paths:
         - $ref: "#/components/parameters/WorkspaceId"
         - $ref: "#/components/parameters/JobId"
         - $ref: "#/components/parameters/GetStarted"
+        - name: wait_for_child
+          description: |
+            Set by a job's SDK wait helpers when the calling job is blocked until this job, its
+            child, completes. If every worker of the child's tag is held by such a waiting parent,
+            the child can never start, and the request fails with 409 instead of the wait hanging.
+            Leave unset for a plain status read.
+          in: query
+          schema:
+            type: boolean
 
       responses:
         "200":
@@ -19970,6 +21110,9 @@ paths:
                   flow_summary:
                     type: string
                     description: summary of the flow or workflow the approval belongs to
+                  required_events:
+                    type: integer
+                    description: approvals the step requires; absent for a workflow as code
                   approvers:
                     type: array
                     items:
@@ -19982,6 +21125,11 @@ paths:
                           type: integer
                         approver:
                           type: string
+                        approved_at:
+                          type: string
+                          format: date-time
+                        approved:
+                          type: boolean
                   view_token:
                     type: string
                     description: >-
@@ -20236,6 +21384,11 @@ paths:
                           type: integer
                         approver:
                           type: string
+                        approved_at:
+                          type: string
+                          format: date-time
+                        approved:
+                          type: boolean
                       required:
                         - resume_id
                         - approver
@@ -21727,6 +22880,47 @@ paths:
                 items:
                   $ref: "#/components/schemas/WorkspaceIntegrations"
 
+  /w/{workspace}/native_triggers/integrations/workspace_apps:
+    get:
+      summary: list the services this workspace has its own OAuth app for
+      operationId: listNativeTriggerWorkspaceApps
+      tags:
+        - workspace_integration
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: services with a workspace OAuth app
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/NativeServiceName"
+
+  /w/{workspace}/native_triggers/integrations/{service_name}/required_scopes:
+    get:
+      summary: list the scopes the service's triggers need
+      operationId: getNativeTriggerRequiredScopes
+      tags:
+        - workspace_integration
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: service_name
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/NativeServiceName"
+      responses:
+        "200":
+          description: scopes a connection made for the service's triggers requests
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+
   /w/{workspace}/native_triggers/integrations/{service_name}/exists:
     get:
       summary: check if integrations for a particular service exists
@@ -21778,7 +22972,7 @@ paths:
 
   /w/{workspace}/native_triggers/integrations/{service_name}/generate_connect_url:
     post:
-      summary: generate connect url for native trigger service
+      summary: generate the authorize url of a connect made with the workspace OAuth app
       operationId: generateNativeTriggerServiceConnectUrl
       tags:
         - workspace_integration
@@ -21791,17 +22985,18 @@ paths:
             $ref: "#/components/schemas/NativeServiceName"
       requestBody:
         description: >-
-          Where to save the connection (defaults to u/{caller}/native_{resource_type}). Uses
-          the workspace OAuth client, or the instance one when the instance shares it, and the
-          redirect URI registered on that client.
+          The scopes to request. Uses the workspace's own OAuth app and the redirect URI
+          registered on it; refused when the workspace has none.
         required: true
         content:
           application/json:
             schema:
               type: object
               properties:
-                resource_path:
-                  type: string
+                scopes:
+                  type: array
+                  items:
+                    type: string
       responses:
         "200":
           description: native trigger service connect url
@@ -21935,7 +23130,7 @@ paths:
 
   /w/{workspace}/native_triggers/integrations/{service_name}/callback:
     post:
-      summary: native trigger service oauth callback
+      summary: exchange the code of a connect made with the workspace OAuth app
       operationId: nativeTriggerServiceCallback
       tags:
         - workspace_integration
@@ -21963,11 +23158,11 @@ paths:
                 - state
       responses:
         "200":
-          description: path of the saved connection
+          description: the token, to save like any connected resource
           content:
             application/json:
               schema:
-                type: string
+                $ref: "#/components/schemas/TokenResponse"
 
   /w/{workspace}/native_triggers/{service_name}/create:
     post:
@@ -24820,6 +26015,10 @@ paths:
                     type: number
                   resources:
                     type: number
+                    description: resources other than AI agents
+                  agents:
+                    type: number
+                    description: saved AI agents (resources of type `ai_agent`)
                   variables:
                     type: number
                   schedules:
@@ -24829,6 +26028,7 @@ paths:
                   - flows
                   - apps
                   - resources
+                  - agents
                   - variables
                   - schedules
 
@@ -25334,6 +26534,62 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/AutoscalingEvent"
+
+  /configs/autoscaling_diagnostics/{worker_group}:
+    get:
+      summary: Get the recorded autoscaling decisions of a worker group, and whether a recording is running
+      operationId: getAutoscalingDiagnostics
+      tags:
+        - config
+      parameters:
+        - name: worker_group
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: include_decisions
+          description: false returns the recording state and the decision count only
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: The recording state and the recorded decisions, oldest first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutoscalingDiagnostics"
+
+  /configs/autoscaling_recording/{worker_group}:
+    post:
+      summary: Start recording the autoscaling decisions of a worker group for 24 hours, or stop
+      operationId: setAutoscalingRecording
+      tags:
+        - config
+      parameters:
+        - name: worker_group
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                record:
+                  type: boolean
+              required:
+                - record
+      responses:
+        "200":
+          description: Recording started or stopped
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /configs/test_autoscaling/{worker_group}:
     post:
@@ -27428,6 +28684,38 @@ paths:
             application/json:
               schema:
                 type: string
+  /concurrency_groups/{id}/key_status:
+    get:
+      summary: Get a job's concurrency key and whether its limit held it back
+      description: Requires read access to the job, the same as reading the run itself. Returns null when the job has no concurrency key.
+      operationId: getConcurrencyKeyStatus
+      tags:
+        - concurrencyGroups
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: concurrency key and deferral of the given job
+          content:
+            application/json:
+              schema:
+                type: object
+                nullable: true
+                properties:
+                  key:
+                    type: string
+                  deferred_from:
+                    type: string
+                    format: date-time
+                    nullable: true
+                    description: When the job was first due. Set the first time its concurrency limit held it back, and kept after it ran.
+                  released_at:
+                    type: string
+                    format: date-time
+                    nullable: true
+                    description: When the concurrency limit let in a job it had held back, as the time the job was last due. The rest until it started is queue time.
+                required:
+                  - key
   /w/{workspace}/concurrency_groups/list_jobs:
     get:
       summary: Get intervals of job runtime concurrency
@@ -28601,6 +29889,47 @@ paths:
                 items:
                   $ref: "#/components/schemas/EndpointTool"
 
+  /mcp/gateway/oauth/server/client/{client_id}:
+    get:
+      summary: get an MCP client registered with Windmill's OAuth server
+      description: |
+        The name and redirect URIs a client registered itself with, for the consent page to
+        show from the server rather than from the authorization URL.
+      operationId: getMcpOAuthServerClient
+      tags:
+        - mcp_oauth
+      parameters:
+        - name: client_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the registered client
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - client_id
+                  - client_name
+                  - redirect_uris
+                  - created_at
+                properties:
+                  client_id:
+                    type: string
+                  client_name:
+                    type: string
+                    description: The name the client chose when it registered, unverified.
+                  redirect_uris:
+                    type: array
+                    items:
+                      type: string
+                  created_at:
+                    type: string
+                    format: date-time
+
   /mcp/oauth/discover:
     post:
       summary: discover MCP server OAuth metadata
@@ -29330,6 +30659,15 @@ components:
       required: true
       schema:
         type: string
+    DangerouslyRevealSecrets:
+      name: dangerously_reveal_secrets
+      description: >
+        Return stored secrets in clear. Without it, every secret is replaced by a
+        placeholder, which a write sending it back unchanged keeps as the stored value.
+      in: query
+      required: false
+      schema:
+        type: boolean
     WorkspaceId:
       name: workspace
       in: path
@@ -29358,9 +30696,10 @@ components:
       name: filters
       description: >
         JSON object, column name to filter. A number column takes an optional comparison
-        operator and a number (`>=10`), a boolean column a boolean, and any other column a
-        case-insensitive substring, or `=value` for an exact match. A `search_term` without
-        a `search_col` matches any column, case-insensitively.
+        operator and a number (`>=10`), a boolean column `true` or `false` (a boolean or that
+        string), and any other column a case-insensitive substring, or `=value` for an exact
+        match. Any other value on a boolean column, or an unknown column, is a 400. A
+        `search_term` without a `search_col` matches any column, case-insensitively.
       in: query
       schema:
         type: string
@@ -30507,6 +31846,10 @@ components:
         muted_on_user_path:
           type: boolean
           default: false
+        muted_on_ui_runs:
+          type: boolean
+          default: false
+          description: Skip jobs started from the UI, whose trigger kind is `ui`. Stored only when true.
 
     SuccessHandlerConfig:
       type: object
@@ -30539,6 +31882,9 @@ components:
         muted_on_user_path:
           type: boolean
           default: false
+        muted_on_ui_runs:
+          type: boolean
+          description: Skip jobs started from the UI, whose trigger kind is `ui`. Omit to leave the stored value untouched.
         fallback_to_instance_alerts:
           type: boolean
           description: Report failed jobs to the instance critical alert channels when no workspace error handler is set. Omit to leave the stored value untouched.
@@ -32010,6 +33356,109 @@ components:
         - type
         - path
 
+    ListableScript:
+      type: object
+      description: |
+        A script as returned by the list endpoint: the deployed row's summary
+        fields, without its content, lock or schema.
+      properties:
+        hash:
+          type: string
+        path:
+          type: string
+        summary:
+          type: string
+        description:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        archived:
+          type: boolean
+        extra_perms:
+          type: object
+          additionalProperties:
+            type: boolean
+        language:
+          $ref: "#/components/schemas/ScriptLang"
+        kind:
+          type: string
+          enum: [script, failure, trigger, approval, preprocessor]
+        starred:
+          type: boolean
+        tag:
+          type: string
+          nullable: true
+        draft_only:
+          type: boolean
+          description: |
+            True on rows built from a draft that was never deployed. Omitted
+            on deployed rows.
+        has_deploy_errors:
+          type: boolean
+        ws_error_handler_muted:
+          type: boolean
+          nullable: true
+        auto_kind:
+          type: string
+        use_codebase:
+          type: boolean
+          description: Omitted when false.
+        deployment_msg:
+          type: string
+          description: Only returned with `with_deployment_msg=true`.
+        labels:
+          type: array
+          items:
+            type: string
+        inherited_labels:
+          type: array
+          items:
+            type: string
+        is_draft:
+          type: boolean
+          description: |
+            True when the authed user has a draft for this
+            script — either no deployed row exists at this
+            path (draft-only) or the user saved a per-user
+            draft on top of the deployed row. Omitted when false.
+        draft_path:
+          type: string
+          description: |
+            User-typed path the editor has staged but not
+            yet deployed. Surfaced for draft-only rows so
+            the home list can render the meaningful name
+            instead of the autogenerated
+            `u/{user}/draft_{uuid}` URL path. Omitted
+            when unchanged.
+        draft_users:
+          description: |
+            Workspace users (including the authed user, and
+            the legacy NULL-email row if any) who have a
+            per-user draft at this path. Drives the home
+            page's user-avatar circles inside the Draft
+            badge. Omitted when no drafts exist.
+          type: array
+          items:
+            type: object
+            properties:
+              username:
+                type: string
+                nullable: true
+      required:
+        - hash
+        - path
+        - summary
+        - created_at
+        - archived
+        - extra_perms
+        - language
+        - kind
+        - starred
+        - tag
+        - has_deploy_errors
+        - ws_error_handler_muted
+
     Script:
       type: object
       properties:
@@ -33081,6 +34530,12 @@ components:
           type: string
         password:
           type: string
+        totp_code:
+          type: string
+          description: >
+            Current code of the account's authenticator app, or one of its recovery codes. Required once the account has
+            two-factor authentication enabled; the login answers "Two-factor code required"
+            when it is missing and the password is correct.
       required:
         - email
         - password
@@ -33211,8 +34666,33 @@ components:
           items:
             type: string
           description: "List of path conflicts that block the offboarding. Empty on success."
+        conflict_items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OffboardPathConflict"
+          description: "The same conflicts as `conflicts`, structured. Empty on success."
         summary:
           $ref: "#/components/schemas/OffboardSummary"
+
+    OffboardPathConflict:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        kind:
+          type: string
+          description: "Item kind, as its table name (script, flow, app, resource, variable, schedule, eval_dataset, http_trigger, ...)"
+        source_path:
+          type: string
+          description: "The offboarded user's item, under u/{username}/"
+        target_path:
+          type: string
+          description: "The existing item at the reassignment target"
+      required:
+        - workspace_id
+        - kind
+        - source_path
+        - target_path
 
     OffboardSummary:
       type: object
@@ -33318,11 +34798,97 @@ components:
           type: string
         read_only:
           type: boolean
+        allowed_ips:
+          type: array
+          description: IPs or CIDRs the token may be used from; absent when it may be used from anywhere.
+          items:
+            type: string
+        admin:
+          type: boolean
+          description: |
+            The token carries workspace admin rights: it was minted with them and its owner is an
+            admin of the workspace it is bound to (any workspace when unbound). Set by /users/tokens/list.
+        super_admin:
+          type: boolean
+          description: |
+            The token carries superadmin rights: it was minted with them (a session always is) and
+            its owner is a superadmin. Set by /users/tokens/list.
+        risks:
+          type: array
+          description: what a token review flags on this token; empty for a token the server manages on its own
+          items:
+            $ref: "#/components/schemas/TokenRisk"
       required:
         - token_prefix
         - created_at
         - last_used_at
         - read_only
+        - risks
+
+    TokenRisk:
+      type: string
+      description: >
+        superadmin / admin: minted with those rights (and the owner still an admin where the token
+        reaches), not narrowed by scopes or read-only mode. all_workspaces: not bound to a workspace.
+        never_expires: no expiration. unused: not used in over 90 days.
+      enum: [superadmin, admin, all_workspaces, never_expires, unused]
+
+    TokenRiskCounts:
+      type: object
+      properties:
+        superadmin:
+          type: integer
+        admin:
+          type: integer
+        all_workspaces:
+          type: integer
+        never_expires:
+          type: integer
+        unused:
+          type: integer
+      required:
+        - superadmin
+        - admin
+        - all_workspaces
+        - never_expires
+        - unused
+
+    TokenForReview:
+      type: object
+      properties:
+        email:
+          type: string
+        label:
+          type: string
+        expiration:
+          type: string
+          format: date-time
+        token_prefix:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+        scopes:
+          type: array
+          items:
+            type: string
+        workspace_id:
+          type: string
+        read_only:
+          type: boolean
+        risks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TokenRisk"
+      required:
+        - token_prefix
+        - created_at
+        - last_used_at
+        - read_only
+        - risks
 
     ExternalJwtToken:
       type: object
@@ -33442,6 +35008,9 @@ components:
             type: string
         workspace_id:
           type: string
+          description: |
+            Bind the token to this workspace: it is then refused on every other workspace and
+            on instance-level endpoints. Omit for a token that reaches every workspace.
         read_only:
           type: boolean
           description: |
@@ -33451,9 +35020,24 @@ components:
         super_admin:
           type: boolean
           description: |
-            For an MCP token (an `mcp:` scope) owned by a superadmin: carry the owner's
-            superadmin rights, reaching every workspace rather than only their
-            memberships. Ignored for other tokens, which always carry them.
+            Carry the owner's superadmin rights: admin in every workspace, including ones
+            they are not a member of, and the superadmin endpoints. Defaults to false, and
+            is ignored when the owner or the calling token does not hold them.
+        admin:
+          type: boolean
+          description: |
+            Carry the owner's workspace admin rights in the workspaces the token reaches.
+            Defaults to false: the token then acts as a regular member. Ignored when the
+            calling token does not hold them.
+        allowed_ips:
+          type: array
+          description: |
+            IPs or CIDRs (IPv4 or IPv6) the token may be used from; omit to allow any.
+            A request from elsewhere is refused as unauthenticated. A token that is itself
+            restricted can only create tokens within its own networks, and creates one
+            restricted to them when this is omitted.
+          items:
+            type: string
 
     NewTokenImpersonate:
       type: object
@@ -33467,6 +35051,18 @@ components:
           type: string
         workspace_id:
           type: string
+          description: Bind the token to this workspace; omit for a token that reaches every workspace.
+        super_admin:
+          type: boolean
+          description: Carry the impersonated account's superadmin rights. Defaults to false.
+        admin:
+          type: boolean
+          description: Carry the impersonated account's workspace admin rights. Defaults to false.
+        allowed_ips:
+          type: array
+          description: IPs or CIDRs the token may be used from; omit to allow any.
+          items:
+            type: string
       required:
         - impersonate_email
 
@@ -33636,12 +35232,133 @@ components:
             it unchanged; send null to clear it. Changing it re-arms the
             workspace's variable expiration handler.
           format: date-time
+        unlink_account:
+          type: boolean
+          description: Detach the OAuth account the variable refreshes through, deleting it when no other variable uses it.
         labels:
           type: array
           items:
             type: string
         ws_specific:
           type: boolean
+
+    ClientIpTrustView:
+      type: object
+      properties:
+        networks:
+          type: array
+          items:
+            type: string
+        hosts:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              addresses:
+                type: array
+                items:
+                  type: string
+            required:
+              - name
+              - addresses
+        cloudflare:
+          type: boolean
+      required:
+        - networks
+        - hosts
+        - cloudflare
+
+    ClientIpDiagnostics:
+      type: object
+      properties:
+        peer:
+          type: string
+          nullable: true
+        forwarding_header:
+          type: string
+          nullable: true
+        client_ip:
+          type: string
+          nullable: true
+          description: as audit entries and the login rate limit record it
+        enforced_client_ip:
+          type: string
+          nullable: true
+          description: as token IP allowlists see it
+        trusted_proxies_set:
+          type: boolean
+        private_ranges_trusted:
+          type: boolean
+          description: a whole private range is trusted, so any host on the private network can name its own client address
+        client_ip_header:
+          type: string
+          nullable: true
+        enforced:
+          $ref: "#/components/schemas/ClientIpTrustView"
+        attributed:
+          description: absent when it is the enforced view, which it differs from only by Cloudflare
+          allOf:
+            - $ref: "#/components/schemas/ClientIpTrustView"
+          nullable: true
+        configuration:
+          description: what the trust is built from; a value whose environment variable is set cannot be changed from the settings
+          type: object
+          properties:
+            trusted_proxies:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+            trust_cloudflare:
+              type: object
+              properties:
+                value:
+                  type: boolean
+                from_env:
+                  type: boolean
+              required: [value, from_env]
+            client_ip_header:
+              type: object
+              properties:
+                value:
+                  type: string
+                  nullable: true
+                from_env:
+                  type: boolean
+              required: [from_env]
+          required: [trusted_proxies, trust_cloudflare, client_ip_header]
+        forwarders:
+          type: array
+          items:
+            type: object
+            properties:
+              peer:
+                type: string
+              attributed_only:
+                type: boolean
+                description: a Cloudflare edge, believed by audit entries and the login rate limit, never by token IP allowlists
+              last_seen:
+                type: string
+                format: date-time
+              requests:
+                type: integer
+            required:
+              - peer
+              - attributed_only
+              - last_seen
+              - requests
+      required:
+        - trusted_proxies_set
+        - private_ranges_trusted
+        - configuration
+        - enforced
+        - forwarders
 
     AuditLog:
       type: object
@@ -33758,6 +35475,18 @@ components:
           type: object
         span:
           type: string
+        client_ip:
+          type: string
+          description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
+        user_agent:
+          type: string
+          description: User-Agent header of the request.
+        peer_ip:
+          type: string
+          description: Address the connection itself came from, when it is not client_ip (the proxy that forwarded the request).
+        forwarded_for:
+          type: string
+          description: The forwarding header as the request carried it (CLIENT_IP_HEADER when set, else X-Forwarded-For), whether or not its sender was trusted.
       required:
         - workspace_id
         - id
@@ -33945,9 +35674,39 @@ components:
         - has_preprocessor
 
     RecentRunStatus:
-      description: a failure someone or something marked as handled is `resolved`, not `failure`
+      description: >
+        a failure someone or something marked as handled is `resolved`, not `failure`; a run
+        waiting for an approval is `suspended`, not `running`
       type: string
-      enum: [success, failure, resolved, canceled, running]
+      enum: [success, failure, resolved, canceled, running, suspended]
+
+    RecentRunHiddenItem:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [script, flow, agent]
+        path:
+          type: string
+        summary:
+          type: string
+      required: [kind, path]
+
+    RecentRunItemRefs:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              kind:
+                type: string
+                enum: [script, flow, agent]
+              path:
+                type: string
+            required: [kind, path]
+      required: [items]
 
     ScriptLang:
       type: string
@@ -34237,6 +35996,12 @@ components:
           items:
             type: string
           description: OAuth scopes the linked account was connected with
+        client:
+          type: string
+          description: OAuth client the linked account refreshes through
+        is_workspace_integration:
+          type: boolean
+          description: The linked account was connected through the workspace's own OAuth app
         created_by:
           type: string
         edited_at:
@@ -38614,6 +40379,12 @@ components:
         nested:
           $ref: "#/components/schemas/RestartedFrom"
           description: When set, the worker spawns the child for `step_id` as a `RestartedFlow` against `nested.flow_job_id` instead of fresh-launching it.
+        failed_only:
+          type: boolean
+          description: For a parallel for-loop or branch-all at `step_id`, keep the iterations (branches) that succeeded and rerun only the others.
+        from_failed_step:
+          type: boolean
+          description: With `failed_only`, resume each failed iteration (branch) at the step where it failed rather than rerunning it from its first step.
 
     Policy:
       type: object
@@ -38662,8 +40433,9 @@ components:
           description: >
             Publisher opt-in to app sandbox isolation (alpha). When true the app
             is isolated from each viewer's Windmill session. When false/absent
-            the app runs same-origin with the viewer's full session (the
-            default, pre-isolation behavior).
+            the app runs same-origin with the session of viewers who are members
+            of the app's workspace; anonymous viewers and everyone else always
+            get the isolated render.
         frontend_sdk_scopes:
           type: array
           items:
@@ -38778,6 +40550,179 @@ components:
         - value
         - label
         - requires_resource_path
+
+    TokenAdminReliance:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        username:
+          description: the caller's username in the workspace
+          type: string
+        folders:
+          description: folders within the scopes the caller cannot read, or write to when `folders_write` (first 50)
+          type: array
+          items:
+            type: string
+        folders_total:
+          type: integer
+        folders_write:
+          description: |
+            the folders are ones the caller cannot write to (the token can change items),
+            rather than ones they cannot read
+          type: boolean
+        other_users_items:
+          description: items under other users' paths not shared with the caller
+          type: integer
+        assets:
+          description: resources the runnables named by the scopes reference
+          type: array
+          items:
+            type: object
+            properties:
+              runnable_kind:
+                type: string
+              runnable_path:
+                type: string
+              kind:
+                type: string
+              path:
+                type: string
+            required:
+              - runnable_kind
+              - runnable_path
+              - kind
+              - path
+        admin_only:
+          description: admin-only actions the scopes allow
+          type: array
+          items:
+            type: string
+      required:
+        - workspace_id
+        - username
+        - folders
+        - folders_total
+        - folders_write
+        - other_users_items
+        - assets
+        - admin_only
+
+    TokenIntrospection:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [session, api_token, jwt, external, superadmin_secret]
+        email:
+          type: string
+        username:
+          type: string
+        label:
+          type: string
+        token_prefix:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expiration:
+          type: string
+          format: date-time
+        workspace_id:
+          description: the one workspace the token is bound to; absent when it is not bound
+          type: string
+        workspace_ids:
+          description: the workspaces a signed token is bound to, when it names several
+          type: array
+          items:
+            type: string
+        scopes:
+          description: absent when the token is unrestricted
+          type: array
+          items:
+            type: string
+        read_only:
+          type: boolean
+        admin_withheld:
+          description: |
+            the token does not carry its owner's workspace admin rights; the rights it does hold
+            in a workspace are in `workspace`
+          type: boolean
+        super_admin:
+          description: |
+            whether the token reaches superadmin routes: its owner is a superadmin, and it is
+            neither a job token nor one that withholds those rights
+          type: boolean
+        allowed_ips:
+          type: array
+          items:
+            type: string
+        job_id:
+          type: string
+          format: uuid
+        workspace:
+          $ref: "#/components/schemas/TokenWorkspaceAccess"
+        route:
+          $ref: "#/components/schemas/TokenRouteCheck"
+      required:
+        - kind
+        - email
+        - username
+        - read_only
+        - admin_withheld
+        - super_admin
+
+    TokenWorkspaceAccess:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        usable:
+          description: whether the token is accepted in this workspace at all
+          type: boolean
+        is_admin:
+          type: boolean
+        is_operator:
+          type: boolean
+        groups:
+          type: array
+          items:
+            type: string
+        folders:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              write:
+                type: boolean
+              owner:
+                type: boolean
+            required:
+              - name
+              - write
+              - owner
+      required:
+        - workspace_id
+        - usable
+
+    TokenRouteCheck:
+      type: object
+      properties:
+        method:
+          type: string
+        path:
+          type: string
+        allowed:
+          type: boolean
+        reason:
+          description: why the route layer refuses the token, when it does
+          type: string
+      required:
+        - method
+        - path
+        - allowed
 
     ScopeDomain:
       type: object
@@ -38948,7 +40893,7 @@ components:
             a different credential from the low-code embed token.
         sandbox:
           type: boolean
-          description: Publisher opted this app into sandbox isolation. When false the viewer runs the app same-origin with its full session.
+          description: Whether the viewer must render the app isolated, because the publisher opted in or because the viewer is not a member of the app's workspace. When false the viewer runs the app same-origin with its full session.
         app_path:
           type: string
           nullable: true
@@ -39739,6 +41684,10 @@ components:
           type: string
         webhook_error:
           type: string
+        webhook_verified_id:
+          type: integer
+          format: int64
+          description: The webhook_id a delivery from the host last arrived for. Polling relaxes to about every 10 minutes only while it matches webhook_id. Set by the server.
         last_synced_sha:
           type: object
           additionalProperties:
@@ -39986,6 +41935,56 @@ components:
         applied_at:
           type: string
           format: date-time
+
+    AutoscalingDiagnostics:
+      type: object
+      properties:
+        recording_until:
+          type: string
+          format: date-time
+          nullable: true
+        recording_started_by:
+          type: string
+          nullable: true
+        decision_count:
+          type: integer
+          format: int64
+        decisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoscalingDecision"
+      required:
+        - decision_count
+        - decisions
+
+    AutoscalingDecision:
+      type: object
+      properties:
+        recorded_at:
+          type: string
+          format: date-time
+        worker_count:
+          type: integer
+        occupancy_rate_15s:
+          type: number
+          nullable: true
+        occupancy_rate_5m:
+          type: number
+          nullable: true
+        occupancy_rate_30m:
+          type: number
+          nullable: true
+        jobs_waiting:
+          type: object
+          additionalProperties:
+            type: integer
+        decision:
+          type: string
+      required:
+        - recorded_at
+        - worker_count
+        - jobs_waiting
+        - decision
 
     CriticalAlert:
       type: object
@@ -40879,6 +42878,7 @@ components:
         - RestrictPublicRunSharing
         - RestrictGuestAppDeployment
         - RequireIsolatedForks
+        - RequireSso
     RuleBypasserGroups:
       type: array
       description: Groups that can bypass this ruleset
@@ -41210,12 +43210,6 @@ components:
         workspace:
           type: boolean
           description: Whether this is the workspace connection, which every member may use
-        managed:
-          type: boolean
-          description: >-
-            Whether the integration trigger connect flow made it. Any other connection is a
-            resource connected from Resources, which triggers can use but only Resources can
-            replace or delete.
         scopes:
           type: array
           nullable: true
@@ -41231,7 +43225,6 @@ components:
       required:
         - path
         - workspace
-        - managed
 
     CreateTriggerResponse:
       type: object

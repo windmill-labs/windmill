@@ -18,11 +18,12 @@
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 	import TriggerTokens from '../TriggerTokens.svelte'
 	import { userStore } from '$lib/stores'
-	import UserSettings from '../../UserSettings.svelte'
+	import TokensDrawer from '$lib/components/account/TokensDrawer.svelte'
 	import { generateRandomString } from '$lib/utils'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import CollapseLink from '$lib/components/CollapseLink.svelte'
+	import TokenInspector from '$lib/components/settings/TokenInspector.svelte'
 	import CopyableCodeBlock from '$lib/components/details/CopyableCodeBlock.svelte'
 	import { markdown } from 'svelte-highlight/languages'
 	import {
@@ -86,10 +87,22 @@
 		}
 	})
 
+	/** The route the token test checks: the by-path form of the one the examples call. A by-hash
+	 * or by-version route is gated by the same runnable scope, which the check only resolves
+	 * from a path. */
+	const webhookRoutePath = $derived.by(() => {
+		const base = `/api/w/${wsId}/jobs`
+		if (agent) return `${base}/run/agent/${path}`
+		const endpoint =
+			requestType == 'async' ? 'run' : requestType == 'sync' ? 'run_wait_result' : 'run_and_stream'
+		return `${base}/${endpoint}/${isFlow ? 'f' : 'p'}/${path}`
+	})
+	let tokenTestOpen = $state(false)
+
 	let surface = $state('http') as 'http' | 'sdk'
 	let example = $state('rest') as 'rest' | 'curl' | 'fetch'
 	let promptOpen = $state(false)
-	let userSettings: UserSettings | undefined = $state()
+	let userSettings: TokensDrawer | undefined = $state()
 	let requestType = $state(DEFAULT_WEBHOOK_TYPE) as 'async' | 'sync' | 'sync_sse'
 	let callMethod = $state('post') as 'get' | 'post'
 	let runnableId = $state('path') as 'runnableVersion' | 'path'
@@ -120,7 +133,10 @@
 		if (tokenType === 'query') params.push(`token=${token}`)
 		if (chat) params.push(`memory_id=${memory}`)
 		if (callMethod === 'get' || (tokenType === 'query' && requestType === 'sync_sse')) {
-			params.push(`payload=${encodeURIComponent(btoa(JSON.stringify(cleanedRunnableArgs ?? {})))}`)
+			// The server decodes the payload as UTF-8, and btoa only takes Latin-1 characters.
+			const bytes = new TextEncoder().encode(JSON.stringify(cleanedRunnableArgs ?? {}))
+			const binary = Array.from(bytes, (b) => String.fromCharCode(b)).join('')
+			params.push(`payload=${encodeURIComponent(btoa(binary))}`)
 		}
 		return baseWebhookUrl + (params.length ? `?${params.join('&')}` : '')
 	}
@@ -300,8 +316,10 @@ function waitForJobCompletion(UUID) {
 		const conversation = chat
 			? '# Any string names a conversation: reuse it for follow-ups, pick a new one to start over.\nCONVERSATION=$(uuidgen)\n'
 			: ''
+		// A `'` in an argument would end the single-quoted BODY, so close, escape and reopen it.
+		const body = JSON.stringify(cleanedRunnableArgs ?? {}).replaceAll("'", "'\\''")
 		return `${conversation}TOKEN='${token}'
-${callMethod !== 'get' ? `BODY='${JSON.stringify(cleanedRunnableArgs ?? {})}'` : ''}
+${callMethod !== 'get' ? `BODY='${body}'` : ''}
 ${chat ? `URL="${urlWith('$CONVERSATION')}"` : `URL='${url}'`}
 ${requestType === 'sync' ? 'RESULT=$(' : requestType === 'async' ? 'UUID=$(' : ''}curl -s ${
 			callMethod != 'get' ? "-H 'Content-Type: application/json'" : ''
@@ -330,10 +348,10 @@ done`
 	}
 </script>
 
-<UserSettings
+<TokensDrawer
 	bind:this={userSettings}
-	on:tokenCreated={(e) => {
-		token = e.detail
+	onTokenCreated={(newToken) => {
+		token = newToken
 		triggerTokens?.listTokens()
 	}}
 	newTokenWorkspace={wsId}
@@ -357,6 +375,18 @@ done`
 						safe to share as it cannot be used to impersonate you.
 					</Tooltip>
 				</Button>
+			</div>
+			<div class="mt-2">
+				<CollapseLink text="Test this token" bind:open={tokenTestOpen}>
+					{#key `${callMethod} ${webhookRoutePath}`}
+						<TokenInspector
+							{token}
+							workspace={wsId}
+							defaultPath={webhookRoutePath}
+							defaultMethod={callMethod.toUpperCase()}
+						/>
+					{/key}
+				</CollapseLink>
 			</div>
 		</Label>
 	{/if}

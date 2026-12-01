@@ -26,6 +26,14 @@ pub struct AuditLog {
     pub resource: Option<String>,
     pub parameters: Option<serde_json::Value>,
     pub span: Option<String>,
+    #[sqlx(default)]
+    pub client_ip: Option<String>,
+    #[sqlx(default)]
+    pub user_agent: Option<String>,
+    #[sqlx(default)]
+    pub peer_ip: Option<String>,
+    #[sqlx(default)]
+    pub forwarded_for: Option<String>,
 }
 
 #[derive(Deserialize)]

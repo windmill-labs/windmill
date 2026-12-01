@@ -75,8 +75,8 @@ use windmill_common::{
         OTEL_SETTING, OTEL_TRACES_RETENTION_SECS_SETTING, OTEL_TRACING_PROXY_SETTING,
         PIP_INDEX_URL_SETTING, POWERSHELL_REPO_PAT_SETTING, POWERSHELL_REPO_URL_SETTING,
         PREVIEW_TAGS_OVERRIDE_SETTING, REQUEST_SIZE_LIMIT_SETTING,
-        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, RETENTION_PERIOD_SECS_SETTING,
-        SAML_METADATA_SETTING, SANDBOX_IMAGE_CACHE_MAX_MB_SETTING,
+        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, REQUIRE_TOTP, REQUIRE_TOTP_SETTING,
+        RETENTION_PERIOD_SECS_SETTING, SAML_METADATA_SETTING, SANDBOX_IMAGE_CACHE_MAX_MB_SETTING,
         SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING, SANDBOX_IMAGE_MAX_SIZE_MB_SETTING,
         SANDBOX_IMAGE_PULL_POLICY_SETTING, SANDBOX_REGISTRY_AUTH_SETTING, SCIM_TOKEN_SETTING,
         SERVICE_LOG_RETENTION_SECS_SETTING, SMTP_SETTING, STORE_AUDIT_LOGS_S3_SETTING,
@@ -111,7 +111,7 @@ use windmill_common::{
     CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART, CRITICAL_ERROR_CHANNELS, DB, DEFAULT_HUB_BASE_URL,
     DEFAULT_OTEL_TRACES_RETENTION_SECS, DEFAULT_SERVICE_LOG_RETENTION_SECS, HUB_BASE_URL,
     JOB_RETENTION_SECS, JOB_RETENTION_SECS_OVERRIDES, JOB_RETENTION_SECS_OVERRIDES_LOADED,
-    METRICS_DEBUG_ENABLED, METRICS_ENABLED, MONITOR_LOGS_ON_OBJECT_STORE, OTEL_LOGS_ENABLED,
+    METRICS_DEBUG_ENABLED, METRICS_ENABLED, MONITOR_LOGS_ON_OBJECT_STORE, OtelAuditLogsExport, OTEL_AUDIT_LOGS_EXPORT, OTEL_LOGS_ENABLED, OTEL_LOGS_EXCLUDE_AUDIT,
     OTEL_METRICS_ENABLED, OTEL_TRACING_ENABLED, STORE_AUDIT_LOGS_S3,
 };
 use windmill_common::{
@@ -317,6 +317,14 @@ pub async fn initial_load(
             false,
             |v| async move { apply_mcp_external_idp(v) },
         );
+        // Every mode: a worker's API is served too, and the trust must be in place before the
+        // server accepts requests.
+        pass.action(windmill_common::client_ip::reload(db));
+        pass.setting(
+            windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
+            false,
+            |v| async move { windmill_common::instance_ip_allowlist::apply_setting(v.as_ref()) },
+        );
         pass.setting(API_BASE_URL_SETTING, false, |v| async move {
             apply_api_base_url(v)
         });
@@ -361,7 +369,7 @@ pub async fn initial_load(
             }
         });
 
-        // Workspace fairness (cloud-only). The percentage/duration/min knobs apply
+        // Workspace fairness (Enterprise). The percentage/duration/min knobs apply
         // *before* the enabled flag so that `apply_workspace_fairness_enabled` reads
         // current values when re-storing the pull queries, which declaration order gives us.
         pass.setting(
@@ -407,6 +415,9 @@ pub async fn initial_load(
             );
             pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
                 apply_disable_password_login(v)
+            });
+            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+                apply_require_totp(v)
             });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
@@ -465,6 +476,8 @@ pub async fn initial_load(
                     object_store_cache_config: None,
                     // nor whether it is paused: the server refuses it jobs instead
                     paused: false,
+                    // the server pulls for it with its own query, which the reserve gate never sees
+                    fairness_reserve: false,
                 }));
             }
         }
@@ -776,6 +789,11 @@ pub async fn initial_load(
             windmill_worker::RUBY_REPOS.clone(),
         );
         pass.option_setting(
+            gs::CRAN_REPO_URL_SETTING,
+            "CRAN_REPO_URL",
+            windmill_worker::CRAN_REPO_URL.clone(),
+        );
+        pass.option_setting(
             gs::CARGO_REGISTRIES_SETTING,
             "CARGO_REGISTRIES",
             CARGO_REGISTRIES.clone(),
@@ -800,6 +818,15 @@ pub fn apply_metrics_enabled(value: Option<serde_json::Value>) {
 struct OtelSetting {
     metrics_enabled: Option<bool>,
     logs_enabled: Option<bool>,
+    logs_exclude_audit: Option<bool>,
+    audit_logs_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "empty_as_none")]
+    audit_logs_endpoint: Option<String>,
+    #[serde(default, deserialize_with = "empty_as_none")]
+    audit_logs_headers: Option<String>,
+    #[serde(default, deserialize_with = "empty_as_none")]
+    audit_logs_protocol: Option<String>,
+    audit_logs_workspaces: Option<Vec<String>>,
     tracing_enabled: Option<bool>,
     #[serde(default, deserialize_with = "empty_as_none")]
     otel_exporter_otlp_endpoint: Option<String>,
@@ -835,6 +862,37 @@ pub async fn load_otel(db: &DB) {
 
                 OTEL_METRICS_ENABLED.store(metrics_enabled, Ordering::Relaxed);
                 OTEL_LOGS_ENABLED.store(logs_enabled, Ordering::Relaxed);
+
+                let env_bool = |var: &str| {
+                    std::env::var(var)
+                        .map(|x| x.parse::<bool>().unwrap_or(false))
+                        .unwrap_or(false)
+                };
+                let logs_exclude_audit = o
+                    .logs_exclude_audit
+                    .unwrap_or_else(|| env_bool("OTEL_LOGS_EXCLUDE_AUDIT"));
+                OTEL_LOGS_EXCLUDE_AUDIT.store(logs_exclude_audit, Ordering::Relaxed);
+                let audit_logs = OtelAuditLogsExport::new(
+                    o.audit_logs_enabled
+                        .unwrap_or_else(|| env_bool("OTEL_AUDIT_LOGS_ENABLED")),
+                    o.audit_logs_endpoint
+                        .or_else(|| std::env::var("OTEL_AUDIT_LOGS_ENDPOINT").ok()),
+                    o.audit_logs_headers
+                        .or_else(|| std::env::var("OTEL_AUDIT_LOGS_HEADERS").ok()),
+                    o.audit_logs_protocol
+                        .or_else(|| std::env::var("OTEL_AUDIT_LOGS_PROTOCOL").ok()),
+                    // A saved empty list means every workspace and does not fall back to the
+                    // environment, so clearing the list in the UI cannot bring an env list back.
+                    o.audit_logs_workspaces.or_else(|| {
+                        std::env::var("OTEL_AUDIT_LOGS_WORKSPACES")
+                            .ok()
+                            .map(|v| v.split(',').map(str::to_string).collect())
+                    }),
+                );
+                let audit_logs_endpoint = audit_logs.as_ref().map(|a| a.endpoint.clone());
+                if let Ok(mut export) = OTEL_AUDIT_LOGS_EXPORT.write() {
+                    *export = audit_logs;
+                }
                 OTEL_TRACING_ENABLED.store(tracing_enabled, Ordering::Relaxed);
 
                 let endpoint = if let Some(endpoint) = o.otel_exporter_otlp_endpoint {
@@ -865,7 +923,7 @@ pub async fn load_otel(db: &DB) {
                         std::env::set_var("OTEL_EXPORTER_OTLP_COMPRESSION", compression);
                     }
                 }
-                println!("OTEL settings loaded: tracing ({tracing_enabled}), logs ({logs_enabled}), metrics ({metrics_enabled}), endpoint ({:?}), headers defined: ({})",
+                println!("OTEL settings loaded: tracing ({tracing_enabled}), logs ({logs_enabled}, without audit: {logs_exclude_audit}), audit logs endpoint ({audit_logs_endpoint:?}), metrics ({metrics_enabled}), endpoint ({:?}), headers defined: ({})",
                 endpoint, headers.is_some());
             } else {
                 tracing::error!("Error deserializing otel settings");
@@ -982,6 +1040,11 @@ pub async fn apply_workspace_fairness_enabled(value: Option<serde_json::Value>) 
         _ => false,
     };
     let prev = WORKSPACE_FAIRNESS_ENABLED.swap(new_enabled, Ordering::Relaxed);
+    if !new_enabled && WORKER_CONFIG.load().fairness_reserve {
+        tracing::warn!(
+            "fairness reserve worker stays idle: {WORKSPACE_FAIRNESS_ENABLED_SETTING} is off"
+        );
+    }
     // Re-store the pull queries so the fairness variants appear/disappear in
     // lockstep with the toggle.
     if prev != new_enabled {
@@ -1743,6 +1806,21 @@ pub async fn load_disable_password_login(db: &DB) {
     };
 }
 
+pub async fn load_require_totp(db: &DB) {
+    match load_value_from_global_settings(db, REQUIRE_TOTP_SETTING).await {
+        Ok(v) => apply_require_totp(v),
+        Err(e) => tracing::error!("Error loading require_totp setting: {e:#}"),
+    };
+}
+
+pub fn apply_require_totp(value: Option<serde_json::Value>) {
+    match value {
+        Some(serde_json::Value::Bool(t)) => REQUIRE_TOTP.store(t, Ordering::Relaxed),
+        None => REQUIRE_TOTP.store(false, Ordering::Relaxed),
+        _ => (),
+    };
+}
+
 pub fn apply_disable_password_login(value: Option<serde_json::Value>) {
     match value {
         Some(serde_json::Value::Bool(t)) => DISABLE_PASSWORD_LOGIN.store(t, Ordering::Relaxed),
@@ -2142,6 +2220,20 @@ pub async fn delete_expired_items(db: &DB) -> () {
     .await
     {
         tracing::error!("Error deleting autoscaling event on CE: {:?}", e);
+    }
+
+    // A recording lasts at most a day (`AUTOSCALING_RECORDING_SECS`), so its decisions are
+    // still there for a day after it ends.
+    if let Err(e) = sqlx::query!(
+        "WITH decisions AS (
+            DELETE FROM autoscaling_decision WHERE recorded_at <= now() - interval '48 hours'
+        )
+        DELETE FROM autoscaling_recording WHERE until <= now()"
+    )
+    .execute(db)
+    .await
+    {
+        tracing::error!("Error deleting autoscaling decisions: {:?}", e);
     }
 
     // native_retry_attempt has no FK to v2_job (kept off the hot bulk delete).
@@ -3058,6 +3150,10 @@ pub async fn reload_npm_config_registry_setting(conn: &Connection) {
     .await;
 }
 
+pub async fn reload_npmrc_setting(conn: &Connection) {
+    reload_option_setting_with_tracing(conn, NPMRC_SETTING, "NPMRC", NPMRC.clone()).await;
+}
+
 pub async fn reload_bunfig_install_scopes_setting(conn: &Connection) {
     reload_option_setting_with_tracing(
         conn,
@@ -3165,12 +3261,32 @@ pub fn apply_no_default_maven_setting(value: Option<serde_json::Value>) {
     }
 }
 
+pub async fn reload_cargo_registries_setting(conn: &Connection) {
+    reload_option_setting_with_tracing(
+        conn,
+        windmill_common::global_settings::CARGO_REGISTRIES_SETTING,
+        "CARGO_REGISTRIES",
+        CARGO_REGISTRIES.clone(),
+    )
+    .await;
+}
+
 pub async fn reload_ruby_repos_setting(conn: &Connection) {
     reload_url_list_setting_with_tracing(
         conn,
         windmill_common::global_settings::RUBY_REPOS_SETTING,
         "RUBY_REPOS",
         windmill_worker::RUBY_REPOS.clone(),
+    )
+    .await;
+}
+
+pub async fn reload_cran_repo_url_setting(conn: &Connection) {
+    reload_option_setting_with_tracing(
+        conn,
+        windmill_common::global_settings::CRAN_REPO_URL_SETTING,
+        "CRAN_REPO_URL",
+        windmill_worker::CRAN_REPO_URL.clone(),
     )
     .await;
 }
@@ -4426,6 +4542,17 @@ pub async fn monitor_db(
         }
     };
 
+    let tag_deadlock_alerts_f = async {
+        if server_mode && !initial_load {
+            if let Some(db) = conn.as_sql() {
+                if let Err(e) = windmill_common::tag_deadlock::recover_tag_deadlock_alerts(db).await
+                {
+                    tracing::error!("Failed to check tag deadlock alerts for recovery: {e:#}");
+                }
+            }
+        }
+    };
+
     let worker_groups_alerts_f = async {
         #[cfg(feature = "enterprise")]
         if server_mode && !initial_load {
@@ -4716,6 +4843,25 @@ pub async fn monitor_db(
         }
     };
 
+    // run every 120 iterations (~20min at the default LISTEN_NEW_EVENTS_INTERVAL_SEC). Spawned:
+    // a first pass over a long history would outlast the join's deadline.
+    let raw_app_versions_retention_f = async {
+        if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(120) {
+            if let Some(db) = conn.as_sql() {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    match windmill_api::prune_raw_app_versions(&db).await {
+                        Ok(0) => {}
+                        Ok(pruned) => {
+                            tracing::info!("pruned {pruned} raw app versions past the retention")
+                        }
+                        Err(e) => tracing::error!("Error pruning raw app versions: {e:#}"),
+                    }
+                });
+            }
+        }
+    };
+
     // run every 2 iterations (~20s at the default LISTEN_NEW_EVENTS_INTERVAL_SEC).
     // Enterprise feature: the active `// freshness` backstop lives in
     // windmill-queue's `freshness_watchdog` (`private`); OSS gets a no-op stub.
@@ -4745,12 +4891,14 @@ pub async fn monitor_db(
         zombie_jobs_f,
         stale_jobs_f,
         trim_resource_versions_f,
+        raw_app_versions_retention_f,
         vacuum_queue_f,
         expose_queue_metrics_f,
         verify_license_key_f,
         enforce_offline_caps_f,
         worker_groups_alerts_f,
         jobs_waiting_alerts_f,
+        tag_deadlock_alerts_f,
         low_disk_alerts_f,
         apply_autoscaling_f,
         update_min_worker_version_f,
@@ -5323,6 +5471,7 @@ async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
                             db,
                             &row.workspace_id,
                             &repo.git_repo_resource_path,
+                            windmill_common::ssrf::GitRemoteCaller::AdminOrSystem,
                         )
                         .await
                     }
@@ -5338,7 +5487,7 @@ async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
                 Ok(Some((git_ref, sha))) => {
                     // Shared reconcile (also used by the webhook receiver):
                     // checks should_pull, enqueues, and records status/failure.
-                    if let Err(e) = windmill_git_sync::reconcile_and_enqueue_pull(
+                    match windmill_git_sync::reconcile_and_enqueue_pull(
                         db,
                         &row.workspace_id,
                         repo,
@@ -5348,11 +5497,48 @@ async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
                     )
                     .await
                     {
-                        tracing::warn!(
-                            "git auto-pull: reconcile failed for {}/{}: {e:#}",
-                            row.workspace_id,
-                            repo.git_repo_resource_path
-                        );
+                        // The webhook should have brought this head already: it stopped
+                        // reaching us, so poll every minute again until it delivers. Not for
+                        // a ref's first sync, which no delivery could have brought, nor after
+                        // a failed pull: its rollback re-offers a head the webhook did deliver,
+                        // and demoting would retry the failing pull every minute.
+                        Ok(Some(_))
+                            if auto_pull.webhook_verified()
+                                && auto_pull.last_synced_sha.contains_key(&git_ref)
+                                && auto_pull
+                                    .last_pull_status
+                                    .as_ref()
+                                    .map_or(true, |s| s.success) =>
+                        {
+                            tracing::warn!(
+                                "git auto-pull: {}/{} moved without a webhook delivery, polling every minute until one arrives",
+                                row.workspace_id,
+                                repo.git_repo_resource_path
+                            );
+                            if let Err(e) =
+                                windmill_common::workspaces::set_auto_pull_webhook_verified_id(
+                                    db,
+                                    &row.workspace_id,
+                                    &repo.git_repo_resource_path,
+                                    None,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    "git auto-pull: could not record the missed delivery for {}/{}: {e:#}",
+                                    row.workspace_id,
+                                    repo.git_repo_resource_path
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                "git auto-pull: reconcile failed for {}/{}: {e:#}",
+                                row.workspace_id,
+                                repo.git_repo_resource_path
+                            );
+                        }
                     }
 
                     // Parent-managed fork sync: list the fork branches' heads in
@@ -5979,14 +6165,16 @@ pub async fn reload_worker_config(db: &DB, tx: KillpillSender, kill_if_change: b
                 .as_ref()
                 .is_some_and(|dws| !dws.is_empty());
 
-        // Pausing or resuming must not restart the workers, dedicated ones included: a reload
-        // whose only difference is the flag skips every restart below.
+        // Pausing or resuming, or flagging the group as a fairness reserve, must not restart the
+        // workers, dedicated ones included: a reload whose only difference is a flag skips every
+        // restart below.
         // Tags only decide what the workers pull, and the pull query is swapped below: a change
         // to them alone needs no restart either. A script toggled under a `dedicated_workers`
         // pattern comes in this way, its dependency job tagged for the group before it has a lock.
         let only_live_fields_changed = **wc != config
             && WorkerConfig {
                 paused: wc.paused,
+                fairness_reserve: wc.fairness_reserve,
                 worker_tags: wc.worker_tags.clone(),
                 priority_tags_sorted: wc.priority_tags_sorted.clone(),
                 ..config.clone()
@@ -6052,6 +6240,24 @@ pub async fn reload_worker_config(db: &DB, tx: KillpillSender, kill_if_change: b
                         tx.clone(),
                     );
                 }
+            }
+            if config.fairness_reserve
+                && !wc.fairness_reserve
+                && !WORKSPACE_FAIRNESS_ENABLED.load(Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "fairness reserve worker stays idle: {WORKSPACE_FAIRNESS_ENABLED_SETTING} is off"
+                );
+            }
+            if wc.fairness_reserve != config.fairness_reserve {
+                tracing::info!(
+                    "fairness reserve {}",
+                    if config.fairness_reserve {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
             }
             drop(wc);
 
@@ -8504,7 +8710,9 @@ mod loggable_setting_value_tests {
     fn never_prints_string_or_structured_values() {
         let token = "ghp_secret_token";
         for v in [
-            json!(format!("[install.scopes]\n\"@org\" = {{ token = \"{token}\" }}")),
+            json!(format!(
+                "[install.scopes]\n\"@org\" = {{ token = \"{token}\" }}"
+            )),
             json!({ "registry": { "token": token } }),
             json!([token]),
         ] {

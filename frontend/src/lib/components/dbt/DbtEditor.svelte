@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	// The editor for a dbt script, which is a PROJECT rather than a body of code:
 	// a file tree, a descriptor, run arguments and a model graph.
 	//
@@ -64,6 +65,7 @@
 		modules = $bindable(),
 		editor = $bindable(),
 		path,
+		storagePath = undefined,
 		tag,
 		timeout = undefined,
 		customUi = undefined,
@@ -79,6 +81,8 @@
 		modules?: { [key: string]: ScriptModule } | null
 		editor?: Editor | undefined
 		path: string | undefined
+		/** Where the script's draft is stored, which a new or renamed script's `path` is not. */
+		storagePath?: string
 		tag: string | undefined
 		timeout?: number
 		customUi?: ScriptEditorWhitelabelCustomUi | undefined
@@ -353,7 +357,7 @@
 	bind:job={testJob}
 />
 
-<svelte:window onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} />
 
 <div class="border-b shadow-sm px-2 py-1 flex items-center gap-3 text-2xs">
 	<span class="font-mono text-secondary truncate">{path ?? ''}__dbt/</span>
@@ -508,6 +512,12 @@
 							lineNumbersMinChars={4}
 							folding
 							{path}
+							codeSource={{
+								kind: 'script',
+								path: storagePath || path || '',
+								part: openFile ?? undefined
+							}}
+							codeSourceLang="dbt"
 							bind:code={editorCode}
 							bind:this={editor}
 							on:change={() => {

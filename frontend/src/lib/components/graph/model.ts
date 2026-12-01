@@ -29,8 +29,8 @@ export type DurationStatus = {
 
 export type FlowStatusViewerContext = {
 	flowState?: FlowState
-	retryStatus: StateStore<Record<string, number | undefined>>
-	suspendStatus: StateStore<Record<string, { nb: number; job: Job }>>
+	/** `prefix`: the subflow step ids leading to the run, as `buildPrefix` chains them. */
+	suspendStatus: StateStore<Record<string, { nb: number; job: Job; prefix?: string }>>
 	hideDownloadInGraph?: boolean
 	hideTimeline?: boolean
 	hideNodeDefinition?: boolean
@@ -47,12 +47,23 @@ export type GraphModuleState = {
 	result?: any
 	tag?: string
 	scheduled_for?: Date
+	/** Why a `WaitingForExecutor` step is due later: the previous step's sleep, or its own
+	 * concurrency limit holding it back (`concurrency_key`). */
+	waiting_reason?: 'sleep' | 'concurrency'
+	/** On the step waiting for the approval step `step` before it: their run, and how many
+	 * approvals it needs. */
+	approval_wait?: { job: string; workspace?: string; step: string; required: number }
+	/** When its concurrency limit first held the step back. */
+	held_since?: string
+	concurrency_key?: string
 	job_id?: string
 	parent_module?: string
 	selectedForloop?: string
 	selectedForloopIndex?: number
 	selectedForLoopSetManually?: boolean
 	flow_jobs_success?: (boolean | undefined)[]
+	/** A for-loop's per-iteration labels, positionally aligned with `flow_jobs`. */
+	flow_jobs_labels?: (string | null)[]
 	flow_jobs_duration?: {
 		started_at?: (string | undefined)[]
 		duration_ms?: (number | undefined)[]
@@ -60,6 +71,13 @@ export type GraphModuleState = {
 	flow_jobs?: string[]
 	iteration_total?: number
 	retries?: number
+	/** Job ids of the failed attempts, `retries` of them. */
+	failed_retries?: string[]
+	/** Every attempt of a retried step, the failed ones then the last one, and how each ended. */
+	attempt_jobs?: string[]
+	attempt_jobs_success?: (boolean | undefined)[]
+	/** The attempt picked on the graph; unset follows the last one. */
+	selectedAttempt?: string
 	duration_ms?: number
 	started_at?: number
 	suspend_count?: number

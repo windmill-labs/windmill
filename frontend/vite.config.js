@@ -253,7 +253,13 @@ function assertAiEngineFreeAppShell() {
 		generateBundle(_options, bundle) {
 			if (!isClientBuild(bundle)) return
 			for (const entry of entries) {
-				assertStaticClosureExcludes(this, bundle, entry, forbidden, 'sessionRuntimeRegistry.svelte.ts')
+				assertStaticClosureExcludes(
+					this,
+					bundle,
+					entry,
+					forbidden,
+					'sessionRuntimeRegistry.svelte.ts'
+				)
 			}
 		}
 	}
@@ -375,6 +381,14 @@ let plugin = {
 	name: 'configure-response-headers',
 	enforce: 'pre',
 	configureServer: (server) => {
+		// Node closes an idle keep-alive socket after 5s, while a Go reverse proxy in front of
+		// the dev server (`tailscale serve`) keeps idle upstream connections for 90s. A request
+		// sent on a socket Node is closing comes back as a 502 with no body, which breaks the
+		// module graph after any pause of a few seconds. Outlive the proxy's idle timeout.
+		if (server.httpServer) {
+			server.httpServer.keepAliveTimeout = 120_000
+			server.httpServer.headersTimeout = 121_000
+		}
 		server.middlewares.use((req, res, next) => {
 			if (needsCrossOriginIsolation(req.url ?? '')) {
 				res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
@@ -410,6 +424,9 @@ const config = {
 			'public.windmill.xyz'
 		],
 		port: parseInt(process.env.FRONTEND_PORT) || 3000,
+		// `npm run check:fast` rewrites .fast-check/tsconfig.json on every run, and vite answers a
+		// tsconfig change by clearing its transform cache and full-reloading every open tab.
+		watch: { ignored: ['**/.fast-check/**'] },
 		// Transform the app shell's module graph at startup rather than on the first page
 		// load, which otherwise sits on the loading screen for ~15s (Tailwind's full content
 		// scan for app.css alone takes several seconds).
@@ -423,11 +440,13 @@ const config = {
 			]
 		},
 		cors: { origin: '*' },
-		// `windmill-chat` (svelte.config.js alias) lives outside the frontend root.
+		// The `windmill-chat` and `windmill-utils-internal` aliases (svelte.config.js) live
+		// outside the frontend root.
 		fs: {
 			allow: [
 				searchForWorkspaceRoot(process.cwd()),
-				fileURLToPath(new URL('../chat-sdk', import.meta.url))
+				fileURLToPath(new URL('../chat-sdk', import.meta.url)),
+				fileURLToPath(new URL('../cli/windmill-utils-internal', import.meta.url))
 			]
 		},
 		proxy: {
@@ -547,6 +566,13 @@ const config = {
 							test: /[\\/]src[\\/]lib[\\/]gen[\\/]core[\\/]OpenAPI\.ts$/,
 							priority: 1
 						},
+						// Imported by the generated client and by the public app routes alike, and
+						// importing nothing: left alone they land in a chunk those routes may not load.
+						{
+							name: 'url-helpers',
+							test: /[\\/]src[\\/]lib[\\/](apiPathParams|navigationTarget)\.ts$/,
+							priority: 1
+						},
 						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/ }
 					]
 				}
@@ -571,10 +597,13 @@ const config = {
 				// replay sanitization) whose contracts can only be asserted against a
 				// real document.
 				extends: './vite.config.js',
+				// Svelte's client build, so a test can mount a component.
+				resolve: { conditions: ['browser'] },
 				test: {
 					name: 'dom',
 					environment: 'jsdom',
-					include: ['src/**/*.dom.{test,spec}.{js,ts}']
+					include: ['src/**/*.dom.{test,spec}.{js,ts}'],
+					setupFiles: ['src/lib/dom-test-setup.ts']
 				}
 			}
 		]

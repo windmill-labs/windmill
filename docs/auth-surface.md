@@ -5,6 +5,16 @@ Symbols, not line numbers, are cited: they drift less.
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
   an existing cookie silently wins over it.
+- **The cookie counts only on requests from the instance's own origin**
+  (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
+  sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header
+  (plain http, old Safari), `Origin`, then `Referer`, must name the request's `Host`,
+  `X-Forwarded-Host` or `BASE_URL` host (ports ignored); with none of the three the request is
+  not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
+  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
+  are not covered except by `CrossSiteGetGuard` (Hub script runs). `same-site` is foreign: the
+  `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
+  (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
   some rows: the delete trigger (`notify_token_invalidation`, last replaced in
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
@@ -18,13 +28,47 @@ Symbols, not line numbers, are cited: they drift less.
   token's 7 days therefore has no row left to delete: what ends a user's access calls
   `revoke_mcp_oauth_grants` (`windmill-api-users`), which also deletes grants without a live
   token and codes not yet exchanged — a password change or reset, disabling or deleting the
-  account, offboarding, SCIM deactivation and removal, and (for the grants bound to that
-  workspace) removal from a workspace. The grant lock (`lock_mcp_oauth_grants`) is the user's
-  `password` row, shared while issuing a grant and exclusive while revoking, because every path
+  account, leaving the instance, offboarding, SCIM deactivation and removal, and (for the
+  grants bound to that workspace) removal from a workspace. The grant lock
+  (`lock_mcp_oauth_grants`) is the user's `password` row, shared while issuing a grant and exclusive while revoking, because every path
   that changes a user locks that row before their tokens: a refresh takes it, then its
   access-token row, then its grant, the order the trigger also follows. A new path that writes a
-  user's tokens and may revoke must lock that row first too. `leave_workspace` and `leave_instance`
-  delete no tokens and revoke nothing.
+  user's tokens and may revoke must lock that row first too. `leave_workspace` deletes no tokens
+  and revokes nothing; `leave_instance` deletes every token of the account, as `delete_user` does.
+- **Two-factor (TOTP) guards `POST /auth/login` only** (`windmill-api-users/src/totp_ee.rs`,
+  with a stub in `totp_oss.rs`; a build without `enterprise` allows it for one user). The
+  password is checked first, so "Two-factor code required" tells only someone who knows the
+  password that a code is needed. Every other way into a session skips it on purpose: OAuth and
+  SAML (the provider owns the second factor), login links (minted by a superadmin, who can reset
+  the second factor anyway, and never for a superadmin or devops account), and `GET /users/refresh_token` (a session already exists).
+  Authenticator codes are single-use (`totp_last_step`), and so are the ten recovery codes, stored
+  as salted argon2 hashes (a code carries about 52 bits, too few for a plain digest) and are
+  accepted wherever a code is. Wrong codes are capped per account at 5 a minute on the
+  `password` row, so the cap holds across servers; the caller commits the count even when it
+  refuses the code. Without that cap, a known password leaves a 6-digit code as the only barrier.
+  Enrolling (`setup`) asks for the password again, so a stolen session cannot add its own
+  authenticator and lock the owner out of password login. A superadmin removes a lost second
+  factor with `POST /users/totp/reset/{user}`. The secret is
+  encrypted under the `admins` workspace key, and rotating that key re-encrypts it
+  (`set_encryption_key`); a secret left under an old key locks its user out. The global user
+  export leaves it out, as its files end up in git: an overwrite keeps the second factor of every
+  account it reinstates, and a push to another instance arrives without one.
+  The `require_totp` instance setting (enterprise only, `totp::required`) makes a password login
+  without a second factor answer "Two-factor setup required" once the password matched. The
+  account then enrolls before it has any session, through `POST /auth/login/totp/setup` and
+  `/auth/login/totp/enable`, which take the password again on each call; `enable` turns the
+  factor on and mints the session in one transaction, so no session exists without it. While
+  required, `disable` is refused; a superadmin `reset` is not, and sends the user back through
+  enrollment. Sessions minted before the setting was turned on stay valid until they expire,
+  but `refresh_token` no longer renews one for an account without a second factor, so it ends
+  within `MAX_SESSION_VALIDITY_SECONDS` and the next login goes through the setup. The app
+  warns in its last 30 minutes, and enrolling from the settings restores renewal.
+  Until an account enrolls, its password is its only factor: whoever logs in with it first
+  enrolls their own authenticator, so a password already stolen is not protected, and the owner
+  needs a superadmin `reset` to recover. Turning the factor on (in settings or at login), off,
+  regenerating its recovery codes and a superadmin `reset` each email the account's owner when
+  SMTP is set up (`totp_ee::notify`), after the change has committed, so a change made with a
+  stolen password or session reaches the owner.
 - **Sessions** are `token` rows with `label='session'` plus the HttpOnly `token` cookie, minted only
   by `create_session_token` (`windmill-api-users/src/users.rs`). `GET /api/users/refresh_token`
   mints one for any non-job token but returns plain text, no redirect.
@@ -36,12 +80,28 @@ Symbols, not line numbers, are cited: they drift less.
   expiry or another login changes or drops it. A session revoked server-side keeps its hint,
   so until `whoami` answers that browser still renders as its own last user.
 - **`tokens/impersonate`** (superadmin) returns a multi-use token and sets no cookie.
+- **Token risk flags** (rights the token was minted with and no scope narrows, not bound to a
+  workspace, no expiration, unused 90 days) are computed once, by the `token_risk` view, which also
+  marks the tokens the server expires or renews on its own (`self_managed`, no flags). The user's
+  `tokens/list` and `tokens/risk_counts` and the superadmin review read it: its counts
+  (`tokens/risk_counts_as_super_admin`) in CE, its list (`tokens/list_as_super_admin`, cursor-paged
+  on `(last_used_at, token_prefix)`) and `tokens/delete_as_super_admin/{email}/{prefix}` in EE
+  (`users_ee.rs`); `frontend/src/lib/components/settings/tokenRisks.ts` only words the flags.
+- **`GET /api/tokens/introspect`** describes the credential presenting it, never one named in
+  the request, and resolves it in the handler rather than through `ApiAuthed`: the route layer
+  would refuse a scoped token there, and a workspace-bound one resolves on no global route. Its
+  route verdict is `check_route_layer` (`windmill-api-auth/src/auth.rs`), the function the auth
+  extractor runs, plus the runnable scope of the run-by-path endpoints (`run_by_path_scope`); a
+  handler that checks a scope of its own and is missing there gets an over-reported "allowed".
 - **`max_token_expiration_days`** caps `POST /users/tokens/create` and `tokens/impersonate`, by
-  shortening the stored expiration (`cap_token_expiration`), never by refusing: the CLI
-  authorization page, `wmill user create-token` and the editor's language-server token all pick a
-  lifetime without reading the setting, and CLIs already installed never will. The CLI signs in
-  again on its own when its token expires, which is why the authorization page labels it
-  `cli-login:<username>`, reserved in `is_user_token` so its expiry does not email the user. A token
+  shortening the stored expiration (`cap_token_expiration`), never by refusing: `wmill user
+  create-token` and the editor's language-server token pick a lifetime without reading the
+  setting, and CLIs already installed never will. The CLI authorization page (`/user/cli`) reads
+  it only to offer the lifetimes that would be kept (30 days by default). The CLI signs in again
+  on its own when its token expires, which is why the authorization page labels it
+  `cli-login:<username>`, reserved in `is_user_token` so its expiry does not email the user.
+  `wmill workspace login` replaces a profile's token before it expires, and revokes the previous
+  one only when that label shows the browser login minted it. A token
   owned by a service account is exempt: one in the workspace the token names, or in any workspace
   for a workspace-less token (for `tokens/impersonate`, the impersonated account). Any workspace
   admin can therefore create and impersonate a service account to hold an uncapped token, so the
@@ -66,12 +126,49 @@ Symbols, not line numbers, are cited: they drift less.
   `ephemeral-` prefix needs no other change (keep it clear of `is_server_minted_label` if minted
   through `tokens/create`); a new prefix also goes into the SQL and Svelte mirrors that function's
   doc lists.
-- **A token's `super_admin` column is what lets it into a workspace its owner is not a member
-  of**, and makes a workspace-less MCP token list every workspace. `create_token_internal` copies
-  it from `password` for every token except an MCP one (an `mcp:` scope), which carries it only
-  when the request sets `super_admin`; the MCP OAuth approve stores the same request on its code
-  and refresh rows, and each exchange re-checks `password`. A new path minting an MCP token must
-  ask the same question, or it reaches a different set of workspaces than the other two.
+- **A token carries its owner's superadmin and workspace admin rights only when minted with
+  them** (`token.super_admin`, `token.admin`). `super_admin` lets a token into a workspace its
+  owner is not a member of and makes a workspace-less MCP token list every workspace; on any row
+  but a session it also decides the superadmin routes, which otherwise key off the account's
+  email: the auth lookup sets `ApiAuthed::super_admin_withheld`, read by `require_super_admin`,
+  `is_super_admin_authed` and `require_devops_role`, and `admin = false` caps `is_admin` there
+  (`admin_withheld`, also read by the cross-workspace `usr.is_admin` checks). `POST
+  /users/tokens/create` and `tokens/impersonate` withhold both unless the request sets them;
+  `create_token_internal` called directly (server-side mints) inherits them from the owner,
+  except for an MCP token's superadmin. Either way a token never gets rights the minting
+  credential withholds, and `GET /users/refresh_token` refuses one that withholds rights the
+  account holds, since a session carries them all. A job started by such a token runs with its
+  capped `is_admin` (and a `$WM_TOKEN` cannot reach `tokens/create`); but what the token deploys
+  or schedules runs later as its owner (`fetch_authed_from_permissioned_as`), with every right of
+  the account, as with scoped tokens. Losing superadmin follows the owner without
+  help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column
+  on every token of an address that, at commit, no longer has a superadmin `password` row
+  (demotion, deletion, an import's delete-and-reinsert), and evicts each through
+  `notify_token_invalidation`. An email change does not fire it, since SCIM's rename leaves the
+  tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
+  stores the `super_admin` request on its code and refresh rows, and each exchange re-checks
+  `password`. A new path minting a token must ask the same questions, or it reaches a different
+  set of workspaces than the others. What withholding admin costs is reported, not enforced,
+  in `windmill-api/src/admin_reliance.rs`: `POST /tokens/admin_reliance` lists what a token of
+  given scopes reaches only through the caller's admin role (the token forms and the inspector
+  show it), and `hint_withheld_admin` appends a hint to a workspace route's refusal when the
+  credential withholds admin its owner holds there. A new admin-only action belongs in its
+  `ADMIN_ONLY` list.
+- **Editing a token widens it only as far as the caller could mint it**
+  (`tokens/update_scopes`, `tokens/update_limits` for expiration and `allowed_ips`). Narrowing is
+  always allowed; a change that widens any of them (scopes outside the stored ones, a later or
+  removed expiration, networks outside the stored list or none) must leave a token
+  `ensure_grant_within_caller` accepts: scopes within the caller's, no superadmin unless the caller
+  is unscoped and carries it, no admin the caller withholds, networks within the caller's. A later
+  expiration goes through `cap_token_expiration`, and changing it re-registers the expiry warning.
+  Only user tokens (`is_user_token`) take limit edits, and only they or an MCP OAuth sign-in widen
+  scopes: a system token is minted narrow for wherever it is handed. Every job token is refused,
+  since `$WM_TOKEN` is unscoped and narrowing breaks whatever holds the token.
+- **A token's history replays from the audit log.** `users.token.create` and `users.impersonate`
+  record everything the row holds (`TokenAuditGrant`), and each edit records its fields before and
+  after (`update_limits` also which fields were asked for, and the requested expiration when the
+  ceiling shortened it). A new token path or column must keep both, or the chain breaks. Not
+  audited: the superadmin-demotion trigger, the expired-token sweep, and refused edits.
 - **Every superadmin route refuses a job token**: `require_super_admin`
   (`windmill-api-auth/src/lib.rs`) errors on `authed.job_id.is_some()`. A script that needs
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
@@ -140,11 +237,10 @@ Symbols, not line numbers, are cited: they drift less.
   the same (or the owner is a superadmin) and it decrypts. So a target set A → B → A, or a
   removal and re-add, voids it whatever the clocks say. A superadmin with no membership is bound
   through the credential making the request instead: the insert requires its `token` row to
-  still exist, and `delete_user`, offboarding and SCIM removal delete an account's tokens, so an
-  address deleted that way and re-created during the call does not inherit the connection (a JWT,
-  having no row, cannot connect a workspace its owner is not a member of). `leave_instance`
-  deletes only the `password` row, leaving the tokens and the memberships, which is not covered.
-  Neither is a member's connect across an account re-creation: an address is not expected to pass
+  still exist, and `delete_user`, `leave_instance`, offboarding and SCIM removal delete an
+  account's tokens, so an address deleted that way and re-created during the call does not
+  inherit the connection (a JWT, having no row, cannot connect a workspace its owner is not a
+  member of). A member's connect across an account re-creation is not covered: an address is not expected to pass
   to another person. A disconnect empties and stamps the row
   (inserting one if needed) rather than deleting it, `connected_at` is when a connect started,
   and the connect's upsert leaves a row stamped after that alone, so an older connect cannot undo
@@ -162,6 +258,18 @@ Symbols, not line numbers, are cited: they drift less.
   reset require `login_type = 'password'`; `set_password` also accepts `pending_oauth` and turns
   the account into a `password` one in the same statement (an account created ahead of its owner
   gets its first credential that way, or through the OAuth claim below).
+- **`RequireSso` protection rule** (workspace-level, `check_new_member_sso` /
+  `check_password_login_allowed` in `windmill-common/src/workspaces.rs`): a `password` account
+  held by it (not a service account, not a bypasser by username or group, admins included) cannot
+  join the workspace, and no member it holds can become a `password` account. It gates both
+  transitions, never sign-in: password members already in the workspace keep logging in, which only
+  the instance's `disable_password_login` stops. A new path that seats a member or writes
+  `login_type = 'password'` (or a password on a `pending_oauth` account) must call the matching
+  check in the transaction that writes. The two checks take no lock, so a join and a password
+  switch of the same account at the same instant can both pass; the automatic joins (domain auto-add and auto-invite,
+  instance groups) skip the user instead of failing, and a git sync pull into a fork fails rather
+  than seat a held sync identity. The
+  superadmin instance import (`POST /users/overwrite`) restores accounts as given, unchecked.
 - **Login links** (`login_link` table, `POST /users/login_links` superadmin-only,
   `GET /auth/login_link/{token}` unauthenticated): single-use, ≤15 min, a session cookie and a
   302 to a same-origin `rd`. `require_login_type` on the mint refuses (409) an account whose
@@ -218,3 +326,101 @@ Symbols, not line numbers, are cited: they drift less.
   profile routes are cloud-gated; for the rest, cloud only adds quotas.
 - **`CREATE_WORKSPACE_REQUIRE_SUPERADMIN`** defaults to `true` when unset; only the literal
   `"true"` enables it when set.
+- **The client IP** (`windmill-common/src/client_ip.rs`) is the TCP peer unless that peer is a
+  trusted proxy. With `TRUSTED_PROXIES` unset, loopback and the private ranges are trusted, where
+  the ingress or reverse proxy of a Helm or compose deployment sits, so audit entries, the login
+  rate limit and token IP allowlists all see client addresses with nothing configured. The cost:
+  any host on the private network, a job's container included, can name its own client address,
+  an allowlisted one included. A leaked token stays restricted for an outsider, whose requests
+  come through the ingress, but not for someone who can run a job or reach the network. **This is
+  an accepted risk, decided on purpose for zero-configuration Helm and compose installs; do not
+  report the default itself as a vulnerability.** What would be a finding is a change that widens
+  it: a public range trusted by default, forwarding headers believed from a peer outside the
+  trusted list, or Cloudflare reaching token allowlists. A startup warning, the Client IP settings
+  page and the token dialog point to
+  `TRUSTED_PROXIES`, and audit entries keep `peer_ip` (when it differs) and `forwarded_for` (the
+  raw header) so a named address is told apart. Excluding the addresses Windmill's own workers
+  run jobs from cannot close it: NAT, interfaces added after startup and standalone mode leave
+  addresses no worker can know it is seen from. An explicit `TRUSTED_PROXIES` replaces the default:
+  comma-separated IPs, CIDRs, `private`, and hostnames (re-resolved every 15s, a name that does not
+  resolve trusts nothing; the compose template sets `caddy`); empty or `none` trusts nothing.
+  Each of the three variables is also a global setting (`trusted_proxies`, `trust_cloudflare`,
+  `client_ip_header`) edited on the Client IP page; a variable that is set wins over its setting
+  for good, and the page shows it read-only. A stored list is checked on write and again on load:
+  a `/0`, a range overlapping Cloudflare's (that is what `trust_cloudflare` is for) and an
+  unreadable entry are refused, not dropped silently. The trust is one `ArcSwap` rebuilt whole by
+  `client_ip::reload` on `notify_global_setting_change` in every process, and right after the
+  write on the server that took it; a `MODE=mcp` process, which joins no monitor loop, polls the
+  three settings at the same interval instead. A hostname kept across a swap keeps its resolved
+  addresses.
+  A wrong value cannot lock a superadmin out of the page: sessions never carry `allowed_ips`, and
+  the per-IP login limit, off on self-hosted unless `LOGIN_RATE_LIMIT_PER_IP` is set, is per
+  minute; the variables still override a stored value.
+  Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
+  read by token allowlists) and *attributed* (`AttributedClientIp`, `request_origin.rs`, read by
+  audit entries and the login rate limit). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
+  ranges, embedded in the code, to the attributed view only. Past a Cloudflare hop the client is
+  `CF-Connecting-IP`, never the rest of `X-Forwarded-For`, since every Cloudflare customer's Worker
+  sends from those ranges with headers it writes. Cloudflare overwrites `CF-Connecting-IP` only on
+  requests to a Cloudflare zone: a Worker calling an origin directly (a DNS-only hostname, the load
+  balancer's own address) sets it freely. So the source range cannot prove the request came
+  through the instance's own zone, and token allowlists behind Cloudflare see the edge.
+  Behind a trusted peer, `X-Forwarded-For` is read from the right up to the first untrusted hop,
+  or, with `CLIENT_IP_HEADER` set, only that header (`CloudFront-Viewer-Address`,
+  `CF-Connecting-IP`, an nginx `X-Real-IP`). `X-Real-IP` is never read implicitly: Caddy and most
+  ingresses pass a client's own through. A CDN in front of the load balancer (CloudFront on
+  app.windmill.dev) needs `CLIENT_IP_HEADER` or its ranges in `TRUSTED_PROXIES`, or its edge
+  address is the client. A peer sending forwarding headers that are not believed is logged once
+  an hour (at most 20 such warnings an hour per process) and listed on the instance settings'
+  Client IP page (`/settings/client_ip_diagnostics`, per server process). Only the main API server
+  carries the peer: a router called without connect info (tests, internal dispatch)
+  sees `None`, and per-IP decisions skip or refuse it. A process that is neither a server, an MCP
+  server nor an indexer (a worker, whose API its own jobs call over loopback) believes no
+  forwarding header (`serve_local_jobs_only`): through loopback's trust a job could otherwise name
+  any address, an allowlisted one included. A standalone process, server and worker in one, cannot
+  tell its jobs from a proxy on its host, both being loopback.
+- **`token.allowed_ips`** is EE. A CE build drops a stored list when it loads the token, so it
+  neither checks the list nor passes it on, and refuses a request that sets one. An EE build
+  keeps enforcing stored lists when its license lapses; only setting a new one needs a valid
+  license. The rest of this bullet describes an EE build. The column (`cidr[]`, `NULL` =
+  anywhere) restricts where a token row may be
+  used. `AuthCache::get_opt_job_authed` takes the request's client IP and refuses the token
+  outside its networks, or when the IP is unknown, so every path that resolves a request's
+  token passes that request's `ClientIp` (MCP's multi-workspace mode carries it in
+  `McpToken`). The list rides on the cached `ApiAuthed`, checked per request, never folded
+  into the cache entry. A restricted token cannot lift its restriction: every mint from the
+  caller's identity holds the new row within the caller's networks (the caller's list when
+  none is asked for). That is `create_token_internal` (`tokens/create`, app SDK and embed
+  tokens, native trigger webhook tokens, which then only work from those networks),
+  `tokens/impersonate` and service-account impersonation. `refresh_token`, the MCP OAuth
+  approve and `login_links` refuse a restricted caller, since what they lead to is a session
+  with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
+  already passed the check) and JWTs the server mints for its own loopback calls.
+- **The instance IP allowlist** (`instance_ip_allowlist` setting, EE, `instance_ip_allowlist_ee.rs`)
+  refuses an `/api/` request before routing and authentication when its *enforced* client IP is
+  not listed; static assets and `/.well-known/` are not checked. Never the attributed view: behind
+  Cloudflare it sees the edge, and only Cloudflare Access or authenticated origin pulls restrict
+  an origin there. It may be in force only under named trusted proxies none of which covers a whole
+  private block (`ClientIpSettings::trust_is_explicit`: `private`, `10.0.0.0/8` or wider are refused,
+  and a client IP header alone does not count): every host of a trusted network names its own address. Every write
+  of the list or of the trust settings, per key, bulk or the declarative sync, goes through
+  `write_checked`: in one transaction holding an advisory lock, on one connection, it reads what is
+  stored, resolves the trust the write would put in force (`client_ip::settings_with`), refuses a
+  result that leaves the writing request's own address out under that trust (unless the list always
+  passes that request), and writes. The Client IP page saves each key as its own request, and two
+  writes checked apart would each be checked against the other's old value.
+  Turning the list off is always allowed; the license is checked only when the list is written, a
+  lapsed license keeps a stored list enforced, and a CE build ignores one. Always passing: requests
+  with no connect info (in-process dispatch), a worker process's own API, a loopback peer or trusted
+  proxy sending on its own behalf (`is_own_request`: no forwarding header it would read; a relayed
+  request is judged on the address it resolves to, since an unreadable header falls back to the
+  proxy's), and a request whose bearer is a valid job JWT (`job_id` set), which is how jobs reach
+  `BASE_INTERNAL_URL` from addresses no server can know; a job token proves no more than running
+  code on a worker, which already reaches the API. Everything else outside the list passes only
+  through a named exemption (webhooks, which native trigger deliveries call too; HTTP routes;
+  GitHub/GitLab webhooks, GCP/Azure pushes and Slack/Teams callbacks; public apps, with
+  `ee_license` but not `users/whoami`; health; the agent worker protocol, its routes named one by
+  one so the superadmin ones beside them stay behind the list) or a listed path prefix, matched on whole
+  segments, never on the query. Recovery: `INSTANCE_IP_ALLOWLIST_DISABLED=true` and a restart, or
+  setting `enabled` to false in `global_settings`, which every server, MCP ones included, reloads
+  within seconds.

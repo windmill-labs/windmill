@@ -72,7 +72,7 @@
 	import { afterNavigate, beforeNavigate } from '$app/navigation'
 	import { goto, isNewTabClick } from '$lib/navigation'
 	import { registerToolDisplayActionHandler } from '$lib/components/copilot/chat/createdResourceActions.svelte'
-	import type UserSettings from '$lib/components/UserSettings.svelte'
+	import type AccountSettingsDrawers from '$lib/components/account/AccountSettingsDrawers.svelte'
 	import type SuperadminSettings from '$lib/components/SuperadminSettings.svelte'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
 	import { page } from '$app/state'
@@ -81,7 +81,10 @@
 		getFavoriteHref,
 		getFavoriteLabel
 	} from '$lib/components/sidebar/FavoriteMenu.svelte'
-	import { parseSuperadminSettingsHash, USER_SETTINGS_HASH } from '$lib/components/sidebar/settings'
+	import {
+		parseAccountSettingsHash,
+		parseSuperadminSettingsHash
+	} from '$lib/components/sidebar/settings'
 	import { isCloudHosted } from '$lib/cloud'
 	import {
 		PanelLeft,
@@ -329,7 +332,7 @@
 		})
 		return unregisterNavigate
 	})
-	let userSettings: UserSettings | undefined = $state()
+	let userSettings: AccountSettingsDrawers | undefined = $state()
 	let superadminSettings: SuperadminSettings | undefined = $state()
 	let menuHidden = $state(false)
 	let isDarkMode = useIsDarkMode()
@@ -351,10 +354,12 @@
 	const sessionsShown = $derived(sidebarSessionsShown())
 
 	// The workspace AI config gates far more than chat (code completion, metadata generation,
-	// the "open in AI session" buttons). On the sessions route SessionWrapper loads the session's
-	// acting workspace instead, and both writing the global store would race.
+	// the "open in AI session" buttons), so the tab's copy follows the page's workspace everywhere,
+	// the sessions page included.
 	$effect(() => {
-		if ($workspaceStore && !onSessionsPage) loadCopilot($workspaceStore)
+		// Refreshed on entering or leaving the sessions page: a session may be in another workspace.
+		void onSessionsPage
+		if ($workspaceStore) loadCopilot($workspaceStore)
 	})
 
 	if (page.status == 404) {
@@ -362,10 +367,7 @@
 	}
 
 	function onQueryChangeUserSettings() {
-		if (userSettings && page.url.hash.startsWith(USER_SETTINGS_HASH)) {
-			const mcpMode = page.url.hash.includes('-mcp')
-			userSettings.openDrawer(mcpMode)
-		}
+		userSettings?.openFromHash(page.url.hash)
 	}
 
 	function onQueryChangeAdminSettings() {
@@ -978,6 +980,15 @@
 	}
 
 	let devOnly = $derived(page.url.pathname.startsWith('/scripts/dev'))
+	// The desktop rail is fixed-positioned, so the content is offset by its width (in rem).
+	let contentInset = $derived(devOnly || menuHidden || useDrawer ? 0 : railWidth)
+	// The sessions view is mounted once opened and then kept, hidden on other pages, so its
+	// chats keep their scroll, composer and expanded tool cards when the user comes back.
+	// Never in a preview iframe: it would nest the sessions UI, with its iframes, in itself.
+	let sessionsViewOpened = false
+	const sessionsViewRequested = $derived.by(
+		() => (sessionsViewOpened ||= onSessionsPage && !embedded)
+	)
 	// A devops user who belongs to no workspace has no `$userStore`, and would otherwise wait on
 	// "Loading user..." forever on the instance pages their role exists for.
 	let instanceOnlyView = $derived(
@@ -1014,7 +1025,7 @@
 	let userSettingsRequested = $state(false)
 	let superadminSettingsRequested = $state(false)
 	$effect(() => {
-		if (page.url.hash.startsWith(USER_SETTINGS_HASH)) userSettingsRequested = true
+		if (parseAccountSettingsHash(page.url.hash)) userSettingsRequested = true
 		if (parseSuperadminSettingsHash(page.url.hash)) superadminSettingsRequested = true
 	})
 	let dbManagerRequested = $state(false)
@@ -1545,8 +1556,8 @@ outside this layout, and their shortcut must reopen the URL that is their creden
      wraps every workspace page, so a static import gates first paint, and a load on mount
      competes with the page for bandwidth (several of them reach monaco). -->
 {#if userSettingsRequested}
-	{#await import('$lib/components/UserSettings.svelte') then UserSettings}
-		<UserSettings.default bind:this={userSettings} showMcpMode={true} />
+	{#await import('$lib/components/account/AccountSettingsDrawers.svelte') then AccountSettingsDrawers}
+		<AccountSettingsDrawers.default bind:this={userSettings} />
 	{/await}
 {/if}
 {#if accountSetup.pending}
@@ -1739,17 +1750,45 @@ outside this layout, and their shortcut must reopen the URL that is their creden
 					</button>
 				</div>
 			{/if}
-			<!-- The scroll lives here, below the page header: a page taller than the window scrolls
-			     inside this box, so the band stays on screen instead of leaving with the content. The
-			     desktop rail is fixed-positioned, so the content is offset by its width (in rem). -->
-			<div
-				id="content"
-				class={classNames('flex-1 min-h-0 flex flex-col overflow-y-auto', sidebarTransitionClass)}
-				style:padding-left="{devOnly || menuHidden || useDrawer ? 0 : railWidth}rem"
-			>
-				<div class="flex-1 min-h-0 flex flex-col">
-					{@render children?.()}
+			<!-- The sessions view shares the content's cell. A grid rather than a positioned box,
+			     which would become the containing block of every page's absolute descendants.
+			     Hidden, the view keeps its size, so its transcripts neither reflow nor lose their
+			     scroll; it eases only its inset, as a fade between pages would paint it over the
+			     next one. -->
+			<div class="flex-1 min-h-0 grid grid-cols-1 grid-rows-1">
+				<!-- The scroll lives here, below the page header: a page taller than the window scrolls
+				     inside this box, so the band stays on screen instead of leaving with the content. -->
+				<div
+					id="content"
+					class={classNames(
+						'col-start-1 row-start-1 min-h-0 flex flex-col overflow-y-auto',
+						sidebarTransitionClass
+					)}
+					style:padding-left="{contentInset}rem"
+				>
+					<div class="flex-1 min-h-0 flex flex-col">
+						{@render children?.()}
+					</div>
 				</div>
+				{#if sessionsViewRequested}
+					<!-- Off route, content-visibility skips the style and layout work that `invisible`
+					     leaves running: a reply streaming into a hidden transcript would pay it per chunk. -->
+					<div
+						class={classNames(
+							'col-start-1 row-start-1 min-h-0 flex flex-col overflow-y-auto',
+							sidebarTransitionClass ? 'transition-[padding-left] duration-200 ease-in-out' : '',
+							onSessionsPage ? '' : 'invisible opacity-0 [content-visibility:hidden]'
+						)}
+						inert={!onSessionsPage}
+						style:padding-left="{contentInset}rem"
+					>
+						<div class="flex-1 min-h-0 flex flex-col">
+							{#await import('$lib/components/sessions/SessionsView.svelte') then SessionsView}
+								<SessionsView.default shown={onSessionsPage} />
+							{/await}
+						</div>
+					</div>
+				{/if}
 			</div>
 		</div>
 	</div>

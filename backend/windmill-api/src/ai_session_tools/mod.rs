@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use windmill_common::auth::create_jwt_token;
+use windmill_common::auth::create_jwt_token_withholding;
 
 use crate::db::ApiAuthed;
 
@@ -69,6 +69,7 @@ mod instructions;
 mod items;
 mod misc;
 mod runs;
+mod secrets;
 mod settings;
 mod views;
 mod workspace;
@@ -154,6 +155,7 @@ const DESTRUCTIVE: &[&str] = &[
     "test_run_agent",
     "test_run_step",
     "test_run_app_runnable",
+    "test_run_code",
     "cancel_job",
     "exec_datatable_sql",
     "create_datatable_migration",
@@ -180,6 +182,7 @@ const OPEN_WORLD: &[&str] = &[
     "test_run_agent",
     "test_run_step",
     "test_run_app_runnable",
+    "test_run_code",
     "get_db_schema",
 ];
 
@@ -215,7 +218,7 @@ macro_rules! groups {
         }
     };
 }
-groups!(guidance, workspace, items, misc, flows, apps, runs, deploy, data, settings);
+groups!(guidance, workspace, items, misc, flows, apps, runs, deploy, data, settings, secrets);
 
 /// A tool as a client lists it.
 #[cfg(feature = "mcp")]
@@ -426,7 +429,7 @@ impl Ctx<'_> {
             .get_or_try_init(|| mint_caller_jwt(self.w_id, self.auth, scopes))
             .await
             .map_err(|e| e.to_string())?;
-        let mut request = crate::HTTP_CLIENT
+        let mut request = CALLER_HTTP_CLIENT
             .request(method, url)
             .header("Authorization", format!("Bearer {token}"))
             .timeout(timeout);
@@ -477,14 +480,22 @@ impl Ctx<'_> {
             .map_or((page, None), |(p, h)| (p, Some(h)));
         let sep = if page.contains('?') { '&' } else { '?' };
         let hash = hash.map(|h| format!("#{h}")).unwrap_or_default();
+        format!(
+            "{}{page}{sep}workspace={}{hash}",
+            self.base_url(),
+            enc(self.w_id)
+        )
+    }
+
+    /// The instance's address as the user opens it.
+    pub fn base_url(&self) -> String {
         // An instance that never set its base URL holds this placeholder, which no client
         // can open; the host the client reached is the better guess then.
         let base = windmill_common::BASE_URL.load();
-        let base = match self.origin {
-            Some(origin) if base.as_str() == "http://localhost" => origin,
-            _ => base.as_str(),
-        };
-        format!("{base}{page}{sep}workspace={}{hash}", enc(self.w_id))
+        match self.origin {
+            Some(origin) if base.as_str() == "http://localhost" => origin.to_string(),
+            _ => base.as_str().to_string(),
+        }
     }
 }
 
@@ -498,6 +509,16 @@ const INSTANCE_ROUTES: &[&str] = &[
     "/workers/list",
     "/workspaces/users",
 ];
+
+/// Whether `w_id` has the shape of a workspace id (the `workspace.proper_id` alphabet).
+/// A caller-supplied workspace is spliced into API URLs, where `/`, `.`, `?` or `%`
+/// would move the call to another route.
+pub(crate) fn is_plain_workspace_id(w_id: &str) -> bool {
+    !w_id.is_empty()
+        && w_id
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
 
 /// The URL of an API call, refused unless it lands on the route its handler wrote.
 ///
@@ -518,11 +539,8 @@ fn guarded_url(
         .strip_prefix("/w/")
         .and_then(|rest| rest.strip_prefix(w_id))
         .is_some_and(|rest| rest.starts_with('/'));
-    let workspace_is_plain = w_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if path.contains('#')
-        || !workspace_is_plain
+        || !is_plain_workspace_id(w_id)
         || !(in_workspace || INSTANCE_ROUTES.iter().any(|r| route.starts_with(r)))
     {
         return Err(refused());
@@ -682,6 +700,23 @@ pub(super) fn matches_glob(subject: &str, glob: &str) -> bool {
     regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(subject))
 }
 
+lazy_static::lazy_static! {
+    /// For requests that carry a caller JWT minted for one route: a response can be
+    /// shaped by a job (`wm_status_code`/`wm_headers`), and following its `Location`
+    /// would resend that JWT to a route the scopes were never computed for.
+    pub(crate) static ref CALLER_HTTP_CLIENT: reqwest::Client =
+        windmill_common::utils::configure_client(
+            reqwest::ClientBuilder::new()
+                .user_agent("windmill/beta")
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .danger_accept_invalid_certs(std::env::var("ACCEPT_INVALID_CERTS").is_ok()),
+        )
+        .build()
+        .unwrap();
+}
+
 /// A JWT that acts as `api_authed`, carrying `scopes`; `None` is the caller's full rights.
 pub(crate) async fn mint_caller_jwt(
     workspace_id: &str,
@@ -693,7 +728,7 @@ pub(crate) async fn mint_caller_jwt(
     // uncapped token that satisfies require_super_admin / require_devops_role.
     // A browser caller stays a session: runs, trigger history and schedules attribute a
     // session's actions to the UI, and anything else to the API (`webhook`).
-    create_jwt_token(
+    create_jwt_token_withholding(
         windmill_common::db::Authed::from(api_authed.clone()),
         workspace_id,
         3600,
@@ -701,6 +736,7 @@ pub(crate) async fn mint_caller_jwt(
         api_authed.is_session_token.then(|| "session".to_string()),
         None,
         scopes,
+        (api_authed.admin_withheld, api_authed.super_admin_withheld),
     )
     .await
 }
@@ -721,7 +757,7 @@ pub(crate) struct ToolOutcome {
 
 /// The card tools only MCP Apps clients draw; the chat draws its own cards.
 #[cfg(feature = "mcp")]
-pub(crate) use views::{allowed as view_allowed, definitions as view_definitions};
+pub(crate) use views::{allowed as view_allowed, definitions as view_definitions, LOAD_CARD};
 
 pub(crate) async fn call_session_tool(
     ctx: &Ctx<'_>,

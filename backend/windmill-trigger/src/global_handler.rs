@@ -173,6 +173,9 @@ pub async fn resume_suspended_trigger_jobs(
 
     let l = jobs.len();
     let mut unsuspended_in_place = 0;
+    // A re-pushed job runs as the trigger does, as it would have had it not been parked, not as
+    // whoever resumes it.
+    let mut trigger_authed: Option<ApiAuthed> = None;
 
     for job in jobs {
         // If job was created after trigger was edited, simply update it to unsuspend
@@ -214,12 +217,33 @@ pub async fn resume_suspended_trigger_jobs(
         } else {
             // Job was created before trigger edit - delete and repush with new configuration
             // Pass the transaction to trigger_runnable_inner so everything is in the same transaction
+            let run_as = match &trigger_authed {
+                Some(a) => a.clone(),
+                None => {
+                    let email = windmill_common::users::get_email_from_permissioned_as(
+                        &trigger.permissioned_as,
+                        &w_id,
+                        &db,
+                    )
+                    .await?;
+                    let a = windmill_api_auth::fetch_api_authed_from_permissioned_as(
+                        trigger.permissioned_as.clone(),
+                        email,
+                        &w_id,
+                        &db,
+                        Some(format!("{}-{}", trigger_kind, trigger_path)),
+                    )
+                    .await?;
+                    trigger_authed = Some(a.clone());
+                    a
+                }
+            };
             let (_uuid, _delete_after_use, _early_return, _has_failure_module, tx_o) =
                 trigger_runnable_inner(
                     &db,
                     Some(tx),
                     Some(user_db.clone()),
-                    authed.clone(),
+                    run_as,
                     ChosenBy::Deployed,
                     &w_id,
                     &windmill_common::runnable_ref::RunnableRef::from_path(

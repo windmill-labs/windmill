@@ -12,16 +12,58 @@ use std::path::PathBuf;
 
 pub const MAX_VOLUMES_PER_JOB: usize = 10;
 
+/// Object requests a pull or a sync-back keeps in flight for one volume.
+pub const VOLUME_TRANSFER_CONCURRENCY: usize = 16;
+
+/// An upload holds its whole file in memory, so a sync-back bounds the bytes of the uploads in
+/// flight as well as their count: a file at least this large is uploaded alone.
+pub const VOLUME_UPLOAD_BYTES_IN_FLIGHT: u64 = 256 * 1024 * 1024;
+
+/// Deletes `paths` concurrently, an object already gone counting as deleted. Returns how many
+/// were deleted, or the first failure and how many failed: a delete is never assumed to succeed.
+pub async fn delete_objects(
+    client: &dyn object_store::ObjectStore,
+    paths: Vec<object_store::path::Path>,
+) -> Result<usize, String> {
+    use futures::StreamExt;
+    let results: Vec<Result<(), String>> = futures::stream::iter(paths)
+        .map(|path| async move {
+            match client.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                Err(e) => Err(format!("{path}: {e}")),
+            }
+        })
+        .buffer_unordered(VOLUME_TRANSFER_CONCURRENCY)
+        .collect()
+        .await;
+    let total = results.len();
+    let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    match failures.first() {
+        None => Ok(total),
+        Some(first) => Err(format!(
+            "failed to delete {} of {total} removed file(s), first: {first}",
+            failures.len()
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md5: Option<String>,
+    /// The object's ETag when this content was last read or written. A store's ETag need not be
+    /// a content hash (Azure's never is), so only the same store's ETag can vouch for a copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_tag: Option<String>,
 }
 
 pub fn compute_md5_hex(data: &[u8]) -> String {
     use md5::{Digest, Md5};
-    let result = Md5::digest(data);
+    md5_digest_hex(&Md5::digest(data))
+}
+
+pub fn md5_digest_hex(result: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(32);
     for &b in result.iter() {
@@ -31,14 +73,14 @@ pub fn compute_md5_hex(data: &[u8]) -> String {
     hex
 }
 
-/// Extract an MD5 hash from an S3 ETag, if it's a simple (non-multipart) ETag.
+/// The content MD5 an ETag carries, if it is one: S3's for a single-part upload. Multipart S3
+/// ETags (`<hex>-<parts>`) and Azure's (`0x8D…`) are opaque and must not be compared with a hash.
 pub fn etag_to_md5(e_tag: Option<&str>) -> Option<String> {
     let tag = e_tag?.trim_matches('"');
-    // Multipart ETags contain a '-' (e.g. "abc123-5"), skip those
-    if tag.contains('-') || tag.is_empty() {
+    if tag.len() != 32 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    Some(tag.to_string())
+    Some(tag.to_ascii_lowercase())
 }
 
 lazy_static::lazy_static! {
@@ -108,6 +150,7 @@ pub struct SyncStats {
     pub file_count: usize,
     pub uploaded: usize,
     pub skipped: usize,
+    pub deleted: usize,
 }
 
 pub fn validate_volume_name(name: &str) -> Result<(), String> {

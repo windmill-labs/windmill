@@ -2,6 +2,10 @@
 	import { getLocalDraftHint } from '$lib/localDraftHints.svelte'
 	import { page } from '$app/state'
 	import oauthConnectRegistry from '$oauth_connect_registry'
+	import {
+		NATIVE_TRIGGER_SERVICES,
+		serviceForResourceType
+	} from '$lib/components/triggers/native/utils'
 	import { isNewTabClick } from '$lib/navigation'
 	import AppConnect from '$lib/components/AppConnectDrawer.svelte'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
@@ -69,6 +73,7 @@
 		Link,
 		Palette,
 		Pen,
+		Plug,
 		Plus,
 		RotateCw,
 		Save,
@@ -112,6 +117,9 @@
 	let themeResources: ResourceW[] | undefined = $state()
 	let resources: ResourceW[] | undefined = $state()
 	let resourceTypes: ResourceType[] | undefined = $state()
+	// undefined while the counts are unknown (not loaded, or the request failed), so a type is
+	// never shown as having 0 resources it was not counted for
+	let resourceCounts: Record<string, number> | undefined = $state(undefined)
 	let tab = $state<'workspace' | 'types' | 'states' | 'cache' | 'theme'>('workspace')
 	let currentResources = $derived(
 		tab == 'cache'
@@ -202,6 +210,7 @@
 	let appConnect: AppConnect | undefined = $state(undefined)
 	let supabaseConnect: SupabaseConnect | undefined = $state(undefined)
 	let deleteConfirmedCallback: (() => void) | undefined = $state(undefined)
+	let reconnectConfirm: { path: string; reconnect: () => void } | undefined = $state(undefined)
 	let deleteIsLinked = $state(false)
 	let deletePath = $state('')
 	let loading = $state({
@@ -326,7 +335,27 @@
 		cache: latestRequest(),
 		states: latestRequest(),
 		theme: latestRequest(),
-		types: latestRequest()
+		types: latestRequest(),
+		counts: latestRequest()
+	}
+
+	// Not part of loadResources, which every filter change re-runs: the counts are of the whole
+	// workspace and only move when the workspace changes or a resource is created or deleted.
+	function loadResourceCounts(): void {
+		const isLatestCount = loads.counts.start()
+		ResourceService.listResourceCountsByType({ workspace: $operatingWorkspace! })
+			.then(
+				(counts) => Object.fromEntries(counts.map((c) => [c.resource_type, c.count])),
+				() => undefined
+			)
+			.then((counts) => {
+				if (isLatestCount()) resourceCounts = counts
+			})
+	}
+
+	async function loadResourcesAndCounts(): Promise<void> {
+		loadResourceCounts()
+		await loadResources()
 	}
 
 	async function loadResources(): Promise<void> {
@@ -383,7 +412,9 @@
 			apiParams.value = currentFilters.value
 		}
 		if (currentFilters.owner) {
-			apiParams.pathStart = currentFilters.owner
+			// pathStart is a LIKE prefix: without the slash f/ops would also match f/ops_eu, and an
+			// unescaped _ (Postgres' default LIKE escape is \) would match any character.
+			apiParams.pathStart = currentFilters.owner.replace(/[\\%_]/g, '\\$&') + '/'
 		}
 		if (currentFilters._default_) {
 			apiParams.broadFilter = currentFilters._default_
@@ -564,6 +595,7 @@
 
 	async function reload() {
 		loading.types = true
+		loadResourceCounts()
 		if (tab == 'cache') {
 			loading.cache = true
 			await loadCache()
@@ -713,6 +745,8 @@
 				// The effect above loads the open tab only; no list may keep the previous
 				// workspace's rows behind another tab. The others reload when reopened, so they are
 				// emptied, and a load still in flight for them is superseded so it cannot refill them.
+				resourceCounts = undefined
+				loadResourceCounts()
 				if (tab !== 'workspace') loadResources()
 				if (tab !== 'cache') {
 					loads.cache.start()
@@ -858,6 +892,26 @@
 			</div>
 		</Alert>
 	</div>
+</ConfirmationModal>
+
+<ConfirmationModal
+	open={Boolean(reconnectConfirm)}
+	title="Reconnect resource"
+	confirmationText="Reconnect"
+	type="reload"
+	on:canceled={() => {
+		reconnectConfirm = undefined
+	}}
+	on:confirmed={() => {
+		reconnectConfirm?.reconnect()
+		reconnectConfirm = undefined
+	}}
+>
+	<span>
+		Once reconnected, every script, flow and trigger using
+		<span class="font-semibold break-all">{reconnectConfirm?.path}</span> acts as the account you sign
+		in with.
+	</span>
 </ConfirmationModal>
 
 <DeployWorkspaceDrawer bind:this={deploymentDrawer} />
@@ -1252,7 +1306,7 @@
 							</Head>
 							<tbody class="divide-y bg-surface">
 								{#if filteredItems}
-									{#each filteredItems as { path, description, resource_type, extra_perms, workspace_id, is_oauth, is_linked, account, refresh_error, is_expired, grant_type, scopes, marked, is_refreshed, labels, inherited_labels, ws_specific, draft_only, is_draft }}
+									{#each filteredItems as { path, description, resource_type, extra_perms, workspace_id, is_oauth, is_linked, account, refresh_error, is_expired, grant_type, scopes, client, is_workspace_integration, marked, is_refreshed, labels, inherited_labels, ws_specific, draft_only, is_draft }}
 										{@const hasDraft =
 											getLocalDraftHint($operatingWorkspace, 'resource', path) ?? is_draft}
 										{@const canWrite =
@@ -1369,7 +1423,11 @@
 																		<div>
 																			Latest exchange of the refresh token did not succeed. Error: {refresh_error}
 																		</div>
-																		{@render oauthIdentity(resource_type, grant_type)}
+																		{@render oauthIdentity(
+																			resource_type,
+																			grant_type,
+																			is_workspace_integration
+																		)}
 																		{@render oauthScopes(resource_type, scopes)}
 																	{/snippet}
 																</Popover>
@@ -1386,7 +1444,11 @@
 																			this variable is fetched or you can request is to be refreshed
 																			in the dropdown on the right.
 																		</div>
-																		{@render oauthIdentity(resource_type, grant_type)}
+																		{@render oauthIdentity(
+																			resource_type,
+																			grant_type,
+																			is_workspace_integration
+																		)}
 																		{@render oauthScopes(resource_type, scopes)}
 																	{/snippet}
 																</Popover>
@@ -1401,7 +1463,11 @@
 																			The resource was connected through OAuth and the token is not
 																			expired.
 																		</div>
-																		{@render oauthIdentity(resource_type, grant_type)}
+																		{@render oauthIdentity(
+																			resource_type,
+																			grant_type,
+																			is_workspace_integration
+																		)}
 																		{@render oauthScopes(resource_type, scopes)}
 																	{/snippet}
 																</Popover>
@@ -1491,6 +1557,34 @@
 																	}
 																}
 															},
+															...(is_oauth
+																? [
+																		{
+																			displayName: 'Reconnect',
+																			icon: Plug,
+																			disabled: !canWrite || !showCreateButtons,
+																			// A workspace app's account names its service, not a client.
+																			action: () => {
+																				const reconnect = () =>
+																					appConnect?.open?.(
+																						client?.endsWith('_sandbox') ? client : resource_type,
+																						path,
+																						scopes ?? [],
+																						is_workspace_integration ?? false
+																					)
+																				// Everyone using a shared resource acts as whoever reconnects it.
+																				if (
+																					path.startsWith('f/') ||
+																					Object.keys(extra_perms ?? {}).length > 0
+																				) {
+																					reconnectConfirm = { path, reconnect }
+																				} else {
+																					reconnect()
+																				}
+																			}
+																		}
+																	]
+																: []),
 															...(account != undefined
 																? [
 																		{
@@ -1542,6 +1636,7 @@
 								<Row>
 									<Cell head first>Name</Cell>
 									<Cell head>Description</Cell>
+									<Cell head>Resources</Cell>
 									<Cell head last actions>Actions</Cell>
 								</Row>
 							</Head>
@@ -1580,6 +1675,7 @@
 													</span>
 												</div>
 											</Cell>
+											<Cell>{resourceCounts ? (resourceCounts[name] ?? 0) : '-'}</Cell>
 											<Cell last actions>
 												{#if !canWrite}
 													<!-- Badge is inline-flex, so it needs a right-aligning wrapper to sit
@@ -1646,14 +1742,14 @@
 	</CenteredPage>
 {/if}
 
-<SupabaseConnect bind:this={supabaseConnect} on:refresh={loadResources} />
-<AppConnect bind:this={appConnect} on:refresh={loadResources} />
+<SupabaseConnect bind:this={supabaseConnect} on:refresh={loadResourcesAndCounts} />
+<AppConnect bind:this={appConnect} on:refresh={loadResourcesAndCounts} />
 
 <ResourceEditorDrawer
 	bind:this={resourceEditor}
 	workspace={$operatingWorkspace}
-	on:refresh={loadResources}
-	onRestored={loadResources}
+	on:refresh={loadResourcesAndCounts}
+	onRestored={loadResourcesAndCounts}
 />
 
 <ShareModal
@@ -1687,11 +1783,24 @@
 
 <!-- Slack's bot and user tokens both come from the sign-in flow, so its grant does not
      say whose identity the token carries. -->
-{#snippet oauthIdentity(resourceType: string, grantType: string | undefined)}
+{#snippet oauthIdentity(
+	resourceType: string,
+	grantType: string | undefined,
+	viaWorkspaceApp: boolean | undefined
+)}
 	{#if grantType === 'client_credentials'}
 		<div class="mt-2">Connected as an app, with client credentials.</div>
 	{:else if !(oauthConnectRegistry as Record<string, any>)[resourceType]?.user_scopes}
 		<div class="mt-2">Connected as the user who connected it, with authorization code.</div>
+	{/if}
+	{@const service = viaWorkspaceApp ? serviceForResourceType(resourceType) : undefined}
+	{#if service}
+		<div class="mt-2">
+			Connected through the workspace's own {NATIVE_TRIGGER_SERVICES[service].serviceDisplayName} app
+			(Workspace settings → Integration triggers).
+		</div>
+	{:else if grantType !== 'client_credentials'}
+		<div class="mt-2">Connected through the instance's OAuth client.</div>
 	{/if}
 {/snippet}
 

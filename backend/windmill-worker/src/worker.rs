@@ -137,8 +137,8 @@ use crate::{
     bun_executor::handle_bun_job,
     common::{
         build_args_map, cached_result_path, get_cached_resource_value_if_valid,
-        get_reserved_variables, get_root_job_id, update_worker_ping_for_failed_init_script,
-        OccupancyMetrics,
+        get_reserved_and_workspace_variables, get_root_job_id,
+        update_worker_ping_for_failed_init_script, OccupancyMetrics,
     },
     csharp_executor::handle_csharp_job,
     deno_executor::handle_deno_job,
@@ -396,6 +396,12 @@ lazy_static::lazy_static! {
         std::env::var("NSJAIL_ANSIBLE_RLIMIT_AS_MB").ok();
     pub static ref NSJAIL_DBT_RLIMIT_AS_MB: Option<String> =
         std::env::var("NSJAIL_DBT_RLIMIT_AS_MB").ok();
+
+    /// Override for the nsjail `rlimit_fsize` cap (largest single file a jailed
+    /// python3/ansible/dbt job may write). MiB, or `unlimited`/`none`/`inf`/`0` to
+    /// uncap. Unset keeps the historical 1000 MiB. See `render_nsjail_rlimit_fsize`.
+    pub static ref NSJAIL_RLIMIT_FSIZE_MB: Option<String> =
+        std::env::var("NSJAIL_RLIMIT_FSIZE_MB").ok();
 
     // pub static ref DISABLE_NSJAIL: bool = false;
     pub static ref DISABLE_NSJAIL: bool = std::env::var("DISABLE_NSJAIL")
@@ -705,6 +711,7 @@ lazy_static::lazy_static! {
         .and_then(|x| x.parse::<bool>().ok())
         .unwrap_or(false));
     pub static ref RUBY_REPOS: Arc<RwLock<Option<Vec<url::Url>>>> = Arc::new(RwLock::new(None));
+    pub static ref CRAN_REPO_URL: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     pub static ref CARGO_REGISTRIES: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
     pub static ref WORKSPACE_REGISTRIES: Arc<RwLock<Option<WorkspaceRegistryMap>>> = Arc::new(RwLock::new(None));
@@ -818,6 +825,43 @@ pub fn sleep_queue() -> u64 {
     } else {
         *SLEEP_QUEUE_BASE
     }
+}
+
+/// Pings the jobs the worker handed to its dedicated subprocesses every `NUM_SECS_PING`, until
+/// the worker drops `state`. Runs apart from the main loop, which can spend longer than the
+/// zombie timeout on a job it runs itself.
+fn spawn_dedicated_in_flight_pinger(
+    db: DB,
+    worker_name: String,
+    state: &Arc<crate::common::DedicatedWorkerState>,
+) {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(NUM_SECS_PING)).await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let sent = state.in_flight();
+            if sent.is_empty() {
+                continue;
+            }
+            match sqlx::query_scalar::<_, Uuid>(
+                "UPDATE v2_job_runtime r SET ping = now()
+                FROM v2_job_queue q
+                WHERE r.id = ANY($1) AND q.id = r.id AND q.running AND q.worker = $2
+                RETURNING r.id",
+            )
+            .bind(&sent[..])
+            .bind(&worker_name)
+            .fetch_all(&db)
+            .await
+            {
+                Ok(still_running) => state.prune_in_flight(&sent, &still_running),
+                Err(e) => tracing::warn!("failed to ping the jobs of the dedicated workers: {e:#}"),
+            }
+        }
+    });
 }
 
 pub type WorkspaceRegistryMap =
@@ -3462,6 +3506,17 @@ pub async fn run_worker(
             WORKER_CONFIG.load()
         );
     }
+    if WORKER_CONFIG.load().fairness_reserve {
+        tracing::info!(
+            worker = %worker_name, hostname = %hostname,
+            "fairness reserve worker: pulls only while a workspace is overloaded, and only other workspaces' jobs"
+        );
+        if !windmill_common::worker::WORKSPACE_FAIRNESS_ENABLED
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!("fairness reserve worker stays idle: workspace fairness is off");
+        }
+    }
 
     // Dedicated workers wait for the init script before installing their dependencies, so it has to
     // be queued before they are spawned.
@@ -3513,6 +3568,13 @@ pub async fn run_worker(
         HashMap<String, Sender<DedicatedWorkerJob>>,
         Vec<JoinHandle<()>>,
     ) = (HashMap::new(), vec![]);
+
+    let dedicated_state = (!dedicated_workers.is_empty())
+        .then(|| crate::common::DedicatedWorkerState::for_worker(&worker_name));
+    if let (Some(state), Some(db)) = (dedicated_state.as_ref(), conn.as_sql()) {
+        spawn_dedicated_in_flight_pinger(db.clone(), worker_name.clone(), state);
+    }
+    occupancy_metrics.dedicated = dedicated_state.clone();
 
     #[cfg(feature = "prometheus")]
     let _worker_dedicated_channel_queue_send_duration = {
@@ -3833,6 +3895,12 @@ pub async fn run_worker(
                 // Checked after the same-worker channel: a flow this worker already runs
                 // still needs it for its remaining same-worker steps.
                 Ok(None)
+            } else if dedicated_workers.values().any(|tx| tx.capacity() == 0) {
+                // Handing a job to a full channel would park this loop until a slot frees, a job
+                // duration away: the worker would stop pinging, read as gone to the autoscaler, and
+                // hold the job out of the queue counts it scales on. Leave it queued instead.
+                tokio::time::sleep(Duration::from_millis(sleep_queue())).await;
+                continue;
             } else {
                 match &conn {
                     Connection::Sql(db) => {
@@ -3997,6 +4065,7 @@ pub async fn run_worker(
                 otel_set_worker_busy(&worker_name, 1);
 
                 occupancy_metrics.running_job_started_at = Some(Instant::now());
+                let _busy = dedicated_state.as_ref().map(|s| s.start_busy(None));
 
                 last_executed_job = None;
                 jobs_executed += 1;
@@ -4027,29 +4096,49 @@ pub async fn run_worker(
                     let restricted = job.job_token_scopes.is_some();
 
                     if !dedicated_workers.is_empty() && !fails_before_running && !restricted {
-                        let dedicated_worker_tx = job.runnable_path.as_ref().and_then(|path| {
-                            // For flow steps inside branches/loops, runnable_path includes
-                            // nesting segments (e.g. f/flow/branchone-0/a) but the dedicated
-                            // worker map is keyed by flow_root/step_id (e.g. f/flow/a).
-                            // When nesting segments are present, use flow_root + flow_step_id
-                            // to construct the correct key.
-                            let key =
-                                if let Some(flow_root) = crate::common::extract_flow_root(path) {
+                        let dedicated_worker_tx = job
+                            .runnable_path
+                            .as_ref()
+                            .and_then(|path| {
+                                // For flow steps inside branches/loops, runnable_path includes
+                                // nesting segments (e.g. f/flow/branchone-0/a) but the dedicated
+                                // worker map is keyed by flow_root/step_id (e.g. f/flow/a).
+                                // When nesting segments are present, use flow_root + flow_step_id
+                                // to construct the correct key.
+                                let key = if let Some(flow_root) =
+                                    crate::common::extract_flow_root(path)
+                                {
                                     let step_id = job.flow_step_id.as_deref().unwrap_or("");
                                     format!("{}:{}/{}", job.workspace_id, flow_root, step_id)
                                 } else {
                                     format!("{}:{}", job.workspace_id, path)
                                 };
-                            dedicated_workers.get(&key)
-                        });
+                                dedicated_workers.get(&key)
+                            })
+                            .or_else(|| {
+                                dedicated_workers.get(&crate::common::flow_script_step_runner_key(
+                                    &job.tag,
+                                    job.flow_step_id.as_deref()?,
+                                    job.runnable_id?,
+                                ))
+                            });
                         if let Some(dedicated_worker_tx) = dedicated_worker_tx {
+                            let job_id = job.id;
                             let dedicated_job = DedicatedWorkerJob {
                                 job: Arc::new(job.job()),
                                 flow_runners: None,
                                 done_tx: None,
                             };
+                            // Before the send: the subprocess can finish the job and take it
+                            // back before the send returns.
+                            if let Some(state) = dedicated_state.as_ref() {
+                                state.hand_over(job_id);
+                            }
                             if let Err(e) = dedicated_worker_tx.send(dedicated_job).await {
                                 tracing::info!("failed to send jobs to dedicated workers. Likely dedicated worker has been shut down. This is normal: {e:?}");
+                                if let Some(state) = dedicated_state.as_ref() {
+                                    state.take_back(&job_id);
+                                }
                             }
 
                             #[cfg(feature = "benchmark")]
@@ -5230,7 +5319,7 @@ pub async fn handle_queued_job(
             Ok(JobOutcome::Completed)
         } else {
             return Err(Error::internal_err(
-                "Could not handle flow job with agent worker".to_string(),
+                "Agent workers do not run flow jobs: the server hands a flow on an agent's tag to a regular worker serving the flow tag".to_string(),
             ));
         }
     } else {
@@ -6809,7 +6898,8 @@ pub async fn run_language_executor(
         .await;
 
         let mut reserved_variables =
-            get_reserved_variables(job, &client.token, conn, parent_runnable_path).await?;
+            get_reserved_and_workspace_variables(job, &client.token, conn, parent_runnable_path)
+                .await?;
         // Same reason as in `build_nativets_env_code`.
         if windmill_common::worker::TypeScriptAnnotations::parse(&code).no_network {
             reserved_variables.remove("WM_TOKEN");
@@ -6890,6 +6980,13 @@ mount {{
 
     #[allow(unused_mut)]
     let mut envs = build_envs(envs.as_ref())?;
+    // `get_reserved_variables` keeps the workspace's env vars off the process that execs
+    // nsjail: they go, overriding the script's own, to the jailed child only.
+    if is_sandboxing_enabled() {
+        envs.extend(
+            windmill_common::variables::get_cached_workspace_envs(conn, &job.workspace_id).await,
+        );
+    }
     // Signal pipeline context to the script so the wmll.ducklake SDK helpers
     // record materialization state (the grid/backfill) and skip it otherwise.
     if in_pipeline {
@@ -6976,7 +7073,7 @@ mount {{
         states: Vec::new(),
         writable: Vec::new(),
         client: None,
-        lease_renewal: crate::volume_oss::LeaseRenewalGuard(None),
+        lease_renewal: Default::default(),
     };
 
     #[cfg(feature = "parquet")]
@@ -7521,11 +7618,9 @@ mount {{
     // Volume sync-back and lease release
     #[cfg(feature = "parquet")]
     if !volume_setup.states.is_empty() {
-        // Stop lease renewal before sync-back
-        volume_setup.lease_renewal.0.take().map(|h| h.abort());
-
-        if let Some(ref vol_client) = volume_setup.client {
-            if let Connection::Sql(db) = conn {
+        let lease_renewal = std::mem::take(&mut volume_setup.lease_renewal);
+        match (conn, volume_setup.client.as_ref()) {
+            (Connection::Sql(db), Some(vol_client)) => {
                 Box::pin(crate::volume_oss::sync_volumes_sql_worker(
                     &volume_setup.states,
                     &volume_setup.writable,
@@ -7536,23 +7631,25 @@ mount {{
                     worker_name,
                     conn,
                     result.is_ok(),
+                    lease_renewal,
                 ))
                 .await;
             }
-        }
-
-        if let Connection::Http(http) = conn {
-            Box::pin(crate::volume_oss::sync_volumes_http_worker(
-                &volume_setup.states,
-                &volume_setup.writable,
-                http,
-                &job.workspace_id,
-                job.id,
-                worker_name,
-                conn,
-                result.is_ok(),
-            ))
-            .await;
+            (Connection::Http(http), _) => {
+                Box::pin(crate::volume_oss::sync_volumes_http_worker(
+                    &volume_setup.states,
+                    &volume_setup.writable,
+                    http,
+                    &job.workspace_id,
+                    job.id,
+                    worker_name,
+                    conn,
+                    result.is_ok(),
+                    lease_renewal,
+                ))
+                .await;
+            }
+            (Connection::Sql(_), None) => {}
         }
 
         // Clean up absolute-path symlinks created by setup_volume_mount_paths

@@ -74,7 +74,11 @@ import { createTarBlob, type TarEntry } from "../../utils/tar.ts";
 import { withEsbuild } from "../../utils/esbuild_loader.ts";
 
 import { execSync } from "node:child_process";
-import { NewScript, Script, ScriptModule } from "../../../gen/types.gen.ts";
+import {
+  ListableScript,
+  NewScript,
+  ScriptModule,
+} from "../../../gen/types.gen.ts";
 import {
   isRawAppBackendPath as isRawAppBackendPathInternal,
   isAppInlineScriptPath as isAppInlineScriptPathInternal,
@@ -841,6 +845,19 @@ export async function readModulesFromDisk(
       const relPath = relPrefix ? relPrefix + "/" + entry.name : entry.name;
       const isTopLevel = relPrefix === "";
 
+      // A resource whose path lies under the project's folder is written there by a
+      // pull, but it is its own item, possibly someone else's: not a project file.
+      if (
+        verbatim &&
+        (entry.isDirectory()
+          ? entry.name.endsWith(".fileset")
+          : isFileResource(entry.name) || /\.resource\.(json|ya?ml)$/.test(entry.name))
+      ) {
+        log.warn(
+          `Skipping ${relPath}: a resource stored under the dbt project's folder is not part of the project`,
+        );
+        continue;
+      }
       if (entry.isDirectory()) {
         // A configured `target-path` may be nested (`build/target`), so the
         // comparison is on the project-relative path, not the entry name.
@@ -1383,7 +1400,7 @@ async function list(
 
   let page = 0;
   const perPage = 10;
-  const total: Script[] = [];
+  const total: ListableScript[] = [];
   while (true) {
     const res = await wmill.listScripts({
       workspace: workspace.workspaceId,
@@ -1404,10 +1421,10 @@ async function list(
     console.log(JSON.stringify(total));
   } else {
     new Table()
-      .header(["path", "summary", "language", "created by"])
+      .header(["path", "summary", "language", "created at"])
       .padding(2)
       .border(true)
-      .body(total.map((x) => [x.path, x.summary, x.language, x.created_by]))
+      .body(total.map((x) => [x.path, x.summary, x.language, x.created_at]))
       .render();
   }
 }

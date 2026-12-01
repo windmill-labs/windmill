@@ -123,6 +123,10 @@ pub fn workspaced_service() -> Router {
         .route("/delete/h/{hash}", post(delete_script_by_hash))
         .route("/delete/p/{*path}", post(delete_script_by_path))
         .route("/delete_bulk", delete(delete_scripts_bulk))
+        // By hash, a script is read without the folder/path ACL that `/get/p` and `/raw/p`
+        // apply (`get/h` only does with `?authed=true`), and `raw/h` also skips the token-scope
+        // check. Ideally these would be authorized too, but the hash acts as the secret: a member
+        // reaching one (e.g. via a flow they can read) is by design, not a vulnerability.
         .route("/get/h/{hash}", get(get_script_by_hash))
         .route("/raw/h/{hash}", get(raw_script_by_hash))
         .route("/deployment_status/h/{hash}", get(get_deployment_status))
@@ -190,7 +194,7 @@ async fn list_scripts(
     Query(pagination): Query<Pagination>,
     Query(lq): Query<ListScriptQuery>,
 ) -> JsonResult<Vec<ListableScript>> {
-    // A role that cannot write code lists only what it can run: no libraries, no drafts.
+    // A role that cannot write code lists only what it can run or compose: no libraries, no drafts.
     let cannot_code = !windmill_common::roles::caller_capabilities(&db, &w_id, &authed)
         .await?
         .code;
@@ -255,16 +259,19 @@ async fn list_scripts(
         .limit(per_page)
         .clone();
 
-    let lowercased_kinds: Option<Vec<String>> = lq
+    let mut lowercased_kinds: Option<Vec<String>> = lq
         .kinds
         .map(|x| x.split(",").map(&str::to_lowercase).collect());
 
-    if (!lq.include_without_main.unwrap_or(false)
+    if cannot_code {
+        lowercased_kinds.get_or_insert_with(|| vec!["script".to_string()]);
+        // A preprocessor has no main, so it is a 'lib' that a composed flow can still use.
+        sqlb.and_where("(o.auto_kind IS NULL OR o.auto_kind <> 'lib' OR o.kind = 'preprocessor')");
+    } else if !lq.include_without_main.unwrap_or(false)
         && lowercased_kinds
             .as_ref()
             .map(|x| !x.contains(&"preprocessor".to_string()))
-            .unwrap_or(true))
-        || cannot_code
+            .unwrap_or(true)
     {
         // only include scripts that have a runnable entrypoint. Use a
         // deny-list: anything that isn't a 'lib' (library script without
@@ -321,9 +328,7 @@ async fn list_scripts(
             );
         }
     }
-    if cannot_code {
-        sqlb.and_where_eq("kind", quote("script"));
-    } else if let Some(lowercased_kinds) = lowercased_kinds {
+    if let Some(lowercased_kinds) = lowercased_kinds {
         let safe_kinds = lowercased_kinds
             .into_iter()
             .map(sql_builder::quote)
@@ -1338,7 +1343,12 @@ pub fn infer_main_schema(
     };
     match sig {
         Ok(sig) => serde_json::value::to_raw_value(&windmill_parser::json_schema::main_arg_schema(
-            &sig, previous,
+            &sig,
+            previous,
+            matches!(
+                language.as_str(),
+                "python3" | "deno" | "bun" | "bunnative" | "nativets"
+            ),
         ))
         .ok()
         .map(|v| Schema(sqlx::types::Json(v))),
@@ -1671,7 +1681,14 @@ async fn create_script_internal<'c>(
     // it carries a first deploy's lineage, so redeploying content the path has held
     // before collides with that archived version instead of superseding it. The
     // folder-derived `on_behalf_of` set further up is likewise covered by the hash.
-    let hash = ScriptHash(hash_script(&ns));
+    // The resolved identity and the deployer are hashed too: script info is cached by
+    // (workspace id, hash) with no expiry, and a workspace id can be reused after deletion,
+    // so the same request deployed there by someone else must not land on the old entry.
+    let hash = ScriptHash(hash_script((
+        &ns,
+        resolved_on_behalf_of.as_deref(),
+        &authed.username,
+    )));
     if sqlx::query_scalar!(
         "SELECT 1 FROM script WHERE hash = $1 AND workspace_id = $2",
         hash.0,
@@ -1682,8 +1699,8 @@ async fn create_script_internal<'c>(
     .is_some()
     {
         return Err(Error::BadRequest(
-            "A script with same hash (hence same path, description, summary, content) already \
-             exists!"
+            "A version with the same hash (same content, settings, run-as identity and deployer) \
+             already exists for this path."
                 .to_owned(),
         ));
     };
@@ -2664,7 +2681,7 @@ async fn create_script_internal<'c>(
         .await?;
 
         let schedule = sqlx::query_as::<_, Schedule>(
-            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
+            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND script_path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
             .bind(&ns.path)
             .bind(&p_path)
             .bind(&w_id)
@@ -3656,6 +3673,7 @@ async fn toggle_workspace_error_handler(
 }
 
 async fn get_tokened_raw_script_by_path(
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
     Extension(user_db): Extension<UserDB>,
     Extension(db): Extension<DB>,
     Extension(cache): Extension<Arc<AuthCache>>,
@@ -3663,7 +3681,7 @@ async fn get_tokened_raw_script_by_path(
     Query(query): Query<RawScriptByPathQuery>,
 ) -> Result<StringWithLength> {
     let authed = cache
-        .get_authed(Some(w_id.clone()), &token)
+        .get_authed(Some(w_id.clone()), &token, client_ip)
         .await
         .ok_or_else(|| Error::NotAuthorized("Invalid token".to_string()))?;
     return raw_script_by_path(

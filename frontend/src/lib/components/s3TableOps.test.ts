@@ -14,6 +14,10 @@ describe('serverTableFormat', () => {
 		expect(serverTableFormat('a.json')).toBeUndefined()
 		expect(serverTableFormat('a.txt')).toBeUndefined()
 	})
+
+	it('leaves an upper-case parquet extension to the download card', () => {
+		expect(serverTableFormat('a.PARQUET')).toBeUndefined()
+	})
 })
 
 describe('datatypeOf', () => {
