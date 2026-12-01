@@ -6535,7 +6535,6 @@ async fn compute_next_flow_transform(
             };
             let next_loop_idx = flow_jobs.len();
 
-            // A squashed loop runs each iteration as a regular job, like any other loop.
             let start_runners = false;
             next_loop_iteration(
                 flow,
