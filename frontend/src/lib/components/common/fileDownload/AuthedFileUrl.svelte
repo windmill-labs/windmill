@@ -15,18 +15,25 @@
 	// authenticates with a token instead (an app in its sandboxed, cookieless iframe) gets
 	// the file through the client, which sends the token, and shows it from a blob URL.
 	let objectUrl: string | undefined
-	function release() {
+	// Only the latest request of a mounted component owns the blob URL: an older one finishing
+	// late would revoke the URL on screen, and one finishing after unmount would never be freed.
+	let latest: object | undefined
+	let destroyed = false
+	onDestroy(() => {
+		destroyed = true
 		if (objectUrl) URL.revokeObjectURL(objectUrl)
-		objectUrl = undefined
-	}
-	onDestroy(release)
+	})
 
 	let src = $derived.by(() => {
 		if (!shouldDownloadViaClient()) return Promise.resolve(url)
+		const request = {}
+		latest = request
 		return fetchViaClient(url.replace(/^\/api/, '')).then(async (response) => {
 			if (!response.ok) throw new Error(`${response.status} ${await response.text()}`)
-			release()
-			objectUrl = URL.createObjectURL(await response.blob())
+			const blob = await response.blob()
+			if (destroyed || latest !== request) return ''
+			if (objectUrl) URL.revokeObjectURL(objectUrl)
+			objectUrl = URL.createObjectURL(blob)
 			return objectUrl
 		})
 	})
