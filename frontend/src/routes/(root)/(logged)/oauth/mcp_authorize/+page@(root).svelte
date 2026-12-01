@@ -157,15 +157,18 @@
 		oneEach = initial.oneEach
 	}
 	// Selected scripts and flows are listed per workspace, so a selection keeps one of them.
-	let beforeSelection: { all: boolean; picked: string[] } | undefined
+	let beforeSelection: { all: boolean; picked: string[]; held: string | undefined } | undefined
 	function setAccess(next: McpAccess | undefined) {
 		if (next === 'selected' && access !== 'selected') {
-			beforeSelection = access ? { all: allWorkspaces, picked: pickedWorkspaces } : undefined
+			beforeSelection = access
+				? { all: allWorkspaces, picked: pickedWorkspaces, held: pickedWorkspaces[0] }
+				: undefined
 			allWorkspaces = false
 			pickedWorkspaces = pickedWorkspaces.slice(0, 1)
 		} else if (access === 'selected' && next !== 'selected') {
-			// Back to what was covered; changing the access never widens the workspaces.
-			if (beforeSelection) {
+			// Back to what was covered, unless the user picked another workspace meanwhile: changing
+			// the access never widens the workspaces.
+			if (beforeSelection && pickedWorkspaces[0] === beforeSelection.held) {
 				allWorkspaces = beforeSelection.all
 				pickedWorkspaces = beforeSelection.picked
 			} else if (pickedWorkspaces.length === 0) {
@@ -467,6 +470,7 @@
 				<div class="mb-6">
 					<Toggle
 						bind:checked={() => superAdmin, setSuperAdmin}
+						disabled={loadingWorkspaces}
 						options={{
 							right: 'Superadmin rights',
 							rightTooltip:

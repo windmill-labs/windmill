@@ -16,7 +16,7 @@ use windmill_mcp::server::{
     workspace_mcp_url, BackendResult, ErrorData, McpLimit, PathFilter, SessionAccess, WorkspaceInfo,
 };
 
-use super::utils::{get_item_paths, ITEMS_FETCH_MAX_LIMIT};
+use super::utils::count_items;
 
 fn limit_of(setting: &McpRoleSetting) -> Option<McpLimit> {
     match setting.access {
@@ -340,11 +340,9 @@ async fn count_runnables(
     let mut count = 0;
     for (kind, patterns) in [("script", scripts), ("flow", flows)] {
         let filter = Some(PathFilter::Patterns(patterns));
-        count += get_item_paths(user_db, &there, w_id, "all", kind, filter)
+        count += count_items(user_db, &there, w_id, kind, filter)
             .await
-            .map_err(|e| Error::internal_err(e.message.into_owned()))?
-            .len()
-            .min(ITEMS_FETCH_MAX_LIMIT);
+            .map_err(|e| Error::internal_err(e.message.into_owned()))?;
     }
     Ok(count)
 }
