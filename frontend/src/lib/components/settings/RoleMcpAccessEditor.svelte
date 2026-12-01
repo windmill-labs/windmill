@@ -1,6 +1,5 @@
 <script lang="ts">
 	import Select from '$lib/components/select/Select.svelte'
-	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
 	import type { McpRoleSetting } from '$lib/gen'
 	import { MCP_ROLE_ACCESS_LABELS, mcpSettingError } from '$lib/workspaceRoles'
@@ -11,7 +10,8 @@
 		setting: McpRoleSetting | undefined
 		/** The option leaving the setting to the layer below. */
 		inheritedText: string
-		/** Browses this workspace's scripts and flows; without one, paths are typed. */
+		/** The workspace overriding the role. Without one the role is the instance's, which cannot
+		 * choose scripts and flows: their paths are a workspace's. */
 		workspace?: string
 		/** Without a valid license a stored setting keeps applying and can only be removed. */
 		frozen?: boolean
@@ -27,11 +27,14 @@
 	const items = $derived([
 		{ value: INHERIT, label: inheritedText },
 		...Object.entries(MCP_ROLE_ACCESS_LABELS)
-			.filter(([value]) => !frozen || value === setting?.access)
+			.filter(
+				([value]) =>
+					value === setting?.access || (!frozen && (workspace || value !== 'runnables'))
+			)
 			.map(([value, label]) => ({ value, label }))
 	])
 
-	const error = $derived(mcpSettingError(setting))
+	const error = $derived(mcpSettingError(setting, !workspace))
 
 	function setAccess(value: string) {
 		if (value === (setting?.access ?? INHERIT)) return
@@ -102,35 +105,6 @@
 					}
 				/>
 			</div>
-		{:else}
-			{#each ['scripts', 'flows'] as const as kind (kind)}
-				<div class="flex items-center gap-2">
-					<span class="text-xs font-semibold text-emphasis w-24">
-						{kind === 'scripts' ? 'Scripts' : 'Flows'}
-					</span>
-					<div class="grow">
-						<TextInput
-							size="sm"
-							value={setting[kind]?.join(', ') ?? ''}
-							inputProps={{
-								placeholder: 'f/support/*, f/ops/check_order',
-								'aria-label': kind === 'scripts' ? 'Script paths' : 'Flow paths',
-								onchange: (e) => {
-									const paths = parsePaths(e.currentTarget.value)
-									setPaths(
-										kind === 'scripts' ? paths : (setting?.scripts ?? []),
-										kind === 'flows' ? paths : (setting?.flows ?? [])
-									)
-								}
-							}}
-						/>
-					</div>
-				</div>
-			{/each}
-			<span class="text-2xs text-secondary">
-				Paths separated by commas: an exact path, a folder as <code>f/support/*</code>, or
-				<code>*</code> for all. Members get the ones they can run in each workspace.
-			</span>
 		{/if}
 		{#if error}
 			<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>

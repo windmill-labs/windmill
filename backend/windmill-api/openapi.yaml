@@ -42194,7 +42194,7 @@ components:
         access:
           type: string
           enum: [follow_role, read_run, read_only, runnables, "off"]
-          description: "`follow_role` sets no limit, and lifts the instance's when a workspace states it. `runnables` offers the listed scripts and flows as tools and nothing else."
+          description: "`follow_role` sets no limit, and lifts the instance's when a workspace states it. `runnables` offers the listed scripts and flows as tools and nothing else, and is only accepted in a workspace's overrides."
         scripts:
           type: array
           description: With `runnables`, script paths, `*` or an exact path or a `<prefix>/*` subtree.

@@ -352,7 +352,8 @@ pub enum McpRoleAccess {
     FollowRole,
     ReadRun,
     ReadOnly,
-    /// The scripts and flows of the setting, one tool each, and nothing else.
+    /// The scripts and flows of the setting, one tool each, and nothing else. Workspace overrides
+    /// only: the paths are a workspace's.
     Runnables,
     Off,
 }
@@ -1075,6 +1076,17 @@ pub async fn validate_instance_roles_write(
         None | Some(serde_json::Value::Null) => default_instance_roles(),
         Some(v) => parse_instance_roles(v)?,
     };
+    // Not in `parse_instance_roles`: reading the setting runs it, and drops every role on an error.
+    if let Some(r) = next.iter().find(|r| {
+        r.mcp
+            .as_ref()
+            .is_some_and(|m| m.access == McpRoleAccess::Runnables)
+    }) {
+        return Err(Error::BadRequest(format!(
+            "role `{}`: specific scripts and flows over MCP are chosen per workspace, in its role overrides",
+            r.name
+        )));
+    }
     // Resetting stays open so a downgraded instance can always drop the setting, and so does
     // removing an MCP setting.
     if !custom_roles_enabled()

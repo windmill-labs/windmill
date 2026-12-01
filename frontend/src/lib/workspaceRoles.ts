@@ -178,7 +178,7 @@ export function workspaceRolesErrors(value: unknown): Record<string, string> {
 		const capsError =
 			capabilitiesError(
 				applyCapabilitiesPatch(baseCapabilitiesFor(r?.name ?? ''), r?.capabilities)
-			) ?? mcpSettingError(r?.mcp)
+			) ?? mcpSettingError(r?.mcp, true)
 		if (capsError) errors[`${i}.capabilities`] = capsError
 	})
 	return errors
@@ -198,8 +198,14 @@ export function isDefaultInstanceRoles(roles: RoleDefinition[]): boolean {
 	)
 }
 
-/** What the server would refuse in a role's MCP setting. */
-export function mcpSettingError(setting: McpRoleSetting | undefined): string | undefined {
+/** What the server would refuse in the MCP setting of a workspace's role, or of an instance role. */
+export function mcpSettingError(
+	setting: McpRoleSetting | undefined,
+	instance = false
+): string | undefined {
+	if (instance && setting?.access === 'runnables') {
+		return 'Specific scripts and flows are chosen per workspace, in its role overrides.'
+	}
 	return setting?.access === 'runnables' && !setting.scripts?.length && !setting.flows?.length
 		? 'Choose at least one script or flow to offer over MCP.'
 		: undefined

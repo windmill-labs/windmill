@@ -106,4 +106,21 @@ async fn lapsed_license_freezes_roles(db: Pool<Postgres>) {
 
     LICENSE_KEY_VALID.store(true, Ordering::Relaxed);
     check_frozen_overrides(&instance, &previous, &relabelled).expect("licensed again");
+
+    let with_mcp = |mcp: serde_json::Value| serde_json::json!([{"name": "developer", "mcp": mcp}]);
+    validate_instance_roles_write(
+        &db,
+        Some(&with_mcp(serde_json::json!({"access": "read_run"}))),
+    )
+    .await
+    .expect("an instance role may limit MCP access");
+    let err = validate_instance_roles_write(
+        &db,
+        Some(&with_mcp(
+            serde_json::json!({"access": "runnables", "scripts": ["f/support/*"]}),
+        )),
+    )
+    .await
+    .expect_err("specific scripts and flows are a workspace's to choose");
+    assert!(err.to_string().contains("chosen per workspace"), "{err}");
 }

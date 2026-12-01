@@ -60,7 +60,8 @@ change seats: a role is a full seat by what it authors, not by whether it runs.
 ## MCP access
 
 A role may carry an MCP setting beside its capabilities (`McpRoleSetting`, EE): `follow_role`,
-`read_run`, `read_only`, `runnables` (listed scripts and flows as tools, nothing else) or `off`. It
+`read_run`, `read_only`, `runnables` (listed scripts and flows as tools, nothing else) or `off`.
+`runnables` is refused on an instance role, since the paths are a workspace's. The setting
 is a maximum for every MCP connection of the role's members, whatever the token and whenever it was
 made, and never widens one; the in-app chat does not read it. Layers fall through as capabilities
 do, so `follow_role` is stored by a workspace lifting the instance's limit. It is not a capability:
