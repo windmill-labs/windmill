@@ -2,7 +2,7 @@
 
 `POST /w/{workspace}/access/reads` (`backend/windmill-api-groups/src/access_reads.rs`) returns
 what a script, flow or app reads when it runs, with each read credited to the identity the
-runtime performs it as. `frontend/src/lib/components/access/detectNeeds.ts` takes two slices of
+runtime performs it as. `frontend/src/lib/components/access/detectNeeds.ts` takes three slices of
 that answer:
 
 - `neededByGrantee`: what a member still needs to run the item: what whoever opens it reads, the
@@ -10,6 +10,14 @@ that answer:
   runnable that runs as that member.
 - `neededByRunAs`: what an account needs when the item runs as it: the item's own reads and the
   reads of a nested runnable that runs as that account.
+- `neededByCaller`: what each caller needs when the item runs as its caller: the item's own reads
+  and what whoever opens it reads.
+
+The run-as settings (`access/ItemReads.svelte`, under every run-as picker) list `neededByRunAs` for
+the chosen account, or `neededByCaller` when the item runs as its caller, and the create-service-
+account form (`access/NewServiceAccountForm.svelte`) grants `neededByRunAs`. Both scan the editor's
+unsaved content through `sourceRunBy`, which names the account in the source: a new app's policy
+names none until its deploy dialog resolves, and the scan reports such an app as having none.
 
 The access view's check after a grant (`access/neededAccess.ts`) lists the grantee's slice and,
 when the item runs as an account, that account's slice, since every run fails while the account
