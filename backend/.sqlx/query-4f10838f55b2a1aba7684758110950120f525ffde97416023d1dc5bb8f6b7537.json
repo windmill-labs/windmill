@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO token\n                (token_hash, token_prefix, token, label, workspace_id, owner, email, super_admin, admin, expiration)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, false, true, now() + make_interval(secs => $8))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4f10838f55b2a1aba7684758110950120f525ffde97416023d1dc5bb8f6b7537"
+}

@@ -119,6 +119,95 @@ pub fn is_server_minted_label(label: &str) -> bool {
         || label == "session"
         || label == GUEST_SESSION_LABEL
         || label.starts_with("mcp-oauth-")
+        || label.starts_with(WORKER_PROCESS_TOKEN_LABEL_PREFIX)
+}
+
+/// Label prefix of the token a long-lived worker subprocess (dedicated worker, runner group,
+/// flow runner) gets as `WM_TOKEN`, followed by the worker's name. Server-minted only: the
+/// `token_risk` view counts these rows as self-managed, so a member must not be able to borrow it.
+pub const WORKER_PROCESS_TOKEN_LABEL_PREFIX: &str = "ephemeral-worker-process:";
+
+/// A process outlives any job token, but its environment is fixed at spawn: the row is
+/// extended in place while the process runs, and lapses this long after its last renewal.
+pub const WORKER_PROCESS_TOKEN_TTL_SECS: i64 = 3600;
+pub const WORKER_PROCESS_TOKEN_RENEW_SECS: u64 = 600;
+
+/// A workspace-bound token acting as `permissioned_as`, as a job of that identity would. Never
+/// carries superadmin rights, whatever the account holds: the subprocess runs workspace code.
+pub struct WorkerProcessToken {
+    pub token: String,
+    token_hash: String,
+}
+
+impl WorkerProcessToken {
+    pub async fn create(
+        db: &DB,
+        w_id: &str,
+        permissioned_as: &str,
+        email: &str,
+        worker_name: &str,
+    ) -> Result<Self> {
+        let token = crate::utils::rd_string(32);
+        let token_hash = hash_token(&token);
+        // `u/` and `g/` principals resolve through `owner`; an email-shaped one (a superadmin
+        // acting without a `usr` row) only through its address.
+        let owner = (permissioned_as.starts_with("u/") || permissioned_as.starts_with("g/"))
+            .then_some(permissioned_as);
+        let plaintext = (!crate::min_version::MIN_VERSION_SUPPORTS_TOKEN_HASH
+            .met()
+            .await)
+            .then_some(token.as_str());
+        sqlx::query!(
+            "INSERT INTO token
+                (token_hash, token_prefix, token, label, workspace_id, owner, email, super_admin, admin, expiration)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, false, true, now() + make_interval(secs => $8))",
+            token_hash,
+            &token[..TOKEN_PREFIX_LEN],
+            plaintext,
+            worker_process_token_label(worker_name),
+            w_id,
+            owner,
+            email,
+            WORKER_PROCESS_TOKEN_TTL_SECS as f64,
+        )
+        .execute(db)
+        .await?;
+        Ok(Self { token, token_hash })
+    }
+
+    pub async fn renew(&self, db: &DB) -> Result<()> {
+        sqlx::query!(
+            "UPDATE token SET expiration = now() + make_interval(secs => $2) WHERE token_hash = $1",
+            self.token_hash,
+            WORKER_PROCESS_TOKEN_TTL_SECS as f64,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, db: &DB) -> Result<()> {
+        sqlx::query!("DELETE FROM token WHERE token_hash = $1", self.token_hash)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+}
+
+fn worker_process_token_label(worker_name: &str) -> String {
+    format!("{WORKER_PROCESS_TOKEN_LABEL_PREFIX}{worker_name}")
+}
+
+/// Drops the rows a previous run of `worker_name` left behind (crash, kill). Only call before
+/// this worker spawns any subprocess: every row carrying its label is then left over.
+pub async fn delete_worker_process_tokens(db: &DB, worker_name: &str) -> Result<u64> {
+    Ok(sqlx::query!(
+        "DELETE FROM token WHERE label = $1",
+        worker_process_token_label(worker_name)
+    )
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Label on a guest session (the `guest` app execution mode). This is the *grant*:

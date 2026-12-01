@@ -948,7 +948,6 @@ pub async fn start_worker(
         deno_args,
         killpill_rx,
         job_completed_tx,
-        token,
         jobs_rx,
         worker_name,
         db,

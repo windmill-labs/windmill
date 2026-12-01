@@ -3848,7 +3848,6 @@ pub async fn start_worker(
         ["-u", "-m", "wrapper"].to_vec(),
         killpill_rx,
         job_completed_tx,
-        token,
         jobs_rx,
         worker_name,
         db,

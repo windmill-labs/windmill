@@ -1586,4 +1586,81 @@ mod dedicated_worker_tests {
         assert_ran_on_dedicated_worker(&db, uuid, "bun").await;
         Ok(())
     }
+
+    async fn process_token_rows(db: &Pool<Postgres>) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM token WHERE starts_with(label, $1) AND expiration > now()",
+        )
+        .bind(windmill_common::auth::WORKER_PROCESS_TOKEN_LABEL_PREFIX)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    /// The subprocess's `WM_TOKEN` acts as the script's author in the script's workspace only,
+    /// and each run of the worker leaves no token behind.
+    #[sqlx::test(fixtures("base", "dedicated_flows"))]
+    #[serial]
+    async fn test_dedicated_process_token(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let api = format!("http://localhost:{port}/api");
+        let http = reqwest::Client::new();
+
+        for _ in 0..2 {
+            let uuid = RunJob::from(JobPayload::ScriptHash {
+                hash: windmill_common::scripts::ScriptHash(300070),
+                path: "f/system/dedicated_process_token".to_string(),
+                cache_ttl: None,
+                cache_ignore_s3_path: None,
+                dedicated_worker: Some(true),
+                language: windmill_common::scripts::ScriptLang::Bun,
+                priority: None,
+                apply_preprocessor: false,
+                labels: None,
+                concurrency_settings:
+                    windmill_common::runnable_settings::ConcurrencySettings::default(),
+                debouncing_settings:
+                    windmill_common::runnable_settings::DebouncingSettings::default(),
+                job_token_scopes: None,
+            })
+            .push(&db)
+            .await;
+
+            let listener = listen_for_completed_jobs(&db).await;
+            in_test_worker_dedicated(
+                db.clone(),
+                async {
+                    listener.find(&uuid).await;
+                    assert_ran_on_dedicated_worker(&db, uuid, "bun").await;
+                    let token = completed_job(uuid, &db).await.json_result().unwrap();
+                    let token = token.as_str().expect("WM_TOKEN result");
+                    let get = |url: String| http.get(url).bearer_auth(token).send();
+
+                    let me = get(format!("{api}/w/test-workspace/users/whoami"))
+                        .await
+                        .unwrap();
+                    assert_eq!(me.status(), 200);
+                    let me: serde_json::Value = me.json().await.unwrap();
+                    assert_eq!(me["username"], "test-user-2");
+
+                    let r = get(format!("{api}/users/list_as_super_admin"))
+                        .await
+                        .unwrap();
+                    assert!(matches!(r.status().as_u16(), 401 | 403), "{}", r.status());
+                    let r = get(format!("{api}/w/admins/users/whoami")).await.unwrap();
+                    assert!(matches!(r.status().as_u16(), 401 | 403), "{}", r.status());
+
+                    assert_eq!(process_token_rows(&db).await, 1);
+                },
+                port,
+                vec![wp("test-workspace", "f/system/dedicated_process_token")],
+            )
+            .await;
+
+            assert_eq!(process_token_rows(&db).await, 0);
+        }
+        Ok(())
+    }
 }

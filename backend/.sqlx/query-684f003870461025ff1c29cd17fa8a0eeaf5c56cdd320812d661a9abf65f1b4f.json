@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE token SET expiration = now() + make_interval(secs => $2) WHERE token_hash = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "684f003870461025ff1c29cd17fa8a0eeaf5c56cdd320812d661a9abf65f1b4f"
+}
