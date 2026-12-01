@@ -130,7 +130,9 @@ export function getStorageTools(): SessionTool<{}>[] {
 				const openS3File = (helpers as GlobalToolHelpers | undefined)?.openS3File
 				if (parsed.open_in_preview) {
 					if (openS3File) openS3File(file)
-					result.side_panel = openS3File ? 'opened' : 'this chat has no side panel'
+					result.side_panel = openS3File
+						? 'opened: the user now sees the file next to the chat'
+						: 'this chat has no side panel'
 				}
 				toolCallbacks.setToolStatus(toolId, {
 					content: `Read ${s3}${storageLabel(storage)}`,
