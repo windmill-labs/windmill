@@ -68,7 +68,8 @@ import type { RawAppDomQuery } from '$lib/components/raw_apps/rawAppDom'
 import { dataUrlToImagePart, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
 import { sanitizeAttachmentName, textLineCount, type AttachedTextFile } from '../textFileUtils'
 import { modelSupportsVision } from '../../modelConfig'
-import { tryGetCurrentModel, type SessionAi } from '$lib/aiStore'
+import { type SessionAi } from '$lib/aiStore'
+import { sessionModel } from './sessionModel'
 import { isChromiumBrowser } from '$lib/utils'
 import { isCloudHosted } from '$lib/cloud'
 import { BROWSER } from 'esm-env'
@@ -934,13 +935,6 @@ const waitSecondsArgSchema = z
 	.describe(
 		'How many seconds to wait for the job in-turn before it detaches into the background jobs tray. Defaults to 15. Raise it (capped at 120) for a job you expect to finish in, say, 30–60s and want the result in this same turn. Ignored when background is true. Do not use this to poll — larger values just hold the turn longer.'
 	)
-
-/** The session's model, re-read per call because it can change between turns. A known
- * text-only model fails the turn on the message that hands it a tool's images. */
-function sessionModel(helpers: unknown) {
-	const sessionAi = (helpers as GlobalToolHelpers | undefined)?.sessionAi
-	return sessionAi ? sessionAi().model : tryGetCurrentModel()
-}
 
 /** Translate the model's `wait_seconds` into executeTestRun's `detachAfterMs`
  * (the value is clamped to MAX_DETACH_AFTER_MS there). `undefined` keeps the
