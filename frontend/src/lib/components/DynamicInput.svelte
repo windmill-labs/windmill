@@ -112,6 +112,15 @@
 
 	let neverLoaded = $state(true)
 
+	// Inline helper code comes from the editor, whose content can be seeded from a link: running it
+	// as soon as the form mounts would execute code the viewer never chose to run. Wait for the
+	// dropdown to be opened before loading; deployed helpers keep loading eagerly.
+	let openedOnce = $state(false)
+	$effect(() => {
+		if (open) openedOnce = true
+	})
+	let canLoad = $derived(helperScript?.source !== 'inline' || open || openedOnce)
+
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
 			if (isMultiple && Array.isArray(value) && Array.isArray(_items.value)) {
@@ -175,6 +184,7 @@
 		;[filterText, entrypoint, helperScript]
 		if (
 			resultJobLoader &&
+			canLoad &&
 			(open || neverLoaded || !deepEqual(filterArgs(lastArgs), filterArgs(nargs)))
 		) {
 			neverLoaded = false
@@ -193,6 +203,7 @@
 				bind:value
 				items={safeSelectItems(items || [])}
 				placeholder="Select items"
+				onOpen={() => (openedOnce = true)}
 				noItemsMsg={_items.status === 'loading' ? 'Loading...' : 'No items found'}
 				disabled={disabled || _items.status === 'loading'}
 			/>

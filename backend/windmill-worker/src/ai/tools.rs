@@ -7,6 +7,7 @@ use crate::ai::utils::{
 };
 use crate::common::{get_root_job_id, OccupancyMetrics};
 use crate::result_processor::handle_non_flow_job_error;
+use crate::worker::{create_span_with_name, log_context_for_job, record_job_span_status};
 use crate::worker_flow::{
     evaluate_input_transform, raw_script_to_payload, resolve_flow_step_tag, script_to_payload,
     JobPayloadWithTag,
@@ -22,6 +23,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tracing::Instrument;
 use uuid::Uuid;
 use windmill_ai::{ai_types::OpenAIToolCall, query_builder::StreamEventSink, types::*};
 use windmill_common::jobs::JobPayload;
@@ -727,6 +729,36 @@ async fn execute_mcp_tool_call(
     Ok(())
 }
 
+/// The model's arguments, keeping only the inputs the tool was advertised with. Control
+/// arguments (`_ENTRYPOINT_OVERRIDE`, `_TEMP_SCRIPT_REFS`) and a sub-agent's settings
+/// (`memory`) come from the flow definition, never from the model's call.
+fn model_tool_call_args(
+    tool_call: &OpenAIToolCall,
+    tool: &Tool,
+) -> Result<HashMap<String, Box<RawValue>>, Error> {
+    let raw_tool_call_args = if tool_call.function.arguments.is_empty() {
+        "{}"
+    } else {
+        tool_call.function.arguments.as_str()
+    };
+
+    let mut tool_call_args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(
+        raw_tool_call_args,
+    )
+    .with_context(|| {
+        format!(
+            "Failed to parse tool call arguments for tool call {}: {}",
+            tool_call.function.name, tool_call.function.arguments
+        )
+    })?;
+
+    let schema = serde_json::from_str::<serde_json::Value>(tool.def.function.parameters.get())
+        .context("Failed to parse tool schema")?;
+    let offered = schema.get("properties").and_then(|p| p.as_object());
+    tool_call_args.retain(|key, _| offered.is_some_and(|p| p.contains_key(key)));
+    Ok(tool_call_args)
+}
+
 /// Execute a Windmill tool (script or flow)
 async fn enqueue_windmill_tool(
     ctx: &ToolExecutionContext<'_>,
@@ -751,21 +783,7 @@ async fn enqueue_windmill_tool(
         update_flow_status_module_with_actions(ctx.db, parent_job, actions).await?;
     }
 
-    let raw_tool_call_args = if tool_call.function.arguments.is_empty() {
-        "{}".to_string()
-    } else {
-        tool_call.function.arguments.clone()
-    };
-
-    let mut tool_call_args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(
-        &raw_tool_call_args,
-    )
-    .with_context(|| {
-        format!(
-            "Failed to parse tool call arguments for tool call {}: {}",
-            tool_call.function.name, tool_call.function.arguments
-        )
-    })?;
+    let mut tool_call_args = model_tool_call_args(tool_call, tool)?;
 
     let tool_value = tool_module.get_value()?;
 
@@ -1131,27 +1149,44 @@ fn spawn_local_tool(
             );
             let job_dir = create_job_dir(&worker_dir_spawn, tool_job.id).await;
 
-            handle_queued_job(
-                tool_job.clone(),
-                None,
-                None,
-                None,
-                None,
-                &conn_spawn,
-                &client_spawn,
-                &hostname_spawn,
+            let span = create_span_with_name(
+                &tool_job,
                 &worker_name_spawn,
-                &worker_dir_spawn,
-                &job_dir,
-                None,
-                &base_internal_url_spawn,
-                job_completed_tx,
-                &mut occupancy_metrics_spawn,
-                &mut killpill_rx_spawn,
-                None,
-                None,
-                #[cfg(feature = "benchmark")]
-                &mut bench_spawn,
+                Some(&hostname_spawn),
+                "job",
+            );
+            let log_ctx =
+                log_context_for_job(&tool_job, &worker_name_spawn, Some(&hostname_spawn));
+            windmill_common::log_context::with_log_context(
+                log_ctx,
+                async {
+                    let result = Box::pin(handle_queued_job(
+                        tool_job.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        &conn_spawn,
+                        &client_spawn,
+                        &hostname_spawn,
+                        &worker_name_spawn,
+                        &worker_dir_spawn,
+                        &job_dir,
+                        None,
+                        &base_internal_url_spawn,
+                        job_completed_tx,
+                        &mut occupancy_metrics_spawn,
+                        &mut killpill_rx_spawn,
+                        None,
+                        None,
+                        #[cfg(feature = "benchmark")]
+                        &mut bench_spawn,
+                    ))
+                    .await;
+                    record_job_span_status(&result);
+                    result
+                }
+                .instrument(span),
             )
             .await
         }
@@ -1629,6 +1664,60 @@ mod tests {
             r#"{"x":{"y":["\u0024res:u/a/r"]}}"#
         )));
         assert!(!interpolating_args(&call(r#"{"x":"$5 and var: 3"}"#)));
+    }
+
+    #[test]
+    fn a_tool_job_gets_only_the_inputs_the_model_was_offered() {
+        use super::model_tool_call_args;
+        use windmill_ai::types::{Tool, ToolDef, ToolDefFunction};
+        let tool = |schema: &str| Tool {
+            module: None,
+            def: ToolDef {
+                r#type: "function".to_string(),
+                function: ToolDefFunction {
+                    name: "t".to_string(),
+                    description: None,
+                    parameters: RawValue::from_string(schema.to_string()).unwrap(),
+                },
+            },
+            mcp_source: None,
+            requires_approval: false,
+            question_timeout_secs: None,
+            background_after_secs: None,
+        };
+        let call = |arguments: &str| OpenAIToolCall {
+            id: "call_1".to_string(),
+            function: OpenAIFunction { name: "t".to_string(), arguments: arguments.to_string() },
+            r#type: "function".to_string(),
+            extra_content: None,
+        };
+        let keys = |schema: &str, arguments: &str| {
+            let mut keys = model_tool_call_args(&call(arguments), &tool(schema))
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
+
+        let script = r#"{"type":"object","properties":{"check":{"type":"string"}}}"#;
+        assert_eq!(
+            keys(
+                script,
+                r#"{"check":"disk","_ENTRYPOINT_OVERRIDE":"_run","_ENTRYPOINT_OVERRIDE\u0000":"_run","_TEMP_SCRIPT_REFS":{},"argv":[]}"#
+            ),
+            ["check"]
+        );
+        let agent = r#"{"type":"object","properties":{"user_message":{"type":"string"}}}"#;
+        assert_eq!(
+            keys(
+                agent,
+                r#"{"user_message":"hi","memory":{"kind":"auto","memory_id":"x"}}"#
+            ),
+            ["user_message"]
+        );
+        assert!(keys("{}", r#"{"x":1}"#).is_empty());
+        assert!(keys(script, "").is_empty());
     }
 
     #[test]

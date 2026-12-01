@@ -10,6 +10,7 @@ import {
 	rawAppCtx,
 	rawAppPreviewModules,
 	stripRawAppDiffNoise,
+	uiBuilderFiles,
 	type Runnable
 } from './utils'
 
@@ -288,5 +289,22 @@ describe('canonicalRawAppDiffValue', () => {
 		expect(a).not.toEqual(b)
 		expect(a.summary).toBe('app')
 		expect(b.summary).toBe('app EDITED')
+	})
+})
+
+describe('uiBuilderFiles', () => {
+	it('keeps app sources and drops directory entries and node_modules files', () => {
+		expect(
+			uiBuilderFiles({
+				'/index.tsx': 'a',
+				'/src/node_modules_helper.ts': 'b',
+				'/src/': '',
+				'/node_modules/tailwindcss/dist/lib.mjs': 'x',
+				'node_modules/pkg/index.js': 'x',
+				'./node_modules/pkg/index.js': 'x',
+				'/src/vendor/node_modules/pkg/index.js': 'x',
+				'\\node_modules\\pkg\\index.js': 'x'
+			})
+		).toEqual({ '/index.tsx': 'a', '/src/node_modules_helper.ts': 'b' })
 	})
 })

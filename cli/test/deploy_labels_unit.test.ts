@@ -73,6 +73,33 @@ test("deployItem: carries labels for variables, resources and folders", async ()
   }
 });
 
+test("deployItem: keeps the target's labels when the source has none set", async () => {
+  // Forks can hold items whose labels were never copied; only an explicit [] is a clear.
+  for (const labels of [undefined, []]) {
+    const bodies: any[] = [];
+    const write = async (p: any) => void bodies.push(p.requestBody);
+    const provider = {
+      existsVariable: async () => true,
+      existsResource: async () => true,
+      existsFlowByPath: async () => true,
+      existsApp: async () => true,
+      getVariable: async () => ({ value: "v", is_secret: false, labels }),
+      getResource: async () => ({ value: {}, resource_type: "postgresql", labels }),
+      getFlowByPath: async () => ({ path: "f/x/i", value: { modules: [] }, labels }),
+      getAppByPath: async () => ({ path: "f/x/i", policy: {}, labels }),
+      updateVariable: write,
+      updateResource: write,
+      updateFlow: write,
+      updateApp: write,
+    } as any;
+    for (const kind of ["variable", "resource", "flow", "app"]) {
+      const result = await deployItem(provider, kind as any, "f/x/i", "src", "dst");
+      expect(result).toEqual({ success: true });
+    }
+    expect(bodies.map((b) => b.labels)).toEqual([labels, labels, labels, labels]);
+  }
+});
+
 test("deployItem: carries a resource type's file settings and clears unset ones", async () => {
   const bodies: Record<string, any> = {};
   const deploy = (exists: boolean, rt: any) =>

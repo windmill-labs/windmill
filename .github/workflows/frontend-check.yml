@@ -11,6 +11,8 @@ on:
       - "frontend/**"
       # The flow chat compiles the chat SDK's source in (svelte.config.js alias).
       - "chat-sdk/src/**"
+      # Also compiled in through an alias.
+      - "cli/windmill-utils-internal/src/**"
       - ".github/workflows/frontend-check.yml"
 
 jobs:

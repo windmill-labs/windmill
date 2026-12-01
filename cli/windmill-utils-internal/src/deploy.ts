@@ -624,6 +624,8 @@ export async function deployItem(
             value: variable.value ?? "",
             is_secret: variable.is_secret,
             description: variable.description ?? "",
+            // No `?? []`: cleared labels read back as [], while absent ones may never have been
+            // copied into the fork, so defaulting them would wipe the target's.
             labels: variable.labels,
             // `null` clears; absent would keep the target's stored date.
             value_valid_until: variable.value_valid_until ?? null,
@@ -930,6 +932,7 @@ export async function getItemValue(
         schema: flow.schema,
         value: flow.value,
         job_token_scopes: flow.job_token_scopes ?? null,
+        labels: flow.labels ?? [],
       };
     } else if (kind === "script") {
       const script = await provider.getScriptByPath({ workspace, path });
@@ -941,9 +944,11 @@ export async function getItemValue(
         description: script.description,
         language: script.language,
         job_token_scopes: script.job_token_scopes ?? null,
+        labels: script.labels ?? [],
       };
     } else if (kind === "app" || kind === "raw_app") {
-      return await provider.getAppByPath({ workspace, path });
+      const app = await provider.getAppByPath({ workspace, path });
+      return { ...app, labels: app.labels ?? [] };
     } else if (kind === "variable") {
       const variable = await provider.getVariable({
         workspace,
@@ -955,6 +960,7 @@ export async function getItemValue(
         is_secret: variable.is_secret,
         description: variable.description,
         value_valid_until: variable.value_valid_until ?? undefined,
+        labels: variable.labels ?? [],
       };
     } else if (kind === "resource") {
       const resource = await provider.getResource({ workspace, path });
@@ -968,6 +974,7 @@ export async function getItemValue(
         value,
         description: resource.description,
         resource_type: resource.resource_type,
+        labels: resource.labels ?? [],
       };
     } else if (kind === "resource_type") {
       const rt = await provider.getResourceType({ workspace, path });
@@ -988,6 +995,7 @@ export async function getItemValue(
         owners: folder.owners,
         extra_perms: folder.extra_perms,
         summary: folder.summary,
+        labels: folder.labels ?? [],
       };
     } else if (kind === "schedule") {
       // Mirror the runtime-fields-ignore set used server-side so the diff drawer
