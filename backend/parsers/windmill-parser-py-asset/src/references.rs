@@ -1,7 +1,7 @@
 //! The workspace items Python code names through the Windmill SDK, read from the same AST as its
 //! assets.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ruff_python_ast::{
     visitor::{walk_expr, walk_stmt, Visitor},
@@ -13,9 +13,11 @@ struct SdkCall {
     name: &'static str,
     kind: ItemKind,
     access: ReferenceAccess,
-    /// The positions that can hold the path, tried in order. `set_resource` lists two: the
-    /// module function takes the path first, a `Windmill` client method second.
+    /// The positions that can hold the path, tried in order, when called on the `wmill` module.
     args: &'static [usize],
+    /// The same on a `Windmill` client, whose `set_resource` takes `(value, path)` where the
+    /// module function takes `(path, value)`.
+    client_args: &'static [usize],
     keywords: &'static [&'static str],
 }
 
@@ -26,7 +28,13 @@ const fn call(
     args: &'static [usize],
     keywords: &'static [&'static str],
 ) -> SdkCall {
-    SdkCall { name, kind, access, args, keywords }
+    SdkCall { name, kind, access, args, client_args: args, keywords }
+}
+
+impl SdkCall {
+    const fn on_client(self, client_args: &'static [usize]) -> SdkCall {
+        SdkCall { client_args, ..self }
+    }
 }
 
 use ItemKind::*;
@@ -40,7 +48,7 @@ const SDK_CALLS: &[SdkCall] = &[
     call("get_variable", Variable, Read, &[0], PATH),
     call("set_variable", Variable, Write, &[0], PATH),
     call("get_resource", Resource, Read, &[0], PATH),
-    call("set_resource", Resource, Write, &[0, 1], PATH),
+    call("set_resource", Resource, Write, &[0], PATH).on_client(&[1]),
     call("load_s3_file", Resource, Read, &[1], S3_RESOURCE),
     call("load_s3_file_reader", Resource, Read, &[1], S3_RESOURCE),
     call("write_s3_file", Resource, Read, &[2], S3_RESOURCE),
@@ -114,7 +122,11 @@ fn sdk_call(name: &str) -> Option<&'static SdkCall> {
 }
 
 pub(crate) fn find_references(suite: &[Stmt]) -> Vec<ItemReference> {
-    let mut finder = ReferencesFinder { renamed: HashMap::new(), found: BTreeSet::new() };
+    let mut finder = ReferencesFinder {
+        renamed: HashMap::new(),
+        modules: HashSet::from(["wmill".to_string()]),
+        found: BTreeSet::new(),
+    };
     finder.visit_body(suite);
     finder.found.into_iter().collect()
 }
@@ -122,11 +134,20 @@ pub(crate) fn find_references(suite: &[Stmt]) -> Vec<ItemReference> {
 struct ReferencesFinder {
     /// Local names bound by `from wmill import get_variable as gv`.
     renamed: HashMap<String, &'static SdkCall>,
+    /// Local names of the `wmill` module: itself, and `import wmill as w`.
+    modules: HashSet<String>,
     found: BTreeSet<ItemReference>,
 }
 
 impl<'a> Visitor<'a> for ReferencesFinder {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if let Stmt::Import(node) = stmt {
+            for alias in node.names.iter().filter(|a| a.name.as_str() == "wmill") {
+                if let Some(local) = &alias.asname {
+                    self.modules.insert(local.to_string());
+                }
+            }
+        }
         if let Stmt::ImportFrom(node) = stmt {
             for alias in &node.names {
                 if let (Some(local), Some(call)) = (&alias.asname, sdk_call(alias.name.as_str())) {
@@ -156,6 +177,12 @@ impl ReferencesFinder {
             .as_name_expr()
             .map(|n| n.id.as_str())
             .or_else(|| node.func.as_attribute_expr().map(|a| a.attr.as_str()));
+        // A method on anything but the module (`Windmill()`, a client variable) is a client's.
+        let on_client = node.func.as_attribute_expr().is_some_and(|a| {
+            a.value
+                .as_name_expr()
+                .is_none_or(|n| !self.modules.contains(n.id.as_str()))
+        });
         let Some(call) = name.and_then(|n| self.renamed.get(n).copied().or_else(|| sdk_call(n)))
         else {
             return;
@@ -169,8 +196,7 @@ impl ReferencesFinder {
         // the value in `set_resource(value, path="…")`.
         let candidates: Vec<&Expr> = match keyword {
             Some(k) => vec![&k.value],
-            None => call
-                .args
+            None => (if on_client { call.client_args } else { call.args })
                 .iter()
                 .filter_map(|i| node.arguments.args.get(*i))
                 .collect(),
