@@ -935,9 +935,6 @@ const waitSecondsArgSchema = z
 		'How many seconds to wait for the job in-turn before it detaches into the background jobs tray. Defaults to 15. Raise it (capped at 120) for a job you expect to finish in, say, 30–60s and want the result in this same turn. Ignored when background is true. Do not use this to poll — larger values just hold the turn longer.'
 	)
 
-/** Translate the model's `wait_seconds` into executeTestRun's `detachAfterMs`
- * (the value is clamped to MAX_DETACH_AFTER_MS there). `undefined` keeps the
- * default inline budget; negatives are floored to 0 (immediate detach). */
 /** The session's model, re-read per call because it can change between turns. A known
  * text-only model fails the turn on the message that hands it a tool's images. */
 function sessionModel(helpers: unknown) {
@@ -945,6 +942,9 @@ function sessionModel(helpers: unknown) {
 	return sessionAi ? sessionAi().model : tryGetCurrentModel()
 }
 
+/** Translate the model's `wait_seconds` into executeTestRun's `detachAfterMs`
+ * (the value is clamped to MAX_DETACH_AFTER_MS there). `undefined` keeps the
+ * default inline budget; negatives are floored to 0 (immediate detach). */
 function waitSecondsToDetachMs(waitSeconds: number | undefined): number | undefined {
 	return waitSeconds == null ? undefined : Math.max(0, waitSeconds) * 1000
 }
