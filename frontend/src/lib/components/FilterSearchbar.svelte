@@ -417,11 +417,14 @@
 	let highlightedIndex = $state(0)
 	let taggedTextInput: TaggedTextInput | undefined = $state()
 
+	// A key is letters, digits and `_` in any script; `\b` and `\w` only know ASCII ones.
+	const KEY_START = '(?<![\\p{L}\\p{N}_])'
+
 	let tags = $derived(
 		Object.entries(schema)
 			.filter(([_, s]) => !s.hidden)
 			.map(([key, filterSchema]) => ({
-				regex: new RegExp(`\\b${key}:(?:\\\\.|[^\\s])*`, 'g'),
+				regex: new RegExp(`${KEY_START}${key}:(?:\\\\.|[^\\s])*`, 'gu'),
 				id: key,
 				onClear: () => (delete value[key], asText.reparse())
 			}))
@@ -429,18 +432,18 @@
 
 	let keyHighlightRegex = $derived(
 		new RegExp(
-			`\\b(${Object.entries(schema)
+			`${KEY_START}(${Object.entries(schema)
 				.filter(([_, s]) => !s.hidden)
 				.map(([k]) => k)
 				.join('|')}):`,
-			'g'
+			'gu'
 		)
 	)
 
 	let errorKeys = $derived(new Set(errors.flatMap((e) => e.fields)))
 	let errorHighlights = $derived(
 		[...errorKeys].map((key) => ({
-			regex: new RegExp(`(?<=\\b${key}:)(?:\\\\.|[^\\s])+`),
+			regex: new RegExp(`(?<=${KEY_START}${key}:)(?:\\\\.|[^\\s])+`, 'u'),
 			classes: 'text-red-500 dark:text-red-400'
 		}))
 	)
@@ -568,7 +571,7 @@
 		highlightedIndex = 0
 	})
 
-	const kvRegex = /\b(\w+):((?:[^\s\\]|\\.)*)/g
+	const kvRegex = new RegExp(`${KEY_START}([\\p{L}\\p{N}_]+):((?:[^\\s\\\\]|\\\\.)*)`, 'gu')
 
 	function parseFromText(text: string): Partial<FilterInstanceRec<SchemaT>> {
 		const parsed: Record<string, string> = {}
@@ -812,7 +815,16 @@
 		{autofocus}
 	/>
 	{#if asText.val}
-		<CloseButton small class="mr-1.5" onClick={() => (_value.current = {})} />
+		<CloseButton
+			small
+			class="mr-1.5"
+			onClick={() => {
+				_value.current = {}
+				// On a closed bar this click's mousedown just wrote the text, and the text skips the
+				// filter change that follows its own write: left to that sync, the old text stays.
+				asText.reparse()
+			}}
+		/>
 	{:else if searchIconPosition === 'right'}
 		<div class="mr-3">
 			<SearchIcon size={16} class="text-hint" />

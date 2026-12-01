@@ -227,6 +227,7 @@ function tabUsageKey(slot: PreviewSlot): string {
 	if (slot.kind === 'editor') return slot.editorKind
 	if (slot.kind === 'viewer') return `view_${slot.viewerKind}`
 	if (slot.kind === 'artifact') return 'artifact'
+	if (slot.kind === 'image') return 'image'
 	return slot.kind === 'runform' ? 'run_form' : 'page'
 }
 
@@ -756,6 +757,9 @@ function createRuntime(session: Session): SessionRuntime {
 	manager.closeArtifact = (id) => previewTabs.closeArtifact(id)
 	manager.openS3File = (file) => {
 		previewTabs.open({ type: 's3file', file })
+	}
+	manager.openImage = (source, label) => {
+		previewTabs.open({ type: 'image', source, label })
 	}
 	// Key the store before any configureGlobalMode runs, so a new session's first create shows at once.
 	void manager.artifacts.setSession(session.id)

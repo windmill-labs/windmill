@@ -32,6 +32,7 @@
 	import type { FlowEditorContext } from '../types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
+	import { hasListedMcpTools, rememberListedMcpTools } from './mcpToolsConsent'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -62,13 +63,28 @@
 	let resourcePath = $derived(tool.value.resource_path)
 	let error = $derived(tools.error?.body?.message || tools.error?.message)
 
+	let listedVersion = $state(0)
+	let mayList = $derived.by(() => {
+		listedVersion
+		return !!opWs && resourcePath?.length > 0 && hasListedMcpTools(opWs, resourcePath)
+	})
+
+	function allowListing(path: string | undefined) {
+		if (!opWs || !path) return
+		rememberListedMcpTools(opWs, path)
+		listedVersion += 1
+	}
+
 	$effect(() => {
 		resourcePath
 		opWs
 		refreshCount
+		const allowed = mayList
 		untrack(() => {
-			if (resourcePath?.length > 0) {
+			if (allowed) {
 				tools.refresh()
+			} else {
+				tools.clear()
 			}
 		})
 	})
@@ -90,6 +106,7 @@
 
 	async function handleOAuthConnected(resourcePath: string, resourceName: string) {
 		await resourcePicker?.refreshResources()
+		allowListing(resourcePath)
 		tool.value.resource_path = resourcePath
 		tool.summary = `MCP: ${resourceName}`
 	}
@@ -105,6 +122,7 @@
 					placeholder="Select an MCP resource"
 					bind:value={tool.value.resource_path}
 					workspace={opWs}
+					onValueChange={(path) => allowListing(path)}
 				/>
 			</Label>
 		</div>
@@ -146,7 +164,10 @@
 					<Button
 						size="xs"
 						color="light"
-						onClick={() => (refreshCount += 1)}
+						onClick={() => {
+							allowListing(resourcePath)
+							refreshCount += 1
+						}}
 						startIcon={{ icon: RefreshCw }}
 						disabled={tools.status === 'loading'}
 					>
