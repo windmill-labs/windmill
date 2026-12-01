@@ -1,5 +1,6 @@
 //! Deleting an MCP OAuth access token revokes its refresh grant, and only that one; an access
 //! token removed by the expiry sweep keeps its grant refreshable, until its user is disabled.
+//! Editing an access token's scopes holds across refreshes.
 #![cfg(feature = "mcp")]
 
 use serde_json::json;
@@ -108,6 +109,24 @@ async fn test_deleted_mcp_token_cannot_refresh(db: Pool<Postgres>) -> anyhow::Re
     assert_eq!(
         resp.json::<serde_json::Value>().await?["error"],
         "invalid_grant"
+    );
+
+    let (edited_client, edited_access, edited_refresh) = connect("SECRET_TOKEN").await?;
+    let resp = http
+        .post(format!(
+            "{base}/users/tokens/update_scopes/{}",
+            &edited_access[..10]
+        ))
+        .bearer_auth("SECRET_TOKEN")
+        .json(&json!({ "scopes": ["mcp:all", "mcp:read_only"] }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let resp = refresh(&edited_client, &edited_refresh).await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    assert_eq!(
+        resp.json::<serde_json::Value>().await?["scope"],
+        "mcp:all mcp:read_only"
     );
 
     expire_and_sweep(idle_access).await?;

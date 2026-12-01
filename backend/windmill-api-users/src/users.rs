@@ -4629,6 +4629,17 @@ async fn update_token_scopes(
     )
     .execute(&mut *tx)
     .await?;
+    // A refresh re-issues the grant's scopes. A grant cannot be unrestricted, so it keeps its own
+    // when they are cleared.
+    if let Some(scopes) = req.scopes.as_deref() {
+        sqlx::query!(
+            "UPDATE mcp_oauth_refresh_token SET scopes = $1 WHERE access_token_hash = $2",
+            scopes,
+            &token.token_hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     let prefix = token_prefix;
 
     let scopes_json = serde_json::to_string(&req.scopes).unwrap_or_default();
