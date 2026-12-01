@@ -112,16 +112,19 @@ async fn test_deleted_mcp_token_cannot_refresh(db: Pool<Postgres>) -> anyhow::Re
     );
 
     let (edited_client, edited_access, edited_refresh) = connect("SECRET_TOKEN").await?;
-    let resp = http
-        .post(format!(
-            "{base}/users/tokens/update_scopes/{}",
-            &edited_access[..10]
-        ))
-        .bearer_auth("SECRET_TOKEN")
-        .json(&json!({ "scopes": ["mcp:all", "mcp:read_only"] }))
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    // The last two leave the access token unrestricted, which the grant must not become.
+    for scopes in [json!(["mcp:all", "mcp:read_only"]), json!([]), json!(null)] {
+        let resp = http
+            .post(format!(
+                "{base}/users/tokens/update_scopes/{}",
+                &edited_access[..10]
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&json!({ "scopes": scopes }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    }
     let resp = refresh(&edited_client, &edited_refresh).await?;
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
     assert_eq!(
