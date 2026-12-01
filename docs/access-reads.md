@@ -27,6 +27,7 @@ The scan mirrors the runtime. A change to who a step, a runnable or a task runs 
 | A flow step calling a script or flow by path | the target's `on_behalf_of` if set, else the flow's runner; the step needs no read on its target |
 | A workflow-as-code `taskScript`/`taskFlow`, an AI agent's tool | like a flow step |
 | An AI agent's MCP server and its linked `agent` resource | the agent step's job |
+| A linked agent step's `tool_inputs`, bound onto the agent's tools by tool id | the tool, as its own input |
 | An SDK `runScriptByPath`/`runFlow` call | the calling job, which needs read on the target; the target then runs as its own `on_behalf_of` if set |
 | An app runnable in `publisher`, `guest` or `anonymous` mode, inline or by path | the policy's `on_behalf_of`; a called script's own `on_behalf_of` is dropped |
 | An app runnable in `viewer` mode | whoever opens the app |

@@ -147,8 +147,12 @@ enum NodeKey {
     },
     Flow(String),
     Resource(String),
-    /// An `ai_agent` resource, whose tools run like the steps of a flow.
-    Agent(String),
+    /// An `ai_agent` resource, whose tools run like the steps of a flow, with the tool inputs the
+    /// linking step binds (`tool_inputs`, as JSON): the tool's job resolves them, as its account.
+    Agent {
+        path: String,
+        tool_inputs: Option<String>,
+    },
 }
 
 impl NodeKey {
@@ -158,7 +162,7 @@ impl NodeKey {
             NodeKey::Script { path, .. }
             | NodeKey::Flow(path)
             | NodeKey::Resource(path)
-            | NodeKey::Agent(path) => path,
+            | NodeKey::Agent { path, .. } => path,
         }
     }
 }
@@ -251,13 +255,19 @@ impl Node {
         self.add(Target::Item { kind, path, access }, who, source);
     }
 
-    fn agent(&mut self, reference: &str, who: Who, source: &str) {
+    fn agent(&mut self, reference: &str, tool_inputs: Option<&Value>, who: Who, source: &str) {
         let Some(agent) = ItemReference::of(ItemKind::Resource, ReferenceAccess::Read, reference)
         else {
             return;
         };
-        self.edges
-            .push(Edge { target: NodeKey::Agent(agent.path.clone()), keep_obo: false, who });
+        let tool_inputs = tool_inputs
+            .filter(|t| t.as_object().is_some_and(|o| !o.is_empty()))
+            .map(Value::to_string);
+        self.edges.push(Edge {
+            target: NodeKey::Agent { path: agent.path.clone(), tool_inputs },
+            keep_obo: false,
+            who,
+        });
         self.add(
             Target::Item { kind: ItemKind::Resource, path: agent.path, access: Access::Read },
             who,
@@ -396,7 +406,7 @@ fn walk_object(
                 }
                 (Some("aiagent"), _) => {
                     if let Some(reference) = str_of("agent") {
-                        node.agent(reference, who, label);
+                        node.agent(reference, o.get("tool_inputs"), who, label);
                         agent = true;
                     }
                 }
@@ -414,7 +424,7 @@ fn walk_object(
             let target = match (str_of("runType"), str_of("path")) {
                 (Some(kind @ ("script" | "flow")), Some(path)) => runnable_target(kind, path, None),
                 (Some("agent"), Some(path)) => {
-                    node.agent(path, who, label);
+                    node.agent(path, None, who, label);
                     None
                 }
                 _ => None,
@@ -432,6 +442,8 @@ fn walk_object(
             // Followed as a plain resource link, the agent's tools would be walked as data,
             // crediting a tool's inputs to the flow's runner rather than to the tool's.
             ("agent", _) if agent => {}
+            // Bound onto the agent's tools, whose jobs resolve them (`bind_tool_inputs`).
+            ("tool_inputs", _) if agent => {}
             ("expr", Value::String(expr)) if ctx == Ctx::Flow => {
                 for reference in scan_input_transform(expr) {
                     node.reference(reference, who, label);
@@ -518,6 +530,49 @@ fn app_node(item: &str, value: &Value) -> Node {
         }
     }
     node
+}
+
+/// The agent resource with a linking step's `tool_inputs` merged into its tools' inputs, as the
+/// worker's `overlay_tool_inputs` does at run time: by tool id, the step's input winning, on the
+/// tool kinds that take input transforms.
+fn bind_tool_inputs(value: &Value, tool_inputs: &Option<String>) -> Value {
+    let mut value = value.clone();
+    let Some(bound) = tool_inputs
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Map<String, Value>>(t).ok())
+    else {
+        return value;
+    };
+    let tools = value.get_mut("tools").and_then(Value::as_array_mut);
+    for tool in tools.into_iter().flatten() {
+        let Some(inputs) = tool
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| bound.get(id))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        let Some(module) = tool.get_mut("value").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let takes_inputs = matches!(
+            module.get("type").and_then(Value::as_str),
+            Some("script" | "rawscript" | "flowscript" | "aiagent" | "aidecision")
+        );
+        if !takes_inputs {
+            continue;
+        }
+        let transforms = module
+            .entry("input_transforms")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(transforms) = transforms.as_object_mut() {
+            for (key, transform) in inputs {
+                transforms.insert(key.clone(), transform.clone());
+            }
+        }
+    }
+    value
 }
 
 fn resource_node(item: &str, value: Option<&Value>, ctx: Ctx) -> Node {
@@ -634,7 +689,9 @@ async fn fetch_round(
             NodeKey::Root => continue,
             NodeKey::Script { path, .. } => format!("scripts:read:{path}"),
             NodeKey::Flow(path) => format!("flows:read:{path}"),
-            NodeKey::Resource(path) | NodeKey::Agent(path) => format!("resources:read:{path}"),
+            NodeKey::Resource(path) | NodeKey::Agent { path, .. } => {
+                format!("resources:read:{path}")
+            }
         };
         if check_scopes(authed, || scope).is_err() {
             fetched.insert(key, Fetched::Unreadable);
@@ -644,7 +701,7 @@ async fn fetch_round(
             NodeKey::Script { path, hash: None } => paths.push(path.clone()),
             NodeKey::Script { hash: Some(hash), .. } => hashes.push(*hash),
             NodeKey::Flow(path) => flows.push(path.clone()),
-            NodeKey::Resource(path) | NodeKey::Agent(path) => resources.push(path.clone()),
+            NodeKey::Resource(path) | NodeKey::Agent { path, .. } => resources.push(path.clone()),
             NodeKey::Root => {}
         }
         wanted.push(key);
@@ -777,9 +834,10 @@ fn build_round(
                 NodeKey::Resource(path) => resources
                     .get(path.as_str())
                     .map(|r| resource_node(&r.path, r.value.as_ref(), Ctx::Data)),
-                NodeKey::Agent(path) => resources
-                    .get(path.as_str())
-                    .map(|r| resource_node(&r.path, r.value.as_ref(), Ctx::Flow)),
+                NodeKey::Agent { path, tool_inputs } => resources.get(path.as_str()).map(|r| {
+                    let value = r.value.as_ref().map(|v| bind_tool_inputs(v, tool_inputs));
+                    resource_node(&r.path, value.as_ref(), Ctx::Flow)
+                }),
                 NodeKey::Root => None,
             };
             (key, node.map_or(Fetched::Unreadable, Fetched::Node))
@@ -793,7 +851,7 @@ async fn fetch_root(
     w_id: &str,
     kind: RootKind,
     path: &str,
-) -> Result<(Node, RunsAs, Vec<String>)> {
+) -> Result<(Node, RunsAs)> {
     check_scopes(authed, || format!("{}s:read:{path}", kind.as_str()))?;
     let not_found = || Error::NotFound(format!("{} {path} not found", kind.as_str()));
     let key = match kind {
@@ -815,17 +873,11 @@ async fn fetch_root(
             .ok_or_else(not_found)?;
             tx.commit().await?;
             let runs_as = app_runs_as(Some(&app.policy));
-            let mut errors = vec![];
-            if runs_as == (RunsAs::Account { principal: None }) {
-                errors.push(format!(
-                    "{path} has no account to run its runnables as, so they fail until it is redeployed"
-                ));
-            }
             let item = path.to_string();
             let node = tokio::task::spawn_blocking(move || app_node(&item, &app.value))
                 .await
                 .map_err(join_error)?;
-            return Ok((node, runs_as, errors));
+            return Ok((node, runs_as));
         }
     };
     match fetch_round(authed, user_db, w_id, vec![key.clone()])
@@ -834,7 +886,7 @@ async fn fetch_root(
     {
         Some(Fetched::Node(node)) => {
             let runs_as = item_runs_as(node.on_behalf_of.clone());
-            Ok((node, runs_as, vec![]))
+            Ok((node, runs_as))
         }
         _ => Err(not_found()),
     }
@@ -1035,18 +1087,26 @@ pub async fn get_reads(
     Json(request): Json<ReadsRequest>,
 ) -> JsonResult<ReadsReport> {
     let ReadsRequest { kind, path, source } = request;
-    let (root, runs_as, mut errors) = match (source, path.as_deref()) {
+    let (root, runs_as) = match (source, path.as_deref()) {
         (Some(source), _) => {
             let item = path.clone().unwrap_or_else(|| kind.as_str().to_string());
             let (node, runs_as) =
                 tokio::task::spawn_blocking(move || root_from_source(kind, &item, source))
                     .await
                     .map_err(join_error)??;
-            (node, runs_as, vec![])
+            (node, runs_as)
         }
         (None, Some(path)) => fetch_root(&authed, &user_db, &w_id, kind, path).await?,
         (None, None) => return Err(Error::BadRequest("path or source is required".to_string())),
     };
+    let mut errors = vec![];
+    // Said from `runs_as`, so a saved app and its unsaved source report it alike.
+    if runs_as == (RunsAs::Account { principal: None }) {
+        let item = path.as_deref().unwrap_or("the app");
+        errors.push(format!(
+            "{item} has no account to run its runnables as, so they fail until it is redeployed"
+        ));
+    }
     let root_path = path.and_then(|path| match kind {
         RootKind::Script => Some(NodeKey::Script { path, hash: None }),
         RootKind::Flow => Some(NodeKey::Flow(path)),
@@ -1181,5 +1241,28 @@ mod tests {
             targets(app_node("f/x/app", &app)),
             vec![NodeKey::Flow("f/x/sub".to_string())]
         );
+    }
+
+    #[test]
+    fn a_linked_agents_bound_tool_input_is_read_by_the_tool() {
+        let flow = serde_json::json!({"modules": [{"id": "a", "value": {
+            "type": "aiagent", "agent": "$res:f/x/agent",
+            "tool_inputs": {"t": {"cred": {"type": "static", "value": "$res:f/x/secret"}}}}}]});
+        let host = flow_node("f/x/flow", Some(&flow), None, None);
+        assert!(host.refs.iter().all(|r| !matches!(&r.target,
+            Target::Item { path, .. } if path == "f/x/secret")));
+        let [Edge { target: NodeKey::Agent { tool_inputs, .. }, .. }] = &host.edges[..] else {
+            panic!("expected one agent edge, got {:?}", host.edges);
+        };
+
+        let agent = serde_json::json!({"tools": [{"id": "t", "value": {
+            "type": "script", "path": "f/x/bot_tool", "input_transforms": {}}}]});
+        let bound = bind_tool_inputs(&agent, tool_inputs);
+        let node = resource_node("f/x/agent", Some(&bound), Ctx::Flow);
+        let secret = node
+            .refs
+            .iter()
+            .find(|r| matches!(&r.target, Target::Item { path, .. } if path == "f/x/secret"));
+        assert_eq!(secret.map(|r| r.who), Some(Who::Edge(0)));
     }
 }

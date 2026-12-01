@@ -165,11 +165,16 @@ impl ReferencesFinder {
                 .as_ref()
                 .is_some_and(|a| call.keywords.contains(&a.as_str()))
         });
-        let candidates = call
-            .args
-            .iter()
-            .filter_map(|i| node.arguments.args.get(*i))
-            .chain(keyword.map(|k| &k.value));
+        // A named path is the target: the positional arguments then fill other parameters, as
+        // the value in `set_resource(value, path="…")`.
+        let candidates: Vec<&Expr> = match keyword {
+            Some(k) => vec![&k.value],
+            None => call
+                .args
+                .iter()
+                .filter_map(|i| node.arguments.args.get(*i))
+                .collect(),
+        };
         for candidate in candidates {
             let Expr::StringLiteral(s) = candidate else {
                 continue;
