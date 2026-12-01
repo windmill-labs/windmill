@@ -479,8 +479,9 @@ pub fn resume_signature(
 }
 
 /// Whether the bare-key message of a resume URL has the layout of another message the workspace
-/// key signs: a job token, a Slack payload, an S3 object or an OAuth state. Any new kind of
-/// message must be signed with a key of its own (as [`resume_key`]) or be listed here.
+/// key signs or has signed: a job token, a Slack payload, an S3 object or an OAuth state (four to
+/// six fields, depending on the release). Any new kind of message must be signed with a key of
+/// its own (as [`resume_key`]) or be listed here.
 fn reads_as_other_token(job_id: uuid::Uuid, resume_id: u32, approver: Option<&str>) -> bool {
     let tail = [
         &resume_id.to_be_bytes()[..],
@@ -496,7 +497,7 @@ fn reads_as_other_token(job_id: uuid::Uuid, resume_id: u32, approver: Option<&st
     .contains(&tail.as_slice())
         || message.starts_with(b"slack_payload_v1\0")
         || message.starts_with(b"file_key=")
-        || std::str::from_utf8(&message).is_ok_and(|m| m.split(':').count() == 5)
+        || std::str::from_utf8(&message).is_ok_and(|m| m.split(':').count() >= 4)
 }
 
 /// Migration whose `installed_on` is when the instance started signing with the resume key.

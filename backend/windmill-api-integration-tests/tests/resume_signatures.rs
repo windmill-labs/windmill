@@ -62,6 +62,8 @@ async fn resume_signatures_have_their_own_key(db: Pool<Postgres>) -> anyhow::Res
         ("file_key=0123456", "789&exp=4102444800"),
         ("test-workspace:n", "extcloud:1:nonce:user"),
         ("wm-fork-test:nex", "tcloud:1:nonce:user"),
+        ("test-workspace:g", "oogle:1:nonce"),
+        ("test-workspace:G", "oogle:1:nonce:path:user"),
     ] {
         let job = Uuid::from_slice(job_prefix.as_bytes()).unwrap_or_else(|_| Uuid::new_v4());
         suspended_flow(&db, job, 0).await?;
