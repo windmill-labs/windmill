@@ -1,5 +1,42 @@
 # Changelog
 
+## [1.894.1](https://github.com/windmill-labs/windmill/compare/v1.894.0...v1.894.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* run squashed loop iterations as regular jobs ([#12772](https://github.com/windmill-labs/windmill/issues/12772)) ([b4ca673](https://github.com/windmill-labs/windmill/commit/b4ca673a2920f20b283e59dd3afc9786ee741ff2))
+
+## [1.894.0](https://github.com/windmill-labs/windmill/compare/v1.893.0...v1.894.0) (2026-11-30)
+
+
+### Features
+
+* load a large result on request, ten render_all elements at a time ([#12664](https://github.com/windmill-labs/windmill/issues/12664)) ([d1abc75](https://github.com/windmill-labs/windmill/commit/d1abc75fa6afcf60ed1948830fb90d0a3c6ece94))
+* show s3 csv and parquet results in the db table with filters ([#12712](https://github.com/windmill-labs/windmill/issues/12712)) ([8064fa8](https://github.com/windmill-labs/windmill/commit/8064fa8fb62fc30ce88777395bf69ca828374e23))
+
+
+### Bug Fixes
+
+* copy labels into forks and detect label changes in compare ([#12738](https://github.com/windmill-labs/windmill/issues/12738)) ([f79e4b6](https://github.com/windmill-labs/windmill/commit/f79e4b618dee54f25396e5b70eef9cca05781cef))
+* forward ai proxy decisions requests on output-limited models ([#12770](https://github.com/windmill-labs/windmill/issues/12770)) ([39fb7f3](https://github.com/windmill-labs/windmill/commit/39fb7f34cb206a8087d2ca05c5e6a5c108302f44))
+* give AI agent tools run locally a job span and log fields ([#12684](https://github.com/windmill-labs/windmill/issues/12684)) ([d482968](https://github.com/windmill-labs/windmill/commit/d48296808effa9cb259adc891e9a6f8f4ee3b0ca))
+* resolve $var: references in custom ai resource headers ([#12764](https://github.com/windmill-labs/windmill/issues/12764)) ([a57f2df](https://github.com/windmill-labs/windmill/commit/a57f2df2c8b2e87d4ea329ab48ad2a0943b3d53c))
+* S3 table preview and DB table search bar bugs ([#12768](https://github.com/windmill-labs/windmill/issues/12768)) ([876fbb1](https://github.com/windmill-labs/windmill/commit/876fbb1e09c9723f80603abb4c759f4e4dbefe16))
+* show a running job with a fading play ring on home and the runs page ([#12671](https://github.com/windmill-labs/windmill/issues/12671)) ([e3d5b04](https://github.com/windmill-labs/windmill/commit/e3d5b043504e6292967bcac479703d54a7d6a0ee))
+
+## [1.893.0](https://github.com/windmill-labs/windmill/compare/v1.892.0...v1.893.0) (2026-11-30)
+
+
+### Features
+
+* configurable CRAN repository url for R scripts ([#12759](https://github.com/windmill-labs/windmill/issues/12759)) ([5b6ee10](https://github.com/windmill-labs/windmill/commit/5b6ee1001c0092576bd1e4de5c8bfdca9698aeca))
+
+
+### Bug Fixes
+
+* keep the cli login form reachable under a long admin reliance notice ([#12761](https://github.com/windmill-labs/windmill/issues/12761)) ([0a4583b](https://github.com/windmill-labs/windmill/commit/0a4583b661cf36a30c1059c36adaf45b5b6e6765))
+
 ## [1.892.0](https://github.com/windmill-labs/windmill/compare/v1.891.0...v1.892.0) (2026-11-30)
 
 

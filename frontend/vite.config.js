@@ -440,11 +440,13 @@ const config = {
 			]
 		},
 		cors: { origin: '*' },
-		// `windmill-chat` (svelte.config.js alias) lives outside the frontend root.
+		// The `windmill-chat` and `windmill-utils-internal` aliases (svelte.config.js) live
+		// outside the frontend root.
 		fs: {
 			allow: [
 				searchForWorkspaceRoot(process.cwd()),
-				fileURLToPath(new URL('../chat-sdk', import.meta.url))
+				fileURLToPath(new URL('../chat-sdk', import.meta.url)),
+				fileURLToPath(new URL('../cli/windmill-utils-internal', import.meta.url))
 			]
 		},
 		proxy: {

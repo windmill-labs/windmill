@@ -14,7 +14,7 @@
 
 	init(wasmUrl)
 
-	import { argSigToJsonSchemaType } from 'windmill-utils-internal'
+	import { argSigToJsonSchemaType } from 'windmill-utils-internal/parse/parse-schema'
 	import SchemaForm from '$lib/components/SchemaForm.svelte'
 	import { untrack } from 'svelte'
 	import Toggle from '$lib/components/Toggle.svelte'

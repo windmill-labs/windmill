@@ -313,10 +313,10 @@ mod dedicated_worker_tests {
         Ok(())
     }
 
-    /// Test flow runners: a squashed for-loop spawns dedicated subprocesses.
+    /// A squashed for-loop runs each iteration as a regular job, not in a shared subprocess.
     #[sqlx::test(fixtures("base", "dedicated_flows"))]
     #[serial]
-    async fn test_dedicated_flow_runners(db: Pool<Postgres>) -> anyhow::Result<()> {
+    async fn test_squashed_loop_runs_iterations_as_jobs(db: Pool<Postgres>) -> anyhow::Result<()> {
         initialize_tracing().await;
         // Reset dedicated_workers in WORKER_CONFIG to avoid pollution from previous tests.
         {
@@ -355,8 +355,17 @@ mod dedicated_worker_tests {
 
         // for-loop over [1, 2, 3], each * 10 = [10, 20, 30]
         assert_eq!(job.json_result().unwrap(), json!([10, 20, 30]));
-        // Verify the loop iterations ran on dedicated worker subprocesses
-        assert_ran_on_dedicated_worker(&db, job.id, "bun").await;
+        let in_subprocess: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE t(id) AS (
+                SELECT $1::uuid UNION SELECT j.id FROM v2_job j JOIN t ON j.parent_job = t.id
+             )
+             SELECT count(*) FROM job_logs l JOIN t ON l.job_id = t.id
+             WHERE l.logs LIKE '%dedicated worker%'",
+        )
+        .bind(job.id)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(in_subprocess, 0);
         Ok(())
     }
 
@@ -732,8 +741,7 @@ mod dedicated_worker_tests {
         Ok(())
     }
 
-    /// Test a squashed for-loop with a bash step (unsupported for flow runners).
-    /// The bash step can't spawn a flow runner, so each iteration falls back to normal execution.
+    /// Test a squashed for-loop with a bash step.
     #[sqlx::test(fixtures("base", "dedicated_flows"))]
     #[serial]
     async fn test_dedicated_flow_runners_unsupported_lang(

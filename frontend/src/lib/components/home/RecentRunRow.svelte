@@ -1,16 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation'
 	import { workspaceStore } from '$lib/stores'
-	import {
-		CircleCheck,
-		CircleSlash,
-		CircleX,
-		EyeOff,
-		Hourglass,
-		Loader2,
-		Wrench
-	} from 'lucide-svelte'
+	import { CircleCheck, CircleSlash, CircleX, EyeOff, Hourglass, Wrench } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
+	import RunningStatusIcon from '$lib/components/runs/RunningStatusIcon.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import {
@@ -114,11 +107,9 @@
 >
 	<span class="flex w-3.5 shrink-0 justify-center">
 		{#if item.status === 'running'}
-			<Loader2 size={14} class="animate-spin text-yellow-500" />
+			<span class="flex text-yellow-500" title="Running"><RunningStatusIcon /></span>
 		{:else if item.status === 'suspended'}
-			<span class="text-violet-500" title="Awaiting approval"
-				><Hourglass size={14} /></span
-			>
+			<span class="text-violet-500" title="Awaiting approval"><Hourglass size={14} /></span>
 		{:else if failing}
 			<CircleX size={14} class="text-red-500" />
 		{:else if item.status === 'resolved'}

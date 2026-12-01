@@ -51,7 +51,7 @@ import {
 	type DeployKind,
 	type DeployResult,
 	type TriggerDeployKind
-} from 'windmill-utils-internal'
+} from 'windmill-utils-internal/deploy'
 
 export type { DeployResult, DeployKind, TriggerDeployKind }
 

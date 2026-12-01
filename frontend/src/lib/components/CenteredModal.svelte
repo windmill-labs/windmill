@@ -49,13 +49,15 @@
 		: 'h-screen'} p-4 relative bg-surface-secondary {containOverflow
 		? 'overflow-hidden'
 		: 'overflow-auto'}"
-	class:items-center={centerVertically}
 	style="scrollbar-gutter: stable both-edges;"
 	bind:clientHeight={height}
 >
+	<!-- Centred with auto margins, not `items-center` on the scroller: a card taller than the
+		window would overflow both ways, and its top would be out of scroll reach. -->
 	<div
 		class={twMerge(
 			'flex flex-col gap-2 items-center w-full pb-8',
+			centerVertically && 'my-auto',
 			containOverflow ? 'min-h-0' : 'h-fit',
 			containOverflow ? '' : height > 1080 ? 'pt-28' : 'pt-12'
 		)}
