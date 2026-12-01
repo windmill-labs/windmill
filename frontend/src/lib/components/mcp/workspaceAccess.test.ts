@@ -35,8 +35,9 @@ it('names the lower of the picked access and the workspace one', () => {
 })
 
 it('tools are part of a connection to their workspace alone', () => {
-	expect(connectsSeparately(ws('a', 'runnables'), false, ['a'])).toBe(false)
-	expect(connectsSeparately(ws('a', 'runnables'), false, ['a', 'b'])).toBe(true)
-	expect(connectsSeparately(ws('a', 'runnables'), true, [])).toBe(true)
-	expect(connectsSeparately(ws('a', 'read_only'), true, [])).toBe(false)
+	expect(connectsSeparately(ws('a', 'runnables'), false, ['a'], 'full')).toBe(false)
+	expect(connectsSeparately(ws('a', 'runnables'), false, ['a', 'b'], 'full')).toBe(true)
+	expect(connectsSeparately(ws('a', 'runnables'), true, [], 'full')).toBe(true)
+	expect(connectsSeparately(ws('a', 'runnables'), true, [], 'read')).toBe(false)
+	expect(connectsSeparately(ws('a', 'read_only'), true, [], 'full')).toBe(false)
 })

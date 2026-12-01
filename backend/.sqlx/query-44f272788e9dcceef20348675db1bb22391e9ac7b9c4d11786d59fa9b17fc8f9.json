@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT workspace.id, workspace.name FROM workspace\n         JOIN usr ON usr.workspace_id = workspace.id\n         WHERE usr.email = $1 AND usr.disabled = false AND workspace.deleted = false\n         ORDER BY workspace.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "44f272788e9dcceef20348675db1bb22391e9ac7b9c4d11786d59fa9b17fc8f9"
+}

@@ -22,7 +22,7 @@
 		<p class="text-xs font-semibold text-emphasis">What it gets</p>
 		<ul class="flex flex-col divide-y rounded-md border max-h-60 overflow-y-auto">
 			{#each listed as workspace (workspace.id)}
-				{@const separate = connectsSeparately(workspace, all, covered)}
+				{@const separate = connectsSeparately(workspace, all, covered, access)}
 				<li class="flex flex-col gap-1 px-2 py-1.5">
 					<div class="flex items-baseline justify-between gap-2">
 						<span class="text-xs text-emphasis truncate">{workspace.name}</span>

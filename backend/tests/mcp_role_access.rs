@@ -194,6 +194,32 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     let out = call(DEFAULT, "ROLEUNBOUND_TOKEN", "list_workspaces", json!({})).await;
     assert!(out["result"].to_string().contains("read only"), "{out}");
 
+    let listed = |bearer: &'static str| async move {
+        reqwest::Client::new()
+            .get(format!(
+                "http://localhost:{port}/api/mcp/gateway/oauth/server/workspace_access"
+            ))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+    };
+    let access: Value = listed("SECRET_TOKEN").await.json().await?;
+    let here = access
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "test-workspace")
+        .unwrap();
+    assert_eq!(
+        (&here["access"], &here["limited"]),
+        (&json!("read_only"), &json!(true))
+    );
+    assert!(
+        !listed("ROLEUNBOUND_TOKEN").await.status().is_success(),
+        "a scoped token must not list its owner's other workspaces"
+    );
+
     set_access(&db, json!({"access": "off"})).await;
     assert!(tools(port, WORKSPACE, "ROLESEL_TOKEN").await.is_empty());
     assert_eq!(

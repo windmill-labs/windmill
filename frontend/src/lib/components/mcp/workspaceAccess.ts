@@ -39,10 +39,17 @@ export function defaultConnection(workspaces: McpWorkspaceAccess[]): ConnectionD
 	const asTools = workspaces.filter((w) => w.access === 'runnables')
 	const session = workspaces.some((w) => w.access !== 'runnables' && w.access !== 'off')
 	if (session || asTools.length === 0) return { all: true, picked: [], oneEach: false }
-	return { all: false, picked: [asTools[0].id], oneEach: asTools.length > 1 }
+	const first = asTools.find((w) => w.runnables) ?? asTools[0]
+	return { all: false, picked: [first.id], oneEach: asTools.length > 1 }
 }
 
-/** Whether `workspace`, set to tools, needs its own connection next to the `covered` ones. */
-export function connectsSeparately(workspace: McpWorkspaceAccess, all: boolean, covered: string[]) {
-	return workspace.access === 'runnables' && (all || covered.length > 1)
+/** Whether `workspace`, set to tools, needs its own connection next to the `covered` ones. A
+ *  read-only connection runs nothing there either way. */
+export function connectsSeparately(
+	workspace: McpWorkspaceAccess,
+	all: boolean,
+	covered: string[],
+	picked: McpAccess
+) {
+	return workspace.access === 'runnables' && picked !== 'read' && (all || covered.length > 1)
 }
