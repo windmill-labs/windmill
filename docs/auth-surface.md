@@ -172,7 +172,13 @@ Symbols, not line numbers, are cited: they drift less.
 - **Every superadmin route refuses a job token**: `require_super_admin`
   (`windmill-api-auth/src/lib.rs`) errors on `authed.job_id.is_some()`. A script that needs
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
-  token stored as a secret, never `$WM_TOKEN`. Token scopes cannot narrow superadmin routes.
+  token stored as a secret, never `$WM_TOKEN`. Token scopes cannot narrow superadmin routes,
+  except `users:provision` (`windmill-api-auth/src/scopes.rs`): a superadmin token carrying it
+  reaches only an exact list of `/api/users/*` routes (exists, create, delete, login links,
+  onboarding profile, trial offer, the user list), whatever its other scopes, and creating,
+  deleting or linking a superadmin or devops account is refused, as is creating an address an
+  instance group would promote. A login link is a session as its account, so the token acts
+  as any ordinary account through one. Dropping the scope from a token counts as widening it.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

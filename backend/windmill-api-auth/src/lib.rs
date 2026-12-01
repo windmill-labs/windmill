@@ -643,6 +643,15 @@ pub fn ensure_scopes_within(
     holder_scopes: Option<&[String]>,
     requested_scopes: Option<&[String]>,
 ) -> error::Result<()> {
+    // It confines every other scope the token carries, so dropping it widens the token.
+    if crate::scopes::has_provision_scope(holder_scopes)
+        && !crate::scopes::has_provision_scope(requested_scopes)
+    {
+        return Err(Error::PermissionDenied(format!(
+            "removing {} widens the token",
+            crate::scopes::PROVISION_SCOPE
+        )));
+    }
     if let Some(caller_restrictions) = scope_restrictions(holder_scopes) {
         let Some(requested_restrictions) = scope_restrictions(requested_scopes) else {
             return Err(Error::PermissionDenied(
