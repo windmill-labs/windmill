@@ -354,6 +354,17 @@ fn settle_execution_mode(policy: &mut Map<String, Value>, exists: bool) {
 
 /// Deploys a raw app draft from its sources: the server bundles them on a worker and
 /// derives the policy's triggerables from the runnables. Returns the note for the result.
+/// The `icon` a raw-app deploy sends. An update keeps the deployed icon when the field is
+/// absent and removes it on `null`, so a draft from before icons, which has no key, must send
+/// nothing rather than `null`.
+fn deployed_icon_field(draft: &Value, update: bool) -> Option<Value> {
+    if update {
+        draft.get("icon").cloned()
+    } else {
+        non_null(draft.get("icon")).cloned()
+    }
+}
+
 async fn deploy_app(
     ctx: &Ctx<'_>,
     path: &str,
@@ -445,10 +456,8 @@ async fn deploy_app(
     if let Some(message) = message {
         app.insert("deployment_message".into(), json!(message));
     }
-    let icon = non_null(draft.get("icon")).cloned();
+    put(&mut app, "icon", deployed_icon_field(draft, exists));
     if exists {
-        // An update keeps the deployed icon when the field is absent: `null` removes it.
-        app.insert("icon".into(), icon.unwrap_or(Value::Null));
         // `custom_path` stays out of an update: the server keeps it when absent, and
         // sending it takes admin rights.
         ctx.post(
@@ -460,7 +469,6 @@ async fn deploy_app(
         if let Some(custom_path) = draft.get("custom_path") {
             app.insert("custom_path".into(), custom_path.clone());
         }
-        put(&mut app, "icon", icon);
         ctx.post(&ctx.ws("apps/create_raw_source"), Value::Object(app))
             .await?;
     }
@@ -2265,6 +2273,16 @@ async fn diff(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raw_app_update_removes_the_icon_only_on_an_explicit_null() {
+        assert_eq!(deployed_icon_field(&json!({ "files": {} }), true), None);
+        assert_eq!(
+            deployed_icon_field(&json!({ "icon": null }), true),
+            Some(Value::Null)
+        );
+        assert_eq!(deployed_icon_field(&json!({ "icon": null }), false), None);
+    }
 
     #[test]
     fn a_draft_is_found_by_its_storage_path_before_a_display_name() {
