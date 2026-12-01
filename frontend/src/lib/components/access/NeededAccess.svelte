@@ -26,8 +26,9 @@ and what the account it runs as can't open, each with its two fixes.
 		href: (route: string) => string
 		/** Grants `row` to `to`; a rejection's `body`, or its text, is shown as the refusal. */
 		grant: (row: GapRow, to: string) => Promise<void>
-		/** After a Grant, for the host to reload what the principal reaches. */
-		onGranted: () => void
+		/** After a Grant, for the host to reload what the principal reaches; `fixed` once nothing
+		 * listed is left to grant. */
+		onGranted: (fixed: boolean) => void
 		onClose: () => void
 	} = $props()
 
@@ -58,7 +59,7 @@ and what the account it runs as can't open, each with its two fixes.
 			}
 		}
 		running = undefined
-		onGranted()
+		onGranted(done)
 	}
 
 	function grantLabel(rows: GapRow[]): string {
@@ -156,6 +157,8 @@ and what the account it runs as can't open, each with its two fixes.
 		{@const rows = check.grantee}
 		{@const what = rows.length === 1 ? 'thing it reads is' : 'things it reads are'}
 		{@const listed = rows.map((r) => r.path).join(', ')}
+		{@const values = rows.length === 1 ? 'its value' : 'their values'}
+		{@const readers = principal.startsWith('g/') ? 'Its members' : 'They'}
 		<div class="flex flex-col gap-4">
 			<div class="flex items-start gap-2">
 				<AlertCircle size={16} class="text-yellow-600 shrink-0 mt-0.5" />
@@ -181,9 +184,9 @@ and what the account it runs as can't open, each with its two fixes.
 					rows,
 					principal,
 					'Grant these',
-					`${principal} gets access to ${listed}. Its members can then read the values directly, outside the app.`,
+					`${principal} gets access to ${listed}. ${readers} can then read ${values} directly, outside the app.`,
 					'Read it in a runnable instead',
-					`Runnables run as the app's account, so the app works for ${principal} without them seeing the values.`,
+					`Runnables run as the app's account, so the app works for ${principal} without seeing ${values}.`,
 					fixHref
 				)}
 			{:else}
@@ -191,9 +194,9 @@ and what the account it runs as can't open, each with its two fixes.
 					rows,
 					principal,
 					'Grant these',
-					`${principal} gets access to ${listed}. Its members can then read the values directly, outside the ${noun}.`,
+					`${principal} gets access to ${listed}. ${readers} can then read ${values} directly, outside the ${noun}.`,
 					'Run it as an account instead',
-					`The ${noun} reads them with that account's access. ${principal} runs it without seeing the values.`,
+					`The ${noun} reads ${rows.length === 1 ? 'it' : 'them'} with that account's access. ${principal} runs it without seeing ${values}.`,
 					fixHref
 				)}
 			{/if}
@@ -213,10 +216,8 @@ and what the account it runs as can't open, each with its two fixes.
 							: `${principal} needs nothing more, but the account it runs as does.`}
 					</p>
 					<p class="text-xs text-secondary">
-						It runs as {account.principal}, who can't open {pluralize(
-							account.rows.length,
-							'thing'
-						)} it reads. Every run fails, whoever starts it.
+						It runs as {account.principal}, who can't open {pluralize(account.rows.length, 'thing')}
+						it reads. Every run fails, whoever starts it.
 					</p>
 				</div>
 			</div>

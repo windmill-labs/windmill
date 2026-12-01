@@ -78,6 +78,8 @@
 	/** What the last grant on a script, flow or app left missing, shown when anything is. */
 	let grantCheck: GrantCheck | undefined = $state()
 	let checkOpen = $state(false)
+	/** Every row the dialog lists has been granted since it opened. */
+	let checkFixed = $state(false)
 	let checkId = 0
 	// Responses are not ordered: a slow answer for the previous principal must not land on this one.
 	let requestId = 0
@@ -156,6 +158,7 @@
 		if (id !== checkId) return
 		if (hasGap(check)) {
 			grantCheck = check
+			checkFixed = false
 			grantOpen = false
 			checkOpen = true
 		} else {
@@ -310,6 +313,11 @@
 
 	function checkTitle(check: GrantCheck): string {
 		const { kind, path } = check.item
+		if (checkFixed && !check.noAccount) {
+			return check.grantee.length
+				? `${principal} can ${opensItem(kind) ? 'open' : 'run'} ${path}`
+				: `${path} works for everyone again`
+		}
 		if (check.grantee.length) {
 			return opensItem(kind)
 				? `${principal} can't use all of ${path} yet`
@@ -647,7 +655,10 @@
 			{principal}
 			href={withWorkspace}
 			grant={(row, to) => setGrant($operatingWorkspace!, row.kind, row.path, to, row.level)}
-			onGranted={reload}
+			onGranted={(fixed) => {
+				checkFixed = fixed
+				reload()
+			}}
 			onClose={() => (checkOpen = false)}
 		/>
 	{/if}
