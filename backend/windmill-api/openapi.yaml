@@ -42233,6 +42233,11 @@ components:
         runnables:
           type: integer
           description: With `runnables`, how many scripts and flows are offered.
+        edits:
+          type: array
+          description: With `run_and_edit`, the kinds the caller's role edits.
+          items:
+            type: string
       required: [id, name, access, limited]
 
     McpRoleSetting:

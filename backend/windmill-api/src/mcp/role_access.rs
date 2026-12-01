@@ -72,6 +72,8 @@ struct MemberAccess {
     limit: Option<McpLimit>,
     username: Option<String>,
     can_run: bool,
+    /// With `RunAndEdit`, what the role edits.
+    edits: Vec<&'static str>,
 }
 
 /// What a connection with `access` gets in each workspace, for `list_workspaces`. Community, where
@@ -94,7 +96,7 @@ pub(super) async fn workspace_accesses(
             let text = match m.access {
                 WorkspaceMcpAccess::BuildAndRun => "build and run".to_string(),
                 WorkspaceMcpAccess::RunAndEdit => {
-                    "read and run, and edit what your role allows".to_string()
+                    format!("read and run, edit {}", m.edits.join(", "))
                 }
                 WorkspaceMcpAccess::ReadAndRun => "read and run".to_string(),
                 WorkspaceMcpAccess::ReadOnly => "read only".to_string(),
@@ -152,6 +154,7 @@ async fn accesses(
         let mut session = access;
         let mut builds = true;
         let mut limit = None;
+        let mut edits = vec![];
         let member = members.iter().find(|m| m.workspace_id == id);
         if let Some(m) = member {
             // Roles that cannot be read refuse every call there, as `caller_mcp_limit` does.
@@ -175,6 +178,14 @@ async fn accesses(
                     session = SessionAccess::ReadOnly;
                 }
                 builds = caps.is_author();
+                // Folder rights, not the role, gate these two.
+                edits.extend(["resources", "variables"]);
+                if caps.manage_schedules {
+                    edits.push("schedules");
+                }
+                if caps.manage_triggers {
+                    edits.push("triggers");
+                }
             }
         }
         if locked.contains(&id) {
@@ -195,7 +206,7 @@ async fn accesses(
             (_, SessionAccess::Full) => WorkspaceMcpAccess::BuildAndRun,
         };
         let username = member.map(|m| m.username.clone());
-        out.insert(id, MemberAccess { access, limit, username, can_run });
+        out.insert(id, MemberAccess { access, limit, username, can_run, edits });
     }
     Ok(out)
 }
@@ -210,6 +221,9 @@ pub struct WorkspaceAccessEntry {
     /// With `runnables`, how many scripts and flows the caller would be offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     runnables: Option<usize>,
+    /// With `run_and_edit`, the kinds the caller's role edits.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +308,11 @@ pub async fn list_workspace_access(
             access: member.access,
             limited: member.limit.is_some(),
             runnables,
+            edits: if member.access == WorkspaceMcpAccess::RunAndEdit {
+                member.edits.clone()
+            } else {
+                vec![]
+            },
             id: w.id,
             name: w.name,
         });

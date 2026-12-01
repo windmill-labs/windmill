@@ -30,7 +30,9 @@ it('names the lower of the picked access and the workspace one', () => {
 	expect(accessLabel({ ...ws('a', 'runnables'), runnables: 12 }, 'full')).toBe(
 		'12 scripts and flows as tools'
 	)
-	expect(accessLabel(ws('a', 'run_and_edit'), 'full')).toContain('edit what your role allows')
+	expect(
+		accessLabel({ ...ws('a', 'run_and_edit'), edits: ['variables', 'schedules', 'triggers'] }, 'full')
+	).toBe('Read and run, edit variables, schedules and triggers')
 	expect(accessLabel(ws('a', 'run_and_edit'), 'read_run')).toBe('Read and run')
 	expect(accessLabel(ws('a', 'read_only'), 'read_run')).toBe('Read only')
 	expect(accessLabel(ws('a', 'read_only'), 'selected')).toBe('Not available')
