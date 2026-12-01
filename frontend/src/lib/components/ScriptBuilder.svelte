@@ -1364,6 +1364,13 @@
 
 	let selectedTab: 'metadata' | 'runtime' | 'permissions' | 'ui' | 'triggers' = $state(
 		(() => {
+			// The access view links here to change who the script runs as.
+			if (
+				untrack(() => searchParams).get('settings_tab') === 'permissions' &&
+				customUi?.settingsPanel?.disableRuntime !== true
+			) {
+				return 'permissions'
+			}
 			if (customUi?.settingsPanel?.disableMetadata !== true) {
 				// first option: either no custom UI or metadata is enabled
 				return 'metadata'

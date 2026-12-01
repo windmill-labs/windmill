@@ -30,11 +30,10 @@ changes the grant on the whole folder.
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { debounce } from '$lib/utils'
-	import { Folder, ScanSearch, User, Users } from 'lucide-svelte'
+	import { Folder, User, Users } from 'lucide-svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import { setOverlayHost } from '$lib/components/common/overlayHost.svelte'
 	import { setGrant, type GrantLevel, type GrantSource } from './access'
-	import type { RunnableKind } from './detectNeeds'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const operatingUser = useOperatingUser()
@@ -50,23 +49,14 @@ changes the grant on the whole folder.
 		principal,
 		access,
 		onChange,
-		onFindReads,
 		source
 	}: {
 		principal: string
 		access: PrincipalAccess
-		/** After each change to a grant, for the host to reload `access`. */
-		onChange: () => void
-		/** Offered on scripts, flows and apps: list what the item reads to grant it. */
-		onFindReads?: (kind: RunnableKind, path: string) => void
+		/** After each change to a grant, with what changed, for the host to reload `access`. */
+		onChange: (change: { kind: string; path: string; level: GrantLevel }) => void
 		source?: GrantSource
 	} = $props()
-
-	/** The kind detectNeeds reads it as: a full-code app is read like any app. */
-	function runnableKind(kind: string): RunnableKind | undefined {
-		if (kind === 'raw_app') return 'app'
-		return kind === 'flow' || kind === 'script' || kind === 'app' ? kind : undefined
-	}
 
 	const api: GrantSource = {
 		get ownSpace() {
@@ -382,7 +372,7 @@ changes the grant on the whole folder.
 			})
 		}
 		const preferred = PREFERRED.find((label) => changes.some((c) => c.label === label))
-		const actions: DrillLeafAction[] = changes.map((c) => ({
+		return changes.map((c) => ({
 			label: c.label,
 			hint: c.hint,
 			preferred: c.label === preferred,
@@ -390,16 +380,6 @@ changes the grant on the whole folder.
 			disabled: pending !== undefined,
 			run: () => change(leaf, c.label, c.to)
 		}))
-		const kind = runnableKind(row.kind)
-		if (kind && onFindReads) {
-			actions.push({
-				label: 'What it reads',
-				icon: ScanSearch,
-				hint: `Grant what ${row.path} reads when it runs.`,
-				run: () => onFindReads(kind, row.path)
-			})
-		}
-		return actions
 	}
 
 	/** A change to a whole folder, waiting for the dialog. */
@@ -487,7 +467,7 @@ changes the grant on the whole folder.
 				const folder = folders?.find((f) => f.name === row.path)
 				if (folder) folder.grant = row.grant
 			}
-			onChange()
+			onChange({ kind: row.kind, path: row.path, level })
 			showDone(leaf.key, DONE[label] ?? 'Done')
 		} catch (e) {
 			sendUserToast(`Could not ${label.toLowerCase()} on ${pathOf(row)}: ${e?.body ?? e}`, true)
