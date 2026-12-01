@@ -58,6 +58,7 @@
 	import Toggle from './Toggle.svelte'
 	import S3ObjectHeader from './common/fileDownload/S3ObjectHeader.svelte'
 	import S3TextPreview from './common/fileDownload/S3TextPreview.svelte'
+	import AuthedFileUrl from './common/fileDownload/AuthedFileUrl.svelte'
 
 	import S3ObjectTable from './common/fileDownload/S3ObjectTable.svelte'
 	import { S3TableView } from './common/fileDownload/s3TableView.svelte'
@@ -1115,23 +1116,31 @@
 	{#if kind === 'table'}
 		<S3ObjectTable {s3object} {workspaceId} {appPath} view={s3TableView(s3object)} />
 	{:else if kind === 'image'}
-		<div class="h-full p-3">
-			<ExpandableImage
-				alt="Preview of {s3object?.s3}"
-				title={s3object?.s3}
-				class="w-auto h-full"
-				src={s3DisplayUrl(s3object)}
-				onOpen={openS3Image(s3object)}
-			/>
-		</div>
+		<AuthedFileUrl url={s3DisplayUrl(s3object)}>
+			{#snippet children(src)}
+				<div class="h-full p-3">
+					<ExpandableImage
+						alt="Preview of {s3object?.s3}"
+						title={s3object?.s3}
+						class="w-auto h-full"
+						{src}
+						onOpen={openS3Image(s3object)}
+					/>
+				</div>
+			{/snippet}
+		</AuthedFileUrl>
 	{:else if kind === 'pdf'}
-		<div class="h-96 overflow-hidden" data-interactive>
-			{#await import('$lib/components/display/PdfViewer.svelte')}
-				<Loader2 class="animate-spin" />
-			{:then Module}
-				<Module.default allowFullscreen source={s3DisplayUrl(s3object)} />
-			{/await}
-		</div>
+		<AuthedFileUrl url={s3DisplayUrl(s3object)}>
+			{#snippet children(src)}
+				<div class="h-96 overflow-hidden" data-interactive>
+					{#await import('$lib/components/display/PdfViewer.svelte')}
+						<Loader2 class="animate-spin" />
+					{:then Module}
+						<Module.default allowFullscreen source={src} />
+					{/await}
+				</div>
+			{/snippet}
+		</AuthedFileUrl>
 	{:else if kind === 'text' || kind === 'markdown'}
 		<S3TextPreview
 			{s3object}

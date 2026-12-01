@@ -19,7 +19,12 @@ export function shouldDownloadViaClient(): boolean {
 
 export async function fetchViaClient(apiPath: string): Promise<Response> {
 	const headers = await getHeaders(OpenAPI, { method: 'GET', url: apiPath })
-	return fetch(`${OpenAPI.BASE}${apiPath}`, { headers, credentials: OpenAPI.CREDENTIALS })
+	// Credentials only when configured, as the generated client sends them: an app in its
+	// sandboxed iframe has an opaque origin, and the browser refuses its credentialed requests.
+	return fetch(`${OpenAPI.BASE}${apiPath}`, {
+		headers,
+		credentials: OpenAPI.WITH_CREDENTIALS ? OpenAPI.CREDENTIALS : undefined
+	})
 }
 
 export async function downloadViaClient(apiPath: string, filename: string): Promise<void> {
