@@ -5,12 +5,51 @@
 use sqlx::{Pool, Postgres};
 use windmill_test_utils::*;
 
-const ROUTES: [(&str, &str); 5] = [
-    ("flows", "flows/exists"),
-    ("scripts", "scripts/exists/p"),
-    ("apps", "apps/exists"),
-    ("resources", "resources/exists"),
-    ("variables", "variables/exists"),
+/// (scope domain, route, in-scope path, out-of-scope path, scope the latter requires)
+const ROUTES: [(&str, &str, &str, &str, &str); 7] = [
+    (
+        "flows",
+        "flows/exists",
+        "f/allowed/v",
+        "f/other/v",
+        "f/other/v",
+    ),
+    (
+        "scripts",
+        "scripts/exists/p",
+        "f/allowed/v",
+        "f/other/v",
+        "f/other/v",
+    ),
+    (
+        "apps",
+        "apps/exists",
+        "f/allowed/v",
+        "f/other/v",
+        "f/other/v",
+    ),
+    (
+        "resources",
+        "resources/exists",
+        "f/allowed/v",
+        "f/other/v",
+        "f/other/v",
+    ),
+    (
+        "variables",
+        "variables/exists",
+        "f/allowed/v",
+        "f/other/v",
+        "f/other/v",
+    ),
+    (
+        "schedules",
+        "schedules/exists",
+        "f/allowed/v",
+        "f/other/v",
+        "f/other/v",
+    ),
+    ("folders", "folders/exists", "allowed", "other", "f/other"),
 ];
 
 async fn exists(port: u16, route: &str, path: &str) -> anyhow::Result<(u16, String)> {
@@ -39,7 +78,7 @@ async fn test_exists_endpoints_enforce_path_scope(db: Pool<Postgres>) -> anyhow:
     }
     let scopes: Vec<String> = ROUTES
         .iter()
-        .map(|(domain, _)| format!("{domain}:read:f/allowed/*"))
+        .map(|(domain, ..)| format!("{domain}:read:f/allowed/*"))
         .collect();
     sqlx::query(
         "INSERT INTO token (token_hash, token_prefix, token, email, label, scopes)
@@ -53,8 +92,8 @@ async fn test_exists_endpoints_enforce_path_scope(db: Pool<Postgres>) -> anyhow:
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
 
-    for (domain, route) in ROUTES {
-        let (status, body) = exists(port, route, "f/allowed/v").await?;
+    for (domain, route, inside, outside, required) in ROUTES {
+        let (status, body) = exists(port, route, inside).await?;
         assert_eq!(status, 200, "{route} in scope: {body}");
         let expected = if domain == "variables" {
             "true"
@@ -63,10 +102,10 @@ async fn test_exists_endpoints_enforce_path_scope(db: Pool<Postgres>) -> anyhow:
         };
         assert_eq!(body, expected, "{route} in scope");
 
-        let (status, body) = exists(port, route, "f/other/v").await?;
+        let (status, body) = exists(port, route, outside).await?;
         assert_eq!(status, 403, "{route} out of scope: {body}");
         assert!(
-            body.contains(&format!("Required scope: {domain}:read:f/other/v")),
+            body.contains(&format!("Required scope: {domain}:read:{required}")),
             "{route} out of scope: {body}"
         );
     }
