@@ -37,6 +37,20 @@ use crate::{
     POWERSHELL_REPO_URL, TZ_ENV,
 };
 
+/// Content of a `'...'` PowerShell literal. PowerShell's tokenizer treats the typographic
+/// quotes U+2018..U+201B as delimiters too, so all five are doubled, as
+/// `CodeGeneration.EscapeSingleQuotedStringContent` does.
+fn escape_pwsh_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn val_to_pwsh_param(v: serde_json::Value) -> String {
     match v {
         serde_json::Value::Array(x) => format!(
@@ -48,13 +62,13 @@ fn val_to_pwsh_param(v: serde_json::Value) -> String {
         ),
         serde_json::Value::Object(x) => {
             let str = serde_json::to_string(&x).unwrap_or_else(|_| "{}".to_string());
-            let escaped = str.replace("'", "''");
+            let escaped = escape_pwsh_single_quoted(&str);
             format!("(ConvertFrom-Json '{escaped}')")
         }
         serde_json::Value::Null => "$null".to_string(),
         serde_json::Value::Bool(x) => format!("${x}"),
         serde_json::Value::String(x) => {
-            let escaped = x.replace("'", "''");
+            let escaped = escape_pwsh_single_quoted(&x);
             format!("'{escaped}'")
         }
         serde_json::Value::Number(x) => x.to_string(),
@@ -533,12 +547,9 @@ pub async fn handle_powershell_job(
         let modules_list = modules_to_install
             .iter()
             .map(|module_req| {
-                // Defense-in-depth: escape single quotes so a name/version can never
-                // break out of the PowerShell string literal, even if validation is
-                // bypassed. Mirrors val_to_pwsh_param.
-                let name = module_req.name.replace("'", "''");
+                let name = escape_pwsh_single_quoted(&module_req.name);
                 if let Some(version) = &module_req.version {
-                    let version = version.replace("'", "''");
+                    let version = escape_pwsh_single_quoted(version);
                     format!("@{{ Name = '{}'; Version = '{}' }}", name, version)
                 } else {
                     format!("@{{ Name = '{}'; Version = $null }}", name)
@@ -552,17 +563,14 @@ pub async fn handle_powershell_job(
             .replace("{job_id}", &job.id.to_string())
             .replace("{has_private_repo}", &format!("${has_private_repo}"))
             .replace("{has_credentials}", &format!("${has_credentials}"))
-            // Escape single quotes: these are interpolated into single-quoted
-            // PowerShell literals ($privateRepoUrl/$privateRepoPat) in the install
-            // script, so an unescaped quote in the configured repo URL/PAT would
-            // break out of the literal (same sink as the module names above).
+            // Interpolated into single-quoted literals ($privateRepoUrl/$privateRepoPat).
             .replace(
                 "{private_repo_url}",
-                &powershell_repo_url.unwrap_or_default().replace("'", "''"),
+                &escape_pwsh_single_quoted(&powershell_repo_url.unwrap_or_default()),
             )
             .replace(
                 "{private_repo_pat}",
-                &powershell_repo_pat.unwrap_or_default().replace("'", "''"),
+                &escape_pwsh_single_quoted(&powershell_repo_pat.unwrap_or_default()),
             )
             .replace("{modules}", &modules_list);
         let mut cmd = Command::new(POWERSHELL_PATH.as_str());
@@ -862,6 +870,20 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_val_to_pwsh_param_doubles_every_single_quote_kind() {
+        for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            assert_eq!(
+                val_to_pwsh_param(json!(format!("a{q}b"))),
+                format!("'a{q}{q}b'")
+            );
+            assert_eq!(
+                val_to_pwsh_param(json!({ "k": format!("a{q}b") })),
+                format!("(ConvertFrom-Json '{{\"k\":\"a{q}{q}b\"}}')")
+            );
+        }
+    }
 
     // --- RE_POWERSHELL_IMPORTS regex tests ---
 
