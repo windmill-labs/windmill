@@ -30,12 +30,14 @@ struct JobMasks {
     compiled: Option<Arc<CompiledMasks>>,
 }
 
-/// Aho-Corasick automaton for O(m) multi-pattern matching in a single pass,
-/// regardless of the number of secrets registered, with the replacement
-/// strings indexed to match the automaton's pattern order.
-struct CompiledMasks {
-    ac: aho_corasick::AhoCorasick,
-    replacements: Vec<String>,
+enum CompiledMasks {
+    /// Common case (1 registered secret, usually just the job's own token):
+    /// SIMD single-pattern search without allocating an Aho-Corasick automaton.
+    Single { finder: memchr::memmem::Finder<'static>, replacement: String },
+    /// Aho-Corasick automaton for O(m) multi-pattern matching in a single pass,
+    /// regardless of the number of secrets registered, with the replacement
+    /// strings indexed to match the automaton's pattern order.
+    Multi { ac: aho_corasick::AhoCorasick, replacements: Vec<String> },
 }
 
 lazy_static::lazy_static! {
@@ -65,15 +67,32 @@ impl MaskSnapshot {
             return Cow::Borrowed(text);
         }
 
-        // Single-pass check + replace using the pre-built automaton
-        if !self.compiled.ac.is_match(text) {
-            return Cow::Borrowed(text);
-        }
-
-        let mut result = self
-            .compiled
-            .ac
-            .replace_all(text, &self.compiled.replacements);
+        let mut result = match &*self.compiled {
+            CompiledMasks::Single { finder, replacement } => {
+                let Some(first) = finder.find(text.as_bytes()) else {
+                    return Cow::Borrowed(text);
+                };
+                let needle_len = finder.needle().len();
+                let mut out = String::with_capacity(text.len());
+                out.push_str(&text[..first]);
+                out.push_str(replacement);
+                let mut last = first + needle_len;
+                for rel in finder.find_iter(&text.as_bytes()[last..]) {
+                    let pos = last + rel;
+                    out.push_str(&text[last..pos]);
+                    out.push_str(replacement);
+                    last = pos + needle_len;
+                }
+                out.push_str(&text[last..]);
+                out
+            }
+            CompiledMasks::Multi { ac, replacements } => {
+                if !ac.is_match(text) {
+                    return Cow::Borrowed(text);
+                }
+                ac.replace_all(text, replacements)
+            }
+        };
 
         // Append the notice only once per snapshot (i.e. per batch), as its own line.
         // Callers pass either a bare line (`handle_child`) or a chunk that already ends
@@ -163,37 +182,44 @@ pub fn snapshot(job_id: &Uuid) -> Option<MaskSnapshot> {
     Some(MaskSnapshot { compiled: compiled.clone(), notice_shown: std::cell::Cell::new(false) })
 }
 
+fn format_replacement(s: &str) -> String {
+    let char_count = s.chars().count();
+    if char_count > 20 {
+        let prefix: String = s.chars().take(3).collect();
+        let suffix: String = s.chars().skip(char_count - 3).collect();
+        format!("{}*****{}", prefix, suffix)
+    } else {
+        let first: String = s.chars().take(1).collect();
+        let last: String = s.chars().skip(char_count - 1).collect();
+        format!("{}*****{}", first, last)
+    }
+}
+
 fn compile(secrets: &HashSet<String>) -> CompiledMasks {
+    if secrets.len() == 1 {
+        let secret = secrets.iter().next().unwrap();
+        return CompiledMasks::Single {
+            finder: memchr::memmem::Finder::new(secret.as_bytes()).into_owned(),
+            replacement: format_replacement(secret),
+        };
+    }
+
     // Sort longest-first so longer secrets are matched before shorter substrings
     let mut sorted: Vec<&String> = secrets.iter().collect();
     sorted.sort_by(|a, b| b.len().cmp(&a.len()));
 
-    let replacements: Vec<String> = sorted
-        .iter()
-        .map(|s| {
-            let char_count = s.chars().count();
-            if char_count > 20 {
-                let prefix: String = s.chars().take(3).collect();
-                let suffix: String = s.chars().skip(char_count - 3).collect();
-                format!("{}*****{}", prefix, suffix)
-            } else {
-                let first: String = s.chars().take(1).collect();
-                let last: String = s.chars().skip(char_count - 1).collect();
-                format!("{}*****{}", first, last)
-            }
-        })
-        .collect();
+    let replacements: Vec<String> = sorted.iter().map(|s| format_replacement(s)).collect();
 
-    // Built once per job (its token is always a secret) and searched over little log text, so
-    // the default DFA's build cost dominates; a contiguous NFA searches as fast here since
-    // the literal prefilter does the scanning.
+    // Built once per job and searched over little log text, so the default DFA's build cost
+    // dominates; a contiguous NFA searches as fast here since the literal prefilter does
+    // the scanning.
     let ac = aho_corasick::AhoCorasickBuilder::new()
         .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
         .match_kind(aho_corasick::MatchKind::LeftmostLongest)
         .build(sorted.iter().map(|s| s.as_str()))
         .expect("failed to build aho-corasick automaton");
 
-    CompiledMasks { ac, replacements }
+    CompiledMasks::Multi { ac, replacements }
 }
 
 /// Register a job as currently running. Call this before `handle_queued_job`.
@@ -435,6 +461,23 @@ mod tests {
             .mask("password-and-more 🔑éàü-secret-value-ñ€😀");
         assert_eq!(masked, format!("p*****e 🔑éà*****ñ€😀\n{MASKED_NOTICE}"));
 
+        unregister_running_job(job_id);
+    }
+
+    /// The single-secret fast path slices `text` using byte offsets from `memmem`, so pin
+    /// repeated, self-overlapping, and multi-byte UTF-8 matches against leftmost-longest behavior.
+    #[test]
+    fn single_secret_masks_repeated_overlapping_and_utf8_matches() {
+        let job_id = Uuid::new_v4();
+        register_running_job(job_id);
+        register_secret_for_job(job_id, "aaaaaaaa");
+
+        let snap = snapshot(&job_id).expect("secret registered");
+        let masked = snap.mask("héllo aaaaaaaaaaaa and aaaaaaaa wörld");
+        assert_eq!(
+            masked,
+            format!("héllo a*****aaaaa and a*****a wörld\n{MASKED_NOTICE}")
+        );
         unregister_running_job(job_id);
     }
 }
