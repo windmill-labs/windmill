@@ -206,7 +206,8 @@ fn image_reader(
 }
 
 /// A JPEG copy of an image, at most `fit.copy_side` on its longest side and its quality
-/// lowered until it is within `fit.max_bytes`.
+/// lowered until it is within `fit.max_bytes`, then smaller: noise or a dense photo can stay
+/// past it even at quality 30.
 #[cfg(feature = "mcp")]
 fn image_copy(
     bytes: &[u8],
@@ -232,12 +233,8 @@ fn image_copy(
         _ => decoder.orientation().ok(),
     }
     .unwrap_or(Orientation::NoTransforms);
-    let mut pixels = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
-    if width.max(height) > fit.copy_side {
-        pixels = pixels.thumbnail(fit.copy_side, fit.copy_side);
-    }
-    // The copy keeps no EXIF data, so a photo taken sideways is turned as viewers show it.
-    pixels.apply_orientation(orientation);
+    let source = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
+    let longest = width.max(height);
     if matches!(
         orientation,
         Orientation::Rotate90
@@ -247,19 +244,29 @@ fn image_copy(
     ) {
         (width, height) = (height, width);
     }
-    let pixels = over_white(pixels);
-    for quality in [85, 70, 50, 30] {
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, quality)
-            .encode_image(&pixels)
-            .map_err(|error| unreadable(format!("its copy cannot be encoded: {error}")))?;
-        if jpeg.len() <= fit.max_bytes {
-            let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-            let (copy_width, copy_height) = pixels.dimensions();
-            let copy =
-                format!("a {copy_width}x{copy_height} JPEG copy of the {width}x{height} px file");
-            let image = ToolImage { data, mime_type: "image/jpeg" };
-            return Ok(Attachment { image, copy: Some(copy) });
+    let first = longest.min(fit.copy_side);
+    for side in [first, first * 3 / 4, first / 2] {
+        let mut pixels = match longest > side {
+            true => source.thumbnail(side, side),
+            false => source.clone(),
+        };
+        // The copy keeps no EXIF data, so a photo taken sideways is turned as viewers show it.
+        pixels.apply_orientation(orientation);
+        let pixels = over_white(pixels);
+        for quality in [85, 70, 50, 30] {
+            let mut jpeg = Vec::new();
+            JpegEncoder::new_with_quality(&mut jpeg, quality)
+                .encode_image(&pixels)
+                .map_err(|error| unreadable(format!("its copy cannot be encoded: {error}")))?;
+            if jpeg.len() <= fit.max_bytes {
+                let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                let (copy_width, copy_height) = pixels.dimensions();
+                let copy = format!(
+                    "a {copy_width}x{copy_height} JPEG copy of the {width}x{height} px file"
+                );
+                let image = ToolImage { data, mime_type: "image/jpeg" };
+                return Ok(Attachment { image, copy: Some(copy) });
+            }
         }
     }
     let why = format!(
@@ -367,6 +374,28 @@ mod tests {
         let gif = b"GIF89a\x10\x27\x10\x27\0\0\0,\0\0\0\0\x10\x27\x10\x27\0\x02\x02\x44\x01\0;";
         let refused = image_from_bytes(gif.to_vec(), None, MODEL_FIT).await;
         assert!(matches!(refused, Err(Unattached { key: "too_large", .. })));
+    }
+
+    #[test]
+    fn a_copy_still_too_large_at_the_lowest_quality_is_made_smaller() {
+        use image::codecs::jpeg::JpegEncoder;
+        // Noise keeps a JPEG large at any quality.
+        let noise = image::RgbImage::from_fn(400, 400, |x, y| {
+            let v = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503))
+                .wrapping_mul(2_246_822_519);
+            image::Rgb([(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8])
+        });
+        let mut png = Vec::new();
+        noise
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut full_size = Vec::new();
+        JpegEncoder::new_with_quality(&mut full_size, 30)
+            .encode_image(&noise)
+            .unwrap();
+        let fit = Fit { max_bytes: full_size.len() / 2, copy_side: 400 };
+        let copy = decoded(&image_copy(&png, image::ImageFormat::Png, fit).unwrap());
+        assert!(copy.width() < 400, "{}", copy.width());
     }
 
     #[test]

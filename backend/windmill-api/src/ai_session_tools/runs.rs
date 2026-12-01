@@ -2406,6 +2406,14 @@ async fn read_run(ctx: &Ctx<'_>, args: &Value, card: bool) -> ToolResult {
             if let Some(image) = read_card_image(ctx, result, slot.flatten()).await {
                 details.insert("image".into(), image);
             }
+            let files = result_files(result);
+            if files.iter().any(ResultFile::downloadable) {
+                details.insert("download".into(), true.into());
+            }
+            if result.is_array() && !files.is_empty() {
+                details.insert("files".into(), card_files(ctx, &files).await.into());
+                details.insert("files_total".into(), files.len().into());
+            }
         }
         match whole {
             Some(whole) => {
@@ -2494,6 +2502,174 @@ async fn read_card_image(ctx: &Ctx<'_>, result: &Value, slot: Option<ReadSlot>) 
     let image = read.ok()?.image;
     let kind = image.mime_type.strip_prefix("image/")?;
     Some(json!({ "type": kind, "data": image.data }))
+}
+
+/// A file a run's result is, which the card's Download button hands the user.
+#[derive(Debug, PartialEq)]
+enum ResultFile<'a> {
+    /// `disabled` by the file's `disable_download`, which hides the run page's download too.
+    S3 { key: &'a str, storage: Option<&'a str>, disabled: bool },
+    /// An image, PDF or other file as base64, or an SVG's markup, under the kind its key
+    /// names, and the name a `file` gives itself.
+    Inline { kind: &'a str, data: &'a str, name: Option<&'a str> },
+}
+
+impl ResultFile<'_> {
+    /// Object storage is read through Enterprise Edition's routes only.
+    fn downloadable(&self) -> bool {
+        match self {
+            ResultFile::S3 { disabled, .. } => {
+                !disabled && cfg!(all(feature = "private", feature = "parquet"))
+            }
+            ResultFile::Inline { .. } => true,
+        }
+    }
+}
+
+/// The files a result is, in the shapes the run page offers to download: a file in object
+/// storage or a list of them, whatever their extension, or a PNG, JPEG, GIF, PDF, SVG or
+/// named file inline.
+fn result_files(result: &Value) -> Vec<ResultFile<'_>> {
+    if let Some(items) = result.as_array() {
+        let files = items.iter().map(s3_object).collect::<Option<Vec<_>>>();
+        return files.filter(|_| items.len() <= 100).unwrap_or_default();
+    }
+    s3_object(result)
+        .or_else(|| inline_file(result))
+        .into_iter()
+        .collect()
+}
+
+fn s3_object(file: &Value) -> Option<ResultFile<'_>> {
+    let (key, storage) = s3_file(file).filter(|_| file.is_object())?;
+    let disabled = file.get("disable_download").and_then(Value::as_bool) == Some(true);
+    Some(ResultFile::S3 { key, storage, disabled })
+}
+
+fn inline_file(result: &Value) -> Option<ResultFile<'_>> {
+    let named = result.get("filename").and_then(Value::as_str);
+    let (kind, data, name) = match (result.get("file").and_then(Value::as_str), named) {
+        (Some(data), Some(name)) => ("file", data, Some(name)),
+        _ => {
+            let (kind, data) = single_file(result)?;
+            let name = result.pointer("/file/filename").and_then(Value::as_str);
+            (kind, data, name)
+        }
+    };
+    let inline = match kind {
+        "png" | "jpeg" | "gif" | "pdf" | "file" => is_base64(data),
+        "svg" => true,
+        _ => false,
+    };
+    inline.then_some(ResultFile::Inline { kind, data, name })
+}
+
+fn file_name(key: &str) -> &str {
+    key.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(key)
+}
+
+/// The files of a list the card tiles, each image drawn from a copy of at most 640 px on a
+/// side and 180 KB, so that together they stay within one image's `CARD_IMAGE_CHARS`.
+const CARD_FILES: usize = 4;
+const THUMB_FIT: Fit = Fit { max_bytes: 180_000, copy_side: 640 };
+
+/// The first files of a list result as the card tiles them: each named, and an image drawn
+/// from a small copy. Read one at a time, as `get_run` reads a list.
+async fn card_files(ctx: &Ctx<'_>, files: &[ResultFile<'_>]) -> Vec<Value> {
+    let mut tiles = Vec::new();
+    for file in files.iter().take(CARD_FILES) {
+        let ResultFile::S3 { key, storage, .. } = *file else {
+            continue;
+        };
+        let mut tile = json!({ "name": file_name(key), "download": file.downloadable() });
+        if has_image_extension(key) {
+            if let Ok(read) = read_s3_image(ctx, key, storage, THUMB_FIT).await {
+                if let Some(kind) = read.image.mime_type.strip_prefix("image/") {
+                    tile["image"] = json!({ "type": kind, "data": read.image.data });
+                }
+            }
+        }
+        tiles.push(tile);
+    }
+    tiles
+}
+
+/// One file of a finished run's result, for the card's Download button: `index` picks one of
+/// a list. A file in object storage is read as the caller through the route the run page
+/// downloads it with, so the same storage permission rules apply. The whole result is read,
+/// past the job read's cut, holding a read slot.
+pub(super) async fn load_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    use base64::Engine;
+    let id = str_arg(args, "id")?;
+    let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let _slot = read_slot().await.map_err(|busy| busy.why)?;
+    let route = ctx.ws(&format!("jobs/completed/get_result/{}", enc(id)));
+    let result: Value = match ctx.get_bytes(&route, MAX_SOURCE_CHARS + 1024).await? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| format!("Run {id}'s result cannot be read."))?,
+        None => return Err(format!("Run {id}'s result is {}.", too_large().why)),
+    };
+    let files = result_files(&result);
+    let file = files
+        .get(index)
+        .filter(|file| file.downloadable())
+        .ok_or_else(|| format!("File {index} of run {id}'s result cannot be downloaded."))?;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (name, mime_type, data) = match *file {
+        ResultFile::S3 { key, storage, .. } => {
+            let storage = storage
+                .map(|s| format!("&storage={}", enc(s)))
+                .unwrap_or_default();
+            let route = ctx.ws(&format!(
+                "job_helpers/download_s3_file?file_key={}{storage}",
+                enc(key)
+            ));
+            let bytes = ctx
+                .get_bytes(&route, MAX_SOURCE_BYTES)
+                .await?
+                .ok_or_else(|| format!("{key} is {}.", too_large().why))?;
+            let mime_type = mime_guess::from_path(key).first_or_octet_stream();
+            (
+                file_name(key).to_string(),
+                mime_type.to_string(),
+                encode(&bytes),
+            )
+        }
+        ResultFile::Inline { kind, data, name } => {
+            let (extension, mime_type) = match kind {
+                "png" => ("png", "image/png"),
+                "jpeg" => ("jpg", "image/jpeg"),
+                "gif" => ("gif", "image/gif"),
+                "svg" => ("svg", "image/svg+xml"),
+                "pdf" => ("pdf", "application/pdf"),
+                _ => ("bin", "application/octet-stream"),
+            };
+            let (name, mime_type) = match name {
+                Some(name) => {
+                    let mime_type = mime_guess::from_path(name).first_or_octet_stream();
+                    (file_name(name).to_string(), mime_type.to_string())
+                }
+                None => {
+                    let stem = id.get(..8).unwrap_or(id);
+                    (format!("{stem}.{extension}"), mime_type.to_string())
+                }
+            };
+            let data = match kind {
+                "svg" => encode(data.as_bytes()),
+                _ => data.chars().filter(|c| !matches!(c, '\n' | '\r')).collect(),
+            };
+            (name, mime_type, data)
+        }
+    };
+    let text = format!("{name} ({mime_type}), {} base64 characters.", data.len());
+    ctx.set_view(
+        "windmill/file",
+        json!({ "name": name, "mime_type": mime_type, "data": data }),
+    );
+    Ok(text)
 }
 
 /// A swapped result read again by its one field `kind`, `length` being the result's text in
@@ -2595,11 +2771,12 @@ fn s3_file(value: &Value) -> Option<(&str, Option<&str>)> {
 
 fn s3_image(value: &Value) -> Option<ImageRef<'_>> {
     let (key, storage) = s3_file(value)?;
+    has_image_extension(key).then_some(ImageRef::S3 { key, storage })
+}
+
+fn has_image_extension(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    IMAGE_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-        .then_some(ImageRef::S3 { key, storage })
+    IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// A one-key result's value as text, bare or as a file's `content`: how a script returns
@@ -4025,6 +4202,47 @@ mod tests {
             json!({ "s3": "report.pdf" }),
         ] {
             assert!(image_refs(&not_an_image).is_empty(), "{not_an_image}");
+        }
+    }
+
+    #[test]
+    fn a_result_is_downloadable_in_the_shapes_the_run_page_offers() {
+        let s3 = |key, storage| ResultFile::S3 { key, storage, disabled: false };
+        let inline = |kind, data, name| ResultFile::Inline { kind, data, name };
+        assert_eq!(
+            result_files(&json!({ "s3": "out/report.pdf" })),
+            vec![s3("out/report.pdf", None)]
+        );
+        assert_eq!(
+            result_files(&json!([{ "s3": "a.csv" }, { "s3": "b.png", "storage": "x" }])),
+            vec![s3("a.csv", None), s3("b.png", Some("x"))]
+        );
+        let hidden = json!({ "s3": "a.csv", "disable_download": true });
+        assert!(!result_files(&hidden)[0].downloadable());
+        assert_eq!(
+            result_files(&json!({ "file": "aGk=", "filename": "notes.txt" })),
+            vec![inline("file", "aGk=", Some("notes.txt"))]
+        );
+        assert_eq!(
+            result_files(&json!({ "file": { "content": "aGk=", "filename": "a.txt" } })),
+            vec![inline("file", "aGk=", Some("a.txt"))]
+        );
+        assert_eq!(
+            result_files(&json!({ "pdf": "JVBERi0=" })),
+            vec![inline("pdf", "JVBERi0=", None)]
+        );
+        assert_eq!(
+            result_files(&json!({ "svg": "<svg/>" })),
+            vec![inline("svg", "<svg/>", None)]
+        );
+        for no_file in [
+            json!("s3://bucket/a.csv"),
+            json!([{ "s3": "a.csv" }, 1]),
+            json!({ "html": "<p/>" }),
+            json!({ "png": "not base64!" }),
+            json!({ "rows": 1 }),
+        ] {
+            assert!(result_files(&no_file).is_empty(), "{no_file}");
         }
     }
 
