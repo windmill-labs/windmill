@@ -1030,7 +1030,8 @@ async fn get_raw_app_data(
 
 /// HTML wrapper that hosts a raw-app bundle inside a sandboxed, opaque-origin
 /// iframe. Served by [`get_raw_app_data`] for the `.html` "file type". It loads
-/// the bundle `.js`/`.css` as same-path subresources, shims web storage (which
+/// the bundle `.js`/`.css` as same-path subresources (from the embedder when those
+/// requests are refused), shims web storage (which
 /// an opaque origin disallows), and waits for the embedder's handshake before
 /// evaluating the bundle, so `window.ctx` — and `window.process.env` when the
 /// viewer approved SDK scopes — is set synchronously when it runs. That token is
@@ -1040,7 +1041,7 @@ fn raw_app_wrapper_html(secret: &str) -> String {
 <html>
 <head>
 <meta charset="UTF-8" />
-<link rel="stylesheet" href="./__SECRET__.css" />
+<link id="__wm_css" rel="stylesheet" href="./__SECRET__.css" onerror="this.wmFailed = true" />
 <script>
 (function () {
   // Storage shim: an opaque-origin (sandboxed) document has no localStorage and
@@ -1107,10 +1108,48 @@ fn raw_app_wrapper_html(secret: &str) -> String {
   // synchronously when the bundle runs. The bundle <script> is injected only
   // after this, never inline, so it always observes a ready context.
   var loaded = false;
+  var hs;
+  try { hs = new URLSearchParams(window.location.search).get('wm_hs') || undefined; } catch (_) {}
+
+  // Requests from an opaque origin are cross-site, so a cookie-authenticated proxy
+  // can refuse the .js/.css below. The embedder's own requests carry the cookie, so
+  // it is asked for what failed. Never the first choice: a bundle run from a blob:
+  // URL cannot resolve URLs against document.currentScript.src.
+  function askEmbedder(ext) {
+    return new Promise(function (resolve) {
+      var ch = new MessageChannel();
+      ch.port1.onmessage = function (e) { resolve(e.data); };
+      window.parent.postMessage({ type: 'windmill:asset', ext: ext, nonce: hs }, '*', [ch.port2]);
+    });
+  }
+  var cssReady = Promise.resolve();
+  function recoverCss() {
+    cssReady = askEmbedder('css').then(function (css) {
+      if (typeof css !== 'string') return;
+      var st = document.createElement('style');
+      st.textContent = css;
+      link.replaceWith(st);
+    });
+  }
+  function recoverBundle(failed) {
+    Promise.all([askEmbedder('js'), cssReady]).then(function (r) {
+      if (typeof r[0] !== 'string') return;
+      var url = URL.createObjectURL(new Blob([r[0]], { type: 'text/javascript' }));
+      var s = document.createElement('script');
+      s.src = url;
+      s.onload = function () { URL.revokeObjectURL(url); };
+      failed.replaceWith(s);
+    });
+  }
+  var link = document.getElementById('__wm_css');
+  // The stylesheet can fail before this script runs.
+  if (link.wmFailed) recoverCss(); else link.onerror = recoverCss;
+
   function loadBundle() {
     if (loaded) return; loaded = true;
     var s = document.createElement('script');
     s.src = './__SECRET__.js';
+    s.onerror = function () { recoverBundle(s); };
     document.body.appendChild(s);
   }
   function applyCtx(d) {
@@ -1136,7 +1175,6 @@ fn raw_app_wrapper_html(secret: &str) -> String {
   // read it), and our own port says the answer reaches only this document
   // (replacing the document discards the port).
   try {
-    var hs = new URLSearchParams(window.location.search).get('wm_hs') || undefined;
     var ch = new MessageChannel();
     ch.port1.onmessage = function (e) { applyCtx(e.data); };
     window.parent.postMessage({ type: 'windmill:ready', nonce: hs }, '*', [ch.port2]);
