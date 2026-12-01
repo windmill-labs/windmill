@@ -97,22 +97,6 @@
 			: [])
 	])
 
-	/** Rows in the whole file, kept while a search narrows them so the table keeps its height. */
-	let height = $derived(
-		view.totalRows === undefined
-			? 240
-			: Math.min(
-					600,
-					Math.max(
-						180,
-						(width && width < TOOLBAR_WRAP_WIDTH ? 2 : 1) * TOOLBAR_HEIGHT +
-							HEADER_HEIGHT +
-							view.totalRows * ROW_HEIGHT +
-							SCROLLBAR
-					)
-				)
-	)
-
 	function recordingTotal(ops: IDbTableOps, source: Promise<unknown>): IDbTableOps {
 		return {
 			...ops,
@@ -147,11 +131,34 @@
 				DBTable: m.default
 			}))
 		})
+		pending.catch(() => {
+			if (table === pending) failed = pending
+		})
 		return pending
 	})
+
+	/** The table load that failed: its message takes only the room it needs. */
+	let failed: Promise<unknown> | undefined = $state(undefined)
+	/** Fits the whole file's rows, kept while a search narrows them, so the table keeps its height. */
+	let height = $derived(
+		failed !== undefined && failed === table
+			? undefined
+			: view.totalRows === undefined
+				? 240
+				: Math.min(
+						600,
+						Math.max(
+							180,
+							(width && width < TOOLBAR_WRAP_WIDTH ? 2 : 1) * TOOLBAR_HEIGHT +
+								HEADER_HEIGHT +
+								view.totalRows * ROW_HEIGHT +
+								SCROLLBAR
+						)
+					)
+	)
 </script>
 
-{#snippet csvControls()}
+{#snippet csvControls(divider = true)}
 	<span class="contents" {@attach takesFocusBack('separator')}>
 		<DropdownV2
 			items={separatorItems}
@@ -182,7 +189,9 @@
 			}}
 		/>
 	</span>
-	<div class="w-px h-5 border-l"></div>
+	{#if divider}
+		<div class="w-px h-5 border-l"></div>
+	{/if}
 {/snippet}
 
 {#snippet parquetControls()}
@@ -209,19 +218,12 @@
 	<div class="w-px h-5 border-l"></div>
 {/snippet}
 
-<!-- The storage reports an empty file as a failed range read. -->
-{#snippet loadError(e: any)}
-	{@const message = String(e?.body ?? e?.message ?? e)}
-	{#if /Range started at 0 and ended at 0/.test(message)}
-		<div class="p-3 text-xs text-secondary">This file is empty.</div>
-	{:else}
-		<div class="p-3 text-xs text-red-600 dark:text-red-400 break-words">
-			Could not read this file as a table: {message}
-		</div>
-	{/if}
-{/snippet}
-
-<div class="overflow-hidden" style="height: {height}px" bind:clientWidth={width} data-interactive>
+<div
+	class="overflow-hidden"
+	style={height === undefined ? undefined : `height: ${height}px`}
+	bind:clientWidth={width}
+	data-interactive
+>
 	{#await table}
 		<div class="flex h-full items-center justify-center gap-1 text-2xs text-secondary">
 			<Loader2 size={12} class="animate-spin" /> Loading table
@@ -240,11 +242,26 @@
 			compact={width < COMPACT_WIDTH}
 		/>
 	{:catch e}
-		{#if isCsv}
-			<div class="flex items-center justify-end gap-2 bg-surface-input px-2 py-1.5">
-				{@render csvControls()}
+		{@const message = String(e?.body ?? e?.message ?? e)}
+		<!-- The storage reports an empty file as a failed range read. -->
+		{#if /Range started at 0 and ended at 0/.test(message)}
+			<div class="p-3 text-xs text-secondary">This file is empty.</div>
+		{:else if /Object at location .* not found/.test(message)}
+			<div class="p-3 text-xs text-secondary">This file does not exist in the storage.</div>
+		{:else}
+			<!-- Another separator or header row can make a file readable. -->
+			{#if isCsv}
+				<div class="flex items-center justify-end gap-2 bg-surface-input px-2 py-1.5">
+					{@render csvControls(false)}
+				</div>
+			{/if}
+			<div class="flex flex-col gap-1 p-3 text-xs">
+				<span class="text-red-600 dark:text-red-400">Could not read this file as a table.</span>
+				<details class="text-2xs text-secondary">
+					<summary class="cursor-pointer select-none">Details</summary>
+					<p class="mt-1 break-words font-mono">{message}</p>
+				</details>
 			</div>
 		{/if}
-		{@render loadError(e)}
 	{/await}
 </div>

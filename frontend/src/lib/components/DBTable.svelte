@@ -1253,7 +1253,7 @@
 		     outside click; close that popover first so the bar gets the focus. -->
 		<div class="contents" onmousedowncapture={() => headerFilter && closeHeaderFilter()}>
 			<FilterSearchbar
-				class="grow min-w-48 rounded-none !border-0"
+				class="grow-[9999] min-w-48 rounded-none !border-0"
 				size="lg"
 				searchIconPosition="left"
 				dropdownMaxWidth={480}
@@ -1263,9 +1263,13 @@
 				placeholder={compact ? 'Search' : 'Search, or filter by column...'}
 			/>
 		</div>
-		<!-- Wraps under the search bar in a narrow panel rather than being cut off. -->
-		<div class="ml-auto flex shrink-0 items-center gap-2 pl-2 text-xs text-secondary">
-			{@render toolbar?.()}
+		<!-- Wraps under the search bar in a narrow panel rather than being cut off. On the search
+		     bar's line it takes no spare width (the bar's grow outweighs it); wrapped, it spans the
+		     line with the caller's controls at its start. -->
+		<div class="ml-auto flex grow shrink-0 items-center justify-end gap-2 pl-2 text-xs text-secondary">
+			{#if toolbar}
+				<div class="mr-auto flex items-center gap-2">{@render toolbar()}</div>
+			{/if}
 			{#if totalRows > 0 && endRow !== 0}
 				{#if compact}
 					<span
