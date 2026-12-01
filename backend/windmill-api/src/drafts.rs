@@ -177,7 +177,7 @@ async fn list_drafts(
             // `require_can_read_path` denies with `NotFound` (it hides existence)
             // and, for some paths, `NotAuthorized` — both mean "not visible to the
             // caller", so drop the row. Any other error is a real failure.
-            match require_can_read_path(&authed, &user_db, &w_id, row.kind, &row.path).await {
+            match require_can_read_path(&authed, &db, &user_db, &w_id, row.kind, &row.path).await {
                 Ok(()) => {
                     row.can_write = false;
                     out.push(row);
@@ -574,7 +574,8 @@ async fn update_draft(
             // answer whether an item was moved away from a path they only guessed at.
             Err(Error::NotAuthorized(e)) if moved_to.is_some() => {
                 return Err(Error::NotAuthorized(
-                    match require_can_read_path(&authed, &user_db, &w_id, kind, url_path).await {
+                    match require_can_read_path(&authed, &db, &user_db, &w_id, kind, url_path).await
+                    {
                         Ok(()) => {
                             "this draft's item was moved to a path you cannot write".to_string()
                         }
@@ -734,7 +735,7 @@ async fn update_draft(
             // module. Without it, discarding at a guessed path reads `draft_move`.
             let disclosed = match moved_to {
                 Some(dest) => {
-                    match require_can_read_path(&authed, &user_db, &w_id, kind, &dest).await {
+                    match require_can_read_path(&authed, &db, &user_db, &w_id, kind, &dest).await {
                         Ok(()) => Some(dest),
                         Err(Error::NotFound(_))
                         | Err(Error::NotAuthorized(_))
@@ -1518,7 +1519,7 @@ async fn get_draft_for_user(
             "drafts for this item kind are private to their owner".to_string(),
         ));
     }
-    require_can_read_path(&authed, &user_db, &w_id, kind, path).await?;
+    require_can_read_path(&authed, &db, &user_db, &w_id, kind, path).await?;
 
     // Username -> email, scoped to the workspace. None signals "fetch the
     // legacy NULL-email row" (distinct from a username with no draft, which
@@ -1577,7 +1578,7 @@ async fn get_own_draft(
     Path((w_id, kind, path)): Path<(String, UserDraftItemKind, windmill_common::utils::StripPath)>,
 ) -> Result<Json<Option<DraftForUser>>> {
     let path = path.to_path();
-    require_can_read_path(&authed, &user_db, &w_id, kind, path).await?;
+    require_can_read_path(&authed, &db, &user_db, &w_id, kind, path).await?;
     let row = sqlx::query_as!(
         DraftForUser,
         r#"SELECT value as "value!: sqlx::types::Json<Box<serde_json::value::RawValue>>", created_at
@@ -1716,6 +1717,7 @@ pub(crate) async fn require_can_write_path(
 /// kinds never reach this (`get_draft_for_user` rejects them up front).
 async fn require_can_read_path(
     authed: &ApiAuthed,
+    db: &DB,
     user_db: &UserDB,
     w_id: &str,
     kind: UserDraftItemKind,
@@ -1734,7 +1736,15 @@ async fn require_can_read_path(
             "g" if authed.groups.iter().any(|g| g == parts[1]) => return Ok(()),
             "f" => {
                 let folder = parts[1];
-                if authed.folders.iter().any(|(name, _, _)| name == folder) {
+                let can_read = |a: &ApiAuthed| a.folders.iter().any(|(name, _, _)| name == folder);
+                if can_read(authed) {
+                    return Ok(());
+                }
+                // As `require_can_write_path` does: a folder created since the identity was
+                // cached has no deployed row for the probe below, so only a refresh finds it.
+                let refreshed =
+                    windmill_api_auth::maybe_refresh_folders(path, w_id, authed.clone(), db).await;
+                if can_read(&refreshed) {
                     return Ok(());
                 }
             }
