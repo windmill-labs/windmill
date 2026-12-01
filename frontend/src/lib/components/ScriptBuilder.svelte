@@ -719,6 +719,7 @@
 					needsSource: () => ({
 						language: script.language,
 						content: script.content,
+						modules: script.modules,
 						schema: script.schema
 					})
 				}
@@ -1591,6 +1592,7 @@
 	needsSource={() => ({
 		language: script.language,
 		content: script.content,
+		modules: script.modules,
 		schema: script.schema
 	})}
 	onConfirmed={() => deployScript(deployDialogStay, deployDialogMsg)}
@@ -2027,6 +2029,7 @@
 										needsSource={() => ({
 											language: script.language,
 											content: script.content,
+											modules: script.modules,
 											schema: script.schema
 										})}
 									/>
