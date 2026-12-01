@@ -34,6 +34,7 @@
 		ExternalLink,
 		Folder,
 		FolderTree,
+		Loader2,
 		Lock,
 		Plus,
 		User,
@@ -59,8 +60,12 @@
 	let openState: Record<string, boolean> = $state({})
 	let expandAll: boolean | undefined = $state()
 	let grantOpen = $state(false)
+	let navigator: GrantNavigator | undefined = $state()
 	/** The row menu that is open, as `kind:path`. */
 	let openMenu: string | undefined = $state()
+	/** The row whose grant is being written, as `kind:path`. Its menu would otherwise send the
+	 * same change again before the tree reloads with the new level. */
+	let changing: string | undefined = $state()
 	let grantPopover: Popover | undefined = $state()
 	let grantAnchor: HTMLElement | undefined = $state()
 	let needsOf: { kind: RunnableKind; path: string } | undefined = $state()
@@ -136,6 +141,8 @@
 	}
 
 	async function changeGrant(kind: string, path: string, level: GrantLevel) {
+		if (changing) return
+		changing = `${kind}:${path}`
 		try {
 			await setGrant($operatingWorkspace!, kind, path, principal, level)
 		} catch (e) {
@@ -143,6 +150,7 @@
 			sendUserToast(`Could not change access to ${what}: ${e?.body ?? e}`, true)
 		}
 		await reload()
+		changing = undefined
 	}
 
 	/** `current` is the grant's level: `true` for write, `false` for read. */
@@ -234,11 +242,27 @@
 		return `${principal} is a member of ${node.key}, so ${principal} can write every item under ${node.key}/, including items added later.`
 	}
 
-	/** Grants on the item itself. What its folder or space gives is said once, on that row. */
+	/** Grants on the item itself, which decide whether its level reads as its own. */
 	function itemGrants(item: AccessItem): string[] {
 		return item.reasons.flatMap((r) =>
 			r.type === 'user' ? ['Shared directly'] : r.type === 'group' ? [viaLabel(`g/${r.group}`)] : []
 		)
+	}
+
+	/** Every reason the item is held: its own grants, then its folder or space. */
+	function itemReasons(item: AccessItem): string[] {
+		const labels = item.reasons.map((r) =>
+			r.type === 'user'
+				? 'Shared directly'
+				: r.type === 'group'
+					? viaLabel(`g/${r.group}`)
+					: r.type === 'folder'
+						? `Through f/${r.folder}`
+						: r.type === 'group_path'
+							? `Through g/${r.group}`
+							: 'Own path'
+		)
+		return [...new Set(labels)]
 	}
 
 	function levelClass(item: AccessItem, grants: string[], owner: AccessOwnerNode): string {
@@ -282,9 +306,14 @@
 			<Lock size={14} class="text-secondary" aria-label={blocked} />
 			{#snippet text()}{blocked}{/snippet}
 		</Tooltip>
+	{:else if changing === `${kind}:${path}`}
+		<span class="flex size-5 items-center justify-center -my-0.5" role="status" aria-label="Saving">
+			<Loader2 size={14} class="animate-spin text-secondary" />
+		</span>
 	{:else}
 		{@const key = `${kind}:${path}`}
 		<DropdownV2
+			disabled={!!changing}
 			size="xs"
 			fixedHeight={false}
 			class="-my-0.5"
@@ -302,12 +331,13 @@
 
 <!-- The drawer answers Escape on window too, and `preventEscape` is read after a popover or menu
      has already closed, so with the Grant popover or a row menu open its Escape is taken here
-     before either sees it. -->
+     before either sees it. The navigator's own dialog or row dropdown closes first. -->
 <svelte:window
 	onkeydowncapture={(e) => {
 		if (e.key !== 'Escape' || (!grantOpen && !openMenu)) return
 		e.stopPropagation()
 		e.preventDefault()
+		if (grantOpen && navigator?.escape(e.target)) return
 		grantOpen = false
 		openMenu = undefined
 	}}
@@ -375,9 +405,10 @@
 								{#snippet content()}
 									{#if access}
 										<GrantNavigator
+											bind:this={navigator}
 											{principal}
 											{access}
-											onGranted={reload}
+											onChange={reload}
 											onFindReads={findReads}
 										/>
 									{/if}
@@ -553,7 +584,7 @@
 														>{item.write ? 'Write' : 'Read'}</span
 													>
 												</Cell>
-												<Cell>{grants.join(', ')}</Cell>
+												<Cell>{itemReasons(item).join(', ')}</Cell>
 												<Cell last actions>
 													{@const own = ownItemGrant(item)}
 													{#if own !== undefined}
