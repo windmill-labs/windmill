@@ -722,6 +722,26 @@ pub async fn get_job_perms<'a, E: sqlx::PgExecutor<'a>>(
     .await
 }
 
+/// Lifetime of a token [`rebind_job_token`] re-signs: it serves one flow-status pass, and dies
+/// with its job long before this anyway.
+const REBOUND_JOB_TOKEN_EXPIRY_SECS: i64 = 3600;
+
+/// `token`, a valid job JWT minted for `from_job`, re-signed for `to_job` with the same
+/// identity and rights. `None` for any other token: the signature and the `job_id` claim are
+/// what make it safe to take from an untrusted completion payload.
+pub async fn rebind_job_token(token: &str, from_job: &Uuid, to_job: &Uuid) -> Option<String> {
+    let mut claims: JWTAuthClaims = jwt::decode_with_internal_secret(token.strip_prefix("jwt_")?)
+        .await
+        .ok()?;
+    if claims.job_id.as_deref() != Some(from_job.to_string().as_str()) {
+        return None;
+    }
+    claims.job_id = Some(to_job.to_string());
+    claims.exp = (Utc::now().timestamp() + REBOUND_JOB_TOKEN_EXPIRY_SECS) as usize;
+    let token = jwt::encode_with_internal_secret(&claims).await.ok()?;
+    Some(format!("jwt_{token}"))
+}
+
 /// A token for `job_id`, minted from its server-written `v2_job` and `job_perms` rows only.
 /// Like every job token it is accepted only while that job is queued.
 pub async fn create_token_for_job(

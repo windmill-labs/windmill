@@ -37,6 +37,7 @@ async fn job_token(
     .bind(viewer_data_access)
     .execute(db)
     .await?;
+    queue_job_for_token(db, "test-workspace", id).await;
     Ok(windmill_common::auth::create_token_for_owner(
         db,
         "test-workspace",

@@ -32,7 +32,7 @@ use sqlx::types::Json;
 use sqlx::{Acquire, FromRow, Postgres, Transaction};
 use tracing::instrument;
 use uuid::Uuid;
-use windmill_common::auth::{create_token_for_job, get_job_perms};
+use windmill_common::auth::{create_token_for_job, get_job_perms, rebind_job_token};
 #[cfg(feature = "benchmark")]
 use windmill_common::bench::BenchmarkIter;
 use windmill_common::cache::{self, RawData};
@@ -198,22 +198,26 @@ pub async fn update_flow_status_after_job_completion(
         recovered_by_child: false,
     };
     let mut step_failure = step_failure;
+    let mut level_client = client.clone();
     loop {
         potentially_crash_for_testing();
         // A job token is accepted only while its job is queued, and the child that just
-        // completed has left the queue: each level acts as the flow it updates, which stays
-        // queued until this pass completes it.
-        let flow_client = match create_token_for_job(db, w_id, &rec.flow).await {
-            Ok(token) => AuthedClient { token, ..client.clone() },
-            Err(e) => {
-                tracing::error!(
-                    "could not mint the orchestration token of flow {}: {e:#}",
-                    rec.flow
-                );
-                client.clone()
-            }
-        };
-        let client = &flow_client;
+        // completed has left the queue: each level acts with the child's rights, bound to the
+        // flow it updates, which stays queued until this pass completes it.
+        let token =
+            match rebind_job_token(&level_client.token, &rec.job_id_for_status, &rec.flow).await {
+                Some(token) => Ok(token),
+                // No valid token of the child, e.g. a step failed before it ran.
+                None => create_token_for_job(db, w_id, &rec.flow).await,
+            };
+        match token {
+            Ok(token) => level_client.token = token,
+            Err(e) => tracing::error!(
+                "could not mint the orchestration token of flow {}: {e:#}",
+                rec.flow
+            ),
+        }
+        let client = &level_client;
         let nrec = match Box::pin(update_flow_status_after_job_completion_internal(
             db,
             client,

@@ -5063,8 +5063,8 @@ async fn detect_and_store_runtime_assets_from_job_args(
 
 /// Holds a job's entry in the log-masking registry for as long as it executes, so
 /// that secrets it fetches can be registered against it, and masks the job's own
-/// token from the start: `$WM_TOKEN` stays valid well past the run, and a script
-/// that echoes it would otherwise leave a live credential in the persisted logs.
+/// token from the start: `$WM_TOKEN` is valid while the job runs, so a script that
+/// echoes it would otherwise expose a live credential to anyone reading its logs.
 ///
 /// Lives here rather than at the call sites so that every way of running a job —
 /// the poller, the interactive worker shell, an inline AI agent tool — is covered

@@ -1,8 +1,8 @@
 /*
- * The job's own token (`$WM_TOKEN`) stays valid well past the job it was minted
- * for, and job logs are persisted to `job_logs` and optionally to object storage,
- * so a script that echoes the token would otherwise park a live credential in
- * durable storage. `run_worker` registers the token with `sensitive_log_masks`
+ * The job's own token (`$WM_TOKEN`) is valid while the job runs, and its logs are
+ * readable as they stream and persisted to `job_logs` and optionally to object
+ * storage, so a script that echoes the token would otherwise expose a live
+ * credential. `run_worker` registers the token with `sensitive_log_masks`
  * for the job it pulled; this pins that the persisted log carries the masked form.
  */
 
