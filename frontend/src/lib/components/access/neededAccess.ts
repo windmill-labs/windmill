@@ -30,6 +30,9 @@ export type GrantCheck = {
 	account?: { principal: string; rows: GapRow[] }
 	/** An app whose policy names no account: its runnables fail for everyone. */
 	noAccount: boolean
+	/** It runs as whoever starts or opens it: an app in viewer mode, a script or flow with no
+	 * account. */
+	callerRuns: boolean
 }
 
 export function isScannable(kind: string): kind is ScannedItem['kind'] {
@@ -76,7 +79,8 @@ export function checkGrant(
 		item,
 		grantee,
 		account,
-		noAccount: opensItem(item.kind) && needs.runs_as.type === 'account' && !runner
+		noAccount: opensItem(item.kind) && needs.runs_as.type === 'account' && !runner,
+		callerRuns: needs.runs_as.type === 'caller'
 	}
 }
 
@@ -122,8 +126,10 @@ function gapRows(
 	item: ScannedItem,
 	held: Map<string, boolean>
 ): GapRow[] {
+	// A script and a flow can share a path, so only the item of the granted kind is left out.
+	const itself = item.kind === 'raw_app' ? 'app' : item.kind
 	return items
-		.filter((i) => i.path !== item.path || !isScannable(i.kind))
+		.filter((i) => i.path !== item.path || i.kind !== itself)
 		.filter((i) => !covers(held, i))
 		.map((i) => ({
 			key: `${i.kind}:${i.path}`,

@@ -168,7 +168,10 @@ and what the account it runs as can't open, each with its two fixes.
 						{what} missing.
 					</p>
 					<p class="text-xs text-secondary">
-						{#if opens}
+						{#if opens && check.callerRuns}
+							It runs in viewer mode: its runnables and its frontend read with the access of whoever
+							opens it.
+						{:else if opens}
 							Its frontend reads with the viewer's own access{check.account
 								? `, while its runnables run as ${check.account.principal}`
 								: ''}.
@@ -179,7 +182,17 @@ and what the account it runs as can't open, each with its two fixes.
 				</div>
 			</div>
 			{@render gapList(rows, principal)}
-			{#if opens}
+			{#if opens && check.callerRuns}
+				{@render fixes(
+					rows,
+					principal,
+					'Grant these',
+					`${principal} gets access to ${listed}. ${readers} can then read ${values} directly, outside the app.`,
+					'Run it as an account instead',
+					`Deploy it in publisher mode and read ${rows.length === 1 ? 'it' : 'them'} in its runnables, which then use the publisher's access. ${principal} uses the app without seeing ${values}.`,
+					fixHref
+				)}
+			{:else if opens}
 				{@render fixes(
 					rows,
 					principal,
