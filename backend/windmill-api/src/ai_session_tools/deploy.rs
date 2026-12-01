@@ -1336,10 +1336,13 @@ fn sides_of_row(kind: &str, row: &Value) -> DraftSides {
             let staged_path = draft
                 .and_then(|d| non_null(d.get("draft_path")))
                 .or(row_path);
-            (
-                canonical_raw_app(row, row_path),
-                canonical_raw_app(draft.unwrap_or(row), staged_path),
-            )
+            let deployed_side = canonical_raw_app(row, row_path);
+            let mut draft_side = canonical_raw_app(draft.unwrap_or(row), staged_path);
+            // A draft from before icons has no `icon` key, and deploying it keeps the deployed icon.
+            if draft.is_some_and(|d| d.get("icon").is_none()) {
+                draft_side["icon"] = deployed_side["icon"].clone();
+            }
+            (deployed_side, draft_side)
         }
         "app" => {
             let row_summary = non_null(row.get("summary")).cloned().unwrap_or(json!(""));
@@ -2282,6 +2285,17 @@ mod tests {
             Some(Value::Null)
         );
         assert_eq!(deployed_icon_field(&json!({ "icon": null }), false), None);
+    }
+
+    #[test]
+    fn a_raw_app_draft_without_an_icon_key_diffs_with_the_deployed_icon() {
+        let icon = json!({ "kind": "lucide", "name": "rocket", "color": "#e11d48" });
+        let row = |draft: Value| json!({ "path": "u/a/app", "raw_app": true, "icon": icon, "value": { "files": {} }, "draft": draft });
+        let sides = sides_of_row("raw_app", &row(json!({ "files": {} })));
+        assert_eq!(sides.draft["icon"], icon);
+        assert_eq!(sides.deployed, sides.draft);
+        let removed = sides_of_row("raw_app", &row(json!({ "files": {}, "icon": null })));
+        assert_eq!(removed.draft["icon"], Value::Null);
     }
 
     #[test]

@@ -355,11 +355,16 @@ export async function getDraftDiffValues(
 			// Who can open a deployed app is set from the Share dialog, never drafted.
 			const shared = (v: Record<string, any>) =>
 				draftOnly ? v : { ...v, policy: withoutSharedPolicySettings(v.policy) }
+			const draftSide = canonicalRawAppDiffValue(r.draft ?? r)
+			// A draft from before icons has no `icon` key, and deploying it keeps the deployed icon.
+			if (r.draft && r.draft.icon === undefined) {
+				draftSide.icon = canonicalRawAppDiffValue(r).icon
+			}
 			return {
 				deployed: draftOnly
 					? canonicalRawAppDiffValue({})
 					: shared({ ...canonicalRawAppDiffValue(r), path: r.path }),
-				draft: shared({ ...canonicalRawAppDiffValue(r.draft ?? r), path: rawDraftPath }),
+				draft: shared({ ...draftSide, path: rawDraftPath }),
 				hasDraft: r.draft != null,
 				noDeployed: r.no_deployed === true
 			}
