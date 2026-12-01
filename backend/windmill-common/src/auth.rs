@@ -175,15 +175,17 @@ impl WorkerProcessToken {
         Ok(Self { token, token_hash })
     }
 
-    pub async fn renew(&self, db: &DB) -> Result<()> {
-        sqlx::query!(
+    /// `false` once the row is gone (its owner deleted it, or left the workspace).
+    pub async fn renew(&self, db: &DB) -> Result<bool> {
+        Ok(sqlx::query!(
             "UPDATE token SET expiration = now() + make_interval(secs => $2) WHERE token_hash = $1",
             self.token_hash,
             WORKER_PROCESS_TOKEN_TTL_SECS as f64,
         )
         .execute(db)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected()
+            > 0)
     }
 
     pub async fn delete(&self, db: &DB) -> Result<()> {

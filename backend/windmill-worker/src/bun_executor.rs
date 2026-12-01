@@ -4792,7 +4792,6 @@ async fn handle_dedicated_bunnative(
     inner_content: &str,
     js_code: &str,
     env_code: &str,
-    token: &str,
     worker_name: &str,
     _w_id: &str,
     script_path: &str,
@@ -4808,7 +4807,6 @@ async fn handle_dedicated_bunnative(
             inner_content,
             js_code,
             env_code,
-            token,
             worker_name,
             script_path,
             db,
@@ -4898,9 +4896,16 @@ async fn handle_dedicated_bunnative(
                         );
 
                         let args = if let Some(args) = job.args.as_ref() {
-                            if let Some(x) = transform_json(
-                                client, &job.workspace_id, &args.0, &job, &db.into(),
-                            ).await? {
+                            let resolved = if crate::common::map_needs_resolution(&args.0) {
+                                let client = windmill_common::client::AuthedClient {
+                                    token: crate::dedicated_worker_oss::dedicated_job_token(db, &job).await?,
+                                    ..client.clone()
+                                };
+                                transform_json(&client, &job.workspace_id, &args.0, &job, &db.into()).await?
+                            } else {
+                                None
+                            };
+                            if let Some(x) = resolved {
                                 serde_json::to_string(&x)
                                     .unwrap_or_else(|_| "{}".to_string())
                             } else {
@@ -5059,7 +5064,7 @@ async fn handle_dedicated_bunnative(
                             canceled_by: None,
                             success,
                             cached_res_path: None,
-                            token: token.to_string(),
+                            token: String::new(),
                             duration: None,
                             preprocessed_args,
                             has_stream: Some(false),
@@ -5202,7 +5207,6 @@ pub async fn start_worker(
             inner_content,
             &js_code,
             &env_code,
-            token,
             worker_name,
             w_id,
             script_path,
