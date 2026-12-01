@@ -1034,3 +1034,46 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
 
     Ok(())
 }
+
+/// An exists route answers whether a path is taken, so it must refuse a path-scoped token
+/// outside its scope exactly as the matching get route does.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_exists_routes_enforce_path_scopes(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
+         (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN', 'test@windmill.dev', 'scoped', true,
+          ARRAY['folders:read:f/allowed', 'scripts:read:f/allowed/*', 'flows:read:f/allowed/*', 'apps:read:f/allowed/*', 'schedules:read:f/allowed/*'])",
+    )
+    .execute(&db)
+    .await?;
+
+    for (route, inside, outside) in [
+        ("folders/exists", "allowed", "private"),
+        ("scripts/exists/p", "f/allowed/x", "f/private/x"),
+        ("flows/exists", "f/allowed/x", "f/private/x"),
+        ("apps/exists", "f/allowed/x", "f/private/x"),
+        ("schedules/exists", "f/allowed/x", "f/private/x"),
+    ] {
+        for (path, expected) in [(inside, 200), (outside, 403)] {
+            let resp = client()
+                .get(format!(
+                    "http://localhost:{port}/api/w/test-workspace/{route}/{path}"
+                ))
+                .header("Authorization", "Bearer SCOPED_TOKEN")
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                expected,
+                "{route}/{path}: {}",
+                resp.text().await?
+            );
+        }
+    }
+
+    Ok(())
+}
