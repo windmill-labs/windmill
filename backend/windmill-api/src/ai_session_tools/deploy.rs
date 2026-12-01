@@ -352,8 +352,6 @@ fn settle_execution_mode(policy: &mut Map<String, Value>, exists: bool) {
     }
 }
 
-/// Deploys a raw app draft from its sources: the server bundles them on a worker and
-/// derives the policy's triggerables from the runnables. Returns the note for the result.
 /// The `icon` a raw-app deploy sends. An update keeps the deployed icon when the field is
 /// absent and removes it on `null`, so a draft from before icons, which has no key, must send
 /// nothing rather than `null`.
@@ -365,6 +363,8 @@ fn deployed_icon_field(draft: &Value, update: bool) -> Option<Value> {
     }
 }
 
+/// Deploys a raw app draft from its sources: the server bundles them on a worker and
+/// derives the policy's triggerables from the runnables. Returns the note for the result.
 async fn deploy_app(
     ctx: &Ctx<'_>,
     path: &str,
