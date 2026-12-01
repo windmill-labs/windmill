@@ -258,7 +258,7 @@
   .file-tile { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px; border-radius: var(--radius); background: var(--bg-2); }
   .file-tile .thumb { height: 120px; display: flex; align-items: center; justify-content: center; color: var(--fg-3); }
   .file-tile .thumb img { max-width: 100%; max-height: 100%; }
-  .file-tile .name { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: var(--t-sm); }
+  .file-tile .name { display: flex; align-items: center; gap: 4px; min-width: 0; min-height: 28px; font-size: var(--t-sm); }
   .file-tile .name span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .openable .corner { position: absolute; top: 4px; right: 4px; display: flex; gap: 2px; }
   .openable .corner button { min-height: 24px; width: 24px; border: 0; background: var(--bg-2); color: var(--fg-3); }
@@ -629,7 +629,8 @@
     if (!of.image) parts.push(el('div', { class: 'step' }, of.result));
     // A drawn image opens on the run page from its own corner.
     const more = (of.files_total ?? 0) - (of.files?.length ?? 0);
-    const link = of.image ? null : linkButton(more > 0 ? `${plural(more, 'more file')} in Windmill` : 'File in Windmill', url);
+    const named = (of.files_total ?? 1) > 1 ? 'Files in Windmill' : 'File in Windmill';
+    const link = of.image ? null : linkButton(more > 0 ? `${plural(more, 'more file')} in Windmill` : named, url);
     const save = canDownload(of) && !of.files?.length ? downloadButton(of, 0) : null;
     if (link || save) parts.push(el('div', { style: 'display: flex; align-items: center; gap: 12px' }, link, save));
     return parts;
@@ -942,7 +943,8 @@
     more.replaceChildren();
     // A file, image, page or map is named here and shown on the run page.
     if (inline && run?.image && !running) more.append(openable(imageBox(run), true, run.url, 'result'));
-    if (inline && described && !running) more.append(...fileParts(run, run.url));
+    const files = inline && described && !running ? fileParts(run, run.url) : [];
+    if (files.length) more.append(el('div', { class: 'section', style: run.image ? 'margin-top: 8px' : null }, ...files));
     // A flow waiting on an approval or another event is resumed or canceled on its page.
     if (inline && (status === 'suspended' || (running && run?.waiting))) more.append(...waitingView(run));
     // A saved agent says it once, on its steps line.
