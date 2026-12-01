@@ -15068,7 +15068,7 @@ async fn compare_two_apps(
     // conversion is a change even when nothing else moved.
     // Get app with its latest version data from source workspace
     let source_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels, app.icon
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15080,7 +15080,7 @@ async fn compare_two_apps(
     .await?;
 
     let target_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels, app.icon
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15100,6 +15100,7 @@ async fn compare_two_apps(
             || source.value != target.value
             || source.raw_app != target.raw_app
             || labels_differ(&source.labels, &target.labels)
+            || source.icon != target.icon
         {
             has_changes = true;
         }

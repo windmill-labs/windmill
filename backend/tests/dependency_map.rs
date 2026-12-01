@@ -516,6 +516,7 @@ def main():
                 custom_path: None,
                 preserve_on_behalf_of: None,
                 labels: None,
+                icon: None,
                 skip_draft_deletion: None,
                 allow_kind_change: None,
             })

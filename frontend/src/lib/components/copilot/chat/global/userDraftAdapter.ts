@@ -69,6 +69,8 @@ function normalizeAppDraftValue(value: AppDraftValue): AppDraftValue {
 		policy: value.policy === undefined ? undefined : clone(value.policy),
 		custom_path: value.custom_path,
 		labels: value.labels,
+		// `null` removes the deployed icon: dropping it here would bring that icon back.
+		icon: value.icon,
 		// Carry the fork-base version through the whitelist — it is dropped on every
 		// save otherwise, which would defeat the stale-draft check.
 		parent_version: value.parent_version,
