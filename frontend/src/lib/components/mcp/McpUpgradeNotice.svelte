@@ -49,6 +49,7 @@
 					Scripts and flows run with <code>run_script</code> and <code>run_flow</code>, not one tool
 					each.
 				</li>
+				<li>The older tools cannot be restored from this page.</li>
 			</ul>
 			<ul class="flex flex-col gap-1">
 				{#each tokens.current as token (token.token_prefix)}
