@@ -36,19 +36,20 @@ async fn item_shares_show_runs(db: Pool<Postgres>) -> anyhow::Result<()> {
         let db = db.clone();
         async move {
             let mut tx = db.begin().await?;
-            sqlx::query("SELECT set_session_context(false, 'bob', $1, $2, '', '')")
-                .bind(groups)
-                .bind(
-                    groups
-                        .split(',')
-                        .map(|g| format!("g/{g}"))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                )
-                .execute(&mut *tx)
-                .await?;
-            let paths: Vec<String> = sqlx::query_scalar(
-                "SELECT kind::text || ' ' || runnable_path FROM v2_job WHERE workspace_id = 'test-workspace' ORDER BY 1",
+            let pgroups = groups
+                .split(',')
+                .map(|g| format!("g/{g}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            sqlx::query!(
+                "SELECT set_session_context(false, 'bob', $1, $2, '', '')",
+                groups,
+                pgroups
+            )
+            .execute(&mut *tx)
+            .await?;
+            let paths = sqlx::query_scalar!(
+                r#"SELECT kind::text || ' ' || runnable_path AS "run!" FROM v2_job WHERE workspace_id = 'test-workspace' ORDER BY 1"#,
             )
             .fetch_all(&mut *tx)
             .await?;
