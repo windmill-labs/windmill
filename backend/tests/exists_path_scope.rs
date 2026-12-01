@@ -13,7 +13,9 @@ async fn test_exists_respects_token_path_scope(db: Pool<Postgres>) -> anyhow::Re
          VALUES (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN',
                  'test@windmill.dev', 'scoped',
                  ARRAY['schedules:read:f/allowed/*', 'scripts:read:f/allowed/*',
-                       'flows:read:f/allowed/*', 'apps:read:f/allowed/*'])",
+                       'flows:read:f/allowed/*', 'apps:read:f/allowed/*',
+                       'variables:read:f/allowed/*', 'resources:read:f/allowed/*',
+                       'folders:read:f/allowed'])",
     )
     .execute(&db)
     .await?;
@@ -22,27 +24,38 @@ async fn test_exists_respects_token_path_scope(db: Pool<Postgres>) -> anyhow::Re
     let port = server.addr.port();
     let client = reqwest::Client::new();
 
-    for route in [
+    let mut cases = vec![
+        ("folders/exists/allowed", 200),
+        ("folders/exists/other", 403),
+    ];
+    let routes = [
         "schedules/exists",
         "scripts/exists/p",
         "flows/exists",
         "apps/exists",
-    ] {
-        for (path, expected) in [("f/allowed/item", 200), ("f/other/item", 403)] {
-            let resp = client
-                .get(format!(
-                    "http://localhost:{port}/api/w/test-workspace/{route}/{path}"
-                ))
-                .bearer_auth("SCOPED_TOKEN")
-                .send()
-                .await?;
-            assert_eq!(
-                resp.status(),
-                expected,
-                "{route}/{path}: {}",
-                resp.text().await?
-            );
-        }
+        "variables/exists",
+        "resources/exists",
+    ];
+    let urls: Vec<_> = routes
+        .iter()
+        .flat_map(|r| {
+            [
+                (format!("{r}/f/allowed/item"), 200),
+                (format!("{r}/f/other/item"), 403),
+            ]
+        })
+        .collect();
+    cases.extend(urls.iter().map(|(u, s)| (u.as_str(), *s)));
+
+    for (url, expected) in cases {
+        let resp = client
+            .get(format!(
+                "http://localhost:{port}/api/w/test-workspace/{url}"
+            ))
+            .bearer_auth("SCOPED_TOKEN")
+            .send()
+            .await?;
+        assert_eq!(resp.status(), expected, "{url}: {}", resp.text().await?);
     }
     Ok(())
 }
