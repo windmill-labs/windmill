@@ -1955,14 +1955,12 @@ async fn require_job_access(
     // The probe below (chain walk + an RLS-scoped transaction) is comparatively
     // expensive and the same (caller, job) is hit repeatedly — e.g. `getupdate`
     // polling of a run you can see but did not launch, or an admin watching many
-    // runs. Cache the boolean outcome; see JOB_READ_ACCESS_CACHE for how long it holds.
+    // runs. Cache that it passed; see JOB_READ_ACCESS_CACHE for how long that holds.
     let cache_key = job_read_access_cache_key(authed, w_id, job_id);
     let cached = JOB_READ_ACCESS_CACHE
         .get(&cache_key)
-        .filter(|(_, at)| at.elapsed() < JOB_READ_ACCESS_TTL);
-    let visible = if let Some((visible, _)) = cached {
-        visible
-    } else {
+        .is_some_and(|expiry| expiry.is_none_or(|at| Instant::now() < at));
+    let visible = cached || {
         // Visibility is inherited along the flow hierarchy: if you can read ANY flow
         // that (transitively) contains this job, you can read the job. A step runs as
         // its flow's `permissioned_as` but its `runnable_path` is the inner runnable's
@@ -1973,18 +1971,27 @@ async fn require_job_access(
         // BYPASSRLS) — the same visibility as `jobs/list`.
         let chain_ids = job_ancestor_chain_ids(db, w_id, job_id).await?;
 
-        let mut tx = user_db.clone().begin_in_workspace(authed, w_id).await?;
-        let visible = sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM v2_job WHERE id = ANY($1) AND workspace_id = $2)",
-            &chain_ids[..],
-            w_id,
-        )
-        .fetch_one(&mut *tx)
-        .await?
-            == Some(true);
-        tx.commit().await?;
-
-        JOB_READ_ACCESS_CACHE.insert(cache_key, (visible, Instant::now()));
+        // Without item shares first, so that only an answer that rests on one expires.
+        let mut visible = false;
+        for (shares_of, ttl) in [(NO_WORKSPACE, None), (w_id, Some(ITEM_SHARE_ACCESS_TTL))] {
+            let mut tx = user_db
+                .clone()
+                .begin_in_workspace(authed, shares_of)
+                .await?;
+            visible = sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM v2_job WHERE id = ANY($1) AND workspace_id = $2)",
+                &chain_ids[..],
+                w_id,
+            )
+            .fetch_one(&mut *tx)
+            .await?
+                == Some(true);
+            tx.commit().await?;
+            if visible {
+                JOB_READ_ACCESS_CACHE.insert(cache_key, ttl.map(|ttl| Instant::now() + ttl));
+                break;
+            }
+        }
         visible
     };
 
@@ -2323,15 +2330,19 @@ async fn require_opt_authed_job_read_access(
 }
 
 lazy_static::lazy_static! {
-    /// Caches the result of the `require_job_read_access` RLS visibility probe,
-    /// keyed by the caller's authorization-relevant identity plus the job id (see
-    /// [`job_read_access_cache_key`]). A folder or group change re-keys, but a script or
-    /// flow shared or unshared item by item does not, so entries expire after
-    /// [`JOB_READ_ACCESS_TTL`], the same delay the auth cache gives folder changes.
-    static ref JOB_READ_ACCESS_CACHE: Cache<[u8; 32], (bool, Instant)> = Cache::new(50_000);
+    /// Caches the callers the `require_job_read_access` RLS visibility probe let through, keyed
+    /// by the caller's authorization-relevant identity plus the job id (see
+    /// [`job_read_access_cache_key`]). A folder or group change re-keys, but a script or flow
+    /// unshared item by item does not: an entry resting on an item share carries an expiry, and
+    /// a denial is not cached so that a new share works at once.
+    static ref JOB_READ_ACCESS_CACHE: Cache<[u8; 32], Option<Instant>> = Cache::new(50_000);
 }
 
-const JOB_READ_ACCESS_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// The same delay the auth cache gives folder changes.
+const ITEM_SHARE_ACCESS_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Not a valid workspace id: a transaction begun in it sees no item share.
+const NO_WORKSPACE: &str = "-";
 
 /// Key for [`JOB_READ_ACCESS_CACHE`]: a SHA-256 over every caller-side input that
 /// affects job-read visibility (admin flag, username, username override, the sorted
