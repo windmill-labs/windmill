@@ -2,16 +2,18 @@
 
 `POST /w/{workspace}/access/reads` (`backend/windmill-api-groups/src/access_reads.rs`) returns
 what a script, flow or app reads when it runs, with each read credited to the identity the
-runtime performs it as. Two features take a slice of that answer
-(`frontend/src/lib/components/access/detectNeeds.ts`):
+runtime performs it as. `frontend/src/lib/components/access/detectNeeds.ts` takes two slices of
+that answer:
 
-- The access view's check after a grant (`neededByGrantee`, in `access/neededAccess.ts`) lists
-  what a member still needs to run the item: what whoever opens it reads, the item's own reads
-  when it runs as its caller or as that member, and the reads of a nested runnable that runs as
-  that member. When the item runs as an account, it also lists what that account can't open
-  (`neededByRunAs`), since every run fails then. Folder grants are not checked.
-- The run-as settings (`neededByRunAs`) list what an account needs when the item runs as it: the
-  item's own reads and the reads of a nested runnable that runs as that account.
+- `neededByGrantee`: what a member still needs to run the item: what whoever opens it reads, the
+  item's own reads when it runs as its caller or as that member, and the reads of a nested
+  runnable that runs as that member.
+- `neededByRunAs`: what an account needs when the item runs as it: the item's own reads and the
+  reads of a nested runnable that runs as that account.
+
+The access view's check after a grant (`access/neededAccess.ts`) lists the grantee's slice and,
+when the item runs as an account, that account's slice, since every run fails while the account
+can't open something. Folder grants are not checked.
 
 ## Who performs each read
 

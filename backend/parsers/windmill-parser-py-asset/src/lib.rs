@@ -909,6 +909,7 @@ def main():
     wmill.set_resource("f/ops/state", {"a": 1})
     wmill.Windmill().set_resource({"a": 1}, "f/ops/client_state")
     wmill.Windmill().set_resource("f/ops/value", path="f/ops/named_state", resource_type="any")
+    wmill.Windmill().set_resource("f/ops/value", "f/ops/positional_state", resource_type="any")
     wmill.load_s3_file("s3:///a.csv", s3_resource_path="f/ops/bucket")
     wmill.run_script_async("8e5d6c4f1a2b3c4d")
     wmill.run_flow_async(path="f/ops/sync")
@@ -922,6 +923,7 @@ def main():
                 reference(Resource, "f/ops/bucket", Read),
                 reference(Resource, "f/ops/client_state", Write),
                 reference(Resource, "f/ops/named_state", Write),
+                reference(Resource, "f/ops/positional_state", Write),
                 reference(Resource, "f/ops/state", Write),
                 reference(Variable, "f/ops/api_key", Read),
                 reference(Script, "f/ops/step", Task),
