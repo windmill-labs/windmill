@@ -206,10 +206,6 @@ impl AuthCache {
         }
     }
 
-    pub async fn invalidate(&self, w_id: &str, token: String) {
-        AUTH_CACHE.remove(&(w_id.to_string(), token));
-    }
-
     /// Drops every cached identity of `email`, whatever token it was resolved from. A change
     /// to what the user can reach must reach all of them: the AI session tools act through a
     /// JWT minted from the caller's cached identity, so the token presenting the change is

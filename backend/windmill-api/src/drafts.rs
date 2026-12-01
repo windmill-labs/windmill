@@ -164,9 +164,7 @@ async fn list_drafts(
             })
     });
     let authed = match unknown_folder {
-        Some(row) => {
-            windmill_api_auth::maybe_refresh_folders(&row.path, &w_id, authed.clone(), &db).await
-        }
+        Some(_) => with_current_folders(authed, &w_id, &db).await?,
         None => authed,
     };
     let mut out = Vec::with_capacity(rows.len());
@@ -1673,8 +1671,7 @@ pub(crate) async fn require_can_write_path(
                 if has_write(authed) {
                     return Ok(());
                 }
-                let refreshed =
-                    windmill_api_auth::maybe_refresh_folders(path, w_id, authed.clone(), db).await;
+                let refreshed = with_current_folders(authed.clone(), w_id, db).await?;
                 if has_write(&refreshed) {
                     return Ok(());
                 }
@@ -1717,6 +1714,17 @@ pub(crate) async fn require_can_write_path(
         "You don't have write permission on '{path}'. It must be in your own 'u/{}/' namespace, or in a folder ('f/<folder>/') or group ('g/<group>/') you can write to.",
         authed.username
     )))
+}
+
+/// `authed` with its folder set re-read, for a folder created since the identity was cached.
+/// Its groups are kept, not re-read: they can be narrower than the stored memberships (an
+/// external IdP token carries only the managed groups it names), and folders reached through a
+/// stored group the identity does not hold must stay out.
+async fn with_current_folders(authed: ApiAuthed, w_id: &str, db: &DB) -> Result<ApiAuthed> {
+    let folders =
+        windmill_common::auth::get_folders_for_user(w_id, &authed.username, &authed.groups, db)
+            .await?;
+    Ok(ApiAuthed { folders, ..authed })
 }
 
 /// Resolves to `Ok(())` if `authed` can read at `path`. Three layers:
@@ -1764,9 +1772,7 @@ async fn require_can_read_path(
                 // As `require_can_write_path` does: a folder created since the identity was
                 // cached has no deployed row for the probe below, so only a refresh finds it.
                 if let Some(db) = refresh_from {
-                    let refreshed =
-                        windmill_api_auth::maybe_refresh_folders(path, w_id, authed.clone(), db)
-                            .await;
+                    let refreshed = with_current_folders(authed.clone(), w_id, db).await?;
                     if can_read(&refreshed) {
                         return Ok(());
                     }
