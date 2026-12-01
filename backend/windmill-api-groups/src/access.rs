@@ -361,7 +361,7 @@ async fn get_access(
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    let denied = manage_denied(&db, &w_id, &authed).await;
+    let denied = manage_denied(&db, &w_id, &authed).await?;
     let items = rows
         .into_iter()
         .map(|r| {
@@ -535,7 +535,7 @@ async fn browse_items(
     let has_more = items.len() as i64 > BROWSE_PAGE;
     items.truncate(BROWSE_PAGE as usize);
 
-    let denied = manage_denied(&db, &w_id, &authed).await;
+    let denied = manage_denied(&db, &w_id, &authed).await?;
     for item in &mut items {
         item.blocked = item_blocked(&authed, &denied, &item.kind, &item.path);
     }
@@ -543,22 +543,26 @@ async fn browse_items(
 }
 
 /// Operators may be barred from managing schedules and triggers, `/acls` included.
-async fn manage_denied(db: &DB, w_id: &str, authed: &ApiAuthed) -> Vec<(ManageKind, String)> {
+/// Only a refusal becomes a lock text; any other error (the role lookup failing) is returned, so
+/// an outage is not shown as a decision.
+async fn manage_denied(
+    db: &DB,
+    w_id: &str,
+    authed: &ApiAuthed,
+) -> Result<Vec<(ManageKind, String)>> {
     let mut denied = vec![];
     if !authed.is_admin {
         for kind in [ManageKind::Schedules, ManageKind::Triggers] {
-            if let Err(e) = check_operator_can_manage(db, w_id, authed, kind).await {
-                // Shown as a lock text, a plain sentence like the path rules' texts, so without
-                // the "Permission denied: " prefix the error's display adds.
-                let reason = match e {
-                    Error::PermissionDenied(reason) => reason,
-                    e => e.to_string(),
-                };
-                denied.push((kind, reason));
+            match check_operator_can_manage(db, w_id, authed, kind).await {
+                Ok(()) => {}
+                // A plain sentence like the path rules' texts, so without the "Permission
+                // denied: " prefix the error's display adds.
+                Err(Error::PermissionDenied(reason)) => denied.push((kind, reason)),
+                Err(e) => return Err(e),
             }
         }
     }
-    denied
+    Ok(denied)
 }
 
 /// Why the caller cannot change grants on this item: the operator gate first, then the path.
