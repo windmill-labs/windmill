@@ -13,7 +13,8 @@ that answer:
 - `neededByCaller`: what each caller needs when the item runs as its caller: the item's own reads
   and what whoever opens it reads.
 
-The run-as settings (`access/ItemReads.svelte`, under every run-as picker) list `neededByRunAs` for
+The run-as settings of scripts, flows and apps (`access/ItemReads.svelte`, in their settings and
+deploy dialogs; schedules and triggers don't show it) list `neededByRunAs` for
 the chosen account, or `neededByCaller` when the item runs as its caller, and the create-service-
 account form (`access/NewServiceAccountForm.svelte`) grants `neededByRunAs`. Both scan the editor's
 unsaved content through `sourceRunBy`, which names the account in the source: a new app's policy
