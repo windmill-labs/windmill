@@ -1700,10 +1700,12 @@ pub async fn build_embed_token_response(
     raw_app: bool,
     policy: &EmbedPolicyView,
     opt_authed: Option<&ApiAuthed>,
+    viewer_token: Option<&str>,
     sdk_consent: bool,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
-    let sandbox = policy.sandbox || !viewer_is_workspace_member(db, w_id, opt_authed).await?;
+    let sandbox =
+        policy.sandbox || !viewer_is_workspace_member(db, w_id, opt_authed, viewer_token).await?;
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
     // visitor has no identity to mint against.
@@ -1769,16 +1771,25 @@ pub async fn build_embed_token_response(
 /// author's `sandbox: false` holds. Anyone else (anonymous, a guest, a superadmin of
 /// another workspace) holds a session the author has no business running code with,
 /// so the app renders isolated for them whatever its policy says.
+///
+/// An external JWT (`jwt_ext_`) is a member without a `usr` row: the issuer vouches
+/// for it in this workspace, and its auth already refused it for any other. It must
+/// not be isolated, because the embed token isolation mints is owned by its email and
+/// token auth resolves that owner through `usr`, so the token could never authenticate.
 async fn viewer_is_workspace_member(
     db: &DB,
     w_id: &str,
     opt_authed: Option<&ApiAuthed>,
+    viewer_token: Option<&str>,
 ) -> Result<bool> {
     let Some(authed) = opt_authed else {
         return Ok(false);
     };
     if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
         return Ok(false);
+    }
+    if viewer_token.is_some_and(|t| t.starts_with("jwt_ext_")) {
+        return Ok(true);
     }
     let member: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled)",
@@ -2083,6 +2094,7 @@ async fn get_app_embed_token(
         raw_app,
         &policy,
         authed_for_token.as_ref(),
+        token.as_deref(),
         sdk_query.sdk_consent,
         job_id,
     )
@@ -2134,6 +2146,7 @@ pub fn parse_embed_policy(policy_str: &str) -> Result<EmbedPolicyView> {
 async fn get_app_embed_token_for_path(
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    OptTokened { token }: OptTokened,
     Extension(user_db): Extension<UserDB>,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
@@ -2168,6 +2181,7 @@ async fn get_app_embed_token_for_path(
         raw_app,
         &policy,
         Some(&authed),
+        token.as_deref(),
         sdk_query.sdk_consent,
         job_id,
     )
