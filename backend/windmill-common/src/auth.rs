@@ -728,7 +728,9 @@ const REBOUND_JOB_TOKEN_EXPIRY_SECS: i64 = 3600;
 
 /// `token`, a valid job JWT minted for `from_job`, re-signed for `to_job` with the same
 /// identity and rights. `None` for any other token: the signature and the `job_id` claim are
-/// what make it safe to take from an untrusted completion payload.
+/// what make it safe to take from an untrusted completion payload. Nothing here relates the
+/// two jobs: callers MUST take `to_job` from server-written state, as the flow `from_job` is a
+/// step of, or the result carries `from_job`'s rights into an unrelated run.
 pub async fn rebind_job_token(token: &str, from_job: &Uuid, to_job: &Uuid) -> Option<String> {
     let mut claims: JWTAuthClaims = jwt::decode_with_internal_secret(token.strip_prefix("jwt_")?)
         .await
@@ -743,7 +745,9 @@ pub async fn rebind_job_token(token: &str, from_job: &Uuid, to_job: &Uuid) -> Op
 }
 
 /// A token for `job_id`, minted from its server-written `v2_job` and `job_perms` rows only.
-/// Like every job token it is accepted only while that job is queued.
+/// Like every job token it is accepted only while that job is queued. It acts as the job's
+/// owner, so callers MUST be server-side orchestration taking `job_id` from server-written
+/// state, never from a request.
 pub async fn create_token_for_job(
     db: &DB,
     w_id: &str,
