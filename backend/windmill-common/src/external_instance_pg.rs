@@ -262,7 +262,7 @@ pub async fn external_instance_connection_unchecked(
 }
 
 /// Create `dbname` on the external cluster and register it. Refuses a name already taken there,
-/// whoever took it.
+/// whoever took it. `extensions` are created in it first, as [`crate::provision_extensions`] does.
 ///
 /// Runs on `tx`, which it takes [`lock_external_instance_pg_state`] on: the registration lands when
 /// the caller commits. Take that lock before any database governance lock, as saves do.
@@ -275,6 +275,7 @@ pub async fn create_external_instance_database_unchecked(
     dbname: &str,
     tag: &str,
     for_workspace: Option<&str>,
+    extensions: &[crate::DatabaseExtension],
 ) -> Result<()> {
     crate::external_instance_pg_oss::create_external_instance_database_unchecked(
         db,
@@ -282,6 +283,7 @@ pub async fn create_external_instance_database_unchecked(
         dbname,
         tag,
         for_workspace,
+        extensions,
     )
     .await
 }

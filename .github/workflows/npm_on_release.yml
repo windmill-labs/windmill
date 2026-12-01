@@ -51,3 +51,26 @@ jobs:
         with:
           bun-version: latest
       - run: cd cli && ./build.sh && cd npm && npm publish --access public
+  publish_utils_internal:
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: cli/windmill-utils-internal
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "24.x"
+          registry-url: "https://registry.npmjs.org"
+      # Versioned on its own, so most releases have nothing new to publish.
+      - run: |
+          pkg=$(node -p 'const p = require("./package.json"); p.name + "@" + p.version')
+          if [ -n "$(npm view "$pkg" version 2>/dev/null)" ]; then
+            echo "$pkg is already published"
+          else
+            npm ci && npm publish
+          fi

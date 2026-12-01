@@ -2592,9 +2592,12 @@ async fn test_rename_records_the_vacated_path(db: Pool<Postgres>) -> anyhow::Res
 }
 
 /// Regression: a resource or resource type can be stored with a NULL description while deploy
-/// writes "", so the comparison must read the two as equal or the item never settles.
+/// writes "", and labels as NULL or `{}`, so the comparison must read each pair as equal or the
+/// item never settles. A difference in labels alone is still a change.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
-async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn test_compare_null_description_and_labels_equal_empty(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
     initialize_tracing().await;
 
     let server = ApiServer::start(db.clone()).await?;
@@ -2616,6 +2619,11 @@ async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyho
          ('wm-fork-test-workspace', 'u/test-user/null_desc', '{}', 'generic', '', 'test-user'),
          ('test-workspace', 'u/test-user/other_desc', '{}', 'generic', NULL, 'test-user'),
          ('wm-fork-test-workspace', 'u/test-user/other_desc', '{}', 'generic', 'x', 'test-user')",
+        "INSERT INTO resource (workspace_id, path, value, resource_type, labels, created_by) VALUES
+         ('test-workspace', 'u/test-user/null_labels', '{}', 'generic', NULL, 'test-user'),
+         ('wm-fork-test-workspace', 'u/test-user/null_labels', '{}', 'generic', '{}', 'test-user'),
+         ('test-workspace', 'u/test-user/other_labels', '{}', 'generic', NULL, 'test-user'),
+         ('wm-fork-test-workspace', 'u/test-user/other_labels', '{}', 'generic', '{x}', 'test-user')",
         "INSERT INTO resource_type (workspace_id, name, schema, description, created_by) VALUES
          ('test-workspace', 'null_desc_rt', '{}', NULL, 'test-user'),
          ('wm-fork-test-workspace', 'null_desc_rt', '{}', '', 'test-user'),
@@ -2626,7 +2634,9 @@ async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyho
          ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/null_desc', 'resource', 1, 1, NULL),
          ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/other_desc', 'resource', 1, 1, NULL),
          ('test-workspace', 'wm-fork-test-workspace', 'null_desc_rt', 'resource_type', 1, 1, NULL),
-         ('test-workspace', 'wm-fork-test-workspace', 'other_desc_rt', 'resource_type', 1, 1, NULL)",
+         ('test-workspace', 'wm-fork-test-workspace', 'other_desc_rt', 'resource_type', 1, 1, NULL),
+         ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/null_labels', 'resource', 1, 1, NULL),
+         ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/other_labels', 'resource', 1, 1, NULL)",
     ] {
         sqlx::query(q).execute(&db).await?;
     }
@@ -2649,7 +2659,11 @@ async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyho
     paths.sort();
     assert_eq!(
         paths,
-        ["other_desc_rt", "u/test-user/other_desc"],
+        [
+            "other_desc_rt",
+            "u/test-user/other_desc",
+            "u/test-user/other_labels"
+        ],
         "{comparison}"
     );
 

@@ -91,7 +91,7 @@ async fn test_mcp_header_var_ref_requires_variable_scope(db: Pool<Postgres>) -> 
 
     let server = ApiServer::start(db.clone()).await?;
     let resp = reqwest::Client::new()
-        .get(format!(
+        .post(format!(
             "http://localhost:{}/api/w/test-workspace/resources/mcp_tools/u/test-user/mcp",
             server.addr.port()
         ))
@@ -127,7 +127,7 @@ async fn test_mcp_header_var_ref_requires_variable_scope(db: Pool<Postgres>) -> 
         .execute(&db)
         .await?;
         let resp = reqwest::Client::new()
-            .get(format!(
+            .post(format!(
                 "http://localhost:{}/api/w/test-workspace/resources/mcp_tools/u/test-user/mcp",
                 server.addr.port()
             ))
