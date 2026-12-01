@@ -128,6 +128,7 @@
 		starter = undefined,
 		onSent = undefined,
 		inputPreface,
+		actingOn,
 		workModeLock = undefined,
 		footerSettings,
 		initialInstructions = undefined,
@@ -169,6 +170,8 @@
 		/** After the composer hands a new turn to the host. */
 		onSent?: () => void
 		inputPreface?: Snippet
+		/** Where the session acts: first among the controls after the attach button. */
+		actingOn?: Snippet
 		/** Holds a session chat in Use, and says why in the picker. */
 		workModeLock?: WorkModeLock
 		/** The settings control at the footer's right edge, where the copilot puts its
@@ -200,7 +203,7 @@
 	let plusMenuOpen = $state(false)
 	let editingMessageIndex = $state<number | null>(null)
 	const groupChatItems = createChatItemGrouper()
-	const chatItems = $derived(groupChatItems(messages))
+	const chatItems = $derived(groupChatItems(messages, chatHost.groupingTools))
 
 	// Mounting a message parses its markdown, so a long transcript mounted at once blocks the
 	// page for every message in it. Only the tail is mounted when a transcript arrives; older
@@ -520,7 +523,7 @@
 			return
 		}
 		// Otherwise (folders / multi-select): summarize to avoid a flood of toasts. The only
-		// per-file rejection left is non-text content (binary files are skipped).
+		// per-file rejection left is binary content other than images.
 		const lead = added.length
 			? `Attached ${added.length}, skipped ${rejected.length}`
 			: `Skipped ${rejected.length} file${rejected.length === 1 ? '' : 's'}`
@@ -660,10 +663,9 @@
 			const entries = await readDroppedEntries(Array.from(dt.items ?? []))
 			const source: FileToAttach[] = entries.length > 0 ? entries : flatFiles
 			// Top-level files attach to the message (images were already reserved
-			// from dt.files before the walk). Folder children keep riding the
-			// session store as a snapshot — including nested images, which are
-			// deliberately NOT attached (the FSA path never extracts folder
-			// contents either); they are summarized as skipped there.
+			// from dt.files before the walk). Folder children ride the session store
+			// as a snapshot, nested images included: they become image rows the
+			// preview can show, never message attachments, as on the FSA path.
 			const topLevelText: File[] = []
 			const folderEntries: FileToAttach[] = []
 			for (const entry of source) {
@@ -903,6 +905,7 @@
 	const showFooterLeftControls = $derived(
 		!footerMessageShown &&
 			(canAttachFiles ||
+				!!actingOn ||
 				attachmentsOffReason !== undefined ||
 				showContextPicker ||
 				showAutonomyModeSelector ||
@@ -1563,6 +1566,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 										onchange={onFolderInputChange}
 									/>
 								{/if}
+								{@render actingOn?.()}
 								{#if showAutonomyModeSelector}
 									<AutonomyModePicker
 										mode={chatHost.autonomyMode}

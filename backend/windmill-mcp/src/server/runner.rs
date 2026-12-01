@@ -160,7 +160,7 @@ pub(super) enum McpMode {
     /// The token has no bound workspace (`workspace_id IS NULL`). Tools take an
     /// explicit `workspace_id` argument; the wrapped value is the raw bearer
     /// token, used to re-resolve auth per requested workspace.
-    Multi(String),
+    Multi(McpToken),
 }
 
 /// Everything a request carries besides its MCP payload.
@@ -207,7 +207,7 @@ impl<B: McpBackend> Runner<B> {
                 tracing::error!("MultiWorkspaceMcp set but McpToken missing");
                 ErrorData::internal_error("MCP token not found for multi-workspace session", None)
             })?;
-            McpMode::Multi(token.0.clone())
+            McpMode::Multi(token.clone())
         } else {
             let workspace_id = http_parts
                 .extensions
@@ -1094,6 +1094,29 @@ impl<B: McpBackend> Runner<B> {
             }
         };
 
+        // A token narrower than `mcp:all` reaches the Hub scripts its `mcp:hub:` apps list.
+        if is_hub && !scope_config.all {
+            let listed = match scope_config.hub_apps.as_deref() {
+                Some(apps) => self
+                    .backend
+                    .list_hub_scripts(Some(apps))
+                    .await
+                    .map_err(|e| ErrorData::internal_error(e.message, None))?
+                    .iter()
+                    .any(|s| s.version_id.to_string() == path),
+                None => false,
+            };
+            if !listed {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "Hub tool '{name}' is not in this token's selection. Add mcp:hub:<app> \
+                         (e.g. mcp:hub:slack) or use mcp:all."
+                    ),
+                    None,
+                ));
+            }
+        }
+
         // Validate script/flow scope
         if !is_hub && scope_config.granular {
             if tool_type == "script" && !scope_config.is_allowed("script", &path) {
@@ -1204,7 +1227,7 @@ impl<B: McpBackend> Runner<B> {
     async fn call_tool_multi(
         &self,
         base_auth: &B::Auth,
-        token: &str,
+        token: &McpToken,
         scope_config: &crate::common::scope::McpScopeConfig,
         read_only: bool,
         name: std::borrow::Cow<'static, str>,

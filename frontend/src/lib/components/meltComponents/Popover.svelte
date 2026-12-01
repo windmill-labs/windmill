@@ -242,10 +242,14 @@
 
 <svelte:window onkeydown={(e) => isOpen && hostActive() && onKeyDown(e)} />
 
+<!-- aria-expanded and data-state are set here: melt derives them from `forceVisible`, which is
+always on, so its own values call a closed popover open. -->
 <button
 	class={className}
 	use:melt={$_trigger}
 	aria-label="Popup button"
+	aria-expanded={isOpen}
+	data-state={isOpen ? 'open' : 'closed'}
 	{...triggerAttrs}
 	disabled={disablePopup || disabled}
 	onmouseenter={() => {

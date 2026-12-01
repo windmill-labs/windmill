@@ -90,7 +90,7 @@ async fn run(db: &Pool<Postgres>, port: u16, id: Uuid) -> Value {
 fn assert_omitted(v: &Value) {
     let s = v.as_str().unwrap_or_default();
     assert!(
-        s.starts_with("The following variable has been omitted for security reasons"),
+        s.starts_with("The following variable reference was not resolved"),
         "{v}"
     );
 }

@@ -18,7 +18,11 @@ import { ciTestBatchDeployed, ciTestBatchSkip } from "../../core/ci_test_batch.t
 import { sep as SEP } from "node:path";
 import * as wmill from "../../../gen/services.gen.ts";
 import { Resource } from "../../../gen/types.gen.ts";
-import { readInlinePathSync, readTextFile } from "../../utils/utils.ts";
+import {
+  inlinePathWithin,
+  readInlinePathSync,
+  readTextFile,
+} from "../../utils/utils.ts";
 import { isWorkspaceSpecificFile } from "../../core/specific_items.ts";
 import { getCurrentGitBranch } from "../../utils/git.ts";
 import {
@@ -78,6 +82,38 @@ export function validateFilesetPointer(
   }
 }
 
+/**
+ * A synced resource's `!inline` content pointer must name its own
+ * `<resource path>.resource.file.<ext>`, the only file a pull writes for it.
+ * The pointer is pulled verbatim from the stored value, so any other target
+ * would read an unrelated local file into the pushed resource.
+ */
+export function validateInlineResourcePointer(
+  ref: string,
+  remotePath: string,
+  localPath?: string,
+): void {
+  const normalize = (p: string) => p.replaceAll("\\", "/");
+  const pointer = normalize(ref);
+  const bases = [normalize(remotePath.replaceAll(SEP, "/"))];
+  if (localPath) {
+    bases.push(normalize(localPath).replace(/\.resource\.(ya?ml|json)$/, ""));
+  }
+  const ok = bases.some((base) => {
+    const prefix = base + ".resource.file.";
+    const ext = pointer.slice(prefix.length);
+    return pointer.startsWith(prefix) && ext !== "" && !ext.includes("/");
+  });
+  if (!ok) {
+    const expected = bases[0] + ".resource.file.<ext>";
+    throw new Error(
+      `Resource ${bases[0]} uses '!inline ${ref}', but a resource's content ` +
+        `file must live next to it, at '${expected}'. Move the file there and ` +
+        `update the '!inline' value to match.`,
+    );
+  }
+}
+
 export async function pushResource(
   workspace: string,
   remotePath: string,
@@ -85,10 +121,11 @@ export async function pushResource(
   localResource: ResourceFile,
   originalLocalPath?: string,
   wsSpecific?: boolean,
-  // Sync pushes reject non-canonical fileset pointers (the diff engine can
-  // only round-trip the canonical layout); the standalone `resource push`
-  // command pushes a single explicit file, where any pointer is fine.
-  enforceCanonicalFileset?: boolean,
+  // Sync pushes reject non-canonical fileset and content-file pointers (the
+  // diff engine can only round-trip the canonical layout, and the pointer is
+  // pulled data); the standalone `resource push` command pushes a single
+  // explicit file, where any pointer inside the current directory is fine.
+  enforceCanonicalPointers?: boolean,
   permissionedAsContext?: PermissionedAsContext,
 ): Promise<void> {
   remotePath = removeType(remotePath, "resource");
@@ -110,12 +147,15 @@ export async function pushResource(
   const resolveInlineContent = async () => {
     if (typeof localResource.value === "string" && localResource.value.startsWith("!inline_fileset ")) {
       const dirPath = localResource.value.split(" ")[1];
-      if (enforceCanonicalFileset) {
+      if (enforceCanonicalPointers) {
         validateFilesetPointer(dirPath, remotePath);
       }
-      localResource.value = await readFilesetDirectory(dirPath.replaceAll("/", SEP));
+      localResource.value = await readFilesetDirectory(inlinePathWithin(dirPath));
     } else if (localResource.value["content"]?.startsWith("!inline ")) {
       const basePath = localResource.value["content"].split(" ")[1];
+      if (enforceCanonicalPointers) {
+        validateInlineResourcePointer(basePath, remotePath, originalLocalPath);
+      }
 
       // If we're processing a branch-specific metadata file, read from branch-specific resource file
 

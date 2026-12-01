@@ -8,6 +8,7 @@ import { parseCount } from '$lib/parseCount'
 import { writable } from 'svelte/store'
 import { OidcService } from '$lib/gen'
 import { workspaceRolesErrors } from '$lib/workspaceRoles'
+import { clientIpHeaderError, trustedProxiesErrors } from '$lib/clientIpTrust'
 import { deepEqual } from 'fast-equals'
 
 /**
@@ -84,7 +85,10 @@ export interface Setting {
 		| 'accent_color'
 		| 'agent_workload_identity_issuers'
 		| 'mcp_external_idp'
+		| 'instance_ip_allowlist'
 		| 'workspace_roles'
+		/** Drawn by the Client IP page itself, beside what the server reports it trusts. */
+		| 'client_ip'
 	storage: SettingStorage
 	advancedToggle?: {
 		label: string
@@ -480,7 +484,7 @@ export const settings: Record<string, Setting[]> = {
 			key: 'nsjail_tmp_backing',
 			fieldType: 'select',
 			description:
-				'How <code>/tmp</code> is backed inside the nsjail sandbox. <strong>RAM (tmpfs)</strong> is the default — fast, with a hard size cap from <em>Nsjail tmpfs size</em>, but consumes worker memory. <strong>Disk (bind mount)</strong> uses a per-job directory on the worker disk — no RAM cost, but the only remaining per-file ceiling is <code>rlimit_fsize</code> (~1GB for python/ansible, unbounded for most other languages because they set <code>disable_rl: true</code>); pair with host disk monitoring or quotas.',
+				'How <code>/tmp</code> is backed inside the nsjail sandbox. <strong>RAM (tmpfs)</strong> is the default — fast, with a hard size cap from <em>Nsjail tmpfs size</em>, but consumes worker memory. <strong>Disk (bind mount)</strong> uses a per-job directory on the worker disk — no RAM cost, but the only remaining per-file ceiling is <code>rlimit_fsize</code> (1000 MiB for python/ansible/dbt, raise it per worker group with the <code>NSJAIL_RLIMIT_FSIZE_MB</code> env var; unbounded for most other languages because they set <code>disable_rl: true</code>); pair with host disk monitoring or quotas.',
 			storage: 'setting',
 			placeholder: 'tmpfs',
 			defaultValue: () => 'tmpfs',
@@ -872,6 +876,17 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting'
 		},
 		{
+			label: 'Require two-factor authentication',
+			description:
+				'Password logins ask for a code from an authenticator app. Users without two-factor authentication set it up at their next login.',
+			tooltip:
+				'Users cannot turn it off while this is on. OAuth and SAML logins are not affected: enforce two-factor authentication at the identity provider. Sessions that already exist are no longer renewed for users without it, so they end within 3 days by default.',
+			key: 'require_totp',
+			fieldType: 'boolean',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
 			label: 'Auto-login SSO provider',
 			description: 'Send the login page straight to this provider.',
 			tooltip:
@@ -944,6 +959,38 @@ export const settings: Record<string, Setting[]> = {
 	],
 	'DB Health': [],
 	'OIDC signing': [],
+	'Client IP': [
+		{
+			label: 'Trusted proxies',
+			key: 'trusted_proxies',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => trustedProxiesErrors(v).length === 0
+		},
+		{
+			label: 'Trust Cloudflare',
+			key: 'trust_cloudflare',
+			fieldType: 'client_ip',
+			storage: 'setting'
+		},
+		{
+			label: 'Client IP header',
+			key: 'client_ip_header',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => clientIpHeaderError(v) === undefined
+		},
+		{
+			label: 'IP allowlist',
+			description:
+				'Refuse every API request whose client address is not listed, before it is authenticated.',
+			key: 'instance_ip_allowlist',
+			fieldType: 'instance_ip_allowlist',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		}
+	],
 	Registries: [
 		{
 			label: 'Instance Python Version',
@@ -1120,6 +1167,16 @@ export const settings: Record<string, Setting[]> = {
 			key: 'ruby_repos',
 			fieldType: 'password',
 			placeholder: 'https://user:password@gems.foo.com/',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
+			label: 'CRAN repository URL',
+			description:
+				'CRAN mirror R scripts resolve and install packages from, instead of https://cloud.r-project.org (e.g. a Nexus or Posit Package Manager proxy). Also settable with the <code>CRAN_REPO_URL</code> environment variable',
+			key: 'cran_repo_url',
+			fieldType: 'password',
+			placeholder: 'https://user:password@nexus.foo.com/repository/cran/',
 			storage: 'setting',
 			ee_only: ''
 		},
@@ -1466,6 +1523,13 @@ export const instanceSettingsNavigationGroups = [
 				isEE: true
 			},
 			{
+				id: 'client_ip',
+				label: 'Client IP',
+				aiId: 'instance-settings-client-ip',
+				aiDescription:
+					'Which proxies are trusted to report the client address recorded in audit logs and used by login rate limits and token IP allowlists'
+			},
+			{
 				id: 'agent_workers',
 				label: 'Agent workers',
 				aiId: 'instance-settings-agent-workers',
@@ -1637,6 +1701,7 @@ export const tabToCategoryMap: Record<string, string> = {
 	websocket: 'WebSocket',
 	db_health: 'DB Health',
 	oidc_signing: 'OIDC signing',
+	client_ip: 'Client IP',
 	agent_workers: 'Agent workers',
 	lsp: 'LSP'
 }
@@ -1701,6 +1766,7 @@ export const categoryToTabMap: Record<string, string> = {
 	WebSocket: 'websocket',
 	'DB Health': 'db_health',
 	'OIDC signing': 'oidc_signing',
+	'Client IP': 'client_ip',
 	'Agent workers': 'agent_workers',
 	LSP: 'lsp'
 }

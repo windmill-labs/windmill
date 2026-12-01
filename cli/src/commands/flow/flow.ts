@@ -8,7 +8,11 @@ import { ciTestBatchDeployed, ciTestBatchSkip } from "../../core/ci_test_batch.t
 import { dirname, sep as SEP, resolve as pathResolve } from "node:path";
 import { stringify as yamlStringify } from "yaml";
 import { yamlParseFile } from "../../utils/yaml.ts";
-import { readTextFile, validateRequiredArgs } from "../../utils/utils.ts";
+import {
+  inlinePathWithin,
+  readTextFile,
+  validateRequiredArgs,
+} from "../../utils/utils.ts";
 import * as wmill from "../../../gen/services.gen.ts";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { buildFolderPath, getMetadataFileName, loadNonDottedPathsSetting } from "../../utils/resource_folders.ts";
@@ -181,7 +185,8 @@ export async function readLocalFlow(
   }
   const localFlow = (await yamlParseFile(localPath + "flow.yaml")) as FlowFile;
 
-  const fileReader = async (path: string) => await readTextFile(localPath + path);
+  const fileReader = async (path: string) =>
+    await readTextFile(inlinePathWithin(path, localPath));
   const missingFiles: string[] = [];
   await replaceInlineScripts(
     localFlow.value.modules,
@@ -683,7 +688,8 @@ async function preview(
   const localFlow = (await yamlParseFile(flowPath + "flow.yaml")) as FlowFile;
 
   // Replace inline scripts with their actual content
-  const fileReader = async (path: string) => await readTextFile(flowPath + path);
+  const fileReader = async (path: string) =>
+    await readTextFile(inlinePathWithin(path, flowPath));
   await replaceInlineScripts(
     localFlow.value.modules,
     fileReader,
