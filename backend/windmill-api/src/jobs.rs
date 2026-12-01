@@ -6115,7 +6115,7 @@ async fn list_waiting_approvals(
     let readable: std::collections::HashSet<Uuid> = if root_ids.is_empty() {
         Default::default()
     } else {
-        let mut tx = user_db.begin(&authed).await?;
+        let mut tx = user_db.begin_in_workspace(&authed, &w_id).await?;
         let ids = sqlx::query_scalar!("SELECT id FROM v2_job WHERE id = ANY($1)", &root_ids)
             .fetch_all(&mut *tx)
             .await?;
@@ -12873,7 +12873,11 @@ async fn list_completed_jobs(
     );
     confine_list_to_read_scope(&mut sqlb, &authed);
     let sql = sqlb.sql()?;
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = if w_id == "admins" && lq.all_workspaces.unwrap_or(false) {
+        user_db.begin(&authed).await?
+    } else {
+        user_db.begin_in_workspace(&authed, &w_id).await?
+    };
     let jobs = sqlx::query_as::<_, ListableCompletedJob>(&sql)
         .fetch_all(&mut *tx)
         .await?;
@@ -13546,7 +13550,7 @@ async fn list_asset_dispatch_edges(
     Query(query): Query<AssetDispatchEdgesQuery>,
 ) -> error::JsonResult<Vec<AssetDispatchEdge>> {
     let like = format!("{}%", query.path_start);
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = user_db.begin_in_workspace(&authed, &w_id).await?;
     let rows = sqlx::query!(
         r#"SELECT
               de.producer_job_id AS "producer_job_id!",
