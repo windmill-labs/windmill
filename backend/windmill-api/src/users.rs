@@ -86,6 +86,11 @@ async fn create_user(
     Json(nu): Json<NewUser>,
 ) -> Result<(StatusCode, String)> {
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    if nu.super_admin && windmill_api_auth::scopes::is_provision_token(&authed) {
+        return Err(Error::PermissionDenied(
+            "this token cannot create superadmin accounts".to_string(),
+        ));
+    }
     crate::users_oss::create_user(authed, db, webhook, argon2, nu).await
 }
 

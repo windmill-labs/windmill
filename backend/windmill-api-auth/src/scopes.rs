@@ -15,6 +15,16 @@ pub fn check_route_access(
     route_path: &str,
     http_method: &str,
 ) -> Result<()> {
+    if has_provision_scope(Some(token_scopes)) {
+        return if provision_route_allowed(route_path, http_method) {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied(format!(
+                "Access denied. A {PROVISION_SCOPE} token cannot access {route_path}"
+            )))
+        };
+    }
+
     // Map HTTP method to scope action (considering route context)
     let required_action = map_http_method_to_action(http_method, route_path);
 
@@ -404,6 +414,50 @@ const RUN_WHITELISTED_GET_PATHS: [&'static str; 35] = [
     "jobs/completed/get_timing/",
     "jobs/get_otel_traces/",
 ];
+
+/// Scope of a token that manages ordinary instance accounts and nothing else: whatever else
+/// the token carries, it reaches only [`provision_route_allowed`]'s routes, and those
+/// handlers refuse a superadmin or devops target ([`is_provision_token`]). A superadmin mints
+/// it with superadmin rights, which those routes require.
+pub const PROVISION_SCOPE: &str = "users:provision";
+
+pub fn has_provision_scope(scopes: Option<&[String]>) -> bool {
+    scopes.is_some_and(|s| s.iter().any(|x| x == PROVISION_SCOPE))
+}
+
+pub fn is_provision_token(authed: &crate::ApiAuthed) -> bool {
+    has_provision_scope(authed.scopes.as_deref())
+}
+
+/// Exact routes, so that a sibling added under one of them later (`cloud_trial_offer/go`,
+/// `tokens/*`) stays closed until listed. No route that changes an existing account's rights,
+/// credentials or identity belongs here, nor one that mints a credential other than a
+/// login link, whose handler already refuses privileged accounts.
+fn provision_route_allowed(route_path: &str, method: &str) -> bool {
+    let Some(suffix) = route_path.strip_prefix("/api/users/") else {
+        return false;
+    };
+    let one_segment = |prefix: &str| {
+        suffix
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    };
+    match method {
+        "GET" => {
+            one_segment("exists/")
+                || matches!(
+                    suffix,
+                    "whoami" | "list_as_super_admin" | "onboarding_profile" | "cloud_trial_offer"
+                )
+        }
+        "POST" => matches!(
+            suffix,
+            "create" | "login_links" | "onboarding_profile" | "cloud_trial_offer"
+        ),
+        "DELETE" => one_segment("delete/"),
+        _ => false,
+    }
+}
 
 /// Sentinel scope in app embed tokens. Grants nothing itself; `check_route_access`
 /// uses it to deny the workspace-wide job enumeration routes `jobs:read` would
