@@ -10,6 +10,7 @@
 	import { resource } from 'runed'
 	import { setGrant } from './access'
 	import {
+		covers,
 		detectNeeds,
 		neededByCaller,
 		neededByRunAs,
@@ -149,11 +150,7 @@
 		const access = shown?.access
 		if (mode === 'pending' && pending) return (i) => planned(pending, i)
 		if (mode === 'checked' && access) {
-			return (i) => {
-				if (access === 'all') return true
-				const write = access.get(`${i.kind}:${i.path}`)
-				return write !== undefined && (i.level === 'read' || write)
-			}
+			return (i) => access === 'all' || covers(access, i)
 		}
 		return undefined
 	})
