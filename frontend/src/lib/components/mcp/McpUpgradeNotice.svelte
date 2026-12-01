@@ -72,7 +72,7 @@
 	<Alert
 		type="info"
 		size="xs"
-		title="A new MCP toolset is available for {listed.length === 1
+		title="An improved MCP toolset is available for {listed.length === 1
 			? 'one'
 			: listed.length} of your connections"
 		actions={[{ label: 'Review and upgrade', onClick: review }]}
@@ -84,7 +84,7 @@
 		alwaysPortal
 		type="info"
 		showIcon={false}
-		title="Upgrade to the new MCP toolset"
+		title="Upgrade to the improved MCP toolset"
 		confirmationText="Upgrade {pluralize(selected.length, 'connection')}"
 		confirmDisabled={selected.length === 0}
 		loading={upgrading}
