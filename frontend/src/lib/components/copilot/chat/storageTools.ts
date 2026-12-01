@@ -66,7 +66,7 @@ const queryS3TableSchema = z.object({
 		.record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
 		.optional()
 		.describe(
-			'Keep the rows that match every filter, by column name. A number column takes a number or a comparison such as `">=10"` or `"!=0"`; a boolean column takes true or false; a text column takes a substring, matched ignoring case, or `"=value"` for an exact match.'
+			'Keep the rows that match every filter, by column name. A number column takes a number or a comparison such as `">=10"` or `"!=0"`; a date or timestamp column takes a comparison such as `">=2024-07-01"`; a boolean column takes true or false; any other column, and a date without a comparison, takes a substring, matched ignoring case, or `"=value"` for an exact match.'
 		),
 	sort: z
 		.object({ column: z.string(), desc: z.boolean().optional() })

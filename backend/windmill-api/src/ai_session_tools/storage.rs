@@ -259,13 +259,14 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 let csv_cut =
                     preview["content_type"] == "Csv" && content.lines().count() > CSV_PREVIEW_ROWS;
                 fit_text(&mut out, content, length < size, csv_cut);
-                if table_endpoint(key).is_some() {
-                    add_note(&mut out, QUERY_HINT);
-                }
             }
             None => {
                 out.insert("preview_unavailable".into(), preview["msg"].clone());
             }
+        }
+        // The text preview reads no .jsonl or .ndjson, which query_s3_table does.
+        if table_endpoint(key).is_some() {
+            add_note(&mut out, QUERY_HINT);
         }
     }
     Ok(pretty(&Value::Object(out)))
