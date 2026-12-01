@@ -727,15 +727,20 @@ pub async fn get_job_perms<'a, E: sqlx::PgExecutor<'a>>(
 const REBOUND_JOB_TOKEN_EXPIRY_SECS: i64 = 3600;
 
 /// `token`, a valid job JWT minted for `from_job`, re-signed for `to_job` with the same
-/// identity and rights. `None` for any other token: the signature and the `job_id` claim are
-/// what make it safe to take from an untrusted completion payload. Nothing here relates the
-/// two jobs: callers MUST take `to_job` from server-written state, as the flow `from_job` is a
-/// step of, or the result carries `from_job`'s rights into an unrelated run.
+/// identity and rights, or kept as is when it already names `to_job`. `None` for any other
+/// token: the signature and the `job_id` claim are what make it safe to take from an untrusted
+/// completion payload. Nothing here relates the two jobs: callers MUST take `to_job` from
+/// server-written state, as the flow `from_job` is a step of, or the result carries
+/// `from_job`'s rights into an unrelated run.
 pub async fn rebind_job_token(token: &str, from_job: &Uuid, to_job: &Uuid) -> Option<String> {
     let mut claims: JWTAuthClaims = jwt::decode_with_internal_secret(token.strip_prefix("jwt_")?)
         .await
         .ok()?;
-    if claims.job_id.as_deref() != Some(from_job.to_string().as_str()) {
+    let claimed = claims.job_id.as_deref();
+    if claimed == Some(to_job.to_string().as_str()) {
+        return Some(token.to_string());
+    }
+    if claimed != Some(from_job.to_string().as_str()) {
         return None;
     }
     claims.job_id = Some(to_job.to_string());
@@ -1057,6 +1062,72 @@ mod tests {
         SUPERADMIN_NOTIFICATION_EMAIL, SUPERADMIN_SECRET_EMAIL, SUPERADMIN_SYNC_EMAIL,
     };
     use crate::worker::max_job_duration_secs;
+
+    /// The completion payload's token is untrusted: only a genuine token of the completed job
+    /// may be carried over to its flow.
+    #[tokio::test]
+    async fn rebind_job_token_takes_only_a_signed_token_of_the_completed_job() {
+        use super::{create_jwt_token, rebind_job_token, JWTAuthClaims};
+        crate::jwt::JWT_SECRET.store(std::sync::Arc::new("rebind-test-secret".to_string()));
+        let (step, flow, other) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let authed = crate::db::Authed {
+            email: "a@windmill.dev".to_string(),
+            username: "a".to_string(),
+            is_admin: false,
+            is_operator: false,
+            groups: vec![],
+            folders: vec![],
+            scopes: Some(vec!["jobs:read".to_string()]),
+            token_prefix: None,
+            mcp_client: None,
+            capabilities: None,
+        };
+        let step_token = create_jwt_token(
+            authed,
+            "w",
+            60,
+            Some(step),
+            None,
+            None,
+            Some(vec!["jobs:read".to_string()]),
+        )
+        .await
+        .unwrap();
+        let claims = |t: String| async move {
+            crate::jwt::decode_with_internal_secret::<JWTAuthClaims>(
+                t.strip_prefix("jwt_").unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        let rebound = rebind_job_token(&step_token, &step, &flow).await.unwrap();
+        let c = claims(rebound.clone()).await;
+        assert_eq!(c.job_id, Some(flow.to_string()));
+        assert_eq!(c.scopes, Some(vec!["jobs:read".to_string()]));
+        assert_eq!(
+            rebind_job_token(&rebound, &uuid::Uuid::nil(), &flow).await,
+            Some(rebound.clone())
+        );
+
+        assert_eq!(rebind_job_token(&step_token, &other, &flow).await, None);
+        let mut forged = claims(step_token.clone()).await;
+        forged.exp += 1;
+        let forged = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &forged,
+            &jsonwebtoken::EncodingKey::from_secret(b"another-secret"),
+        )
+        .unwrap();
+        assert_eq!(
+            rebind_job_token(&format!("jwt_{forged}"), &step, &flow).await,
+            None
+        );
+    }
 
     #[test]
     fn reserved_on_behalf_of_identity_matches_every_sentinel_in_either_field() {

@@ -174,8 +174,10 @@ Symbols, not line numbers, are cited: they drift less.
   `v2_job_queue` row; its `exp` is sized for the longest run the instance allows, so it is not
   what ends it. The resolved identity is cached for at most `JOB_TOKEN_LIVENESS_TTL` (30s), which
   is how long a token outlives its job. Anything acting for a job after it leaves the queue
-  needs a token of a job still queued: flow-status updates mint one per level for the flow being
-  updated (`create_token_for_job`), never reusing the finished step's.
+  needs a token of a job still queued: each level of a flow-status update re-signs the finished
+  child's own token for the flow being updated (`rebind_job_token`, which takes only a validly
+  signed token naming that child), or mints one from the flow's rows when the child has none
+  (`create_token_for_job`).
 - **Every superadmin route refuses a job token**: `require_super_admin`
   (`windmill-api-auth/src/lib.rs`) errors on `authed.job_id.is_some()`. A script that needs
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
