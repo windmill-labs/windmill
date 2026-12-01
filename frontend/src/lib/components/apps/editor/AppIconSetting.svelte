@@ -87,7 +87,7 @@
 			</ToggleButtonGroup>
 			{#if kind === 'lucide'}
 				<div class="flex items-center gap-2">
-					<div class="w-56 min-w-0">
+					<div class="min-w-0">
 						<IconSelectInput
 							bind:value={() => lucide.name, (v) => v && setLucide({ name: v })}
 							floatingConfig={{ strategy: 'fixed', placement: 'bottom-start' }}
