@@ -1,0 +1,74 @@
+//! The `*/exists/{path}` endpoints must honor a path-scoped token. The route layer only
+//! checks the scope domain and action, so without the per-path check in each handler a
+//! token confined to one folder could probe every path in the workspace.
+
+use sqlx::{Pool, Postgres};
+use windmill_test_utils::*;
+
+const ROUTES: [(&str, &str); 5] = [
+    ("flows", "flows/exists"),
+    ("scripts", "scripts/exists/p"),
+    ("apps", "apps/exists"),
+    ("resources", "resources/exists"),
+    ("variables", "variables/exists"),
+];
+
+async fn exists(port: u16, route: &str, path: &str) -> anyhow::Result<(u16, String)> {
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://localhost:{port}/api/w/test-workspace/{route}/{path}"
+        ))
+        .header("Authorization", "Bearer SCOPED_TOKEN")
+        .send()
+        .await?;
+    Ok((resp.status().as_u16(), resp.text().await?))
+}
+
+#[sqlx::test(fixtures("base"))]
+async fn test_exists_endpoints_enforce_path_scope(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    for path in ["f/allowed/v", "f/other/v"] {
+        sqlx::query(
+            "INSERT INTO variable (workspace_id, path, value, is_secret, description)
+             VALUES ('test-workspace', $1, 'x', false, '')",
+        )
+        .bind(path)
+        .execute(&db)
+        .await?;
+    }
+    let scopes: Vec<String> = ROUTES
+        .iter()
+        .map(|(domain, _)| format!("{domain}:read:f/allowed/*"))
+        .collect();
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, scopes)
+         VALUES (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN',
+                 'test@windmill.dev', 'scoped', $1)",
+    )
+    .bind(&scopes)
+    .execute(&db)
+    .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    for (domain, route) in ROUTES {
+        let (status, body) = exists(port, route, "f/allowed/v").await?;
+        assert_eq!(status, 200, "{route} in scope: {body}");
+        let expected = if domain == "variables" {
+            "true"
+        } else {
+            "false"
+        };
+        assert_eq!(body, expected, "{route} in scope");
+
+        let (status, body) = exists(port, route, "f/other/v").await?;
+        assert_eq!(status, 403, "{route} out of scope: {body}");
+        assert!(
+            body.contains(&format!("Required scope: {domain}:read:f/other/v")),
+            "{route} out of scope: {body}"
+        );
+    }
+    Ok(())
+}
