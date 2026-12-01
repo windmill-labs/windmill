@@ -1,4 +1,5 @@
-import { OpenAPI } from '$lib/gen'
+// Not the `$lib/gen` barrel: public app pages reach this module, and must not load the client.
+import { OpenAPI } from '$lib/gen/core/OpenAPI'
 
 /** The icon an app's author picks for it. An image is held as `src`, its data URL, wherever the
  * app is read whole (an editor, a draft); the app list and the lite read return its `hash`
