@@ -261,7 +261,19 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 fit_text(&mut out, content, length < size, csv_cut);
             }
             None => {
-                out.insert("preview_unavailable".into(), preview["msg"].clone());
+                // The endpoint's "Preview is not available" reads to a model as if the user
+                // could not see the file either, even while it is open in the side panel.
+                let reason = match preview["msg"].as_str() {
+                    Some(m) if m.starts_with("Preview is not available") => {
+                        "it is not a text, table or image file"
+                    }
+                    Some(m) => m,
+                    None => "the server returned no content",
+                };
+                out.insert(
+                    "content".into(),
+                    format!("Not read by this tool: {reason}.").into(),
+                );
             }
         }
         // The text preview reads no .jsonl or .ndjson, which query_s3_table does.
