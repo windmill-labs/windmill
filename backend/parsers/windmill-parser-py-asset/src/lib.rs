@@ -902,6 +902,7 @@ def main():
         let input = r#"
 import wmill
 import wmill.client as sdk
+from wmill import Windmill as Client
 from wmill import get_variable as secret, task_script
 
 def main():
@@ -914,6 +915,9 @@ def main():
     client = wmill.Windmill()
     client.set_resource("f/ops/other_value", "f/ops/client_var_state", resource_type="any")
     sdk.set_resource("f/ops/aliased_module_state", {})
+    typed: wmill.Windmill = wmill.Windmill()
+    typed.set_resource("f/ops/v", "f/ops/typed_client_state")
+    Client().set_resource("f/ops/v", "f/ops/aliased_client_state")
     wmill.load_s3_file("s3:///a.csv", s3_resource_path="f/ops/bucket")
     wmill.run_script_async("8e5d6c4f1a2b3c4d")
     wmill.run_flow_async(path="f/ops/sync")
@@ -924,6 +928,7 @@ def main():
         assert_eq!(
             parse_assets(input).unwrap().references,
             vec![
+                reference(Resource, "f/ops/aliased_client_state", Write),
                 reference(Resource, "f/ops/aliased_module_state", Write),
                 reference(Resource, "f/ops/bucket", Read),
                 reference(Resource, "f/ops/client_state", Write),
@@ -931,6 +936,7 @@ def main():
                 reference(Resource, "f/ops/named_state", Write),
                 reference(Resource, "f/ops/positional_state", Write),
                 reference(Resource, "f/ops/state", Write),
+                reference(Resource, "f/ops/typed_client_state", Write),
                 reference(Variable, "f/ops/api_key", Read),
                 reference(Script, "f/ops/step", Task),
                 reference(Flow, "f/ops/sync", Run),
