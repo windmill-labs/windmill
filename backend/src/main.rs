@@ -8,8 +8,9 @@
 use anyhow::Context;
 use monitor::{
     flush_pending_log_files_to_object_store, load_base_url, load_otel,
-    reload_critical_alerts_on_db_oversize, reload_delete_logs_periodically_setting,
-    reload_indexer_config, reload_instance_python_version_setting, reload_maven_repos_setting,
+    reload_cran_repo_url_setting, reload_critical_alerts_on_db_oversize,
+    reload_delete_logs_periodically_setting, reload_indexer_config,
+    reload_instance_python_version_setting, reload_maven_repos_setting,
     reload_maven_settings_xml_setting, reload_no_default_maven_setting,
     reload_nuget_config_setting, reload_powershell_repo_pat_setting,
     reload_powershell_repo_url_setting, reload_ruby_repos_setting,
@@ -41,26 +42,27 @@ use windmill_common::{
         AI_CONFIG_SETTING, API_BASE_URL_APPLIES_TO_SETTING, API_BASE_URL_SETTING,
         APP_WORKSPACED_ROUTE_SETTING, AUDIT_LOG_RETENTION_DAYS_SETTING, BASE_URL_SETTING,
         BUNFIG_INSTALL_SCOPES_SETTING, BUN_INSTALL_MIN_RELEASE_AGE_SETTING,
-        CONCURRENCY_KEY_MAX_QUEUED_SETTING, CONCURRENCY_LIMIT_IN_ORDER_SETTING,
-        CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING, CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING,
-        CRITICAL_ALERT_MUTE_UI_SETTING, CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART_SETTING,
-        CRITICAL_ERROR_CHANNELS_SETTING, CUSTOM_TAGS_SETTING, DEFAULT_TAGS_PER_WORKSPACE_SETTING,
-        DEFAULT_TAGS_WORKSPACES_SETTING, DEPENDENCY_JOB_TAG_SETTING,
-        DEV_WORKSPACE_ISOLATION_SETTING, DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING,
-        DEV_WORKSPACE_TAG_SUFFIX_SETTING, DISABLE_PASSWORD_LOGIN_SETTING, EMAIL_DOMAIN_SETTING,
-        ENV_SETTINGS, EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING,
-        EXTRA_PIP_INDEX_URL_SETTING, FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING,
-        HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING, HTTP_ROUTE_WORKSPACED_ROUTE_SETTING,
-        HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING, INDEXER_SETTING,
-        INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
+        CARGO_REGISTRIES_SETTING, CONCURRENCY_KEY_MAX_QUEUED_SETTING,
+        CONCURRENCY_LIMIT_IN_ORDER_SETTING, CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING,
+        CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING, CRITICAL_ALERT_MUTE_UI_SETTING,
+        CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART_SETTING, CRITICAL_ERROR_CHANNELS_SETTING,
+        CUSTOM_TAGS_SETTING, DEFAULT_TAGS_PER_WORKSPACE_SETTING, DEFAULT_TAGS_WORKSPACES_SETTING,
+        DEPENDENCY_JOB_TAG_SETTING, DEV_WORKSPACE_ISOLATION_SETTING,
+        DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING, DEV_WORKSPACE_TAG_SUFFIX_SETTING,
+        DISABLE_PASSWORD_LOGIN_SETTING, EMAIL_DOMAIN_SETTING, ENV_SETTINGS,
+        EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
+        FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
+        HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING,
+        INDEXER_SETTING, INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
         JOB_DEFAULT_TIMEOUT_SECS_SETTING, JOB_ISOLATION_SETTING, JWT_SECRET_SETTING,
         KEEP_JOB_DIR_SETTING, LICENSE_KEY_SETTING, MAVEN_REPOS_SETTING, MAVEN_SETTINGS_XML_SETTING,
         MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING, MONITOR_LOGS_ON_OBJECT_STORE_SETTING,
-        NO_DEFAULT_MAVEN_SETTING, NPM_CONFIG_REGISTRY_SETTING, NSJAIL_TMPFS_SIZE_MB_SETTING,
-        NSJAIL_TMP_BACKING_SETTING, NUGET_CONFIG_SETTING, OAUTH_SETTING, OTEL_SETTING,
-        OTEL_TRACES_RETENTION_SECS_SETTING, OTEL_TRACING_PROXY_SETTING, PIP_INDEX_URL_SETTING,
-        POWERSHELL_REPO_PAT_SETTING, POWERSHELL_REPO_URL_SETTING, PREVIEW_TAGS_OVERRIDE_SETTING,
-        REQUEST_SIZE_LIMIT_SETTING, REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
+        NO_DEFAULT_MAVEN_SETTING, NPMRC_SETTING, NPM_CONFIG_REGISTRY_SETTING,
+        NSJAIL_TMPFS_SIZE_MB_SETTING, NSJAIL_TMP_BACKING_SETTING, NUGET_CONFIG_SETTING,
+        OAUTH_SETTING, OTEL_SETTING, OTEL_TRACES_RETENTION_SECS_SETTING,
+        OTEL_TRACING_PROXY_SETTING, PIP_INDEX_URL_SETTING, POWERSHELL_REPO_PAT_SETTING,
+        POWERSHELL_REPO_URL_SETTING, PREVIEW_TAGS_OVERRIDE_SETTING, REQUEST_SIZE_LIMIT_SETTING,
+        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, REQUIRE_TOTP_SETTING,
         RESTART_COORDINATION_SETTING, RETENTION_PERIOD_SECS_OVERRIDES_SETTING,
         RETENTION_PERIOD_SECS_SETTING, RUBY_REPOS_SETTING, SAML_METADATA_SETTING,
         SANDBOX_IMAGE_CACHE_MAX_MB_SETTING, SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING,
@@ -136,26 +138,28 @@ use crate::monitor::{
     load_dev_workspace_isolation_skip_non_dev_forks, load_dev_workspace_tag_suffix,
     load_disable_password_login, load_fork_workspace_tag_append_fork_suffix, load_keep_job_dir,
     load_mcp_disable_token_query_param, load_metrics_debug_enabled, load_preview_tags_override,
-    load_require_preexisting_user, load_retention_period_overrides, load_tag_per_workspace_enabled,
-    load_tag_per_workspace_workspaces, load_workspace_fairness_duration_secs,
-    load_workspace_fairness_enabled, load_workspace_fairness_max_percent,
-    load_workspace_fairness_min_total, load_workspace_max_queued_jobs, monitor_db,
-    reload_app_workspaced_route_setting, reload_audit_log_retention_days_setting,
-    reload_base_url_setting, reload_bun_install_min_release_age_setting,
-    reload_bunfig_install_scopes_setting, reload_critical_alert_mute_ui_setting,
+    load_require_preexisting_user, load_require_totp, load_retention_period_overrides,
+    load_tag_per_workspace_enabled, load_tag_per_workspace_workspaces,
+    load_workspace_fairness_duration_secs, load_workspace_fairness_enabled,
+    load_workspace_fairness_max_percent, load_workspace_fairness_min_total,
+    load_workspace_max_queued_jobs, monitor_db, reload_app_workspaced_route_setting,
+    reload_audit_log_retention_days_setting, reload_base_url_setting,
+    reload_bun_install_min_release_age_setting, reload_bunfig_install_scopes_setting,
+    reload_cargo_registries_setting, reload_critical_alert_mute_ui_setting,
     reload_critical_alert_mute_zombie_job_restart_setting,
     reload_critical_alerts_on_token_expiry_setting, reload_critical_error_channels_setting,
     reload_extra_pip_index_url_setting, reload_http_route_default_allowed_origins_setting,
     reload_http_route_workspaced_route_setting, reload_hub_api_secret_setting,
     reload_hub_base_url_setting, reload_instance_events_webhook_setting,
     reload_job_default_timeout_setting, reload_job_isolation_setting, reload_jwt_secret_setting,
-    reload_license_key, reload_npm_config_registry_setting, reload_nsjail_tmp_backing_setting,
-    reload_nsjail_tmpfs_size_setting, reload_otel_traces_retention_secs_setting,
-    reload_otel_tracing_proxy_setting, reload_pip_index_url_setting,
-    reload_retention_period_setting, reload_sandbox_image_cache_max_setting,
-    reload_sandbox_image_default_registry_setting, reload_sandbox_image_max_size_setting,
-    reload_sandbox_image_pull_policy_setting, reload_sandbox_registry_auth_setting,
-    reload_scim_token_setting, reload_service_log_retention_secs_setting, reload_smtp_config,
+    reload_license_key, reload_npm_config_registry_setting, reload_npmrc_setting,
+    reload_nsjail_tmp_backing_setting, reload_nsjail_tmpfs_size_setting,
+    reload_otel_traces_retention_secs_setting, reload_otel_tracing_proxy_setting,
+    reload_pip_index_url_setting, reload_retention_period_setting,
+    reload_sandbox_image_cache_max_setting, reload_sandbox_image_default_registry_setting,
+    reload_sandbox_image_max_size_setting, reload_sandbox_image_pull_policy_setting,
+    reload_sandbox_registry_auth_setting, reload_scim_token_setting,
+    reload_service_log_retention_secs_setting, reload_smtp_config,
     reload_store_audit_logs_s3_setting, reload_uv_exclude_newer_setting,
     reload_uv_index_strategy_setting, reload_uv_python_install_mirror_setting,
     reload_worker_config, MonitorIteration,
@@ -1259,6 +1263,9 @@ Windmill Community Edition {GIT_VERSION}
         #[cfg(all(feature = "private", feature = "enterprise"))]
         let otel_killpill_rx = killpill_rx.resubscribe();
 
+        if !(server_mode || mcp_mode || indexer_mode) {
+            windmill_common::client_ip::serve_local_jobs_only();
+        }
         let server_f = async {
             if !is_agent {
                 if let Some(db) = conn.as_sql() {
@@ -1613,6 +1620,23 @@ Windmill Community Edition {GIT_VERSION}
         // internal url so the workers get past that oneshot before it builds its router.
         // Ordering `server_f` first makes them wait out the whole build instead.
         if mcp_mode {
+            // No monitor loop delivers setting changes here, and the MCP server enforces token IP
+            // allowlists too: a proxy the main API stopped trusting must not stay trusted here.
+            if let Some(db) = conn.as_sql() {
+                let db = db.clone();
+                let mut killpill_rx = killpill_tx.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = killpill_rx.recv() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(*LISTEN_NEW_EVENTS_INTERVAL_SEC)) => {
+                                windmill_common::client_ip::reload(&db).await;
+                                windmill_common::instance_ip_allowlist::reload(&db).await;
+                            }
+                        }
+                    }
+                });
+            }
             futures::try_join!(workers_f, server_f)?;
         } else {
             futures::try_join!(
@@ -2034,6 +2058,7 @@ async fn process_notify_event(
                     reload_instance_python_version_setting(conn).await
                 }
                 NPM_CONFIG_REGISTRY_SETTING => reload_npm_config_registry_setting(conn).await,
+                NPMRC_SETTING => reload_npmrc_setting(conn).await,
                 BUNFIG_INSTALL_SCOPES_SETTING => reload_bunfig_install_scopes_setting(conn).await,
                 NUGET_CONFIG_SETTING => reload_nuget_config_setting(conn).await,
                 POWERSHELL_REPO_URL_SETTING => reload_powershell_repo_url_setting(conn).await,
@@ -2042,6 +2067,10 @@ async fn process_notify_event(
                 MAVEN_SETTINGS_XML_SETTING => reload_maven_settings_xml_setting(conn).await,
                 NO_DEFAULT_MAVEN_SETTING => reload_no_default_maven_setting(conn).await,
                 RUBY_REPOS_SETTING => reload_ruby_repos_setting(conn).await,
+                windmill_common::global_settings::CRAN_REPO_URL_SETTING => {
+                    reload_cran_repo_url_setting(conn).await
+                }
+                CARGO_REGISTRIES_SETTING => reload_cargo_registries_setting(conn).await,
                 WORKSPACE_REGISTRIES_SETTING => reload_workspace_registries_setting(conn).await,
                 HUB_API_SECRET_SETTING => reload_hub_api_secret_setting(conn).await,
                 KEEP_JOB_DIR_SETTING => {
@@ -2067,6 +2096,12 @@ async fn process_notify_event(
                 DISABLE_PASSWORD_LOGIN_SETTING => {
                     load_disable_password_login(db).await;
                 }
+                REQUIRE_TOTP_SETTING => {
+                    load_require_totp(db).await;
+                }
+                k if windmill_common::client_ip::SETTING_KEYS.contains(&k) => {
+                    windmill_common::client_ip::reload(db).await;
+                }
                 windmill_common::global_settings::WORKSPACE_ROLES_SETTING => {
                     windmill_common::roles::invalidate_all_roles_cache();
                 }
@@ -2075,6 +2110,9 @@ async fn process_notify_event(
                 }
                 windmill_common::global_settings::MCP_EXTERNAL_IDP_SETTING => {
                     crate::monitor::load_mcp_external_idp(db).await;
+                }
+                windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING => {
+                    windmill_common::instance_ip_allowlist::reload(db).await;
                 }
                 API_BASE_URL_SETTING => {
                     load_api_base_url(db).await;

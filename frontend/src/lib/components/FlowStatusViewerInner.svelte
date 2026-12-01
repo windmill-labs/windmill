@@ -13,8 +13,10 @@
 		type CompletedJob,
 		type WorkflowStatus,
 		type FlowNote,
-		type FlowValue
+		type FlowValue,
+		ConcurrencyGroupsService
 	} from '$lib/gen'
+	import { getDbClockNow } from '$lib/forLater'
 	import FlowJobResult from './FlowJobResult.svelte'
 	import WorkflowTimeline from './WorkflowTimeline.svelte'
 	import DisplayResult from './DisplayResult.svelte'
@@ -39,6 +41,7 @@
 	import { deepEqual } from 'fast-equals'
 	import FlowTimeline from './FlowTimeline.svelte'
 	import { dfs } from './flows/dfs'
+	import { resolveLoadedExpandedSubflowStep } from './flows/expandedSubflowStep'
 	import { dfs as dfsPreviousResults } from '$lib/components/flows/previousResults'
 	import Alert from './common/alert/Alert.svelte'
 	import FlowGraphViewerStep from './FlowGraphViewerStep.svelte'
@@ -83,7 +86,6 @@
 
 	let {
 		flowState: flowStateStore,
-		retryStatus,
 		suspendStatus,
 		hideDownloadInGraph,
 		hideTimeline,
@@ -347,6 +349,49 @@
 
 	let selectionManager = new SelectionManager()
 
+	function onGraphSelect(e: string | FlowModule) {
+		subflowPathChain = undefined
+		if (rightColumnSelect != 'node_definition' && rightColumnSelect != 'tracing') {
+			rightColumnSelect = 'node_status'
+		}
+		if (typeof e == 'string') {
+			if (e == 'Input') {
+				selectedNode = 'start'
+				stepDetail = undefined
+			} else if (e == 'Result') {
+				selectedNode = 'end'
+				stepDetail = 'end'
+			} else {
+				const id = e.startsWith(AI_TOOL_CALL_PREFIX) ? e.split('-').pop() : e
+				const resolved = resolveLoadedExpandedSubflowStep(
+					e,
+					job?.raw_flow?.modules ?? [],
+					expandedSubflows ?? {}
+				)
+				stepDetail =
+					resolved?.module ?? dfs(job?.raw_flow?.modules ?? [], (m) => m).find((m) => m?.id === id)
+				subflowPathChain = resolved?.pathChain
+				selectedNode = e
+				if (e.startsWith(AI_TOOL_CALL_PREFIX)) {
+					const [_prefix, agentModuleId, j, _toolModuleId] = e.split('-')
+					const parentLoopsPrefix = getParentLoopsPrefix(agentModuleId)
+					const jIdx = Number(j)
+					const storeKey = parentLoopsPrefix + agentModuleId + '-' + jIdx
+					toolCallStore?.addToolCallToLoad(storeKey)
+				}
+			}
+		} else {
+			stepDetail = e
+			selectedNode = e.id
+		}
+	}
+
+	/** Selects a step from outside the graph, as a click on its node does. */
+	export function selectStep(id: string) {
+		selectionManager.selectId(id)
+		onGraphSelect(id)
+	}
+
 	function onFlowModuleId() {
 		let modId = flowJobIds?.moduleId
 		if (modId) {
@@ -394,6 +439,13 @@
 			}
 			moduleState[key] = newState
 			return
+		}
+
+		// The attempt picked on the graph lives in the top states only: the step's own viewer does
+		// not hold it, so its writes must not drop it. A copy: the same `newValue` is written to the
+		// viewer's own states too, and a pick left there would be written back over the next one.
+		if (!('selectedAttempt' in newValue) && moduleState[key]?.selectedAttempt != undefined) {
+			newValue = { ...newValue, selectedAttempt: moduleState[key].selectedAttempt }
 		}
 
 		if (moduleState[key]?.selectedForLoopSetManually) {
@@ -578,18 +630,12 @@
 		if (status.preprocessor_module) {
 			innerModules.unshift(status.preprocessor_module)
 		}
-		updateInnerModules()
+		updateInnerModules(status)
 
-		let count = status.retry?.fail_count
-		if (count) {
-			retryStatus.val[jobId ?? ''] = count
-		} else if (retryStatus.val[jobId ?? ''] != undefined) {
-			delete retryStatus.val[jobId ?? '']
-		}
 		let jobStatus = job?.flow_status?.modules?.[job?.flow_status.step]
 
 		if (jobStatus && jobStatus.count != undefined) {
-			suspendStatus.val[jobId ?? ''] = { nb: jobStatus.count, job: job! }
+			suspendStatus.val[jobId ?? ''] = { nb: jobStatus.count, job: job!, prefix }
 		} else if (suspendStatus.val[jobId ?? ''] != undefined) {
 			delete suspendStatus.val[jobId ?? '']
 		}
@@ -634,9 +680,172 @@
 		setIteration(position, lastStarted, false, mod.id ?? '', true)
 	}, 2000)
 
-	function updateInnerModules() {
+	const NIL_JOB = '00000000-0000-0000-0000-000000000000'
+
+	// An approval's wait, and its denial or timeout, are recorded on the step after the one that
+	// asks for it (a virtual `<id>-v` step when it is the last), which fails without a job. The run
+	// ended at the approval, so that is the step to mark. The error name is gone when an error
+	// handler ran; a script or subflow step cannot otherwise fail without a job, unlike a branch or
+	// loop whose predicate or iterator threw.
+	let deniedApprovalId: string | undefined = $state(undefined)
+	// The step the denial is recorded on, which the error handler's state names as the one
+	// that failed. The handler itself is only given the denial error, with no step.
+	let deniedStepId: string | undefined = undefined
+	function findDeniedApproval(
+		status: FlowStatus
+	): { approval: string | undefined; step: string | undefined } | undefined {
+		const raw = job?.raw_flow?.modules
+		const i = status.modules.findIndex((m) => m.type === 'Failure' && m.job === NIL_JOB)
+		if (i < 1 || status.modules[i - 1].type !== 'Success' || !raw?.[i - 1]?.suspend) {
+			return undefined
+		}
+		const errorName = job?.['result']?.error?.name
+		const nextType = raw[i]?.value.type
+		return ['SuspendedDisapproved', 'SuspendedTimedOut'].includes(errorName) ||
+			!['branchone', 'branchall', 'forloopflow', 'whileloopflow'].includes(nextType ?? '')
+			? { approval: status.modules[i - 1].id, step: status.modules[i].id }
+			: undefined
+	}
+
+	/** The step an error handler's marker hangs from: the approval, when the run ended there. */
+	function failedStepOf(mod: FlowStatusModule): string | undefined {
+		const parent = mod['parent_module']
+		return parent != undefined && parent === deniedStepId ? deniedApprovalId : parent
+	}
+
+	/** The step waiting for or running its next attempt, if any. */
+	let retryingStepId: string | undefined = undefined
+
+	// A concurrency limit moves a waiting step's due time each time it holds it back, often by
+	// only a few seconds, so a step still waiting once that time has passed is read again, at
+	// most every 5s. The parent flow does not change meanwhile, hence the timer below.
+	const waitingStepChecks = new Map<string, number>()
+	// A step's concurrency key is written as it is queued: one without can never be held, so
+	// past the end of its sleep only a change of the parent flow can change what it waits for.
+	const unlimitedSteps = new Set<string>()
+	function waitingStepDue(mod: FlowStatusModule): boolean {
+		const last = waitingStepChecks.get(mod.job ?? '')
+		if (last != undefined && Date.now() - last < 5000) return false
+		const scheduledFor = localModuleStates[mod.id ?? '']?.scheduled_for
+		return scheduledFor == undefined || new Date(scheduledFor) <= getDbClockNow()
+	}
+
+	function loadWaitingStep(mod: FlowStatusModule, retrying: boolean) {
+		waitingStepChecks.set(mod.job ?? '', Date.now())
+		const workspace = workspaceId ?? $operatingWorkspace ?? ''
+		Promise.all([
+			JobService.getJob({ workspace, id: mod.job ?? '', noLogs: true, noCode: true }),
+			ConcurrencyGroupsService.getConcurrencyKeyStatus({ id: mod.job ?? '' }).catch(() => undefined)
+		])
+			.then(([job, held]) => {
+				// The step may have started or ended while this was in flight.
+				const now = innerModules?.find((m) => m.id === mod.id)
+				if (now?.type !== 'WaitingForExecutor' || now.job !== mod.job) return
+				if (held === null) unlimitedSteps.add(mod.job ?? '')
+				const scheduledFor: string | undefined = job?.['scheduled_for']
+				// Once let in, a held job only waits for a worker.
+				const waiting_reason: GraphModuleState['waiting_reason'] =
+					held?.deferred_from && !held.released_at
+						? 'concurrency'
+						: scheduledFor &&
+							  new Date(scheduledFor) > getDbClockNow() &&
+							  !retrying &&
+							  sleepsBefore(mod.id)
+							? 'sleep'
+							: undefined
+				setModuleState(mod.id ?? '', {
+					type: mod.type,
+					scheduled_for: job?.['scheduled_for'],
+					waiting_reason,
+					concurrency_key: waiting_reason === 'concurrency' ? held?.key : undefined,
+					held_since:
+						waiting_reason === 'concurrency' ? (held?.deferred_from ?? undefined) : undefined,
+					job_id: job?.id,
+					parent_module: failedStepOf(mod),
+					args: job?.args,
+					tag: job?.tag,
+					script_hash: job?.script_hash
+				})
+				// So the timeline draws the wait while it lasts.
+				if (waiting_reason && job?.created_at)
+					setDurationStatusByJob(
+						mod.id ?? '',
+						job.id,
+						{ created_at: new Date(job.created_at).getTime() },
+						true
+					)
+			})
+			.catch((e) => {
+				console.error(`Could not load inner module for job ${mod.job}`, e)
+			})
+	}
+
+	$effect(() => {
+		if (job?.type !== 'QueuedJob' || isReplay) return
+		const id = setInterval(() => {
+			innerModules?.forEach((mod) => {
+				if (
+					mod.type === 'WaitingForExecutor' &&
+					(!unlimitedSteps.has(mod.job ?? '') ||
+						localModuleStates[mod.id ?? '']?.waiting_reason === 'sleep') &&
+					waitingStepDue(mod)
+				) {
+					loadWaitingStep(mod, mod.id === retryingStepId)
+				}
+			})
+		}, 5000)
+		return () => clearInterval(id)
+	})
+
+	/** Whether the step before `id` sleeps once done, which pushes `id` back by that long. */
+	function sleepsBefore(id: string | undefined): boolean {
+		const raw = job?.raw_flow?.modules ?? []
+		const i = raw.findIndex((m) => m.id === id)
+		return i > 0 && !!raw[i - 1].sleep
+	}
+	function updateInnerModules(status: FlowStatus) {
+		const found = findDeniedApproval(status)
+		const denied = found?.approval
+		deniedApprovalId = denied
+		deniedStepId = found?.step
+		if (denied != undefined && localModuleStates[denied]?.type !== 'Failure') {
+			setModuleState(denied, { type: 'Failure' })
+		}
+		// While a step waits for its next attempt, its module status is replaced and its failed
+		// attempts are only in the flow's `retry`. That belongs to the current step unless its
+		// attempts are already another step's: `retry` is only cleared when a step succeeds, so
+		// a step that failed with continue_on_error leaves its own behind for the next one.
+		const failedJobs = status.retry?.failed_jobs ?? []
+		const retryingId =
+			failedJobs.length && !status.modules.some((m) => m.failed_retries?.includes(failedJobs[0]))
+				? status.modules[status.step]?.id
+				: undefined
+		retryingStepId = retryingId
+		const claimedAttempts = new Set<string>()
 		if (localModuleStates) {
 			innerModules?.forEach((mod, i) => {
+				// The step's job may have loaded before this flow recorded the step as failed.
+				if (mod.type === 'Failure' && localModuleStates[mod.id ?? '']?.type === 'Success') {
+					setModuleState(mod.id ?? '', { type: 'Failure' })
+				}
+				// The step after an approval step is the one that waits for it.
+				const approvalStep = innerModules?.[i - 1]
+				const approvalWait =
+					mod.id &&
+					job?.id &&
+					approvalStep?.id &&
+					approvalStep.type === 'Success' &&
+					mod.type === 'WaitingForEvents'
+						? {
+								job: job.id,
+								workspace: job.workspace_id,
+								step: approvalStep.id,
+								required: mod.count ?? 1
+							}
+						: undefined
+				if (mod.id && !deepEqual(approvalWait, localModuleStates[mod.id]?.approval_wait)) {
+					setModuleState(mod.id, { approval_wait: approvalWait })
+				}
 				if (mod.type === 'WaitingForEvents' && innerModules?.[i - 1]?.type === 'Success') {
 					setModuleState(mod.id ?? '', {
 						type: mod.type,
@@ -644,33 +853,9 @@
 						tag: job?.tag,
 						script_hash: job?.script_hash
 					})
-				} else if (
-					mod.type === 'WaitingForExecutor' &&
-					localModuleStates[mod.id ?? '']?.scheduled_for == undefined
-				) {
+				} else if (mod.type === 'WaitingForExecutor' && waitingStepDue(mod)) {
 					if (!isReplay) {
-						JobService.getJob({
-							workspace: workspaceId ?? $operatingWorkspace ?? '',
-							id: mod.job ?? '',
-							noLogs: true,
-							noCode: true
-						})
-							.then((job) => {
-								const newState = {
-									type: mod.type,
-									scheduled_for: job?.['scheduled_for'],
-									job_id: job?.id,
-									parent_module: mod['parent_module'],
-									args: job?.args,
-									tag: job?.tag,
-									script_hash: job?.script_hash
-								}
-
-								setModuleState(mod.id ?? '', newState)
-							})
-							.catch((e) => {
-								console.error(`Could not load inner module for job ${mod.job}`, e)
-							})
+						loadWaitingStep(mod, mod.id === retryingId)
 					}
 				} else if (
 					(mod.flow_jobs || mod.branch_chosen) &&
@@ -703,6 +888,52 @@
 						flow_jobs_duration: mod.flow_jobs_duration,
 						flow_jobs: mod.flow_jobs,
 						iteration_total: mod.iterator?.itered_len ?? mod.flow_jobs?.length
+					})
+				}
+
+				// A preprocessor retry is written at step -1, which jsonb_set reads as the last
+				// step: ignore it there until that step starts.
+				// The step after one that failed with continue_on_error is stored with that step's
+				// attempts too, so an attempt belongs to the first step that lists it.
+				const ownAttempts =
+					mod.type !== 'WaitingForPriorSteps'
+						? mod.failed_retries?.filter((id) => !claimedAttempts.has(id))
+						: undefined
+				ownAttempts?.forEach((id) => claimedAttempts.add(id))
+				const attempts = ownAttempts?.length
+					? ownAttempts
+					: mod.id != undefined && mod.id === retryingId
+						? failedJobs
+						: undefined
+				// The step's own job is its last attempt, unless it is still one of the failed ones
+				// while the next waits to be scheduled.
+				const lastJob =
+					attempts?.length && mod.job && mod.job !== NIL_JOB && !attempts.includes(mod.job)
+						? mod.job
+						: undefined
+				const attemptJobs = attempts?.length
+					? [...attempts, ...(lastJob ? [lastJob] : [])]
+					: undefined
+				const attemptJobsSuccess = attemptJobs?.map((id) =>
+					id === lastJob
+						? mod.type === 'Success'
+							? true
+							: mod.type === 'Failure'
+								? false
+								: undefined
+						: false
+				)
+				const current = localModuleStates[mod.id ?? '']
+				if (
+					!deepEqual(attempts, current?.failed_retries) ||
+					!deepEqual(attemptJobs, current?.attempt_jobs) ||
+					!deepEqual(attemptJobsSuccess, current?.attempt_jobs_success)
+				) {
+					setModuleState(mod.id ?? '', {
+						retries: attempts?.length,
+						failed_retries: attempts,
+						attempt_jobs: attemptJobs,
+						attempt_jobs_success: attemptJobsSuccess
 					})
 				}
 
@@ -970,6 +1201,10 @@
 		}
 	}
 
+	function pickedAttempt(mod: FlowStatusModule): string | undefined {
+		return getTopModuleStates?.[buildSubflowKey(mod.id ?? '', prefix)]?.selectedAttempt
+	}
+
 	// A running parallel module keeps this flow's own id in `job` (its children are only in
 	// `flow_jobs`), so passing it through would make the nested viewer watch this flow again.
 	function innerViewerJobId(mod: FlowStatusModule): string {
@@ -1006,7 +1241,7 @@
 						args: job.args,
 						tag: job.tag,
 						started_at,
-						parent_module: mod['parent_module'],
+						parent_module: failedStepOf(mod),
 						script_hash: job.script_hash,
 						workflow_as_code_status: job['workflow_as_code_status']
 					},
@@ -1022,7 +1257,7 @@
 					true
 				)
 			} else {
-				const parent_module = mod['parent_module']
+				const parent_module = failedStepOf(mod)
 
 				// Delete existing failure node attached to the same parent module
 				removeFailureNode(id, parent_module)
@@ -1031,7 +1266,12 @@
 					id,
 					{
 						args: job.args,
-						type: job['success'] ? 'Success' : 'Failure',
+						// A subflow whose error handler recovered is a success on its own but a
+						// failed step to this flow, which reacts to it as to any failure.
+						type:
+							job['success'] && mod.type !== 'Failure' && id !== deniedApprovalId
+								? 'Success'
+								: 'Failure',
 						logs: job.logs,
 						result: job['result'],
 						job_id: job.id,
@@ -1045,7 +1285,6 @@
 						flow_jobs_labels: mod.flow_jobs_labels,
 						flow_jobs_duration: mod.flow_jobs_duration,
 						iteration_total: mod.iterator?.itered_len,
-						retries: mod?.failed_retries?.length,
 						skipped: mod.skipped,
 						agent_actions: mod.agent_actions,
 						script_hash: job.script_hash,
@@ -1240,14 +1479,13 @@
 	let flowTimeline: FlowTimeline | undefined = $state()
 
 	let stepDetail: FlowModule | string | undefined = $state(undefined)
+	let subflowPathChain: string[] | undefined = $state(undefined)
 
 	let storedListJobs: Record<number, Job> = $state({})
 
 	let selectedToolCall: string | undefined = $state(undefined)
 
 	let wrapperHeight: number = $state(0)
-
-	let retryStatusHeight: number = $state(0)
 
 	function removeFailureNode(id: string, parent_module: any) {
 		if (id?.startsWith('failure-') && parent_module) {
@@ -1269,12 +1507,33 @@
 		suspend?: boolean
 		/** Shown in place of the id. */
 		label?: string
+		/** The fixed sleep of the step before it, in seconds. */
+		sleepBefore?: number
+		/** An inline script with a concurrency limit, which can be held back. */
+		limited?: boolean
+	}
+
+	// Sleeps in branches and loop bodies are not looked at.
+	function timelineExtras(
+		modules: FlowModule[]
+	): Map<string, { sleepBefore?: number; limited?: boolean }> {
+		const extras = new Map<string, { sleepBefore?: number; limited?: boolean }>()
+		modules.forEach((m, i) => {
+			const sleep = modules[i - 1]?.sleep
+			const v = m.value
+			extras.set(m.id, {
+				sleepBefore: sleep?.type === 'static' ? Number(sleep.value) || undefined : undefined,
+				limited: v.type === 'rawscript' && (v.concurrent_limit ?? 0) > 0
+			})
+		})
+		return extras
 	}
 
 	function allModulesForTimeline(
 		modules: FlowModule[],
 		expandedSubflows: Record<string, { modules: FlowModule[]; groups?: any[] }>
 	): FlowModuleForTimeline[] {
+		const topExtras = timelineExtras(modules)
 		const ids = dfs(
 			modules,
 			(x) =>
@@ -1282,7 +1541,8 @@
 					id: x.id,
 					type: x.value.type,
 					suspend: x.suspend != undefined,
-					label: x.id === AGENT_STEP_ID ? agentStepLabel(job?.script_path) : undefined
+					label: x.id === AGENT_STEP_ID ? agentStepLabel(job?.script_path) : undefined,
+					...topExtras.get(x.id)
 				}) as FlowModuleForTimeline,
 			{
 				skipToolNodes: true
@@ -1301,6 +1561,7 @@
 						return []
 					}
 					let nprefix = buildPrefix(prefix, oid)
+					const extras = fms ? timelineExtras(fms) : undefined
 					return fms
 						? rec(
 								dfs(
@@ -1308,7 +1569,8 @@
 									(x) => ({
 										id: x.id.startsWith('subflow:') ? x.id : buildSubflowKey(x.id, nprefix),
 										type: x.value.type,
-										suspend: x.suspend != undefined
+										suspend: x.suspend != undefined,
+										...extras?.get(x.id)
 									}),
 									{ skipToolNodes: true }
 								),
@@ -1359,6 +1621,26 @@
 			| { manuallySet: false; moduleId: string }
 	) {
 		let prefixedId = buildSubflowKey(detail.moduleId, prefix)
+		const attemptJobs = getTopModuleStates?.[prefixedId]?.attempt_jobs
+		if (detail.manuallySet && attemptJobs?.includes(detail.id)) {
+			// As for a loop iteration, the step's own viewer is pointed at the picked attempt. A
+			// subflow step's states for its own steps (`subflow:<step>:…`) are dropped first: the
+			// picked attempt may not run them all, and nothing else would clear them.
+			const shown = getTopModuleStates?.[prefixedId]?.job_id
+			if (shown && shown !== detail.id) {
+				const innerPrefix =
+					(prefixedId.startsWith('subflow:') ? prefixedId : 'subflow:' + prefixedId) + ':'
+				for (const states of [localModuleStates, ...globalModuleStates]) {
+					for (const key of Object.keys(states)) {
+						if (key.startsWith(innerPrefix)) delete states[key]
+					}
+				}
+			}
+			setParentModuleState(detail.moduleId, {
+				selectedAttempt: detail.id === attemptJobs[attemptJobs.length - 1] ? undefined : detail.id
+			})
+			return
+		}
 		if (detail.manuallySet) {
 			let rootJobId = detail.id
 			await tick()
@@ -1465,10 +1747,6 @@
 			tabsHeight.assetsHeight,
 			tabsHeight.graphHeight
 		)
-	)
-
-	let totalEventsWaiting = $derived(
-		Object.values(suspendStatus?.val ?? {}).reduce((a, b) => a + (b?.nb ?? 0), 0)
 	)
 
 	let continuedOnError = $derived(job?.flow_status?.continued_on_error ?? [])
@@ -1781,53 +2059,8 @@
 							<div class="line w-8 h-10"></div>
 						{/if}
 						<li class="w-full border p-6 space-y-2 bg-blue-50/50 dark:bg-frost-900/50">
-							{#if render && Array.isArray(mod.failed_retries)}
-								{#each mod.failed_retries as failedRetry, j}
-									<Button
-										variant={retry_selected === failedRetry ? 'contained' : 'border'}
-										color="red"
-										btnClasses="w-full flex justify-start"
-										on:click={() => {
-											if (retry_selected == failedRetry) {
-												retry_selected = ''
-											} else {
-												retry_selected = failedRetry
-											}
-										}}
-										endIcon={{
-											icon: ChevronDown,
-											classes: retry_selected == failedRetry ? '!rotate-180' : ''
-										}}
-									>
-										<span class="truncate font-mono">
-											# Attempt {j + 1}: {failedRetry}
-										</span>
-									</Button>
-
-									<!-- <LogId id={loopJobId} /> -->
-									<div class="border p-6" class:hidden={retry_selected != failedRetry}>
-										<FlowStatusViewerInner
-											topModuleStates={getTopModuleStates}
-											{refreshGlobal}
-											isSelectedBranch={isSelectedBranch && retry_selected == failedRetry}
-											{updateGlobalRefresh}
-											updateRecursiveRefreshFn={updateRecursiveRefreshInner}
-											globalModuleStates={[localModuleStates, ...globalModuleStates]}
-											globalDurationStatuses={[localDurationStatuses, ...globalDurationStatuses]}
-											{prefix}
-											{subflowParentsGlobalModuleStates}
-											{subflowParentsDurationStatuses}
-											render={failedRetry == retry_selected && render}
-											{reducedPolling}
-											{workspaceId}
-											jobId={failedRetry}
-											{onResultStreamUpdate}
-											graphTabOpen={selected == 'graph' && graphTabOpen}
-											selectedJobId={effectiveSelectedJobId}
-											isNodeSelected={retry_selected == failedRetry}
-										/>
-									</div>
-								{/each}
+							{#if render && selected == 'sequence'}
+								{@render failedAttempts(localModuleStates[mod.id ?? '']?.failed_retries ?? [])}
 							{/if}
 							{#if ['InProgress', 'Success', 'Failure'].includes(mod.type)}
 								{#if job.raw_flow?.modules[i]?.value.type == 'flow'}
@@ -1852,7 +2085,7 @@
 										]}
 										render={selected == 'sequence' && render}
 										{workspaceId}
-										jobId={mod.job ?? ''}
+										jobId={pickedAttempt(mod) ?? mod.job ?? ''}
 										{reducedPolling}
 										isSubflow
 										onJobsLoaded={({ job, force }) => {
@@ -1863,8 +2096,12 @@
 										selectedJobId={effectiveSelectedJobId}
 										isNodeSelected={false}
 									/>
-								{:else if mod.flow_jobs?.length == 0 && mod.job == '00000000-0000-0000-0000-000000000000'}
-									<div class="text-secondary">no subflow (empty loop?)</div>
+								{:else if mod.type == 'Success' && !mod.flow_jobs?.length && mod.job == NIL_JOB}
+									<div class="text-secondary">No step ran: the loop or chosen branch is empty</div>
+								{:else if mod.job == NIL_JOB && deniedApprovalId != undefined && innerModules[i - 1]?.id == deniedApprovalId}
+									<div class="text-secondary"
+										>Not run: the approval before this step was denied or timed out</div
+									>
 								{:else}
 									<FlowStatusViewerInner
 										topModuleStates={getTopModuleStates}
@@ -1879,7 +2116,7 @@
 										{subflowParentsGlobalModuleStates}
 										{subflowParentsDurationStatuses}
 										{isSelectedBranch}
-										jobId={innerViewerJobId(mod)}
+										jobId={pickedAttempt(mod) ?? innerViewerJobId(mod)}
 										{reducedPolling}
 										innerModule={mod.flow_jobs ? job.raw_flow?.modules[i]?.value : undefined}
 										flowJobIds={mod.flow_jobs
@@ -1990,6 +2227,10 @@
 								<ModuleStatus
 									type={mod.type}
 									scheduled_for={localModuleStates?.[mod.id ?? '']?.scheduled_for}
+									waiting_reason={localModuleStates?.[mod.id ?? '']?.waiting_reason}
+									concurrency_key={localModuleStates?.[mod.id ?? '']?.concurrency_key}
+									held_since={localModuleStates?.[mod.id ?? '']?.held_since}
+									approval_wait={localModuleStates?.[mod.id ?? '']?.approval_wait}
 								/>
 							{/if}
 						</li>
@@ -2063,62 +2304,19 @@
 					<Splitpanes>
 						<Pane bind:size={graphPaneSize} minSize={30}>
 							<div class="bg-surface-secondary h-full {fillHeight ? '' : 'max-h-[1200px]'}">
-								<div class="flex flex-col" bind:clientHeight={retryStatusHeight}>
-									{#each Object.values(retryStatus?.val ?? {}) as count}
-										{#if count}
-											<span class="text-sm">
-												Retry in progress, # of failed attempts: {count}
-											</span>
-										{/if}
-									{/each}
-									{#if totalEventsWaiting}
-										<span class="text-sm">
-											Flow suspended, waiting for {totalEventsWaiting} events
-										</span>
-									{/if}
-								</div>
 								<FlowGraphV2
 									{selectionManager}
 									triggerNode={true}
 									download={!hideDownloadInGraph}
-									minHeight={wrapperHeight - retryStatusHeight}
-									maxHeight={fillHeight ? wrapperHeight - retryStatusHeight : undefined}
+									minHeight={wrapperHeight}
+									maxHeight={fillHeight ? wrapperHeight : undefined}
 									fitOnLoad={fillHeight}
 									outerDivClass={fillHeight ? '' : 'max-h-[1200px]'}
 									success={jobId != undefined && isSuccess(job?.['success'])}
 									flowModuleStates={localModuleStates}
+									runDone={job?.type === 'CompletedJob'}
 									bind:expandedSubflows
-									onSelect={(e) => {
-										if (rightColumnSelect != 'node_definition' && rightColumnSelect != 'tracing') {
-											rightColumnSelect = 'node_status'
-										}
-										if (typeof e == 'string') {
-											if (e == 'Input') {
-												selectedNode = 'start'
-												stepDetail = undefined
-											} else if (e == 'Result') {
-												selectedNode = 'end'
-												stepDetail = 'end'
-											} else {
-												const id = e.startsWith(AI_TOOL_CALL_PREFIX) ? e.split('-').pop() : e
-												const mod = dfs(job?.raw_flow?.modules ?? [], (m) => m).find(
-													(m) => m?.id === id
-												)
-												stepDetail = mod
-												selectedNode = e
-												if (e.startsWith(AI_TOOL_CALL_PREFIX)) {
-													const [_prefix, agentModuleId, j, _toolModuleId] = e.split('-')
-													const parentLoopsPrefix = getParentLoopsPrefix(agentModuleId)
-													const jIdx = Number(j)
-													const storeKey = parentLoopsPrefix + agentModuleId + '-' + jIdx
-													toolCallStore?.addToolCallToLoad(storeKey)
-												}
-											}
-										} else {
-											stepDetail = e
-											selectedNode = e.id
-										}
-									}}
+									onSelect={onGraphSelect}
 									{onSelectedIteration}
 									earlyStop={job.raw_flow?.skip_expr !== undefined}
 									cache={job.raw_flow?.cache_ttl !== undefined}
@@ -2332,6 +2530,10 @@
 																		<ModuleStatus
 																			type={node.type}
 																			scheduled_for={node.scheduled_for}
+																			waiting_reason={node.waiting_reason}
+																			concurrency_key={node.concurrency_key}
+																			held_since={node.held_since}
+																			approval_wait={node.approval_wait}
 																			skipped={node.skipped}
 																		/>
 																		{#if node.duration_ms}
@@ -2415,7 +2617,11 @@
 											</div>
 										{:else if rightColumnSelect == 'node_definition'}
 											{@const node = selectedNode ? localModuleStates[selectedNode] : undefined}
-											<FlowGraphViewerStep {stepDetail} jobScriptHash={node?.script_hash} />
+											<FlowGraphViewerStep
+												{stepDetail}
+												{subflowPathChain}
+												jobScriptHash={node?.script_hash}
+											/>
 										{:else if rightColumnSelect == 'user_states'}
 											<div class="p-2">
 												<JobArgs argLabel="Key" args={job?.flow_status?.user_states ?? {}} />
@@ -2446,6 +2652,50 @@
 {:else}
 	<Skeleton layout={[[15], 1, [70]]}></Skeleton>
 {/if}
+
+{#snippet failedAttempts(attempts: string[])}
+	{#each attempts as failedRetry, j (failedRetry)}
+		{@const selectedAttempt = retry_selected}
+		<Button
+			variant="subtle"
+			selected={selectedAttempt === failedRetry}
+			unifiedSize="sm"
+			btnClasses="w-full flex justify-start gap-2"
+			onClick={() => (retry_selected = selectedAttempt == failedRetry ? '' : failedRetry)}
+			endIcon={{
+				icon: ChevronDown,
+				classes: selectedAttempt == failedRetry ? '!rotate-180' : ''
+			}}
+		>
+			<span class="inline-block w-2 h-2 rounded-full shrink-0 bg-red-500"></span>
+			<span class="text-xs">Attempt {j + 1}</span>
+			<span class="text-2xs text-secondary font-mono">{truncateRev(failedRetry, 10)}</span>
+		</Button>
+
+		<!-- A past attempt is viewed on its own: an attempt of a subflow step is a flow whose
+		     steps share ids with this flow's, so neither its states nor its loop selections
+		     (kept in the top states) may reach this graph. -->
+		<div class="border p-6" class:hidden={selectedAttempt != failedRetry}>
+			<FlowStatusViewerInner
+				{refreshGlobal}
+				isSelectedBranch={isSelectedBranch && selectedAttempt == failedRetry}
+				{updateGlobalRefresh}
+				updateRecursiveRefreshFn={updateRecursiveRefreshInner}
+				globalModuleStates={[]}
+				globalDurationStatuses={[]}
+				{prefix}
+				render={failedRetry == selectedAttempt}
+				{reducedPolling}
+				{workspaceId}
+				jobId={failedRetry}
+				{onResultStreamUpdate}
+				graphTabOpen={selected == 'graph' && graphTabOpen}
+				selectedJobId={effectiveSelectedJobId}
+				isNodeSelected={selectedAttempt == failedRetry}
+			/>
+		</div>
+	{/each}
+{/snippet}
 
 <style>
 	.line {

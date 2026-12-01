@@ -43,8 +43,6 @@ import {
 } from '$lib/components/raw_apps/templates'
 import { capabilitiesInWorkspace, workspaceListLoaded } from '$lib/operatorWriteRights'
 import { random_adj } from '$lib/components/random_positive_adjetive'
-import { copilotWorkspace } from '$lib/aiStore'
-import { loadCopilot } from '$lib/components/copilot/loadCopilot'
 import { emptySchema, userPathPrefix, type StateStore } from '$lib/utils'
 import { localRunEnded, localRunStarted, runHeldElsewhere } from './sessionSync.svelte'
 import {
@@ -52,9 +50,11 @@ import {
 	getEffectiveWorkspaceId,
 	markSessionStateChanged,
 	materializeTransient,
+	pickSessionModel,
 	sessionState,
 	setGeneratedSessionSummary,
 	setSessionChatId,
+	setSessionModel,
 	setSessionPreviewCollapsed,
 	setSessionPreviewSize,
 	setSessionTabs,
@@ -227,6 +227,7 @@ function tabUsageKey(slot: PreviewSlot): string {
 	if (slot.kind === 'editor') return slot.editorKind
 	if (slot.kind === 'viewer') return `view_${slot.viewerKind}`
 	if (slot.kind === 'artifact') return 'artifact'
+	if (slot.kind === 'image') return 'image'
 	return slot.kind === 'runform' ? 'run_form' : 'page'
 }
 
@@ -394,6 +395,10 @@ function createRuntime(session: Session): SessionRuntime {
 	manager.sessionId = session.id
 	manager.workMode = session.workMode ?? AIWorkMode.BUILD
 	manager.onWorkModeChanged = (mode) => setSessionWorkMode(session.id, mode)
+	manager.modelPickResolver = () => sessionState.sessions.find((x) => x.id === session.id)?.model
+	manager.onModelPicked = (model) => pickSessionModel(session.id, model)
+	manager.onModelSettled = (model, replaced) => setSessionModel(session.id, model, replaced)
+	manager.directInResolver = () => sessionState.sessions.find((x) => x.id === session.id)?.direct_in
 	manager.workingInResolver = () => {
 		const s = sessionState.sessions.find((x) => x.id === session.id)
 		// Read from the browser's store, so only a list counts.
@@ -524,16 +529,6 @@ function createRuntime(session: Session): SessionRuntime {
 			throw new Error(
 				'the session workspace could not be created or committed (fork creation may have failed)'
 			)
-		}
-		// The composer may have been enabled by a previous workspace's copilot
-		// config (copilotInfo is global). getCurrentModel() reads it when the
-		// request builds just after this hook, so load the committed workspace's
-		// config first — otherwise a send right after switching workspaces could
-		// pick the old provider/model while the proxy + tools target the new one.
-		// SessionWrapper's active-session load usually already did this; skip the
-		// fetch when it matches (a staged fork commits to a fresh id its load missed).
-		if (get(copilotWorkspace) !== committed) {
-			await loadCopilot(committed)
 		}
 	}
 	manager.afterFirstTurnSaved = () => generateAndApplySessionSummary(session.id, manager)
@@ -760,6 +755,9 @@ function createRuntime(session: Session): SessionRuntime {
 		previewTabs.open({ type: 'artifact', id, name, version })
 	}
 	manager.closeArtifact = (id) => previewTabs.closeArtifact(id)
+	manager.openImage = (source, label) => {
+		previewTabs.open({ type: 'image', source, label })
+	}
 	// Key the store before any configureGlobalMode runs, so a new session's first create shows at once.
 	void manager.artifacts.setSession(session.id)
 

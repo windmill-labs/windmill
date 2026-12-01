@@ -167,6 +167,19 @@ test(
         expect(port).toBeGreaterThan(0);
         stdoutReader.releaseLock();
 
+        // Only the dev page's origins may open the socket.
+        const foreignOpened = await new Promise<boolean>((resolve) => {
+          const foreign = new WebSocket(`ws://localhost:${port}`, {
+            headers: { Origin: "https://example.com" },
+          });
+          foreign.on("open", () => {
+            foreign.close();
+            resolve(true);
+          });
+          foreign.on("error", () => resolve(false));
+        });
+        expect(foreignOpened).toBe(false);
+
         // Connect WebSocket
         ws = new WebSocket(`ws://localhost:${port}`);
 

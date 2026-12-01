@@ -23,6 +23,8 @@
 	import RetentionPeriodOverrides from './instanceSettings/RetentionPeriodOverrides.svelte'
 	import AgentWorkloadIdentityIssuers from './instanceSettings/AgentWorkloadIdentityIssuers.svelte'
 	import McpExternalIdp from './instanceSettings/McpExternalIdp.svelte'
+	import InstanceIpAllowlist from './instanceSettings/InstanceIpAllowlist.svelte'
+	import OtelAuditLogsSettings from './instanceSettings/OtelAuditLogsSettings.svelte'
 	import WorkspaceRolesSetting from './instanceSettings/WorkspaceRolesSetting.svelte'
 	import SmtpSettings from './instanceSettings/SmtpSettings.svelte'
 	import SecretBackendConfig from './instanceSettings/SecretBackendConfig.svelte'
@@ -100,6 +102,14 @@
 		if (setting == 'nsjail_tmpfs_size_mb' && values['nsjail_tmp_backing'] === 'disk') {
 			return false
 		}
+		if (
+			(setting == 'workspace_fairness_max_percent' ||
+				setting == 'workspace_fairness_duration_secs' ||
+				setting == 'workspace_fairness_min_total_jobs') &&
+			values['workspace_fairness_enabled'] !== true
+		) {
+			return false
+		}
 		return true
 	}
 
@@ -120,7 +130,8 @@
 
 	async function reloadLicenseKey() {
 		$values['license_key'] = await SettingService.getGlobal({
-			key: 'license_key'
+			key: 'license_key',
+			dangerouslyRevealSecrets: true
 		})
 	}
 
@@ -638,6 +649,8 @@
 					<AgentWorkloadIdentityIssuers {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'mcp_external_idp'}
 					<McpExternalIdp {values} disabled={!$enterpriseLicense} />
+				{:else if setting.fieldType == 'instance_ip_allowlist'}
+					<InstanceIpAllowlist {values} licensed={!!$enterpriseLicense} />
 				{:else if setting.fieldType == 'critical_error_channels'}
 					<CriticalAlertChannels {values} {openSmtpSettings} {oauths} />
 				{:else if setting.fieldType == 'otel'}
@@ -716,6 +729,7 @@
 								Service name, environment, resource attributes, metrics temporality and other
 								options are set with environment variables.
 							</Description>
+							<OtelAuditLogsSettings {values} disabled={!$enterpriseLicense} />
 						{/if}
 					</div>
 				{:else if setting.fieldType == 'otel_tracing_proxy'}

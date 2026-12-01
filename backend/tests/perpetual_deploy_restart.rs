@@ -202,6 +202,49 @@ async fn a_replacement_runs_as_the_identity_the_deployed_version_names(
     Ok(())
 }
 
+/// The identity an earlier version names stays with that version's code: a version deployed by
+/// someone else without one does not take it over.
+#[sqlx::test(fixtures("base"))]
+async fn a_run_keeps_its_version_when_the_deployed_one_drops_its_identity(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let path = "u/test-user/named-identity";
+    insert_version(&db, path, 801, 60.0, true).await?;
+    sqlx::query(
+        "UPDATE script SET on_behalf_of = 'u/test-user' WHERE hash = 801 AND workspace_id = $1",
+    )
+    .bind(W_ID)
+    .execute(&db)
+    .await?;
+    let running = start_run(&db, path, 801).await?;
+    insert_version(&db, path, 802, 0.0, true).await?;
+
+    restart_perpetual_runs_on_new_version(&db, W_ID, path, "test-user-2").await;
+
+    let queued: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT q.id, q.canceled_reason FROM v2_job_queue q JOIN v2_job j USING (id) \
+         WHERE j.workspace_id = $1 AND j.runnable_path = $2",
+    )
+    .bind(W_ID)
+    .bind(path)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(queued, vec![(running, None)]);
+
+    restart_perpetual_runs_on_new_version(&db, W_ID, path, "test-user").await;
+
+    let hash: i64 = sqlx::query_scalar(
+        "SELECT j.runnable_id FROM v2_job j JOIN v2_job_queue q USING (id) \
+         WHERE j.workspace_id = $1 AND j.runnable_path = $2 AND q.canceled_by IS NULL",
+    )
+    .bind(W_ID)
+    .bind(path)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(hash, 802, "a deploy by that identity itself moves the run");
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base"))]
 async fn a_run_stays_on_its_version_when_it_may_not_use_the_deployed_tag(
     db: Pool<Postgres>,

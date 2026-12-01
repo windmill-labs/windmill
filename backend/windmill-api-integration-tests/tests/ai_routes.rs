@@ -409,3 +409,69 @@ async fn test_ai_proxy_x_resource_value(db: Pool<Postgres>) -> anyhow::Result<()
 
     Ok(())
 }
+
+/// A `$var:` reference in a resource's custom headers reaches the upstream resolved.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_ai_proxy_resolves_header_var_refs(db: Pool<Postgres>) -> anyhow::Result<()> {
+    use axum::{http::HeaderMap, http::StatusCode, routing::post, Json, Router};
+
+    initialize_tracing().await;
+    std::env::set_var("ALLOW_PRIVATE_AI_BASE_URLS", "true");
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let app = Router::new().fallback(post(|headers: HeaderMap| async move {
+        if headers
+            .get("x-subscription-key")
+            .and_then(|v| v.to_str().ok())
+            == Some("sub-key")
+        {
+            Ok(Json(json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "choices": [{"message": {"role": "assistant", "content": "hello"}}]
+            })))
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://127.0.0.1:{}/v1", listener.local_addr()?.port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    sqlx::query(
+        "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms) \
+         VALUES ('test-workspace', 'f/ai/sub_key', 'sub-key', false, '', '{}'::jsonb)",
+    )
+    .execute(&db)
+    .await?;
+
+    let value = json!({
+        "api_key": "sk-test",
+        "base_url": base_url,
+        "headers": { "X-Subscription-Key": "$var:f/ai/sub_key" }
+    })
+    .to_string();
+    let encoded: String = value.bytes().map(|b| format!("%{b:02X}")).collect();
+    let resp = authed(
+        client()
+            .post(format!(
+                "http://localhost:{port}/api/w/test-workspace/ai/proxy/chat/completions"
+            ))
+            .header("X-Provider", "customai")
+            .header("X-Resource-Value", encoded)
+            .json(&json!({
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}]
+            })),
+    )
+    .send()
+    .await?;
+    assert_2xx(
+        resp.status().as_u16(),
+        &resp.text().await?,
+        "a $var: reference in a custom header must be resolved",
+    );
+
+    Ok(())
+}

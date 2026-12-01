@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import { encodePathParam } from '$lib/apiPathParams'
 
 	import { OpenAPI } from '$lib/gen/core/OpenAPI'
 	import type { GuestEntry } from '$lib/gen/types.gen'
@@ -97,7 +98,7 @@
 		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
 				const entry = await publicGet<GuestEntry>(
-					`/apps_u/guest_entry_by_custom_path/${encodeURI(parsedCustomPath.path)}`
+					`/apps_u/guest_entry_by_custom_path/${encodePathParam('path', parsedCustomPath.path)}`
 				)
 				guestAppPath = `${entry.workspace_id}/${entry.app_path}`
 				guestEntry = 'guest'
@@ -129,7 +130,7 @@
 		}
 		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
 		const resp = await publicGet<{ token?: string; workspace_id?: string }>(
-			`/apps_u/embed_token_by_custom_path/${parsedCustomPath.path}${consent}`
+			`/apps_u/embed_token_by_custom_path/${encodePathParam('path', parsedCustomPath.path)}${consent}`
 		)
 		embedWorkspace = resp.workspace_id ?? embedWorkspace
 		return resp
@@ -142,7 +143,7 @@
 			// rather than after it. The opaque viewer frame never fetches one.
 			const userLoad = embedWorkspace ? getUserExtOrUndefined(embedWorkspace) : undefined
 			const loaded = await publicGet<PublicAppValue>(
-				`/apps_u/public_app_by_custom_path/${encodeURI(parsedCustomPath.path)}`
+				`/apps_u/public_app_by_custom_path/${encodePathParam('path', parsedCustomPath.path)}`
 			)
 			const appWorkspace = loaded.workspace_id!
 			user = await (userLoad && embedWorkspace === appWorkspace

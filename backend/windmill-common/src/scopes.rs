@@ -93,6 +93,24 @@ impl ScopeDefinition {
         }
     }
 
+    /// Parses the scope an operation on one item needs. Its path is taken whole: a `,` or
+    /// `*` in a request path is part of the name, not a list or a pattern, so it must not be
+    /// read with the grant grammar of [`Self::from_scope_string`].
+    pub fn from_required_scope_string(scope: &str) -> Result<Self> {
+        let mut def = Self::from_scope_string(scope)?;
+        if def.resource.is_some() {
+            let path = scope.rsplit(':').next().unwrap_or_default();
+            def.resource = Some(vec![path.to_string()]);
+        }
+        Ok(def)
+    }
+
+    /// Whether this grant covers `required`, a scope parsed with
+    /// [`Self::from_required_scope_string`]. Only the grant side is read as a pattern.
+    pub fn grants(&self, required: &ScopeDefinition) -> bool {
+        scope_contains(self, required)
+    }
+
     pub fn as_string(&self) -> String {
         match (&self.kind, &self.resource) {
             (Some(kind), Some(resource)) => {
@@ -514,6 +532,15 @@ pub fn scope_contains(caller: &ScopeDefinition, requested: &ScopeDefinition) -> 
     }
 
     match (&caller.resource, &requested.resource) {
+        // A `resources:` pattern also resolves the variables it matches
+        // (`check_resource_var_ref_scope`), which a pathless `resources:` scope does not,
+        // so the pattern is not narrower than it.
+        (None, Some(requested_resources))
+            if caller.domain == "resources"
+                && requested_resources.iter().any(|r| r.contains('*')) =>
+        {
+            false
+        }
         // Caller is unrestricted on resources: covers everything.
         (None, _) => true,
         // Caller is resource-restricted but the request is not: broader, unless the
@@ -723,6 +750,26 @@ mod job_token_scopes_tests {
         assert_eq!(
             intersect_job_token_scopes(Some(&v(&[NO_API_ACCESS_SCOPE])), Some(&oidc)),
             Some(vec![])
+        );
+    }
+
+    #[test]
+    fn pathless_resources_scope_does_not_contain_patterns() {
+        let s = |x: &str| ScopeDefinition::from_scope_string(x).unwrap();
+        let contains = |caller: &str, requested: &str| scope_contains(&s(caller), &s(requested));
+        for requested in ["resources:read:*", "resources:read:f/a/*"] {
+            assert!(!contains("resources:read", requested));
+            assert!(!contains("resources:write", requested));
+        }
+        assert!(contains("resources:read", "resources:read:f/a/b"));
+        assert!(contains("resources:write:*", "resources:read:f/a/*"));
+        assert!(contains("variables:read", "variables:read:f/a/*"));
+        assert_eq!(
+            intersect_job_token_scopes(
+                Some(&v(&["resources:read"])),
+                Some(&v(&["resources:read:*"]))
+            ),
+            Some(v(&["resources:read"]))
         );
     }
 
