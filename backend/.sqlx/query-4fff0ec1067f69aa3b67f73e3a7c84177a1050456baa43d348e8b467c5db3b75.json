@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path\n         FROM app\n         WHERE workspace_id = $1",
+  "query": "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels\n         FROM app\n         WHERE workspace_id = $1",
   "describe": {
     "columns": [
       {
@@ -42,6 +42,11 @@
         "ordinal": 7,
         "name": "custom_path",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "labels",
+        "type_info": "TextArray"
       }
     ],
     "parameters": {
@@ -57,8 +62,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "26fb727ef7d50c93c1c8ce33356ef6feafc448e70c30ba7e7c835f5e3167f3a5"
+  "hash": "4fff0ec1067f69aa3b67f73e3a7c84177a1050456baa43d348e8b467c5db3b75"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT value, summary, description, schema\n         FROM flow\n         WHERE workspace_id = $1 AND path = $2 AND archived = false",
+  "query": "SELECT value, description, resource_type, labels\n         FROM resource\n         WHERE workspace_id = $1 AND path = $2",
   "describe": {
     "columns": [
       {
@@ -10,18 +10,18 @@
       },
       {
         "ordinal": 1,
-        "name": "summary",
-        "type_info": "Text"
-      },
-      {
-        "ordinal": 2,
         "name": "description",
         "type_info": "Text"
       },
       {
+        "ordinal": 2,
+        "name": "resource_type",
+        "type_info": "Varchar"
+      },
+      {
         "ordinal": 3,
-        "name": "schema",
-        "type_info": "Json"
+        "name": "labels",
+        "type_info": "TextArray"
       }
     ],
     "parameters": {
@@ -31,11 +31,11 @@
       ]
     },
     "nullable": [
-      false,
-      false,
+      true,
+      true,
       false,
       true
     ]
   },
-  "hash": "dc6ffc9946325e794f3a9d1cf621a9c07d211351195c399f6ff25c1dc7adb01a"
+  "hash": "1473ebd933fbda4550c63c81bddc3486fac4f9c2d0643e8eb15b169c1a900a3a"
 }

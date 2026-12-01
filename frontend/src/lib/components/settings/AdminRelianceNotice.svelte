@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { GranularAclService, TokenService, type TokenAdminReliance } from '$lib/gen'
 	import { Alert, Button } from '../common'
+	import CollapseLink from '../CollapseLink.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { resource } from 'runed'
 
@@ -59,6 +60,11 @@
 	}
 
 	const many = $derived(reliance.length > 1)
+
+	function foldersLabel(r: TokenAdminReliance) {
+		const count = r.folders_total === 1 ? 'A folder' : `${r.folders_total} folders`
+		return `${count} ${r.folders_write ? 'you cannot write to' : 'you are not a member of'}`
+	}
 </script>
 
 {#if reliance.length > 0}
@@ -72,73 +78,73 @@
 				Workspace admin rights are off, so the token, and the jobs it starts, act as a regular
 				member. Your admin role gives you the access below; the token will not have it.
 			</p>
-			{#each reliance as r (r.workspace_id)}
-				<div class="flex flex-col gap-1.5">
-					{#if many}
-						<span class="font-semibold text-emphasis">In {r.workspace_id}</span>
-					{/if}
-					{#if r.folders_total > 0}
-						<div class="flex flex-col gap-1">
-							<span>
-								{r.folders_total === 1 ? 'A folder' : `${r.folders_total} folders`}
-								{r.folders_write ? 'you cannot write to:' : 'you are not a member of:'}
-							</span>
-							<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-								{#each r.folders as folder (folder)}
-									<span class="inline-flex items-center gap-1">
-										<code>f/{folder}</code>
-										<Button
-											variant="default"
-											unifiedSize="2xs"
-											disabled={adding}
-											onclick={() => addMe(r, [folder])}>Add me as writer</Button
-										>
-									</span>
-								{/each}
-								{#if r.folders.length > 1}
-									<span class="inline-flex">
-										<Button
-											variant="default"
-											unifiedSize="2xs"
-											disabled={adding}
-											onclick={() => addMe(r, r.folders)}
-										>
-											Add me to {r.folders.length === r.folders_total
-												? 'all of them'
-												: `these ${r.folders.length}`}
-										</Button>
-									</span>
-								{/if}
+			<!-- Up to 50 workspaces of up to 50 folders each: unbounded, this list pushes the form
+				it sits in (the CLI login page, the token drawer) out of the window. -->
+			<div class="flex flex-col gap-3 max-h-64 overflow-y-auto">
+				{#each reliance as r (r.workspace_id)}
+					<div class="flex flex-col gap-1.5">
+						{#if many}
+							<span class="font-semibold text-emphasis">In {r.workspace_id}</span>
+						{/if}
+						{#if r.folders_total > 0}
+							<CollapseLink text={foldersLabel(r)}>
+								<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+									{#each r.folders as folder (folder)}
+										<span class="inline-flex flex-wrap items-center gap-1">
+											<code class="break-all">f/{folder}</code>
+											<Button
+												variant="default"
+												unifiedSize="2xs"
+												disabled={adding}
+												onclick={() => addMe(r, [folder])}>Add me as writer</Button
+											>
+										</span>
+									{/each}
+									{#if r.folders.length > 1}
+										<span class="inline-flex">
+											<Button
+												variant="default"
+												unifiedSize="2xs"
+												disabled={adding}
+												onclick={() => addMe(r, r.folders)}
+											>
+												Add me to {r.folders.length === r.folders_total
+													? 'all of them'
+													: `these ${r.folders.length}`}
+											</Button>
+										</span>
+									{/if}
+								</div>
+							</CollapseLink>
+						{/if}
+						{#if r.assets.length > 0}
+							<div class="flex flex-col gap-0.5">
+								<span>What the token's scripts and flows use, outside your own access:</span>
+								<ul class="list-disc pl-4">
+									{#each r.assets as a (`${a.runnable_kind}:${a.runnable_path}:${a.kind}:${a.path}`)}
+										<li>
+											<code>{a.runnable_path}</code> uses {a.kind} <code>{a.path}</code>
+										</li>
+									{/each}
+								</ul>
 							</div>
-						</div>
-					{/if}
-					{#if r.assets.length > 0}
-						<div class="flex flex-col gap-0.5">
-							<span>What the token's scripts and flows use, outside your own access:</span>
-							<ul class="list-disc pl-4">
-								{#each r.assets as a (`${a.runnable_kind}:${a.runnable_path}:${a.kind}:${a.path}`)}
-									<li>
-										<code>{a.runnable_path}</code> uses {a.kind} <code>{a.path}</code>
-									</li>
-								{/each}
-							</ul>
-						</div>
-					{/if}
-					{#if r.other_users_items > 0}
-						<span>
-							{r.other_users_items === 1
-								? "1 item in another user's space is not shared with you. Ask its owner to share it, or move it into a folder."
-								: `${r.other_users_items} items in other users' spaces are not shared with you. Ask their owners to share them, or move them into a folder.`}
-						</span>
-					{/if}
-					{#if r.admin_only.length > 0}
-						<span>
-							It will be refused what only an admin can do: {r.admin_only.join('; ')}. Turn on
-							Workspace admin rights if it needs that.
-						</span>
-					{/if}
-				</div>
-			{/each}
+						{/if}
+						{#if r.other_users_items > 0}
+							<span>
+								{r.other_users_items === 1
+									? "1 item in another user's space is not shared with you. Ask its owner to share it, or move it into a folder."
+									: `${r.other_users_items} items in other users' spaces are not shared with you. Ask their owners to share them, or move them into a folder.`}
+							</span>
+						{/if}
+						{#if r.admin_only.length > 0}
+							<span>
+								It will be refused what only an admin can do: {r.admin_only.join('; ')}. Turn on
+								Workspace admin rights if it needs that.
+							</span>
+						{/if}
+					</div>
+				{/each}
+			</div>
 			<p class="text-2xs text-secondary">
 				Variables, and resources a script reads from a path built at runtime, are not checked.
 			</p>
