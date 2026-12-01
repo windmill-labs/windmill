@@ -21,6 +21,14 @@ Symbols, not line numbers, are cited: they drift less.
   instance for `session` and `mcp-oauth-*` rows, within the notify poll (≤10 s), and
   `delete_token` also evicts at once on the instance serving it. Other labels deleted by other
   paths stay cached until the TTL, which ignores the token's own expiration.
+- **A job token (`jwt_…`) acts as its owner does now**, not as the claims it was minted with: the
+  `jwt_` arm of `AuthCache` re-reads the owner (`resolve_jwt_owner`: membership, `password.disabled`,
+  role, groups, folders) through a per-owner cache, so removing, disabling or demoting someone
+  reaches their job tokens, and the tokens of jobs those start, within about two minutes. The
+  claims only narrow the live rights (role, groups, folders): an MCP session JWT carries the
+  groups an external issuer asserted, fewer than those stored. Superadmins, the reserved `superadmin_*@windmill.dev`
+  identities (matched on the address or the username) and identities an external issuer asserted (`unique_ext_jwt_token`, consulted only
+  when no membership matches) keep their claims, since they hold no membership to lose.
 - **Deleting a live MCP OAuth access token revokes its refresh grant**, by whatever path: the same
   trigger marks the `mcp_oauth_refresh_token` row issued with it (`access_token_hash`) revoked, so
   only that client's connection ends. A token past its expiration keeps its grant, since the

@@ -471,10 +471,63 @@ impl AuthCache {
 
                 match jwt_result {
                     Ok(claims) => {
-                        if w_id.is_some_and(|w_id| !claims.allowed_in_workspace(&w_id)) {
+                        if w_id
+                            .as_deref()
+                            .is_some_and(|w_id| !claims.allowed_in_workspace(w_id))
+                        {
                             tracing::error!("JWT auth error: workspace_id mismatch");
                             return None;
                         }
+                        let Some(owner_w_id) = w_id.as_deref().or(claims.workspace_id.as_deref())
+                        else {
+                            tracing::error!("JWT auth error: token names no workspace");
+                            return None;
+                        };
+                        let (is_admin, is_operator, groups, folders) = match live_jwt_owner(
+                            &self.db,
+                            owner_w_id,
+                            &claims.username,
+                            &claims.email,
+                        )
+                        .await
+                        {
+                            Some(JwtOwner::AsMinted) => (
+                                claims.is_admin,
+                                claims.is_operator,
+                                claims.groups,
+                                claims.folders,
+                            ),
+                            // The claims only narrow the owner's live rights: a token minted
+                            // with less (an issuer's asserted groups, a role since raised) never
+                            // gains from what its owner holds now.
+                            Some(JwtOwner::Live(live)) => {
+                                let is_admin = claims.is_admin && live.is_admin;
+                                let is_operator =
+                                    !is_admin && (claims.is_operator || live.is_operator);
+                                let groups = live
+                                    .groups
+                                    .into_iter()
+                                    .filter(|g| claims.groups.contains(g))
+                                    .collect();
+                                let folders = live
+                                    .folders
+                                    .into_iter()
+                                    .filter_map(|(name, write, owner)| {
+                                        let (_, c_write, c_owner) =
+                                            claims.folders.iter().find(|f| f.0 == name)?;
+                                        Some((name, write && *c_write, owner && *c_owner))
+                                    })
+                                    .collect();
+                                (is_admin, is_operator, groups, folders)
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "JWT owner {} can no longer act in workspace {owner_w_id}; rejecting auth",
+                                    claims.username
+                                );
+                                return None;
+                            }
+                        };
                         let is_session_token = is_session_label(claims.label.as_deref());
                         let (username_override, username_override_is_token_label) =
                             username_override_from_label(claims.label);
@@ -482,10 +535,10 @@ impl AuthCache {
                         let authed = ApiAuthed {
                             email: claims.email,
                             username: claims.username,
-                            is_admin: claims.is_admin,
-                            is_operator: claims.is_operator,
-                            groups: claims.groups,
-                            folders: claims.folders,
+                            is_admin,
+                            is_operator,
+                            groups,
+                            folders,
                             // Honor the scopes embedded in the JWT (mirrors the EE
                             // jwt_ext_ branch). The route middleware only enforces
                             // scopes when Some, so a None-scoped JWT (e.g. the job
@@ -517,12 +570,14 @@ impl AuthCache {
                             },
                             None => None,
                         };
+                        let credential_expiry =
+                            chrono::Utc.timestamp_nanos(claims.exp as i64 * 1_000_000_000);
                         AUTH_CACHE.insert(
                             key,
                             ExpiringAuthCache {
                                 authed: authed.clone(),
-                                expiry: chrono::Utc
-                                    .timestamp_nanos(claims.exp as i64 * 1_000_000_000),
+                                expiry: credential_expiry
+                                    .min(chrono::Utc::now() + JWT_OWNER_CACHE_TTL),
                                 job_id,
                             },
                         );
@@ -974,6 +1029,114 @@ impl AuthCache {
             }
         }
     }
+}
+
+/// A job JWT has no row for user management to delete, so its owner's standing is re-read at
+/// most this long after it changes; the token and owner caches together stay within the 120 s a
+/// database token's identity is cached for.
+const JWT_OWNER_CACHE_TTL: chrono::Duration = chrono::Duration::seconds(60);
+
+lazy_static::lazy_static! {
+    /// Keyed by (workspace, username, email) rather than by token: every job mints a new token,
+    /// and one owner's jobs should share one lookup.
+    static ref JWT_OWNER_CACHE: Cache<(String, String, String), (Option<JwtOwner>, chrono::DateTime<chrono::Utc>)> =
+        Cache::new(1000);
+}
+
+#[derive(Clone)]
+enum JwtOwner {
+    /// A superadmin, a reserved internal identity or an external issuer's identity: none holds a
+    /// membership to lose, so the minted claims stand.
+    AsMinted,
+    Live(windmill_common::db::Authed),
+}
+
+/// What the owner of an internal JWT may do in `w_id` now, or `None` once they may not act there
+/// (removed, disabled, demoted out of a superadmin's non-member access, username reassigned).
+async fn live_jwt_owner(db: &DB, w_id: &str, username: &str, email: &str) -> Option<JwtOwner> {
+    let key = (w_id.to_string(), username.to_string(), email.to_string());
+    if let Some((owner, at)) = JWT_OWNER_CACHE.get(&key) {
+        if chrono::Utc::now() < at + JWT_OWNER_CACHE_TTL {
+            return owner;
+        }
+    }
+    match resolve_jwt_owner(db, w_id, username, email).await {
+        Ok(owner) => {
+            JWT_OWNER_CACHE.insert(key, (owner.clone(), chrono::Utc::now()));
+            owner
+        }
+        Err(e) => {
+            tracing::error!("JWT owner {username} lookup failed in {w_id}: {e:#}");
+            None
+        }
+    }
+}
+
+async fn resolve_jwt_owner(
+    db: &DB,
+    w_id: &str,
+    username: &str,
+    email: &str,
+) -> windmill_common::error::Result<Option<JwtOwner>> {
+    use windmill_common::users::{
+        username_to_permissioned_as, PERMISSIONED_AS_GROUP_PREFIX, SUPERADMIN_NOTIFICATION_EMAIL,
+        SUPERADMIN_SYNC_EMAIL,
+    };
+    // The worker's own scripts run as `superadmin_secret@` under the address `worker@`, so the
+    // reserved identities are matched on either.
+    let reserved = [
+        SUPERADMIN_SECRET_EMAIL,
+        SUPERADMIN_NOTIFICATION_EMAIL,
+        SUPERADMIN_SYNC_EMAIL,
+    ];
+    if reserved.contains(&email) || reserved.contains(&username) {
+        return Ok(Some(JwtOwner::AsMinted));
+    }
+    let permissioned_as = username_to_permissioned_as(username);
+    let account = sqlx::query!(
+        "SELECT super_admin, disabled FROM password WHERE email = $1",
+        email
+    )
+    .fetch_optional(db)
+    .await?;
+    // A group run acts as the group; its address is only who started it.
+    let as_group = permissioned_as.starts_with(PERMISSIONED_AS_GROUP_PREFIX);
+    if !as_group && account.as_ref().is_some_and(|a| a.disabled) {
+        return Ok(None);
+    }
+    if account.as_ref().is_some_and(|a| a.super_admin) {
+        return Ok(Some(JwtOwner::AsMinted));
+    }
+    // A bare address is how a non-member superadmin runs; anyone else needs a membership.
+    if permissioned_as.contains('/') {
+        match windmill_common::auth::fetch_authed_from_permissioned_as(
+            &permissioned_as,
+            email,
+            w_id,
+            db,
+        )
+        .await
+        {
+            // The membership row binds the username to an address: a username freed and taken
+            // by someone else must not hand the new holder's rights to the old token.
+            Ok(live) if as_group || live.email == email => return Ok(Some(JwtOwner::Live(live))),
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // An external issuer's identity needs no account here and is revoked only by that issuer,
+    // so a job it started keeps the issuer's claims, as its own token does.
+    let external = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM unique_ext_jwt_token
+            WHERE email = $1 AND username = $2 AND (workspace_id IS NULL OR workspace_id = $3))",
+        email,
+        username,
+        w_id
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(false);
+    Ok(external.then_some(JwtOwner::AsMinted))
 }
 
 /// How long a guest JWT resolves from the auth cache before the arm re-runs (and
