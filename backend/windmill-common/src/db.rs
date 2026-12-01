@@ -231,6 +231,20 @@ impl UserDB {
     where
         T: Authable,
     {
+        self.begin_in_workspace(authed, "").await
+    }
+
+    /// [`Self::begin`] for a transaction that reads `v2_job` rows of `w_id` only. The policy on
+    /// item shares then looks in that workspace rather than across the instance: same rows,
+    /// faster. Rows of another workspace read in it would miss those shares.
+    pub async fn begin_in_workspace<T>(
+        self,
+        authed: &T,
+        w_id: &str,
+    ) -> Result<Transaction<'static, Postgres>, sqlx::Error>
+    where
+        T: Authable,
+    {
         let (folders_write, folders_read): &(Vec<_>, Vec<_>) =
             &authed.folders().into_iter().partition(|x| x.1);
 
@@ -256,7 +270,7 @@ impl UserDB {
         }
 
         sqlx::query!(
-            "SELECT set_session_context($1, $2, $3, $4, $5, $6)",
+            "SELECT set_session_context($1, $2, $3, $4, $5, $6), set_config('session.workspace', $7, true)",
             authed.is_admin(),
             authed.username(),
             authed.groups().join(","),
@@ -275,9 +289,10 @@ impl UserDB {
                 .iter()
                 .map(|x| x.0.clone())
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(","),
+            w_id
         )
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
 
         Ok(tx)

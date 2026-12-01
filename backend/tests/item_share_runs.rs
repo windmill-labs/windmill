@@ -32,7 +32,7 @@ async fn item_shares_show_runs(db: Pool<Postgres>) -> anyhow::Result<()> {
     .execute(&db)
     .await?;
 
-    let visible = |groups: &'static str| {
+    let visible = |groups: &'static str, workspace: &'static str| {
         let db = db.clone();
         async move {
             let mut tx = db.begin().await?;
@@ -42,11 +42,12 @@ async fn item_shares_show_runs(db: Pool<Postgres>) -> anyhow::Result<()> {
                 .collect::<Vec<_>>()
                 .join(",");
             sqlx::query!(
-                "SELECT set_session_context(false, 'bob', $1, $2, '', '')",
+                "SELECT set_session_context(false, 'bob', $1, $2, '', ''), set_config('session.workspace', $3, true)",
                 groups,
-                pgroups
+                pgroups,
+                workspace
             )
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
             let paths = sqlx::query_scalar!(
                 r#"SELECT kind::text || ' ' || runnable_path AS "run!" FROM v2_job WHERE workspace_id = 'test-workspace' ORDER BY 1"#,
@@ -57,19 +58,22 @@ async fn item_shares_show_runs(db: Pool<Postgres>) -> anyhow::Result<()> {
         }
     };
 
-    // `f/ops/private` is shared with bob only in another workspace, and the flow at
-    // `f/ops/to_bob` is not shared although the script at that path is.
-    assert_eq!(
-        visible("all").await?,
-        ["flow f/ops/flow_to_bob", "script f/ops/to_bob"]
-    );
-    assert_eq!(
-        visible("all,team").await?,
-        [
-            "flow f/ops/flow_to_bob",
-            "script f/ops/to_bob",
-            "script f/ops/to_team"
-        ]
-    );
+    // Naming the workspace changes how the shares are gathered, not which.
+    for workspace in ["", "test-workspace"] {
+        // `f/ops/private` is shared with bob only in another workspace, and the flow at
+        // `f/ops/to_bob` is not shared although the script at that path is.
+        assert_eq!(
+            visible("all", workspace).await?,
+            ["flow f/ops/flow_to_bob", "script f/ops/to_bob"]
+        );
+        assert_eq!(
+            visible("all,team", workspace).await?,
+            [
+                "flow f/ops/flow_to_bob",
+                "script f/ops/to_bob",
+                "script f/ops/to_team"
+            ]
+        );
+    }
     Ok(())
 }

@@ -1,12 +1,17 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT set_session_context($1, $2, $3, $4, $5, $6)",
+  "query": "SELECT set_session_context($1, $2, $3, $4, $5, $6), set_config('session.workspace', $7, true)",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
         "name": "set_session_context",
         "type_info": "Void"
+      },
+      {
+        "ordinal": 1,
+        "name": "set_config",
+        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -16,12 +21,14 @@
         "Text",
         "Text",
         "Text",
+        "Text",
         "Text"
       ]
     },
     "nullable": [
+      null,
       null
     ]
   },
-  "hash": "18ddbb9eb4c0ec03e6170f8c70634546cddaf1029618ed14015fd7b0a7017441"
+  "hash": "32392a708b2e878bc043ee380752aa2692294fac098a5b6c85404663a6c50e5a"
 }

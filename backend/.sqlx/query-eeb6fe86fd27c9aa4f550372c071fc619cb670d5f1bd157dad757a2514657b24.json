@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT set_session_context(false, 'bob', $1, $2, '', ''), set_config('session.workspace', $3, true)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "set_session_context",
+        "type_info": "Void"
+      },
+      {
+        "ordinal": 1,
+        "name": "set_config",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "eeb6fe86fd27c9aa4f550372c071fc619cb670d5f1bd157dad757a2514657b24"
+}

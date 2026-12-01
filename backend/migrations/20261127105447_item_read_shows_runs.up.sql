@@ -3,33 +3,47 @@
 
 -- The `<kind>:<workspace>:<path>` keys of the scripts and flows shared with the session's user
 -- or one of their groups. The kind is part of the key because a script and a flow can share a
--- path, each with its own sharing. SECURITY DEFINER: run as windmill_user, the row policies of script and flow
--- would apply inside, and their non-leakproof jsonb checks keep the extra_perms GIN indexes
--- from being used, reading every live script of the instance instead. Limited to the
--- workspaces the username exists in, so `g/all` shares elsewhere are not gathered; checked per
--- matched item through usr's primary key, as usr has no index on username alone.
+-- path, each with its own sharing. SECURITY DEFINER: run as windmill_user, the row policies of
+-- script and flow would apply inside, and their non-leakproof jsonb checks keep the extra_perms
+-- GIN indexes from being used.
+-- session.workspace, set by a caller that reads one workspace, only saves time: without it the
+-- shares of every workspace the username exists in are gathered, which grows with the instance.
+-- Either way a key names its workspace, so it only ever matches that workspace's runs.
 CREATE FUNCTION shared_runnable_keys() RETURNS jsonb
-    LANGUAGE sql STABLE SECURITY DEFINER
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
 AS $$
-    WITH me AS (
-        SELECT current_setting('session.user') AS username,
-               array_append(regexp_split_to_array(current_setting('session.pgroups'), ','),
-                            concat('u/', current_setting('session.user'))) AS keys
-    )
-    SELECT coalesce(jsonb_object_agg(shared.key, true), '{}'::jsonb)
-    FROM (
-        SELECT 'script:' || script.workspace_id || ':' || script.path AS key
-        FROM script
-        WHERE script.extra_perms ?| (SELECT keys FROM me)
-          AND NOT script.archived AND NOT script.deleted
-          AND EXISTS (SELECT 1 FROM usr WHERE usr.workspace_id = script.workspace_id AND usr.username = (SELECT username FROM me))
-        UNION
-        SELECT 'flow:' || flow.workspace_id || ':' || flow.path
-        FROM flow
-        WHERE flow.extra_perms ?| (SELECT keys FROM me)
-          AND NOT flow.archived
-          AND EXISTS (SELECT 1 FROM usr WHERE usr.workspace_id = flow.workspace_id AND usr.username = (SELECT username FROM me))
-    ) shared
+DECLARE
+    me text := current_setting('session.user');
+    ws text := nullif(current_setting('session.workspace', true), '');
+    keys text[] := array_append(regexp_split_to_array(current_setting('session.pgroups'), ','), concat('u/', me));
+BEGIN
+    IF ws IS NOT NULL THEN
+        RETURN (
+            SELECT coalesce(jsonb_object_agg(shared.key, true), '{}'::jsonb)
+            FROM (
+                SELECT 'script:' || s.workspace_id || ':' || s.path AS key
+                FROM script s
+                WHERE s.workspace_id = ws AND s.extra_perms ?| keys AND NOT s.archived AND NOT s.deleted
+                UNION
+                SELECT 'flow:' || f.workspace_id || ':' || f.path
+                FROM flow f
+                WHERE f.workspace_id = ws AND f.extra_perms ?| keys AND NOT f.archived
+            ) shared);
+    END IF;
+    RETURN (
+        SELECT coalesce(jsonb_object_agg(shared.key, true), '{}'::jsonb)
+        FROM (
+            SELECT 'script:' || s.workspace_id || ':' || s.path AS key
+            FROM script s
+            WHERE s.extra_perms ?| keys AND NOT s.archived AND NOT s.deleted
+              AND EXISTS (SELECT 1 FROM usr WHERE usr.workspace_id = s.workspace_id AND usr.username = me)
+            UNION
+            SELECT 'flow:' || f.workspace_id || ':' || f.path
+            FROM flow f
+            WHERE f.extra_perms ?| keys AND NOT f.archived
+              AND EXISTS (SELECT 1 FROM usr WHERE usr.workspace_id = f.workspace_id AND usr.username = me)
+        ) shared);
+END
 $$;
 
 -- As in 20261124193322: the migration's schema (not `public` under PG_SCHEMA) then pg_temp, and

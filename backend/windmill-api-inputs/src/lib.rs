@@ -133,7 +133,7 @@ async fn get_input_history(
         per_page
     };
 
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = user_db.begin_in_workspace(&authed, &w_id).await?;
 
     let args_query = if let Some(args) = &g.args {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(args) {

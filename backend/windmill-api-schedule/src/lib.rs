@@ -1108,7 +1108,7 @@ async fn list_schedule_with_jobs(
     Path(w_id): Path<String>,
     Query(pagination): Query<Pagination>,
 ) -> JsonResult<Vec<ScheduleWJobs>> {
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = user_db.begin_in_workspace(&authed, &w_id).await?;
     let (per_page, offset) = paginate(pagination);
     let rows = sqlx::query_as!(ScheduleWJobs,
         // Query plan:

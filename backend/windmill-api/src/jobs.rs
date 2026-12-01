@@ -1973,7 +1973,7 @@ async fn require_job_access(
         // BYPASSRLS) — the same visibility as `jobs/list`.
         let chain_ids = job_ancestor_chain_ids(db, w_id, job_id).await?;
 
-        let mut tx = user_db.clone().begin(authed).await?;
+        let mut tx = user_db.clone().begin_in_workspace(authed, w_id).await?;
         let visible = sqlx::query_scalar!(
             "SELECT EXISTS(SELECT 1 FROM v2_job WHERE id = ANY($1) AND workspace_id = $2)",
             &chain_ids[..],
@@ -4591,7 +4591,11 @@ async fn list_queue_jobs(
     );
     confine_list_to_read_scope(&mut sqlb, &authed);
     let sql = sqlb.sql()?;
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = if w_id == "admins" && lq.all_workspaces.unwrap_or(false) {
+        user_db.begin(&authed).await?
+    } else {
+        user_db.begin_in_workspace(&authed, &w_id).await?
+    };
     let jobs = sqlx::query_as::<_, ListableQueuedJob>(&sql)
         .fetch_all(&mut *tx)
         .await?;
@@ -5062,7 +5066,11 @@ async fn list_jobs(
         sqlc.unwrap().limit(per_page).offset(offset).query()?
     };
     // tracing::info!("sql: {}", &sql);
-    let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
+    let mut tx = if w_id == "admins" && lqc.all_workspaces.unwrap_or(false) {
+        user_db.begin(&authed).await?
+    } else {
+        user_db.begin_in_workspace(&authed, &w_id).await?
+    };
     set_list_jobs_statement_timeout(&mut tx).await?;
 
     let jobs: Vec<UnifiedJob> = sqlx::query_as(&sql)

@@ -130,7 +130,7 @@ pub(crate) async fn list_recent_runs(
         .iter()
         .map(|i| (i.kind.as_str(), i.path.as_str()))
         .collect();
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = user_db.begin_in_workspace(&authed, &w_id).await?;
 
     // A run counts when it completed in the window or is running now, whenever it was queued:
     // a schedule is queued a full period ahead of its run. The completed side walks the

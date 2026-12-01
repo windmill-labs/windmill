@@ -307,7 +307,7 @@ async fn list_assets(
     let per_page = query.per_page.min(1000).max(1);
     let limit = per_page + 1;
 
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = user_db.begin_in_workspace(&authed, &w_id).await?;
 
     // Build dynamic filter SQL
     let mut asset_summary_filters = vec![
