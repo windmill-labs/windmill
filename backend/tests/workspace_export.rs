@@ -1,6 +1,6 @@
 use sqlx::postgres::Postgres;
 use sqlx::Pool;
-use windmill_test_utils::{initialize_tracing, set_jwt_secret, ApiServer};
+use windmill_test_utils::{initialize_tracing, queue_job_for_token, set_jwt_secret, ApiServer};
 
 /// Integration test: exercises every explicit-column query in `tarball_workspace`.
 ///
@@ -384,6 +384,8 @@ async fn test_tarball_export_settings_are_admin_only(db: Pool<Postgres>) -> anyh
     // `superadmin_sync@windmill.dev`, which belongs to no workspace: the job token
     // it runs with is the export's only admin claim.
     let sync_email = windmill_common::users::SUPERADMIN_SYNC_EMAIL;
+    let sync_job = uuid::Uuid::new_v4();
+    queue_job_for_token(&db, "test-workspace", sync_job).await;
     let sync_token = windmill_common::auth::create_token_for_owner(
         &db,
         "test-workspace",
@@ -391,7 +393,7 @@ async fn test_tarball_export_settings_are_admin_only(db: Pool<Postgres>) -> anyh
         "git-sync",
         300,
         sync_email,
-        &uuid::Uuid::new_v4(),
+        &sync_job,
         None,
         None,
     )

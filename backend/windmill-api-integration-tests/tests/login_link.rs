@@ -163,6 +163,7 @@ async fn cloud_trial_offer_go_refuses_a_job_token(db: Pool<Postgres>) -> anyhow:
     .bind(job_id)
     .execute(&db)
     .await?;
+    queue_job_for_token(&db, "test-workspace", job_id).await;
     let job_token = windmill_common::auth::create_token_for_owner(
         &db,
         "test-workspace",

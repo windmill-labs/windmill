@@ -169,6 +169,13 @@ Symbols, not line numbers, are cited: they drift less.
   after (`update_limits` also which fields were asked for, and the requested expiration when the
   ceiling shortened it). A new token path or column must keep both, or the chain breaks. Not
   audited: the superadmin-demotion trigger, the expired-token sweep, and refused edits.
+- **A job token dies with its job.** A JWT carrying a `job_id` (`$WM_TOKEN`, and every JWT
+  re-minted from one, such as `mint_caller_jwt`'s) resolves only while that job has a
+  `v2_job_queue` row; its `exp` is sized for the longest run the instance allows, so it is not
+  what ends it. The resolved identity is cached for at most `JOB_TOKEN_LIVENESS_TTL` (30s), which
+  is how long a token outlives its job. Anything acting for a job after it leaves the queue
+  needs a token of a job still queued: flow-status updates mint one per level for the flow being
+  updated (`create_token_for_job`), never reusing the finished step's.
 - **Every superadmin route refuses a job token**: `require_super_admin`
   (`windmill-api-auth/src/lib.rs`) errors on `authed.job_id.is_some()`. A script that needs
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
@@ -194,7 +201,7 @@ Symbols, not line numbers, are cited: they drift less.
   triggers and error/success handlers start from the target's own setting. A restricted token
   keeps only the runtime routes about its own job (`is_own_job_runtime_route`) and the reads of
   its own flow run (`flow_run_read_route_job`, checked against its lineage: the orchestrator
-  evaluates a step's `results.x` with the token of the step that just finished). That lineage is
+  evaluates a step's `results.x` with a token of the flow it is updating). That lineage is
   trusted, so a restricted job token, even an admin's, can only place a job it starts in its own
   run (`unclaimable_run_lineage`); a route that
   authenticates a token itself instead of through the route layer must call

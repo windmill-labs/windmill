@@ -349,6 +349,7 @@ async fn test_job_token_run_keeps_end_user_email(db: Pool<Postgres>) -> anyhow::
     .bind(SAME_WS_EMAIL)
     .execute(&db)
     .await?;
+    queue_job_for_token(&db, "test-workspace", calling_job).await;
     let wm_token = windmill_common::auth::create_jwt_token(
         windmill_common::db::Authed {
             email: "test2@windmill.dev".to_string(),

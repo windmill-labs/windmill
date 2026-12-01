@@ -517,12 +517,38 @@ impl AuthCache {
                             },
                             None => None,
                         };
+                        let token_expiry =
+                            chrono::Utc.timestamp_nanos(claims.exp as i64 * 1_000_000_000);
+                        // A job token dies with its job: its `exp` is sized for the longest
+                        // run the instance allows, not the run it serves. The cache entry is
+                        // what bounds how long a completed job's token keeps working.
+                        let cache_expiry = match job_id {
+                            Some(job_id) => {
+                                match sqlx::query_scalar!(
+                                    "SELECT EXISTS(SELECT 1 FROM v2_job_queue WHERE id = $1)",
+                                    job_id
+                                )
+                                .fetch_one(&self.db)
+                                .await
+                                {
+                                    Ok(Some(true)) => {}
+                                    Ok(_) => return None,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "JWT auth error: could not check that job {job_id} is queued: {e:#}"
+                                        );
+                                        return None;
+                                    }
+                                }
+                                token_expiry.min(chrono::Utc::now() + JOB_TOKEN_LIVENESS_TTL)
+                            }
+                            None => token_expiry,
+                        };
                         AUTH_CACHE.insert(
                             key,
                             ExpiringAuthCache {
                                 authed: authed.clone(),
-                                expiry: chrono::Utc
-                                    .timestamp_nanos(claims.exp as i64 * 1_000_000_000),
+                                expiry: cache_expiry,
                                 job_id,
                             },
                         );
@@ -982,6 +1008,9 @@ impl AuthCache {
 /// soon, unlike a normal token whose row can be deleted. Also what makes the
 /// day-keyed activity dedupe below reachable across a midnight.
 const GUEST_JWT_CACHE_TTL: chrono::Duration = chrono::Duration::minutes(5);
+
+/// How long a job token keeps working, at most, after its job leaves the queue.
+const JOB_TOKEN_LIVENESS_TTL: chrono::Duration = chrono::Duration::seconds(30);
 
 /// A refused JWT (a stranger past the allowance) is remembered this long so a replayed
 /// bearer does not take the instance-wide allowance advisory lock on every request.

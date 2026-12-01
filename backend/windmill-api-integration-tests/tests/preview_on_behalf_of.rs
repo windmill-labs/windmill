@@ -11,7 +11,9 @@ use windmill_test_utils::*;
 /// `route` is under `/api/w/test-workspace/`.
 async fn post(port: u16, token: &str, route: &str, body: serde_json::Value) -> (u16, String) {
     let resp = reqwest::Client::new()
-        .post(format!("http://localhost:{port}/api/w/test-workspace/{route}"))
+        .post(format!(
+            "http://localhost:{port}/api/w/test-workspace/{route}"
+        ))
         .header("Authorization", format!("Bearer {token}"))
         .json(&body)
         .send()
@@ -88,13 +90,21 @@ async fn test_preview_on_behalf_of(db: Pool<Postgres>) -> anyhow::Result<()> {
         assert_eq!(status, 403, "{route}: {body}");
     }
 
-    let (status, id) = post(port, "SECRET_TOKEN_2", "jobs/run/preview", script("u/test-user-2")).await;
+    let (status, id) = post(
+        port,
+        "SECRET_TOKEN_2",
+        "jobs/run/preview",
+        script("u/test-user-2"),
+    )
+    .await;
     assert_eq!(status, 201, "{id}");
     assert_eq!(identity(&db, &id).await.0, "u/test-user-2");
 
     // Reading data as the end user is the direct caller's own choice. A job token's end user is
     // whoever ran that job, so a job's code must not be able to ask for it.
     set_jwt_secret().await;
+    let calling_job = Uuid::new_v4();
+    queue_job_for_token(&db, "test-workspace", calling_job).await;
     let job_token = create_jwt_token(
         Authed {
             email: "test@windmill.dev".to_string(),
@@ -110,7 +120,7 @@ async fn test_preview_on_behalf_of(db: Pool<Postgres>) -> anyhow::Result<()> {
         },
         "test-workspace",
         3600,
-        Some(Uuid::new_v4()),
+        Some(calling_job),
         Some("ephemeral-script".to_string()),
         None,
         None,
