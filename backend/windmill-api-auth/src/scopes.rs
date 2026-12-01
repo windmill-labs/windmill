@@ -416,9 +416,10 @@ const RUN_WHITELISTED_GET_PATHS: [&'static str; 35] = [
 ];
 
 /// Scope of a token that manages ordinary instance accounts and nothing else: whatever else
-/// the token carries, it reaches only [`provision_route_allowed`]'s routes, and those
-/// handlers refuse a superadmin or devops target ([`is_provision_token`]). A superadmin mints
-/// it with superadmin rights, which those routes require.
+/// the token carries, it reaches only [`provision_route_allowed`]'s routes, where creating,
+/// deleting and minting login links refuse a superadmin or devops account
+/// ([`is_provision_token`]). A login link is a session as its account, so the token can act as
+/// any ordinary account. A superadmin mints it with superadmin rights, which those routes require.
 pub const PROVISION_SCOPE: &str = "users:provision";
 
 pub fn has_provision_scope(scopes: Option<&[String]>) -> bool {
@@ -1188,6 +1189,37 @@ pub fn check_scopes_for_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provision_routes_match_exactly() {
+        let scopes = vec![PROVISION_SCOPE.to_string(), "users:write".to_string()];
+        for (method, path) in [
+            ("GET", "/api/users/exists/a@b.c"),
+            ("POST", "/api/users/create"),
+            ("DELETE", "/api/users/delete/a@b.c"),
+        ] {
+            assert!(
+                check_route_access(&scopes, path, method).is_ok(),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("POST", "/api/users/create/"),
+            ("HEAD", "/api/users/exists/a@b.c"),
+            ("GET", "/api/users/exists/a/b"),
+            ("GET", "/api/users/exists/"),
+            ("DELETE", "/api/users//delete/a@b.c"),
+            ("POST", "/api/users/cloud_trial_offer/go"),
+            ("POST", "/api/users/tokens/create"),
+            ("POST", "/api/w/x/users/create"),
+            ("GET", "/api/settings/global/base_url"),
+        ] {
+            assert!(
+                check_route_access(&scopes, path, method).is_err(),
+                "{method} {path}"
+            );
+        }
+    }
 
     #[test]
     fn own_job_runtime_routes_admit_only_the_tokens_job() {

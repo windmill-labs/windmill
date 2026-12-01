@@ -124,6 +124,43 @@ async fn test_provision_token_reaches_only_account_management(
             .send()
             .await?;
         assert_eq!(r.status(), 200);
+
+        // An instance group may already name the address with an elevated role.
+        sqlx::raw_sql(
+            "INSERT INTO instance_group (name, instance_role) VALUES ('ops', 'devops');
+             INSERT INTO email_to_igroup (email, igroup) VALUES ('pending@windmill.dev', 'ops')",
+        )
+        .execute(&db)
+        .await?;
+        let r = call(Method::POST, "users/create")
+            .json(&json!({
+                "email": "pending@windmill.dev",
+                "password": "a-long-enough-password",
+                "super_admin": false,
+                "skip_email": true,
+            }))
+            .send()
+            .await?;
+        assert_eq!(r.status(), 403);
     }
+
+    // Another token of the same owner cannot lift the confinement.
+    let narrower = http
+        .post(format!("{api}/users/tokens/create"))
+        .bearer_auth("SECRET_TOKEN")
+        .json(&json!({ "label": "narrow", "scopes": ["users:write"] }))
+        .send()
+        .await?
+        .text()
+        .await?;
+    let r = http
+        .post(format!("{api}/users/tokens/update_scopes/{}", &token[..10]))
+        .bearer_auth(&narrower)
+        .json(&json!({ "scopes": ["users:write"] }))
+        .send()
+        .await?;
+    assert!(!r.status().is_success(), "{}", r.status());
+    let r = call(Method::GET, "users/tokens/list").send().await?;
+    assert_eq!(r.status(), 403);
     Ok(())
 }
