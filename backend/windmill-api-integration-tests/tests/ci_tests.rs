@@ -331,3 +331,77 @@ async fn test_ci_test_double_star_wildcard(db: Pool<Postgres>) -> anyhow::Result
 
     Ok(())
 }
+
+/// A path-scoped token only sees the CI tests whose test script lies within its
+/// `scripts:read` paths, for exact and wildcard references, on both lookup endpoints.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_ci_test_results_respect_token_path_scope(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    sqlx::query(
+        "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind) VALUES
+         ('test-workspace', 'f/allowed/exact_test', 1, 'f/target/item', 'script'),
+         ('test-workspace', 'f/private/exact_test', 2, 'f/target/item', 'script'),
+         ('test-workspace', 'f/allowed/glob_test', 3, 'f/target/*', 'script'),
+         ('test-workspace', 'f/private/glob_test', 4, 'f/target/*', 'script')",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
+         (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN', 'test@windmill.dev', 'scoped', true, ARRAY['scripts:write:f/allowed/*'])",
+    )
+    .execute(&db)
+    .await?;
+
+    let mut all = vec![
+        "f/allowed/exact_test",
+        "f/allowed/glob_test",
+        "f/private/exact_test",
+        "f/private/glob_test",
+    ];
+    for (token, expected) in [
+        (
+            "SCOPED_TOKEN",
+            vec!["f/allowed/exact_test", "f/allowed/glob_test"],
+        ),
+        ("SECRET_TOKEN", std::mem::take(&mut all)),
+    ] {
+        let paths = |results: &[serde_json::Value]| {
+            let mut p: Vec<String> = results
+                .iter()
+                .map(|r| r["test_script_path"].as_str().unwrap().to_string())
+                .collect();
+            p.sort();
+            p
+        };
+
+        let resp = client()
+            .get(script_url(port, "ci_test_results/script", "f/target/item"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200, "{token}: {}", resp.text().await?);
+        let single = resp.json::<Vec<serde_json::Value>>().await?;
+        assert_eq!(paths(&single), expected, "{token} single");
+
+        let resp = client()
+            .post(format!(
+                "http://localhost:{port}/api/w/test-workspace/scripts/ci_test_results_batch"
+            ))
+            .bearer_auth(token)
+            .json(&json!({"items": [{"path": "f/target/item", "kind": "script"}]}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200, "{token}: {}", resp.text().await?);
+        let batch = resp
+            .json::<serde_json::Map<String, serde_json::Value>>()
+            .await?;
+        let rows = batch["script:f/target/item"].as_array().unwrap();
+        assert_eq!(paths(rows), expected, "{token} batch");
+    }
+
+    Ok(())
+}
