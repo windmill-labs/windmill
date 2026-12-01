@@ -1034,3 +1034,88 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
 
     Ok(())
 }
+
+/// An exists route answers whether a path is taken, so it must refuse a path-scoped token
+/// outside its scope exactly as the matching get route does.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_exists_routes_enforce_path_scopes(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
+         (encode(sha256('EXISTS_READ_TOKEN'::bytea), 'hex'), 'EXISTS_REA', 'EXISTS_READ_TOKEN', 'test@windmill.dev', 'scoped', true,
+          ARRAY['folders:read:f/allowed', 'scripts:read:f/allowed/*', 'flows:read:f/allowed/*', 'apps:read:f/allowed/*', 'schedules:read:f/allowed/*',
+                'variables:read:f/allowed/*', 'resources:read:f/allowed/*']),
+         (encode(sha256('EXISTS_RUN_TOKEN'::bytea), 'hex'), 'EXISTS_RUN', 'EXISTS_RUN_TOKEN', 'test@windmill.dev', 'run', true,
+          ARRAY['resources:run:f/allowed/*'])",
+    )
+    .execute(&db)
+    .await?;
+
+    for (token, route, inside, outside) in [
+        ("EXISTS_READ_TOKEN", "folders/exists", "allowed", "private"),
+        (
+            "EXISTS_READ_TOKEN",
+            "scripts/exists/p",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        (
+            "EXISTS_READ_TOKEN",
+            "flows/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        (
+            "EXISTS_READ_TOKEN",
+            "apps/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        (
+            "EXISTS_READ_TOKEN",
+            "schedules/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        (
+            "EXISTS_READ_TOKEN",
+            "variables/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        (
+            "EXISTS_READ_TOKEN",
+            "resources/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        // App-embed tokens hold `resources:run`, which this metadata route must accept.
+        (
+            "EXISTS_RUN_TOKEN",
+            "resources/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+    ] {
+        for (path, expected) in [(inside, 200), (outside, 403)] {
+            let resp = client()
+                .get(format!(
+                    "http://localhost:{port}/api/w/test-workspace/{route}/{path}"
+                ))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                expected,
+                "{route}/{path}: {}",
+                resp.text().await?
+            );
+        }
+    }
+
+    Ok(())
+}
