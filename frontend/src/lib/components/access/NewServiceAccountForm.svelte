@@ -8,6 +8,7 @@
 	import {
 		detectNeeds,
 		neededByRunAs,
+		sourceRunBy,
 		type NeededItem,
 		type NeedsSource,
 		type RunnableKind
@@ -97,7 +98,13 @@
 			return
 		}
 		try {
-			const found = await detectNeeds(workspace, itemKind, itemPath, needsSource?.())
+			const source = needsSource?.()
+			const found = await detectNeeds(
+				workspace,
+				itemKind,
+				itemPath,
+				source && sourceRunBy(itemKind, source, `u/${candidate}`)
+			)
 			detectionErrors = found.errors
 			// The folder row shares the folder read-only, which covers no write.
 			const outside = neededByRunAs(found).items.filter(

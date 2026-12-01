@@ -3,6 +3,7 @@ import {
 	neededByCaller,
 	neededByGrantee,
 	neededByRunAs,
+	sourceRunBy,
 	type NeededAccess,
 	type Needs
 } from './detectNeeds'
@@ -78,5 +79,17 @@ describe('neededByCaller', () => {
 			'resource:f/x/db:write',
 			'script:f/x/helper:read'
 		])
+	})
+})
+
+describe('sourceRunBy', () => {
+	it("names the account in an app's policy, which a new app's lacks", () => {
+		const source = { value: {}, policy: { execution_mode: 'publisher', sandbox: true } }
+		expect(sourceRunBy('app', source, 'u/bot').policy).toEqual({
+			execution_mode: 'publisher',
+			sandbox: true,
+			on_behalf_of: 'u/bot'
+		})
+		expect(sourceRunBy('app', source, undefined).policy).toMatchObject({ execution_mode: 'viewer' })
 	})
 })

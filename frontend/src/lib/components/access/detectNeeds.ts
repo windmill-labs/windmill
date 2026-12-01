@@ -63,6 +63,25 @@ export async function detectNeeds(
 }
 
 /**
+ * `source` as run by `account`, or by its caller when unset. A new app's policy names no
+ * account until its deploy dialog resolves, and the server reports such an app as having none.
+ */
+export function sourceRunBy(
+	kind: RunnableKind,
+	source: NeedsSource,
+	account: string | undefined
+): NeedsSource {
+	if (kind !== 'app') return { ...source, on_behalf_of: account }
+	const policy = (source.policy ?? {}) as Record<string, unknown>
+	return {
+		...source,
+		policy: account
+			? { ...policy, execution_mode: 'publisher', on_behalf_of: account }
+			: { ...policy, execution_mode: 'viewer' }
+	}
+}
+
+/**
  * What `principal` needs to run the item: what whoever opens it reads, what the item reads when
  * it runs as its caller or as `principal`, and what a runnable it reaches reads as `principal`.
  */

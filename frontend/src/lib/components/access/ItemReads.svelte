@@ -14,6 +14,7 @@
 		detectNeeds,
 		neededByCaller,
 		neededByRunAs,
+		sourceRunBy,
 		type NeededAccess,
 		type NeededItem,
 		type NeedsSource,
@@ -77,19 +78,6 @@
 	// Responses are not ordered: a slow answer for the previous identity must not land.
 	let requestId = 0
 
-	/** The source as run by `account`. A new app's policy names no account until its deploy
-	 * dialog resolves, and the server reports such an app as having none. */
-	function runningAs(source: NeedsSource): NeedsSource {
-		if (kind !== 'app') return { ...source, on_behalf_of: account }
-		const policy = (source.policy ?? {}) as Record<string, unknown>
-		return {
-			...source,
-			policy: account
-				? { ...policy, execution_mode: 'publisher', on_behalf_of: account }
-				: { ...policy, execution_mode: 'viewer' }
-		}
-	}
-
 	async function check(): Promise<void> {
 		const id = ++requestId
 		const forKey = key
@@ -110,7 +98,7 @@
 		const source = needsSource?.()
 		try {
 			const [found, result] = await Promise.all([
-				detectNeeds(workspace, kind, itemPath ?? '', source && runningAs(source)),
+				detectNeeds(workspace, kind, itemPath ?? '', source && sourceRunBy(kind, source, account)),
 				access
 			])
 			if (id === requestId) {
