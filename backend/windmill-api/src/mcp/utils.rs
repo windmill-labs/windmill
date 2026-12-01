@@ -28,7 +28,7 @@ use crate::db::ApiAuthed;
 use crate::HTTP_CLIENT;
 
 // items max limit
-const ITEMS_FETCH_MAX_LIMIT: usize = 100;
+pub(super) const ITEMS_FETCH_MAX_LIMIT: usize = 100;
 
 /// Escape LIKE wildcards so a literal path is matched as a prefix, not a pattern.
 fn escape_like(s: &str) -> String {

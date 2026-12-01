@@ -32,6 +32,7 @@
 	import Select from '../select/Select.svelte'
 	import Section from '../Section.svelte'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
+	import { workspaceMcpUrl } from '../mcp/workspaceAccess'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
 	import MultiSelect from '../select/MultiSelect.svelte'
 	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
@@ -378,11 +379,17 @@
 	const mcpWorkspaceAccess = resource(
 		() => mcpCreationMode,
 		async (on) =>
-			on ? await McpOauthService.listMcpWorkspaceAccess().catch(() => []) : []
+			on ? await McpOauthService.listMcpWorkspaceAccess({}).catch(() => []) : []
+	)
+	const mcpAsTools = $derived(
+		!!mcpWorkspaceAccess.current?.some(
+			(w) => w.id === mcpBoundWorkspace && w.access === 'runnables'
+		)
 	)
 	const mcpUrl = $derived(
-		mcpWorkspaceAccess.current?.find((w) => w.id === mcpBoundWorkspace && w.access === 'runnables')
-			?.url ?? `${apiBaseUrl('mcp')}/api/mcp`
+		mcpAsTools && mcpBoundWorkspace
+			? workspaceMcpUrl(mcpBoundWorkspace)
+			: `${apiBaseUrl('mcp')}/api/mcp`
 	)
 
 	$effect(() => {
@@ -607,9 +614,14 @@
 					<span class="text-xs font-semibold text-emphasis">MCP URL</span>
 					<ClipboardPanel content={mcpUrl} size="sm" />
 					<p class="text-2xs text-secondary">
-						Add it to your client as a remote MCP server. It opens a Windmill page where you sign in
-						and choose the workspaces and what the client may do: build and run, read and run, read
-						only, or only the scripts and flows you pick.
+						Add it to your client as a remote MCP server.
+						{#if mcpAsTools}
+							It opens a Windmill page where you sign in, and gives the client the scripts and flows
+							your role offers in this workspace as tools.
+						{:else}
+							It opens a Windmill page where you sign in and choose the workspaces. You can limit
+							what the client may do there.
+						{/if}
 					</p>
 				</div>
 

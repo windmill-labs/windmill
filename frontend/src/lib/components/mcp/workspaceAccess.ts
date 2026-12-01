@@ -1,3 +1,4 @@
+import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 import type { McpWorkspaceAccess } from '$lib/gen'
 import type { McpAccess } from './McpAccessPicker.svelte'
 
@@ -5,6 +6,7 @@ export type WorkspaceAccess = McpWorkspaceAccess['access']
 
 const LABELS: Record<WorkspaceAccess, string> = {
 	build_and_run: 'Build and run',
+	run_and_edit: 'Read and run, edit what your role allows',
 	read_and_run: 'Read and run',
 	read_only: 'Read only',
 	runnables: 'Scripts and flows as tools',
@@ -16,12 +18,29 @@ export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): s
 	const { access, runnables } = workspace
 	if (access === 'off') return LABELS.off
 	if (picked === 'read') return access === 'runnables' ? LABELS.off : LABELS.read_only
+	// Without runs, a selection of scripts and flows leaves nothing.
+	if (picked === 'selected') {
+		if (access === 'read_only') return LABELS.off
+		return access === 'runnables'
+			? 'The ones you select among those your role offers'
+			: 'The scripts and flows you select'
+	}
 	if (access === 'runnables') {
 		if (runnables === undefined) return LABELS.runnables
 		return `${runnables} ${runnables === 1 ? 'script or flow' : 'scripts and flows'} as tools`
 	}
-	if (picked === 'read_run' && access === 'build_and_run') return LABELS.read_and_run
+	if (picked === 'read_run' && access !== 'read_only') return LABELS.read_and_run
 	return LABELS[access]
+}
+
+/** Whether roles set the access in every workspace covered, which leaves nothing to choose. */
+export function accessIsSet(covered: McpWorkspaceAccess[]): boolean {
+	return covered.length > 0 && covered.every((w) => w.limited)
+}
+
+/** The MCP URL connecting to this workspace alone. */
+export function workspaceMcpUrl(id: string): string {
+	return `${apiBaseUrl('mcp')}/api/mcp/w/${id}/mcp`
 }
 
 export type ConnectionDefault = {

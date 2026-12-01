@@ -2,7 +2,7 @@
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
-	import { accessLabel, connectsSeparately } from './workspaceAccess'
+	import { accessLabel, connectsSeparately, workspaceMcpUrl } from './workspaceAccess'
 
 	interface Props {
 		workspaces: McpWorkspaceAccess[]
@@ -31,7 +31,7 @@
 						</span>
 					</div>
 					{#if separate}
-						<ClipboardPanel content={workspace.url} size="sm" />
+						<ClipboardPanel content={workspaceMcpUrl(workspace.id)} size="sm" />
 					{/if}
 				</li>
 			{/each}

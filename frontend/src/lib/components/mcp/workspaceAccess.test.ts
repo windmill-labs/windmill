@@ -1,13 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { McpWorkspaceAccess } from '$lib/gen'
-import { accessLabel, connectsSeparately, defaultConnection } from './workspaceAccess'
+import { accessIsSet, accessLabel, connectsSeparately, defaultConnection } from './workspaceAccess'
 
 const ws = (id: string, access: McpWorkspaceAccess['access']): McpWorkspaceAccess => ({
 	id,
 	name: id,
 	access,
-	limited: access === 'runnables' || access === 'off',
-	url: `https://w/api/mcp/w/${id}/mcp`
+	limited: access === 'runnables' || access === 'off'
 })
 
 describe('defaultConnection', () => {
@@ -31,7 +30,17 @@ it('names the lower of the picked access and the workspace one', () => {
 	expect(accessLabel({ ...ws('a', 'runnables'), runnables: 12 }, 'full')).toBe(
 		'12 scripts and flows as tools'
 	)
+	expect(accessLabel(ws('a', 'run_and_edit'), 'full')).toContain('edit what your role allows')
+	expect(accessLabel(ws('a', 'run_and_edit'), 'read_run')).toBe('Read and run')
+	expect(accessLabel(ws('a', 'read_only'), 'read_run')).toBe('Read only')
+	expect(accessLabel(ws('a', 'read_only'), 'selected')).toBe('Not available')
 	expect(accessLabel(ws('a', 'runnables'), 'read')).toBe('Not available')
+})
+
+it('leaves the access open as soon as one covered workspace does', () => {
+	expect(accessIsSet([ws('a', 'runnables')])).toBe(true)
+	expect(accessIsSet([ws('a', 'runnables'), ws('b', 'build_and_run')])).toBe(false)
+	expect(accessIsSet([])).toBe(false)
 })
 
 it('tools are part of a connection to their workspace alone', () => {

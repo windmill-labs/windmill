@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use axum::{Extension, Json};
-use serde::Serialize;
+use axum::{extract::Query, Extension, Json};
+use serde::{Deserialize, Serialize};
 use windmill_api_auth::ApiAuthed;
 use windmill_common::{
     db::UserDB,
@@ -16,7 +16,7 @@ use windmill_mcp::server::{
     workspace_mcp_url, BackendResult, ErrorData, McpLimit, PathFilter, SessionAccess, WorkspaceInfo,
 };
 
-use super::utils::get_item_paths;
+use super::utils::{get_item_paths, ITEMS_FETCH_MAX_LIMIT};
 
 fn limit_of(setting: &McpRoleSetting) -> Option<McpLimit> {
     match setting.access {
@@ -57,6 +57,9 @@ pub(super) async fn mcp_limit(
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceMcpAccess {
     BuildAndRun,
+    /// A role that authors no script, flow or app still edits what it may: schedules, triggers,
+    /// resources.
+    RunAndEdit,
     ReadAndRun,
     ReadOnly,
     Runnables,
@@ -83,13 +86,16 @@ pub(super) async fn workspace_accesses(
         return Ok(HashMap::new());
     }
     let ids = workspaces.iter().map(|w| w.id.clone()).collect();
-    Ok(accesses(db, email, ids, access)
+    Ok(accesses(db, email, ids, access, false)
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
         .into_iter()
         .map(|(id, m)| {
             let text = match m.access {
                 WorkspaceMcpAccess::BuildAndRun => "build and run".to_string(),
+                WorkspaceMcpAccess::RunAndEdit => {
+                    "read and run, and edit what your role allows".to_string()
+                }
                 WorkspaceMcpAccess::ReadAndRun => "read and run".to_string(),
                 WorkspaceMcpAccess::ReadOnly => "read only".to_string(),
                 WorkspaceMcpAccess::Runnables => {
@@ -102,12 +108,13 @@ pub(super) async fn workspace_accesses(
         .collect())
 }
 
-/// In three queries however many workspaces there are.
+/// `super_admin`: the connection carries its owner's superadmin rights. In three queries however many workspaces there are.
 async fn accesses(
     db: &DB,
     email: &str,
     ids: Vec<String>,
     access: SessionAccess,
+    super_admin: bool,
 ) -> windmill_common::error::Result<HashMap<String, MemberAccess>> {
     let members = sqlx::query!(
         "SELECT workspace_id, username, is_admin, operator, workspace_role FROM usr
@@ -117,7 +124,7 @@ async fn accesses(
     )
     .fetch_all(db)
     .await?;
-    let mut overrides: HashMap<String, roles::RoleOverrides> = sqlx::query!(
+    let mut overrides: HashMap<String, Option<roles::RoleOverrides>> = sqlx::query!(
         "SELECT workspace_id, role_overrides FROM workspace_settings
          WHERE workspace_id = ANY($1) AND role_overrides IS NOT NULL",
         &ids
@@ -126,10 +133,10 @@ async fn accesses(
     .await?
     .into_iter()
     .map(|r| {
-        let overrides = serde_json::from_value(r.role_overrides.unwrap_or_default())?;
-        Ok((r.workspace_id, overrides))
+        let overrides = serde_json::from_value(r.role_overrides.unwrap_or_default()).ok();
+        (r.workspace_id, overrides)
     })
-    .collect::<serde_json::Result<_>>()?;
+    .collect();
     let locked: Vec<String> = sqlx::query_scalar!(
         "SELECT DISTINCT workspace_id FROM workspace_protection_rule
          WHERE workspace_id = ANY($1) AND rules & $2 <> 0",
@@ -147,18 +154,22 @@ async fn accesses(
         let mut limit = None;
         let member = members.iter().find(|m| m.workspace_id == id);
         if let Some(m) = member {
-            let roles =
-                roles::effective_roles(&instance, &overrides.remove(&id).unwrap_or_default())?;
+            // Roles that cannot be read refuse every call there, as `caller_mcp_limit` does.
+            let roles = overrides
+                .remove(&id)
+                .unwrap_or_else(|| Some(Default::default()))
+                .and_then(|o| roles::effective_roles(&instance, &o).ok());
             let name = roles::resolve_role_name(m.workspace_role.clone(), m.operator);
-            let role = roles.iter().find(|r| r.name == name);
-            limit = match role {
-                Some(role) => role.mcp_limit().and_then(limit_of),
-                None => roles
+            let role = roles.iter().flatten().find(|r| r.name == name);
+            limit = match (&roles, role) {
+                (Some(_), Some(role)) => role.mcp_limit().and_then(limit_of),
+                (Some(roles), None) => roles
                     .iter()
                     .any(|r| r.mcp_limit().is_some())
                     .then_some(McpLimit::Off),
+                (None, _) => cfg!(feature = "enterprise").then_some(McpLimit::Off),
             };
-            if !m.is_admin {
+            if !m.is_admin && !super_admin {
                 let caps = role.map_or(RoleCapabilities::NONE, |r| r.capabilities);
                 if !caps.run {
                     session = SessionAccess::ReadOnly;
@@ -166,7 +177,7 @@ async fn accesses(
                 builds = caps.is_author();
             }
         }
-        if !builds || locked.contains(&id) {
+        if locked.contains(&id) {
             session = session.min(SessionAccess::ReadAndRun);
         }
         let can_run = session != SessionAccess::ReadOnly;
@@ -180,6 +191,7 @@ async fn accesses(
             (Some(McpLimit::Runnables { .. }), _) => WorkspaceMcpAccess::Runnables,
             (_, SessionAccess::ReadOnly) => WorkspaceMcpAccess::ReadOnly,
             (_, SessionAccess::ReadAndRun) => WorkspaceMcpAccess::ReadAndRun,
+            (_, SessionAccess::Full) if !builds => WorkspaceMcpAccess::RunAndEdit,
             (_, SessionAccess::Full) => WorkspaceMcpAccess::BuildAndRun,
         };
         let username = member.map(|m| m.username.clone());
@@ -198,8 +210,15 @@ pub struct WorkspaceAccessEntry {
     /// With `runnables`, how many scripts and flows the caller would be offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     runnables: Option<usize>,
-    /// The URL connecting to this workspace alone.
-    url: String,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceAccessQuery {
+    /// As a connection carrying the caller's superadmin rights: every workspace of the instance.
+    #[serde(default)]
+    super_admin: bool,
+    #[serde(default)]
+    with_counts: bool,
 }
 
 /// GET /api/mcp/gateway/oauth/server/workspace_access: what an MCP connection gets in each
@@ -208,6 +227,7 @@ pub async fn list_workspace_access(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     authed: ApiAuthed,
+    Query(query): Query<WorkspaceAccessQuery>,
 ) -> JsonResult<Vec<WorkspaceAccessEntry>> {
     // A token confined to some workspaces or routes must not learn of its owner's other ones.
     if authed
@@ -219,26 +239,43 @@ pub async fn list_workspace_access(
             "A scope-restricted token cannot list its owner's workspaces".to_string(),
         ));
     }
+    if query.super_admin {
+        windmill_api_auth::require_super_admin(&db, &authed).await?;
+    }
     let workspaces = sqlx::query!(
-        "SELECT workspace.id, workspace.name FROM workspace
-         JOIN usr ON usr.workspace_id = workspace.id
-         WHERE usr.email = $1 AND usr.disabled = false AND workspace.deleted = false
-         ORDER BY workspace.name",
-        authed.email
+        "SELECT id, name FROM workspace
+         WHERE deleted = false AND ($2 OR EXISTS (
+             SELECT 1 FROM usr WHERE workspace_id = workspace.id AND email = $1 AND disabled = false
+         ))
+         ORDER BY name",
+        authed.email,
+        query.super_admin
     )
     .fetch_all(&db)
     .await?;
     let ids = workspaces.iter().map(|w| w.id.clone()).collect();
-    let mut found = accesses(&db, &authed.email, ids, SessionAccess::Full).await?;
+    let found = accesses(
+        &db,
+        &authed.email,
+        ids,
+        SessionAccess::Full,
+        query.super_admin,
+    )
+    .await?;
+    // Counted as the owner, who as a superadmin sees more than a connection without those rights.
+    let owner_is_super_admin =
+        windmill_common::auth::is_super_admin_email(&db, &authed.email).await?;
     let mut out = Vec::with_capacity(workspaces.len());
     for w in workspaces {
-        let Some(member) = found.remove(&w.id) else {
+        let Some(member) = found.get(&w.id) else {
             continue;
         };
         let runnables = match (&member.limit, &member.username) {
             // A role that cannot run is offered none of them.
-            (Some(McpLimit::Runnables { .. }), Some(_)) if !member.can_run => Some(0),
-            (Some(McpLimit::Runnables { scripts, flows }), Some(username)) => Some(
+            (Some(McpLimit::Runnables { .. }), _) if !member.can_run => Some(0),
+            (Some(McpLimit::Runnables { scripts, flows }), Some(username))
+                if query.with_counts && !owner_is_super_admin =>
+            {
                 count_runnables(
                     &db,
                     &user_db,
@@ -248,12 +285,12 @@ pub async fn list_workspace_access(
                     scripts,
                     flows,
                 )
-                .await?,
-            ),
+                .await
+                .ok()
+            }
             _ => None,
         };
         out.push(WorkspaceAccessEntry {
-            url: workspace_mcp_url(&w.id),
             access: member.access,
             limited: member.limit.is_some(),
             runnables,
@@ -287,7 +324,8 @@ async fn count_runnables(
         count += get_item_paths(user_db, &there, w_id, "all", kind, filter)
             .await
             .map_err(|e| Error::internal_err(e.message.into_owned()))?
-            .len();
+            .len()
+            .min(ITEMS_FETCH_MAX_LIMIT);
     }
     Ok(count)
 }

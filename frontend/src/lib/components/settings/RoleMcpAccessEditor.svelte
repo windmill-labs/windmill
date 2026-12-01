@@ -3,7 +3,7 @@
 	import Toggle from '$lib/components/Toggle.svelte'
 	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
-	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
+	import { workspaceMcpUrl } from '$lib/components/mcp/workspaceAccess'
 	import type { McpRoleSetting } from '$lib/gen'
 	import { MCP_ROLE_LIMIT_LABELS, mcpSettingError } from '$lib/workspaceRoles'
 
@@ -179,7 +179,7 @@
 				<span class="text-2xs text-secondary">
 					The URL to share with members of this role. They sign in and get these as tools.
 				</span>
-				<ClipboardPanel content={`${apiBaseUrl('mcp')}/api/mcp/w/${workspace}/mcp`} size="sm" />
+				<ClipboardPanel content={workspaceMcpUrl(workspace)} size="sm" />
 			</div>
 		{/if}
 		{#if error}

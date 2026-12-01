@@ -14,7 +14,7 @@
 		type McpAccess
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
-	import { defaultConnection } from '$lib/components/mcp/workspaceAccess'
+	import { accessIsSet, defaultConnection, workspaceMcpUrl } from '$lib/components/mcp/workspaceAccess'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import {
 		McpOauthService,
@@ -22,7 +22,7 @@
 		type GetMcpOauthServerClientResponse,
 		type McpWorkspaceAccess
 	} from '$lib/gen'
-	import { listEveryWorkspace, parseScopeParam } from '$lib/mcpAuth'
+	import { parseScopeParam } from '$lib/mcpAuth'
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
 	import ChevronDown from 'lucide-svelte/icons/chevron-down'
@@ -122,33 +122,34 @@
 		copied = await copyToClipboard(successRedirectUrl, false)
 	}
 
+	// What the user's role leaves a connection in each of their workspaces.
+	let workspaceAccess = $state<McpWorkspaceAccess[]>([])
+	let accessLoadFailed = $state(false)
 	// Gateway mode: fetch user's workspaces for the picker. One picked workspace binds the
 	// token to it; several, or all of them, leave it unbound and its tools name their workspace.
-	let memberWorkspaces: Array<{ value: string; label: string }> = $state([])
+	const workspaces = $derived(workspaceAccess.map((w) => ({ value: w.id, label: w.name })))
 	// A superadmin's token reaches only their memberships unless it carries their rights.
 	let isSuperAdmin = $state(false)
 	let superAdmin = $state(false)
-	let everyWorkspace: Array<{ value: string; label: string }> = $state([])
-	const workspaces = $derived(superAdmin ? everyWorkspace : memberWorkspaces)
 	let pickedWorkspaces = $state<string[]>([])
 	let allWorkspaces = $state(false)
 	let loadingWorkspaces = $state(false)
 	// Each scripts-and-flows-as-tools workspace needs a connection of its own.
 	let oneEach = $state(false)
 	const grantsWorkspace = $derived(!isGateway || allWorkspaces || pickedWorkspaces.length > 0)
-	// What the user's role leaves a connection in each of their workspaces.
-	let workspaceAccess = $state<McpWorkspaceAccess[]>([])
 	const coveredIds = $derived(isGateway ? pickedWorkspaces : [workspaceId])
 	const coversAll = $derived(isGateway && allWorkspaces)
-	const covered = $derived(
-		workspaceAccess.filter((w) => coversAll || coveredIds.includes(w.id))
+	const covered = $derived(workspaceAccess.filter((w) => coversAll || coveredIds.includes(w.id)))
+	const requestedAccess = mcpAccessOf(requestedScopes)
+	// A role that sets the access leaves nothing to choose, but a narrower access the client asked
+	// for or the user picked stays in sight.
+	const limitHidden = $derived(
+		accessIsSet(covered) && requestedAccess === 'full' && access === 'full'
 	)
-	// A role that sets the access leaves nothing to choose; the fold only narrows the rest.
-	const accessIsSet = $derived(covered.length > 0 && covered.every((w) => w.limited))
 	const unavailable = $derived(
-		!coversAll && !superAdmin && covered.length > 0 && covered.every((w) => w.access === 'off')
+		!coversAll && covered.length > 0 && covered.every((w) => w.access === 'off')
 	)
-	let limitCollapsed = $state(mcpAccessOf(requestedScopes) === 'full')
+	let limitCollapsed = $state(requestedAccess === 'full')
 	function coverDefault() {
 		const initial = defaultConnection(workspaceAccess)
 		allWorkspaces = initial.all
@@ -156,48 +157,58 @@
 		oneEach = initial.oneEach
 	}
 	// Selected scripts and flows are listed per workspace, so a selection keeps one of them.
+	let beforeSelection: { all: boolean; picked: string[] } | undefined
 	function setAccess(next: McpAccess | undefined) {
-		if (access === 'selected' && next !== 'selected') coverDefault()
-		access = next
-		if (next === 'selected') {
+		if (next === 'selected' && access !== 'selected') {
+			beforeSelection = access ? { all: allWorkspaces, picked: pickedWorkspaces } : undefined
 			allWorkspaces = false
 			pickedWorkspaces = pickedWorkspaces.slice(0, 1)
+		} else if (access === 'selected' && next !== 'selected') {
+			// Back to what was covered; changing the access never widens the workspaces.
+			if (beforeSelection) {
+				allWorkspaces = beforeSelection.all
+				pickedWorkspaces = beforeSelection.picked
+			} else if (pickedWorkspaces.length === 0) {
+				coverDefault()
+			}
 		}
+		access = next
 	}
 	// The workspace the scope picker browses scripts and flows in.
 	const scopeWorkspaceId = $derived(
 		isGateway ? (pickedWorkspaces[0] ?? (allWorkspaces ? workspaces[0]?.value : '')) : workspaceId
 	)
 
-	loadingWorkspaces = true
-	McpOauthService.listMcpWorkspaceAccess()
-		.then((result) => {
-			workspaceAccess = result
-			memberWorkspaces = result.map((w) => ({ value: w.id, label: w.name }))
-			// A client asking for a selection of scripts and flows is held to one workspace.
-			if (mcpAccessOf(requestedScopes) === 'selected') {
-				pickedWorkspaces = result.length === 1 ? [result[0].id] : []
-			} else {
-				coverDefault()
-			}
-		})
-		.catch((e) => {
+	async function loadWorkspaceAccess() {
+		loadingWorkspaces = true
+		try {
+			workspaceAccess = await McpOauthService.listMcpWorkspaceAccess({
+				superAdmin,
+				withCounts: true
+			})
+			accessLoadFailed = false
+		} catch (e) {
 			// Logged out: the root layout is already sending the browser to the login page.
-			if (e?.status === 401) return
-			sendUserToast('Failed to load workspaces', true)
-		})
-		.finally(() => {
+			if (e?.status !== 401) accessLoadFailed = true
+		} finally {
 			loadingWorkspaces = false
-		})
+		}
+	}
+	loadWorkspaceAccess().then(() => {
+		// A client asking for a selection of scripts and flows is held to one workspace.
+		if (requestedAccess === 'selected') {
+			pickedWorkspaces = workspaceAccess.length === 1 ? [workspaceAccess[0].id] : []
+		} else {
+			coverDefault()
+		}
+	})
 	UserService.globalWhoami()
 		.then((me) => (isSuperAdmin = me.super_admin))
 		.catch(() => {})
 
 	async function setSuperAdmin(on: boolean) {
 		superAdmin = on
-		if (on && isGateway) {
-			everyWorkspace = (await listEveryWorkspace()).map((w) => ({ value: w.id, label: w.name }))
-		}
+		await loadWorkspaceAccess()
 		const offered = new Set(workspaces.map((w) => w.value))
 		pickedWorkspaces = pickedWorkspaces.filter((w) => offered.has(w))
 	}
@@ -399,7 +410,11 @@
 							}}
 							size="xs"
 						/>
-						{#if workspaces.length === 0 && !allWorkspaces}
+						{#if accessLoadFailed}
+							<p class="text-xs text-red-600 dark:text-red-400">
+								Your workspaces could not be loaded. Reload this page.
+							</p>
+						{:else if workspaces.length === 0 && !allWorkspaces}
 							<p class="text-xs text-secondary">
 								You are not in any workspace yet. Turn this on to give it the ones you join later.
 							</p>
@@ -412,13 +427,13 @@
 							/>
 						{/if}
 					{/if}
-					{#if oneEach && access !== 'selected' && !allWorkspaces}
+					{#if oneEach && access !== 'selected' && !allWorkspaces && pickedWorkspaces.length === 1}
 						<Alert type="info" size="xs" title="One workspace per connection">
-							Your workspaces each offer chosen scripts and flows as tools. This connection covers the
-							one selected above. To use another, connect to its own URL:
+							Scripts and flows as tools are offered one workspace at a time. This connection covers
+							the one selected above. To use another, connect to its own URL:
 							<ul class="flex flex-col gap-1 mt-1">
 								{#each workspaceAccess.filter((w) => w.access === 'runnables' && !pickedWorkspaces.includes(w.id)) as w (w.id)}
-									<li><ClipboardPanel title={w.name} content={w.url} size="sm" /></li>
+									<li><ClipboardPanel title={w.name} content={workspaceMcpUrl(w.id)} size="sm" /></li>
 								{/each}
 							</ul>
 						</Alert>
@@ -431,7 +446,13 @@
 				</div>
 			{/if}
 
-			{#if access && access !== 'selected'}
+			{#if accessLoadFailed && !isGateway}
+				<p class="mb-6 text-xs text-red-600 dark:text-red-400">
+					Your access could not be loaded. Reload this page.
+				</p>
+			{/if}
+
+			{#if access}
 				<div class="mb-6">
 					<McpWorkspaceAccessList
 						workspaces={workspaceAccess}
@@ -456,19 +477,20 @@
 				</div>
 			{/if}
 
-			<div class="mb-6 flex flex-col items-start" class:hidden={accessIsSet && access === 'full'}>
+			<div class="mb-6 flex flex-col items-start" class:hidden={limitHidden}>
 				<Button
 					variant="subtle"
 					unifiedSize="sm"
 					btnClasses="mb-2 w-fit"
 					startIcon={{ icon: limitCollapsed ? ChevronRight : ChevronDown }}
+					disabled={loadingWorkspaces}
 					aria-expanded={!limitCollapsed}
 					onClick={() => (limitCollapsed = !limitCollapsed)}
 				>
 					Limit access
 				</Button>
 				<!-- Hidden rather than unmounted: the picker writes the scopes to approve. -->
-				<div class:hidden={limitCollapsed}>
+				<div class:hidden={limitCollapsed || loadingWorkspaces}>
 					<McpAccessPicker
 						workspaceId={scopeWorkspaceId ?? ''}
 						initialScopes={requestedScopes}
@@ -486,6 +508,7 @@
 					unifiedSize="lg"
 					disabled={loading ||
 						loadingWorkspaces ||
+						accessLoadFailed ||
 						!grantsWorkspace ||
 						unavailable ||
 						scopes.length === 0}
