@@ -376,6 +376,10 @@ impl McpRoleSetting {
         Self { access: McpRoleAccess::Off, ..Default::default() }
     }
 
+    fn limits(&self) -> bool {
+        self.access != McpRoleAccess::FollowRole
+    }
+
     pub fn validate(&self, role: &str) -> Result<()> {
         let runnables = self.access == McpRoleAccess::Runnables;
         if runnables == (self.scripts.is_empty() && self.flows.is_empty()) {
@@ -417,6 +421,13 @@ pub struct RoleDefinition {
     pub mcp: Option<McpRoleSetting>,
 }
 
+impl RoleDefinition {
+    /// The role's MCP setting when it limits anything.
+    pub fn mcp_limit(&self) -> Option<&McpRoleSetting> {
+        self.mcp.as_ref().filter(|m| m.limits())
+    }
+}
+
 /// One entry of `workspace_settings.role_overrides`, keyed by role name. Naming a role the
 /// instance does not define adds a workspace-only role.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -455,9 +466,7 @@ pub struct EffectiveRole {
 impl EffectiveRole {
     /// The role's MCP setting when it limits anything.
     pub fn mcp_limit(&self) -> Option<&McpRoleSetting> {
-        self.mcp
-            .as_ref()
-            .filter(|m| m.access != McpRoleAccess::FollowRole)
+        self.mcp.as_ref().filter(|m| m.limits())
     }
 }
 

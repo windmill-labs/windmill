@@ -21,7 +21,6 @@
 		forkLooksSet,
 		resolveCapabilities,
 		isEmptyPatch,
-		MCP_ROLE_ACCESS_LABELS,
 		mcpSettingError,
 		roleNameError,
 		VISIBILITY_KEYS
@@ -180,12 +179,11 @@
 		draft.set(name, mcp ? { ...rest, mcp } : rest)
 	}
 
-	/** The instance's own setting shows only while this workspace states none. */
-	function inheritedMcpText(role: EffectiveRole | undefined): string {
-		const stored = role && data?.overrides[role.name]?.mcp
-		if (!role) return 'Default (follow the role)'
-		if (stored) return 'From instance, shown after saving'
-		return `From instance (${MCP_ROLE_ACCESS_LABELS[role.mcp?.access ?? 'follow_role'].toLowerCase()})`
+	/** Whether saving makes `run` of `name` fall back to an unknown instance value. */
+	function runUnknown(name: string): boolean {
+		return (
+			baseFor(name).unknown.includes('run') && draft.get(name)?.capabilities?.run == null
+		)
 	}
 
 	function setLabel(name: string, label: string) {
@@ -327,7 +325,8 @@
 				{#if data?.custom_roles_enabled || role?.mcp || draft.get(name)?.mcp}
 					<RoleMcpAccessEditor
 						setting={draft.get(name)?.mcp}
-						inheritedText={inheritedMcpText(role)}
+						instanceLimit={role && data?.instance_mcp[name]}
+						canRun={runUnknown(name) ? undefined : caps.run}
 						{workspace}
 						frozen={!data?.custom_roles_enabled}
 						onchange={(mcp) => setMcp(name, mcp)}

@@ -1,5 +1,7 @@
 //! The workspace's roles and its overrides of them. See `windmill_common::roles`.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Extension, Path},
     routing::{get, post},
@@ -11,8 +13,8 @@ use windmill_audit::{audit_oss::audit_log, ActionKind};
 use windmill_common::{
     error::{Error, JsonResult, Result},
     roles::{
-        self, instance_roles, load_role_overrides, EffectiveRole, RoleCapabilities, RoleOverrides,
-        RoleSource, OPERATOR_ROLE,
+        self, instance_roles, load_role_overrides, EffectiveRole, McpRoleSetting, RoleCapabilities,
+        RoleOverrides, RoleSource, OPERATOR_ROLE,
     },
     utils::require_admin,
     DB,
@@ -29,6 +31,8 @@ pub fn workspaced_service() -> Router {
 struct WorkspaceRoles {
     roles: Vec<EffectiveRole>,
     overrides: RoleOverrides,
+    /// The instance's own MCP limit per role: `roles` has it replaced by this workspace's setting.
+    instance_mcp: HashMap<String, McpRoleSetting>,
     /// Whether this workspace may add roles of its own.
     custom_roles_enabled: bool,
     /// The caller's role, `None` for a caller with no membership (a superadmin, a guest).
@@ -58,9 +62,15 @@ async fn list_roles(
         Some(role) => roles::role_capabilities_by_name(&db, &w_id, role).await?,
         None => roles::RoleCapabilities::NONE,
     };
+    let instance_mcp = instance_roles(&db)
+        .await?
+        .iter()
+        .filter_map(|r| Some((r.name.clone(), r.mcp_limit()?.clone())))
+        .collect();
     Ok(Json(WorkspaceRoles {
         roles: roles.as_ref().clone(),
         overrides,
+        instance_mcp,
         custom_roles_enabled: roles::custom_roles_enabled(),
         my_role,
         my_capabilities,

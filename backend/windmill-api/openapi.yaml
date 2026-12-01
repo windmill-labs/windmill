@@ -42264,6 +42264,11 @@ components:
             $ref: "#/components/schemas/EffectiveRole"
         overrides:
           $ref: "#/components/schemas/RoleOverrides"
+        instance_mcp:
+          type: object
+          description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/McpRoleSetting"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42272,7 +42277,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_mcp, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object

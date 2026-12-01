@@ -125,7 +125,7 @@
 			title="Changing workspace roles requires a valid Windmill Enterprise Edition license"
 		>
 			The roles below keep applying as they are. A workspace admin can still override what they
-			allow in that workspace's settings, and an MCP access set here can still be removed.
+			allow in that workspace's settings, and an MCP limit set here can still be removed.
 			{#if serialize(rows) !== undefined}
 				<div class="mt-2">
 					<Button
@@ -246,7 +246,7 @@
 						/>
 						<RoleMcpAccessEditor
 							setting={row.mcp}
-							inheritedText="Default (follow the role)"
+							canRun={caps.run}
 							frozen={unlicensed}
 							disabled={loading}
 							onchange={(mcp) => (row.mcp = mcp)}

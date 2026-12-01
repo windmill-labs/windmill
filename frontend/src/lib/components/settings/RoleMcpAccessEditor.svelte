@@ -1,15 +1,18 @@
 <script lang="ts">
 	import Select from '$lib/components/select/Select.svelte'
+	import Toggle from '$lib/components/Toggle.svelte'
 	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
 	import type { McpRoleSetting } from '$lib/gen'
-	import { MCP_ROLE_ACCESS_LABELS, mcpSettingError } from '$lib/workspaceRoles'
+	import { MCP_ROLE_LIMIT_LABELS, mcpSettingError } from '$lib/workspaceRoles'
 
 	type Access = McpRoleSetting['access']
 
 	interface Props {
 		setting: McpRoleSetting | undefined
-		/** The option leaving the setting to the layer below. */
-		inheritedText: string
+		/** The limit of the layer below, which an unset `setting` inherits. */
+		instanceLimit?: McpRoleSetting
+		/** Whether the role may run anything; undefined while not known. */
+		canRun?: boolean
 		/** The workspace overriding the role. Without one the role is the instance's, which cannot
 		 * choose scripts and flows: their paths are a workspace's. */
 		workspace?: string
@@ -19,27 +22,67 @@
 		onchange: (setting: McpRoleSetting | undefined) => void
 	}
 
-	let { setting, inheritedText, workspace, frozen = false, disabled = false, onchange }: Props =
-		$props()
+	let {
+		setting,
+		instanceLimit,
+		canRun,
+		workspace,
+		frozen = false,
+		disabled = false,
+		onchange
+	}: Props = $props()
 
 	const INHERIT = 'inherit'
 
+	function limitLabel(access: Access): string {
+		return access === 'follow_role' ? '' : MCP_ROLE_LIMIT_LABELS[access]
+	}
+
+	function inheritedLabel(limit: McpRoleSetting): string {
+		const label = limitLabel(limit.access)
+		return `From instance (${label.charAt(0).toLowerCase()}${label.slice(1)})`
+	}
+
+	const effective = $derived(setting ?? instanceLimit)
+	const limited = $derived(effective != undefined && effective.access !== 'follow_role')
+
+	// Not below what the role can already do. One that is stored stays selectable, with a hint.
+	const runRedundant = $derived(canRun === false && setting?.access !== 'read_run')
+
 	const items = $derived([
-		{ value: INHERIT, label: inheritedText },
-		...Object.entries(MCP_ROLE_ACCESS_LABELS)
+		...(instanceLimit ? [{ value: INHERIT, label: inheritedLabel(instanceLimit) }] : []),
+		...Object.entries(MCP_ROLE_LIMIT_LABELS)
 			.filter(
 				([value]) =>
 					value === setting?.access || (!frozen && (workspace || value !== 'runnables'))
 			)
-			.map(([value, label]) => ({ value, label }))
+			.map(([value, label]) => ({
+				value,
+				label,
+				...(value === 'read_run' && runRedundant
+					? { disabled: true, subtitle: 'This role cannot run scripts and flows' }
+					: {})
+			}))
 	])
 
 	const error = $derived(mcpSettingError(setting, !workspace))
 
+	// Frozen, a stored setting can only be removed, so the toggle works only where removing it is
+	// what flips it. Elsewhere the select's first entry removes it.
+	const toggleDisabled = $derived(
+		disabled || (frozen && (!setting || limited === (instanceLimit != undefined)))
+	)
+
+	function setLimited(on: boolean) {
+		if (on === limited) return
+		if (frozen || (on && instanceLimit)) return onchange(undefined)
+		if (on) return onchange({ access: canRun === false ? 'read_only' : 'read_run' })
+		onchange(instanceLimit ? { access: 'follow_role' } : undefined)
+	}
+
 	function setAccess(value: string) {
 		if (value === (setting?.access ?? INHERIT)) return
-		if (value === INHERIT) return onchange(undefined)
-		onchange({ access: value as Access })
+		onchange(value === INHERIT ? undefined : { access: value as Access })
 	}
 
 	function setPaths(scripts: string[], flows: string[]) {
@@ -73,21 +116,38 @@
 <div class="flex flex-col gap-2">
 	<div class="flex items-center gap-4">
 		<div class="flex flex-col grow min-w-0">
-			<span class="text-xs font-semibold text-emphasis">MCP access</span>
+			<span class="text-xs font-semibold text-emphasis">Limit MCP access</span>
 			<span class="text-2xs text-secondary">
-				The most an AI client may do for members of this role, admins holding it included, whatever
-				they grant it. Does not affect the chat in Windmill.
+				Restrict what an AI client may do for members of this role, admins holding it included. A
+				limit never gives more than the role allows. Does not affect the chat in Windmill.
 			</span>
 		</div>
-		<div class="w-72 shrink-0">
+		<!-- Lines up with the toggles and status column of RoleCapabilitiesEditor. -->
+		<div class="flex justify-end w-60 shrink-0">
+			<Toggle
+				size="xs"
+				ariaLabel="Limit MCP access"
+				disabled={toggleDisabled}
+				bind:checked={() => limited, (on) => setLimited(on ?? false)}
+			/>
+		</div>
+		<div class="w-32 shrink-0"></div>
+	</div>
+	{#if limited}
+		<div class="w-72">
 			<Select
 				size="sm"
 				{items}
 				disabled={disabled || (frozen && !setting)}
-				bind:value={() => setting?.access ?? INHERIT, (v) => setAccess(v ?? INHERIT)}
+				bind:value={() => setting?.access ?? INHERIT, (v) => v && setAccess(v)}
 			/>
 		</div>
-	</div>
+		{#if effective?.access === 'read_run' && canRun === false}
+			<span class="text-2xs text-secondary">
+				This role cannot run scripts and flows, so its members get read only.
+			</span>
+		{/if}
+	{/if}
 	{#if setting?.access === 'runnables'}
 		{#if frozen || disabled}
 			<span class="text-2xs text-secondary font-mono break-all">

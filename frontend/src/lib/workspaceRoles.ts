@@ -211,12 +211,15 @@ export function mcpSettingError(
 		: undefined
 }
 
-export const MCP_ROLE_ACCESS_LABELS: Record<McpRoleSetting['access'], string> = {
-	follow_role: 'Follow the role',
+/** The settings that limit something. `follow_role` is the absence of a limit. */
+export const MCP_ROLE_LIMIT_LABELS: Record<
+	Exclude<McpRoleSetting['access'], 'follow_role'>,
+	string
+> = {
 	read_run: 'Read and run',
 	read_only: 'Read only',
 	runnables: 'Specific scripts and flows as tools',
-	off: 'Off'
+	off: 'No MCP access'
 }
 
 export function authorLevelLabel(level: AuthorLevel): string {
