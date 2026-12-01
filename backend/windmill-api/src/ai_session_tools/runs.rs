@@ -2399,9 +2399,12 @@ async fn read_run(ctx: &Ctx<'_>, args: &Value, card: bool) -> ToolResult {
                 }
             }
         }
-        let (whole, slot) = big_image_result(ctx, id, job, entries.first())
+        let (mut whole, slot) = big_image_result(ctx, id, job, entries.first())
             .await
             .unzip();
+        if whole.is_none() {
+            whole = big_file_result(ctx, id, job, entries.first()).await;
+        }
         if let Some(result) = whole.as_ref().or(job.get("result")) {
             if let Some(image) = read_card_image(ctx, result, slot.flatten()).await {
                 details.insert("image".into(), image);
@@ -2483,6 +2486,68 @@ async fn big_image_result(
         .ok()
         .flatten()?;
     Some((whole, slot))
+}
+
+/// A PDF or file result the job read swapped for a marker, as the card names it and offers
+/// it to download: its shape, from its keys and its `filename` read on its own, with the
+/// payload left out. `load_file` reads the bytes when the user downloads it.
+async fn big_file_result(
+    ctx: &Ctx<'_>,
+    id: &str,
+    job: &Value,
+    root: Option<&Value>,
+) -> Option<Value> {
+    if job.get("result")? != TOO_BIG {
+        return None;
+    }
+    let root = root?;
+    let prefix = root["result_prefix"].as_str()?;
+    // `load_file` reads a result up to this size.
+    let readable = root["result_length"].as_u64()? <= MAX_SOURCE_CHARS as u64;
+    if !readable
+        || !["{\"pdf\": ", "{\"file\": "]
+            .iter()
+            .any(|p| prefix.starts_with(p))
+    {
+        return None;
+    }
+    let route = ctx.ws(&format!("jobs_u/completed/get_result_shape/{}", enc(id)));
+    let shape = ctx.get(&route).await.ok()?;
+    let keys: Vec<&str> = shape["keys"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    // The card names `{file, filename}` by its filename; `load_file` reads the name of any
+    // file from the result itself.
+    let name = match keys[..] {
+        ["file", "filename"] => {
+            let route = ctx.ws(&format!(
+                "jobs/completed/get_result/{}?json_path=filename",
+                enc(id)
+            ));
+            ctx.get(&route)
+                .await
+                .ok()
+                .and_then(|n| n.as_str().map(str::to_string))
+        }
+        _ => None,
+    };
+    file_stand_in(&keys, prefix.starts_with("{\"file\": {"), name.as_deref())
+}
+
+/// The shape `big_file_result` hands the card for a file result with these top-level `keys`,
+/// `nested` when its `file` is an object: a payload that reads as base64 where the result's
+/// is, so the card names it and offers to download it as it does a small one.
+fn file_stand_in(keys: &[&str], nested: bool, name: Option<&str>) -> Option<Value> {
+    const LEFT_OUT: &str = "AA==";
+    Some(match (keys, nested, name) {
+        (["pdf"], false, _) => json!({ "pdf": LEFT_OUT }),
+        (["file"], false, _) => json!({ "file": LEFT_OUT }),
+        (["file"], true, _) => json!({ "file": { "content": LEFT_OUT } }),
+        (["file", "filename"], false, Some(name)) => json!({ "file": LEFT_OUT, "filename": name }),
+        _ => return None,
+    })
 }
 
 /// The image the card draws for a result `card_image` leaves out: an inline image past the
@@ -2577,19 +2642,24 @@ const CARD_FILES: usize = 4;
 const THUMB_FIT: Fit = Fit { max_bytes: 180_000, copy_side: 640 };
 
 /// The first files of a list result as the card tiles them: each named, and an image drawn
-/// from a small copy. Read one at a time, as `get_run` reads a list.
+/// from a small copy. Read one at a time, as `get_run` reads a list. A read that waited its
+/// 5 s for a slot ends the reads, so a card waits that long once, not once per tile.
 async fn card_files(ctx: &Ctx<'_>, files: &[ResultFile<'_>]) -> Vec<Value> {
     let mut tiles = Vec::new();
+    let mut busy = false;
     for file in files.iter().take(CARD_FILES) {
         let ResultFile::S3 { key, storage, .. } = *file else {
             continue;
         };
         let mut tile = json!({ "name": file_name(key), "download": file.downloadable() });
-        if has_image_extension(key) {
-            if let Ok(read) = read_s3_image(ctx, key, storage, THUMB_FIT).await {
-                if let Some(kind) = read.image.mime_type.strip_prefix("image/") {
-                    tile["image"] = json!({ "type": kind, "data": read.image.data });
+        if has_image_extension(key) && !busy {
+            match read_s3_image(ctx, key, storage, THUMB_FIT).await {
+                Ok(read) => {
+                    if let Some(kind) = read.image.mime_type.strip_prefix("image/") {
+                        tile["image"] = json!({ "type": kind, "data": read.image.data });
+                    }
                 }
+                Err(unattached) => busy = unattached.key == "busy",
             }
         }
         tiles.push(tile);
@@ -4244,6 +4314,39 @@ mod tests {
         ] {
             assert!(result_files(&no_file).is_empty(), "{no_file}");
         }
+    }
+
+    /// A file result past the job read's cut reaches the card as a stand-in: it must be named
+    /// and offered to download as the result itself would be.
+    #[test]
+    fn a_big_file_stands_in_as_the_card_names_and_downloads_it() {
+        for (keys, nested, name, label, file_name) in [
+            (&["pdf"][..], false, None, "PDF document", None),
+            (&["file"], false, None, "File", None),
+            (&["file"], true, None, "File", None),
+            (
+                &["file", "filename"],
+                false,
+                Some("b.bin"),
+                "File b.bin",
+                Some("b.bin"),
+            ),
+        ] {
+            let stand_in = file_stand_in(keys, nested, name).unwrap();
+            assert_eq!(
+                describe_result(&stand_in).as_deref(),
+                Some(label),
+                "{stand_in}"
+            );
+            let files = result_files(&stand_in);
+            let [ResultFile::Inline { name, .. }] = &files[..] else {
+                panic!("{stand_in}: {files:?}");
+            };
+            assert_eq!(*name, file_name, "{stand_in}");
+            assert!(card_image(&stand_in).is_none(), "{stand_in}");
+        }
+        assert!(file_stand_in(&["file", "filename", "x"], false, Some("c")).is_none());
+        assert!(file_stand_in(&["file", "filename"], false, None).is_none());
     }
 
     #[test]

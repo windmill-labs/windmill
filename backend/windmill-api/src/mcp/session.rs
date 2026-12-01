@@ -89,10 +89,11 @@ pub(super) fn session_tools(session_access: SessionAccess) -> Vec<Tool> {
                 .filter(|(name, ..)| tools::view_allowed(name, access))
                 .map(|(name, description, schema)| {
                     let mut meta = result_size_meta();
-                    // A file's base64, up to 40M characters, which no model reads.
+                    // A file's base64, which no model reads: up to 40M characters, and 53.3M
+                    // for an inline SVG, whose 40M characters of markup it encodes.
                     if name == tools::LOAD_FILE {
                         meta.0
-                            .insert("anthropic/maxResultSizeChars".into(), 50_000_000.into());
+                            .insert("anthropic/maxResultSizeChars".into(), 60_000_000.into());
                     }
                     let ui = if tools::APP_ONLY.contains(&name) {
                         json!({ "resourceUri": CARD_URI, "visibility": ["app"] })
@@ -150,7 +151,7 @@ pub(super) async fn call_session_tool(
     };
     if let Some((key, view)) = ctx.view.lock().unwrap().take() {
         result.structured_content = Some(structured_content(name, call, key, &view));
-        // A file's bytes, up to 40M characters, ride once.
+        // A file's bytes, up to 53.3M characters, ride once.
         if name != tools::LOAD_FILE {
             result.meta = Some(MetaObject(Map::from_iter([(key.to_string(), view)])));
         }
