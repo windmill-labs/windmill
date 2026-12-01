@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path,\n                icon, icon_image\n         FROM app\n         WHERE workspace_id = $1",
+  "query": "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels,\n                icon, icon_image\n         FROM app\n         WHERE workspace_id = $1",
   "describe": {
     "columns": [
       {
@@ -45,11 +45,16 @@
       },
       {
         "ordinal": 8,
+        "name": "labels",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
         "name": "icon",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "icon_image",
         "type_info": "Text"
       }
@@ -69,8 +74,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "2e263c77e27b2975ee4193a82941991356df0671a13282f5e5a9f38a7b3c4a89"
+  "hash": "f64d356bec41215b6f273c501e38bb2636126f1fc1e8e6bf8d5e4c4dc429bbb0"
 }

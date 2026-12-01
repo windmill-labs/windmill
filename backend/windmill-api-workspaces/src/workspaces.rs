@@ -8416,13 +8416,13 @@ async fn clone_resources(
     let repoint = (!windmill_common::can_preserve_on_behalf_of(authed))
         .then(|| username_to_permissioned_as(&authed.username));
     sqlx::query!(
-        "INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by)
+        "INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by, labels)
          SELECT $2, path,
                 CASE WHEN $3::text IS NOT NULL AND resource_type = 'ai_agent'
                           AND jsonb_typeof(value) = 'object' AND value ? 'on_behalf_of'
                      THEN jsonb_set(value, '{on_behalf_of}', to_jsonb($3::text))
                      ELSE value END,
-                description, resource_type, extra_perms, edited_at, created_by
+                description, resource_type, extra_perms, edited_at, created_by, labels
          FROM resource
          WHERE workspace_id = $1",
         source_workspace_id,
@@ -8473,8 +8473,8 @@ async fn clone_variables(
 ) -> Result<()> {
     // Dispatch markers are not copied, so the fork re-arms its own handler.
     sqlx::query!(
-        "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until)
-         SELECT $2, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until
+        "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels)
+         SELECT $2, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels
          FROM variable
          WHERE workspace_id = $1",
         source_workspace_id,
@@ -8557,7 +8557,7 @@ async fn clone_scripts(
             dedicated_worker, ws_error_handler_muted, priority, timeout,
             delete_after_use, delete_after_secs, restart_unless_cancelled, concurrency_key,
             visible_to_runner_only, auto_kind, codebase, has_preprocessor,
-            on_behalf_of, on_behalf_of_email, assets, modules, job_token_scopes
+            on_behalf_of, on_behalf_of_email, assets, modules, job_token_scopes, labels
         )
         SELECT
             $1, hash, path, parent_hashes, summary, description, content,
@@ -8589,7 +8589,7 @@ async fn clone_scripts(
                         UNION ALL
                         SELECT 1 FROM password p WHERE p.email = on_behalf_of
                           AND p.super_admin))
-            END, on_behalf_of_email, assets, modules, job_token_scopes
+            END, on_behalf_of_email, assets, modules, job_token_scopes, labels
         FROM script
         WHERE workspace_id = $2"#,
         target_workspace_id,
@@ -8992,7 +8992,7 @@ async fn clone_flows(
             archived, schema, extra_perms, dependency_job, tag,
             ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only,
             concurrency_key, versions, on_behalf_of, on_behalf_of_email, lock_error_logs,
-            job_token_scopes
+            job_token_scopes, labels
         )
         SELECT $2, path, summary, description, value, edited_by, edited_at,
                archived, schema, extra_perms, NULL, tag,
@@ -9018,7 +9018,7 @@ async fn clone_flows(
                            UNION ALL
                            SELECT 1 FROM password p WHERE p.email = on_behalf_of
                              AND p.super_admin))
-               END, on_behalf_of_email, lock_error_logs, job_token_scopes
+               END, on_behalf_of_email, lock_error_logs, job_token_scopes, labels
         FROM flow
         WHERE workspace_id = $1",
         source_workspace_id,
@@ -9125,7 +9125,7 @@ async fn clone_apps(
     let preserve_identity = windmill_common::can_preserve_on_behalf_of(authed);
     // Get all apps from source workspace
     let apps = sqlx::query!(
-        "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path,
+        "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels,
                 icon, icon_image
          FROM app
          WHERE workspace_id = $1",
@@ -9163,8 +9163,8 @@ async fn clone_apps(
             None
         };
         let new_app_id = sqlx::query_scalar!(
-            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, icon, icon_image)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id",
             target_workspace_id,
             app.path,
@@ -9173,6 +9173,7 @@ async fn clone_apps(
             &Vec::<i64>::new(), // Start with empty versions array
             app.extra_perms,
             custom_path,
+            app.labels.as_deref(),
             app.icon,
             app.icon_image,
         )
@@ -9463,8 +9464,8 @@ async fn clone_raw_apps(
     target_workspace_id: &str,
 ) -> Result<()> {
     sqlx::query!(
-        "INSERT INTO raw_app (path, version, workspace_id, summary, edited_at, data, extra_perms)
-         SELECT path, version, $2, summary, edited_at, data, extra_perms
+        "INSERT INTO raw_app (path, version, workspace_id, summary, edited_at, data, extra_perms, labels)
+         SELECT path, version, $2, summary, edited_at, data, extra_perms, labels
          FROM raw_app
          WHERE workspace_id = $1",
         source_workspace_id,
@@ -14942,7 +14943,7 @@ async fn compare_two_scripts(
 ) -> Result<ItemComparison> {
     // Get latest script from each workspace
     let source_script = sqlx::query!(
-        "SELECT hash, created_at, content, summary, description, lock, schema
+        "SELECT hash, created_at, content, summary, description, lock, schema, labels
          FROM script
          WHERE workspace_id = $1 AND path = $2 AND archived = false
          ORDER BY created_at DESC
@@ -14954,7 +14955,7 @@ async fn compare_two_scripts(
     .await?;
 
     let target_script = sqlx::query!(
-        "SELECT hash, created_at, content, summary, description, lock, schema
+        "SELECT hash, created_at, content, summary, description, lock, schema, labels
          FROM script
          WHERE workspace_id = $1 AND path = $2 AND archived = false
          ORDER BY created_at DESC
@@ -14974,6 +14975,7 @@ async fn compare_two_scripts(
             || source.description != target.description
             || source.lock != target.lock
             || source.schema != target.schema
+            || labels_differ(&source.labels, &target.labels)
         {
             has_changes = true;
         }
@@ -14997,7 +14999,7 @@ async fn compare_two_flows(
 ) -> Result<ItemComparison> {
     // Get latest flow from each workspace
     let source_flow = sqlx::query!(
-        "SELECT value, summary, description, schema
+        "SELECT value, summary, description, schema, labels
          FROM flow
          WHERE workspace_id = $1 AND path = $2 AND archived = false",
         source_workspace_id,
@@ -15007,7 +15009,7 @@ async fn compare_two_flows(
     .await?;
 
     let target_flow = sqlx::query!(
-        "SELECT value, summary, description, schema
+        "SELECT value, summary, description, schema, labels
          FROM flow
          WHERE workspace_id = $1 AND path = $2 AND archived = false",
         fork_workspace_id,
@@ -15024,6 +15026,7 @@ async fn compare_two_flows(
             || source.summary != target.summary
             || source.description != target.description
             || source.schema != target.schema
+            || labels_differ(&source.labels, &target.labels)
         {
             has_changes = true;
         }
@@ -15065,7 +15068,7 @@ async fn compare_two_apps(
     // conversion is a change even when nothing else moved.
     // Get app with its latest version data from source workspace
     let source_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15077,7 +15080,7 @@ async fn compare_two_apps(
     .await?;
 
     let target_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15096,6 +15099,7 @@ async fn compare_two_apps(
             || without_identity(&source.policy) != without_identity(&target.policy)
             || source.value != target.value
             || source.raw_app != target.raw_app
+            || labels_differ(&source.labels, &target.labels)
         {
             has_changes = true;
         }
@@ -15117,6 +15121,11 @@ fn description_differs(a: &Option<String>, b: &Option<String>) -> bool {
     a.as_deref().unwrap_or("") != b.as_deref().unwrap_or("")
 }
 
+// Cleared labels are stored as NULL by some writers and `{}` by others.
+fn labels_differ(a: &Option<Vec<String>>, b: &Option<Vec<String>>) -> bool {
+    a.as_deref().unwrap_or_default() != b.as_deref().unwrap_or_default()
+}
+
 async fn compare_two_resources(
     db: &DB,
     source_workspace_id: &str,
@@ -15125,7 +15134,7 @@ async fn compare_two_resources(
 ) -> Result<ItemComparison> {
     // Get resource from each workspace
     let source_resource = sqlx::query!(
-        "SELECT value, description, resource_type
+        "SELECT value, description, resource_type, labels
          FROM resource
          WHERE workspace_id = $1 AND path = $2",
         source_workspace_id,
@@ -15135,7 +15144,7 @@ async fn compare_two_resources(
     .await?;
 
     let target_resource = sqlx::query!(
-        "SELECT value, description, resource_type
+        "SELECT value, description, resource_type, labels
          FROM resource
          WHERE workspace_id = $1 AND path = $2",
         fork_workspace_id,
@@ -15187,6 +15196,7 @@ async fn compare_two_resources(
         if values_differ
             || description_differs(&source.description, &target.description)
             || source.resource_type != target.resource_type
+            || labels_differ(&source.labels, &target.labels)
         {
             has_changes = true;
         }
@@ -15240,7 +15250,7 @@ async fn compare_two_variables(
 
     // Get variable from each workspace
     let source_variable = sqlx::query!(
-        "SELECT value::text AS \"value!\", is_secret, description, value_valid_until
+        "SELECT value::text AS \"value!\", is_secret, description, value_valid_until, labels
          FROM variable
          WHERE workspace_id = $1 AND path = $2",
         source_workspace_id,
@@ -15250,7 +15260,7 @@ async fn compare_two_variables(
     .await?;
 
     let target_variable = sqlx::query!(
-        "SELECT value::text AS \"value!\", is_secret, description, value_valid_until
+        "SELECT value::text AS \"value!\", is_secret, description, value_valid_until, labels
          FROM variable
          WHERE workspace_id = $1 AND path = $2",
         fork_workspace_id,
@@ -15266,6 +15276,7 @@ async fn compare_two_variables(
         if source.is_secret != target.is_secret
             || source.description != target.description
             || source.value_valid_until != target.value_valid_until
+            || labels_differ(&source.labels, &target.labels)
         {
             has_changes = true;
         } else if source.value != target.value
@@ -15357,7 +15368,7 @@ async fn compare_two_folders(
 ) -> Result<ItemComparison> {
     // Get folder from each workspace
     let source_folder = sqlx::query!(
-        "SELECT display_name, owners, extra_perms, summary
+        "SELECT display_name, owners, extra_perms, summary, labels
          FROM folder
          WHERE workspace_id = $1 AND name = $2",
         source_workspace_id,
@@ -15367,7 +15378,7 @@ async fn compare_two_folders(
     .await?;
 
     let target_folder = sqlx::query!(
-        "SELECT display_name, owners, extra_perms, summary
+        "SELECT display_name, owners, extra_perms, summary, labels
          FROM folder
          WHERE workspace_id = $1 AND name = $2",
         fork_workspace_id,
@@ -15384,6 +15395,7 @@ async fn compare_two_folders(
             || source.owners != target.owners
             || source.extra_perms != target.extra_perms
             || source.summary != target.summary
+            || labels_differ(&source.labels, &target.labels)
         {
             has_changes = true;
         }

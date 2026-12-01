@@ -40,7 +40,10 @@ const config = {
 			$oauth_connect_registry: '../backend/oauth_connect.json',
 			// The flow chat runs on the published SDK's source, so the product and the
 			// package share one implementation (vite.config.js allows serving it).
-			'windmill-chat': '../chat-sdk/src/index.ts'
+			'windmill-chat': '../chat-sdk/src/index.ts',
+			// Source shared with the CLI. Import modules, not the index: the index reaches
+			// `src/gen`, which is generated and absent from a fresh checkout.
+			'windmill-utils-internal': '../cli/windmill-utils-internal/src'
 		}
 	},
 
