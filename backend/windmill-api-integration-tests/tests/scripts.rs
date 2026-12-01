@@ -1045,46 +1045,56 @@ async fn test_exists_routes_enforce_path_scopes(db: Pool<Postgres>) -> anyhow::R
 
     sqlx::query(
         "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
-         (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN', 'test@windmill.dev', 'scoped', true,
+         (encode(sha256('EXISTS_READ_TOKEN'::bytea), 'hex'), 'EXISTS_REA', 'EXISTS_READ_TOKEN', 'test@windmill.dev', 'scoped', true,
           ARRAY['folders:read:f/allowed', 'scripts:read:f/allowed/*', 'flows:read:f/allowed/*', 'apps:read:f/allowed/*', 'schedules:read:f/allowed/*',
                 'variables:read:f/allowed/*', 'resources:read:f/allowed/*']),
-         (encode(sha256('RUN_TOKEN'::bytea), 'hex'), 'RUN_TOK', 'RUN_TOKEN', 'test@windmill.dev', 'run', true,
+         (encode(sha256('EXISTS_RUN_TOKEN'::bytea), 'hex'), 'EXISTS_RUN', 'EXISTS_RUN_TOKEN', 'test@windmill.dev', 'run', true,
           ARRAY['resources:run:f/allowed/*'])",
     )
     .execute(&db)
     .await?;
 
     for (token, route, inside, outside) in [
-        ("SCOPED_TOKEN", "folders/exists", "allowed", "private"),
+        ("EXISTS_READ_TOKEN", "folders/exists", "allowed", "private"),
         (
-            "SCOPED_TOKEN",
+            "EXISTS_READ_TOKEN",
             "scripts/exists/p",
             "f/allowed/x",
             "f/private/x",
         ),
-        ("SCOPED_TOKEN", "flows/exists", "f/allowed/x", "f/private/x"),
-        ("SCOPED_TOKEN", "apps/exists", "f/allowed/x", "f/private/x"),
         (
-            "SCOPED_TOKEN",
+            "EXISTS_READ_TOKEN",
+            "flows/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        (
+            "EXISTS_READ_TOKEN",
+            "apps/exists",
+            "f/allowed/x",
+            "f/private/x",
+        ),
+        (
+            "EXISTS_READ_TOKEN",
             "schedules/exists",
             "f/allowed/x",
             "f/private/x",
         ),
         (
-            "SCOPED_TOKEN",
+            "EXISTS_READ_TOKEN",
             "variables/exists",
             "f/allowed/x",
             "f/private/x",
         ),
         (
-            "SCOPED_TOKEN",
+            "EXISTS_READ_TOKEN",
             "resources/exists",
             "f/allowed/x",
             "f/private/x",
         ),
         // App-embed tokens hold `resources:run`, which this metadata route must accept.
         (
-            "RUN_TOKEN",
+            "EXISTS_RUN_TOKEN",
             "resources/exists",
             "f/allowed/x",
             "f/private/x",
