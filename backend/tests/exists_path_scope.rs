@@ -59,3 +59,49 @@ async fn test_exists_respects_token_path_scope(db: Pool<Postgres>) -> anyhow::Re
     }
     Ok(())
 }
+
+/// App embed and guest tokens carry `resources:run`, which the route layer grants
+/// `resources/exists`; the handler must keep honouring it, within its paths.
+#[sqlx::test(fixtures("base"))]
+async fn test_resource_exists_accepts_run_scope(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    for (token, scope) in [
+        ("RUN_TOKEN", "resources:run"),
+        ("RUN_PATH_TOKEN", "resources:run:f/allowed/*"),
+    ] {
+        sqlx::query(
+            "INSERT INTO token (token_hash, token_prefix, token, email, label, scopes)
+             VALUES (encode(sha256($1::bytea), 'hex'), left($1, 10), $1,
+                     'test@windmill.dev', 'run', ARRAY[$2])",
+        )
+        .bind(token)
+        .bind(scope)
+        .execute(&db)
+        .await?;
+    }
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let client = reqwest::Client::new();
+
+    for (token, path, expected) in [
+        ("RUN_TOKEN", "f/other/item", 200),
+        ("RUN_PATH_TOKEN", "f/allowed/item", 200),
+        ("RUN_PATH_TOKEN", "f/other/item", 403),
+    ] {
+        let resp = client
+            .get(format!(
+                "http://localhost:{port}/api/w/test-workspace/resources/exists/{path}"
+            ))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            expected,
+            "{token} {path}: {}",
+            resp.text().await?
+        );
+    }
+    Ok(())
+}
