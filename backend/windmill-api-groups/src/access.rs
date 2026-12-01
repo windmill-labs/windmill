@@ -245,7 +245,18 @@ async fn fetch_target(
     name: &str,
     principal: &str,
 ) -> Result<windmill_common::db::Authed> {
-    let email = match prefix {
+    let email = target_email(db, w_id, prefix, name).await?;
+    let mut target = fetch_authed_from_permissioned_as(principal, &email, w_id, db).await?;
+    // A workspace group and an instance group can share a name, and both come back.
+    target.groups.sort();
+    target.groups.dedup();
+    Ok(target)
+}
+
+/// The principal's email, empty for a group. Not found when the principal does not exist, so
+/// no route answers for a mistyped one as if it existed with no grants.
+async fn target_email(db: &DB, w_id: &str, prefix: &str, name: &str) -> Result<String> {
+    Ok(match prefix {
         "u" => {
             let usr = sqlx::query!(
                 "SELECT email, disabled FROM usr WHERE workspace_id = $1 AND username = $2",
@@ -284,13 +295,7 @@ async fn fetch_target(
                 "principal must be u/<user> or g/<group>".into(),
             ))
         }
-    };
-
-    let mut target = fetch_authed_from_permissioned_as(principal, &email, w_id, db).await?;
-    // A workspace group and an instance group can share a name, and both come back.
-    target.groups.sort();
-    target.groups.dedup();
-    Ok(target)
+    })
 }
 
 async fn get_access(
@@ -327,19 +332,19 @@ async fn get_access(
         .iter()
         .map(|f| f.0.clone())
         .collect::<Vec<_>>();
-    let mut via = sqlx::query_as::<_, (String, Vec<String>, Option<bool>)>(
-        "SELECT name, ARRAY(SELECT k FROM jsonb_object_keys(extra_perms) k WHERE k = ANY($3) ORDER BY k),
-            (extra_perms ->> $4)::boolean
+    let mut via = sqlx::query!(
+        "SELECT name, ARRAY(SELECT k FROM jsonb_object_keys(extra_perms) k WHERE k = ANY($3) ORDER BY k) AS \"via!\",
+            (extra_perms ->> $4)::boolean AS \"grant\"
          FROM folder WHERE workspace_id = $1 AND name = ANY($2)",
+        &w_id,
+        &folder_names,
+        &perms,
+        &principal
     )
-    .bind(&w_id)
-    .bind(&folder_names)
-    .bind(&perms)
-    .bind(&principal)
     .fetch_all(&db)
     .await?
     .into_iter()
-    .map(|(name, via, grant)| (name, (via, grant)))
+    .map(|r| (r.name, (r.via, r.grant)))
     .collect::<std::collections::HashMap<_, _>>();
     let mut folders = target
         .folders
@@ -386,14 +391,13 @@ async fn get_access(
     }))
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize)]
 struct BrowseFolder {
     name: String,
     /// The principal's own entry in the folder's `extra_perms`: absent, read (false) or write.
     grant: Option<bool>,
     /// Owners always keep write; `acls/add` refuses to lower it.
     target_owner: bool,
-    #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     blocked: Option<String>,
 }
@@ -462,12 +466,14 @@ async fn browse_folders(
         .map(|(name, ..)| name.as_str())
         .collect::<std::collections::HashSet<_>>();
     let mut tx = user_db.begin(&authed).await?;
-    let mut folders = sqlx::query_as::<_, BrowseFolder>(
-        "SELECT name, (extra_perms ->> $2)::boolean AS \"grant\", $2 = ANY(owners) AS target_owner
+    let mut folders = sqlx::query_as!(
+        BrowseFolder,
+        "SELECT name, (extra_perms ->> $2)::boolean AS \"grant\",
+            $2 = ANY(owners) AS \"target_owner!\", NULL::text AS blocked
          FROM folder WHERE workspace_id = $1 ORDER BY name",
+        &w_id,
+        &principal
     )
-    .bind(&w_id)
-    .bind(&principal)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -487,7 +493,8 @@ async fn browse_items(
     Path(w_id): Path<String>,
     Query(q): Query<BrowseItemsQuery>,
 ) -> JsonResult<BrowseItems> {
-    check_principal(&authed, &q.principal)?;
+    let (prefix, name) = check_principal(&authed, &q.principal)?;
+    target_email(&db, &w_id, prefix, name).await?;
     let tables = ITEM_TABLES
         .iter()
         .filter(|(kind, ..)| {
