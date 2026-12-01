@@ -57,6 +57,7 @@ async fn test_run_lineage_must_be_the_callers_own(db: Pool<Postgres>) -> anyhow:
         Some(ROOT_JOB),
     )
     .await?;
+    queue_job_for_token(&db, "test-workspace", Uuid::parse_str(USER_JOB)?).await;
 
     let server = ApiServer::start(db.clone()).await?;
     set_jwt_secret().await;
@@ -131,6 +132,49 @@ async fn test_run_lineage_must_be_the_callers_own(db: Pool<Postgres>) -> anyhow:
             "parent_job for {query}"
         );
         assert_eq!(stored_root, expected(kept_root)?, "root_job for {query}");
+    }
+    Ok(())
+}
+
+/// A job token resolves only while its job is queued: one minted for a job that has left the
+/// queue is refused, however far off its `exp`.
+#[sqlx::test(fixtures("base"))]
+async fn test_job_token_dies_with_its_job(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    const DONE_JOB: &str = "a0000000-0000-0000-0000-000000000004";
+    insert_job(&db, USER_JOB, "test-user-3", "test3@windmill.dev", None).await?;
+    queue_job_for_token(&db, "test-workspace", Uuid::parse_str(USER_JOB)?).await;
+    insert_job(&db, DONE_JOB, "test-user-3", "test3@windmill.dev", None).await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    set_jwt_secret().await;
+    let client = reqwest::Client::new();
+    for (job, expected) in [
+        (USER_JOB, StatusCode::OK),
+        (DONE_JOB, StatusCode::UNAUTHORIZED),
+    ] {
+        let token = windmill_common::auth::create_token_for_owner(
+            &db,
+            "test-workspace",
+            "u/test-user-3",
+            "ephemeral-script",
+            3600,
+            "test3@windmill.dev",
+            &Uuid::parse_str(job)?,
+            None,
+            None,
+        )
+        .await?;
+        let status = client
+            .get(format!(
+                "http://localhost:{}/api/w/test-workspace/variables/list",
+                server.addr.port()
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .status();
+        assert_eq!(status, expected, "token of job {job}");
     }
     Ok(())
 }

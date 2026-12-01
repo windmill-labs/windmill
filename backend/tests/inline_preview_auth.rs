@@ -199,25 +199,25 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
         );
     }
 
-    // 5. An Operator's job token whose job is not running is rejected like the
-    //    operator's own token, whether the job is over (no queue row) or merely
-    //    queued: a WM_TOKEN that leaked through logs cannot be replayed once the
-    //    job is over.
-    for (label, job_id) in [
-        ("finished", uuid::Uuid::new_v4()),
-        ("queued", uuid::Uuid::parse_str(QUEUED_JOB_ID).unwrap()),
-    ] {
-        let token = operator_job_token(job_id).await;
-        let (status, body) = post(&url, &token, &datatable_query_body()).await;
-        assert_eq!(
-            status, 403,
-            "operator job token of a {label} job must be rejected (got {status}): {body}"
-        );
-        assert!(
-            body.contains(OPERATOR_GUARD_MSG),
-            "rejection for a {label} job must be the operator guard, got: {body}"
-        );
-    }
+    // 5. An Operator's job token whose job is not running is refused: a merely
+    //    queued job's like the operator's own token, and an over one (no queue
+    //    row) does not authenticate at all.
+    let token = operator_job_token(uuid::Uuid::parse_str(QUEUED_JOB_ID).unwrap()).await;
+    let (status, body) = post(&url, &token, &datatable_query_body()).await;
+    assert_eq!(
+        status, 403,
+        "operator job token of a queued job must be rejected (got {status}): {body}"
+    );
+    assert!(
+        body.contains(OPERATOR_GUARD_MSG),
+        "rejection for a queued job must be the operator guard, got: {body}"
+    );
+    let token = operator_job_token(uuid::Uuid::new_v4()).await;
+    let (status, body) = post(&url, &token, &datatable_query_body()).await;
+    assert_eq!(
+        status, 401,
+        "operator job token of a finished job must not authenticate (got {status}): {body}"
+    );
 
     // 6. The SDKs fall back to `/jobs/run/preview` when the worker has no internal
     //    server (agent workers). The same exemption applies there: the running

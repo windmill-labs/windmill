@@ -52,6 +52,7 @@ async fn insert_job_with(
 }
 
 async fn job_token(db: &Pool<Postgres>, id: &str) -> anyhow::Result<String> {
+    queue_job_for_token(db, "test-workspace", Uuid::parse_str(id)?).await;
     Ok(windmill_common::auth::create_token_for_owner(
         db,
         "test-workspace",
@@ -177,6 +178,7 @@ async fn test_restricted_job_token_is_confined(db: Pool<Postgres>) -> anyhow::Re
     .bind(admin_job)
     .execute(&db)
     .await?;
+    queue_job_for_token(&db, "test-workspace", admin_job).await;
     let admin_token = windmill_common::auth::create_token_for_owner(
         &db,
         "test-workspace",
@@ -273,7 +275,11 @@ async fn test_flow_steps_inherit_the_flow_restriction(db: Pool<Postgres>) -> any
     // A step's own setting narrows the flow's restriction and never widens it; in an
     // unrestricted flow it restricts that step alone.
     for (flow_scopes, expected_a, expected_b) in [
-        (scopes(&["oidc:write"]), scopes(&["oidc:write"]), scopes(&["oidc:write"])),
+        (
+            scopes(&["oidc:write"]),
+            scopes(&["oidc:write"]),
+            scopes(&["oidc:write"]),
+        ),
         (None, scopes(&["oidc:write", "variables:read"]), None),
     ] {
         let flow = RunJob::from(JobPayload::Flow {
@@ -310,7 +316,10 @@ async fn test_deploy_without_the_field_keeps_the_restriction(
 ) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
-    let base = format!("http://localhost:{}/api/w/test-workspace", server.addr.port());
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
     let client = reqwest::Client::new();
     let script = |path: &str, scopes: Option<serde_json::Value>| {
         let mut body = json!({
@@ -349,13 +358,19 @@ async fn test_deploy_without_the_field_keeps_the_restriction(
         .send()
         .await?;
     assert!(resp.status().is_success(), "{}", resp.text().await?);
-    assert_eq!(stored("u/test-user/renamed").await?, Some(vec!["oidc:write".to_string()]));
+    assert_eq!(
+        stored("u/test-user/renamed").await?,
+        Some(vec!["oidc:write".to_string()])
+    );
 
     // An explicit null clears it.
     let resp = client
         .post(format!("{base}/scripts/update/u/test-user/renamed"))
         .bearer_auth("SECRET_TOKEN")
-        .json(&script("u/test-user/renamed", Some(serde_json::Value::Null)))
+        .json(&script(
+            "u/test-user/renamed",
+            Some(serde_json::Value::Null),
+        ))
         .send()
         .await?;
     assert!(resp.status().is_success(), "{}", resp.text().await?);

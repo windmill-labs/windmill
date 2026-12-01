@@ -4725,7 +4725,7 @@ async fn run_flow_until_step_running_then_fail_unrecoverably(
                 "",
                 100,
                 "",
-                &Uuid::nil(),
+                &flow_id,
                 None,
                 None,
             )
@@ -6640,6 +6640,8 @@ async fn test_result_format(db: Pool<Postgres>) -> anyhow::Result<()> {
 
     let port = server.addr.port();
 
+    let token_job = Uuid::new_v4();
+    queue_job_for_token(&db, "test-workspace", token_job).await;
     let token = windmill_common::auth::create_token_for_owner(
         &db,
         "test-workspace",
@@ -6647,7 +6649,7 @@ async fn test_result_format(db: Pool<Postgres>) -> anyhow::Result<()> {
         "",
         100,
         "",
-        &Uuid::nil(),
+        &token_job,
         None,
         None,
     )

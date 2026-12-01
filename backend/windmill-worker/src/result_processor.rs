@@ -745,68 +745,12 @@ pub async fn handle_receive_completed_job(
     #[cfg(feature = "benchmark")] bench: &mut BenchmarkIter,
 ) -> Option<Arc<MiniPulledJob>> {
     let workspace = jc.job.workspace_id.clone();
-    // This client drives post-completion orchestration (the next step's input transforms fetch
-    // prior results) and outlives the finished step, so the step's own token can already be near
-    // expiry, or absent for a step failed before it ran (e.g. on a full concurrency key). Refresh
-    // it — but only from the server-written job_perms row, never from the completion payload's
-    // owner fields, which are untrusted on the agent-worker path.
-    let token = if jc.job.is_flow_step()
-        && (jc.token.is_empty()
-            || windmill_common::auth::job_token_remaining_lifetime_secs(&jc.token)
-                .is_some_and(|r| r < windmill_common::auth::JOB_TOKEN_REFRESH_MARGIN_SECS))
-    {
-        let label = windmill_common::auth::ephemeral_script_token_label(
-            &jc.job.permissioned_as,
-            &jc.job.created_by,
-        );
-        match windmill_common::auth::get_job_perms(db, &jc.job.id, &jc.job.workspace_id).await {
-            Ok(Some(perms)) => windmill_common::auth::create_token_for_owner(
-                db,
-                &jc.job.workspace_id,
-                &jc.job.permissioned_as,
-                &label,
-                windmill_common::auth::job_token_expiry_secs(db, &jc.job.workspace_id).await,
-                &jc.job.permissioned_as_email,
-                &jc.job.id,
-                Some(perms),
-                Some(format!(
-                    "job-span-{}",
-                    jc.job.flow_innermost_root_job.unwrap_or(jc.job.id)
-                )),
-            )
-            .warn_after_seconds(5)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    "could not mint fresh flow-orchestration token for job {}, reusing step token: {e:#}",
-                    jc.job.id
-                );
-                jc.token.clone()
-            }),
-            // No perms row (e.g. a zombie replay after the queue row was reaped): keep the step
-            // token rather than minting an identity from untrusted payload fields. The token is
-            // near expiry or absent, so trace it — the downstream fetch may hit the original failure.
-            Ok(None) => {
-                tracing::warn!(
-                    "no job_perms row to refresh flow-orchestration token for job {}, reusing step token",
-                    jc.job.id
-                );
-                jc.token.clone()
-            }
-            // A transient DB error must not silently reuse the near-expired token without a trace,
-            // or the very failure this guards against recurs invisibly.
-            Err(e) => {
-                tracing::warn!(
-                    "could not load job_perms to refresh flow-orchestration token for job {}, reusing step token: {e:#}",
-                    jc.job.id
-                );
-                jc.token.clone()
-            }
-        }
-    } else {
-        jc.token.clone()
-    };
-    let client = AuthedClient::new(base_internal_url.to_string(), workspace, token, None);
+    let client = AuthedClient::new(
+        base_internal_url.to_string(),
+        workspace,
+        jc.token.clone(),
+        None,
+    );
     let job = jc.job.clone();
     let mem_peak = jc.mem_peak.clone();
     let canceled_by = jc.canceled_by.clone();
@@ -1921,10 +1865,9 @@ pub async fn process_completed_job(
                     true,
                     canceled_by,
                     result,
-                    span.started_at.or(started_at).map(|x| FlowJobDuration {
-                        started_at: x,
-                        duration_ms: span.duration_ms,
-                    }),
+                    span.started_at
+                        .or(started_at)
+                        .map(|x| FlowJobDuration { started_at: x, duration_ms: span.duration_ms }),
                     StepFailureKind::Normal,
                     &same_worker_tx.expect(SAME_WORKER_REQUIREMENTS).to_owned(),
                     &worker_dir,
@@ -1956,23 +1899,22 @@ pub async fn process_completed_job(
         // `wm_failure` field) so a real runtime failure whose raw
         // result happens to contain a `wm_failure` field still goes
         // through the standard `WrappedError { error: ... }` wrap path.
-        let (downstream_result, span): (Arc<Box<RawValue>>, _) = if is_pre_shaped_wm_failure_result(
-            result.get(),
-        ) {
-            let span = windmill_queue::add_completed_job_pre_shaped_failure(
-                db,
-                &job,
-                mem_peak.to_owned(),
-                canceled_by.clone(),
-                Json(&*result),
-                worker_name,
-                false,
-                None,
-            )
-            .await?;
-            (result.clone(), span)
-        } else {
-            let (wrapped, span) = windmill_queue::add_completed_job_error_with_span(
+        let (downstream_result, span): (Arc<Box<RawValue>>, _) =
+            if is_pre_shaped_wm_failure_result(result.get()) {
+                let span = windmill_queue::add_completed_job_pre_shaped_failure(
+                    db,
+                    &job,
+                    mem_peak.to_owned(),
+                    canceled_by.clone(),
+                    Json(&*result),
+                    worker_name,
+                    false,
+                    None,
+                )
+                .await?;
+                (result.clone(), span)
+            } else {
+                let (wrapped, span) = windmill_queue::add_completed_job_error_with_span(
                 db,
                 &job,
                 mem_peak.to_owned(),
@@ -1985,11 +1927,11 @@ pub async fn process_completed_job(
                 None,
             )
             .await?;
-            (
-                Arc::new(serde_json::value::to_raw_value(&wrapped).unwrap()),
-                span,
-            )
-        };
+                (
+                    Arc::new(serde_json::value::to_raw_value(&wrapped).unwrap()),
+                    span,
+                )
+            };
         #[cfg(all(feature = "enterprise", feature = "private"))]
         if job.kind == JobKind::DeploymentCallback {
             maybe_post_git_sync_check(db, &job.id, &job.workspace_id, false, result.get()).await;

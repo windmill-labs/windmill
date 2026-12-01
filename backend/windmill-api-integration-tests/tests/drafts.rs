@@ -448,7 +448,9 @@ async fn test_transfer_drafts_to_fork(db: Pool<Postgres>) -> anyhow::Result<()> 
             super_admin_withheld: false,
         })
     };
-    let job_id = uuid::Uuid::new_v4().to_string();
+    let job = uuid::Uuid::new_v4();
+    queue_job_for_token(&db, WS, job).await;
+    let job_id = job.to_string();
     let r = c
         .post(save_url(port, "script", "u/someone-else/x"))
         .json(&json!({ "value": { "content": "x" } }))

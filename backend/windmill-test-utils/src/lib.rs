@@ -722,6 +722,19 @@ pub async fn set_jwt_secret() {
     JWT_SECRET.store(std::sync::Arc::new(secret));
 }
 
+/// Plants a queue row for `job_id`: a job token resolves only while its job is queued.
+pub async fn queue_job_for_token(db: &Pool<Postgres>, workspace_id: &str, job_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for) VALUES ($1, $2, now())
+        ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(job_id)
+    .bind(workspace_id)
+    .execute(db)
+    .await
+    .expect("queue a job for its token");
+}
+
 #[derive(Debug, sqlx::FromRow, Serialize)]
 pub struct CompletedJob {
     pub workspace_id: String,
