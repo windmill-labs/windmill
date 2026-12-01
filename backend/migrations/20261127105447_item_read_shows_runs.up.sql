@@ -10,8 +10,6 @@
 -- matched item through usr's primary key, as usr has no index on username alone.
 CREATE FUNCTION shared_runnable_keys() RETURNS jsonb
     LANGUAGE sql STABLE SECURITY DEFINER
-    -- Pinned to the schema the migration runs in, which is not `public` under PG_SCHEMA.
-    SET search_path FROM CURRENT
 AS $$
     WITH me AS (
         SELECT current_setting('session.user') AS username,
@@ -33,6 +31,17 @@ AS $$
           AND EXISTS (SELECT 1 FROM usr WHERE usr.workspace_id = flow.workspace_id AND usr.username = (SELECT username FROM me))
     ) shared
 $$;
+
+-- As in 20261124193322: the migration's schema (not `public` under PG_SCHEMA) then pg_temp, and
+-- no default PUBLIC grant.
+DO
+$do$
+BEGIN
+    EXECUTE format('ALTER FUNCTION shared_runnable_keys() SET search_path = %I, pg_temp', current_schema());
+END
+$do$;
+REVOKE EXECUTE ON FUNCTION shared_runnable_keys() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION shared_runnable_keys() TO windmill_user, windmill_admin;
 
 -- The keys are gathered once per statement and each row is a key lookup. Do not turn this into
 -- `runnable_path = ANY (array)`: that compares every scanned row against the whole list, and a
