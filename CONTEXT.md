@@ -105,3 +105,17 @@ writes, or a script or flow its code starts. The access views turn references in
 **asset** is the data the code touches, such as a data table or an object storage file, recorded
 in `asset` rows; a resource can be both, but only a reference says what access the code needs.
 _Avoid_: dependency (the packages in a lockfile), asset (for an item the code names)
+
+### AI session artifacts
+
+**Version**:
+One state of an artifact's name and text, numbered from 1. A change of the text or of the name
+is a new version; a write that changes neither is not.
+_Avoid_: revision; a snapshot is the stored copy of one version, not the version
+
+**Made on**:
+The version a change was made on: the one the chat last read or wrote. A change is stored only
+when made on the latest version; otherwise it is refused as **stale**, and its editor redoes it
+on the latest.
+_Avoid_: base version, parent
+

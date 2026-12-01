@@ -322,7 +322,7 @@
 							<select class="h-8" bind:value={csvSeparatorChar} onchange={onCsvControlsChanged}>
 								<option value=",">,</option>
 								<option value=";">;</option>
-								<option value="\t">\t</option>
+								<option value={'\t'}>\t</option>
 								<option value="|">|</option>
 							</select>
 						</div>

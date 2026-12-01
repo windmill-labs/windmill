@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	import { isTriggerOrScheduleKind } from 'windmill-utils-internal'
+	import { isTriggerOrScheduleKind } from 'windmill-utils-internal/deploy'
 
 	export type OnBehalfOfChoice = 'target' | 'me' | 'custom' | undefined
 

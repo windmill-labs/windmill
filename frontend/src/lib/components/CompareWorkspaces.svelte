@@ -56,7 +56,7 @@
 		type DeployResult
 	} from '$lib/utils_workspace_deploy'
 	import { asSyncDeploy } from '$lib/deployOrigin'
-	import { isTriggerOrScheduleKind } from 'windmill-utils-internal'
+	import { isTriggerOrScheduleKind } from 'windmill-utils-internal/deploy'
 	import Tooltip from './Tooltip.svelte'
 	import OnBehalfOfSelector, {
 		needsOnBehalfOfSelection,

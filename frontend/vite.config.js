@@ -253,7 +253,13 @@ function assertAiEngineFreeAppShell() {
 		generateBundle(_options, bundle) {
 			if (!isClientBuild(bundle)) return
 			for (const entry of entries) {
-				assertStaticClosureExcludes(this, bundle, entry, forbidden, 'sessionRuntimeRegistry.svelte.ts')
+				assertStaticClosureExcludes(
+					this,
+					bundle,
+					entry,
+					forbidden,
+					'sessionRuntimeRegistry.svelte.ts'
+				)
 			}
 		}
 	}
@@ -434,11 +440,13 @@ const config = {
 			]
 		},
 		cors: { origin: '*' },
-		// `windmill-chat` (svelte.config.js alias) lives outside the frontend root.
+		// The `windmill-chat` and `windmill-utils-internal` aliases (svelte.config.js) live
+		// outside the frontend root.
 		fs: {
 			allow: [
 				searchForWorkspaceRoot(process.cwd()),
-				fileURLToPath(new URL('../chat-sdk', import.meta.url))
+				fileURLToPath(new URL('../chat-sdk', import.meta.url)),
+				fileURLToPath(new URL('../cli/windmill-utils-internal', import.meta.url))
 			]
 		},
 		proxy: {
@@ -558,6 +566,13 @@ const config = {
 							test: /[\\/]src[\\/]lib[\\/]gen[\\/]core[\\/]OpenAPI\.ts$/,
 							priority: 1
 						},
+						// Imported by the generated client and by the public app routes alike, and
+						// importing nothing: left alone they land in a chunk those routes may not load.
+						{
+							name: 'url-helpers',
+							test: /[\\/]src[\\/]lib[\\/](apiPathParams|navigationTarget)\.ts$/,
+							priority: 1
+						},
 						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/ }
 					]
 				}
@@ -582,10 +597,13 @@ const config = {
 				// replay sanitization) whose contracts can only be asserted against a
 				// real document.
 				extends: './vite.config.js',
+				// Svelte's client build, so a test can mount a component.
+				resolve: { conditions: ['browser'] },
 				test: {
 					name: 'dom',
 					environment: 'jsdom',
-					include: ['src/**/*.dom.{test,spec}.{js,ts}']
+					include: ['src/**/*.dom.{test,spec}.{js,ts}'],
+					setupFiles: ['src/lib/dom-test-setup.ts']
 				}
 			}
 		]

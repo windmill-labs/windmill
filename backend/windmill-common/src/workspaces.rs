@@ -81,6 +81,7 @@ bitflags::bitflags! {
         const RESTRICT_PUBLIC_RUN_SHARING =         1 << 4;
         const RESTRICT_GUEST_APP_DEPLOYMENT =       1 << 5;
         const REQUIRE_ISOLATED_FORKS =              1 << 6;
+        const REQUIRE_SSO =                         1 << 7;
     }
 }
 
@@ -95,6 +96,7 @@ pub enum ProtectionRuleKind {
     RestrictPublicRunSharing,
     RestrictGuestAppDeployment,
     RequireIsolatedForks,
+    RequireSso,
 }
 
 impl ProtectionRuleKind {
@@ -119,6 +121,7 @@ impl ProtectionRuleKind {
                 ProtectionRules::RESTRICT_GUEST_APP_DEPLOYMENT
             }
             ProtectionRuleKind::RequireIsolatedForks => ProtectionRules::REQUIRE_ISOLATED_FORKS,
+            ProtectionRuleKind::RequireSso => ProtectionRules::REQUIRE_SSO,
         }
     }
 
@@ -142,6 +145,9 @@ impl ProtectionRuleKind {
             }
             ProtectionRuleKind::RequireIsolatedForks => {
                 "Forks of this workspace must isolate its data: no shared object storage or ducklake, and every data table cloned"
+            }
+            ProtectionRuleKind::RequireSso => {
+                "Every member of this workspace other than a service account must sign in with SSO"
             }
         }
     }
@@ -561,6 +567,12 @@ pub struct AutoPullSettings {
     /// webhook is live or the repo is polling-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_error: Option<String>,
+    /// The `webhook_id` a delivery from the host last arrived for. Creating a hook
+    /// only proves Windmill reaches the host, not the reverse, so polling relaxes
+    /// only once this matches `webhook_id`; a poll finding a head no delivery
+    /// brought clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_verified_id: Option<i64>,
     /// Last synced commit sha per tracked git ref (e.g. `refs/heads/main`).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub last_synced_sha: std::collections::HashMap<String, String>,
@@ -589,6 +601,7 @@ impl std::fmt::Debug for AutoPullSettings {
             )
             .field("webhook_url", &self.webhook_url)
             .field("webhook_error", &self.webhook_error)
+            .field("webhook_verified_id", &self.webhook_verified_id)
             .field("last_synced_sha", &self.last_synced_sha)
             .field("last_pull_status", &self.last_pull_status)
             .finish()
@@ -602,11 +615,16 @@ pub const DEFAULT_AUTO_PULL_POLL_INTERVAL_S: u32 = 60;
 pub const WEBHOOK_AUTO_PULL_POLL_INTERVAL_S: u32 = 600;
 
 impl AutoPullSettings {
+    /// Whether the registered hook has been seen delivering to this instance.
+    pub fn webhook_verified(&self) -> bool {
+        self.webhook_id.is_some() && self.webhook_verified_id == self.webhook_id
+    }
+
     /// Effective polling interval in seconds, honouring the explicit override and
-    /// relaxing to `WEBHOOK_AUTO_PULL_POLL_INTERVAL_S` when a webhook is live.
+    /// relaxing to `WEBHOOK_AUTO_PULL_POLL_INTERVAL_S` once the webhook delivers.
     pub fn effective_poll_interval_s(&self) -> u32 {
         self.poll_interval_s.unwrap_or_else(|| {
-            if self.webhook_id.is_some() {
+            if self.webhook_verified() {
                 WEBHOOK_AUTO_PULL_POLL_INTERVAL_S
             } else {
                 DEFAULT_AUTO_PULL_POLL_INTERVAL_S
@@ -625,6 +643,44 @@ impl AutoPullSettings {
     pub fn should_pull(&self, git_ref: &str, head_sha: &str) -> bool {
         self.enabled && self.last_synced_sha.get(git_ref).map(String::as_str) != Some(head_sha)
     }
+}
+
+/// Record the hook a delivery arrived for (`Some`), or that a poll found a head no
+/// delivery brought (`None`), on one repository of `workspace_settings.git_sync`
+/// without touching the rest of it. Authorizes nothing: callers pass a workspace
+/// and repository they resolved themselves, the receiver only after verifying the
+/// delivery against that repository's own secret, never ids taken from a request.
+pub async fn set_auto_pull_webhook_verified_id(
+    db: &crate::DB,
+    w_id: &str,
+    repo_resource_path: &str,
+    hook_id: Option<i64>,
+) -> Result<()> {
+    // COALESCE: `jsonb_set` with a NULL value returns NULL, which would wipe git_sync.
+    sqlx::query!(
+        r#"
+        UPDATE workspace_settings
+        SET git_sync = jsonb_set(
+            git_sync,
+            '{repositories}',
+            (SELECT jsonb_agg(
+                CASE WHEN elem->>'git_repo_resource_path' = $2 AND elem ? 'auto_pull'
+                    THEN jsonb_set(elem, '{auto_pull,webhook_verified_id}',
+                                   COALESCE(to_jsonb($3::bigint), 'null'::jsonb), true)
+                    ELSE elem END)
+             FROM jsonb_array_elements(git_sync->'repositories') AS elem)
+        )
+        WHERE workspace_id = $1
+          AND jsonb_typeof(git_sync->'repositories') = 'array'
+          AND jsonb_array_length(git_sync->'repositories') > 0
+        "#,
+        w_id,
+        repo_resource_path,
+        hook_id,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -794,6 +850,10 @@ pub async fn fork_subtree_height(db: &crate::DB, w_id: &str) -> Result<i64> {
 /// a narrow membership right over the fork; the callers own the exact bounds of that grant (see
 /// `add_user` in `windmill-api-workspaces`).
 ///
+/// The grant holds only while the creator is still an enabled developer (or admin) of the fork,
+/// read from the database rather than the session: a creator whom an admin of the fork restricted,
+/// or who left it, must not be able to seat developers, themselves included.
+///
 /// Unauthenticated helper: reads workspace hierarchy for any `w_id`, so callers must already be
 /// authorized for that workspace (or run in trusted server-side code). Takes any executor so that a
 /// caller can run it inside the transaction whose writes the grant authorizes.
@@ -802,16 +862,22 @@ pub async fn fork_owned_by<'e, E: sqlx::Executor<'e, Database = sqlx::Postgres>>
     w_id: &str,
     email: &str,
 ) -> Result<Option<String>> {
-    let parent = sqlx::query_scalar!(
-        "SELECT parent_workspace_id FROM workspace
-         WHERE id = $1 AND owner = $2 AND parent_workspace_id IS NOT NULL AND NOT deleted",
-        w_id,
-        email
+    let row = sqlx::query_as::<_, (Option<String>, bool, Option<String>, bool)>(
+        "SELECT w.parent_workspace_id, u.is_admin, u.workspace_role, u.operator
+         FROM workspace w
+         JOIN usr u ON u.workspace_id = w.id AND u.email = w.owner AND NOT u.disabled
+         WHERE w.id = $1 AND w.owner = $2 AND w.parent_workspace_id IS NOT NULL AND NOT w.deleted",
     )
+    .bind(w_id)
+    .bind(email)
     .fetch_optional(db)
     .await
     .map_err(|e| Error::internal_err(format!("checking fork ownership of {w_id}: {e:#}")))?;
-    Ok(parent.flatten())
+    let Some((parent, is_admin, workspace_role, operator)) = row else {
+        return Ok(None);
+    };
+    let role = crate::roles::resolve_role_name(workspace_role, operator);
+    Ok(parent.filter(|_| is_admin || role == crate::roles::DEVELOPER_ROLE))
 }
 
 /// Ids of every fork/dev workspace anywhere under `w_id` (excludes `w_id` itself), including live
@@ -1505,6 +1571,117 @@ pub async fn check_user_against_rule(
     Ok(RuleCheckResult::Allowed)
 }
 
+struct SsoRuleset {
+    name: String,
+    bypass_users: Vec<String>,
+    bypass_groups: Vec<String>,
+}
+
+/// `workspace_id`'s `RequireSso` rulesets, read uncached so a rule just turned on already
+/// refuses the next join.
+async fn sso_rulesets(
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &str,
+) -> Result<Vec<SsoRuleset>> {
+    Ok(sqlx::query_as!(
+        SsoRuleset,
+        "SELECT name, bypass_users, bypass_groups FROM workspace_protection_rule
+         WHERE workspace_id = $1 AND (rules & $2) <> 0 ORDER BY name",
+        workspace_id,
+        ProtectionRules::REQUIRE_SSO.bits(),
+    )
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The first of `rulesets` that holds a member named `username` in `groups`.
+fn sso_ruleset_holding<'a>(
+    rulesets: &'a [SsoRuleset],
+    username: Option<&str>,
+    groups: &[String],
+) -> Option<&'a str> {
+    rulesets
+        .iter()
+        .find(|r| {
+            !(username.is_some_and(|u| r.bypass_users.iter().any(|b| b == u))
+                || r.bypass_groups.iter().any(|g| groups.contains(g)))
+        })
+        .map(|r| r.name.as_str())
+}
+
+/// Refuses seating `email` in `workspace_id` while a `RequireSso` rule there holds them and their
+/// account signs in with a password. `pending_oauth` passes: it can only become a password
+/// account through [`check_password_login_allowed`]. An email with no account yet passes too, for
+/// the same reason. `username` is the one they get in the workspace; without it their instance
+/// username is what bypass lists are matched against. A new member is in `all` and nothing else.
+///
+/// This and [`check_password_login_allowed`] each read what the other writes without locking, so
+/// a join and a password switch of the same account committing at the same instant can both pass.
+/// A lock shared by both would have to be taken in one order with the invite, membership and
+/// `password` row locks of every member path, bulk joins included, or it deadlocks them.
+pub async fn check_new_member_sso(
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &str,
+    email: &str,
+    username: Option<&str>,
+) -> Result<()> {
+    let rulesets = sso_rulesets(conn, workspace_id).await?;
+    if rulesets.is_empty() {
+        return Ok(());
+    }
+    let account = sqlx::query!(
+        "SELECT login_type, username FROM password WHERE email = $1",
+        email
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(account) = account.filter(|a| a.login_type == "password") else {
+        return Ok(());
+    };
+    let username = username.or(account.username.as_deref());
+    let groups = ["all".to_string()];
+    if let Some(ruleset) = sso_ruleset_holding(&rulesets, username, &groups) {
+        return Err(Error::BadRequest(format!(
+            "Ruleset {ruleset} of {workspace_id} requires SSO: {email} signs in with a password, \
+             so it cannot join this workspace"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses giving `email` a password login while a `RequireSso` rule of a workspace they are a
+/// non-service-account member of holds them.
+pub async fn check_password_login_allowed(
+    conn: &mut sqlx::PgConnection,
+    email: &str,
+) -> Result<()> {
+    let memberships = sqlx::query!(
+        r#"SELECT u.workspace_id, u.username,
+                  COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
+           FROM usr u
+           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
+           WHERE u.email = $1 AND NOT u.is_service_account
+             AND EXISTS (SELECT 1 FROM workspace_protection_rule r
+                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)
+           GROUP BY u.workspace_id, u.username"#,
+        email,
+        ProtectionRules::REQUIRE_SSO.bits(),
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for m in memberships {
+        let rulesets = sso_rulesets(conn, &m.workspace_id).await?;
+        if let Some(ruleset) = sso_ruleset_holding(&rulesets, Some(&m.username), &m.groups) {
+            return Err(Error::BadRequest(format!(
+                "Ruleset {ruleset} of {} requires SSO for its members, so {email} cannot sign in \
+                 with a password",
+                m.workspace_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The roles members of `workspace_id` get in a fork of it, merged across its rulesets: where two
 /// rulesets map the same role, the first by name wins. Unmapped roles carry over unchanged.
 pub async fn fork_role_mapping(
@@ -2096,6 +2273,18 @@ pub async fn resolve_workspace_governing_datatables(
         .collect())
 }
 
+/// Replication connections resolve unqualified names in `pg_catalog` only, never in the
+/// database's `public` schema, whose objects the workspace manages. A startup option outranks
+/// `ALTER ROLE/DATABASE ... SET`, and the last `-c` wins over one already in the options of
+/// `DATABASE_URL`.
+fn pin_replication_search_path(pg_creds: &mut PgDatabase) {
+    const PIN: &str = "-c search_path=pg_catalog";
+    pg_creds.options = Some(match pg_creds.non_empty_options() {
+        Some(options) => format!("{options} {PIN}"),
+        None => PIN.to_string(),
+    });
+}
+
 /// Build the `admin` connection for a governing entry: `custom_instance_user` for an instance
 /// database, on Windmill's cluster or the external one; the user's own resource for a BYO-postgres
 /// one.
@@ -2110,12 +2299,15 @@ async fn resolve_datatable_connection_unchecked(
         .as_ref()
         .expect("a governing entry owns a database");
     if database.resource_type == DataTableCatalogResourceType::ExternalInstance {
-        let pg_creds = crate::external_instance_pg::external_instance_connection_unchecked(
+        let mut pg_creds = crate::external_instance_pg::external_instance_connection_unchecked(
             db,
             &database.resource_path,
             replication,
         )
         .await?;
+        if replication {
+            pin_replication_search_path(&mut pg_creds);
+        }
         serde_json::to_value(&pg_creds)
             .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))
     } else if database.resource_type == DataTableCatalogResourceType::Instance {
@@ -2134,6 +2326,7 @@ async fn resolve_datatable_connection_unchecked(
         if replication {
             pg_creds.user = Some("custom_instance_replication_user".to_string());
             pg_creds.password = Some(get_custom_pg_instance_replication_password(&db).await?);
+            pin_replication_search_path(&mut pg_creds);
         } else {
             pg_creds.user = Some(CUSTOM_INSTANCE_USER.to_string());
             pg_creds.password = Some(get_custom_pg_instance_password(&db).await?);
@@ -3968,6 +4161,21 @@ mod tests {
     }
 
     #[test]
+    fn replication_search_path_is_pinned_after_the_url_options() {
+        let mut creds = PgDatabase::parse_uri("postgres://u@h/db").unwrap();
+        pin_replication_search_path(&mut creds);
+        assert_eq!(creds.options.as_deref(), Some("-c search_path=pg_catalog"));
+
+        let mut creds =
+            PgDatabase::parse_uri("postgres://u@h/db?options=-c+search_path%3Dpublic").unwrap();
+        pin_replication_search_path(&mut creds);
+        assert_eq!(
+            creds.options.as_deref(),
+            Some("-c search_path=public -c search_path=pg_catalog")
+        );
+    }
+
+    #[test]
     fn sync_script_version_is_the_second_segment_of_the_queued_path() {
         let meets = |p, min| sync_script_meets_min_version(&sync_callback_path(p), min);
         assert!(meets(None, 28956));
@@ -4226,6 +4434,7 @@ mod tests {
             webhook_secret: None,
             webhook_url: None,
             webhook_error: None,
+            webhook_verified_id: None,
             enabled_by: None,
             last_synced_sha: synced
                 .iter()
@@ -4262,9 +4471,21 @@ mod tests {
         // explicit override wins
         s.poll_interval_s = Some(15);
         assert_eq!(s.effective_poll_interval_s(), 15);
-        // with a live webhook and no override, relax to the webhook interval
+        // a registered hook nothing has delivered from keeps polling every minute
         s.poll_interval_s = None;
         s.webhook_id = Some(42);
+        assert_eq!(
+            s.effective_poll_interval_s(),
+            DEFAULT_AUTO_PULL_POLL_INTERVAL_S
+        );
+        // a delivery for an older hook does not count for its replacement
+        s.webhook_verified_id = Some(41);
+        assert_eq!(
+            s.effective_poll_interval_s(),
+            DEFAULT_AUTO_PULL_POLL_INTERVAL_S
+        );
+        // once it delivers, relax to the webhook interval
+        s.webhook_verified_id = Some(42);
         assert_eq!(
             s.effective_poll_interval_s(),
             WEBHOOK_AUTO_PULL_POLL_INTERVAL_S

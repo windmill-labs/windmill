@@ -50,6 +50,7 @@ import {
   hasFolderSuffix,
   loadNonDottedPathsSetting,
 } from "../../utils/resource_folders.ts";
+import { isAllowedHostHeader, isJobId } from "../../utils/dev_server_access.ts";
 import {
   createRecorderShellHTML,
   DEV_RECORDER_BUNDLE,
@@ -348,6 +349,7 @@ interface DevOptions extends GlobalOptions {
   entry?: string;
   open?: boolean;
   recording?: boolean;
+  runInstallScripts?: boolean;
 }
 
 async function dev(opts: DevOptions, appFolder?: string) {
@@ -513,7 +515,7 @@ async function dev(opts: DevOptions, appFolder?: string) {
 
   // Ensure node_modules exists
   const appDir = path.dirname(entryPoint) || process.cwd();
-  await ensureNodeModules(appDir);
+  await ensureNodeModules(appDir, opts.runInstallScripts);
 
   // In-memory cache of inferred schemas (runnableId -> schema)
   // Used to generate wmill.d.ts without modifying raw_app.yaml
@@ -993,8 +995,28 @@ async function dev(opts: DevOptions, appFolder?: string) {
     res.end(createHTML("/dist/bundle.js", "/dist/bundle.css", appCtx));
   });
 
-  // Create WebSocket server on the same HTTP server
-  const wss = new WebSocketServer({ server });
+  // Its messages run runnables, SQL and API calls with the CLI's token, and a
+  // browser lets a page of any origin open `ws://localhost:<port>`: only the
+  // page this server serves, reached under a name DNS cannot re-point, may
+  // upgrade.
+  const wss = new WebSocketServer({
+    server,
+    verifyClient: (info: { req: http.IncomingMessage }) => {
+      const { origin, host: hostHeader } = info.req.headers;
+      if (
+        isOwnOrigin(origin, hostHeader) &&
+        isAllowedHostHeader(hostHeader, host)
+      ) {
+        return true;
+      }
+      log.warn(
+        colors.yellow(
+          `[WebSocket] Refused connection from origin ${JSON.stringify(origin)} (host ${JSON.stringify(hostHeader)}). Open http://localhost:${port}, or start with --host <name> to accept that name.`,
+        ),
+      );
+      return false;
+    },
+  });
 
   // SQL migration state (defined here so it's accessible in WebSocket handler)
   const sqlToApplyPath = path.join(process.cwd(), "sql_to_apply");
@@ -1201,6 +1223,18 @@ async function dev(opts: DevOptions, appFolder?: string) {
           const result = await waitForJob(workspaceId, uuid);
           return { uuid, result };
         };
+
+        if (
+          (type === "waitJob" || type === "getJob" || type === "streamJob") &&
+          !isJobId(jobId)
+        ) {
+          respond(
+            type === "streamJob" ? "streamJobRes" : "backendRes",
+            { message: `Invalid job id: ${JSON.stringify(jobId)}` },
+            true,
+          );
+          return;
+        }
 
         switch (type) {
           case "backend": {
@@ -1634,6 +1668,10 @@ const command = new Command()
     "Entry point file (default: index.ts for Svelte, index.tsx otherwise)",
   )
   .option("--no-open", "Don't automatically open the browser")
+  .option(
+    "--run-install-scripts",
+    "Run the dependencies' lifecycle scripts when installing node_modules",
+  )
   .option(
     "--recording",
     "Frame the app in a shell with a Record button, to capture a replayable session recording of the app under development",
