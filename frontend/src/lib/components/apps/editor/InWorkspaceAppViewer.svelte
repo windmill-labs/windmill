@@ -10,6 +10,7 @@
 	 * scoped embed token / opaque isolation.
 	 */
 	import { sendUserToast } from '$lib/toast'
+	import { encodePathParam } from '$lib/apiPathParams'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
@@ -124,9 +125,8 @@
 			headers['Authorization'] = `Bearer ${OpenAPI.TOKEN}`
 		}
 		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		const res = await fetch(`${OpenAPI.BASE}/w/${workspace}/apps/embed_token/p/${path}${consent}`, {
-			headers
-		})
+		const url = `${OpenAPI.BASE}/w/${encodePathParam('workspace', workspace)}/apps/embed_token/p/${encodePathParam('path', path)}${consent}`
+		const res = await fetch(url, { headers })
 		if (!res.ok) {
 			// Minted for the deployed app under the caller's RLS: a 404 is "nothing deployed here" or
 			// "not visible to this member", the same reading as `getAppLiteByPath`'s 404 below.

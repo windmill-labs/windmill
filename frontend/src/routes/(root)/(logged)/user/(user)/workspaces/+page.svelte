@@ -19,11 +19,10 @@
 	} from '$lib/stores'
 	import { Button, Skeleton } from '$lib/components/common'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import UserSettings from '$lib/components/UserSettings.svelte'
+	import AccountSettingsDrawers from '$lib/components/account/AccountSettingsDrawers.svelte'
 	import SuperadminSettings from '$lib/components/SuperadminSettings.svelte'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
-	import { USER_SETTINGS_HASH } from '$lib/components/sidebar/settings'
 	import { switchWorkspace } from '$lib/storeUtils'
 	import {
 		GitFork,
@@ -37,7 +36,7 @@
 		ServerCog
 	} from 'lucide-svelte'
 	import { isCloudHosted } from '$lib/cloud'
-	import { isValidLogoutRedirect, toSameOriginRelativePath } from '$lib/logoutRedirect'
+	import { toRedirectTarget } from '$lib/logoutRedirect'
 	import { canCreateWorkspace } from '$lib/workspaceCreation'
 	import SimpleCreateWorkspace from '$lib/components/workspaceSettings/SimpleCreateWorkspace.svelte'
 	import AnimatedButton from '$lib/components/common/button/AnimatedButton.svelte'
@@ -60,29 +59,18 @@
 	let workspaceHasForks = $state(false)
 	let workspaceTreeView: WorkspaceTreeView | undefined = $state(undefined)
 
-	let userSettings: UserSettings | undefined = $state()
+	let userSettings: AccountSettingsDrawers | undefined = $state()
 	let superadminSettings: SuperadminSettings | undefined = $state()
 
 	// Sanitized here rather than at each hand-off below: all four send an absolute `rd` to
 	// `window.location.href`, which unlike `goto` leaves the origin, and a fourth weaker copy
 	// of the check is how one of them gets missed. Absolute targets keep the allowance the
-	// OAuth callback uses (`isValidLogoutRedirect`: same origin, `*.windmill.dev`, the hub),
+	// OAuth callback uses (`toRedirectTarget`: same origin, `*.windmill.dev`, the hub),
 	// since honouring one is why those branches exist. Anything else falls back to '/'.
-	let rd = $derived.by(() => {
-		const raw = $page.url.searchParams.get('rd')
-		if (!raw) return null
-		// Truthy for a safe relative path and for a same-origin URL; null for `//host`,
-		// `/\host` and control characters, which read as relative but are not.
-		if (toSameOriginRelativePath(raw)) return raw
-		if (!raw.startsWith('http')) return null
-		return isValidLogoutRedirect(raw) ? raw : null
-	})
+	let rd = $derived(toRedirectTarget($page.url.searchParams.get('rd')))
 
 	run(() => {
-		if (userSettings && $page.url.hash.startsWith(USER_SETTINGS_HASH)) {
-			const mcpMode = $page.url.hash.includes('-mcp')
-			userSettings.openDrawer(mcpMode)
-		}
+		userSettings?.openFromHash($page.url.hash)
 	})
 
 	async function loadInvites() {
@@ -426,9 +414,9 @@
 							<Button
 								variant="accent"
 								size="xs2"
-								href="/user/accept_invite?workspace={encodeURIComponent(
-									invite.workspace_id
-								)}{rd ? `&rd=${encodeURIComponent(rd)}` : ''}"
+								href="/user/accept_invite?workspace={encodeURIComponent(invite.workspace_id)}{rd
+									? `&rd=${encodeURIComponent(rd)}`
+									: ''}"
 							>
 								Accept
 							</Button>
@@ -494,9 +482,9 @@
 								<Button
 									variant="accent"
 									unifiedSize="xs"
-									href="/user/accept_invite?workspace={encodeURIComponent(
-										invite.workspace_id
-									)}{rd ? `&rd=${encodeURIComponent(rd)}` : ''}"
+									href="/user/accept_invite?workspace={encodeURIComponent(invite.workspace_id)}{rd
+										? `&rd=${encodeURIComponent(rd)}`
+										: ''}"
 								>
 									Accept
 								</Button>
@@ -550,7 +538,7 @@
 						dropdownItems={[
 							{
 								label: 'User settings',
-								onClick: () => userSettings?.openDrawer(),
+								onClick: () => userSettings?.open('profile'),
 								icon: User
 							},
 							{ label: 'Log out', onClick: () => logout(), icon: LogOut }
@@ -562,7 +550,7 @@
 					<Button
 						variant="default"
 						unifiedSize="sm"
-						onClick={() => userSettings?.openDrawer()}
+						onClick={() => userSettings?.open('profile')}
 						startIcon={{ icon: Settings }}
 						dropdownItems={[{ label: 'Log out', onClick: () => logout(), icon: LogOut }]}
 					>
@@ -583,4 +571,4 @@
 		</p>
 	</div>
 </div> -->
-<UserSettings bind:this={userSettings} showMcpMode={true} />
+<AccountSettingsDrawers bind:this={userSettings} />

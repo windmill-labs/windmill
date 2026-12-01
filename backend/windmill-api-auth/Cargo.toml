@@ -29,6 +29,7 @@ serde_json.workspace = true
 uuid.workspace = true
 itertools.workspace = true
 tower-cookies.workspace = true
+url.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 quick_cache.workspace = true
@@ -39,3 +40,6 @@ time.workspace = true
 anyhow.workspace = true
 jsonwebtoken = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+
+[dev-dependencies]
+semver.workspace = true

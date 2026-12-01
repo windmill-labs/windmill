@@ -177,6 +177,9 @@
 	async function changeGrant(kind: string, path: string, level: GrantLevel) {
 		if (changing) return
 		changing = `${kind}:${path}`
+		// The spinner replaces the menu before its close reaches `bind:open`, so a stale
+		// `openMenu` would reopen it after the reload and swallow the next Escape.
+		openMenu = undefined
 		try {
 			await setGrant($operatingWorkspace!, kind, path, principal, level)
 		} catch (e) {

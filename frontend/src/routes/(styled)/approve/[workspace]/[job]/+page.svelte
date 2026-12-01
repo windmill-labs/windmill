@@ -6,13 +6,12 @@
 	import FlowMetadata from '$lib/components/FlowMetadata.svelte'
 	import JobArgs from '$lib/components/JobArgs.svelte'
 	import { onDestroy, onMount, untrack } from 'svelte'
-	import Tooltip from '$lib/components/Tooltip.svelte'
 	import SchemaForm from '$lib/components/SchemaForm.svelte'
 	import { enterpriseLicense, userStore, workspaceStore } from '$lib/stores'
 	import Login from '$lib/components/Login.svelte'
 	import { AlertTriangle, ExternalLink } from 'lucide-svelte'
 	import { mergeSchema } from '$lib/common'
-	import { emptyString } from '$lib/utils'
+	import { displayDate, emptyString } from '$lib/utils'
 	import { Alert } from '$lib/components/common'
 	import DenyReason from '$lib/components/approvals/DenyReason.svelte'
 	import { getUserExt } from '$lib/user'
@@ -232,7 +231,7 @@
 			{#if error.includes('logged in') || error.includes('sign in') || error.includes('Not authorized')}
 				<div class="flex flex-row gap-4 justify-center">
 					<AlertTriangle />
-					<p class="text-lg">Not Authorized</p>
+					<p class="text-lg">Not authorized</p>
 				</div>
 				<p class="text-sm">{error}</p>
 				<Login {rd} />
@@ -276,13 +275,19 @@
 					<h2 class="text-sm font-semibold text-emphasis">Approvers</h2>
 					<div class="mt-2 text-xs font-normal text-primary">
 						{#if approvalInfo.approvers?.length > 0}
+							<!-- Worded as the run page's Approvals card words it. -->
+							{#if approvalInfo.required_events}
+								<p class="text-secondary mb-1">
+									{approvalInfo.approvers.length} of {approvalInfo.required_events} approvals
+								</p>
+							{/if}
 							<ul>
 								{#each approvalInfo.approvers as a}
 									<li>
-										<p>
-											{a.approver}
-											<Tooltip>Unique id of approval: {a.resume_id}</Tooltip>
-										</p>
+										{a.approver}
+										{#if a.approved_at}
+											<span class="text-hint">· {displayDate(a.approved_at)}</span>
+										{/if}
 									</li>
 								{/each}
 							</ul>
@@ -315,7 +320,7 @@
 
 		<div class="mt-8"></div>
 
-		<div class="p-4 rounded-md bg-surface-tertiary shadow-md">
+		<div class="flex flex-col gap-4 p-4 rounded-md bg-surface-tertiary border border-border-light">
 			{#if completed}
 				<Alert type="info" title="Flow completed">
 					The flow is not running anymore. You cannot cancel or resume it.
@@ -351,7 +356,13 @@
 					{#if approvalInfo.hide_cancel !== true}
 						<DenyReason confirmLabel="Deny" disabled={loading} onDeny={cancel}>
 							{#snippet button()}
-								<Button variant="accent" destructive size="lg" disabled={loading} nonCaptureEvent>
+								<Button
+									variant="default"
+									destructive
+									unifiedSize="lg"
+									disabled={loading}
+									nonCaptureEvent
+								>
 									Deny
 								</Button>
 							{/snippet}
@@ -359,7 +370,7 @@
 					{:else}
 						<div></div>
 					{/if}
-					<Button variant="accent" onclick={resume} size="lg" disabled={!valid || loading}>
+					<Button variant="accent" onclick={resume} unifiedSize="lg" disabled={!valid || loading}>
 						Approve
 					</Button>
 				</div>
@@ -386,12 +397,10 @@
 			{/if}
 
 			{#if !completed && isSelfApprovalBypass}
-				<div class="mt-2">
-					<Alert type="warning" title="Warning">
-						As an administrator, by resuming or cancelling this stage of the flow, you bypass the
-						self-approval interdiction.
-					</Alert>
-				</div>
+				<Alert type="warning" title="Warning">
+					As an administrator, by resuming or cancelling this stage of the flow, you bypass the
+					self-approval interdiction.
+				</Alert>
 			{/if}
 		</div>
 
@@ -399,8 +408,8 @@
 			<div class="mt-4 flex flex-row flex-wrap justify-between">
 				{#if isWorkspaceMember}
 					<Button
-						size="xs"
-						variant="accent-secondary"
+						unifiedSize="sm"
+						variant="default"
 						href={runDetailsHref}
 						target="_blank"
 						endIcon={{ icon: ExternalLink }}

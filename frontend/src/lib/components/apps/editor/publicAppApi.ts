@@ -7,6 +7,7 @@ import { OpenAPI } from '$lib/gen/core/OpenAPI'
 import type { AppWithLastVersion, User } from '$lib/gen/types.gen'
 import type { UserExt } from '$lib/stores'
 import { mapUserToUserExt } from '$lib/userExt'
+import { encodePathParam } from '$lib/apiPathParams'
 
 export type PublicAppValue = AppWithLastVersion & { value: any; workspace_id?: string }
 
@@ -57,7 +58,7 @@ export async function publicGet<T>(path: string): Promise<T> {
 export async function getUserExtOrUndefined(workspace: string): Promise<UserExt | undefined> {
 	try {
 		return mapUserToUserExt(
-			await publicGet<User>(`/w/${encodeURI(workspace)}/users/whoami`),
+			await publicGet<User>(`/w/${encodePathParam('workspace', workspace)}/users/whoami`),
 			workspace
 		)
 	} catch {

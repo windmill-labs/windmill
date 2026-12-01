@@ -20,6 +20,7 @@
 	import { deepEqual } from 'fast-equals'
 	import { findModuleInFlow } from '$lib/components/flows/flowDiff'
 	import { page } from '$app/state'
+	import { isFromWindowEmbedder } from '$lib/utils/embedderMessage'
 	import { userStore, workspaceStore } from '$lib/stores'
 	import { getUserExt } from '$lib/user'
 	import DarkModeToggle from '$lib/components/sidebar/DarkModeToggle.svelte'
@@ -140,7 +141,8 @@
 		connectWs()
 	}
 
-	const el = (event) => {
+	const el = (event: MessageEvent) => {
+		if (!isFromWindowEmbedder(event)) return
 		if (event.data.type == 'runTest') {
 			runTest()
 		} else if (event.data.type == 'replaceScript') {
