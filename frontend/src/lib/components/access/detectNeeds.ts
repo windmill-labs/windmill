@@ -15,16 +15,33 @@ export type Needs = AccessReads
 /** Unsaved editor content, scanned in place of the saved item. */
 export type NeedsSource = AccessReadsSource & { kind?: RunnableKind }
 
+/** One place that reaches an item, and what it does with it. */
+export type NeededUse = {
+	access: AccessReference['access']
+	reader: AccessReader['type']
+	source: string
+}
+
 /** Something access is granted on item by item, at the level its reads take. */
 export type NeededItem = {
 	kind: AccessReference['kind']
 	path: string
 	level: 'read' | 'write'
 	sources: string[]
+	uses: NeededUse[]
+}
+
+/** Whether the access held on `item` covers the level it needs; `held` maps `kind:path` to whether it is write. */
+export function covers(
+	held: Map<string, boolean>,
+	item: { kind: string; path: string; level: 'read' | 'write' }
+): boolean {
+	const write = held.get(`${item.kind}:${item.path}`)
+	return write !== undefined && (write || item.level === 'read')
 }
 
 /** Something it reads that item grants do not cover (S3 objects, data tables, …). */
-export type OtherAsset = Omit<AccessOtherAsset, 'reader'>
+export type OtherAsset = Omit<AccessOtherAsset, 'reader'> & { uses: Omit<NeededUse, 'access'>[] }
 
 export type NeededAccess = { items: NeededItem[]; others: OtherAsset[] }
 
@@ -81,16 +98,23 @@ function select(needs: Needs, performs: (reader: AccessReader) => boolean): Need
 		if (!performs(reference.reader)) continue
 		const key = `${reference.kind}:${reference.path}`
 		const level = reference.access === 'write' ? 'write' : 'read'
+		const uses = reference.sources.map((source) => ({
+			access: reference.access,
+			reader: reference.reader.type,
+			source
+		}))
 		const item = items.get(key)
 		if (item) {
 			if (level === 'write') item.level = 'write'
 			item.sources = [...new Set([...item.sources, ...reference.sources])]
+			item.uses.push(...uses)
 		} else {
 			items.set(key, {
 				kind: reference.kind,
 				path: reference.path,
 				level,
-				sources: reference.sources
+				sources: reference.sources,
+				uses
 			})
 		}
 	}
@@ -98,10 +122,17 @@ function select(needs: Needs, performs: (reader: AccessReader) => boolean): Need
 	for (const { reader, ...asset } of needs.others) {
 		if (!performs(reader)) continue
 		const key = `${asset.kind}:${asset.path}`
+		const uses = asset.sources.map((source) => ({ reader: reader.type, source }))
 		const other = others.get(key)
 		others.set(
 			key,
-			other ? { ...other, sources: [...new Set([...other.sources, ...asset.sources])] } : asset
+			other
+				? {
+						...other,
+						sources: [...new Set([...other.sources, ...asset.sources])],
+						uses: [...other.uses, ...uses]
+					}
+				: { ...asset, uses }
 		)
 	}
 	return { items: [...items.values()], others: [...others.values()] }

@@ -102,7 +102,7 @@ pub enum RunsAs {
     },
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
     Read,
@@ -924,7 +924,9 @@ fn performer(who: Who, reader: &Reader, runners: &[Reader]) -> Reader {
 
 /// Credits every read in `graph` to whoever performs it, starting from the root's runner.
 fn tag(graph: &HashMap<NodeKey, Fetched>) -> Tagged {
-    let mut references: BTreeMap<(ItemKind, String, Reader), (Access, BTreeSet<String>)> =
+    // Keyed by access too, so each source keeps what it does: the access view says which step
+    // reads an item and which one writes it.
+    let mut references: BTreeMap<(ItemKind, String, Reader, Access), BTreeSet<String>> =
         BTreeMap::new();
     let mut others: BTreeMap<(AssetKind, String, Reader), BTreeSet<String>> = BTreeMap::new();
     let (mut unreadable, mut too_deep, mut over_budget) =
@@ -970,13 +972,10 @@ fn tag(graph: &HashMap<NodeKey, Fetched>) -> Tagged {
             let by = performer(local.who, &reader, &runners);
             match &local.target {
                 Target::Item { kind, path, access } => {
-                    let (merged, sources) = references
-                        .entry((*kind, path.clone(), by))
-                        .or_insert((*access, BTreeSet::new()));
-                    if *access == Access::Write {
-                        *merged = Access::Write;
-                    }
-                    sources.insert(local.source.clone());
+                    references
+                        .entry((*kind, path.clone(), by, *access))
+                        .or_default()
+                        .insert(local.source.clone());
                 }
                 Target::Asset { kind, path } => {
                     others
@@ -1008,7 +1007,7 @@ fn tag(graph: &HashMap<NodeKey, Fetched>) -> Tagged {
     Tagged {
         references: references
             .into_iter()
-            .map(|((kind, path, reader), (access, sources))| Reference {
+            .map(|((kind, path, reader, access), sources)| Reference {
                 kind,
                 path,
                 access,
@@ -1149,7 +1148,9 @@ mod tests {
             got,
             vec![
                 (Resource, "f/x/input", Read, account("u/bot")),
+                (Resource, "f/x/state", Read, Reader::Root),
                 (Resource, "f/x/state", Write, Reader::Root),
+                (Resource, "f/x/state", Read, account("u/bot")),
                 (Resource, "f/x/state", Write, account("u/bot")),
                 (Variable, "f/x/front", Read, Reader::Viewer),
                 (Variable, "f/x/runner_var", Read, account("u/runner")),

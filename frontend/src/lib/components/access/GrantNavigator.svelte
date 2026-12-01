@@ -53,8 +53,8 @@ changes the grant on the whole folder.
 	}: {
 		principal: string
 		access: PrincipalAccess
-		/** After each change to a grant, for the host to reload `access`. */
-		onChange: () => void
+		/** After each change to a grant, with what changed, for the host to reload `access`. */
+		onChange: (change: { kind: string; path: string; level: GrantLevel }) => void
 		source?: GrantSource
 	} = $props()
 
@@ -467,7 +467,7 @@ changes the grant on the whole folder.
 				const folder = folders?.find((f) => f.name === row.path)
 				if (folder) folder.grant = row.grant
 			}
-			onChange()
+			onChange({ kind: row.kind, path: row.path, level })
 			showDone(leaf.key, DONE[label] ?? 'Done')
 		} catch (e) {
 			sendUserToast(`Could not ${label.toLowerCase()} on ${pathOf(row)}: ${e?.body ?? e}`, true)
