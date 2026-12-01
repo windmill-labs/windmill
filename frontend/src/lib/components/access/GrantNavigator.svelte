@@ -107,6 +107,8 @@ changes the grant on the whole folder.
 			folders = await data.folders()
 		} catch (e) {
 			sendUserToast(`Could not load folders: ${e?.body ?? e}`, true)
+			// The picker shows its loader for as long as there are no folders.
+			folders = []
 		}
 	}
 
@@ -134,9 +136,18 @@ changes the grant on the whole folder.
 	}
 
 	// The picker searches only the rows it holds, so matches anywhere are fetched into the tree.
+	let searchId = 0
 	const searchSoon = debounce(async (search: string) => {
+		const id = ++searchId
 		try {
-			merge((await data.items({ search })).items)
+			let offset = 0
+			// Every page of matches, unless a newer search has replaced this one.
+			while (id === searchId) {
+				const page = await data.items({ search, offset })
+				merge(page.items)
+				if (!page.has_more) break
+				offset += page.items.length
+			}
 		} catch (e) {
 			sendUserToast(`Could not search: ${e?.body ?? e}`, true)
 		}
