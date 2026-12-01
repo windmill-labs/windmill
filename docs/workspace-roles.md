@@ -39,7 +39,9 @@ and so is deleting an instance role that a workspace still overrides (the overri
 
 Read access to a runnable shows its runs, whether it comes from the folder or from the script or
 flow being shared item by item (`see_item_extra_perms` on `v2_job`), unless the run was started
-invisible to its owner.
+invisible to its owner. An item share does not show the runs of a script or flow wrapped as a
+`singlestepflow` (a schedule's `dynamic_skip`, for one), whose path may name either kind; folder
+access does.
 
 `run` withdrawn makes a role view-only: its members see what folder and item rights grant,
 runs, logs and results included, and start nothing. `gate_role_runs` sits on the jobs router and

@@ -3,14 +3,12 @@
 
 -- The `<kind>:<workspace>:<path>` keys of the scripts and flows shared with the session's user
 -- or one of their groups. The kind is part of the key because a script and a flow can share a
--- path, each with its own sharing. SECURITY DEFINER: run as windmill_user, the row policies of
--- script and flow would apply inside, and their non-leakproof jsonb checks keep the extra_perms
--- GIN indexes from being used.
+-- path, each with its own sharing.
 -- session.workspace, set by a caller that reads one workspace, only saves time: without it the
 -- shares of every workspace the username exists in are gathered, which grows with the instance.
 -- Either way a key names its workspace, so it only ever matches that workspace's runs.
 CREATE FUNCTION shared_runnable_keys() RETURNS jsonb
-    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    LANGUAGE plpgsql STABLE
 AS $$
 DECLARE
     me text := current_setting('session.user');
@@ -45,17 +43,6 @@ BEGIN
         ) shared);
 END
 $$;
-
--- As in 20261124193322: the migration's schema (not `public` under PG_SCHEMA) then pg_temp, and
--- no default PUBLIC grant.
-DO
-$do$
-BEGIN
-    EXECUTE format('ALTER FUNCTION shared_runnable_keys() SET search_path = %I, pg_temp', current_schema());
-END
-$do$;
-REVOKE EXECUTE ON FUNCTION shared_runnable_keys() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION shared_runnable_keys() TO windmill_user, windmill_admin;
 
 -- The keys are gathered once per statement and each row is a key lookup. Do not turn this into
 -- `runnable_path = ANY (array)`: that compares every scanned row against the whole list, and a
