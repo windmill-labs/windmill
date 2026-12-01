@@ -1117,40 +1117,45 @@ fn raw_app_wrapper_html(secret: &str) -> String {
   // URL cannot resolve URLs against document.currentScript.src.
   function askEmbedder(ext) {
     return new Promise(function (resolve) {
+      if (!hs) return resolve();
       var ch = new MessageChannel();
       ch.port1.onmessage = function (e) { resolve(e.data); };
       window.parent.postMessage({ type: 'windmill:asset', ext: ext, nonce: hs }, '*', [ch.port2]);
     });
   }
-  var cssReady = Promise.resolve();
+  var cssRecovery;
   function recoverCss() {
-    cssReady = askEmbedder('css').then(function (css) {
+    cssRecovery = askEmbedder('css').then(function (css) {
       if (typeof css !== 'string') return;
       var st = document.createElement('style');
       st.textContent = css;
       link.replaceWith(st);
     });
   }
-  function recoverBundle(failed) {
-    Promise.all([askEmbedder('js'), cssReady]).then(function (r) {
-      if (typeof r[0] !== 'string') return;
-      var url = URL.createObjectURL(new Blob([r[0]], { type: 'text/javascript' }));
-      var s = document.createElement('script');
-      s.src = url;
-      s.onload = function () { URL.revokeObjectURL(url); };
-      failed.replaceWith(s);
-    });
-  }
   var link = document.getElementById('__wm_css');
   // The stylesheet can fail before this script runs.
   if (link.wmFailed) recoverCss(); else link.onerror = recoverCss;
 
+  function runScript(src) {
+    var s = document.createElement('script');
+    s.src = src;
+    document.body.appendChild(s);
+    return s;
+  }
+  function loadByUrl() { return runScript('./__SECRET__.js'); }
+  function recoverBundle(otherwise) {
+    Promise.all([askEmbedder('js'), cssRecovery]).then(function (r) {
+      if (typeof r[0] !== 'string') return otherwise && otherwise();
+      var url = URL.createObjectURL(new Blob([r[0]], { type: 'text/javascript' }));
+      runScript(url).onload = function () { URL.revokeObjectURL(url); };
+    });
+  }
   function loadBundle() {
     if (loaded) return; loaded = true;
-    var s = document.createElement('script');
-    s.src = './__SECRET__.js';
-    s.onerror = function () { recoverBundle(s); };
-    document.body.appendChild(s);
+    // A refused stylesheet means the script is refused too, and WebKit fires `load`,
+    // not `error`, on a script answered with a login page lacking `nosniff`.
+    if (cssRecovery) recoverBundle(loadByUrl);
+    else loadByUrl().onerror = function () { recoverBundle(); };
   }
   function applyCtx(d) {
     if (!d || d.type !== 'windmill:ctx') return;
