@@ -76,9 +76,10 @@ impl MaskSnapshot {
                 let mut out = String::with_capacity(text.len());
                 out.push_str(&text[..first]);
                 out.push_str(replacement);
-                let mut last = first + needle_len;
-                for rel in finder.find_iter(&text.as_bytes()[last..]) {
-                    let pos = last + rel;
+                let suffix_start = first + needle_len;
+                let mut last = suffix_start;
+                for rel in finder.find_iter(&text.as_bytes()[suffix_start..]) {
+                    let pos = suffix_start + rel;
                     out.push_str(&text[last..pos]);
                     out.push_str(replacement);
                     last = pos + needle_len;
@@ -473,10 +474,10 @@ mod tests {
         register_secret_for_job(job_id, "aaaaaaaa");
 
         let snap = snapshot(&job_id).expect("secret registered");
-        let masked = snap.mask("héllo aaaaaaaaaaaa and aaaaaaaa wörld");
+        let masked = snap.mask("héllo aaaaaaaaaaaa and aaaaaaaa and aaaaaaaa wörld");
         assert_eq!(
             masked,
-            format!("héllo a*****aaaaa and a*****a wörld\n{MASKED_NOTICE}")
+            format!("héllo a*****aaaaa and a*****a and a*****a wörld\n{MASKED_NOTICE}")
         );
         unregister_running_job(job_id);
     }
