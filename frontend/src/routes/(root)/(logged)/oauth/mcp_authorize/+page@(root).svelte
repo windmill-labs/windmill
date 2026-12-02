@@ -11,6 +11,7 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
+	import Popover from '$lib/components/Popover.svelte'
 	import McpAccessPicker, {
 		ACCESS_HINTS,
 		ACCESS_SCOPES,
@@ -24,8 +25,8 @@
 	import {
 		accessLabel,
 		defaultConnection,
-		editsHint,
 		givesAnything,
+		restriction,
 		servedOn,
 		toolsetLevel,
 		workspaceMcpUrl
@@ -189,21 +190,24 @@
 	const groups = $derived.by(() => {
 		const byLabel = new Map<string, McpWorkspaceAccess[]>()
 		for (const w of served) {
-			const label = accessLabel(w, access)
-			byLabel.set(label, [...(byLabel.get(label) ?? []), w])
+			const key = `${accessLabel(w, access)}\n${restriction(w, access) ?? ''}`
+			byLabel.set(key, [...(byLabel.get(key) ?? []), w])
 		}
-		return [...byLabel].map(([label, ws]) => {
+		return [...byLabel].map(([key, ws]) => {
+			const label = accessLabel(ws[0], access)
 			const level = toolsetLevel(ws[0], access)
 			const hint =
 				!givesAnything(ws[0], access)
 					? 'Nothing the client can use there with this access.'
 					: isTools(ws[0])
 						? 'The scripts and flows your role offers, each as its own tool, and nothing else.'
-						: ((level === 'full' && editsHint(ws[0])) || ACCESS_HINTS[level ?? access])
+						: ACCESS_HINTS[level ?? access]
 			return {
+				key,
 				label,
 				ws,
 				level,
+				restricted: restriction(ws[0], access),
 				hint: ws.every((w) => w.limited) ? `${hint} Set by your role.` : hint
 			}
 		})
@@ -599,7 +603,7 @@
 				{/if}
 			{/snippet}
 			{#snippet accessRow(group: (typeof groups)[number], named: boolean)}
-				{@const open = shownTools.includes(group.label)}
+				{@const open = shownTools.includes(group.key)}
 				<div class="flex flex-col gap-1">
 					<div class="flex flex-wrap items-center gap-x-1.5">
 						<span class="text-xs text-primary">
@@ -610,6 +614,14 @@
 								{group.label}
 							{/if}
 						</span>
+						{#if group.restricted}
+							<Popover notClickable>
+								{#snippet text()}
+									<div class="text-xs max-w-xs">{group.restricted}</div>
+								{/snippet}
+								<Badge color="gray" small>Restricted</Badge>
+							</Popover>
+						{/if}
 						<Tooltip small>{group.hint}</Tooltip>
 						{#if !named}{@render pen()}{/if}
 						{#if group.level}
@@ -621,8 +633,8 @@
 								aria-expanded={open}
 								onClick={() =>
 									(shownTools = open
-										? shownTools.filter((l) => l !== group.label)
-										: [...shownTools, group.label])}
+										? shownTools.filter((l) => l !== group.key)
+										: [...shownTools, group.key])}
 							>
 								{open ? 'Hide tools' : 'Show tools'}
 							</Button>
@@ -644,7 +656,7 @@
 						{@render accessRow(groups[0], false)}
 					{:else if groups.length > 1}
 						<div class="flex flex-col divide-y rounded-md border">
-							{#each groups as group (group.label)}
+							{#each groups as group (group.key)}
 								<div class="px-2 py-1.5">{@render accessRow(group, true)}</div>
 							{/each}
 						</div>

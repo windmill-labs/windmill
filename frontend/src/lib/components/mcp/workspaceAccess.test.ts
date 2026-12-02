@@ -4,7 +4,7 @@ import {
 	accessLabel,
 	connectsSeparately,
 	defaultConnection,
-	editsHint,
+	restriction,
 	servedOn,
 	toolsetLevel
 } from './workspaceAccess'
@@ -38,10 +38,11 @@ it('names the lower of the picked access and the workspace one', () => {
 		'12 scripts and flows as tools'
 	)
 	const edits = { ...ws('a', 'run_and_edit'), edits: ['variables', 'schedules', 'triggers'] }
-	expect(accessLabel(edits, 'full')).toBe('Read, run and edit')
-	expect(editsHint(edits)).toBe(
-		'Explore, run deployed scripts, flows and agents, and edit variables, schedules and triggers.'
+	expect(accessLabel(edits, 'full')).toBe('Build and run')
+	expect(restriction(edits, 'full')).toBe(
+		'Your role writes no scripts, flows or apps. The client runs them and edits variables, schedules and triggers.'
 	)
+	expect(restriction(edits, 'read_run')).toBeUndefined()
 	expect(accessLabel(ws('a', 'run_and_edit'), 'read_run')).toBe('Read and run')
 	expect(accessLabel(ws('a', 'read_only'), 'read_run')).toBe('Read only')
 	expect(accessLabel(ws('a', 'read_only'), 'selected')).toBe('Not available')

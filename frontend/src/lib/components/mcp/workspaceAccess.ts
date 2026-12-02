@@ -7,7 +7,7 @@ export type WorkspaceAccess = McpWorkspaceAccess['access']
 
 const LABELS: Record<WorkspaceAccess, string> = {
 	build_and_run: 'Build and run',
-	run_and_edit: 'Read, run and edit',
+	run_and_edit: 'Build and run',
 	read_and_run: 'Read and run',
 	read_only: 'Read only',
 	runnables: 'Scripts and flows as tools',
@@ -43,13 +43,14 @@ export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): s
 	return LABELS[access]
 }
 
-/** What a role that edits only some kinds lets the client do; the label stays short. */
-export function editsHint(workspace: McpWorkspaceAccess): string | undefined {
+/** How a role that writes no scripts, flows or apps holds back build and run, which keeps the
+ *  label of the level picked. */
+export function restriction(workspace: McpWorkspaceAccess, picked: McpAccess): string | undefined {
+	if (workspace.access !== 'run_and_edit' || picked !== 'full') return undefined
 	const edits = workspace.edits ?? []
-	if (workspace.access !== 'run_and_edit' || edits.length === 0) return undefined
 	const last = edits.at(-1)
 	const listed = edits.length > 1 ? `${edits.slice(0, -1).join(', ')} and ${last}` : last
-	return `Explore, run deployed scripts, flows and agents, and edit ${listed}.`
+	return `Your role writes no scripts, flows or apps. The client runs them${listed ? ` and edits ${listed}` : ''}.`
 }
 
 /** The covered workspaces a connection serves. One set to scripts and flows as tools is served

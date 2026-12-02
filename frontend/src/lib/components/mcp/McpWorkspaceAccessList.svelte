@@ -2,7 +2,9 @@
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
-	import { accessLabel, connectsSeparately, workspaceMcpUrl } from './workspaceAccess'
+	import Popover from '$lib/components/Popover.svelte'
+	import { Badge } from '$lib/components/common'
+	import { accessLabel, connectsSeparately, restriction, workspaceMcpUrl } from './workspaceAccess'
 
 	interface Props {
 		workspaces: McpWorkspaceAccess[]
@@ -23,11 +25,20 @@
 		<ul class="flex flex-col divide-y rounded-md border max-h-60 overflow-y-auto">
 			{#each listed as workspace (workspace.id)}
 				{@const separate = connectsSeparately(workspace, all, covered, access)}
+				{@const restricted = restriction(workspace, access)}
 				<li class="flex flex-col gap-1 px-2 py-1.5">
 					<div class="flex items-baseline justify-between gap-2">
 						<span class="text-xs text-emphasis truncate">{workspace.name}</span>
 						<span class="text-xs text-secondary text-right">
 							{accessLabel(workspace, access)}{separate ? ', connect separately' : ''}
+							{#if restricted}
+								<Popover notClickable>
+									{#snippet text()}
+										<div class="text-xs max-w-xs">{restricted}</div>
+									{/snippet}
+									<Badge color="gray" small>Restricted</Badge>
+								</Popover>
+							{/if}
 						</span>
 					</div>
 					{#if separate}
