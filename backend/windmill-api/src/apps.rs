@@ -1681,6 +1681,16 @@ async fn mint_viewer_derived_token(
     let viewer_exp = authed.credential_expiry.ok_or_else(|| {
         Error::NotAuthorized("the external JWT carries no expiry to cap on".to_string())
     })?;
+    let archived: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace WHERE id = $1 AND deleted)")
+            .bind(w_id)
+            .fetch_one(db)
+            .await?;
+    if archived {
+        return Err(Error::BadRequest(
+            "Cannot create a token for an archived workspace".to_string(),
+        ));
+    }
     let expiration = requested_exp.min(viewer_exp);
     let expires_in = (expiration - chrono::Utc::now()).num_seconds();
     if expires_in <= 0 {

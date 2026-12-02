@@ -131,6 +131,19 @@ async fn ext_jwt_viewer_renders_embedded_apps(db: Pool<Postgres>) -> anyhow::Res
         embed,
     )
     .await?;
+    // Held to the embed scopes: it cannot renew itself or reach another app.
+    for url in [
+        format!("{ws}/apps_u/embed_token/{isolated_secret}"),
+        format!("{ws}/apps/get/p/u/test-user/ext_jwt_open"),
+    ] {
+        let status = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {embed}"))
+            .send()
+            .await?
+            .status();
+        assert!(status == 401 || status == 403, "{url}: {status}");
+    }
 
     let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM token WHERE email = $1")
         .bind("embedded@example.com")
