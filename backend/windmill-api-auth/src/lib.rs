@@ -93,9 +93,10 @@ pub struct ApiAuthed {
     /// superadmin (`require_super_admin`), GHSA-hfh4-cx4h-3fcr.
     pub job_id: Option<uuid::Uuid>,
     /// When this credential itself expires, if it carries its own expiry rather than a
-    /// token row. Set for a guest JWT (its `exp`): a token minted from it is capped at
-    /// this, since the JWT's expiry is a guest's only revocation and there is no row to
-    /// look the limit up in. `None` for every credential whose limit lives in `token`.
+    /// token row. Set for a guest JWT and an external JWT (`jwt_ext_`), from its `exp`: a
+    /// token minted from either is capped at this, since there is no row to look the limit
+    /// up in, and an app's isolated render refuses to mint for an external JWT without it.
+    /// `None` for every credential whose limit lives in `token`.
     pub credential_expiry: Option<chrono::DateTime<chrono::Utc>>,
     /// The OAuth client of an external issuer acting for this user (`mcp_external_idp`).
     /// Recorded on the runs it starts and handed to their steps as `WM_MCP_CLIENT`.

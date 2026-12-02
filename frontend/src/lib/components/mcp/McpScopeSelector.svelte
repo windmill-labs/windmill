@@ -9,14 +9,7 @@
 	import { listHubIntegrationsShared } from '$lib/components/displayNameLoaders'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { FlowService, FolderService, ScriptService } from '$lib/gen'
-	import { mcpEndpointTools } from '$lib/mcpEndpointTools'
-	import {
-		endpointPathPolicy,
-		isEndpointExposed,
-		matchesAnyPattern,
-		parseMcpScopeState,
-		pruneEndpointSelection
-	} from '$lib/components/mcp/endpointScopePolicy'
+	import { matchesAnyPattern } from '$lib/components/mcp/scopePatterns'
 	import InfoIcon from 'lucide-svelte/icons/info'
 	import { SvelteMap } from 'svelte/reactivity'
 
@@ -24,47 +17,15 @@
 		workspaceId: string
 		scope: string
 		initialScope?: string
-		readOnly?: boolean
-		/** Scripts and flows alone, for `/api/mcp`: a selection gets no endpoint tools there, so
-		 *  endpoints are left out, and since `mcp:all` is the full toolset, "All scripts/flows"
-		 *  is written as `mcp:scripts:* mcp:flows:*`. */
-		runnablesOnly?: boolean
 	}
 
-	let {
-		workspaceId,
-		scope = $bindable(),
-		initialScope,
-		readOnly = false,
-		runnablesOnly = false
-	}: Props = $props()
+	let { workspaceId, scope = $bindable(), initialScope }: Props = $props()
 
 	// Mirrors ITEMS_FETCH_MAX_LIMIT in backend/windmill-api/src/mcp/utils.rs: the
 	// server exposes at most this many scripts and this many flows (per type) as
 	// MCP tools, taking the most recently created. A scope matching more than this
 	// silently drops the overflow, so we warn at configuration time.
 	const MCP_TOOL_FETCH_LIMIT = 100
-
-	// Endpoints we can actually advertise to a read-only MCP token. Mirrors the
-	// runner's filter (only GET endpoints).
-	const visibleEndpointTools = $derived(
-		readOnly ? mcpEndpointTools.filter((e) => e.method === 'GET') : mcpEndpointTools
-	)
-
-	// Endpoints the "API Endpoints" list actually governs. The run-by-path tools
-	// are gated by the script/flow selection instead, so listing them here would
-	// offer a checkbox the server ignores; they get their own section.
-	const selectableEndpointTools = $derived(
-		visibleEndpointTools.filter((e) => endpointPathPolicy(e.name)?.kind !== 'runByPath')
-	)
-
-	$effect(() => {
-		if (selectedEndpoints.length === 0) return
-		const filtered = pruneEndpointSelection(selectedEndpoints, readOnly)
-		if (filtered.length !== selectedEndpoints.length) {
-			selectedEndpoints = filtered
-		}
-	})
 
 	const parsedInitial = parseInitialScope(initialScope)
 
@@ -75,7 +36,6 @@
 	let folderNamesCache = new Map<string, string[]>()
 	let selectedScripts = $state<string[]>(parsedInitial.scripts)
 	let selectedFlows = $state<string[]>(parsedInitial.flows)
-	let selectedEndpoints = $state<string[]>(parsedInitial.endpoints)
 	let customScriptPatterns = $state<string>(parsedInitial.scriptPatterns)
 	let customFlowPatterns = $state<string>(parsedInitial.flowPatterns)
 	let newMcpApps = $state<string[]>(parsedInitial.hubApps)
@@ -102,7 +62,6 @@
 		folders: string[]
 		scripts: string[]
 		flows: string[]
-		endpoints: string[]
 		scriptPatterns: string
 		flowPatterns: string
 		hubApps: string[]
@@ -114,7 +73,6 @@
 			folders: [],
 			scripts: [],
 			flows: [],
-			endpoints: [],
 			scriptPatterns: '',
 			flowPatterns: '',
 			hubApps: []
@@ -125,6 +83,7 @@
 		if (parts.length === 0) return empty
 
 		const byKind: Record<string, string[]> = {}
+		let namesEndpoints = false
 		let mode: ParsedScope['mode'] = 'custom'
 		const hubApps: string[] = []
 
@@ -140,12 +99,13 @@
 			} else if (part.startsWith('mcp:flows:')) {
 				byKind.flows = parsePatterns(part.slice('mcp:flows:'.length))
 			} else if (part.startsWith('mcp:endpoints:')) {
-				byKind.endpoints = parsePatterns(part.slice('mcp:endpoints:'.length))
+				namesEndpoints = true
 			}
 		}
 
 		// Detect folder mode: scripts and flows are exclusively `f/X/*` patterns
-		// for the same set of folders, and endpoints is exactly `*`.
+		// for the same set of folders. An older token that also names endpoints
+		// opens as a custom selection.
 		const folderRe = /^f\/([^/]+)\/\*$/
 		const scriptFolders = (byKind.scripts ?? []).map((p) => p.match(folderRe)?.[1])
 		const flowFolders = (byKind.flows ?? []).map((p) => p.match(folderRe)?.[1])
@@ -156,22 +116,18 @@
 			allFlowsAreFolders &&
 			scriptFolders.length === flowFolders.length &&
 			scriptFolders.every((f, i) => f === flowFolders[i])
-		const endpointsIsAll = byKind.endpoints?.length === 1 && byKind.endpoints[0] === '*'
-		// Without endpoints, scopes say "folder" or "all" with the scripts and flows alone.
-		const endpointsAsExpected = runnablesOnly ? !byKind.endpoints : endpointsIsAll
 		const isWildcard = (patterns?: string[]) => patterns?.length === 1 && patterns[0] === '*'
 
-		if (runnablesOnly && isWildcard(byKind.scripts) && isWildcard(byKind.flows)) {
+		if (isWildcard(byKind.scripts) && isWildcard(byKind.flows)) {
 			return { ...empty, mode: 'all', hubApps }
 		}
 
-		if (mode !== 'favorites' && mode !== 'all' && sameFolders && endpointsAsExpected) {
+		if (mode !== 'favorites' && mode !== 'all' && sameFolders && !namesEndpoints) {
 			return {
 				mode: 'folder',
 				folders: scriptFolders.filter((f): f is string => !!f),
 				scripts: [],
 				flows: [],
-				endpoints: [],
 				scriptPatterns: '',
 				flowPatterns: '',
 				hubApps
@@ -192,16 +148,13 @@
 			folders: [],
 			scripts: [],
 			flows: [],
-			endpoints: byKind.endpoints ?? [],
 			scriptPatterns: (byKind.scripts ?? []).join(','),
 			flowPatterns: (byKind.flows ?? []).join(','),
 			hubApps
 		}
 	}
 
-	// Compute scope string from selections. Derived rather than assigned straight
-	// to `scope` so the exposure previews below can read it in the same pass as
-	// the selection that changed it.
+	// Compute scope string from selections.
 	const computedScope = $derived.by(() => {
 		let scopeParts: string[] = []
 
@@ -221,24 +174,17 @@
 			if (flowPaths.length > 0) {
 				scopeParts.push(`mcp:flows:${flowPaths.join(',')}`)
 			}
-
-			if (!runnablesOnly && selectedEndpoints.length > 0) {
-				scopeParts.push(`mcp:endpoints:${selectedEndpoints.join(',')}`)
-			}
 		} else if (selectedMode === 'folder') {
 			const folderPaths = selectedFolders.map((f) => `f/${f}/*`).join(',')
 			if (selectedFolders.length > 0) {
 				scopeParts = [`mcp:scripts:${folderPaths}`, `mcp:flows:${folderPaths}`]
-				if (!runnablesOnly) {
-					scopeParts.push(`mcp:endpoints:*`)
-				}
 			}
-		} else if (selectedMode === 'all' && runnablesOnly) {
+		} else if (selectedMode === 'all') {
 			// `mcp:all` is the full toolset on `/api/mcp`: every script and flow as its own
 			// tool is said with wildcards instead.
 			scopeParts = ['mcp:scripts:*', 'mcp:flows:*']
 		} else {
-			scopeParts = [`mcp:${selectedMode}`]
+			scopeParts = ['mcp:favorites']
 		}
 
 		if (newMcpApps.length > 0) {
@@ -501,7 +447,6 @@
 	})
 
 	const truncationWarning = $derived.by(() => {
-		if (readOnly) return undefined
 		const parts: string[] = []
 		if ((exposedScriptCount ?? 0) > MCP_TOOL_FETCH_LIMIT)
 			parts.push(`${exposedScriptCount} scripts`)
@@ -509,39 +454,6 @@
 		if (parts.length === 0) return undefined
 		return `This scope matches ${parts.join(' and ')}. Only the ${MCP_TOOL_FETCH_LIMIT} most recent of each type are exposed as MCP tools; the rest are omitted. Narrow the scope to avoid overloading the assistant's context.`
 	})
-
-	// Parsed from the emitted scope string rather than from the selections, so the
-	// previews below answer "what will the server expose for this token" with the
-	// same input the server gets.
-	const scopeState = $derived(
-		parseMcpScopeState(computedScope.split(/\s+/).filter((s) => s.length > 0))
-	)
-
-	const exposedEndpointTools = $derived(
-		visibleEndpointTools.filter((e) => isEndpointExposed(scopeState, e.name))
-	)
-
-	const runByPathTools = $derived(
-		visibleEndpointTools.flatMap((e) => {
-			const policy = endpointPathPolicy(e.name)
-			return policy?.kind === 'runByPath'
-				? [
-						{
-							name: e.name,
-							resource: policy.resource,
-							exposed: isEndpointExposed(scopeState, e.name)
-						}
-					]
-				: []
-		})
-	)
-
-	// Endpoints the user picked that the server will still withhold: the ones
-	// that cannot be confined to a path (run-preview, delete-by-hash) once the
-	// token is limited to specific script paths.
-	const withheldEndpoints = $derived(
-		selectedEndpoints.filter((name) => !isEndpointExposed(scopeState, name))
-	)
 
 	function selectAllScripts() {
 		selectedScripts = [...allScripts]
@@ -554,12 +466,6 @@
 	}
 	function clearAllFlows() {
 		selectedFlows = []
-	}
-	function selectAllEndpoints() {
-		selectedEndpoints = [...selectableEndpointTools.map((e) => e.name)]
-	}
-	function clearAllEndpoints() {
-		selectedEndpoints = []
 	}
 </script>
 
@@ -590,7 +496,7 @@
 					{item}
 					value="custom"
 					label="Custom"
-					tooltip="Select exactly which scripts, flows, and endpoints to expose"
+					tooltip="Select exactly which scripts and flows to expose"
 				/>
 			{/snippet}
 		</ToggleButtonGroup>
@@ -680,56 +586,8 @@
 					{/if}
 				</div>
 
-				{#if !runnablesOnly}
-					<div class="flex flex-col gap-2 mt-2">
-						{@render sectionHeader('API Endpoints', selectAllEndpoints, clearAllEndpoints)}
-						<MultiSelect
-							items={safeSelectItems(selectableEndpointTools.map((e) => e.name))}
-							placeholder="Select endpoints"
-							bind:value={selectedEndpoints}
-						/>
-					</div>
-				{/if}
-
-				{#if !runnablesOnly && withheldEndpoints.length > 0}
-					<Alert type="warning" size="xs" title="Some selected endpoints will not be exposed">
-						<span class="text-xs">
-							Endpoints that cannot be limited to specific script paths are withheld from a token
-							restricted to a script selection: {withheldEndpoints.join(', ')}. Widening the script
-							wildcard pattern to <code>*</code> exposes them, and keeps the run tools below available.
-						</span>
-					</Alert>
-				{/if}
-
-				{#if !runnablesOnly && runByPathTools.length > 0}
-					<div class="flex flex-col gap-2 mt-2">
-						<span class="block text-xs font-semibold">Run tools</span>
-						<p class="text-xs text-tertiary">
-							Running a script or flow by path is granted by the Scripts and Flows selections above,
-							not by the endpoint list, so a token can never run something outside its scope.
-						</p>
-						<div class="flex flex-col gap-1">
-							{#each runByPathTools as tool (tool.name)}
-								<div class="flex items-center gap-2">
-									<Badge rounded small color={tool.exposed ? 'green' : 'gray'}>{tool.name}</Badge>
-									<span class="text-xs text-tertiary">
-										{#if tool.exposed}
-											exposed
-										{:else}
-											not exposed — select at least one {tool.resource} above, or add a {tool.resource}
-											wildcard pattern
-										{/if}
-									</span>
-								</div>
-							{/each}
-						</div>
-					</div>
-				{/if}
-
 				<div class="text-xs text-primary mt-2">
-					Selected: {selectedScripts.length} scripts, {selectedFlows.length} flows{#if !runnablesOnly},
-						{selectedEndpoints.length}
-						endpoints{/if}
+					Selected: {selectedScripts.length} scripts, {selectedFlows.length} flows
 				</div>
 
 				<!-- Wildcard Patterns Section -->
@@ -786,51 +644,25 @@
 			</div>
 		{:else}
 			<div class="flex flex-col gap-2">
-				{#if !readOnly}
-					<span class="block text-xs">Scripts & Flows that will be available via MCP</span>
-					<div class="flex flex-wrap gap-1">
-						{#if includedRunnables.length > 0 && includedRunnables.length <= 5}
-							{#each includedRunnables as scriptOrFlow (scriptOrFlow)}
-								<Badge rounded small color="blue">{scriptOrFlow}</Badge>
-							{/each}
-						{:else if includedRunnables.length > 0}
-							{#each includedRunnables.slice(0, 3) as scriptOrFlow (scriptOrFlow)}
-								<Badge rounded small color="blue">{scriptOrFlow}</Badge>
-							{/each}
-							<Badge rounded small color="dark-gray">
-								+{includedRunnables.length - 3} more
-							</Badge>
-						{:else}
-							<p class="text-xs text-primary">
-								{warning}
-							</p>
-						{/if}
-					</div>
-				{:else}
-					<p class="text-xs text-tertiary">
-						Scripts and flows are hidden because this token is read-only.
-					</p>
-				{/if}
-
-				{#if !runnablesOnly}
-					<span class="block text-xs mt-2">API endpoint tools that will be available via MCP</span>
-					<div class="flex flex-wrap gap-1">
-						{#each exposedEndpointTools as endpoint (endpoint.name)}
-							<Popover notClickable>
-								{#snippet text()}
-									<div class="flex flex-col gap-1">
-										<div class="text-xs">{endpoint.description}</div>
-										<div class="text-xs">
-											{endpoint.method}
-											{endpoint.path}
-										</div>
-									</div>
-								{/snippet}
-								<Badge rounded small color="green">{endpoint.name}</Badge>
-							</Popover>
+				<span class="block text-xs">Scripts & Flows that will be available via MCP</span>
+				<div class="flex flex-wrap gap-1">
+					{#if includedRunnables.length > 0 && includedRunnables.length <= 5}
+						{#each includedRunnables as scriptOrFlow (scriptOrFlow)}
+							<Badge rounded small color="blue">{scriptOrFlow}</Badge>
 						{/each}
-					</div>
-				{/if}
+					{:else if includedRunnables.length > 0}
+						{#each includedRunnables.slice(0, 3) as scriptOrFlow (scriptOrFlow)}
+							<Badge rounded small color="blue">{scriptOrFlow}</Badge>
+						{/each}
+						<Badge rounded small color="dark-gray">
+							+{includedRunnables.length - 3} more
+						</Badge>
+					{:else}
+						<p class="text-xs text-primary">
+							{warning}
+						</p>
+					{/if}
+				</div>
 			</div>
 		{/if}
 	{/if}
