@@ -36582,6 +36582,7 @@ components:
         - sqs
         - gcp
         - azure
+        - nextcloud
         - google
         - github
         - asset

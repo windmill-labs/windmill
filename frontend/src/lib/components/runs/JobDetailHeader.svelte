@@ -10,7 +10,6 @@
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import ScheduleEditor from '$lib/components/triggers/schedules/ScheduleEditor.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
 	import { enterpriseLicense, userStore } from '$lib/stores'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
@@ -48,7 +47,6 @@
 
 	interface Props {
 		job: Job
-		scheduleEditor?: ScheduleEditor
 		displayPersistentScriptDefinition?: boolean
 		openPersistentScriptDrawer?: () => void
 		concurrencyKey?: string
@@ -69,7 +67,6 @@
 
 	let {
 		job,
-		scheduleEditor,
 		displayPersistentScriptDefinition = false,
 		openPersistentScriptDrawer,
 		concurrencyKey,
@@ -181,8 +178,6 @@
 				return isFlowVersionHash(job) ? fullValue.toString() : truncateHash(fullValue.toString())
 			case 'parent_job':
 				return truncateRev(fullValue, 6)
-			case 'schedule_path':
-				return truncateRev(fullValue, 20)
 			case 'memory_peak':
 				// For memory, only show the display part (before the |)
 				return fullValue.split('|')[0] || fullValue
@@ -303,16 +298,6 @@
 			{#snippet text()}{tooltipMem}{/snippet}
 			<span>{displayMem}</span>
 		</Tooltip>
-	{:else if config.field === 'schedule_path' && job.schedule_path}
-		<span class="whitespace-nowrap" title={fullValue}>
-			<button
-				onclick={() => scheduleEditor?.openEdit?.(job.schedule_path ?? '', job.job_kind == 'flow')}
-				class="flex items-center gap-1 font-normal"
-			>
-				{displayValue}
-				<ExternalLink size={12} class="flex-shrink-0" />
-			</button>
-		</span>
 	{:else if config.field === 'parent_job' && job.parent_job}
 		<span class="whitespace-nowrap flex items-center gap-1" title={fullValue}>
 			{#if job.is_flow_step}
@@ -366,10 +351,24 @@
 	{:else if config.field === 'trigger_info'}
 		{@const triggerInfoText =
 			displayValue + (triggerInfo()?.detail ? `: ${triggerInfo()?.detail}` : '')}
+		{@const TriggerIcon = triggerInfo()?.icon}
 		{#if href}
-			<a {href} class="truncate text-primary" title={triggerInfoText}>{triggerInfoText}</a>
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+				title={triggerInfoText}
+			>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate flex-shrink min-w-0">{triggerInfoText}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
 		{:else}
-			<span title={triggerInfoText}>{triggerInfoText}</span>
+			<span class="flex items-center gap-1 min-w-0" title={triggerInfoText}>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate">{triggerInfoText}</span>
+			</span>
 		{/if}
 	{:else if href}
 		<a
