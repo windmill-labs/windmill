@@ -260,6 +260,9 @@
   .file-tile .thumb img { max-width: 100%; max-height: 100%; }
   .file-tile .name { display: flex; align-items: center; gap: 4px; min-width: 0; min-height: 28px; font-size: var(--t-sm); }
   .file-tile .name span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button.file-tile { height: auto; padding: 7px; border: 1px solid transparent; font: inherit; color: var(--fg-2); text-align: left; }
+  button.file-tile:hover { background: var(--bg-2); border-color: var(--line); color: var(--fg-em); }
+  button.file-tile .thumb { font-size: calc(var(--t-md) * 2); font-weight: var(--w-medium); color: inherit; }
   .openable .corner { position: absolute; top: 4px; right: 4px; display: flex; gap: 2px; }
   .openable .corner button { min-height: 24px; width: 24px; border: 0; background: var(--bg-2); color: var(--fg-3); }
   .openable .corner button:hover { background: var(--bg); color: var(--fg-em); }
@@ -611,26 +614,34 @@
     });
     return button;
   }
-  // A list of files: the first few as tiles, images drawn from small copies.
-  function fileTiles(of) {
-    return el('div', { class: 'files' }, ...of.files.map((file, index) => {
+  // A list of files: the first few as tiles, images drawn from small copies, and the rest as one
+  // more tile that opens the run page.
+  function fileTiles(of, url) {
+    const tiles = of.files.map((file, index) => {
       const thumb = file.image
         ? el('img', { src: `data:image/${file.image.type};base64,${file.image.data}`, alt: file.name })
         : icon('file');
       return el('div', { class: 'file-tile', title: file.name },
         el('div', { class: 'thumb' }, thumb),
         el('div', { class: 'name' }, el('span', {}, file.name), canDownload(of) && file.download ? downloadButton(of, index, '') : null));
-    }));
+    });
+    const more = (of.files_total ?? 0) - of.files.length;
+    if (more > 0) tiles.push(el('button', { class: 'file-tile', type: 'button', title: 'Open the run in Windmill', onclick: () => openLink(url) },
+      el('div', { class: 'thumb' }, `+${more}`),
+      el('div', { class: 'name' }, el('span', {}, plural(more, 'more file')), icon('external'))));
+    return el('div', { class: 'files' }, ...tiles);
   }
   // Under a file result: its tiles, its name, the run page, and saving it.
   function fileParts(of, url) {
     const parts = [];
-    if (of.files?.length) parts.push(fileTiles(of));
+    const tiled = of.files?.length > 0;
+    if (tiled) parts.push(fileTiles(of, url));
     if (!of.image) parts.push(el('div', { class: 'step' }, of.result));
-    // A drawn image opens on the run page from its own corner.
+    // A drawn image opens on the run page from its own corner, and a list's other files from
+    // their tile.
     const more = (of.files_total ?? 0) - (of.files?.length ?? 0);
     const named = (of.files_total ?? 1) > 1 ? 'Files in Windmill' : 'File in Windmill';
-    const link = of.image ? null : linkButton(more > 0 ? `${plural(more, 'more file')} in Windmill` : named, url);
+    const link = of.image || (tiled && more > 0) ? null : linkButton(more > 0 ? `${plural(more, 'more file')} in Windmill` : named, url);
     const save = canDownload(of) && !of.files?.length ? downloadButton(of, 0) : null;
     if (link || save) parts.push(el('div', { style: 'display: flex; align-items: center; gap: 12px' }, link, save));
     return parts;

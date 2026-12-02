@@ -55,7 +55,7 @@ fn tool_title(name: &str) -> String {
 /// what the tool put in its result's `_meta` (`Ctx::view`), or loads it with `load_card`
 /// from the call named in `structuredContent`, and acts by calling tools. Hosts cache a
 /// view by its URI: bump the version when a change breaks what the deployed card reads.
-pub(super) const CARD_URI: &str = "ui://windmill/card-v3";
+pub(super) const CARD_URI: &str = "ui://windmill/card-v4";
 const CARD_HTML: &str = include_str!("card.html");
 
 /// The `ui://` views the session's tools render in, as `(uri, html)`.

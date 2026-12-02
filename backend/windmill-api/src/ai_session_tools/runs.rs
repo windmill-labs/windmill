@@ -2636,8 +2636,9 @@ fn file_name(key: &str) -> &str {
         .unwrap_or(key)
 }
 
-/// The files of a list the card tiles, each image drawn from a copy of at most 640 px on a
-/// side and 180 KB, so that together they stay within one image's `CARD_IMAGE_CHARS`.
+/// The tiles of a list's card, each image drawn from a copy of at most 640 px on a side and
+/// 180 KB, so that together they stay within one image's `CARD_IMAGE_CHARS`. A longer list
+/// tiles one file fewer: its last tile counts the files left out.
 const CARD_FILES: usize = 4;
 const THUMB_FIT: Fit = Fit { max_bytes: 180_000, copy_side: 640 };
 
@@ -2647,7 +2648,12 @@ const THUMB_FIT: Fit = Fit { max_bytes: 180_000, copy_side: 640 };
 async fn card_files(ctx: &Ctx<'_>, files: &[ResultFile<'_>]) -> Vec<Value> {
     let mut tiles = Vec::new();
     let mut busy = false;
-    for file in files.iter().take(CARD_FILES) {
+    let shown = if files.len() > CARD_FILES {
+        CARD_FILES - 1
+    } else {
+        CARD_FILES
+    };
+    for file in files.iter().take(shown) {
         let ResultFile::S3 { key, storage, .. } = *file else {
             continue;
         };
