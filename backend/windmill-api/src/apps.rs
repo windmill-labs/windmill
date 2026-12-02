@@ -1599,6 +1599,7 @@ async fn mint_raw_app_sdk_token(
     w_id: &str,
     app_path: &str,
     authed: &ApiAuthed,
+    viewer_token: Option<&str>,
     scopes: &[String],
     job_id: Option<uuid::Uuid>,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
@@ -1644,10 +1645,88 @@ async fn mint_raw_app_sdk_token(
         // session lacks.
         Some(authed.read_only),
     );
+    mint_viewer_derived_token(db, w_id, authed, viewer_token, token_config, job_id).await
+}
+
+/// Mints an app's embed or SDK token from the viewer's credential. A row in `token`
+/// resolves its owner through `usr`, which an external-JWT viewer usually lacks, so
+/// such a viewer gets a JWT the instance signs over its own claims instead: same
+/// scopes, workspace and label, expiring no later than the viewer's JWT. A guest keeps
+/// the row, which its label resolves without `usr`.
+async fn mint_viewer_derived_token(
+    db: &DB,
+    w_id: &str,
+    authed: &ApiAuthed,
+    viewer_token: Option<&str>,
+    token_config: NewToken,
+    job_id: Option<uuid::Uuid>,
+) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
+    let requested_exp = token_config
+        .expiration
+        .ok_or_else(|| Error::internal_err("viewer-derived token without expiry".to_string()))?;
+    if !is_ext_jwt_bearer(viewer_token)
+        || windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
+    {
+        let mut tx = db.begin().await?;
+        let token = create_token_internal(&mut *tx, db, authed, token_config).await?;
+        tx.commit().await?;
+        return Ok((token, requested_exp));
+    }
+    // A JWT cannot carry these; an external-JWT viewer never holds them either.
+    if token_config.read_only == Some(true) || authed.allowed_ips.is_some() {
+        return Err(Error::internal_err(
+            "an external-JWT viewer cannot be held read-only or to networks".to_string(),
+        ));
+    }
+    let viewer_exp = authed.credential_expiry.ok_or_else(|| {
+        Error::NotAuthorized("the external JWT carries no expiry to cap on".to_string())
+    })?;
+    let expiration = requested_exp.min(viewer_exp);
+    let expires_in = (expiration - chrono::Utc::now()).num_seconds();
+    if expires_in <= 0 {
+        return Err(Error::NotAuthorized(
+            "the external JWT has expired".to_string(),
+        ));
+    }
+    let token = windmill_common::auth::create_jwt_token_withholding(
+        windmill_common::db::Authed::from(authed.clone()),
+        w_id,
+        expires_in as u64,
+        job_id,
+        token_config.label.clone(),
+        None,
+        token_config.scopes.clone(),
+        (authed.admin_withheld, authed.super_admin_withheld),
+    )
+    .await?;
+    let grant = windmill_api_auth::TokenAuditGrant {
+        label: token_config.label.as_deref(),
+        expiration: Some(expiration),
+        scopes: token_config.scopes.as_deref(),
+        workspace_id: Some(w_id),
+        read_only: false,
+        allowed_ips: None,
+        admin: authed.is_admin && !authed.admin_withheld,
+        super_admin: false,
+    }
+    .params();
     let mut tx = db.begin().await?;
-    let token = create_token_internal(&mut *tx, db, authed, token_config).await?;
+    audit_log(
+        &mut *tx,
+        authed,
+        "users.token.create",
+        ActionKind::Create,
+        &"global",
+        token_config.label.as_deref(),
+        Some(windmill_api_auth::audit_params(&grant)),
+    )
+    .await?;
     tx.commit().await?;
     Ok((token, expiration))
+}
+
+fn is_ext_jwt_bearer(viewer_token: Option<&str>) -> bool {
+    viewer_token.is_some_and(|t| t.starts_with("jwt_ext_"))
 }
 
 /// Label and expiry a token minted *by* a guest session must carry, or `None` for a
@@ -1739,14 +1818,23 @@ pub async fn build_embed_token_response(
     let (token, expiration) = if raw_app {
         match (&sdk_scopes, opt_authed) {
             (Some(scopes), Some(authed)) if sdk_consent => {
-                let (t, e) =
-                    mint_raw_app_sdk_token(db, w_id, app_path, authed, scopes, job_id).await?;
+                let (t, e) = mint_raw_app_sdk_token(
+                    db,
+                    w_id,
+                    app_path,
+                    authed,
+                    viewer_token,
+                    scopes,
+                    job_id,
+                )
+                .await?;
                 (Some(t), Some(e))
             }
             _ => (None, None),
         }
     } else if sandbox {
-        let resp = mint_app_embed_token(db, w_id, app_path, opt_authed, job_id).await?;
+        let resp =
+            mint_app_embed_token(db, w_id, app_path, opt_authed, viewer_token, job_id).await?;
         (resp.token, resp.expiration)
     } else {
         (None, None)
@@ -1773,9 +1861,7 @@ pub async fn build_embed_token_response(
 /// so the app renders isolated for them whatever its policy says.
 ///
 /// An external JWT (`jwt_ext_`) is a member without a `usr` row: the issuer vouches
-/// for it in this workspace, and its auth already refused it for any other. It must
-/// not be isolated, because the embed token isolation mints is owned by its email and
-/// token auth resolves that owner through `usr`, so the token could never authenticate.
+/// for it in this workspace, and its auth already refused it for any other.
 async fn viewer_is_workspace_member(
     db: &DB,
     w_id: &str,
@@ -1788,7 +1874,7 @@ async fn viewer_is_workspace_member(
     if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
         return Ok(false);
     }
-    if viewer_token.is_some_and(|t| t.starts_with("jwt_ext_")) {
+    if is_ext_jwt_bearer(viewer_token) {
         return Ok(true);
     }
     let member: bool = sqlx::query_scalar(
@@ -1830,14 +1916,23 @@ async fn require_full_apps(db: &DB, w_id: &str, authed: &ApiAuthed, action: &str
 async fn mint_preview_sdk_token(
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    OptTokened { token: viewer_token }: OptTokened,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
     Json(req): Json<PreviewSdkTokenRequest>,
 ) -> Result<String> {
     check_operator_can_build(&db, &w_id, &authed, BuilderKind::Apps, "preview raw apps").await?;
     check_scopes(&authed, || format!("apps:write:{}", req.path))?;
-    let (token, _expiration) =
-        mint_raw_app_sdk_token(&db, &w_id, &req.path, &authed, &req.scopes, job_id).await?;
+    let (token, _expiration) = mint_raw_app_sdk_token(
+        &db,
+        &w_id,
+        &req.path,
+        &authed,
+        viewer_token.as_deref(),
+        &req.scopes,
+        job_id,
+    )
+    .await?;
     Ok(token)
 }
 
@@ -1911,6 +2006,7 @@ pub async fn mint_app_embed_token(
     w_id: &str,
     app_path: &str,
     opt_authed: Option<&ApiAuthed>,
+    viewer_token: Option<&str>,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
     let token_and_exp = if let Some(authed) = opt_authed {
@@ -1973,10 +2069,7 @@ pub async fn mint_app_embed_token(
             // session lacks.
             Some(authed.read_only),
         );
-        let mut tx = db.begin().await?;
-        let token = create_token_internal(&mut *tx, db, authed, token_config).await?;
-        tx.commit().await?;
-        Some((token, expiration))
+        Some(mint_viewer_derived_token(db, w_id, authed, viewer_token, token_config, job_id).await?)
     } else {
         None
     };
