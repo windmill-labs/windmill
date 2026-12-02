@@ -24,6 +24,7 @@
 	import {
 		accessLabel,
 		defaultConnection,
+		givesAnything,
 		servedOn,
 		toolsetLevel,
 		workspaceMcpUrl
@@ -155,20 +156,21 @@
 	let pickedWorkspaces = $state<string[]>([])
 	let allWorkspaces = $state(false)
 	let loadingWorkspaces = $state(false)
-	const grantsWorkspace = $derived(!isGateway || allWorkspaces || pickedWorkspaces.length > 0)
-	const coveredIds = $derived(isGateway ? pickedWorkspaces : [workspaceId])
-	const coversAll = $derived(isGateway && allWorkspaces)
-	const covered = $derived(workspaceAccess.filter((w) => coversAll || coveredIds.includes(w.id)))
-	const served = $derived(servedOn(covered, coversAll))
-	const unavailable = $derived(
-		!coversAll && covered.length > 0 && covered.every((w) => w.access === 'off')
-	)
 	const isTools = (w: McpWorkspaceAccess) => w.access === 'runnables'
-	// Every workspace gives scripts and flows as tools, so a connection serves one of them.
+	// Every workspace gives scripts and flows as tools, so a connection serves one of them, whatever
+	// "All my workspaces" was left at.
 	const toolsOnly = $derived(
 		isGateway &&
 			workspaceAccess.some(isTools) &&
 			workspaceAccess.every((w) => isTools(w) || w.access === 'off')
+	)
+	const coversAll = $derived(isGateway && allWorkspaces && !toolsOnly)
+	const grantsWorkspace = $derived(!isGateway || coversAll || pickedWorkspaces.length > 0)
+	const coveredIds = $derived(isGateway ? pickedWorkspaces : [workspaceId])
+	const covered = $derived(workspaceAccess.filter((w) => coversAll || coveredIds.includes(w.id)))
+	const served = $derived(servedOn(covered, coversAll, access))
+	const unavailable = $derived(
+		!coversAll && served.length > 0 && served.every((w) => !givesAnything(w, access))
 	)
 	// A workspace set to tools is picked only on its own, through "Connect it only".
 	const pickable = $derived(
@@ -178,7 +180,7 @@
 		isGateway && !toolsOnly && !allWorkspaces && covered.length === 1 && isTools(covered[0])
 	)
 	const leftOut = $derived(
-		isGateway && !toolsOnly && access !== 'selected'
+		isGateway && !toolsOnly && access !== 'selected' && access !== 'read'
 			? workspaceAccess.filter((w) => isTools(w) && !served.includes(w))
 			: []
 	)
@@ -192,8 +194,8 @@
 		return [...byLabel].map(([label, ws]) => {
 			const level = toolsetLevel(ws[0], access)
 			const hint =
-				ws[0].access === 'off'
-					? 'Your role gives no MCP access there.'
+				!givesAnything(ws[0], access)
+					? 'Nothing the client can use there with this access.'
 					: isTools(ws[0])
 						? 'The scripts and flows your role offers, each as its own tool, and nothing else.'
 						: ACCESS_HINTS[level ?? access]
@@ -341,8 +343,8 @@
 
 			// Gateway mode sends the workspaces in the body
 			if (isGateway) {
-				body.workspace_ids = allWorkspaces ? [] : pickedWorkspaces
-				body.all_workspaces = allWorkspaces
+				body.workspace_ids = coversAll ? [] : pickedWorkspaces
+				body.all_workspaces = coversAll
 			}
 
 			const response = await fetch(approveUrl, {
@@ -494,7 +496,13 @@
 					{:else if toolsOnly}
 						<Select
 							items={workspaceAccess.filter(isTools).map((w) => ({ value: w.id, label: w.name }))}
-							bind:value={() => pickedWorkspaces[0], (v) => (pickedWorkspaces = v ? [v] : [])}
+							bind:value={
+								() => pickedWorkspaces[0],
+								(v) => {
+									allWorkspaces = false
+									pickedWorkspaces = v ? [v] : []
+								}
+							}
 							placeholder="Choose a workspace"
 						/>
 						<p class="text-2xs text-secondary">
@@ -726,7 +734,7 @@
 						accessLoadFailed ||
 						!grantsWorkspace ||
 						unavailable ||
-						(isGateway && !allWorkspaces && served.length === 0) ||
+						(isGateway && !coversAll && served.length === 0) ||
 						selectionMissing ||
 						scopes.length === 0}
 					{loading}

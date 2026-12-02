@@ -441,6 +441,7 @@
 				{#if $superadmin}
 					<Toggle
 						bind:checked={() => mcpSuperAdmin, setMcpSuperAdmin}
+						disabled={mcpWorkspaceAccess.loading}
 						options={{
 							right: 'Superadmin rights',
 							rightTooltip:

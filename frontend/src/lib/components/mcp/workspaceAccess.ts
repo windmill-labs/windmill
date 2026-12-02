@@ -14,14 +14,23 @@ const LABELS: Record<WorkspaceAccess, string> = {
 	off: 'Not available'
 }
 
+/** Whether a connection with the `picked` access gets anything in a workspace: tools run, so a
+ *  read-only pick leaves nothing of a role's tools, and a read-only role nothing of a selection. */
+export function givesAnything(workspace: McpWorkspaceAccess, picked: McpAccess): boolean {
+	const { access } = workspace
+	return !(
+		access === 'off' ||
+		(picked === 'read' && access === 'runnables') ||
+		(picked === 'selected' && access === 'read_only')
+	)
+}
+
 /** What a connection with the `picked` access gets in a workspace. */
 export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): string {
 	const { access, runnables } = workspace
-	if (access === 'off') return LABELS.off
-	if (picked === 'read') return access === 'runnables' ? LABELS.off : LABELS.read_only
-	// Without runs, a selection of scripts and flows leaves nothing.
+	if (!givesAnything(workspace, picked)) return LABELS.off
+	if (picked === 'read') return LABELS.read_only
 	if (picked === 'selected') {
-		if (access === 'read_only') return LABELS.off
 		return access === 'runnables'
 			? 'The ones you select among those your role offers'
 			: 'The scripts and flows you select'
@@ -41,10 +50,14 @@ export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): s
 }
 
 /** The covered workspaces a connection serves. One set to scripts and flows as tools is served
- *  only to a connection covering it alone. */
-export function servedOn(covered: McpWorkspaceAccess[], all: boolean): McpWorkspaceAccess[] {
+ *  only to a connection covering it alone; a read-only one lists it as giving nothing. */
+export function servedOn(
+	covered: McpWorkspaceAccess[],
+	all: boolean,
+	picked: McpAccess
+): McpWorkspaceAccess[] {
 	const alone = !all && covered.length === 1
-	return covered.filter((w) => w.access !== 'runnables' || alone)
+	return covered.filter((w) => w.access !== 'runnables' || alone || picked === 'read')
 }
 
 /** The session toolset a connection with the `picked` access gets in a workspace, none where it
@@ -56,7 +69,8 @@ export function toolsetLevel(
 	const { access } = workspace
 	if (access === 'runnables' || access === 'off' || picked === 'selected') return undefined
 	if (picked === 'read' || access === 'read_only') return 'read'
-	if (picked === 'read_run' || access !== 'build_and_run') return 'read_run'
+	// A role that edits a few kinds is served the full toolset, held to those kinds.
+	if (picked === 'read_run' || access === 'read_and_run') return 'read_run'
 	return 'full'
 }
 

@@ -51,14 +51,16 @@ it('names the lower of the picked access and the workspace one', () => {
 it('serves a tools workspace only to a connection covering it alone', () => {
 	const tools = ws('a', 'runnables')
 	const session = ws('b', 'read_only')
-	expect(servedOn([tools], false)).toEqual([tools])
-	expect(servedOn([tools], true)).toEqual([])
-	expect(servedOn([tools, session], false)).toEqual([session])
+	expect(servedOn([tools], false, 'full')).toEqual([tools])
+	expect(servedOn([tools], true, 'full')).toEqual([])
+	expect(servedOn([tools], true, 'read')).toEqual([tools])
+	expect(servedOn([tools, session], false, 'full')).toEqual([session])
 })
 
 it('lists the session tools of the lower of the picked access and the workspace one', () => {
 	expect(toolsetLevel(ws('a', 'build_and_run'), 'full')).toBe('full')
-	expect(toolsetLevel(ws('a', 'run_and_edit'), 'full')).toBe('read_run')
+	expect(toolsetLevel(ws('a', 'run_and_edit'), 'full')).toBe('full')
+	expect(toolsetLevel(ws('a', 'read_and_run'), 'full')).toBe('read_run')
 	expect(toolsetLevel(ws('a', 'read_only'), 'read_run')).toBe('read')
 	expect(toolsetLevel(ws('a', 'build_and_run'), 'read')).toBe('read')
 	expect(toolsetLevel(ws('a', 'runnables'), 'full')).toBeUndefined()
