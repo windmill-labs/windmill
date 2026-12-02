@@ -369,14 +369,9 @@ async fn read_hypertables(
                        AND p.proname = c.partitioning_func
                        AND p.pronargs = 1
                        AND p.proargtypes[0] IN (c.column_type, 'anyelement'::regtype)
-                       -- The overloads TimescaleDB itself accepts for the dimension.
+                       -- TimescaleDB takes only an immutable one. Two immutable overloads
+                       -- cannot share an argument type, so its return type need not be checked.
                        AND p.provolatile = 'i'
-                       AND (CASE WHEN c.num_slices IS NOT NULL
-                                 THEN p.prorettype = 'int4'::regtype
-                                 ELSE p.prorettype IN ('int2'::regtype, 'int4'::regtype,
-                                     'int8'::regtype, 'date'::regtype, 'timestamp'::regtype,
-                                     'timestamptz'::regtype)
-                            END)
                        AND NOT (p.proname = 'get_partition_hash'
                                 AND n.nspname IN ('_timescaledb_internal', '_timescaledb_functions'))
                      ORDER BY p.proargtypes[0] = c.column_type DESC
