@@ -82,9 +82,13 @@ impl PrewarmedIsolate {
                 };
 
                 if let Some(job_env) = job_env {
-                    js_runtime
-                        .execute_script("<job_env>", format!("globalThis.__wmJobEnv = {job_env};"))
-                        .map_err(|_| anyhow::anyhow!("could not set the job's variables"))?;
+                    let set = js_runtime
+                        .execute_script("<job_env>", format!("globalThis.__wmJobEnv = {job_env};"));
+                    if set.is_err() {
+                        let result = Err("could not set the job's variables".to_string());
+                        let _ = result_tx.send(PrewarmedResult { result, logs: String::new() });
+                        return Ok(());
+                    }
                 }
 
                 let positional = args_to_positional(&args_json, &arg_names);
