@@ -753,12 +753,7 @@
 
 			{#if !scopes || scopes.length === 0}
 				<div class="mt-4">
-					<ScopesPicker
-						mode="standard"
-						workspaceId={scopeWorkspaceId}
-						bind:value={pickedScopes}
-						bind:readOnly
-					/>
+					<ScopesPicker workspaceId={scopeWorkspaceId} bind:value={pickedScopes} bind:readOnly />
 				</div>
 			{/if}
 

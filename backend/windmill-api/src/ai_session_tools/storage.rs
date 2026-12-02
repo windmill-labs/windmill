@@ -5,6 +5,8 @@
 use serde_json::{json, Map, Value};
 
 use super::data::with_query;
+use super::images::{Attachment, Unattached};
+use super::runs::read_s3_image;
 use super::workspace::path_enc;
 use super::{array, opt_str_arg, pretty, str_arg, Ctx, ToolResult};
 
@@ -44,9 +46,6 @@ const RESULT_BUDGET: usize = 48 * 1024;
 const NOTE_ROOM: usize = 2048;
 const TABLE_PREVIEW_ROWS: usize = 50;
 const MAX_CELL_CHARS: usize = 1000;
-/// Anthropic refuses an image whose base64 data passes 5 MB, and the server has no image
-/// library to downscale with.
-const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024 / 4 * 3;
 /// What the S3 file browser shows as an image.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -221,27 +220,15 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         }
     }
     if is_image_key(key) {
-        if size > MAX_IMAGE_BYTES {
-            out.insert("image".into(), "not attached: larger than 3.75 MB".into());
-        } else {
-            let bytes = ctx
-                .get_bytes(&with_query(
-                    ctx.ws("job_helpers/load_image_preview"),
-                    &[("file_key", Some(key)), ("storage", storage)],
-                ))
-                .await?;
-            // Model APIs refuse an image whose declared type is not its content's, so
-            // the type comes from the bytes, never from the key's extension.
-            if let Some(mime_type) = sniff_image(&bytes) {
-                ctx.push_image(mime_type, &bytes);
-                out.insert("image".into(), "attached".into());
-            } else {
-                out.insert(
-                    "image".into(),
-                    "not attached: not a png, jpeg, gif or webp image".into(),
-                );
+        // As `get_run` hands a run's images: one past the model's limits goes as a JPEG copy.
+        let note = match read_s3_image(ctx, key, storage).await {
+            Ok(Attachment { image, copy }) => {
+                ctx.images.lock().unwrap().push(image);
+                copy.map_or("attached".to_string(), |copy| format!("attached as {copy}"))
             }
-        }
+            Err(Unattached { why, .. }) => format!("not attached: {why}"),
+        };
+        out.insert("image".into(), note.into());
     } else {
         let mut length = size.min(PREVIEW_BYTES);
         let mut preview = text_preview(ctx, key, storage, size, length).await?;
@@ -315,20 +302,6 @@ fn table_endpoint(key: &str) -> Option<&'static str> {
 fn is_image_key(key: &str) -> bool {
     key.rsplit_once('.')
         .is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
-}
-
-fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
 }
 
 /// Bytes of `value` once pretty-printed `depth` levels deep in the result.
@@ -603,12 +576,5 @@ mod tests {
             shown["rows"][0]["tags"][0].as_str().unwrap().len(),
             MAX_CELL_CHARS
         );
-    }
-
-    #[test]
-    fn image_type_comes_from_the_bytes() {
-        assert_eq!(sniff_image(b"\xff\xd8\xff\xe0rest"), Some("image/jpeg"));
-        assert_eq!(sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
-        assert_eq!(sniff_image(b"<svg"), None);
     }
 }
