@@ -171,9 +171,9 @@ onTakeOverRequest((sessionId) => {
 	// A queued message flushes after a turn that committed, whatever stopped it, so it
 	// goes back to the composer unsent.
 	m.dequeueMessage()
-	// A background job that finished meanwhile would start a turn here as soon as
-	// this one stops, so completions wait until the user comes back to this tab.
-	window.addEventListener('focus', m.holdAutoResume(), { once: true })
+	// A background job finishing here would start a turn as soon as this one stops,
+	// so until the user comes back to this tab its result goes to whichever tab sends next.
+	window.addEventListener('focus', m.handOffAutoResume(), { once: true })
 	m.cancel('taken over by another tab')
 	sendUserToast('This session was taken over in another tab. Its turn here was stopped.')
 })
