@@ -161,7 +161,8 @@ pub async fn resolve_username_to_email<'c>(
 }
 
 /// Whether `g/{name}` names a group in this workspace. Instance groups are granted through the
-/// same `g/{name}` keys, so a name from either table is a group here.
+/// same `g/{name}` keys, so a name from either table is a group here. No authorization of its
+/// own: same contract as [`permissioned_as_exists`].
 pub async fn group_exists<'c>(
     workspace_id: &str,
     name: &str,
@@ -181,8 +182,8 @@ pub async fn group_exists<'c>(
 /// Whether a permissioned_as names something that exists in this workspace.
 ///
 /// An existence probe over the non-RLS pool, no authorization of its own: callers must
-/// already be authorized for `w_id`. Same contract for [`permissioned_as_from_email`] and
-/// [`resolve_username_to_email`].
+/// already be authorized for `w_id`. Same contract for [`permissioned_as_from_email`],
+/// [`resolve_username_to_email`] and [`group_exists`].
 ///
 /// Accepts the three forms `username_to_permissioned_as` can produce: `u/{username}`,
 /// `g/{group}`, and a bare address when the username is itself email-shaped. Anything else
