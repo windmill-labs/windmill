@@ -1523,17 +1523,49 @@ async fn ee_license() -> String {
     }
 }
 
-async fn openapi() -> Response {
+const OPENAPI_YAML: &str = include_str!("../openapi-deref.yaml");
+const OPENAPI_JSON: &str = include_str!("../openapi-deref.json");
+
+// The spec stays public (the API docs page, SDK generation), but release builds stamp the exact
+// version into `info.version`, which a logged-out caller must not read: it gets the edition.
+static OPENAPI_YAML_ANON: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hide_spec_version(OPENAPI_YAML, "\n  version: ", "\n"));
+static OPENAPI_JSON_ANON: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hide_spec_version(OPENAPI_JSON, "\"version\": \"", "\""));
+
+/// Replaces the value after the first `key` with the edition: `info` is the first block carrying
+/// a `version` key in both generated files.
+fn hide_spec_version(spec: &str, key: &str, end: &str) -> String {
+    let Some(start) = spec.find(key).map(|i| i + key.len()) else {
+        return spec.to_string();
+    };
+    let Some(len) = spec[start..].find(end) else {
+        return spec.to_string();
+    };
+    format!("{}{EDITION}{}", &spec[..start], &spec[start + len..])
+}
+
+async fn openapi(authed: Option<ApiAuthed>) -> Response {
+    let spec = if authed.is_some() {
+        OPENAPI_YAML
+    } else {
+        OPENAPI_YAML_ANON.as_str()
+    };
     Response::builder()
         .header("content-type", "application/yaml")
-        .body(Body::from(include_str!("../openapi-deref.yaml")))
+        .body(Body::from(spec))
         .unwrap()
 }
 
-async fn openapi_json() -> Response {
+async fn openapi_json(authed: Option<ApiAuthed>) -> Response {
+    let spec = if authed.is_some() {
+        OPENAPI_JSON
+    } else {
+        OPENAPI_JSON_ANON.as_str()
+    };
     Response::builder()
         .header("content-type", "application/json")
-        .body(Body::from(include_str!("../openapi-deref.json")))
+        .body(Body::from(spec))
         .unwrap()
 }
 
@@ -1635,4 +1667,35 @@ pub async fn cleanup_stale_server_heartbeats(db: &DB) -> anyhow::Result<u64> {
     .execute(db)
     .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod openapi_version_tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_spec_carries_the_edition_only() {
+        for (anon, full, expected) in [
+            (
+                OPENAPI_YAML_ANON.as_str(),
+                OPENAPI_YAML,
+                format!("  version: {EDITION}"),
+            ),
+            (
+                OPENAPI_JSON_ANON.as_str(),
+                OPENAPI_JSON,
+                format!("    \"version\": \"{EDITION}\","),
+            ),
+        ] {
+            let changed: Vec<&str> = anon
+                .lines()
+                .zip(full.lines())
+                .filter(|(a, f)| a != f)
+                .map(|(a, _)| a)
+                .collect();
+            assert_eq!(anon.lines().count(), full.lines().count());
+            assert_eq!(changed.len(), 1, "only info.version may differ");
+            assert_eq!(changed[0], expected);
+        }
+    }
 }
