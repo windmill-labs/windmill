@@ -3,6 +3,12 @@ import { triggerDisplayNamesMap, triggerIconMap } from '$lib/components/triggers
 import { formatMemory } from '$lib/utils'
 import { flowPathToHref } from '$lib/scripts'
 import { agentRunHref } from '$lib/components/flows/conversations/agentEditorChat'
+import {
+	AUDIT_LOGS_PATH,
+	TRIGGER_PAGES,
+	pageItemPageHref,
+	type TriggerKind
+} from '$lib/components/sessions/previewPaths'
 import { Calendar, Bot } from 'lucide-svelte'
 import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 
@@ -40,6 +46,7 @@ export type JobField =
 	| 'duration'
 	| 'priority'
 	| 'concurrency_key'
+	| 'token'
 
 /**
  * Configuration for how a field should be displayed
@@ -128,11 +135,10 @@ export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: st
 	// Check for trigger type from job trigger_kind if available
 	const triggerKind = job.trigger_kind
 	if (triggerKind && triggerKind in triggerIconMap) {
-		// No detail: unlike the schedule branch above, the kind carries no path to add,
-		// and repeating it would render as "Webhook: webhook".
 		return {
 			type: triggerDisplayNamesMap[triggerKind],
-			icon: triggerIconMap[triggerKind]
+			icon: triggerIconMap[triggerKind],
+			detail: job.trigger_path || undefined
 		}
 	}
 
@@ -151,6 +157,18 @@ export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: st
 		}
 	}
 
+	return null
+}
+
+/** The page of the trigger or app that started the job, when it has one. */
+export function getTriggerHref(job: Job): string | null {
+	const path = job.trigger_path
+	const kind = job.trigger_kind
+	if (!path || !kind) return null
+	if (kind === 'app') return `/apps/get/${path}`
+	if (kind in TRIGGER_PAGES) {
+		return pageItemPageHref({ kind: 'trigger', triggerKind: kind as TriggerKind, path })
+	}
 	return null
 }
 
@@ -204,7 +222,20 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 		getValue: (job) => {
 			const triggerInfo = getTriggerInfo(job)
 			return triggerInfo ? triggerInfo.type : null
-		}
+		},
+		getHref: (job) => getTriggerHref(job)
+	},
+
+	token: {
+		field: 'token',
+		label: 'Token',
+		getValue: (job) => {
+			if (!job.token_prefix) return null
+			const label = job.token_label === 'session' ? 'Session' : job.token_label
+			return `${job.token_prefix}****${label ? ` (${label})` : ''}`
+		},
+		getHref: (job) =>
+			job.token_prefix ? `${AUDIT_LOGS_PATH}?token=${encodeURIComponent(job.token_prefix)}` : null
 	},
 
 	parent_job: {
@@ -359,7 +390,8 @@ export const categoryFieldPresence: FieldPresenceConfig = {
 		step_info: false,
 		flow_status: false,
 		priority: false,
-		concurrency_key: false
+		concurrency_key: false,
+		token: false
 	},
 	flow: {
 		created_at: true,
@@ -380,7 +412,8 @@ export const categoryFieldPresence: FieldPresenceConfig = {
 		language: false,
 		step_info: false,
 		priority: false,
-		concurrency_key: false
+		concurrency_key: false,
+		token: false
 	},
 	dependencies: {
 		created_at: true,
@@ -401,7 +434,8 @@ export const categoryFieldPresence: FieldPresenceConfig = {
 		step_info: false,
 		flow_status: false,
 		priority: false,
-		concurrency_key: false
+		concurrency_key: false,
+		token: false
 	},
 	flow_node: {
 		created_at: true,
@@ -422,7 +456,8 @@ export const categoryFieldPresence: FieldPresenceConfig = {
 		flow_status: false,
 		duration: false,
 		priority: false,
-		concurrency_key: false
+		concurrency_key: false,
+		token: false
 	},
 	ai_agent: {
 		created_at: true,
@@ -443,7 +478,8 @@ export const categoryFieldPresence: FieldPresenceConfig = {
 		step_info: false,
 		flow_status: false,
 		priority: false,
-		concurrency_key: false
+		concurrency_key: false,
+		token: false
 	},
 	system: {
 		created_at: true,
@@ -464,7 +500,8 @@ export const categoryFieldPresence: FieldPresenceConfig = {
 		step_info: false,
 		flow_status: false,
 		priority: false,
-		concurrency_key: false
+		concurrency_key: false,
+		token: false
 	},
 	trigger_job: {
 		created_at: true,
@@ -485,7 +522,8 @@ export const categoryFieldPresence: FieldPresenceConfig = {
 		flow_status: false,
 		duration: false,
 		priority: false,
-		concurrency_key: false
+		concurrency_key: false,
+		token: false
 	}
 }
 
@@ -506,6 +544,7 @@ export function getRelevantFields(job: Job): FieldConfig[] {
 		'started_at',
 		'created_by',
 		'permissioned_as',
+		'token',
 		'worker',
 		'run_id',
 		'memory_peak',
@@ -535,6 +574,9 @@ export function getRelevantFields(job: Job): FieldConfig[] {
 			if (fieldName === 'schedule_path') {
 				// Always show schedule_path when it exists, regardless of category configuration
 				return job.schedule_path !== null && job.schedule_path !== undefined
+			}
+			if (fieldName === 'token') {
+				return !!job.token_prefix
 			}
 			if (fieldName === 'trigger_info' && job.trigger_kind) {
 				// A stamped trigger kind is how the run was started, whatever the category — but

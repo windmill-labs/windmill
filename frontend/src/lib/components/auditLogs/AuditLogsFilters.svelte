@@ -56,6 +56,8 @@
 		resource?: string | undefined
 		/** Only the entries about this run. */
 		jobId?: string | undefined
+		/** Only the entries made with this token, by its prefix. */
+		tokenPrefix?: string | undefined
 		actionKind?: ActionKind | 'all'
 		scope?: undefined | 'all_workspaces' | 'instance'
 		loading?: boolean
@@ -73,6 +75,7 @@
 		operation = $bindable(),
 		resource = $bindable() as string | undefined,
 		jobId = $bindable(),
+		tokenPrefix = $bindable(),
 		actionKind = $bindable(undefined),
 		scope = $bindable(undefined),
 		loading = false,
@@ -115,6 +118,7 @@
 		addQueryParam('operation', operation)
 		addQueryParam('resource', resource)
 		addQueryParam('job_id', jobId?.trim())
+		addQueryParam('token', tokenPrefix?.trim())
 		addQueryParam('actionKind', actionKind)
 		if (scope && $workspaceStore == 'admins') {
 			addQueryParam('scope', scope)
@@ -135,6 +139,7 @@
 		operation = urlSearchParams.get('operation') ?? 'all'
 		resource = urlSearchParams.get('resource') ?? undefined
 		jobId = urlSearchParams.get('job_id') ?? undefined
+		tokenPrefix = urlSearchParams.get('token') ?? undefined
 
 		actionKind = (urlSearchParams.get('actionKind') as ActionKind) ?? 'all'
 	}
@@ -272,7 +277,7 @@
 
 	// observe all the variables that should be reflected in the url
 	$effect(() => {
-		;[username, perPage, before, after, operation, resource, jobId, actionKind, scope]
+		;[username, perPage, before, after, operation, resource, jobId, tokenPrefix, actionKind, scope]
 		untrack(() => updateQueryParams())
 	})
 
@@ -391,6 +396,17 @@
 	</div>
 
 	<div class="w-40 min-w-0 shrink">
+		<TextInput
+			size="sm"
+			bind:value={tokenPrefix}
+			inputProps={{
+				placeholder: 'all tokens',
+				title: 'Only the entries made with this token, by its prefix'
+			}}
+		/>
+	</div>
+
+	<div class="w-40 min-w-0 shrink">
 		<Select
 			class="w-full"
 			size="sm"
@@ -432,6 +448,7 @@
 				perPage = 100
 				resource = 'all'
 				jobId = undefined
+				tokenPrefix = undefined
 				scope = undefined
 			}}
 			unifiedSize="sm"

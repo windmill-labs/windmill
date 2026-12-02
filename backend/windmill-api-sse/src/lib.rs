@@ -45,6 +45,15 @@ pub struct JobExtended<T: JobCommon> {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate_wait_time_ms: Option<i64>,
+
+    // The token whose request pushed the run (`job_token`), and its label while the token
+    // still exists. Only the single-job GET fills them, for a caller with read access.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_prefix: Option<String>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
 }
 
 pub trait JobCommon {
@@ -77,6 +86,8 @@ impl<T: JobCommon> JobExtended<T> {
             worker: None,
             self_wait_time_ms,
             aggregate_wait_time_ms,
+            token_prefix: None,
+            token_label: None,
         }
     }
 }
@@ -249,6 +260,27 @@ impl Job {
                 job.self_wait_time_ms = self_wait_time;
                 job.aggregate_wait_time_ms = aggregate_wait_time;
             }
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_token_origin(
+        &mut self,
+        db: &sqlx::Pool<sqlx::Postgres>,
+    ) -> Result<(), sqlx::Error> {
+        let r = sqlx::query!(
+            "SELECT jt.token_prefix, (SELECT label FROM token WHERE token_prefix = jt.token_prefix LIMIT 1) AS label
+             FROM job_token jt WHERE jt.job_id = $1",
+            self.id()
+        )
+        .fetch_optional(db)
+        .await?;
+        let (prefix, label) = r
+            .map(|x| (Some(x.token_prefix), x.label))
+            .unwrap_or_default();
+        match self {
+            Job::QueuedJob(job) => (job.token_prefix, job.token_label) = (prefix, label),
+            Job::CompletedJob(job) => (job.token_prefix, job.token_label) = (prefix, label),
         }
         Ok(())
     }

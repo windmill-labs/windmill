@@ -366,7 +366,11 @@
 	{:else if config.field === 'trigger_info'}
 		{@const triggerInfoText =
 			displayValue + (triggerInfo()?.detail ? `: ${triggerInfo()?.detail}` : '')}
-		<span title={triggerInfoText}>{triggerInfoText}</span>
+		{#if href}
+			<a {href} class="truncate text-primary" title={triggerInfoText}>{triggerInfoText}</a>
+		{:else}
+			<span title={triggerInfoText}>{triggerInfoText}</span>
+		{/if}
 	{:else if href}
 		<a
 			{href}

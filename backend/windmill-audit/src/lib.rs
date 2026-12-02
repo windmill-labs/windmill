@@ -27,6 +27,8 @@ pub struct AuditLog {
     pub parameters: Option<serde_json::Value>,
     pub span: Option<String>,
     #[sqlx(default)]
+    pub token_label: Option<String>,
+    #[sqlx(default)]
     pub client_ip: Option<String>,
     #[sqlx(default)]
     pub user_agent: Option<String>,
@@ -54,4 +56,6 @@ pub struct ListAuditLogQuery {
     pub all_workspaces: Option<bool>,
     // The entries about one run: started, viewed, cancelled, resumed, deleted...
     pub job_id: Option<sqlx::types::Uuid>,
+    // The entries made with one token, by its prefix.
+    pub span: Option<String>,
 }

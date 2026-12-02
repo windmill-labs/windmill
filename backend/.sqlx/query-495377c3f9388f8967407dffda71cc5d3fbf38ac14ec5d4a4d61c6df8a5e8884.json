@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jt.token_prefix, (SELECT label FROM token WHERE token_prefix = jt.token_prefix LIMIT 1) AS label\n             FROM job_token jt WHERE jt.job_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "token_prefix",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "label",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "495377c3f9388f8967407dffda71cc5d3fbf38ac14ec5d4a4d61c6df8a5e8884"
+}

@@ -324,6 +324,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: span
+          in: query
+          description: only the entries made with this token, by its prefix
+          schema:
+            type: string
 
       responses:
         "200":
@@ -33948,6 +33953,14 @@ components:
         trigger_path:
           type: string
           description: Path of the trigger, schedule or app that started the job, if any
+        token_prefix:
+          type: string
+          description: >-
+            Prefix of the token whose request started the job. Only returned by getJob, to a
+            caller with read access to the job
+        token_label:
+          type: string
+          description: Label of that token, while it still exists
         worker:
           type: string
       required:
@@ -34097,6 +34110,14 @@ components:
         trigger_path:
           type: string
           description: Path of the trigger, schedule or app that started the job, if any
+        token_prefix:
+          type: string
+          description: >-
+            Prefix of the token whose request started the job. Only returned by getJob, to a
+            caller with read access to the job
+        token_label:
+          type: string
+          description: Label of that token, while it still exists
         worker:
           type: string
       required:
@@ -35479,6 +35500,9 @@ components:
           type: object
         span:
           type: string
+        token_label:
+          type: string
+          description: Label of the token whose prefix is in span, while that token still exists
         client_ip:
           type: string
           description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
