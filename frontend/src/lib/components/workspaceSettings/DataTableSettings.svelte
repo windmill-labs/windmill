@@ -112,6 +112,7 @@
 	import Alert from '../common/alert/Alert.svelte'
 	import EmptyState from '../common/emptyState/EmptyState.svelte'
 	import Label from '../Label.svelte'
+	import CollapseLink from '../CollapseLink.svelte'
 	import MissingWorkerTagAlert from '../jobs/MissingWorkerTagAlert.svelte'
 	import { isCloudHosted } from '$lib/cloud'
 	import AddDataTableWizard from './AddDataTableWizard.svelte'
@@ -124,6 +125,12 @@
 	}
 
 	let { dataTableSettings = $bindable() }: Props = $props()
+
+	// Starts open on a data table whose saved settings already list tables, so they stay visible.
+	let forkSettingsOpen = $state<Record<string, boolean>>({})
+	function savedSchemaOnlyTables(id: string): string {
+		return dataTableSettings.dataTables.find((d) => d.id === id)?.schemaOnlyTables ?? ''
+	}
 
 	// Result of the last "Test connection", shown in that data table's card: the grant
 	// statements have to stay selectable, which rules out a toast.
@@ -539,15 +546,25 @@
 						{/if}
 					</div>
 					{#if !dataTable.reference}
-						<Label
-							label="Tables forked without rows"
-							tooltip="When a fork copies this data table with its data, these tables are created empty. Separate patterns with commas: a table name, or schema.table, where * matches any characters, like history_* or archive.*. A name without a schema matches in every schema."
+						<CollapseLink
+							text="Fork settings"
+							bind:open={
+								() =>
+									forkSettingsOpen[dataTable.id] ??
+									savedSchemaOnlyTables(dataTable.id).trim() !== '',
+								(open) => (forkSettingsOpen[dataTable.id] = open)
+							}
 						>
-							<TextInput
-								bind:value={dataTable.schemaOnlyTables}
-								inputProps={{ placeholder: 'history_*, archive.*' }}
-							/>
-						</Label>
+							<Label
+								label="Tables forked without rows"
+								tooltip="When a fork copies this data table with its data, these tables are created empty. Separate patterns with commas: a table name, or schema.table, where * matches any characters, like history_* or archive.*. A name without a schema matches in every schema."
+							>
+								<TextInput
+									bind:value={dataTable.schemaOnlyTables}
+									inputProps={{ placeholder: 'history_*, archive.*' }}
+								/>
+							</Label>
+						</CollapseLink>
 					{/if}
 					{#if connectionCheck?.name === dataTable.name && !connectionCheck.loading}
 						<DataTableConnectionReport
