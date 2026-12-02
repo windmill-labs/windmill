@@ -1029,6 +1029,8 @@ struct ToolsetQuery {
 struct ToolsetEntry {
     name: String,
     description: String,
+    /// The JSON Schema of its arguments.
+    parameters: serde_json::Value,
 }
 
 /// The tools `/api/mcp` offers an `mcp:all` token at each access level, for the token
@@ -1047,6 +1049,7 @@ async fn list_toolset_handler(
             .map(|tool| ToolsetEntry {
                 name: tool.name.to_string(),
                 description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
+                parameters: serde_json::Value::Object((*tool.input_schema).clone()),
             })
             .collect(),
     ))

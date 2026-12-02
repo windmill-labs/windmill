@@ -1,6 +1,11 @@
 import { SvelteMap } from 'svelte/reactivity'
 
-export type ToolsetEntry = { name: string; description: string }
+export type ToolsetEntry = {
+	name: string
+	description: string
+	/** The JSON Schema of its arguments. */
+	parameters?: Record<string, any>
+}
 export type ToolsetLevel = 'read' | 'read_run' | 'full'
 
 const toolsets = new SvelteMap<ToolsetLevel, ToolsetEntry[]>()

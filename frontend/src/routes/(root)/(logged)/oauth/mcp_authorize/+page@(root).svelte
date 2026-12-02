@@ -20,8 +20,7 @@
 		mcpAccessOf,
 		type McpAccess
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
-	import McpToolList from '$lib/components/mcp/McpToolList.svelte'
-	import { toolset } from '$lib/components/mcp/toolsets.svelte'
+	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
 	import {
 		accessLabel,
 		defaultConnection,
@@ -598,10 +597,9 @@
 					<Button
 						variant="subtle"
 						unifiedSize="xs"
-						aria-expanded={toolsOpen}
-						onClick={() => (toolsOpen = !toolsOpen)}
+						onClick={() => (toolsOpen = true)}
 					>
-						{toolsOpen ? 'Hide tools' : 'Show tools'}
+						Show tools
 					</Button>
 				{/if}
 			{/snippet}
@@ -655,9 +653,6 @@
 							Scripts and flows as tools. Choose the workspace and its scripts and flows.
 						</p>
 					{/if}
-					{#if toolsOpen && connectionTools}
-						<McpToolList tools={toolset(connectionTools)} />
-					{/if}
 				</div>
 			{/if}
 
@@ -706,6 +701,10 @@
 				</div>
 			{/if}
 
+			{#if connectionTools}
+				<McpToolsModal bind:open={toolsOpen} level={connectionTools} />
+			{/if}
+
 			<Modal
 				title="Edit access"
 				enterConfirms={false}
@@ -714,6 +713,7 @@
 				<McpAccessPicker
 					workspaceId={scopeWorkspaceId ?? ''}
 					initialScopes={scopes}
+					asSelect
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>
