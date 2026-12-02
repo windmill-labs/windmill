@@ -180,12 +180,7 @@
 		</p>
 		<!-- A selection names paths of one workspace, so switching workspace starts it over. -->
 		{#key workspaceId}
-			<McpScopeSelector
-				{workspaceId}
-				bind:scope={selection}
-				initialScope={initialSelection}
-				runnablesOnly
-			/>
+			<McpScopeSelector {workspaceId} bind:scope={selection} initialScope={initialSelection} />
 		{/key}
 	{/if}
 </div>

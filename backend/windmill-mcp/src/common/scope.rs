@@ -34,6 +34,21 @@ pub struct McpScopeConfig {
 }
 
 impl McpScopeConfig {
+    /// How the token came to have endpoint tools, as a closed set of telemetry keys.
+    pub fn endpoint_shape(&self) -> &'static str {
+        if self.all {
+            "all"
+        } else if self.favorites {
+            "favorites"
+        } else if self.endpoints.is_empty() {
+            "runnables_only"
+        } else if self.endpoints.iter().any(|e| e == "*") {
+            "selection_all_endpoints"
+        } else {
+            "selection_picked_endpoints"
+        }
+    }
+
     pub fn allows_workspace(&self, workspace_id: &str) -> bool {
         self.workspaces
             .as_ref()
@@ -413,6 +428,31 @@ mod tests {
 
     fn cfg(scopes: &[&str]) -> McpScopeConfig {
         parse_mcp_scopes(&scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn test_endpoint_shape() {
+        assert_eq!(cfg(&["mcp:all"]).endpoint_shape(), "all");
+        assert_eq!(
+            cfg(&["mcp:favorites", "mcp:hub:slack"]).endpoint_shape(),
+            "favorites"
+        );
+        assert_eq!(
+            cfg(&["mcp:scripts:f/a/*", "mcp:endpoints:*"]).endpoint_shape(),
+            "selection_all_endpoints"
+        );
+        assert_eq!(
+            cfg(&["mcp:all:f/a/*"]).endpoint_shape(),
+            "selection_all_endpoints"
+        );
+        assert_eq!(
+            cfg(&["mcp:scripts:f/a/*", "mcp:endpoints:listJobs,getJob"]).endpoint_shape(),
+            "selection_picked_endpoints"
+        );
+        assert_eq!(
+            cfg(&["mcp:scripts:f/a/*"]).endpoint_shape(),
+            "runnables_only"
+        );
     }
 
     #[test]
