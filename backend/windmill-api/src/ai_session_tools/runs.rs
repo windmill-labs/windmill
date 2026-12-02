@@ -2493,8 +2493,7 @@ async fn big_file_result(
     }
     let root = root?;
     let prefix = root["result_prefix"].as_str()?;
-    // `load_file` reads a result up to this size.
-    let readable = root["result_length"].as_u64()? <= MAX_SOURCE_CHARS as u64;
+    let readable = root["result_length"].as_u64()? <= MAX_FILE_RESULT_CHARS as u64;
     if !readable
         || !["{\"pdf\": ", "{\"file\": "]
             .iter()
@@ -2674,6 +2673,10 @@ async fn card_files(ctx: &Ctx<'_>, files: &[ResultFile<'_>]) -> Vec<Value> {
     tiles
 }
 
+/// The longest result `load_file` reads: a file's base64 within the 30 MB limit, and the
+/// JSON around it. The card offers to download a result past the job read's cut up to it.
+const MAX_FILE_RESULT_CHARS: usize = MAX_SOURCE_CHARS + 1024;
+
 /// One file of a finished run's result, for the card's Download button: `index` picks one of
 /// a list. A file in object storage is read as the caller through the route the run page
 /// downloads it with, so the same storage permission rules apply. The whole result is read,
@@ -2684,7 +2687,7 @@ pub(super) async fn load_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
     let _slot = read_slot().await.map_err(|busy| busy.why)?;
     let route = ctx.ws(&format!("jobs/completed/get_result/{}", enc(id)));
-    let result: Value = match ctx.get_bytes(&route, MAX_SOURCE_CHARS + 1024).await? {
+    let result: Value = match ctx.get_bytes(&route, MAX_FILE_RESULT_CHARS).await? {
         Some(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| format!("Run {id}'s result cannot be read."))?,
         None => return Err(format!("Run {id}'s result is {}.", too_large().why)),
