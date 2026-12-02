@@ -42,9 +42,7 @@ const PREVIEW_BYTES: u64 = 32 * 1024;
 const RESULT_BUDGET: usize = 48 * 1024;
 /// Kept free for the note a preview adds once it is cut.
 const NOTE_ROOM: usize = 2048;
-const PARQUET_PREVIEW_ROWS: usize = 50;
-/// The CSV preview endpoint parses at most this many rows, whatever length it is asked.
-const CSV_PREVIEW_ROWS: usize = 20;
+const TABLE_PREVIEW_ROWS: usize = 50;
 const MAX_CELL_CHARS: usize = 1000;
 /// Anthropic refuses an image whose base64 data passes 5 MB, and the server has no image
 /// library to downscale with.
@@ -189,26 +187,40 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         out.insert("link".into(), link.into());
     }
 
-    if key.to_lowercase().ends_with(".parquet") {
+    // A table file reads as the result card and the S3 file browser show it: rows parsed by
+    // the server, with typed columns.
+    if let Some(endpoint) = table_endpoint(key) {
         let preview = ctx
             .get(&with_query(
-                ctx.ws(&format!(
-                    "job_helpers/load_parquet_preview/{}",
-                    path_enc(key)
-                )),
+                ctx.ws(&format!("job_helpers/{endpoint}/{}", path_enc(key))),
                 &[
-                    ("limit", Some(&PARQUET_PREVIEW_ROWS.to_string())),
+                    ("limit", Some(&TABLE_PREVIEW_ROWS.to_string())),
                     ("storage", storage),
                 ],
             ))
-            .await?;
-        fit_parquet(
-            &mut out,
-            array(preview.get("columns")),
-            array(preview.get("column_types")),
-            array(preview.get("rows")),
-        );
-    } else if is_image_key(key) {
+            .await;
+        match preview {
+            Ok(preview) => {
+                if let Some(separator) = preview.get("csv_separator").filter(|s| s.is_string()) {
+                    out.insert("csv_separator".into(), separator.clone());
+                }
+                fit_table(
+                    &mut out,
+                    array(preview.get("columns")),
+                    array(preview.get("column_types")),
+                    array(preview.get("rows")),
+                );
+                return Ok(pretty(&Value::Object(out)));
+            }
+            // A CSV the table reader refuses, with ragged rows or a stray quote, still has
+            // text to show.
+            Err(e) if endpoint == "load_csv_preview" => {
+                out.insert("table".into(), format!("not read as a table: {e}").into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if is_image_key(key) {
         if size > MAX_IMAGE_BYTES {
             out.insert("image".into(), "not attached: larger than 3.75 MB".into());
         } else {
@@ -247,9 +259,7 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         match preview["content"].as_str() {
             Some(content) => {
                 out.insert("content_type".into(), preview["content_type"].clone());
-                let csv_cut =
-                    preview["content_type"] == "Csv" && content.lines().count() > CSV_PREVIEW_ROWS;
-                fit_text(&mut out, content, length < size, csv_cut);
+                fit_text(&mut out, content, length < size);
             }
             None => {
                 // The endpoint's "Preview is not available" reads to a model as if the user
@@ -289,6 +299,17 @@ async fn text_preview(
         ],
     ))
     .await
+}
+
+/// The endpoint that reads a table file, by its extension. Both run DataFusion, which
+/// filters, sorts and pages on the server; the CSV one sniffs the delimiter and reads
+/// newline-delimited JSON by extension.
+fn table_endpoint(key: &str) -> Option<&'static str> {
+    match key.rsplit_once('.')?.1.to_lowercase().as_str() {
+        "parquet" => Some("load_parquet_preview"),
+        "csv" | "tsv" | "jsonl" | "ndjson" => Some("load_csv_preview"),
+        _ => None,
+    }
 }
 
 fn is_image_key(key: &str) -> bool {
@@ -338,25 +359,18 @@ fn room(out: &Map<String, Value>) -> usize {
     RESULT_BUDGET.saturating_sub(pretty_len(&Value::Object(out.clone()), 0) + NOTE_ROOM)
 }
 
-fn fit_text(out: &mut Map<String, Value>, content: &str, file_cut: bool, csv_cut: bool) {
+fn fit_text(out: &mut Map<String, Value>, content: &str, file_cut: bool) {
     let shown = cut_escaped(content, room(out));
-    let mut notes = vec![];
-    if csv_cut {
-        notes.push(format!("The first {CSV_PREVIEW_ROWS} rows only."));
-    }
-    if file_cut || shown.len() < content.len() {
-        notes.push("Only the start of the file.".to_string());
-    }
     out.insert("preview".into(), shown.into());
-    if !notes.is_empty() {
-        out.insert("note".into(), notes.join(" ").into());
+    if file_cut || shown.len() < content.len() {
+        out.insert("note".into(), "Only the start of the file.".into());
     }
 }
 
-/// The schema and rows of a Parquet preview that fit the result. The schema takes at most
+/// The schema and rows of a table preview that fit the result. The schema takes at most
 /// half the room, long strings are cut at any depth, and a first row too wide on its own
 /// keeps its leading columns.
-fn fit_parquet(
+fn fit_table(
     out: &mut Map<String, Value>,
     columns: &[Value],
     column_types: &[Value],
@@ -430,7 +444,7 @@ fn fit_rows(
         }
         break;
     }
-    if rows.len() < returned.len() || returned.len() == PARQUET_PREVIEW_ROWS {
+    if rows.len() < returned.len() || returned.len() == TABLE_PREVIEW_ROWS {
         notes.push(match rows.len() {
             1 => "The first row only.".to_string(),
             n => format!("The first {n} rows only."),
@@ -546,12 +560,7 @@ mod tests {
         };
 
         let mut out = file();
-        fit_text(
-            &mut out,
-            &"\u{1}".repeat(PREVIEW_BYTES as usize),
-            false,
-            false,
-        );
+        fit_text(&mut out, &"\u{1}".repeat(PREVIEW_BYTES as usize), false);
         let shown = fits(out);
         assert_eq!(shown["note"], "Only the start of the file.");
 
@@ -561,7 +570,7 @@ mod tests {
         let names: Vec<Value> = wide.keys().map(|k| json!(k)).collect();
         let types = vec![json!("Utf8"); 100];
         let mut out = file();
-        fit_parquet(
+        fit_table(
             &mut out,
             &names,
             &types,
@@ -579,7 +588,7 @@ mod tests {
             .map(|n| (n.as_str().unwrap().to_string(), json!("v")))
             .collect();
         let mut out = file();
-        fit_parquet(&mut out, &names, &types, &[Value::Object(row)]);
+        fit_table(&mut out, &names, &types, &[Value::Object(row)]);
         let shown = fits(out);
         assert!(shown["note"]
             .as_str()
@@ -588,7 +597,7 @@ mod tests {
 
         let nested = json!({ "id": 1, "tags": ["y".repeat(1_000_000)] });
         let mut out = file();
-        fit_parquet(&mut out, &[json!("id"), json!("tags")], &[], &[nested]);
+        fit_table(&mut out, &[json!("id"), json!("tags")], &[], &[nested]);
         let shown = fits(out);
         assert_eq!(
             shown["rows"][0]["tags"][0].as_str().unwrap().len(),

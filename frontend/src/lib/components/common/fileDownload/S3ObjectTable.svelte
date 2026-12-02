@@ -16,9 +16,11 @@
 		workspaceId?: string | undefined
 		/** Set in a deployed app: the file is read through the app-scoped `apps_u/*` routes. */
 		appPath?: string | undefined
+		/** Take the parent's height, as in a side panel, rather than one sized to the rows. */
+		fill?: boolean
 	}
 
-	let { s3object, workspaceId = undefined, appPath = undefined }: Props = $props()
+	let { s3object, workspaceId = undefined, appPath = undefined, fill = false }: Props = $props()
 
 	const operatingWorkspace = useOperatingWorkspace()
 	// DBTable loads no rows without an operating workspace, and a public app sets none.
@@ -111,7 +113,7 @@
 	})
 </script>
 
-<div class="flex flex-col gap-1 mt-2">
+<div class="flex flex-col gap-1 {fill ? 'h-full min-h-0' : 'mt-2'}">
 	{#if isCsv || (isParquet && !s3object.disable_download)}
 		<div class="flex items-center justify-end gap-4 text-xs text-secondary">
 			{#if isCsv}
@@ -152,8 +154,8 @@
 	{/if}
 
 	<div
-		class="overflow-hidden border rounded-md"
-		style="height: {height}px"
+		class="overflow-hidden border rounded-md {fill ? 'flex-1 min-h-0' : ''}"
+		style={fill ? undefined : `height: ${height}px`}
 		bind:clientWidth={width}
 		data-interactive
 	>
