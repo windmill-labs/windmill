@@ -78,6 +78,21 @@ export function toolsetLevel(
 	return 'full'
 }
 
+/** The tools a connection lists. One covering several workspaces lists the picked level's, and
+ *  a role refuses per call what it does not allow; one bound to a workspace lists what its role's
+ *  MCP limit, or a role that cannot run, leaves. `bound` is that workspace. */
+export function connectionToolset(
+	picked: McpAccess,
+	bound: McpWorkspaceAccess | undefined
+): ToolsetLevel | undefined {
+	if (picked === 'selected') return undefined
+	if (!bound) return picked
+	if (!givesAnything(bound, picked) || bound.access === 'runnables') return undefined
+	if (bound.access === 'read_only') return 'read'
+	if (bound.limited && bound.access === 'read_and_run' && picked === 'full') return 'read_run'
+	return picked
+}
+
 /** The MCP URL connecting to this workspace alone. */
 export function workspaceMcpUrl(id: string): string {
 	return `${apiBaseUrl('mcp')}/api/mcp/w/${id}/mcp`

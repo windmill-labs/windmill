@@ -25,6 +25,7 @@
 	import {
 		accessLabel,
 		defaultConnection,
+		connectionToolset,
 		givesAnything,
 		restriction,
 		servedOn,
@@ -171,6 +172,7 @@
 	const coveredIds = $derived(isGateway ? pickedWorkspaces : [workspaceId])
 	const covered = $derived(workspaceAccess.filter((w) => coversAll || coveredIds.includes(w.id)))
 	const served = $derived(servedOn(covered, coversAll, access))
+	const bound = $derived(!coversAll && covered.length === 1 ? covered[0] : undefined)
 	const unavailable = $derived(
 		!coversAll && served.length > 0 && served.every((w) => !givesAnything(w, access))
 	)
@@ -206,7 +208,8 @@
 				key,
 				label,
 				ws,
-				level,
+				// One list per connection: the picked level's, or what a bound workspace leaves.
+				tools: givesAnything(ws[0], access) ? connectionToolset(access, bound) : undefined,
 				restricted: restriction(ws[0], access),
 				hint: ws.every((w) => w.limited) ? `${hint} Set by your role.` : hint
 			}
@@ -624,8 +627,8 @@
 						{/if}
 						<Tooltip small>{group.hint}</Tooltip>
 						{#if !named}{@render pen()}{/if}
-						{#if group.level}
-							{@const tools = open ? toolset(group.level) : undefined}
+						{#if group.tools}
+							{@const tools = open ? toolset(group.tools) : undefined}
 							<Button
 								variant="subtle"
 								unifiedSize="xs"
