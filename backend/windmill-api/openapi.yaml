@@ -30,6 +30,10 @@ paths:
   /version:
     get:
       summary: get backend version
+      description: |
+        The edition and version (e.g. `EE v1.893.0`) for an authenticated caller. Without
+        credentials it answers 200 with the edition alone (`EE` or `CE`), so it stays usable as a
+        liveness probe.
       operationId: backendVersion
       tags:
         - settings
