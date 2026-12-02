@@ -1769,6 +1769,11 @@ paths:
                     description: the part of the copy a running fork is in
                   error:
                     type: string
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+                    description: what a completed fork goes without, such as objects its data table copies could not carry
                 required:
                   - status
 

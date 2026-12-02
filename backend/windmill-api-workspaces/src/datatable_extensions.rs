@@ -53,6 +53,9 @@ pub(crate) struct ExtensionPlan {
     hypertables: Vec<Hypertable>,
     /// Every chunk of every hypertable, `"schema"."table"` as pg_dump patterns read them.
     chunks: Vec<String>,
+    /// Continuous aggregates and the views built on them, quoted as `chunks`: the copy goes
+    /// without them.
+    left_out_views: Vec<String>,
     /// With TimescaleDB, the session the hypertables and chunks were read in, and the snapshot it
     /// exported for the dump.
     snapshot: Option<(SnapshotSession, String)>,
@@ -256,26 +259,39 @@ async fn read_hypertables(
     dbname: &str,
     plan: &mut ExtensionPlan,
 ) -> Result<()> {
-    // A continuous aggregate's view reads a materialization hypertable among the relations the
-    // dump leaves out, so its definition would fail to replay.
-    let aggregates: Vec<String> = client
+    // A continuous aggregate's view reads a materialization hypertable in `_timescaledb_internal`,
+    // which the dump leaves out, so its definition would fail to replay. It is left out with every
+    // view built on it, and the copy has none of them.
+    plan.left_out_views = client
         .query(
-            "SELECT format('%I.%I', view_schema, view_name)
-             FROM timescaledb_information.continuous_aggregates ORDER BY 1",
-            &[],
+            "WITH RECURSIVE dependent(oid) AS (
+                 SELECT format('%I.%I', view_schema, view_name)::regclass::oid
+                 FROM timescaledb_information.continuous_aggregates
+                 UNION
+                 SELECT r.ev_class FROM dependent
+                 JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = dependent.oid
+                 JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+                 WHERE r.ev_class <> dependent.oid
+             )
+             SELECT n.nspname::text, c.relname::text
+             FROM dependent
+             JOIN pg_class c ON c.oid = dependent.oid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname <> $1
+             ORDER BY 1, 2",
+            &[&TIMESCALEDB_INTERNAL],
         )
         .await
         .map_err(source_err(dbname))?
         .iter()
-        .map(|row| row.get(0))
+        .map(|row| {
+            format!(
+                "{}.{}",
+                quote_ident(row.get::<_, &str>(0)),
+                quote_ident(row.get::<_, &str>(1))
+            )
+        })
         .collect();
-    if !aggregates.is_empty() {
-        return Err(Error::BadRequest(format!(
-            "Database '{dbname}' has TimescaleDB continuous aggregates ({}), which a copy cannot \
-             carry yet",
-            aggregates.join(", ")
-        )));
-    }
 
     // A chunk inherits from its hypertable, internal compressed ones included, in every
     // TimescaleDB version, while its catalog's columns differ between them.
@@ -303,11 +319,16 @@ async fn read_hypertables(
         })
         .collect();
 
+    // `dimensions` lists the materialization hypertables of continuous aggregates too, which
+    // `hypertables` does not.
     let rows = client
         .query(
             "SELECT d.hypertable_schema::text, d.hypertable_name::text, d.column_name::text,
                     d.time_interval::text, d.integer_interval::bigint, d.num_partitions::smallint
              FROM timescaledb_information.dimensions d
+             JOIN timescaledb_information.hypertables h
+               ON h.hypertable_schema = d.hypertable_schema
+              AND h.hypertable_name = d.hypertable_name
              ORDER BY d.hypertable_schema, d.hypertable_name, d.dimension_number",
             &[],
         )
@@ -474,9 +495,21 @@ impl ExtensionPlan {
         lines.extend(
             self.chunks
                 .iter()
-                .map(|chunk| format!("exclude table {chunk}")),
+                .chain(&self.left_out_views)
+                .map(|relation| format!("exclude table {relation}")),
         );
         lines
+    }
+
+    /// What the copy goes without, for whoever asked for it to be told.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        if self.left_out_views.is_empty() {
+            return vec![];
+        }
+        vec![format!(
+            "Not copied: TimescaleDB continuous aggregates and the views built on them ({})",
+            self.left_out_views.join(", ")
+        )]
     }
 
     /// Dump `source`, the database this plan was read from, in the snapshot it was read in when it

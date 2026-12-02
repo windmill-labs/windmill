@@ -52,6 +52,8 @@ pub(crate) struct MadeCopy {
     pub(crate) replayed: bool,
     /// For a resource-backed copy, the resource and variables its connection was resolved from.
     pub(crate) connection: Option<ConnectionSnapshot>,
+    /// What the copy goes without, for the user who forked.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// What a resource-backed data table's connection is resolved from: its resource, and every
@@ -529,6 +531,11 @@ async fn make_copy(
             source_database,
             replayed,
             connection,
+            warnings: extensions
+                .warnings()
+                .into_iter()
+                .map(|w| format!("Data table '{}': {w}", request.name))
+                .collect(),
         }),
         Err(e) => {
             if let Err(drop_err) = drop_copy(db, &source_database, request.dbname).await {

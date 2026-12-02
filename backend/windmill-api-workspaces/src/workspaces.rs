@@ -4488,10 +4488,11 @@ async fn import_pg_database(
         tx.commit().await?;
     }
 
-    Ok(format!(
-        "Imported from '{}' into '{}'",
-        req.source, target_pg.dbname
-    ))
+    let mut message = format!("Imported from '{}' into '{}'", req.source, target_pg.dbname);
+    for warning in extensions.warnings() {
+        message.push_str(&format!("\n{warning}"));
+    }
+    Ok(message)
 }
 
 #[derive(Deserialize)]
@@ -10434,7 +10435,7 @@ async fn create_workspace_fork(
              created_by = EXCLUDED.created_by,
              creation_id = EXCLUDED.creation_id,
              started_at = now(), heartbeat_at = now(), step = NULL, finished_at = NULL,
-             error = NULL
+             error = NULL, warnings = NULL
          WHERE workspace_fork_creation.finished_at IS NOT NULL
             OR workspace_fork_creation.heartbeat_at < now() - $4 * interval '1 second'
          RETURNING creation_id",
@@ -10563,6 +10564,9 @@ struct ForkCreationStatus {
     step: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// What a completed fork goes without.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 async fn get_fork_creation_status(
@@ -10571,7 +10575,7 @@ async fn get_fork_creation_status(
     Path((parent_workspace_id, creation_id)): Path<(String, Uuid)>,
 ) -> JsonResult<ForkCreationStatus> {
     let row = sqlx::query(
-        "SELECT c.created_by, c.finished_at IS NOT NULL AS finished, c.error, c.step,
+        "SELECT c.created_by, c.finished_at IS NOT NULL AS finished, c.error, c.step, c.warnings,
                 c.heartbeat_at < now() - $3 * interval '1 second' AS stale
          FROM workspace_fork_creation c
          WHERE c.creation_id = $1 AND c.parent_workspace_id = $2",
@@ -10590,8 +10594,20 @@ async fn get_fork_creation_status(
     let error: Option<String> = row.get("error");
     let status = if row.get::<bool, _>("finished") {
         match error {
-            Some(error) => ForkCreationStatus { status: "failed", step: None, error: Some(error) },
-            None => ForkCreationStatus { status: "completed", step: None, error: None },
+            Some(error) => ForkCreationStatus {
+                status: "failed",
+                step: None,
+                error: Some(error),
+                warnings: vec![],
+            },
+            None => ForkCreationStatus {
+                status: "completed",
+                step: None,
+                error: None,
+                warnings: row
+                    .get::<Option<Vec<String>>, _>("warnings")
+                    .unwrap_or_default(),
+            },
         }
     } else if row.get::<bool, _>("stale") {
         ForkCreationStatus {
@@ -10602,9 +10618,15 @@ async fn get_fork_creation_status(
                  and whether the fork exists before retrying"
                     .to_string(),
             ),
+            warnings: vec![],
         }
     } else {
-        ForkCreationStatus { status: "running", step: row.get("step"), error: None }
+        ForkCreationStatus {
+            status: "running",
+            step: row.get("step"),
+            error: None,
+            warnings: vec![],
+        }
     };
     Ok(Json(status))
 }
@@ -11288,13 +11310,15 @@ async fn write_workspace_fork(
         (!copied.is_empty()).then(|| [("copied_datatables", copied.as_str())].into()),
     )
     .await?;
+    let warnings: Vec<String> = copies.iter().flat_map(|c| c.warnings.clone()).collect();
     // Committed with the fork, so its attempt reads complete exactly when the fork exists.
     if let Some(creation_id) = progress.creation_id {
         sqlx::query(
-            "UPDATE workspace_fork_creation SET finished_at = now(), error = NULL
+            "UPDATE workspace_fork_creation SET finished_at = now(), error = NULL, warnings = $2
              WHERE creation_id = $1",
         )
         .bind(creation_id)
+        .bind((!warnings.is_empty()).then_some(&warnings))
         .execute(&mut *tx)
         .await?;
     }
@@ -11315,7 +11339,11 @@ async fn write_workspace_fork(
     }
 
     // Clients that ask for a background fork recognise a server without it by this answer.
-    Ok(format!("Created forked workspace {}", &forked_id))
+    let mut message = format!("Created forked workspace {}", &forked_id);
+    for warning in &warnings {
+        message.push_str(&format!("\n{warning}"));
+    }
+    Ok(message)
 }
 
 #[derive(Deserialize)]
@@ -11984,7 +12012,7 @@ async fn archive_workspace(
         .fetch_optional(&db)
         .await?
         .unwrap_or(false)
-        && !authed.admin_withheld;
+            && !authed.admin_withheld;
         if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
             return Err(Error::PermissionDenied(format!(
                 "Archiving dev workspace '{w_id}' requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
