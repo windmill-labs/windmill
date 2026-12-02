@@ -172,6 +172,9 @@ export function getSessionChatStatus(runtime: SessionRuntime): SessionChatStatus
 onTakeOverRequest((sessionId) => {
 	const m = runtimes.get(sessionId)?.manager
 	if (!m?.loading) return
+	// A background job that finished meanwhile would start a turn here as soon as
+	// this one stops, so completions wait until the user comes back to this tab.
+	window.addEventListener('focus', m.holdAutoResume(), { once: true })
 	m.cancel('taken over by another tab')
 	sendUserToast('This session was taken over in another tab. Its turn here was stopped.')
 })
