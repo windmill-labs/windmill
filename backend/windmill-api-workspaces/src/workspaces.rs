@@ -4393,9 +4393,12 @@ async fn import_pg_database(
         return Ok("No action needed for KeepOriginal behavior".to_string());
     }
 
+    let mut schema_only_tables = vec![];
     if let Some(reference) = req.source.strip_prefix("datatable://") {
         let (name, _) = parse_datatable_ref_for(&db, &w_id, reference).await?;
-        ensure_copied_without_roles(&ensure_datatable_is_clonable(&db, &w_id, &name).await?)?;
+        let governing = ensure_datatable_is_clonable(&db, &w_id, &name).await?;
+        ensure_copied_without_roles(&governing)?;
+        schema_only_tables = governing.datatable.schema_only_tables;
     }
 
     if req.fork_behavior == DataTableForkBehavior::SchemaAndData {
@@ -4467,8 +4470,13 @@ async fn import_pg_database(
     } else {
         None
     };
-    let mut extensions =
-        crate::datatable_extensions::read_extension_plan(&db, &source_pg, schema_only).await?;
+    let mut extensions = crate::datatable_extensions::read_extension_plan(
+        &db,
+        &source_pg,
+        schema_only,
+        &schema_only_tables,
+    )
+    .await?;
     let dump = extensions.dump(&source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
@@ -9779,6 +9787,7 @@ async fn point_kept_datatables_at_parent(
             forked_from: None,
             migrations_enabled: dt.migrations_enabled,
             permissions: None,
+            schema_only_tables: vec![],
         })
         .map_err(|e| Error::internal_err(format!("serializing data table '{name}': {e}")))?;
         changed = true;
@@ -10043,6 +10052,25 @@ async fn apply_forked_datatable(
     .bind(&fdt.name)
     .bind(governed_by)
     .bind(forked_from)
+    .execute(&mut **tx)
+    .await?;
+
+    // The rule the copy was made with: a pointer handed down by the settings clone carries none,
+    // and the source's may have been saved since the copy was made.
+    sqlx::query(
+        r#"UPDATE workspace_settings
+           SET datatable = CASE WHEN $3::jsonb IS NULL
+               THEN datatable #- ARRAY['datatables', $2, 'schema_only_tables']
+               ELSE jsonb_set(datatable, ARRAY['datatables', $2, 'schema_only_tables'], $3::jsonb)
+           END
+           WHERE workspace_id = $1"#,
+    )
+    .bind(forked_w_id)
+    .bind(&fdt.name)
+    .bind(
+        (!copy.schema_only_tables.is_empty())
+            .then(|| serde_json::json!(copy.schema_only_tables)),
+    )
     .execute(&mut **tx)
     .await?;
 

@@ -56,6 +56,10 @@ pub(crate) struct ExtensionPlan {
     /// Continuous aggregates and the views built on them, quoted as `chunks`: the copy goes
     /// without them.
     left_out_views: Vec<String>,
+    /// The tables a copy with data copies without rows, as `(schema, name)`.
+    schema_only_tables: BTreeSet<(String, String)>,
+    /// The data table's `schema_only_tables` patterns that match no table.
+    unmatched_patterns: Vec<String>,
     /// With TimescaleDB, the session the hypertables and chunks were read in, and the snapshot it
     /// exported for the dump.
     snapshot: Option<(SnapshotSession, String)>,
@@ -108,11 +112,15 @@ pub(crate) async fn read_extension_plan(
     db: &DB,
     source: &PgDatabase,
     schema_only: bool,
+    schema_only_tables: &[String],
 ) -> Result<ExtensionPlan> {
     let (client, connection) = source.connect(Some(db)).await?;
     let join_handle = tokio::spawn(async move { connection.await });
     let read = async {
-        let plan = read_plan(&client, &source.dbname, schema_only).await?;
+        let mut plan = read_plan(&client, &source.dbname, schema_only).await?;
+        if !schema_only {
+            read_schema_only_tables(&client, &source.dbname, schema_only_tables, &mut plan).await?;
+        }
         let hypertables: Vec<String> = if plan.uses_timescaledb() {
             client
                 .query(
@@ -255,6 +263,94 @@ async fn refuse_extension_rows(client: &tokio_postgres::Client, dbname: &str) ->
             "Database '{dbname}' has rows of its own in tables of its extensions ({}), which a \
              copy with data cannot carry: copy its schema only",
             holding.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve the `schema_only_tables` patterns of the data table being copied to the tables they
+/// match, so each table's rows and each hypertable's are left out by the same decision.
+async fn read_schema_only_tables(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+    patterns: &[String],
+    plan: &mut ExtensionPlan,
+) -> Result<()> {
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let (schemas, names): (Vec<String>, Vec<String>) = patterns
+        .iter()
+        .map(|p| windmill_common::workspaces::schema_only_table_like(p))
+        .unzip();
+    // `_wm_migrations` never matches: in a copy with data its rows are what tells the copy which
+    // migrations its schema already has.
+    let rows = client
+        .query(
+            "SELECT p.i, n.nspname::text, c.relname::text, c.oid
+             FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS p(schema_like, name_like, i)
+             LEFT JOIN (pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace)
+               ON c.relkind IN ('r', 'p', 'm')
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema', $3)
+              AND n.nspname NOT LIKE 'pg\\_%'
+              AND c.relname <> '_wm_migrations'
+              AND n.nspname LIKE p.schema_like AND c.relname LIKE p.name_like
+             ORDER BY 1, 2, 3",
+            &[&schemas, &names, &TIMESCALEDB_INTERNAL],
+        )
+        .await
+        .map_err(source_err(dbname))?;
+    let mut oids: Vec<u32> = vec![];
+    for row in rows {
+        let i: i64 = row.get(0);
+        match (
+            row.get::<_, Option<String>>(1),
+            row.get::<_, Option<String>>(2),
+        ) {
+            (Some(schema), Some(name)) => {
+                plan.schema_only_tables.insert((schema, name));
+                oids.push(row.get(3));
+            }
+            _ => plan
+                .unmatched_patterns
+                .push(patterns[i as usize - 1].clone()),
+        }
+    }
+
+    // A foreign key checks the rows already there when post-data adds it, so a table copied with
+    // its rows cannot reference one copied without. The partitions and chunks of a matched table
+    // are copied without rows too.
+    let references: Vec<String> = client
+        .query(
+            "WITH RECURSIVE emptied(oid) AS (
+                 SELECT unnest($1::oid[])
+                 UNION
+                 SELECT i.inhrelid FROM pg_inherits i JOIN emptied e ON i.inhparent = e.oid
+             )
+             SELECT DISTINCT format(
+                 '%s references %s',
+                 COALESCE(pg_partition_root(k.conrelid), k.conrelid::regclass),
+                 COALESCE(pg_partition_root(k.confrelid), k.confrelid::regclass))
+             FROM pg_constraint k
+             WHERE k.contype = 'f'
+               AND k.confrelid IN (SELECT oid FROM emptied)
+               AND k.conrelid NOT IN (SELECT oid FROM emptied)
+               AND k.conrelid NOT IN (
+                   SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = $2)
+             ORDER BY 1",
+            &[&oids, &TIMESCALEDB_INTERNAL],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !references.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "Database '{dbname}' has tables copied with their rows that reference tables its \
+             schema_only_tables leave empty ({}): add the referencing tables to the patterns too",
+            references.join(", ")
         )));
     }
     Ok(())
@@ -553,18 +649,33 @@ impl ExtensionPlan {
                 .chain(&self.left_out_views)
                 .map(|relation| format!("exclude table {relation}")),
         );
+        // With its partitions' rows: a partition is matched by its own name, not its parent's.
+        lines.extend(self.schema_only_tables.iter().map(|(schema, name)| {
+            format!(
+                "exclude table_data_and_children {}.{}",
+                quote_ident(schema),
+                quote_ident(name)
+            )
+        }));
         lines
     }
 
     /// What the copy goes without, for whoever asked for it to be told.
     pub(crate) fn warnings(&self) -> Vec<String> {
-        if self.left_out_views.is_empty() {
-            return vec![];
+        let mut warnings = vec![];
+        if !self.left_out_views.is_empty() {
+            warnings.push(format!(
+                "Not copied: TimescaleDB continuous aggregates and the views built on them ({})",
+                self.left_out_views.join(", ")
+            ));
         }
-        vec![format!(
-            "Not copied: TimescaleDB continuous aggregates and the views built on them ({})",
-            self.left_out_views.join(", ")
-        )]
+        if !self.unmatched_patterns.is_empty() {
+            warnings.push(format!(
+                "Schema-only table patterns matching no table: {}",
+                self.unmatched_patterns.join(", ")
+            ));
+        }
+        warnings
     }
 
     /// Dump `source`, the database this plan was read from, in the snapshot it was read in when it
@@ -931,7 +1042,10 @@ impl ExtensionPlan {
                     return Err(refused);
                 }
             }
-            if let Some(source) = rows {
+            let schema_only = self
+                .schema_only_tables
+                .contains(&(hypertable.schema.clone(), hypertable.name.clone()));
+            if let Some(source) = rows.filter(|_| !schema_only) {
                 copy_rows(source, &tx, hypertable)
                     .await
                     .map_err(|e| format!("copying the rows of {relation}: {e}"))?;
