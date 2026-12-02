@@ -537,6 +537,7 @@ export function useJobsLoader(args: () => UseJobLoaderArgs) {
 			// createdOrStartedAfter: startedAfter,
 			// createdOrStartedAfterCompletedJobs: startedAfterCompletedJobs,
 			schedulePath: schedulePath ?? undefined,
+			triggerPath: triggerPath ?? undefined,
 			scriptPathExact: path == null || path === '' ? undefined : path,
 			createdBy: user == null || user === '' ? undefined : user,
 			scriptPathStart: folder == null || folder === '' ? undefined : `f/${folder}/`,

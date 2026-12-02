@@ -387,6 +387,7 @@
 			startedBefore: maxTs ?? undefined,
 			startedAfter: minTs ?? undefined,
 			schedulePath: filters.val.schedule_path ?? undefined,
+			triggerPath: filters.val.trigger_path || undefined,
 			scriptPathExact:
 				filters.val.path === null || filters.val.path === '' ? undefined : filters.val.path,
 			createdBy: filters.val.user || undefined,
