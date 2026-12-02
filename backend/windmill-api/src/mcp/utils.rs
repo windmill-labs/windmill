@@ -726,7 +726,7 @@ pub async fn send_as_caller(
     body_json: Option<Value>,
     scopes: Option<Vec<String>>,
 ) -> BackendResult<reqwest::Response> {
-    let client = &HTTP_CLIENT;
+    let client = &crate::ai_session_tools::CALLER_HTTP_CLIENT;
     let mut request_builder = match method {
         "GET" => client.get(url),
         "POST" => client.post(url),

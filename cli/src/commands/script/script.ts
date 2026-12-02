@@ -845,6 +845,19 @@ export async function readModulesFromDisk(
       const relPath = relPrefix ? relPrefix + "/" + entry.name : entry.name;
       const isTopLevel = relPrefix === "";
 
+      // A resource whose path lies under the project's folder is written there by a
+      // pull, but it is its own item, possibly someone else's: not a project file.
+      if (
+        verbatim &&
+        (entry.isDirectory()
+          ? entry.name.endsWith(".fileset")
+          : isFileResource(entry.name) || /\.resource\.(json|ya?ml)$/.test(entry.name))
+      ) {
+        log.warn(
+          `Skipping ${relPath}: a resource stored under the dbt project's folder is not part of the project`,
+        );
+        continue;
+      }
       if (entry.isDirectory()) {
         // A configured `target-path` may be nested (`build/target`), so the
         // comparison is on the project-relative path, not the entry name.

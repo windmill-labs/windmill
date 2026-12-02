@@ -317,6 +317,14 @@ pub async fn initial_load(
             false,
             |v| async move { apply_mcp_external_idp(v) },
         );
+        // Every mode: a worker's API is served too, and the trust must be in place before the
+        // server accepts requests.
+        pass.action(windmill_common::client_ip::reload(db));
+        pass.setting(
+            windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
+            false,
+            |v| async move { windmill_common::instance_ip_allowlist::apply_setting(v.as_ref()) },
+        );
         pass.setting(API_BASE_URL_SETTING, false, |v| async move {
             apply_api_base_url(v)
         });
@@ -779,6 +787,11 @@ pub async fn initial_load(
             gs::RUBY_REPOS_SETTING,
             "RUBY_REPOS",
             windmill_worker::RUBY_REPOS.clone(),
+        );
+        pass.option_setting(
+            gs::CRAN_REPO_URL_SETTING,
+            "CRAN_REPO_URL",
+            windmill_worker::CRAN_REPO_URL.clone(),
         );
         pass.option_setting(
             gs::CARGO_REGISTRIES_SETTING,
@@ -3264,6 +3277,16 @@ pub async fn reload_ruby_repos_setting(conn: &Connection) {
         windmill_common::global_settings::RUBY_REPOS_SETTING,
         "RUBY_REPOS",
         windmill_worker::RUBY_REPOS.clone(),
+    )
+    .await;
+}
+
+pub async fn reload_cran_repo_url_setting(conn: &Connection) {
+    reload_option_setting_with_tracing(
+        conn,
+        windmill_common::global_settings::CRAN_REPO_URL_SETTING,
+        "CRAN_REPO_URL",
+        windmill_worker::CRAN_REPO_URL.clone(),
     )
     .await;
 }

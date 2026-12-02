@@ -1152,6 +1152,7 @@ const TRIGGER_RUNTIME_KEYS: &[&str] = &[
     "last_server_ping",
     "extra_perms",
     "permissioned_as",
+    "preserve_permissioned_as",
     "subscription_id",
     "push_auth_config",
 ];

@@ -286,8 +286,15 @@ fn merge_config(base: Option<Value>, config: Value, path: &str) -> Map<String, V
     for key in ["workspace_id", "edited_by", "edited_at", "email", "error"] {
         draft.shift_remove(key);
     }
+    let base_identity = non_null(draft.get("permissioned_as")).cloned();
     draft.extend(into_object(Some(config)));
     draft.insert("path".into(), json!(path));
+    // As the editors do: without the flag a deploy resets the identity to the deploying user.
+    if base_identity.is_some() && draft.get("permissioned_as") == base_identity.as_ref() {
+        draft
+            .entry("preserve_permissioned_as")
+            .or_insert(json!(true));
+    }
     draft
 }
 
@@ -651,6 +658,19 @@ mod tests {
         let mut issues = Vec::new();
         let parsed = parse(schema, Some(&value), "", &mut issues);
         (parsed, issues)
+    }
+
+    #[test]
+    fn an_edit_keeps_the_identity_the_item_runs_as() {
+        let base = || Some(json!({"path": "p", "permissioned_as": "u/dev", "summary": "a"}));
+        let draft = merge_config(base(), json!({"summary": "b"}), "p");
+        assert_eq!(draft["preserve_permissioned_as"], json!(true));
+
+        let draft = merge_config(base(), json!({"permissioned_as": "u/other"}), "p");
+        assert_eq!(draft.get("preserve_permissioned_as"), None);
+
+        let draft = merge_config(None, json!({"summary": "b"}), "p");
+        assert_eq!(draft.get("preserve_permissioned_as"), None);
     }
 
     #[test]

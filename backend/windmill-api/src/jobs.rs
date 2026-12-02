@@ -291,7 +291,10 @@ pub fn workspaced_service() -> Router {
         )
         .route("/add_batch_jobs/{n}", post(add_batch_jobs))
         .route("/run/preview_flow", post(run_preview_flow_job))
-        .route("/run/flow_test/{*path}", post(crate::flow_test::run_flow_test))
+        .route(
+            "/run/flow_test/{*path}",
+            post(crate::flow_test::run_flow_test),
+        )
         .route("/run/agent/{*path}", post(crate::agent_runs::run_agent))
         .route(
             "/run_wait_result/preview_flow",
@@ -476,6 +479,10 @@ pub fn workspace_unauthed_service() -> Router {
         .route("/get_flow_debug_info/{id}", get(get_flow_job_debug_info))
         .route("/completed/get/{id}", get(get_completed_job))
         .route("/completed/get_result/{id}", get(get_completed_job_result))
+        .route(
+            "/completed/get_result_shape/{id}",
+            get(get_completed_job_result_shape),
+        )
         .route(
             "/completed/get_result_maybe/{id}",
             get(get_completed_job_result_maybe),
@@ -6631,15 +6638,18 @@ async fn verify_suspended_secret(
     approver: &QueryApprover,
     secret: String,
 ) -> Result<(), Error> {
-    let key = get_workspace_key(w_id, db).await?;
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(to_anyhow)?;
-    mac.update(job_id.as_bytes());
-    mac.update(resume_id.to_be_bytes().as_ref());
-    if let Some(approver) = approver.approver.clone() {
-        mac.update(approver.as_bytes());
+    let valid = windmill_common::variables::verify_resume_signature(
+        db,
+        w_id,
+        job_id,
+        resume_id,
+        approver.approver.as_deref(),
+        &hex::decode(secret)?,
+    )
+    .await?;
+    if !valid {
+        return Err(anyhow::anyhow!("Invalid signature").into());
     }
-    mac.verify_slice(hex::decode(secret)?.as_ref())
-        .map_err(|_| anyhow::anyhow!("Invalid signature"))?;
     Ok(())
 }
 
@@ -6696,10 +6706,17 @@ async fn insert_resume_job<'c>(
     approved: bool,
     tx: &mut Transaction<'c, Postgres>,
 ) -> error::Result<()> {
-    // The approver, possibly anonymous, writes this payload, and later steps receive it as
-    // `resume`, interpolated with the flow's own token.
-    if windmill_common::variables::untrusted_arg_interpolates(&value.to_string()) {
-        let what = if approved {
+    // The approver, possibly anonymous, writes this payload and the approver name, and later
+    // steps receive them as `resume` and `approvers`, interpolated with the flow's own token.
+    let approver_interpolates = approver.as_ref().is_some_and(|a| {
+        windmill_common::variables::untrusted_arg_interpolates(&serde_json::json!(a).to_string())
+    });
+    if approver_interpolates
+        || windmill_common::variables::untrusted_arg_interpolates(&value.to_string())
+    {
+        let what = if approver_interpolates {
+            "The approver name"
+        } else if approved {
             "The resume payload"
         } else {
             "The denial reason"
@@ -7169,13 +7186,7 @@ fn create_signature(
     resume_id: u32,
     approver: Option<String>,
 ) -> Result<String, Error> {
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(to_anyhow)?;
-    mac.update(job_id.as_bytes());
-    mac.update(resume_id.to_be_bytes().as_ref());
-    if let Some(approver) = approver {
-        mac.update(approver.as_bytes());
-    }
-    Ok(hex::encode(mac.finalize().into_bytes()))
+    windmill_common::variables::resume_signature(&key, job_id, resume_id, approver.as_deref())
 }
 
 fn build_resume_url(
@@ -7827,6 +7838,7 @@ async fn batch_rerun_handle_job(
         .and_then(serde_json::Value::as_object)
         .and_then(|s| s.get("properties"))
         .and_then(serde_json::Value::as_object);
+    let mut replaced = std::collections::HashSet::new();
     for (property_name, transform) in input_transforms {
         let schema_has_key = schema
             .map(|s| s.contains_key(property_name))
@@ -7837,14 +7849,34 @@ async fn batch_rerun_handle_job(
         match transform {
             InputTransform::Static { value } => {
                 args.insert(property_name.clone(), value.clone());
+                replaced.insert(property_name);
             }
             InputTransform::Javascript { expr } => {
                 args.insert(
                     property_name.clone(),
                     batch_rerun_compute_js_expression(expr.clone(), job.clone()).await?,
                 );
+                replaced.insert(property_name);
             }
             InputTransform::Ai => {}
+        }
+    }
+
+    // The re-run resolves its args with the caller's token, so references written by whoever
+    // started the source job must not carry over.
+    if job.created_by != authed.username {
+        if let Some(name) = args.iter().find_map(|(k, v)| {
+            (!replaced.contains(k)
+                && windmill_common::variables::untrusted_arg_interpolates(v.get()))
+            .then_some(k)
+        }) {
+            return Err(Error::BadRequest(format!(
+                "Job {} was started by {}: its argument `{name}` holds $var:, $jsonvar:, $res: \
+                 or $encrypted: references or a $WM_* variable name, which a re-run by another \
+                 user cannot carry over. Ask {} to re-run it, or re-run it from the run form \
+                 with the argument filled in.",
+                job.id, job.created_by, job.created_by
+            )));
         }
     }
 
@@ -8714,15 +8746,20 @@ pub async fn run_workflow_as_code(
                 run_query.timeout,
                 None,
             ),
+            // The version the parent runs, not the path's latest: the parent's identity was
+            // granted to that version's code.
             JobKind::Script => {
+                let hash = job.script_hash.ok_or_else(|| {
+                    error::Error::BadRequest(format!("job {job_id} runs no script version"))
+                })?;
                 let userdb_authed =
                     UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
-                let script = RunnableRef::from_path(job.script_path(), false)?;
-                script_path_to_payload(
-                    &script,
-                    RunOrigin::Deployed,
-                    Some(userdb_authed),
-                    db.clone(),
+                let script_info =
+                    get_script_info_for_hash(Some(userdb_authed), &db, &w_id, hash.0).await?;
+                windmill_common::jobs::script_info_to_payload(
+                    script_info,
+                    job.script_path(),
+                    &db,
                     &w_id,
                     run_query.skip_preprocessor,
                 )
@@ -10038,8 +10075,18 @@ async fn run_preview_script(
 ) -> error::Result<(StatusCode, String)> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    // A deferred run would outlive the running job the exemption keys off.
+    // A deferred run would outlive the running job the exemption keys off. The other fields
+    // choose code other than `content` (a deployed script, its modules, a dedicated worker),
+    // which the exemption's checks never see.
     let datatable_query = run_query.get_scheduled_for(&db).await?.is_none()
+        && matches!(preview.kind, None | Some(PreviewKind::Code))
+        && preview.script_hash.is_none()
+        && preview.path.is_none()
+        && preview.lock.is_none()
+        && preview.modules.is_none()
+        && preview.temp_script_refs.is_none()
+        && preview.flow_path.is_none()
+        && preview.dedicated_worker.is_none()
         && operator_may_run_datatable_query(
             &db,
             &w_id,
@@ -10948,6 +10995,7 @@ async fn add_batch_jobs(
     Json(batch_info): Json<BatchInfo>,
 ) -> error::JsonResult<Vec<Uuid>> {
     require_super_admin(&db, &authed).await?;
+    check_scopes(&authed, || "jobs:run".to_string())?;
 
     let mut job_token_scopes: Option<Vec<String>> = None;
     let (
@@ -11384,7 +11432,8 @@ pub(crate) async fn push_preview_flow_job(
             "UPDATE v2_job_status SET flow_status = jsonb_set(flow_status, '{test_subflows}', $2)
              WHERE id = $1",
             uuid,
-            sqlx::types::Json(test_subflows) as sqlx::types::Json<HashMap<String, serde_json::Value>>
+            sqlx::types::Json(test_subflows)
+                as sqlx::types::Json<HashMap<String, serde_json::Value>>
         )
         .execute(&mut *tx)
         .await?;
@@ -13021,6 +13070,127 @@ async fn get_completed_job_result(
     .await?;
 
     Ok(Json(raw_result.result).into_response())
+}
+
+/// Elements listed by `get_result_shape`; the rest of a longer list is counted only.
+const RESULT_SHAPE_MAX_ITEMS: i64 = 100;
+/// Keys listed per object by `get_result_shape`.
+const RESULT_SHAPE_MAX_KEYS: i64 = 20;
+
+#[derive(Deserialize)]
+struct ResultShapeQuery {
+    json_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct ResultShapeItem {
+    length: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keys: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct ResultShape {
+    #[serde(rename = "type")]
+    type_: String,
+    length: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keys: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_count: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<ResultShapeItem>>,
+}
+
+/// The outline of a result too large to send inline: its JSON length, its keys, and the same
+/// for each element of a list, so a viewer can offer each part without reading the whole.
+async fn get_completed_job_result_shape(
+    OptViewToken(view_token): OptViewToken,
+    OptAuthed(opt_authed): OptAuthed,
+    opt_tokened: OptTokened,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, id)): Path<(String, Uuid)>,
+    Query(ResultShapeQuery { json_path }): Query<ResultShapeQuery>,
+) -> JsonResult<ResultShape> {
+    let tags = opt_authed
+        .as_ref()
+        .map(|authed| get_scope_tags(authed))
+        .flatten();
+    let path: Vec<&str> = json_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split('.').collect())
+        .unwrap_or_default();
+    let row = sqlx::query!(
+        r#"WITH v AS (
+                SELECT c.result #> $3 AS r, created_by
+                FROM v2_job_completed c JOIN v2_job USING (id)
+                WHERE c.id = $1 AND c.workspace_id = $2 AND ($4::text[] IS NULL OR tag = ANY($4))
+            )
+            SELECT
+                created_by AS "created_by!",
+                jsonb_typeof(r) AS "type",
+                length(r::text) AS "length",
+                CASE WHEN jsonb_typeof(r) = 'object' THEN
+                    ARRAY(SELECT jsonb_object_keys(r) LIMIT $6)
+                END AS "keys",
+                CASE WHEN jsonb_typeof(r) = 'array' THEN jsonb_array_length(r) END AS "item_count",
+                CASE WHEN jsonb_typeof(r) = 'array' THEN (
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'length', length(e::text),
+                        'keys', CASE WHEN jsonb_typeof(e) = 'object' THEN
+                            to_jsonb(ARRAY(SELECT jsonb_object_keys(e) LIMIT $6))
+                        END
+                    ) ORDER BY i)
+                    FROM jsonb_array_elements(r) WITH ORDINALITY AS t(e, i)
+                    WHERE i <= $5
+                ) END AS "items: sqlx::types::Json<Vec<ResultShapeItem>>"
+            FROM v"#,
+        id,
+        &w_id,
+        &path as &[&str],
+        tags.as_ref().map(|v| v.as_slice()) as Option<&[&str]>,
+        RESULT_SHAPE_MAX_ITEMS,
+        RESULT_SHAPE_MAX_KEYS,
+    )
+    .fetch_optional(&db)
+    .await?;
+    let row = not_found_if_none(row, "Completed Job", id.to_string())?;
+
+    require_opt_authed_job_read_access(
+        &db,
+        &user_db,
+        &opt_authed,
+        &w_id,
+        &id,
+        &row.created_by,
+        view_token.as_deref(),
+    )
+    .await?;
+
+    let Some(type_) = row.r#type else {
+        return Err(Error::NotFound(format!(
+            "no value at {} in the result of job {id}",
+            json_path.unwrap_or_default()
+        )));
+    };
+    log_job_view(
+        &db,
+        opt_authed.as_ref(),
+        opt_tokened.token.as_deref(),
+        &w_id,
+        &id,
+    )
+    .await?;
+
+    Ok(Json(ResultShape {
+        type_,
+        length: row.length.unwrap_or(0),
+        keys: row.keys,
+        item_count: row.item_count,
+        items: row.items.map(|items| items.0),
+    }))
 }
 
 #[derive(Deserialize)]

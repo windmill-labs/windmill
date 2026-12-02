@@ -693,8 +693,8 @@ async fn handle_refresh_token_grant(
         Some(&new_access_token)
     };
     let new_refresh_token = rd_string(32);
-    // Re-issues the already-approved (hence already-contained) scopes verbatim;
-    // containment is enforced once at approval time, so no re-check here.
+    // Re-issues the grant's scopes verbatim: containment is enforced where they are written, at
+    // approval and by `update_token_scopes`, so no re-check here.
     let scopes = token_row.scopes;
 
     // Create new access token (rejects archived workspaces inline)

@@ -206,8 +206,12 @@ impl AuthCache {
         }
     }
 
-    pub async fn invalidate(&self, w_id: &str, token: String) {
-        AUTH_CACHE.remove(&(w_id.to_string(), token));
+    /// Drops every cached identity of `email`, whatever token it was resolved from. A change
+    /// to what the user can reach must reach all of them: the AI session tools act through a
+    /// JWT minted from the caller's cached identity, so the token presenting the change is
+    /// not the one that will present the next request.
+    pub fn invalidate_user(&self, email: &str) {
+        AUTH_CACHE.retain(|_, cached| cached.authed.email != email);
     }
 
     /// `client_ip` is the address of the request presenting `token` (`ClientIp`), `None` outside
@@ -1161,12 +1165,8 @@ async fn pick_live_session_token<S: Send + Sync>(
 
 /// Set on a request whose session cookie [`refuse_foreign_cookie`] set aside, so that the
 /// rejection names the reason rather than reading as a plain logged-out 401.
-#[derive(Clone, Copy)]
-struct ForeignCookieRefused;
-
-const FOREIGN_COOKIE_REFUSED: &str = "the session cookie is not accepted on a state-changing \
-     request sent by a page of another site: pass a token in the `Authorization` header, or, \
-     for a site the instance trusts, list it in SESSION_COOKIE_TRUSTED_ORIGINS";
+#[derive(Clone)]
+struct ForeignCookieRefused(String);
 
 /// Whether to set aside the session cookie of a state-changing request sent by a page of
 /// another origin (see [`crate::request_site`]). The request then authenticates as if it had no
@@ -1185,7 +1185,8 @@ fn refuse_foreign_cookie(parts: &mut Parts) -> bool {
         return false;
     };
     foreign.log("ignoring the session cookie");
-    parts.extensions.insert(ForeignCookieRefused);
+    let message = foreign.cookie_refusal_message(&parts.headers);
+    parts.extensions.insert(ForeignCookieRefused(message));
     true
 }
 
@@ -1294,8 +1295,8 @@ where
                 let tokened = Self { token: "no_auth".to_string() };
                 parts.extensions.insert(tokened.clone());
                 Ok(tokened)
-            } else if parts.extensions.get::<ForeignCookieRefused>().is_some() {
-                Err((StatusCode::FORBIDDEN, FOREIGN_COOKIE_REFUSED.to_owned()))
+            } else if let Some(ForeignCookieRefused(message)) = parts.extensions.get() {
+                Err((StatusCode::FORBIDDEN, message.clone()))
             } else {
                 BRUTE_FORCE_COUNTER.increment().await;
                 Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_owned()))
@@ -1559,11 +1560,9 @@ pub async fn resolve_opt_job_authed(
             }
         }
     }
-    if parts.extensions.get::<ForeignCookieRefused>().is_some() {
-        return Err((
-            Error::PermissionDenied(FOREIGN_COOKIE_REFUSED.to_string()),
-            parts,
-        ));
+    if let Some(ForeignCookieRefused(message)) = parts.extensions.get() {
+        let message = message.clone();
+        return Err((Error::PermissionDenied(message), parts));
     }
     BRUTE_FORCE_COUNTER.increment().await;
     Err((Error::NotAuthorized("Unauthorized".to_string()), parts))

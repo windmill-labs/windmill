@@ -255,12 +255,7 @@
 						/>
 					</div>
 				{:else}
-					<ScopesPicker
-						mode="standard"
-						workspaceId={mcpWorkspaceId}
-						{initialScopes}
-						bind:value={pickedScopes}
-					/>
+					<ScopesPicker workspaceId={mcpWorkspaceId} {initialScopes} bind:value={pickedScopes} />
 				{/if}
 			{/key}
 		</div>

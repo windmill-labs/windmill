@@ -93,9 +93,10 @@ pub struct ApiAuthed {
     /// superadmin (`require_super_admin`), GHSA-hfh4-cx4h-3fcr.
     pub job_id: Option<uuid::Uuid>,
     /// When this credential itself expires, if it carries its own expiry rather than a
-    /// token row. Set for a guest JWT (its `exp`): a token minted from it is capped at
-    /// this, since the JWT's expiry is a guest's only revocation and there is no row to
-    /// look the limit up in. `None` for every credential whose limit lives in `token`.
+    /// token row. Set for a guest JWT and an external JWT (`jwt_ext_`), from its `exp`: a
+    /// token minted from either is capped at this, since there is no row to look the limit
+    /// up in, and an app's isolated render refuses to mint for an external JWT without it.
+    /// `None` for every credential whose limit lives in `token`.
     pub credential_expiry: Option<chrono::DateTime<chrono::Utc>>,
     /// The OAuth client of an external issuer acting for this user (`mcp_external_idp`).
     /// Recorded on the runs it starts and handed to their steps as `WM_MCP_CLIENT`.
@@ -466,6 +467,7 @@ where
 {
     if let Some(scopes) = authed.scopes.as_ref() {
         let mut is_scoped_token = false;
+        let mut holds_path_scoped = false;
         let required_scope = ScopeDefinition::from_required_scope_string(&required())?;
         for scope in scopes {
             if !scope.starts_with("if_jobs:filter_tags:") {
@@ -475,19 +477,36 @@ where
 
                 match ScopeDefinition::from_scope_string(scope) {
                     Ok(scope) if scope.grants(&required_scope) => return Ok(()),
+                    Ok(scope) if required_scope.resource.is_none() && scope.resource.is_some() => {
+                        let unpathed = ScopeDefinition { resource: None, ..scope };
+                        holds_path_scoped |= unpathed.grants(&required_scope);
+                    }
                     _ => {}
                 }
             }
         }
 
         if is_scoped_token {
+            let required = required_scope.as_string();
+            let hint = if holds_path_scoped {
+                path_scoped_hint(&required)
+            } else {
+                String::new()
+            };
             return Err(Error::PermissionDenied(format!(
-                "Required scope: {}",
-                required_scope.as_string()
+                "Required scope: {required}{hint}"
             )));
         }
     }
     Ok(())
+}
+
+/// Appended when the token holds a path-scoped form of a scope the request needs whole.
+fn path_scoped_hint(required: &str) -> String {
+    format!(
+        ". This request is not limited to one path, so a path-scoped {required}:<path> does not \
+         grant it; add {required}."
+    )
 }
 
 /// A trigger or schedule runs what it names as its owner, in a background job that carries no
@@ -660,6 +679,27 @@ pub fn ensure_scopes_within(
             .filter(|s| s.starts_with("mcp:"))
             .map(|s| s.as_str())
             .collect();
+
+        // Some scopes narrow an MCP grant rather than add to it (`mcp:workspaces:`,
+        // `mcp:read_only`, `mcp:scripts:` beside `mcp:endpoints:`, a path cap the MCP proxy
+        // keeps), so a requested MCP grant must keep every scope the caller holds.
+        if requested_restrictions
+            .iter()
+            .any(|s| s.starts_with("mcp:") && s.as_str() != "mcp:session")
+        {
+            let requested: std::collections::HashSet<&str> =
+                requested_restrictions.iter().map(|s| s.as_str()).collect();
+            if let Some(missing) = caller_restrictions
+                .iter()
+                .find(|s| s.as_str() != "mcp:session" && !requested.contains(s.as_str()))
+            {
+                return Err(Error::PermissionDenied(format!(
+                    "A scope-restricted token can only grant MCP scopes together with every scope \
+                     it holds, including '{missing}'. Request the MCP scopes together with \
+                     '{missing}', or create the token from your session."
+                )));
+            }
+        }
 
         for requested in requested_restrictions {
             if requested.starts_with("mcp:") {
@@ -1973,6 +2013,19 @@ mod tests {
     }
 
     #[test]
+    fn check_scopes_names_the_whole_scope_a_path_scoped_token_lacks() {
+        let authed = authed_with_scopes(Some(vec!["variables:read:u/alice/x"]));
+        let err = check_scopes(&authed, || "variables:read".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("add variables:read."), "{err}");
+        let err = check_scopes(&authed, || "resources:write".into())
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("path-scoped"), "{err}");
+    }
+
+    #[test]
     fn predicate_no_scopes_allows_all() {
         let authed = authed_with_scopes(None);
         let allowed = build_scope_path_predicate(&authed, "resources", "read");
@@ -2329,6 +2382,30 @@ mod tests {
             opt_scopes(Some(vec!["mcp:all", "mcp:session"])).as_deref()
         )
         .is_ok());
+    }
+
+    #[test]
+    fn mcp_grant_keeps_every_caller_scope() {
+        let fenced = authed_with_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write"]));
+        for requested in [
+            vec!["mcp:all"],
+            vec!["mcp:all", "users:write"],
+            vec!["mcp:all", "mcp:workspaces:a"],
+        ] {
+            assert!(ensure_scopes_within_caller(&fenced, opt_scopes(Some(requested)).as_deref())
+                .is_err());
+        }
+        assert!(ensure_scopes_within_caller(
+            &fenced,
+            opt_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write", "mcp:session"]))
+                .as_deref()
+        )
+        .is_ok());
+        // A grant without MCP scopes is held to ordinary containment.
+        assert!(
+            ensure_scopes_within_caller(&fenced, opt_scopes(Some(vec!["users:write"])).as_deref())
+                .is_ok()
+        );
     }
 
     #[test]

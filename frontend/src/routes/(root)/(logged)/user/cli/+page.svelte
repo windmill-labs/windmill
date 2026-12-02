@@ -11,6 +11,7 @@
 	import { superadmin, userStore, usersWorkspaceStore, workspaceStore } from '$lib/stores'
 	import { parseMaxTokenExpirationDays } from '$lib/tokenExpiration'
 	import { parseHttpUrl } from '$lib/logoutRedirect'
+	import AdminRelianceNotice from '$lib/components/settings/AdminRelianceNotice.svelte'
 
 	const rawPort = Number(page.url.searchParams.get('port'))
 	const port = rawPort == 0 || Number.isNaN(rawPort) ? 80 : rawPort
@@ -157,9 +158,20 @@
 			</p>
 		</div>
 	{/if}
-	{#if (isAdminSomewhere && !carrySuperAdmin) || $superadmin}
+	{#if isAdminSomewhere}
 		<div class="flex flex-col gap-2 pt-4">
-			{#if isAdminSomewhere && !carrySuperAdmin}
+			{#if carrySuperAdmin}
+				<Toggle
+					checked
+					disabled
+					options={{
+						right: 'Workspace admin rights',
+						rightTooltip:
+							'Included in superadmin rights: the CLI is admin in every workspace it reaches.'
+					}}
+					size="xs"
+				/>
+			{:else}
 				<Toggle
 					bind:checked={carryAdmin}
 					options={{
@@ -181,6 +193,14 @@
 					size="xs"
 				/>
 			{/if}
+		</div>
+	{/if}
+	{#if isAdminSomewhere && !carryAdmin && !carrySuperAdmin}
+		<div class="pt-4">
+			<AdminRelianceNotice
+				workspaceIds={reach === 'workspace' && cliWorkspace ? [cliWorkspace] : undefined}
+				scopes={undefined}
+			/>
 		</div>
 	{/if}
 	{#if callbackUrl && !isLoopback(callbackUrl.hostname)}

@@ -498,12 +498,13 @@ pub async fn get_tag_and_concurrency(job_id: &Uuid, db: &DB) -> Option<TagAndCon
                 raw_flow->>'concurrency_time_window_s' as concurrency_time_window_s,
                 raw_flow->>'concurrency_limit' as concurrent_limit,
                 runnable_path, 
+                workspace_id,
                 runnable_id as version FROM v2_job
             WHERE id = $1
         )
         SELECT tag, j.concurrency_key, j.concurrency_time_window_s::int, j.concurrent_limit::int, j.version
             FROM flow, j
-            WHERE path = j.runnable_path
+            WHERE path = j.runnable_path AND flow.workspace_id = j.workspace_id
         ",
         job_id
     )

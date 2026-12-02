@@ -17,7 +17,7 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use windmill_api_auth::{
     build_scope_path_filter, build_scope_path_predicate, check_scopes, ApiAuthed, AuthCache,
-    ScopePathFilter, Tokened,
+    ScopePathFilter,
 };
 use windmill_audit::audit_oss::{audit_log, AuditAuthorable};
 use windmill_audit::ActionKind;
@@ -263,7 +263,6 @@ lazy_static! {
 
 async fn create_folder(
     authed: ApiAuthed,
-    Tokened { token }: Tokened,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Extension(webhook): Extension<WebhookShared>,
@@ -295,7 +294,6 @@ async fn create_folder(
         )));
     }
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
-    cache.invalidate(&w_id, token).await;
     let owner = username_to_permissioned_as(&authed.username);
     let owners = ng.owners.unwrap_or_else(|| vec![owner.clone()]);
     let owners = if owners.contains(&owner) {
@@ -394,6 +392,8 @@ async fn create_folder(
         .await?;
 
     tx.commit().await?;
+    // After the commit: a request resolving the identity in between would cache the old folders.
+    cache.invalidate_user(&authed.email);
 
     handle_deployment_metadata(
         &authed.email,

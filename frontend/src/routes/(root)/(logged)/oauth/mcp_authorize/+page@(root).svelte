@@ -253,7 +253,11 @@
 
 {#if !redirectUriValid}
 	<CenteredModal title="Authorization Request">
-		<p class="text-center text-sm text-primary"> Error: invalid or unsafe redirect_uri </p>
+		<p class="text-center text-sm text-primary break-all">
+			This client's redirect URI {redirectUri} cannot receive the authorization: it must be an
+			http(s) or app URL outside this instance's /api path. Register the client with its own
+			callback URL.
+		</p>
 	</CenteredModal>
 {:else if clientLookupFailed || (client && !redirectRegistered)}
 	<CenteredModal title="Authorization Request">

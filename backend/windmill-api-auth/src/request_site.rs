@@ -89,7 +89,40 @@ impl Foreign {
             ),
         }
     }
+
+    /// What the caller is told when the session cookie of this request is set aside. The
+    /// proxy hint is left out when the browser itself declared the page another site.
+    pub fn cookie_refusal_message(&self, headers: &HeaderMap) -> String {
+        let (page, proxy_hint) = match self {
+            Foreign::Origin { origin: page, .. } | Foreign::Referer { referer: page, .. } => {
+                (Some(page.clone()), true)
+            }
+            Foreign::Declared(_) => (
+                headers
+                    .get(header::ORIGIN)
+                    .map(|o| String::from_utf8_lossy(o.as_bytes()).into_owned())
+                    .or_else(|| header_url_host(headers, header::REFERER)),
+                false,
+            ),
+        };
+        let from = page.map(|p| format!(" ({p})")).unwrap_or_default();
+        let hint = if proxy_hint {
+            " If that page is this instance, set BASE_URL to the address you browse or have the \
+             proxy send X-Forwarded-Host."
+        } else {
+            ""
+        };
+        format!(
+            "This request came from a page on another host{from}; the session cookie is only \
+             accepted from this instance's own pages.{hint} {TRUSTED_ORIGINS_HINT} From scripts, \
+             send a token in the Authorization header."
+        )
+    }
 }
+
+/// How to let pages of another site use the session cookie.
+pub const TRUSTED_ORIGINS_HINT: &str =
+    "To allow another site, add it to SESSION_COOKIE_TRUSTED_ORIGINS (comma-separated).";
 
 /// [`foreign_signal`] against the configured `BASE_URL` and trusted origins.
 pub fn foreign_request(headers: &HeaderMap, uri: &Uri) -> Option<Foreign> {

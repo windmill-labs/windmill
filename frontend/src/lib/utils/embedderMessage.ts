@@ -19,11 +19,26 @@ export function isFromEmbedder(
 	return event.origin === ctx.ownOrigin || ctx.hasUrlToken
 }
 
+const warnedOrigins = new Set<string>()
+
 export function isFromWindowEmbedder(event: MessageEvent): boolean {
-	return isFromEmbedder(event, {
+	const ctx = {
 		self: window,
 		parent: window.parent,
 		ownOrigin: window.location.origin,
 		hasUrlToken: !!new URLSearchParams(window.location.search).get('wm_token')
-	})
+	}
+	const accepted = isFromEmbedder(event, ctx)
+	if (
+		!accepted &&
+		ctx.parent !== ctx.self &&
+		event.source === ctx.parent &&
+		!warnedOrigins.has(event.origin)
+	) {
+		warnedOrigins.add(event.origin)
+		console.warn(
+			`Ignoring messages from ${event.origin}: the embedding page must be on ${ctx.ownOrigin}, or open this page with a wm_token.`
+		)
+	}
+	return accepted
 }

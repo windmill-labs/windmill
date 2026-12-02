@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
-use windmill_common::client_ip::ClientIp;
+use windmill_common::client_ip::{AttributedClientIp, ClientIp};
 
 use windmill_api_auth::ApiAuthed;
 
@@ -1616,6 +1616,13 @@ async fn update_user(
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
     let mut tx = db.begin().await?;
 
+    // What this request changes, for the audit entry: a super-admin grant must be visible in the
+    // audit log (and its stdout/OTEL copy), not just a parameterless "users.update".
+    let audit_super_admin = eu.is_super_admin.map(|b| b.to_string());
+    let audit_devops = eu.is_devops.map(|b| b.to_string());
+    let audit_disabled = eu.disabled.map(|b| b.to_string());
+    let audit_name_changed = eu.name.is_some();
+
     let mut new_super_admin: Option<bool> = None;
     if let Some(sa) = eu.is_super_admin {
         sqlx::query_scalar!(
@@ -1770,6 +1777,19 @@ async fn update_user(
         }
     }
 
+    let mut audit_params: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    if let Some(v) = audit_super_admin.as_deref() {
+        audit_params.insert("super_admin", v);
+    }
+    if let Some(v) = audit_devops.as_deref() {
+        audit_params.insert("devops", v);
+    }
+    if let Some(v) = audit_disabled.as_deref() {
+        audit_params.insert("disabled", v);
+    }
+    if audit_name_changed {
+        audit_params.insert("name_changed", "true");
+    }
     audit_log(
         &mut *tx,
         &authed,
@@ -1777,7 +1797,7 @@ async fn update_user(
         ActionKind::Update,
         "global",
         Some(&email_to_update),
-        None,
+        (!audit_params.is_empty()).then_some(audit_params),
     )
     .await?;
     tx.commit().await?;
@@ -2784,9 +2804,9 @@ pub async fn delete_workspace_user_internal(
     Ok(())
 }
 
-/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove non-admin members
-/// from the fork they created, so that adding the wrong collaborator is theirs to undo rather than
-/// an admin's. Never on a root workspace, and never against an admin of the fork — the counterpart
+/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove developers from
+/// the fork they created, so that adding the wrong collaborator is theirs to undo rather than an
+/// admin's. Never on a root workspace, and never against any other role of the fork — the counterpart
 /// of the add grant, whose bounds are spelled out on `add_user` in `windmill-api-workspaces`.
 ///
 /// `target_is_admin` must come from a row locked by the caller's deletion transaction: the grant
@@ -2811,6 +2831,26 @@ async fn authorize_fork_owner_delete_user(
         return Err(Error::PermissionDenied(format!(
             "as the creator of fork {w_id} you cannot remove {username_to_delete}, who is an admin \
              of it"
+        )));
+    }
+
+    // Only the developers the add grant could seat: removing a member an admin of the fork
+    // restricted would let the creator re-add them as a developer.
+    let target_role = sqlx::query_as::<_, (Option<String>, bool)>(
+        "SELECT workspace_role, operator FROM usr WHERE workspace_id = $1 AND username = $2",
+    )
+    .bind(w_id)
+    .bind(username_to_delete)
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(|(role, operator)| windmill_common::roles::resolve_role_name(role, operator));
+    if target_role
+        .as_deref()
+        .is_some_and(|r| r != windmill_common::roles::DEVELOPER_ROLE)
+    {
+        return Err(Error::PermissionDenied(format!(
+            "as the creator of fork {w_id} you can only remove developers; ask an admin of {w_id} \
+             to remove {username_to_delete}"
         )));
     }
 
@@ -3056,7 +3096,7 @@ async fn start_password_session(
 
 #[allow(unreachable_code, unused_variables)]
 async fn login(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
@@ -3115,7 +3155,7 @@ struct LoginTotpSetup {
 }
 
 async fn login_totp_setup(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     Json(LoginTotpSetup { email, password }): Json<LoginTotpSetup>,
@@ -3141,7 +3181,7 @@ struct LoginRecoveryCodes {
 /// Turns the second factor on and starts the session in one step, so the account is never
 /// left logged in without it.
 async fn login_totp_enable(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
@@ -4155,7 +4195,7 @@ struct LoginLinkQuery {
 }
 
 async fn consume_login_link(
-    ClientIp(client_ip): ClientIp,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Path(token): Path<String>,
@@ -4589,6 +4629,21 @@ async fn update_token_scopes(
     )
     .execute(&mut *tx)
     .await?;
+    // A refresh re-issues the grant's scopes. A grant is never left unrestricted, which an empty
+    // list is too: it keeps its own scopes then.
+    let restricted = req
+        .scopes
+        .as_deref()
+        .filter(|s| !windmill_api_auth::is_effectively_unscoped(Some(s)));
+    if let Some(scopes) = restricted {
+        sqlx::query!(
+            "UPDATE mcp_oauth_refresh_token SET scopes = $1 WHERE access_token_hash = $2",
+            scopes,
+            &token.token_hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     let prefix = token_prefix;
 
     let scopes_json = serde_json::to_string(&req.scopes).unwrap_or_default();

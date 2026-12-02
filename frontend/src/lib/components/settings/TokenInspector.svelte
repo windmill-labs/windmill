@@ -6,6 +6,8 @@
 	import TextInput from '../text_input/TextInput.svelte'
 	import Select from '../select/Select.svelte'
 	import { Check, ShieldCheck, X } from 'lucide-svelte'
+	import { userStore } from '$lib/stores'
+	import AdminRelianceNotice from './AdminRelianceNotice.svelte'
 
 	interface Props {
 		/** The token to inspect. When unset, the user pastes one. */
@@ -192,6 +194,15 @@
 					{/if}
 				</div>
 			</div>
+
+			{#if result.admin_withheld && !result.super_admin && !result.job_id && result.email === $userStore?.email}
+				<AdminRelianceNotice
+					workspaceIds={result.workspace_ids ??
+						(result.workspace_id ? [result.workspace_id] : undefined)}
+					scopes={result.scopes ?? undefined}
+					readOnly={result.read_only}
+				/>
+			{/if}
 
 			{#if result.workspace}
 				{@const ws = result.workspace}
