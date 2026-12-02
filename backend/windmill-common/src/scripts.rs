@@ -503,30 +503,37 @@ mod tests {
     }
 }
 
-/// Whether code at any of `paths` loads in a dedicated worker's process: a script that enables
-/// `dedicated_worker`, a script one of them imports, transitively, or a script a flow that enables
-/// it uses as a step or imports. That process starts with a workspace admin token, so only admins
-/// may change such code.
+/// What makes code load in a dedicated worker's process: a script that enables
+/// `dedicated_worker` and is, or imports, transitively, one of the paths checked, or a flow that
+/// enables it and uses one of them as a step or imports one.
+pub struct DedicatedLoader {
+    pub path: String,
+    pub is_flow: bool,
+}
+
+/// The first [`DedicatedLoader`] of code at any of `paths`. That process starts with a workspace
+/// admin token, so only admins may change such code.
 pub async fn loads_in_dedicated_worker(
     db: &crate::DB,
     w_id: &str,
     paths: &[String],
-) -> crate::error::Result<bool> {
-    Ok(sqlx::query_scalar!(
+) -> crate::error::Result<Option<DedicatedLoader>> {
+    Ok(sqlx::query_as!(
+        DedicatedLoader,
         r#"WITH RECURSIVE reach(path) AS (
             SELECT unnest($2::text[])
             UNION
             SELECT d.importer_path FROM dependency_map d JOIN reach r ON d.imported_path = r.path
             WHERE d.workspace_id = $1 AND d.importer_kind = 'script'
         )
-        SELECT EXISTS (
-            SELECT 1 FROM (
-                SELECT DISTINCT ON (path) dedicated_worker FROM script
+        SELECT path AS "path!", is_flow AS "is_flow!" FROM (
+            SELECT s.path, false AS is_flow, s.path = ANY($2) AS own FROM (
+                SELECT DISTINCT ON (path) path, dedicated_worker FROM script
                 WHERE workspace_id = $1 AND archived = false AND path IN (SELECT path FROM reach)
                 ORDER BY path, created_at DESC
             ) s WHERE s.dedicated_worker IS TRUE
-        ) OR EXISTS (
-            SELECT 1 FROM flow f
+            UNION ALL
+            SELECT f.path, true, false FROM flow f
             JOIN flow_version v ON v.id = f.versions[array_upper(f.versions, 1)]
             WHERE f.workspace_id = $1 AND f.dedicated_worker IS TRUE AND f.archived = false
                 AND EXISTS (SELECT 1 FROM reach r WHERE
@@ -535,10 +542,10 @@ pub async fn loads_in_dedicated_worker(
                     OR EXISTS (SELECT 1 FROM dependency_map d WHERE d.workspace_id = $1
                         AND d.importer_kind = 'flow' AND d.importer_path = f.path
                         AND d.imported_path = r.path))
-        ) AS "loads!""#,
+        ) t ORDER BY own DESC, path LIMIT 1"#,
         w_id,
         paths
     )
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?)
 }

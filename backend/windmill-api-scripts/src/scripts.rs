@@ -1396,14 +1396,55 @@ async fn create_script_internal<'c>(
                 .await?,
             );
         }
-        if ns.dedicated_worker == Some(true)
-            || windmill_common::scripts::loads_in_dedicated_worker(&db, &w_id, &paths).await?
-        {
-            return Err(Error::PermissionDenied(
-                "Only workspace admins can deploy a script that runs on dedicated workers, or a \
-                 script one of them imports"
-                    .to_string(),
-            ));
+        let loader =
+            windmill_common::scripts::loads_in_dedicated_worker(&db, &w_id, &paths).await?;
+        let reason = match loader {
+            _ if ns.dedicated_worker == Some(true) => {
+                "it would run on dedicated workers".to_string()
+            }
+            Some(l) if paths.contains(&l.path) => "it runs on dedicated workers".to_string(),
+            Some(l) => {
+                // Named only to who can read it.
+                let mut tx = user_db.clone().begin(&authed).await?;
+                let readable = if l.is_flow {
+                    sqlx::query_scalar!(
+                        r#"SELECT EXISTS (SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2) AS "e!""#,
+                        &w_id,
+                        &l.path
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?
+                } else {
+                    sqlx::query_scalar!(
+                        r#"SELECT EXISTS (SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2) AS "e!""#,
+                        &w_id,
+                        &l.path
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?
+                };
+                tx.commit().await?;
+                match (l.is_flow, readable) {
+                    (true, true) => {
+                        format!("flow {}, which runs on dedicated workers, uses it", l.path)
+                    }
+                    (false, true) => format!(
+                        "it is imported by {}, which runs on dedicated workers",
+                        l.path
+                    ),
+                    (true, false) => "a flow that runs on dedicated workers uses it".to_string(),
+                    (false, false) => {
+                        "a script that runs on dedicated workers imports it".to_string()
+                    }
+                }
+            }
+            None => String::new(),
+        };
+        if !reason.is_empty() {
+            return Err(Error::PermissionDenied(format!(
+                "only workspace admins can deploy {}: {reason}. Ask a workspace admin to deploy it.",
+                ns.path
+            )));
         }
     }
 

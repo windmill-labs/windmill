@@ -682,9 +682,11 @@ async fn require_admin_for_dedicated_flow(
         .fetch_one(db)
         .await?;
     if dedicated {
-        return Err(Error::PermissionDenied(
-            "Only workspace admins can deploy a flow that runs on dedicated workers".to_string(),
-        ));
+        return Err(Error::PermissionDenied(format!(
+            "only workspace admins can deploy {}: it runs on dedicated workers. Ask a workspace \
+             admin to deploy it.",
+            paths.last().map(String::as_str).unwrap_or_default()
+        )));
     }
     Ok(())
 }

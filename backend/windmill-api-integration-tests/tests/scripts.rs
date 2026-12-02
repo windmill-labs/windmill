@@ -1041,7 +1041,7 @@ async fn deploy_as(
     token: &str,
     path: String,
     dedicated: bool,
-) -> reqwest::StatusCode {
+) -> (reqwest::StatusCode, String) {
     let mut body = new_script(&path, "", "export async function main() { return 1; }");
     body["dedicated_worker"] = json!(dedicated);
     let deployed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM script WHERE path = $1)")
@@ -1054,14 +1054,14 @@ async fn deploy_as(
     } else {
         format!("{base}/scripts/create")
     };
-    client()
+    let resp = client()
         .post(url)
         .bearer_auth(token)
         .json(&body)
         .send()
         .await
-        .unwrap()
-        .status()
+        .unwrap();
+    (resp.status(), resp.text().await.unwrap())
 }
 
 /// Code that loads in a dedicated worker's process runs with a workspace admin token there, so
@@ -1075,7 +1075,8 @@ async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result
         server.addr.port()
     );
     let deploy = |token: &'static str, path: String, dedicated: bool| {
-        deploy_as(&db, &base, token, path, dedicated)
+        let deployed = deploy_as(&db, &base, token, path, dedicated);
+        async move { deployed.await.0 }
     };
     let (admin, user) = ("SECRET_TOKEN", "SECRET_TOKEN_2");
     let p = |name: &str| format!("u/test-user-2/{name}");
@@ -1108,15 +1109,18 @@ async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result
     .execute(&db)
     .await?;
 
-    assert_eq!(
-        deploy(user, p("helper"), false).await,
-        403,
-        "imported by a dedicated script"
+    // The error names what runs on dedicated workers only to who can read it.
+    let (status, error) = deploy_as(&db, &base, user, p("helper"), false).await;
+    assert_eq!(status, 403);
+    assert!(
+        error.contains(&format!("imported by {}", p("dedicated"))),
+        "{error}"
     );
-    assert_eq!(
-        deploy(user, p("step"), false).await,
-        403,
-        "a dedicated flow's step"
+    let (status, error) = deploy_as(&db, &base, user, p("step"), false).await;
+    assert_eq!(status, 403);
+    assert!(
+        error.contains("a flow that runs on dedicated workers uses it"),
+        "{error}"
     );
     assert_eq!(deploy(admin, p("helper"), false).await, 201);
     assert_eq!(deploy(user, p("other"), false).await, 201);
