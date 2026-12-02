@@ -288,7 +288,7 @@ pub(crate) async fn authorize_copies(
             ensure_shares_copy(
                 first.name,
                 first.behavior,
-                first_governing,
+                &first_governing.datatable.schema_only_tables,
                 request,
                 &governing,
             )?;
@@ -315,20 +315,15 @@ fn same_source(a: &GoverningDatatable, b: &GoverningDatatable) -> bool {
                 .is_some_and(|d| d.resource_type.is_windmill_managed()))
 }
 
-fn pattern_set(governing: &GoverningDatatable) -> BTreeSet<&str> {
-    governing
-        .datatable
-        .schema_only_tables
-        .iter()
-        .map(String::as_str)
-        .collect()
+fn pattern_set(patterns: &[String]) -> BTreeSet<&str> {
+    patterns.iter().map(String::as_str).collect()
 }
 
 /// Data tables on one database get one copy, made as the first of them asks.
 fn ensure_shares_copy(
     first: &str,
     behavior: DataTableForkBehavior,
-    first_governing: &GoverningDatatable,
+    first_tables: &[String],
     request: &CopyRequest<'_>,
     governing: &GoverningDatatable,
 ) -> Result<()> {
@@ -340,7 +335,7 @@ fn ensure_shares_copy(
         )));
     }
     // Even for a schema-only copy: the fork's entries all take the list the copy was made with.
-    if pattern_set(first_governing) != pattern_set(governing) {
+    if pattern_set(first_tables) != pattern_set(&governing.datatable.schema_only_tables) {
         return Err(Error::BadRequest(format!(
             "Data tables '{}' and '{}' use the same database, which the fork copies once, but \
              name different tables to copy without rows: give them the same list",
@@ -373,7 +368,8 @@ pub(crate) async fn make_copies(
             if let Err(e) = ensure_shares_copy(
                 &copies[c].names[0],
                 copies[c].behavior,
-                &sources[c],
+                // What the copy was made with, which a save since the first read may have changed.
+                &copies[c].schema_only_tables,
                 request,
                 &governing,
             ) {
