@@ -75,8 +75,9 @@ struct Dimension {
     time_interval: Option<String>,
     integer_interval: Option<i64>,
     num_partitions: Option<i16>,
-    /// The function the column's values go through before they are partitioned, qualified and
-    /// with its argument, as the catalog names it without one and it may be overloaded. None for
+    /// The function the column's values go through before they are partitioned, with its argument,
+    /// as the catalog names it without one and it may be overloaded. Every name is qualified: the
+    /// copy resolves it after copying rows narrows its search path. None for
     /// TimescaleDB's own hash, whose schema depends on the extension's version.
     partitioning_func: Option<String>,
 }
@@ -360,13 +361,22 @@ async fn read_hypertables(
         .query(
             "SELECT d.hypertable_schema::text, d.hypertable_name::text, d.column_name::text,
                     d.time_interval::text, d.integer_interval::bigint, d.num_partitions::smallint,
-                    (SELECT format('%I.%I(%s)', n.nspname, p.proname,
-                                   format_type(p.proargtypes[0], NULL))
+                    (SELECT format('%I.%I(%I.%I)', n.nspname, p.proname, tn.nspname, t.typname)
                      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                     JOIN pg_type t ON t.oid = p.proargtypes[0]
+                     JOIN pg_namespace tn ON tn.oid = t.typnamespace
                      WHERE n.nspname = c.partitioning_func_schema
                        AND p.proname = c.partitioning_func
                        AND p.pronargs = 1
                        AND p.proargtypes[0] IN (c.column_type, 'anyelement'::regtype)
+                       -- The overloads TimescaleDB itself accepts for the dimension.
+                       AND p.provolatile = 'i'
+                       AND (CASE WHEN c.num_slices IS NOT NULL
+                                 THEN p.prorettype = 'int4'::regtype
+                                 ELSE p.prorettype IN ('int2'::regtype, 'int4'::regtype,
+                                     'int8'::regtype, 'date'::regtype, 'timestamp'::regtype,
+                                     'timestamptz'::regtype)
+                            END)
                        AND NOT (p.proname = 'get_partition_hash'
                                 AND n.nspname IN ('_timescaledb_internal', '_timescaledb_functions'))
                      ORDER BY p.proargtypes[0] = c.column_type DESC
