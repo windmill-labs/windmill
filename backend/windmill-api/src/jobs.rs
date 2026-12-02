@@ -6638,15 +6638,18 @@ async fn verify_suspended_secret(
     approver: &QueryApprover,
     secret: String,
 ) -> Result<(), Error> {
-    let key = get_workspace_key(w_id, db).await?;
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(to_anyhow)?;
-    mac.update(job_id.as_bytes());
-    mac.update(resume_id.to_be_bytes().as_ref());
-    if let Some(approver) = approver.approver.clone() {
-        mac.update(approver.as_bytes());
+    let valid = windmill_common::variables::verify_resume_signature(
+        db,
+        w_id,
+        job_id,
+        resume_id,
+        approver.approver.as_deref(),
+        &hex::decode(secret)?,
+    )
+    .await?;
+    if !valid {
+        return Err(anyhow::anyhow!("Invalid signature").into());
     }
-    mac.verify_slice(hex::decode(secret)?.as_ref())
-        .map_err(|_| anyhow::anyhow!("Invalid signature"))?;
     Ok(())
 }
 
@@ -7183,13 +7186,7 @@ fn create_signature(
     resume_id: u32,
     approver: Option<String>,
 ) -> Result<String, Error> {
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(to_anyhow)?;
-    mac.update(job_id.as_bytes());
-    mac.update(resume_id.to_be_bytes().as_ref());
-    if let Some(approver) = approver {
-        mac.update(approver.as_bytes());
-    }
-    Ok(hex::encode(mac.finalize().into_bytes()))
+    windmill_common::variables::resume_signature(&key, job_id, resume_id, approver.as_deref())
 }
 
 fn build_resume_url(
