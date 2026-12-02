@@ -6,6 +6,7 @@
 		ScriptService,
 		FlowService,
 		type ExtendedJobs,
+		type Job,
 		OpenAPI
 	} from '$lib/gen'
 
@@ -344,6 +345,7 @@
 			delete filters.val.tag
 			delete filters.val.worker
 			delete filters.val.schedule_path
+			delete filters.val.trigger_path
 			// `!schedule` is the persisted "hide schedules" preference, not a row filter.
 			if (filters.val.job_trigger_kind !== '!schedule') delete filters.val.job_trigger_kind
 			setter(e.detail)
@@ -359,6 +361,11 @@
 	const filterBySchedule = resetAndFilterBy((s) => (filters.val.schedule_path = s))
 	const filterByWorker = resetAndFilterBy((s) => (filters.val.worker = s))
 	const filterByTriggerKind = resetAndFilterBy((s) => (filters.val.job_trigger_kind = s))
+	// Two kinds can share a path, so the kind narrows it.
+	const filterByTriggerPath = resetAndFilterBy((job: Job) => {
+		filters.val.trigger_path = job.trigger_path ?? undefined
+		filters.val.job_trigger_kind = job.trigger_kind ?? undefined
+	})
 
 	function typeOfChart(s: string | null): 'RunChart' | 'ConcurrencyChart' {
 		switch (s) {
@@ -1307,6 +1314,7 @@
 						on:filterBySchedule={filterBySchedule}
 						on:filterByWorker={filterByWorker}
 						on:filterByTriggerKind={filterByTriggerKind}
+						on:filterByTriggerPath={filterByTriggerPath}
 						columns={runsColumns}
 						bind:this={runsTable}
 						perPage={perPage.val}
