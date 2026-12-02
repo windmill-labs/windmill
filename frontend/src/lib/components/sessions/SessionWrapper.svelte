@@ -78,7 +78,6 @@
 	import { workspaceRootId } from './sessionScope.svelte'
 	import { fixupUrlAfterWorkspaceSwitch } from '$lib/components/sidebar/workspaceSwitchUrl'
 	import { getOrCreateRuntime, removeSession } from './sessionRuntime.svelte'
-	import { markSessionViewed } from './sessionRuntimeRegistry.svelte'
 	import { splitterPointerCapture } from '$lib/utils/splitterPointerCapture'
 	import { overlayStack, setOverlayHost } from '$lib/components/common/overlayHost.svelte'
 	import { AIWorkMode } from '$lib/components/copilot/chat/workMode'
@@ -183,10 +182,6 @@
 	const composerPlaceholder = $derived(
 		globalComposerSuggestion(suggestionPick, permissions.canOpenEditor)
 	)
-
-	$effect(() => {
-		if (onScreen) markSessionViewed(sessionId)
-	})
 
 	// A hand-off whose click already stated the intent asks for its prompt to be
 	// sent, not parked. Reactive rather than mount-time: `createSession` reuses an
