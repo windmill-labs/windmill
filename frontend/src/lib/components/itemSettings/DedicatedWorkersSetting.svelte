@@ -3,15 +3,23 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import { enterpriseLicense, userStore } from '$lib/stores'
 	import SettingToggle from './SettingToggle.svelte'
+	import DedicatedImportsWarning from './DedicatedImportsWarning.svelte'
 
 	interface Props {
 		kind: 'flow' | 'script'
 		dedicatedWorker: boolean | undefined
 		/** Why this item cannot run on dedicated workers, e.g. its language. */
 		unsupportedReason?: string
+		/** Whether its code uses other workspace scripts, which run in the same process. */
+		usesWorkspaceScripts?: boolean
 	}
 
-	let { kind, dedicatedWorker = $bindable(), unsupportedReason }: Props = $props()
+	let {
+		kind,
+		dedicatedWorker = $bindable(),
+		unsupportedReason,
+		usesWorkspaceScripts = false
+	}: Props = $props()
 
 	const isAdmin = $derived(!!$userStore?.is_admin || !!$userStore?.is_super_admin)
 </script>
@@ -43,5 +51,8 @@
 			A worker group must listen to this {kind}. Select it in the dedicated workers section of the
 			worker group configuration.
 		</Alert>
+		{#if usesWorkspaceScripts}
+			<DedicatedImportsWarning {kind} />
+		{/if}
 	</SettingToggle>
 {/if}

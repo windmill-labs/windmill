@@ -1041,7 +1041,7 @@ async fn deploy_as(
     token: &str,
     path: String,
     dedicated: bool,
-) -> (reqwest::StatusCode, String) {
+) -> reqwest::StatusCode {
     let mut body = new_script(&path, "", "export async function main() { return 1; }");
     body["dedicated_worker"] = json!(dedicated);
     let deployed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM script WHERE path = $1)")
@@ -1054,18 +1054,18 @@ async fn deploy_as(
     } else {
         format!("{base}/scripts/create")
     };
-    let resp = client()
+    client()
         .post(url)
         .bearer_auth(token)
         .json(&body)
         .send()
         .await
-        .unwrap();
-    (resp.status(), resp.text().await.unwrap())
+        .unwrap()
+        .status()
 }
 
-/// Code that loads in a dedicated worker's process runs with a workspace admin token there, so
-/// only admins deploy it: a dedicated script or flow, a script one imports, or a flow's step.
+/// A dedicated worker's process starts with a workspace admin token, so only admins deploy a
+/// script or flow that runs on dedicated workers.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -1075,8 +1075,7 @@ async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result
         server.addr.port()
     );
     let deploy = |token: &'static str, path: String, dedicated: bool| {
-        let deployed = deploy_as(&db, &base, token, path, dedicated);
-        async move { deployed.await.0 }
+        deploy_as(&db, &base, token, path, dedicated)
     };
     let (admin, user) = ("SECRET_TOKEN", "SECRET_TOKEN_2");
     let p = |name: &str| format!("u/test-user-2/{name}");
@@ -1084,45 +1083,6 @@ async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result
     assert_eq!(deploy(user, p("dedicated"), true).await, 403);
     assert_eq!(deploy(admin, p("dedicated"), true).await, 201);
     assert_eq!(deploy(user, p("dedicated"), false).await, 403);
-
-    assert_eq!(deploy(user, p("helper"), false).await, 201);
-    assert_eq!(deploy(user, p("step"), false).await, 201);
-    sqlx::query(
-        "INSERT INTO dependency_map (workspace_id, importer_path, importer_kind, imported_path, importer_node_id)
-         VALUES ('test-workspace', $1, 'script', $2, '')",
-    )
-    .bind(p("dedicated"))
-    .bind(p("helper"))
-    .execute(&db)
-    .await?;
-    let flow = json!({ "modules": [{ "id": "a", "value": {
-        "type": "script", "path": p("step"), "input_transforms": {} } }] });
-    sqlx::query(
-        "WITH v AS (INSERT INTO flow_version (workspace_id, path, value, schema, created_by)
-            VALUES ('test-workspace', 'u/test-user/dedicated_flow', $1, '{}', 'test-user') RETURNING id)
-         INSERT INTO flow (workspace_id, path, summary, description, value, schema, edited_by,
-            versions, dedicated_worker)
-         SELECT 'test-workspace', 'u/test-user/dedicated_flow', '', '', $1, '{}', 'test-user',
-            ARRAY[v.id], true FROM v",
-    )
-    .bind(&flow)
-    .execute(&db)
-    .await?;
-
-    // The error names what runs on dedicated workers only to who can read it.
-    let (status, error) = deploy_as(&db, &base, user, p("helper"), false).await;
-    assert_eq!(status, 403);
-    assert!(
-        error.contains(&format!("imported by {}", p("dedicated"))),
-        "{error}"
-    );
-    let (status, error) = deploy_as(&db, &base, user, p("step"), false).await;
-    assert_eq!(status, 403);
-    assert!(
-        error.contains("a flow that runs on dedicated workers uses it"),
-        "{error}"
-    );
-    assert_eq!(deploy(admin, p("helper"), false).await, 201);
     assert_eq!(deploy(user, p("other"), false).await, 201);
 
     let new_flow = |path: &str| {

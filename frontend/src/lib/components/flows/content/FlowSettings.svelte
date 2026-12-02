@@ -23,6 +23,7 @@
 	import CacheSetting from '$lib/components/itemSettings/CacheSetting.svelte'
 	import PrioritySetting from '$lib/components/itemSettings/PrioritySetting.svelte'
 	import DedicatedWorkersSetting from '$lib/components/itemSettings/DedicatedWorkersSetting.svelte'
+	import { flowUsesWorkspaceScripts } from '$lib/workspaceImports'
 	import DeleteAfterUseSetting from '$lib/components/itemSettings/DeleteAfterUseSetting.svelte'
 	import RunOnBehalfOfSetting from '$lib/components/itemSettings/RunOnBehalfOfSetting.svelte'
 	import InvisibleRunsSetting from '$lib/components/itemSettings/InvisibleRunsSetting.svelte'
@@ -386,6 +387,7 @@
 									<DedicatedWorkersSetting
 										kind="flow"
 										bind:dedicatedWorker={flowStore.val.dedicated_worker}
+										usesWorkspaceScripts={flowUsesWorkspaceScripts(flowStore.val.value)}
 									/>
 									{#if customUi?.settingsTabs?.sharedDiretory != false}
 										<SettingToggle

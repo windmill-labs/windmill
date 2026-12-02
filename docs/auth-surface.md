@@ -213,10 +213,11 @@ Symbols, not line numbers, are cited: they drift less.
   job escape its restriction.
 - **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
   for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
-  So only admins deploy what loads in that process: a script or flow with `dedicated_worker`, a
-  script one imports (`dependency_map`, transitively), or a dedicated flow's step
-  (`loads_in_dedicated_worker`). A flow without the flag gets no dedicated process even when a
-  worker group names it. Squashed loops start with the flow caller's own job token instead.
+  So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
+  flow's steps run there too, but anyone who can write them may still deploy them, as for any
+  script an admin runs: the editor warns that they should live where only admins write. A flow
+  without the flag gets no dedicated process even when a worker group names it. Squashed loops
+  start with the flow caller's own job token instead.
 - **A remote deploy token is a credential for another instance**, held per account and workspace
   (`remote_deploy_token`, encrypted under the workspace key, re-keyed by `set_encryption_key`).
   Its `email` references `password(email)` with `ON DELETE/UPDATE CASCADE`, so whatever deletes or

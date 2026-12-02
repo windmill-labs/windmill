@@ -138,6 +138,7 @@
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import RunOnBehalfOfSetting from './itemSettings/RunOnBehalfOfSetting.svelte'
 	import ScriptRuntimeSettings from './itemSettings/ScriptRuntimeSettings.svelte'
+	import { importsWorkspaceScripts } from '$lib/workspaceImports'
 	import InvisibleRunsSetting from './itemSettings/InvisibleRunsSetting.svelte'
 	import SettingIcons from './itemSettings/SettingIcons.svelte'
 	import ActiveSettingChips, { revealSetting } from './itemSettings/ActiveSettingChips.svelte'
@@ -1985,6 +1986,7 @@
 								<div class="p-4 pb-8">
 									<ScriptRuntimeSettings
 										bind:script
+										usesWorkspaceScripts={importsWorkspaceScripts(script.language, script.content)}
 										tagPlaceholder={customUi?.tagSelectPlaceholder}
 										defaultTimeout={customUi?.defaultTimeout}
 									/>
