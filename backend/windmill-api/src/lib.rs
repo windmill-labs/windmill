@@ -1426,7 +1426,7 @@ pub async fn run_server(
     Ok(())
 }
 
-async fn is_up_to_date() -> Result<String, AppError> {
+async fn is_up_to_date(_authed: ApiAuthed) -> Result<String, AppError> {
     let error_reading_version = || anyhow::anyhow!("Error reading latest released version");
     let version = HTTP_CLIENT
         .get("https://api.github.com/repos/windmill-labs/windmill/releases/latest")
@@ -1454,13 +1454,18 @@ async fn is_up_to_date() -> Result<String, AppError> {
 }
 
 #[cfg(feature = "enterprise")]
-async fn git_v() -> String {
-    format!("EE {GIT_VERSION}")
-}
-
+const EDITION: &str = "EE";
 #[cfg(not(feature = "enterprise"))]
-async fn git_v() -> String {
-    format!("CE {GIT_VERSION}")
+const EDITION: &str = "CE";
+
+/// Load balancers and k8s probes call this without credentials, so it must keep answering 200
+/// to them; only the exact version, which tells a scanner which advisories apply, needs a login.
+async fn git_v(authed: Option<ApiAuthed>) -> String {
+    if authed.is_some() {
+        format!("{EDITION} {GIT_VERSION}")
+    } else {
+        EDITION.to_string()
+    }
 }
 
 /// The caller's address as token IP allowlists see it, so a device can learn what to put in a

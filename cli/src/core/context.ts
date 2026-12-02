@@ -747,8 +747,16 @@ export async function resolveWorkspace(
   return process.exit(-1);
 }
 
-export async function fetchVersion(baseUrl: string): Promise<string> {
+// Without a token the server answers with the edition alone, so pass the workspace's token
+// wherever a caller needs the version number.
+export async function fetchVersion(
+  baseUrl: string,
+  token?: string
+): Promise<string> {
   const requestHeaders = new Headers();
+  if (token) {
+    requestHeaders.set("Authorization", "Bearer " + token);
+  }
 
   const extraHeaders = getHeaders();
   if (extraHeaders) {
@@ -785,7 +793,7 @@ export async function tryResolveVersion(
   const workspaceRes = await tryResolveWorkspace(opts);
   if (workspaceRes.isError) return undefined;
   const workspace = (workspaceRes as { isError: false; value: Workspace }).value;
-  const version = await fetchVersion(workspace.remote);
+  const version = await fetchVersion(workspace.remote, workspace.token);
 
   try {
     return Number.parseInt(

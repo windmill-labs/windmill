@@ -153,7 +153,7 @@
 <div class="flex flex-col pt-24 pb-12 sm:px-6 lg:px-8 relative bg-surface-secondary min-h-screen">
 	<!-- The one page that keeps the mark in the middle: it names the instance you are logging
 		into, so the header's corner lockup would just say it twice. -->
-	<LoginPageHeader showBrand={false} />
+	<LoginPageHeader showBrand={false} showUptodate={false} />
 	<div class="sm:mx-auto sm:w-full sm:max-w-sm">
 		<div class="mx-auto flex justify-center">
 			{#if !$enterpriseLicense || !$whitelabelNameStore}
