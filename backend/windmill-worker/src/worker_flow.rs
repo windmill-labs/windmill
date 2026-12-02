@@ -55,7 +55,7 @@ use windmill_common::runnable_settings::{
 };
 use windmill_common::scripts::{ScriptHash, ScriptLang, ScriptRunnableSettingsInline};
 use windmill_common::utils::WarnAfterExt;
-use windmill_common::worker::{error_to_value, to_raw_value, Connection, CLOUD_HOSTED};
+use windmill_common::worker::{error_to_value, to_raw_value, Connection};
 use windmill_common::{
     add_time, get_latest_flow_version_info_for_path, get_script_info_for_hash, FlowVersionInfo,
     ScriptHashInfo, DB,
@@ -5028,7 +5028,6 @@ async fn push_next_flow_job(
     // A restricted flow, or a loop that restricts itself or any step in it, runs its steps as
     // regular jobs rather than in a shared process.
     let start_runners = cfg!(feature = "private")
-        && !*CLOUD_HOSTED
         && flow_runners.is_none()
         && flow_job.job_token_scopes.is_none()
         && matches!(
