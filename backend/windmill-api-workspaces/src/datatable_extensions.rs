@@ -41,12 +41,14 @@ pub(crate) struct ExtensionPlan {
     extension_schemas: Vec<String>,
     /// The source objects whose archive entries are not replayed, as `(catalog oid, object oid)`.
     skipped_entries: BTreeSet<(u32, u32)>,
+    /// The data table's `schema_only_tables` patterns, in a copy with data.
+    patterns: Vec<String>,
     /// The tables a copy with data copies without rows, as `(schema, name)`.
     schema_only_tables: BTreeSet<(String, String)>,
     /// The data table's `schema_only_tables` patterns that match no table.
     unmatched_patterns: Vec<String>,
-    /// Every TimescaleDB hypertable, its continuous aggregates' included, as `(schema, name)`.
-    hypertables: BTreeSet<(String, String)>,
+    /// The TimescaleDB id of every hypertable, its continuous aggregates' included.
+    hypertables: BTreeSet<i32>,
     /// The quoted `"schema"."prefix"` each hypertable's chunks are named with.
     chunk_prefixes: Vec<String>,
     /// The hypertables users made, quoted, which the copy has as plain tables.
@@ -180,6 +182,49 @@ async fn refuse_extension_rows(client: &tokio_postgres::Client, dbname: &str) ->
     Ok(())
 }
 
+/// The tables `patterns` match, as `(pattern index from 1, the table and its oid)`, with no table
+/// for a pattern that matches none.
+async fn match_patterns(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+    patterns: &[String],
+) -> Result<Vec<(i64, Option<(String, String, u32)>)>> {
+    let (schemas, names): (Vec<String>, Vec<String>) = patterns
+        .iter()
+        .map(|p| windmill_common::workspaces::schema_only_table_like(p))
+        .unzip();
+    // `_wm_migrations` never matches: in a copy with data its rows are what tells the copy which
+    // migrations its schema already has. Nor does an extension's own table, whose rows are its.
+    let rows = client
+        .query(
+            "SELECT p.i, n.nspname::text, c.relname::text, c.oid
+             FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS p(schema_like, name_like, i)
+             LEFT JOIN (pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace)
+               ON c.relkind IN ('r', 'p', 'm')
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema', $3)
+              AND n.nspname NOT LIKE 'pg\\_%'
+              AND c.relname <> '_wm_migrations'
+              AND NOT EXISTS (SELECT 1 FROM pg_depend x
+                              WHERE x.classid = 'pg_class'::regclass AND x.objid = c.oid
+                                AND x.deptype = 'e')
+              AND n.nspname LIKE p.schema_like AND c.relname LIKE p.name_like
+             ORDER BY 1, 2, 3",
+            &[&schemas, &names, &TIMESCALEDB_INTERNAL],
+        )
+        .await
+        .map_err(source_err(dbname))?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let table = match (row.get(1), row.get(2), row.get(3)) {
+                (Some(schema), Some(name), Some(oid)) => Some((schema, name, oid)),
+                _ => None,
+            };
+            (row.get(0), table)
+        })
+        .collect())
+}
+
 /// Resolve the `schema_only_tables` patterns of the data table being copied to the tables they
 /// match.
 async fn read_schema_only_tables(
@@ -191,39 +236,15 @@ async fn read_schema_only_tables(
     if patterns.is_empty() {
         return Ok(());
     }
-    let (schemas, names): (Vec<String>, Vec<String>) = patterns
-        .iter()
-        .map(|p| windmill_common::workspaces::schema_only_table_like(p))
-        .unzip();
-    // `_wm_migrations` never matches: in a copy with data its rows are what tells the copy which
-    // migrations its schema already has.
-    let rows = client
-        .query(
-            "SELECT p.i, n.nspname::text, c.relname::text, c.oid
-             FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS p(schema_like, name_like, i)
-             LEFT JOIN (pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace)
-               ON c.relkind IN ('r', 'p', 'm')
-              AND n.nspname NOT IN ('pg_catalog', 'information_schema', $3)
-              AND n.nspname NOT LIKE 'pg\\_%'
-              AND c.relname <> '_wm_migrations'
-              AND n.nspname LIKE p.schema_like AND c.relname LIKE p.name_like
-             ORDER BY 1, 2, 3",
-            &[&schemas, &names, &TIMESCALEDB_INTERNAL],
-        )
-        .await
-        .map_err(source_err(dbname))?;
+    plan.patterns = patterns.to_vec();
     let mut oids: Vec<u32> = vec![];
-    for row in rows {
-        let i: i64 = row.get(0);
-        match (
-            row.get::<_, Option<String>>(1),
-            row.get::<_, Option<String>>(2),
-        ) {
-            (Some(schema), Some(name)) => {
+    for (i, table) in match_patterns(client, dbname, patterns).await? {
+        match table {
+            Some((schema, name, oid)) => {
                 plan.schema_only_tables.insert((schema, name));
-                oids.push(row.get(3));
+                oids.push(oid);
             }
-            _ => plan
+            None => plan
                 .unmatched_patterns
                 .push(patterns[i as usize - 1].clone()),
         }
@@ -268,33 +289,44 @@ async fn read_schema_only_tables(
     Ok(())
 }
 
-/// A TimescaleDB hypertable as `(schema, name, chunk prefix, kind)`, the kind `user`,
-/// `materialization` (a continuous aggregate's) or `compressed`.
-type HypertableRow = (String, String, String, String);
+struct Hypertable {
+    /// TimescaleDB's id for it, which a hypertable made again under the same name does not keep.
+    id: i32,
+    schema: String,
+    name: String,
+    chunk_schema: String,
+    chunk_prefix: String,
+    /// Not a continuous aggregate's, nor one TimescaleDB keeps compressed chunks in.
+    users: bool,
+}
 
 async fn list_hypertables(
     client: &tokio_postgres::Client,
     dbname: &str,
-) -> Result<Vec<HypertableRow>> {
+) -> Result<Vec<Hypertable>> {
     Ok(client
         .query(
-            "SELECT h.schema_name::text, h.table_name::text,
-                    h.associated_schema_name::text || '.' || h.associated_table_prefix::text,
-                    CASE
-                        WHEN EXISTS (SELECT 1 FROM _timescaledb_catalog.continuous_agg a
-                                     WHERE a.mat_hypertable_id = h.id) THEN 'materialization'
-                        WHEN EXISTS (SELECT 1 FROM _timescaledb_catalog.hypertable o
-                                     WHERE o.compressed_hypertable_id = h.id) THEN 'compressed'
-                        ELSE 'user'
-                    END
+            "SELECT h.id, h.schema_name::text, h.table_name::text,
+                    h.associated_schema_name::text, h.associated_table_prefix::text,
+                    NOT EXISTS (SELECT 1 FROM _timescaledb_catalog.continuous_agg a
+                                WHERE a.mat_hypertable_id = h.id)
+                    AND NOT EXISTS (SELECT 1 FROM _timescaledb_catalog.hypertable o
+                                    WHERE o.compressed_hypertable_id = h.id)
              FROM _timescaledb_catalog.hypertable h
-             ORDER BY 1, 2",
+             ORDER BY 2, 3",
             &[],
         )
         .await
         .map_err(source_err(dbname))?
         .iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .map(|row| Hypertable {
+            id: row.get(0),
+            schema: row.get(1),
+            name: row.get(2),
+            chunk_schema: row.get(3),
+            chunk_prefix: row.get(4),
+            users: row.get(5),
+        })
         .collect())
 }
 
@@ -311,25 +343,24 @@ async fn read_hypertables(
     plan: &mut ExtensionPlan,
 ) -> Result<()> {
     let mut with_rows = vec![];
-    for (schema, name, prefix, kind) in list_hypertables(client, dbname).await? {
-        let (prefix_schema, prefix_name) = prefix.split_once('.').unwrap_or_default();
+    for h in list_hypertables(client, dbname).await? {
         plan.chunk_prefixes.push(format!(
             "{}.{}",
-            quote_ident(prefix_schema),
-            quote_ident(prefix_name)
+            quote_ident(&h.chunk_schema),
+            quote_ident(&h.chunk_prefix)
         ));
-        let relation = format!("{}.{}", quote_ident(&schema), quote_ident(&name));
-        if kind == "user" {
+        let relation = format!("{}.{}", quote_ident(&h.schema), quote_ident(&h.name));
+        if h.users {
             if !schema_only
                 && !plan
                     .schema_only_tables
-                    .contains(&(schema.clone(), name.clone()))
+                    .contains(&(h.schema.clone(), h.name.clone()))
             {
                 with_rows.push(relation.clone());
             }
             plan.plain_hypertables.push(relation);
         }
-        plan.hypertables.insert((schema, name));
+        plan.hypertables.insert(h.id);
     }
     if !with_rows.is_empty() {
         return Err(Error::BadRequest(format!(
@@ -369,14 +400,16 @@ async fn read_hypertables(
              FROM dependent
              JOIN pg_class c ON c.oid = dependent.oid
              JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname <> $1
              ORDER BY 1, 2",
-            &[&TIMESCALEDB_INTERNAL],
+            &[],
         )
         .await
         .map_err(source_err(dbname))?;
+    // An aggregate built on another one has internal views among them, left out with
+    // `_timescaledb_internal`.
     plan.left_out_views = left_out
         .iter()
+        .filter(|row| row.get::<_, &str>(0) != TIMESCALEDB_INTERNAL)
         .map(|row| {
             format!(
                 "{}.{}",
@@ -507,26 +540,16 @@ impl ExtensionPlan {
             },
         )
         .await?;
-        // A hypertable made since the plan was read would be dumped with its rows and chunks. One
-        // made after the dump's snapshot is not in the dump at all.
-        if self.uses_timescaledb() {
+        if self.uses_timescaledb() || !self.patterns.is_empty() {
             let (client, connection) = source.connect(Some(db)).await?;
             let join_handle = tokio::spawn(async move { connection.await });
-            let listed = list_hypertables(&client, &source.dbname).await;
+            let changed = self.changed_since_read(&client, &source.dbname).await;
             drop(client);
             windmill_common::shutdown_pg_connection(join_handle).await?;
-            let added: Vec<String> = listed?
-                .into_iter()
-                .filter(|(schema, name, _, _)| {
-                    !self.hypertables.contains(&(schema.clone(), name.clone()))
-                })
-                .map(|(schema, name, _, _)| format!("{schema}.{name}"))
-                .collect();
-            if !added.is_empty() {
+            if let Some(changed) = changed? {
                 return Err(Error::BadRequest(format!(
-                    "Database '{}' got TimescaleDB hypertables while it was copied ({}): retry",
-                    source.dbname,
-                    added.join(", ")
+                    "Database '{}' changed while it was copied ({changed}): retry",
+                    source.dbname
                 )));
             }
         }
@@ -538,6 +561,42 @@ impl ExtensionPlan {
             no_acl,
         )
         .await
+    }
+
+    /// What the dump may have copied that the plan did not provide for, read after it. A table
+    /// matching a pattern, or a hypertable, made (or made again) since the plan was read would be
+    /// dumped with its rows, and a hypertable with TimescaleDB's triggers, which refuse writes to
+    /// the copy's plain table. One made after the dump's snapshot is not in the dump at all.
+    async fn changed_since_read(
+        &self,
+        client: &tokio_postgres::Client,
+        dbname: &str,
+    ) -> Result<Option<String>> {
+        let mut added: Vec<String> = vec![];
+        if !self.patterns.is_empty() {
+            added.extend(
+                match_patterns(client, dbname, &self.patterns)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(_, table)| table)
+                    .filter(|(schema, name, _)| {
+                        !self
+                            .schema_only_tables
+                            .contains(&(schema.clone(), name.clone()))
+                    })
+                    .map(|(schema, name, _)| format!("new table {schema}.{name}")),
+            );
+        }
+        if self.uses_timescaledb() {
+            added.extend(
+                list_hypertables(client, dbname)
+                    .await?
+                    .into_iter()
+                    .filter(|h| !self.hypertables.contains(&h.id))
+                    .map(|h| format!("new hypertable {}.{}", h.schema, h.name)),
+            );
+        }
+        Ok((!added.is_empty()).then(|| added.join(", ")))
     }
 
     /// The `--use-list` file replaying every entry of `archive` but the skipped ones, when any is.
