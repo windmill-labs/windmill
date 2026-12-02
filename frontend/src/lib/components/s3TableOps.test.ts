@@ -5,6 +5,7 @@ import { dbColumnKind } from './dbTableFilters'
 describe('serverTableFormat', () => {
 	it('pages delimited text and newline-delimited JSON through the csv reader', () => {
 		expect(serverTableFormat('a/b.parquet')).toBe('parquet')
+		expect(serverTableFormat('a/b.PARQUET')).toBe('parquet')
 		for (const key of ['a.csv', 'a.TSV', 'a.jsonl', 'a.ndjson']) {
 			expect(serverTableFormat(key)).toBe('csv')
 		}
@@ -13,10 +14,6 @@ describe('serverTableFormat', () => {
 	it('leaves plain JSON to the browser', () => {
 		expect(serverTableFormat('a.json')).toBeUndefined()
 		expect(serverTableFormat('a.txt')).toBeUndefined()
-	})
-
-	it('leaves an upper-case parquet extension to the download card', () => {
-		expect(serverTableFormat('a.PARQUET')).toBeUndefined()
 	})
 })
 
