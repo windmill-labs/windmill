@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
 	__receiveForTest,
 	__resetForTest,
+	localRunStarted,
 	onRemoteTurnEnd,
-	runHeldElsewhere
+	onTakeOverRequest,
+	runHeldElsewhere,
+	takeOver
 } from './sessionSync.svelte'
 
 // Exercises the receive-side state machine directly (the module opens no
@@ -86,5 +89,31 @@ describe('sessionSync receive-side state', () => {
 
 		// Driver A's slot released with its catch-up; driver B still holds its own.
 		expect(runHeldElsewhere('s1')).toBe(true)
+	})
+
+	it('take-over drops a silent driver after the grace period, not a catch-up in flight', async () => {
+		__receiveForTest({ kind: 'run-heartbeat', sessionId: 's1', from: 'dead' })
+		let settle!: () => void
+		onRemoteTurnEnd(() => new Promise<void>((r) => (settle = r)))
+		__receiveForTest({ kind: 'turn-end', sessionId: 's2', chatId: 'c', from: 'ending' })
+
+		takeOver('s1')
+		takeOver('s2')
+		await vi.advanceTimersByTimeAsync(2_000)
+		expect(runHeldElsewhere('s1')).toBe(false)
+		// Unlocking before the re-read lands would send from stale history.
+		expect(runHeldElsewhere('s2')).toBe(true)
+		settle()
+		await vi.advanceTimersByTimeAsync(0)
+		expect(runHeldElsewhere('s2')).toBe(false)
+	})
+
+	it('a take-over stops only a turn this tab is driving', () => {
+		const stopped: string[] = []
+		onTakeOverRequest((id) => stopped.push(id))
+		localRunStarted('s1', 'c')
+		__receiveForTest({ kind: 'take-over', sessionId: 's1', from: 'other' })
+		__receiveForTest({ kind: 'take-over', sessionId: 's2', from: 'other' })
+		expect(stopped).toEqual(['s1'])
 	})
 })

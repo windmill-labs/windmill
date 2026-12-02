@@ -9,7 +9,9 @@ import type {
 } from '$lib/components/copilot/chat/shared'
 import { readStoredChat } from '$lib/components/copilot/chat/HistoryManager.svelte'
 import { getCurrentUserEmail } from '$lib/userScopedStorage'
-import { onRemoteTurnEnd } from './sessionSync.svelte'
+import { BROWSER } from 'esm-env'
+import { sendUserToast } from '$lib/toast'
+import { onRemoteTurnEnd, onTakeOverRequest } from './sessionSync.svelte'
 import {
 	adoptStoredSessionWorkspace,
 	deleteSession as deleteSessionState,
@@ -163,6 +165,30 @@ export function getSessionChatStatus(runtime: SessionRuntime): SessionChatStatus
 	if (last?.role === 'user' && last.error) return 'error'
 	if (last && (last.role === 'assistant' || last.role === 'tool')) return 'awaiting-user'
 	return 'idle'
+}
+
+// Programmatic, not the user's Stop: a message queued here must not auto-send and
+// take the session straight back from the tab that asked for it.
+onTakeOverRequest((sessionId) => {
+	const m = runtimes.get(sessionId)?.manager
+	if (!m?.loading) return
+	m.cancel('taken over by another tab')
+	sendUserToast('This session was taken over in another tab. Its turn here was stopped.')
+})
+
+// A turn parked on the user holds every other tab on the session, so the tab it
+// waits in says so in its title, where the user looking for it can spot it.
+const WAITING_TITLE_PREFIX = '● Waiting for you · '
+if (BROWSER) {
+	$effect.root(() => {
+		$effect(() => {
+			const waiting = listRuntimes().some((r) => pendingActionOf(r.manager.displayMessages))
+			const base = document.title.startsWith(WAITING_TITLE_PREFIX)
+				? document.title.slice(WAITING_TITLE_PREFIX.length)
+				: document.title
+			document.title = waiting ? WAITING_TITLE_PREFIX + base : base
+		})
+	})
 }
 
 // ---------------------------------------------------------------------------
