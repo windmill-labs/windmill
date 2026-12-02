@@ -254,7 +254,7 @@ const command = new Command()
     const workspace = await getActiveWorkspace(opts as GlobalOptions);
     if (workspace) {
       try {
-        const backendVersion = await fetchVersion(workspace.remote);
+        const backendVersion = await fetchVersion(workspace.remote, workspace.token);
         console.log("Backend Version: " + backendVersion);
       } catch (e) {
         console.warn(

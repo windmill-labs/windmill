@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use windmill_mcp::common::SESSION_SCOPE;
+use windmill_mcp::common::{parse_mcp_scopes, SESSION_SCOPE};
 use windmill_mcp::server::{
     LocalSessionManager, McpToken, MultiWorkspaceMcp, NoEndpointTools, Runner, SessionRunner,
     StreamableHttpServerConfig, StreamableHttpService,
@@ -45,7 +45,7 @@ use windmill_mcp::server::{
 use windmill_mcp::WorkspaceId;
 
 use axum::{
-    extract::{Extension, Path},
+    extract::{Extension, Path, State},
     http::Request,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -405,6 +405,20 @@ impl McpBackend for WindmillBackend {
             "endpoint_tool_call",
             &endpoint_tool.name,
         );
+        if let Ok(scope) = parse_mcp_scopes(auth.scopes.as_deref().unwrap_or_default()) {
+            let shape = scope.endpoint_shape();
+            windmill_common::feature_usage::log_feature_usage("mcp", "endpoint_call_shape", shape);
+            if ["create", "update", "delete", "apply"]
+                .iter()
+                .any(|verb| endpoint_tool.name.starts_with(verb))
+            {
+                windmill_common::feature_usage::log_feature_usage(
+                    "mcp",
+                    "endpoint_write_shape",
+                    shape,
+                );
+            }
+        }
         let args_map = match &args {
             Value::Object(map) => map,
             _ => {
@@ -611,6 +625,19 @@ fn serves_session_toolset(scopes: &[String]) -> bool {
 /// `/api/mcp/gateway`: each URL is its own OAuth protected resource.
 #[derive(Clone, Copy)]
 pub struct McpEndpoint(pub &'static str);
+
+/// Counts MCP messages by the URL that served them. Layered inside authentication, so a probe
+/// without a valid token is not counted; a client's `GET` stream attempt carries no message.
+pub async fn count_mcp_url(
+    State(url): State<&'static str>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if request.method() == axum::http::Method::POST {
+        windmill_common::feature_usage::log_feature_usage("mcp", "url_request", url);
+    }
+    next.run(request).await
+}
 
 /// Extract workspace ID from path and store it in request extensions
 pub async fn extract_and_store_workspace_id(

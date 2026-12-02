@@ -4629,6 +4629,21 @@ async fn update_token_scopes(
     )
     .execute(&mut *tx)
     .await?;
+    // A refresh re-issues the grant's scopes. A grant is never left unrestricted, which an empty
+    // list is too: it keeps its own scopes then.
+    let restricted = req
+        .scopes
+        .as_deref()
+        .filter(|s| !windmill_api_auth::is_effectively_unscoped(Some(s)));
+    if let Some(scopes) = restricted {
+        sqlx::query!(
+            "UPDATE mcp_oauth_refresh_token SET scopes = $1 WHERE access_token_hash = $2",
+            scopes,
+            &token.token_hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     let prefix = token_prefix;
 
     let scopes_json = serde_json::to_string(&req.scopes).unwrap_or_default();
