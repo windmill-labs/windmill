@@ -434,7 +434,7 @@
 			args: argFilter && Object.keys(argFilter).length && !argError ? argFilter : undefined,
 			result:
 				resultFilter && Object.keys(resultFilter).length && !resultError ? resultFilter : undefined,
-			jobTriggerKind: filters.val.job_trigger_kind || undefined,
+			triggerKind: filters.val.job_trigger_kind || undefined,
 			allWorkspaces: filters.val.all_workspaces || undefined,
 			allowWildcards: allowWildcards(filters.val) || undefined
 		}
