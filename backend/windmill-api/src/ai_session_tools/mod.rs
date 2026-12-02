@@ -64,6 +64,7 @@ mod data;
 mod deploy;
 mod flows;
 mod guidance;
+mod images;
 #[cfg(feature = "mcp")]
 mod instructions;
 mod items;
@@ -265,6 +266,15 @@ pub(crate) fn session_tools(access: SessionAccess) -> impl Iterator<Item = ToolI
 /// What a tool hands back: the text the model reads, or the message of a failed call.
 pub(super) type ToolResult = Result<String, String>;
 
+/// An image the model reads beside a tool's text: an MCP `image` content block, or for the
+/// chat, an image it attaches to the conversation.
+#[derive(Serialize)]
+pub(crate) struct ToolImage {
+    /// Standard base64.
+    pub data: String,
+    pub mime_type: &'static str,
+}
+
 /// The caller, and the API reached as them.
 pub(crate) struct Ctx<'a> {
     pub auth: &'a ApiAuthed,
@@ -284,16 +294,9 @@ pub(crate) struct Ctx<'a> {
     /// What the card draws of this call, as `(key, value)`: returned in the result's
     /// `_meta`, which the model never reads.
     pub view: std::sync::Mutex<Option<(&'static str, Value)>>,
-    /// Images the model sees beside the text: MCP sends them as image content, the chat
+    /// The images the model reads beside the text: MCP sends them as image content, the chat
     /// attaches them to the conversation.
     pub images: std::sync::Mutex<Vec<ToolImage>>,
-}
-
-/// An image a tool returns, base64-encoded.
-#[derive(Serialize)]
-pub(crate) struct ToolImage {
-    pub mime_type: String,
-    pub data: String,
 }
 
 impl<'a> Ctx<'a> {
@@ -318,6 +321,13 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Whether the model reads images beside the text. The chat's providers take a tool
+    /// result as text only (OpenAI's tool messages cannot carry an image), so only an MCP
+    /// client is handed any.
+    pub(super) fn reads_images(&self) -> bool {
+        self.surface == Surface::Mcp
+    }
+
     /// Hand the chat something to apply. A no-op for MCP, which has no editor.
     pub(super) fn effect(&self, effect: chat::Effect) {
         if self.surface == Surface::Chat {
@@ -333,15 +343,6 @@ impl Ctx<'_> {
     /// Set what the card draws of this call, replacing what an inner step set.
     pub fn set_view(&self, key: &'static str, value: Value) {
         *self.view.lock().unwrap() = Some((key, value));
-    }
-
-    /// Return an image to the model with the call's text.
-    pub fn push_image(&self, mime_type: &str, bytes: &[u8]) {
-        use base64::Engine;
-        self.images.lock().unwrap().push(ToolImage {
-            mime_type: mime_type.to_string(),
-            data: base64::engine::general_purpose::STANDARD.encode(bytes),
-        });
     }
 
     /// Call the API as the caller. `path` follows `/api`; a non-2xx answer is the error.
@@ -360,22 +361,43 @@ impl Ctx<'_> {
         body: Option<Value>,
         timeout: std::time::Duration,
     ) -> ToolResult {
-        let bytes = self.request_bytes(method, path, body, timeout).await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let (status, bytes) = self.send(method, path, body, timeout, usize::MAX).await?;
+        let text = String::from_utf8_lossy(bytes.as_deref().unwrap_or_default()).into_owned();
+        match status.is_success() {
+            true => Ok(text),
+            false => Err(api_error(status, &text)),
+        }
     }
 
-    /// `GET` a route that answers with bytes, such as a file's content.
-    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.request_bytes("GET", path, None, REQUEST_TIMEOUT).await
+    /// `GET` an answer as bytes, at most `max_bytes` of them: `None` for a longer answer,
+    /// which is not read past the limit.
+    pub async fn get_bytes(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<bytes::Bytes>, String> {
+        let (status, bytes) = self
+            .send("GET", path, None, REQUEST_TIMEOUT, max_bytes)
+            .await?;
+        match status.is_success() {
+            true => Ok(bytes),
+            false => {
+                let text = String::from_utf8_lossy(bytes.as_deref().unwrap_or_default());
+                Err(api_error(status, &text))
+            }
+        }
     }
 
-    async fn request_bytes(
+    /// Call the API as the caller and read at most `max_bytes` of the answer: `None` past
+    /// that.
+    async fn send(
         &self,
         method: &str,
         path: &str,
         body: Option<Value>,
         timeout: std::time::Duration,
-    ) -> Result<Vec<u8>, String> {
+        max_bytes: usize,
+    ) -> Result<(http::StatusCode, Option<bytes::Bytes>), String> {
         let url = guarded_url(self.base_internal_url, self.w_id, method, path, self.access)?;
         // No route scope: this server only admits `mcp:all`, several routes (hub, embeddings)
         // map to none, and `guarded_url` is what keeps a call on its route. The tag fence
@@ -394,23 +416,15 @@ impl Ctx<'_> {
             .unwrap()
             .get(self.base_internal_url)
             .cloned();
-        let (status, bytes) = match router {
+        match router {
             Some(router) => {
-                self.call_router(router, method, &url, body, scopes, timeout)
-                    .await?
+                self.call_router(router, method, &url, body, scopes, timeout, max_bytes)
+                    .await
             }
-            None => self.call_http(method, &url, body, scopes, timeout).await?,
-        };
-        if status.is_success() {
-            return Ok(bytes);
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        if text.trim().is_empty() {
-            // What a browser's request reports for an answer with no body.
-            let reason = status.canonical_reason().unwrap_or_default();
-            Err(format!("{}: {reason}", status.as_u16()))
-        } else {
-            Err(format!("{}: {}", status.as_u16(), text))
+            None => {
+                self.call_http(method, &url, body, scopes, timeout, max_bytes)
+                    .await
+            }
         }
     }
 
@@ -424,7 +438,8 @@ impl Ctx<'_> {
         body: Option<Value>,
         scopes: Option<Vec<String>>,
         timeout: std::time::Duration,
-    ) -> Result<(http::StatusCode, Vec<u8>), String> {
+        max_bytes: usize,
+    ) -> Result<(http::StatusCode, Option<bytes::Bytes>), String> {
         use tower::ServiceExt;
         let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
         // The router does not see the base URL's own path prefix.
@@ -454,10 +469,8 @@ impl Ctx<'_> {
         tokio::time::timeout(timeout, async {
             let Ok(response) = router.oneshot(request).await;
             let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((status, bytes.to_vec()))
+            let body = read_capped(response.into_body().into_data_stream(), max_bytes).await?;
+            Ok((status, body))
         })
         .await
         .map_err(|_| format!("Failed to execute request: {method} {url} timed out"))?
@@ -471,7 +484,8 @@ impl Ctx<'_> {
         body: Option<Value>,
         scopes: Option<Vec<String>>,
         timeout: std::time::Duration,
-    ) -> Result<(http::StatusCode, Vec<u8>), String> {
+        max_bytes: usize,
+    ) -> Result<(http::StatusCode, Option<bytes::Bytes>), String> {
         let method = http::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
         let token = self
             .jwt
@@ -490,8 +504,14 @@ impl Ctx<'_> {
             .await
             .map_err(|e| format!("Failed to execute request: {e}"))?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-        Ok((status, bytes.to_vec()))
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Ok((status, None));
+        }
+        let body = read_capped(response.bytes_stream(), max_bytes).await?;
+        Ok((status, body))
     }
 
     pub async fn get(&self, path: &str) -> Result<Value, String> {
@@ -547,6 +567,36 @@ impl Ctx<'_> {
             _ => base.as_str().to_string(),
         }
     }
+}
+
+/// A failed API call as the session reads it: the status code, then the answer.
+fn api_error(status: http::StatusCode, body: &str) -> String {
+    if body.trim().is_empty() {
+        // What a browser's request reports for an answer with no body.
+        let reason = status.canonical_reason().unwrap_or_default();
+        format!("{}: {reason}", status.as_u16())
+    } else {
+        format!("{}: {body}", status.as_u16())
+    }
+}
+
+/// A body read in full while it stays within `max` bytes: `None` once it passes that,
+/// without reading the rest.
+async fn read_capped<E: std::fmt::Display>(
+    stream: impl futures::Stream<Item = Result<bytes::Bytes, E>>,
+    max: usize,
+) -> Result<Option<bytes::Bytes>, String> {
+    use futures::StreamExt;
+    let mut stream = std::pin::pin!(stream);
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if body.len().saturating_add(chunk.len()) > max {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body.freeze()))
 }
 
 /// Routes outside the workspace that a tool reads.
@@ -816,10 +866,11 @@ pub(crate) async fn call_session_tool(
     name: &str,
     args: Value,
 ) -> Result<ToolOutcome, CallRefused> {
-    if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
-        return Ok(outcome(views::call(ctx, name, &args).await));
-    }
-    let result = call_generated_tool(ctx, name, &args).await?;
+    let result = if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
+        views::call(ctx, name, &args).await
+    } else {
+        call_generated_tool(ctx, name, &args).await?
+    };
     let mut outcome = outcome(result);
     if !outcome.is_error {
         outcome.images = std::mem::take(&mut *ctx.images.lock().unwrap());
