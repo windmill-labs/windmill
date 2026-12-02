@@ -178,15 +178,26 @@ onTakeOverRequest((sessionId) => {
 
 // A turn parked on the user holds every other tab on the session, so the tab it
 // waits in says so in its title, where the user looking for it can spot it.
+// Runtimes outlive the page, and every navigation rewrites the title, so the
+// prefix is reapplied on each rewrite too, not only when the waiting state moves.
 const WAITING_TITLE_PREFIX = '● Waiting for you · '
 if (BROWSER) {
+	let waiting = false
+	const applyTitle = () => {
+		const prefixed = document.title.startsWith(WAITING_TITLE_PREFIX)
+		if (waiting && !prefixed) document.title = WAITING_TITLE_PREFIX + document.title
+		else if (!waiting && prefixed)
+			document.title = document.title.slice(WAITING_TITLE_PREFIX.length)
+	}
+	new MutationObserver(applyTitle).observe(document.head, {
+		subtree: true,
+		childList: true,
+		characterData: true
+	})
 	$effect.root(() => {
 		$effect(() => {
-			const waiting = listRuntimes().some((r) => pendingActionOf(r.manager.displayMessages))
-			const base = document.title.startsWith(WAITING_TITLE_PREFIX)
-				? document.title.slice(WAITING_TITLE_PREFIX.length)
-				: document.title
-			document.title = waiting ? WAITING_TITLE_PREFIX + base : base
+			waiting = listRuntimes().some((r) => pendingActionOf(r.manager.displayMessages))
+			applyTitle()
 		})
 	})
 }

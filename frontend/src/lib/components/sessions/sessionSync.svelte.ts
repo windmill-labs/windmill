@@ -113,8 +113,13 @@ function receive(msg: SyncMsg): void {
 			break
 		}
 		case 'take-over':
-			// Only a turn of this tab's can be what the requester sees as held.
-			if (heartbeats.has(msg.sessionId)) takeOverHandler?.(msg.sessionId)
+			// Only a turn of this tab's can be what the requester sees as held. The
+			// heartbeat answers first, so the requester keeps its lock until our
+			// turn-end, through a slow stop or a move that cannot be stopped at all.
+			if (heartbeats.has(msg.sessionId)) {
+				post({ kind: 'run-heartbeat', sessionId: msg.sessionId, from: TAB_ID })
+				takeOverHandler?.(msg.sessionId)
+			}
 			break
 	}
 }
@@ -127,16 +132,18 @@ export function onTakeOverRequest(fn: (sessionId: string) => void): void {
 }
 
 /** Ask the tab driving `sessionId` to stop its turn. Its turn-end unlocks this tab
- *  through the usual catch-up; a driver that cannot answer (frozen, killed) is
- *  dropped after the grace period instead of STALE_MS. A frozen one still gets the
- *  message when it resumes and stops then, so it cannot keep the session. */
+ *  through the usual catch-up; a driver that has not answered within the grace
+ *  period (frozen, killed) is dropped then instead of at STALE_MS. A frozen one
+ *  still gets the message when it resumes and stops then, so it cannot keep the
+ *  session. */
 export function takeOver(sessionId: string): void {
+	const asked = Date.now()
 	post({ kind: 'take-over', sessionId, from: TAB_ID })
 	setTimeout(() => {
 		const prefix = sessionId + ':'
 		for (const [key, entry] of remoteRuns) {
 			// A slot already ending holds only until its catch-up settles.
-			if (key.startsWith(prefix) && !entry.ending) remoteRuns.delete(key)
+			if (key.startsWith(prefix) && !entry.ending && entry.at < asked) remoteRuns.delete(key)
 		}
 	}, TAKE_OVER_GRACE_MS)
 }
