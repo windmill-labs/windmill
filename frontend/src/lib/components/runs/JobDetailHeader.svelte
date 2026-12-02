@@ -361,13 +361,13 @@
 				title={triggerInfoText}
 			>
 				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
-				<span class="truncate flex-shrink min-w-0">{triggerInfoText}</span>
+				<span class="truncate flex-shrink min-w-0">{triggerInfo()?.detail ?? displayValue}</span>
 				<ExternalLink size={12} class="flex-shrink-0" />
 			</a>
 		{:else}
 			<span class="flex items-center gap-1 min-w-0" title={triggerInfoText}>
 				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
-				<span class="truncate">{triggerInfoText}</span>
+				<span class="truncate">{triggerInfo()?.detail ?? displayValue}</span>
 			</span>
 		{/if}
 	{:else if href}
