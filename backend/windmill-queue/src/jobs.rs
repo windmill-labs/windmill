@@ -8475,7 +8475,7 @@ async fn push_inner<'c, 'd>(
         ),
         inserted_job_token AS (
             INSERT INTO job_token (job_id, workspace_id, token_prefix)
-            SELECT $1, $2, $49::varchar WHERE $49::varchar IS NOT NULL
+            SELECT $1, $2, $49::varchar WHERE EXISTS (SELECT 1 FROM token WHERE token_prefix = $49::varchar)
             ON CONFLICT (job_id) DO NOTHING
         )
         INSERT INTO v2_job_queue
@@ -8537,8 +8537,9 @@ async fn push_inner<'c, 'd>(
         // From the pusher's identity, not `job_authed`: a run on behalf of another identity
         // re-fetches its permissions, but was still started through the same client.
         authed.and_then(|a| a.mcp_client.as_deref()),
-        // Only a token row's prefix: workers push steps with a `job-span-<id>` span instead,
-        // and those runs are already linked to the job that pushed them.
+        // Recorded only when a token row has this prefix (the statement checks): a guest JWT
+        // carries the JWT's own first characters, the same for every guest. The length check
+        // spares that lookup to the `job-span-<id>` of the steps workers push.
         token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
     )
     .execute(&mut *tx)
