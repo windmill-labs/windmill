@@ -44,9 +44,7 @@ const PREVIEW_BYTES: u64 = 32 * 1024;
 const RESULT_BUDGET: usize = 48 * 1024;
 /// Kept free for the note a preview adds once it is cut.
 const NOTE_ROOM: usize = 2048;
-const PARQUET_PREVIEW_ROWS: usize = 50;
-/// The CSV preview endpoint parses at most this many rows, whatever length it is asked.
-const CSV_PREVIEW_ROWS: usize = 20;
+const TABLE_PREVIEW_ROWS: usize = 50;
 const MAX_CELL_CHARS: usize = 1000;
 const DEFAULT_QUERY_ROWS: u64 = 50;
 const MAX_QUERY_ROWS: u64 = 500;
@@ -194,30 +192,44 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         out.insert("link".into(), link.into());
     }
 
-    if key.to_lowercase().ends_with(".parquet") {
+    // A table file reads as the result card and the S3 file browser show it: rows parsed by
+    // the server, with typed columns.
+    if let Some(endpoint) = table_endpoint(key) {
         let preview = ctx
             .get(&with_query(
-                ctx.ws(&format!(
-                    "job_helpers/load_parquet_preview/{}",
-                    path_enc(key)
-                )),
+                ctx.ws(&format!("job_helpers/{endpoint}/{}", path_enc(key))),
                 &[
-                    ("limit", Some(&PARQUET_PREVIEW_ROWS.to_string())),
+                    ("limit", Some(&TABLE_PREVIEW_ROWS.to_string())),
                     ("storage", storage),
                 ],
             ))
-            .await?;
-        let rows = array(preview.get("rows"));
-        fit_table(
-            &mut out,
-            array(preview.get("columns")),
-            array(preview.get("column_types")),
-            rows,
-            0,
-            rows.len() == PARQUET_PREVIEW_ROWS,
-        );
-        add_note(&mut out, QUERY_HINT);
-    } else if is_image_key(key) {
+            .await;
+        match preview {
+            Ok(preview) => {
+                if let Some(separator) = preview.get("csv_separator").filter(|s| s.is_string()) {
+                    out.insert("csv_separator".into(), separator.clone());
+                }
+                let rows = array(preview.get("rows"));
+                fit_table(
+                    &mut out,
+                    array(preview.get("columns")),
+                    array(preview.get("column_types")),
+                    rows,
+                    0,
+                    rows.len() == TABLE_PREVIEW_ROWS,
+                );
+                add_note(&mut out, QUERY_HINT);
+                return Ok(pretty(&Value::Object(out)));
+            }
+            // A CSV the table reader refuses, with ragged rows or a stray quote, still has
+            // text to show.
+            Err(e) if endpoint == "load_csv_preview" => {
+                out.insert("table".into(), format!("not read as a table: {e}").into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if is_image_key(key) {
         if size > MAX_IMAGE_BYTES {
             out.insert("image".into(), "not attached: larger than 3.75 MB".into());
         } else {
@@ -256,9 +268,7 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         match preview["content"].as_str() {
             Some(content) => {
                 out.insert("content_type".into(), preview["content_type"].clone());
-                let csv_cut =
-                    preview["content_type"] == "Csv" && content.lines().count() > CSV_PREVIEW_ROWS;
-                fit_text(&mut out, content, length < size, csv_cut);
+                fit_text(&mut out, content, length < size);
             }
             None => {
                 // The endpoint's "Preview is not available" reads to a model as if the user
@@ -275,10 +285,6 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                     format!("Not read by this tool: {reason}.").into(),
                 );
             }
-        }
-        // The text preview reads no .jsonl or .ndjson, which query_s3_table does.
-        if table_endpoint(key).is_some() {
-            add_note(&mut out, QUERY_HINT);
         }
     }
     Ok(pretty(&Value::Object(out)))
@@ -524,18 +530,11 @@ fn room(out: &Map<String, Value>) -> usize {
     RESULT_BUDGET.saturating_sub(pretty_len(&Value::Object(out.clone()), 0) + NOTE_ROOM)
 }
 
-fn fit_text(out: &mut Map<String, Value>, content: &str, file_cut: bool, csv_cut: bool) {
+fn fit_text(out: &mut Map<String, Value>, content: &str, file_cut: bool) {
     let shown = cut_escaped(content, room(out));
-    let mut notes = vec![];
-    if csv_cut {
-        notes.push(format!("The first {CSV_PREVIEW_ROWS} rows only."));
-    }
-    if file_cut || shown.len() < content.len() {
-        notes.push("Only the start of the file.".to_string());
-    }
     out.insert("preview".into(), shown.into());
-    if !notes.is_empty() {
-        out.insert("note".into(), notes.join(" ").into());
+    if file_cut || shown.len() < content.len() {
+        out.insert("note".into(), "Only the start of the file.".into());
     }
 }
 
@@ -741,12 +740,7 @@ mod tests {
         };
 
         let mut out = file();
-        fit_text(
-            &mut out,
-            &"\u{1}".repeat(PREVIEW_BYTES as usize),
-            false,
-            false,
-        );
+        fit_text(&mut out, &"\u{1}".repeat(PREVIEW_BYTES as usize), false);
         let shown = fits(out);
         assert_eq!(shown["note"], "Only the start of the file.");
 

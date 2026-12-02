@@ -522,6 +522,7 @@
 			storage={slot.file.storage}
 			workspace={workspaceId || undefined}
 			showMetadata
+			table
 		/>
 	</div>
 {:else if slot.kind === 'image' && mounted}

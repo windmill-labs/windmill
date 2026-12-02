@@ -115,7 +115,7 @@ const listS3FilesToolDef = createToolDef(
 const readS3FileToolDef = createToolDef(
 	readS3FileSchema,
 	'read_s3_file',
-	"Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text, JSON or CSV file, the first rows of a Parquet file, or the image itself for a png, jpeg, gif or webp of up to 3.75 MB, which you then see. Other files return their metadata only."
+	"Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 3.75 MB, which you then see. Other files return their metadata only."
 )
 const queryS3TableToolDef = createToolDef(
 	queryS3TableSchema,
