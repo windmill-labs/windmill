@@ -4459,7 +4459,9 @@ async fn import_pg_database(
     };
     let extensions =
         crate::datatable_extensions::read_extension_plan(&db, &source_pg, schema_only).await?;
-    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
+    let dump = extensions
+        .dump(&db, &source_pg, schema_only, no_acl)
+        .await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
@@ -8581,7 +8583,10 @@ async fn clone_scripts(
                  WHEN on_behalf_of LIKE 'g/%' THEN
                     (SELECT on_behalf_of WHERE EXISTS (
                         SELECT 1 FROM group_ g WHERE g.workspace_id = $1::varchar
-                          AND g.name = substring(on_behalf_of from 3)))
+                          AND g.name = substring(on_behalf_of from 3)
+                        UNION ALL
+                        SELECT 1 FROM instance_group ig
+                          WHERE ig.name = substring(on_behalf_of from 3)))
                  ELSE
                     (SELECT on_behalf_of WHERE EXISTS (
                         SELECT 1 FROM usr u WHERE u.workspace_id = $1::varchar
@@ -8828,7 +8833,10 @@ fn principal_resolves_sql(principal: &str) -> String {
                        OR pw.email = substring({principal} from 3)))
               WHEN {principal} LIKE 'g/%' THEN EXISTS (
                 SELECT 1 FROM group_ g WHERE g.workspace_id = $1
-                  AND g.name = substring({principal} from 3))
+                  AND g.name = substring({principal} from 3)
+                UNION ALL
+                SELECT 1 FROM instance_group ig
+                  WHERE ig.name = substring({principal} from 3))
               ELSE EXISTS (
                 SELECT 1 FROM usr u WHERE u.workspace_id = $1 AND u.username = {principal}
                 UNION ALL
@@ -9010,7 +9018,10 @@ async fn clone_flows(
                     WHEN on_behalf_of LIKE 'g/%' THEN
                        (SELECT on_behalf_of WHERE EXISTS (
                            SELECT 1 FROM group_ g WHERE g.workspace_id = $2::varchar
-                             AND g.name = substring(on_behalf_of from 3)))
+                             AND g.name = substring(on_behalf_of from 3)
+                           UNION ALL
+                           SELECT 1 FROM instance_group ig
+                             WHERE ig.name = substring(on_behalf_of from 3)))
                     ELSE
                        (SELECT on_behalf_of WHERE EXISTS (
                            SELECT 1 FROM usr u WHERE u.workspace_id = $2::varchar
@@ -11974,7 +11985,7 @@ async fn archive_workspace(
         .fetch_optional(&db)
         .await?
         .unwrap_or(false)
-        && !authed.admin_withheld;
+            && !authed.admin_withheld;
         if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
             return Err(Error::PermissionDenied(format!(
                 "Archiving dev workspace '{w_id}' requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"

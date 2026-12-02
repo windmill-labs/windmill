@@ -812,7 +812,8 @@ async fn test_folder_default_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
 }
 
 /// An instance group (e.g. SCIM-provisioned) has no `group_` row in the workspace, yet is a
-/// valid `g/` principal: a folder rule or an explicit on_behalf_of naming it must deploy.
+/// valid `g/` principal: a folder rule or an explicit on_behalf_of naming it must deploy, and a
+/// fork must keep it.
 #[sqlx::test(fixtures("folder_default_permissioned_as"))]
 async fn test_instance_group_permissioned_as(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -837,19 +838,20 @@ async fn test_instance_group_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
     .await?;
     assert_eq!(resp.status(), 200, "create folder: {}", resp.text().await?);
 
-    let stored_on_behalf_of = |path: &'static str| {
+    let stored_on_behalf_of_in = |w_id: &'static str, path: &'static str| {
         let db = db.clone();
         async move {
             sqlx::query!(
                 "SELECT on_behalf_of FROM script WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
                 path,
-                "test-workspace"
+                w_id
             )
             .fetch_one(&db)
             .await
             .map(|r| r.on_behalf_of)
         }
     };
+    let stored_on_behalf_of = |path: &'static str| stored_on_behalf_of_in("test-workspace", path);
 
     let resp = authed(
         client().post(format!("{base}/scripts/create")),
@@ -913,6 +915,39 @@ async fn test_instance_group_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
             .await?
             .as_deref(),
         Some("g/scim-group")
+    );
+
+    let mut unknown = new_script("u/test-user/unknown");
+    unknown["on_behalf_of"] = json!("g/no-such-group");
+    unknown["preserve_on_behalf_of"] = json!(true);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&unknown)
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        400,
+        "a group in neither table is still refused: {}",
+        resp.text().await?
+    );
+
+    let resp = authed(
+        client().post(format!("{base}/workspaces/create_fork")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({ "id": "wm-fork-ig", "name": "ig" }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "create fork: {}", resp.text().await?);
+    assert_eq!(
+        stored_on_behalf_of_in("wm-fork-ig", "f/hub/from_rule")
+            .await?
+            .as_deref(),
+        Some("g/scim-group"),
+        "a fork keeps an instance-group identity"
     );
 
     Ok(())
