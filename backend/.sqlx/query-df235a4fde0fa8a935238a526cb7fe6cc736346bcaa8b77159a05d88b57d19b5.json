@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT content, lock, language AS \"language: ScriptLang\", envs, codebase IS NOT NULL AS \"has_codebase!\", hash, job_token_scopes IS NOT NULL AS \"restricted!\", dedicated_worker IS TRUE AS \"dedicated!\" FROM script WHERE path = $1 AND workspace_id = $2 AND\n                            archived = false AND lock IS not NULL AND lock_error_logs IS NULL ORDER BY created_at DESC LIMIT 1",
+  "query": "SELECT content, lock, language AS \"language: ScriptLang\", envs, codebase IS NOT NULL AS \"has_codebase!\", hash, job_token_scopes IS NOT NULL AS \"restricted!\", dedicated_worker IS TRUE AS \"dedicated!\", on_behalf_of, created_by FROM script WHERE path = $1 AND workspace_id = $2 AND\n                            archived = false AND lock IS not NULL AND lock_error_logs IS NULL ORDER BY created_at DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -75,6 +75,16 @@
         "ordinal": 7,
         "name": "dedicated!",
         "type_info": "Bool"
+      },
+      {
+        "ordinal": 8,
+        "name": "on_behalf_of",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 9,
+        "name": "created_by",
+        "type_info": "Varchar"
       }
     ],
     "parameters": {
@@ -91,8 +101,10 @@
       null,
       false,
       null,
-      null
+      null,
+      true,
+      false
     ]
   },
-  "hash": "076c58a3a79befeb4258d4fcb8fae800ba5f2b4c1553e0456f8725cee1088160"
+  "hash": "df235a4fde0fa8a935238a526cb7fe6cc736346bcaa8b77159a05d88b57d19b5"
 }

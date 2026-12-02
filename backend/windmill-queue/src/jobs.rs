@@ -9469,6 +9469,8 @@ async fn restarted_flows_resolution(
 // Wrapper struct to send both job and optional flow_runners to dedicated workers
 pub struct DedicatedWorkerJob {
     pub job: Arc<MiniPulledJob>,
+    /// The job's own token.
+    pub token: String,
     pub flow_runners: Option<Arc<FlowRunners>>,
     pub done_tx: Option<oneshot::Sender<()>>,
 }
@@ -9478,6 +9480,22 @@ pub struct FlowRunners {
     pub runners: HashMap<String, Sender<DedicatedWorkerJob>>,
     pub handles: Vec<JoinHandle<()>>,
     pub job_id: Uuid,
+    /// What the jobs of the flow's own steps have as `flow_innermost_root_job`.
+    pub root_job: Uuid,
+    pub permissioned_as: String,
+}
+
+impl FlowRunners {
+    /// The runner of a job's step. Step ids are unique within a flow only, and the jobs of a
+    /// flow the loop calls also come with the loop's runners.
+    pub fn for_job(&self, job: &MiniPulledJob) -> Option<&Sender<DedicatedWorkerJob>> {
+        if job.flow_innermost_root_job != Some(self.root_job)
+            || job.permissioned_as != self.permissioned_as
+        {
+            return None;
+        }
+        self.runners.get(job.flow_step_id.as_ref()?)
+    }
 }
 
 impl Drop for FlowRunners {

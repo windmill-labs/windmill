@@ -363,7 +363,7 @@
 								title: mod.value.parallel ? SQUASH_PARALLEL_CONFLICT : undefined,
 								right: 'Squash',
 								rightTooltip:
-									'Squashing a for loop runs all iterations on the same worker, using a single runner per step for the entire loop. This eliminates cold starts between iterations for supported languages (Bun, Deno, and Python).',
+									'Squashing a for loop runs all iterations on the same worker, using a single runner per step for the entire loop. This eliminates cold starts between iterations for supported languages (Bun, Deno, and Python). Workers that run jobs in nsjail ignore it and run each iteration as a regular job.',
 								rightDocumentationLink: 'https://www.windmill.dev/docs/flows/flow_loops'
 							}}
 						/>

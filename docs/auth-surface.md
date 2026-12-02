@@ -198,8 +198,8 @@ Symbols, not line numbers, are cited: they drift less.
   trusted, so a restricted job token, even an admin's, can only place a job it starts in its own
   run (`unclaimable_run_lineage`); a route that
   authenticates a token itself instead of through the route layer must call
-  `check_job_token_scope`. A restricted job never runs on a dedicated worker, which uses its own
-  unscoped token for every job. `$var:`/`$res:` args are resolved through the API with the job's
+  `check_job_token_scope`. A restricted job never runs on a dedicated worker, which shares its
+  process between jobs. `$var:`/`$res:` args are resolved through the API with the job's
   own token, so they need read scopes. A deploy that omits the setting keeps the deployed value
   and `null` clears it, so an unaware client cannot drop a restriction; setting one is refused
   until every worker supports it, since an older worker mints without it. The OIDC
