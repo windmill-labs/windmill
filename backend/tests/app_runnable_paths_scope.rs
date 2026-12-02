@@ -25,9 +25,8 @@ async fn test_runnable_app_paths_filtered_by_token_scope(db: Pool<Postgres>) -> 
 
     for (id, path) in [(999801i64, "u/test-user/a"), (999802, "u/test-user-2/b")] {
         sqlx::query(
-            "INSERT INTO app (id, workspace_id, path, summary, policy, versions, extra_perms)
-             VALUES ($1, 'test-workspace', $2, '', '{}'::jsonb, '{}',
-                     '{\"u/test-user\": true}'::jsonb)",
+            "INSERT INTO app (id, workspace_id, path, summary, policy, versions)
+             VALUES ($1, 'test-workspace', $2, '', '{}'::jsonb, '{}')",
         )
         .bind(id)
         .bind(path)

@@ -2898,7 +2898,7 @@ async fn list_paths_from_workspace_runnable(
     let mut tx = user_db.begin(&authed).await?;
     let mut runnables = sqlx::query_scalar!(
         r#"SELECT a.path
-            FROM workspace_runnable_dependencies wru
+            FROM workspace_runnable_dependencies wru 
             JOIN app a
                 ON wru.app_path = a.path AND wru.workspace_id = a.workspace_id
             WHERE wru.runnable_path = $1 AND wru.runnable_is_flow = $2 AND wru.workspace_id = $3"#,
