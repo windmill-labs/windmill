@@ -10055,6 +10055,25 @@ async fn apply_forked_datatable(
     .execute(&mut **tx)
     .await?;
 
+    // The rule the copy was made with: a pointer handed down by the settings clone carries none,
+    // and the source's may have been saved since the copy was made.
+    sqlx::query(
+        r#"UPDATE workspace_settings
+           SET datatable = CASE WHEN $3::jsonb IS NULL
+               THEN datatable #- ARRAY['datatables', $2, 'schema_only_tables']
+               ELSE jsonb_set(datatable, ARRAY['datatables', $2, 'schema_only_tables'], $3::jsonb)
+           END
+           WHERE workspace_id = $1"#,
+    )
+    .bind(forked_w_id)
+    .bind(&fdt.name)
+    .bind(
+        (!copy.schema_only_tables.is_empty())
+            .then(|| serde_json::json!(copy.schema_only_tables)),
+    )
+    .execute(&mut **tx)
+    .await?;
+
     Ok(())
 }
 

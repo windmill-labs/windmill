@@ -321,9 +321,12 @@ async fn read_schema_only_tables(
                  UNION
                  SELECT i.inhrelid FROM pg_inherits i JOIN emptied e ON i.inhparent = e.oid
              )
-             SELECT DISTINCT format('%s references %s', k.conrelid::regclass, k.confrelid::regclass)
+             SELECT DISTINCT format(
+                 '%s references %s',
+                 COALESCE(pg_partition_root(k.conrelid), k.conrelid::regclass),
+                 COALESCE(pg_partition_root(k.confrelid), k.confrelid::regclass))
              FROM pg_constraint k
-             WHERE k.contype = 'f' AND k.conparentid = 0
+             WHERE k.contype = 'f'
                AND k.confrelid IN (SELECT oid FROM emptied)
                AND k.conrelid NOT IN (SELECT oid FROM emptied)
                AND k.conrelid NOT IN (

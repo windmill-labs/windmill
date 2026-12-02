@@ -54,6 +54,9 @@ pub(crate) struct MadeCopy {
     pub(crate) connection: Option<ConnectionSnapshot>,
     /// What the copy goes without, for the user who forked.
     pub(crate) warnings: Vec<String>,
+    /// The source's `schema_only_tables` the copy was made with, which the fork's entry takes: a
+    /// save to the source's while it was copied must not leave the two disagreeing.
+    pub(crate) schema_only_tables: Vec<String>,
 }
 
 /// What a resource-backed data table's connection is resolved from: its resource, and every
@@ -306,6 +309,15 @@ fn same_source(a: &GoverningDatatable, b: &GoverningDatatable) -> bool {
                 .is_some_and(|d| d.resource_type.is_windmill_managed()))
 }
 
+fn pattern_set(governing: &GoverningDatatable) -> BTreeSet<&str> {
+    governing
+        .datatable
+        .schema_only_tables
+        .iter()
+        .map(String::as_str)
+        .collect()
+}
+
 /// Data tables on one database get one copy, made as the first of them asks.
 fn ensure_shares_copy(
     first: &str,
@@ -322,7 +334,7 @@ fn ensure_shares_copy(
         )));
     }
     if behavior == DataTableForkBehavior::SchemaAndData
-        && first_governing.datatable.schema_only_tables != governing.datatable.schema_only_tables
+        && pattern_set(first_governing) != pattern_set(governing)
     {
         return Err(Error::BadRequest(format!(
             "Data tables '{}' and '{}' use the same database, which the fork copies once, but \
@@ -559,6 +571,7 @@ async fn make_copy(
                 .into_iter()
                 .map(|w| format!("Data table '{}': {w}", request.name))
                 .collect(),
+            schema_only_tables: governing.datatable.schema_only_tables.clone(),
         }),
         Err(e) => {
             if let Err(drop_err) = drop_copy(db, &source_database, request.dbname).await {
