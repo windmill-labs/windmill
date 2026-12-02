@@ -23,8 +23,10 @@ import {
   readConfigFile,
 } from "../../core/conf.ts";
 
-/** Wait for a fork creation started in the background, by the id its request answered with. */
-/** Resolves to what the created fork goes without. */
+/**
+ * Wait for a fork creation started in the background, by the id its request answered with.
+ * Resolves to what the created fork goes without.
+ */
 async function waitForForkCreation(
   parentWorkspace: string,
   creationId: string,
