@@ -4369,13 +4369,8 @@ pub async fn handle_wac_v2_output(
                 windmill_common::variables::approval_token_from_key(&wkey, job.id)?;
 
             let (resume_url, cancel_url, approval_page_url) = {
-                use hmac::{Hmac, Mac};
-                use sha2::Sha256;
-                let mut mac = Hmac::<Sha256>::new_from_slice(wkey.as_bytes())
-                    .map_err(|e| error::Error::internal_err(format!("HMAC key error: {e}")))?;
-                mac.update(job.id.as_bytes());
-                mac.update(resume_id.to_be_bytes().as_ref());
-                let signature = hex::encode(mac.finalize().into_bytes());
+                let signature =
+                    windmill_common::variables::resume_signature(&wkey, job.id, resume_id, None)?;
 
                 let base_url = (**windmill_common::BASE_URL.load()).clone();
                 let w_id = &job.workspace_id;
