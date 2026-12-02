@@ -1769,6 +1769,11 @@ paths:
                     description: the part of the copy a running fork is in
                   error:
                     type: string
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+                    description: what a completed fork goes without, such as objects its data table copies could not carry
                 required:
                   - status
 
@@ -41308,6 +41313,14 @@ components:
               migrations_enabled:
                 type: boolean
                 description: Whether the SQL migrations feature is opted in for this data table
+              schema_only_tables:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Tables a fork's copy with data copies without their rows, as `[schema.]name`
+                  patterns where `*` matches any characters and an unqualified name matches in
+                  every schema.
               forked_from:
                 type: object
                 description: Fork origin info with schema snapshot
