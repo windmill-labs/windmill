@@ -68,7 +68,8 @@ import type { RawAppDomQuery } from '$lib/components/raw_apps/rawAppDom'
 import { dataUrlToImagePart, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
 import { sanitizeAttachmentName, textLineCount, type AttachedTextFile } from '../textFileUtils'
 import { modelSupportsVision } from '../../modelConfig'
-import { tryGetCurrentModel, type SessionAi } from '$lib/aiStore'
+import { type SessionAi } from '$lib/aiStore'
+import { sessionModel } from './sessionModel'
 import { isChromiumBrowser } from '$lib/utils'
 import { isCloudHosted } from '$lib/cloud'
 import { BROWSER } from 'esm-env'
@@ -4142,26 +4143,45 @@ export const globalTools: SessionTool<{}>[] = [
 		planModeSafe: true,
 		lookup: true,
 		showDetails: true,
-		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+		fn: async ({ args, workspace, toolId, toolCallbacks, helpers }) => {
 			const parsed = getRunSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, {
 				content: parsed.step
 					? `Fetching result of step ${parsed.step} in run ${parsed.id}...`
 					: `Inspecting run ${parsed.id}...`
 			})
-			const { text, effects } = await runOnServer('get_run', workspace, args)
+			const model = sessionModel(helpers)
+			const { text, effects, images } = await runOnServer('get_run', workspace, args, {
+				reads_images: !model || modelSupportsVision(model.provider, model.model)
+			})
 			const jobId = effects.flatMap((e) => (e.type === 'inspected_run' ? [e.job_id] : []))[0]
+			const caption = parsed.step
+				? `Image(s) from step ${parsed.step} of run ${parsed.id}:`
+				: `Image(s) from run ${parsed.id}:`
+			const decoded = await Promise.all(
+				(images ?? []).map(({ data, mime_type }) =>
+					normalizeImageDataUrl(`data:${mime_type};base64,${data}`).catch(() => undefined)
+				)
+			)
+			const attached = decoded.filter((image): image is AttachedImage => image !== undefined)
+			for (const image of attached) toolCallbacks.attachToolImage?.(toolId, { image, caption })
+			// The server's note counts these as attached; the model must not look for them.
+			const lost = (images?.length ?? 0) - attached.length
+			const result =
+				lost > 0
+					? `${text}\n\n${lost} of the attached images could not be decoded and are not in the following message.`
+					: text
 			toolCallbacks.setToolStatus(toolId, {
 				content: parsed.step
 					? `Fetched result of step ${parsed.step} in run ${parsed.id}`
 					: `Inspected run ${parsed.id}`,
-				result: text,
+				result,
 				// The card reads the run itself from here; the model only ever gets `text`.
 				...(jobId
 					? { inspectedRun: { jobId, workspace, runId: parsed.id, step: parsed.step } }
 					: {})
 			})
-			return text
+			return result
 		}
 	},
 	{
@@ -4818,8 +4838,7 @@ export const globalTools: SessionTool<{}>[] = [
 			// A known text-only model would reject the follow-up image message and fail
 			// the turn, so refuse before capturing rather than buffer an image it can
 			// never read. The model is re-read here because it can change between turns.
-			const sessionAi = (ctx.helpers as GlobalToolHelpers | undefined)?.sessionAi
-			const model = sessionAi ? sessionAi().model : tryGetCurrentModel()
+			const model = sessionModel(ctx.helpers)
 			if (model && !modelSupportsVision(model.provider, model.model)) {
 				const cannotSee = `${model.model} cannot read images, so a screenshot would be discarded. Ask the user to describe what looks wrong, or to switch to a model that supports images.`
 				ctx.toolCallbacks.setToolStatus(ctx.toolId, {
