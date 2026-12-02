@@ -11004,12 +11004,6 @@ paths:
                       description: the label the hub curates for the integration, null or absent where it names none
                       type: string
                       nullable: true
-                    approved_scripts:
-                      description: how many standalone scripts of the integration are approved, of every kind, absent on a hub that does not count them
-                      type: integer
-                    read_only_scripts:
-                      description: how many of the approved scripts are read-only, absent on a hub that does not count them
-                      type: integer
                   required:
                     - name
 

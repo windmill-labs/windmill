@@ -11,7 +11,7 @@
 	import { listHubIntegrationsShared } from '$lib/components/displayNameLoaders'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { disableHubStore, hubBaseUrlStore } from '$lib/stores'
-	import type { HubAccess, HubAccessList, ListHubIntegrationsResponse } from '$lib/gen'
+	import type { HubAccess, HubAccessList } from '$lib/gen'
 	import { ChevronDown, ExternalLink, SquareCheckBig, X } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { fly } from 'svelte/transition'
@@ -30,22 +30,16 @@
 	let { value, saved, readOnly = false, onchange }: Props = $props()
 
 	const BULK_WRITE_CONFIRM = 10
-	const COUNT_CAP = 500
 
-	type HubEntry = ListHubIntegrationsResponse[number]
-	/** Hub entries by lowercased name, which is how the server reads the list and the Hub's
-	 *  integration page its slug. The Hub can hold both `Slack` and `slack`, and counts each apart. */
-	let hubNames: Record<string, HubEntry[]> = $state({})
+	/** The Hub's integrations, lowercased as the server reads the list and the Hub's integration
+	 *  page its slug: the Hub can hold both `Slack` and `slack`. */
+	let hubNames: Set<string> = $state(new Set())
 	let loading = $state(!$disableHubStore)
 	let hubUnavailable = $state($disableHubStore)
 	if (!$disableHubStore) {
 		listHubIntegrationsShared()
 			.then(
-				(i) => {
-					const names: Record<string, HubEntry[]> = {}
-					for (const e of i) (names[e.name.toLowerCase()] ??= []).push(e)
-					hubNames = names
-				},
+				(i) => (hubNames = new Set(i.map((e) => e.name.toLowerCase()))),
 				() => (hubUnavailable = true)
 			)
 			.finally(() => (loading = false))
@@ -57,7 +51,7 @@
 		const first = new Set(Object.keys(saved))
 		const names = readOnly
 			? Object.keys(value)
-			: [...first, ...Object.keys(value), ...Object.keys(hubNames)]
+			: [...first, ...Object.keys(value), ...hubNames]
 		return Array.from(new Set(names))
 			.map((name) => ({ name, label: integrationDisplayName(name) }))
 			.sort(
@@ -193,18 +187,6 @@
 	const everyAllowed = $derived(
 		!readOnly && !hubUnavailable && all.every(({ name }) => level(name) !== 'none')
 	)
-
-	const capped = (n: number) => (n > COUNT_CAP ? `${COUNT_CAP}+` : `${n}`)
-	/** Summed over every spelling; nothing on a Hub that does not count. */
-	function countsLabel(name: string): string | undefined {
-		const entries = hubNames[name] ?? []
-		if (entries.length === 0 || entries.some((e) => e.approved_scripts === undefined)) return
-		const total = entries.reduce((n, e) => n + (e.approved_scripts ?? 0), 0)
-		const readOnly = entries.reduce((n, e) => n + (e.read_only_scripts ?? 0), 0)
-		return total === 0
-			? 'No approved script'
-			: `${capped(total)} ${total === 1 ? 'script' : 'scripts'}, ${capped(readOnly)} read-only`
-	}
 </script>
 
 {#snippet icon(name: string)}
@@ -285,8 +267,7 @@
 				{:else}
 					<div class="flex flex-col divide-y divide-border-light">
 						{#each shown as { name, label } (name)}
-							{@const page = hubNames[name] && `${$hubBaseUrlStore}/integrations/${name}`}
-							{@const count = countsLabel(name)}
+							{@const page = hubNames.has(name) && `${$hubBaseUrlStore}/integrations/${name}`}
 							<div class="group/row flex items-center gap-3 px-3 py-1.5 hover:bg-surface-hover">
 								<!-- As on Home: the icon until the row is hovered or anything is selected, then
 								     the checkbox, stacked so nothing shifts. -->
@@ -334,9 +315,6 @@
 										</Button>
 									{:else}
 										<span class="text-xs font-semibold text-emphasis truncate">{label}</span>
-									{/if}
-									{#if count}
-										<span class="text-2xs text-secondary">{count}</span>
 									{/if}
 								</div>
 								{#if level(name) !== savedLevel(name)}
