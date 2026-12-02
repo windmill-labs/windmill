@@ -4,6 +4,7 @@ import {
 	accessLabel,
 	connectsSeparately,
 	defaultConnection,
+	editsHint,
 	servedOn,
 	toolsetLevel
 } from './workspaceAccess'
@@ -36,12 +37,11 @@ it('names the lower of the picked access and the workspace one', () => {
 	expect(accessLabel({ ...ws('a', 'runnables'), runnables: 12 }, 'full')).toBe(
 		'12 scripts and flows as tools'
 	)
-	expect(
-		accessLabel(
-			{ ...ws('a', 'run_and_edit'), edits: ['variables', 'schedules', 'triggers'] },
-			'full'
-		)
-	).toBe('Read and run, edit variables, schedules and triggers')
+	const edits = { ...ws('a', 'run_and_edit'), edits: ['variables', 'schedules', 'triggers'] }
+	expect(accessLabel(edits, 'full')).toBe('Read, run and edit')
+	expect(editsHint(edits)).toBe(
+		'Explore, run deployed scripts, flows and agents, and edit variables, schedules and triggers.'
+	)
 	expect(accessLabel(ws('a', 'run_and_edit'), 'read_run')).toBe('Read and run')
 	expect(accessLabel(ws('a', 'read_only'), 'read_run')).toBe('Read only')
 	expect(accessLabel(ws('a', 'read_only'), 'selected')).toBe('Not available')

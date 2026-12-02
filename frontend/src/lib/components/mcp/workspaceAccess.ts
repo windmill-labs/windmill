@@ -7,7 +7,7 @@ export type WorkspaceAccess = McpWorkspaceAccess['access']
 
 const LABELS: Record<WorkspaceAccess, string> = {
 	build_and_run: 'Build and run',
-	run_and_edit: 'Read and run',
+	run_and_edit: 'Read, run and edit',
 	read_and_run: 'Read and run',
 	read_only: 'Read only',
 	runnables: 'Scripts and flows as tools',
@@ -40,13 +40,16 @@ export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): s
 		return `${runnables} ${runnables === 1 ? 'script or flow' : 'scripts and flows'} as tools`
 	}
 	if (picked === 'read_run' && access !== 'read_only') return LABELS.read_and_run
-	if (access === 'run_and_edit') {
-		const edits = workspace.edits ?? []
-		const last = edits.at(-1)
-		const listed = edits.length > 1 ? `${edits.slice(0, -1).join(', ')} and ${last}` : last
-		return listed ? `${LABELS.run_and_edit}, edit ${listed}` : LABELS.run_and_edit
-	}
 	return LABELS[access]
+}
+
+/** What a role that edits only some kinds lets the client do; the label stays short. */
+export function editsHint(workspace: McpWorkspaceAccess): string | undefined {
+	const edits = workspace.edits ?? []
+	if (workspace.access !== 'run_and_edit' || edits.length === 0) return undefined
+	const last = edits.at(-1)
+	const listed = edits.length > 1 ? `${edits.slice(0, -1).join(', ')} and ${last}` : last
+	return `Explore, run deployed scripts, flows and agents, and edit ${listed}.`
 }
 
 /** The covered workspaces a connection serves. One set to scripts and flows as tools is served

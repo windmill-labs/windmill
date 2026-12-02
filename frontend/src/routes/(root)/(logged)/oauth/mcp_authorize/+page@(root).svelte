@@ -24,6 +24,7 @@
 	import {
 		accessLabel,
 		defaultConnection,
+		editsHint,
 		givesAnything,
 		servedOn,
 		toolsetLevel,
@@ -198,7 +199,7 @@
 					? 'Nothing the client can use there with this access.'
 					: isTools(ws[0])
 						? 'The scripts and flows your role offers, each as its own tool, and nothing else.'
-						: ACCESS_HINTS[level ?? access]
+						: ((level === 'full' && editsHint(ws[0])) || ACCESS_HINTS[level ?? access])
 			return {
 				label,
 				ws,
