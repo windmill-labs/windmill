@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.895.1](https://github.com/windmill-labs/windmill/compare/v1.895.0...v1.895.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* reconnect GCP pull triggers whose streaming pull stops ([#12805](https://github.com/windmill-labs/windmill/issues/12805)) ([de40457](https://github.com/windmill-labs/windmill/commit/de40457c34de45037cfdd3eb89eac71d528156d4))
+
 ## [1.895.0](https://github.com/windmill-labs/windmill/compare/v1.894.1...v1.895.0) (2026-12-02)
 
 
