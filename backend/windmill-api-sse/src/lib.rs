@@ -264,6 +264,9 @@ impl Job {
         Ok(())
     }
 
+    /// Fills the token that started the run. Reads through `db` with no check of its own: the
+    /// caller MUST have verified the requester's read access to this job first, and must not
+    /// call it for a caller reaching the job only through an approval link or a public share.
     pub async fn fetch_token_origin(
         &mut self,
         db: &sqlx::Pool<sqlx::Postgres>,
