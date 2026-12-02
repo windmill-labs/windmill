@@ -39,6 +39,7 @@ export function setPendingUserActionResolver(
 export function disposeRuntime(sessionId: string) {
 	const runtime = runtimes.get(sessionId)
 	if (!runtime) return
+	unviewedHolds.delete(sessionId)
 	runtime.manager.cancel('runtime disposed')
 	runtime.manager.historyManager.close()
 	runtimes.delete(sessionId)
@@ -167,11 +168,14 @@ export function getSessionChatStatus(runtime: SessionRuntime): SessionChatStatus
 	return 'idle'
 }
 
-// Programmatic, not the user's Stop: a message queued here must not auto-send and
-// take the session straight back from the tab that asked for it.
+// Nothing here may start a turn and take the session straight back from the tab
+// that asked for it.
 onTakeOverRequest((sessionId) => {
 	const m = runtimes.get(sessionId)?.manager
 	if (!m?.loading) return
+	// A queued message flushes after a turn that committed, whatever stopped it, so it
+	// goes back to the composer unsent.
+	m.dequeueMessage()
 	// A background job that finished meanwhile would start a turn here as soon as
 	// this one stops, so completions wait until the user comes back to this tab.
 	window.addEventListener('focus', m.holdAutoResume(), { once: true })
@@ -253,6 +257,16 @@ export function getSessionChatPeek(sessionId: string): SessionChatPeek | undefin
 	return peeks.get(sessionId)
 }
 
+// A runtime made only to poll a session's jobs, in a tab that does not show the
+// session, must not resume its turn: that would lock the tab showing it behind a
+// turn nobody can see. Its job results wait until this tab shows the session.
+const unviewedHolds = new Map<string, () => void>()
+
+export function markSessionViewed(sessionId: string): void {
+	unviewedHolds.get(sessionId)?.()
+	unviewedHolds.delete(sessionId)
+}
+
 /** Read the stored chat of a session that has no runtime. A chat with a detached
  *  job still running gets its runtime instead: only a runtime polls the job and
  *  resumes the conversation when it finishes. */
@@ -272,7 +286,8 @@ export async function ensureSessionChatPeek(session: Session): Promise<void> {
 		if (!chat || runtimes.has(id)) return
 		if (chat.backgroundJobs?.some(isLiveJob)) {
 			const { getOrCreateRuntime } = await import('./sessionRuntime.svelte')
-			getOrCreateRuntime(session)
+			const runtime = getOrCreateRuntime(session)
+			unviewedHolds.set(id, runtime.manager.holdAutoResume())
 			return
 		}
 		const last = chat.displayMessages[chat.displayMessages.length - 1]
