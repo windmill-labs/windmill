@@ -105,7 +105,8 @@ pub(super) async fn image_from_bytes(
     .await
 }
 
-/// The image crates are built only with the `mcp` feature, which every release build has.
+/// The image crates are built only with `windmill-api/mcp`, which the Windows build
+/// (`ee_windows`) leaves out.
 #[cfg(not(feature = "mcp"))]
 pub(super) async fn image_from_bytes(
     _bytes: Vec<u8>,
