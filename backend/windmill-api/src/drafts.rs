@@ -154,6 +154,19 @@ async fn list_drafts(
     //    otherwise the broadened listing would disclose the path/summary/authors
     //    of items the caller can't see. Unreadable rows are dropped, mirroring the
     //    `require_can_read_path` gate on `/drafts/get`.
+    // The folder set is refreshed once here, so the per-row read checks need not each
+    // refresh it for every draft in a folder the caller cannot read.
+    let unknown_folder = rows.iter().find(|row| {
+        !row.mine
+            && row.path.strip_prefix("f/").is_some_and(|rest| {
+                let folder = rest.split('/').next().unwrap_or_default();
+                !authed.folders.iter().any(|(name, _, _)| name == folder)
+            })
+    });
+    let authed = match unknown_folder {
+        Some(_) => with_current_folders(authed, &w_id, &db).await?,
+        None => authed,
+    };
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if row.mine {
@@ -177,7 +190,7 @@ async fn list_drafts(
             // `require_can_read_path` denies with `NotFound` (it hides existence)
             // and, for some paths, `NotAuthorized` — both mean "not visible to the
             // caller", so drop the row. Any other error is a real failure.
-            match require_can_read_path(&authed, &user_db, &w_id, row.kind, &row.path).await {
+            match require_can_read_path(&authed, None, &user_db, &w_id, row.kind, &row.path).await {
                 Ok(()) => {
                     row.can_write = false;
                     out.push(row);
@@ -574,7 +587,9 @@ async fn update_draft(
             // answer whether an item was moved away from a path they only guessed at.
             Err(Error::NotAuthorized(e)) if moved_to.is_some() => {
                 return Err(Error::NotAuthorized(
-                    match require_can_read_path(&authed, &user_db, &w_id, kind, url_path).await {
+                    match require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, url_path)
+                        .await
+                    {
                         Ok(()) => {
                             "this draft's item was moved to a path you cannot write".to_string()
                         }
@@ -734,7 +749,9 @@ async fn update_draft(
             // module. Without it, discarding at a guessed path reads `draft_move`.
             let disclosed = match moved_to {
                 Some(dest) => {
-                    match require_can_read_path(&authed, &user_db, &w_id, kind, &dest).await {
+                    match require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, &dest)
+                        .await
+                    {
                         Ok(()) => Some(dest),
                         Err(Error::NotFound(_))
                         | Err(Error::NotAuthorized(_))
@@ -1518,7 +1535,7 @@ async fn get_draft_for_user(
             "drafts for this item kind are private to their owner".to_string(),
         ));
     }
-    require_can_read_path(&authed, &user_db, &w_id, kind, path).await?;
+    require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, path).await?;
 
     // Username -> email, scoped to the workspace. None signals "fetch the
     // legacy NULL-email row" (distinct from a username with no draft, which
@@ -1577,7 +1594,7 @@ async fn get_own_draft(
     Path((w_id, kind, path)): Path<(String, UserDraftItemKind, windmill_common::utils::StripPath)>,
 ) -> Result<Json<Option<DraftForUser>>> {
     let path = path.to_path();
-    require_can_read_path(&authed, &user_db, &w_id, kind, path).await?;
+    require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, path).await?;
     let row = sqlx::query_as!(
         DraftForUser,
         r#"SELECT value as "value!: sqlx::types::Json<Box<serde_json::value::RawValue>>", created_at
@@ -1654,8 +1671,7 @@ pub(crate) async fn require_can_write_path(
                 if has_write(authed) {
                     return Ok(());
                 }
-                let refreshed =
-                    windmill_api_auth::maybe_refresh_folders(path, w_id, authed.clone(), db).await;
+                let refreshed = with_current_folders(authed.clone(), w_id, db).await?;
                 if has_write(&refreshed) {
                     return Ok(());
                 }
@@ -1700,6 +1716,17 @@ pub(crate) async fn require_can_write_path(
     )))
 }
 
+/// `authed` with its folder set re-read, for a folder created since the identity was cached.
+/// Its groups are kept, not re-read: they can be narrower than the stored memberships (an
+/// external IdP token carries only the managed groups it names), and folders reached through a
+/// stored group the identity does not hold must stay out.
+async fn with_current_folders(authed: ApiAuthed, w_id: &str, db: &DB) -> Result<ApiAuthed> {
+    let folders =
+        windmill_common::auth::get_folders_for_user(w_id, &authed.username, &authed.groups, db)
+            .await?;
+    Ok(ApiAuthed { folders, ..authed })
+}
+
 /// Resolves to `Ok(())` if `authed` can read at `path`. Three layers:
 ///   1. admin → always.
 ///   2. Path-prefix match against own `u/{username}`, a group in `authed.groups`, or any
@@ -1714,8 +1741,12 @@ pub(crate) async fn require_can_write_path(
 /// deployed content, so an operator can view a collaborator's draft for the
 /// cross-user kinds they can already read, while never writing one. Drawer
 /// kinds never reach this (`get_draft_for_user` rejects them up front).
+///
+/// `refresh_from` re-reads the folder set when `path`'s folder is missing from it; a caller
+/// checking many paths passes `None` after refreshing `authed` once itself.
 async fn require_can_read_path(
     authed: &ApiAuthed,
+    refresh_from: Option<&DB>,
     user_db: &UserDB,
     w_id: &str,
     kind: UserDraftItemKind,
@@ -1734,8 +1765,17 @@ async fn require_can_read_path(
             "g" if authed.groups.iter().any(|g| g == parts[1]) => return Ok(()),
             "f" => {
                 let folder = parts[1];
-                if authed.folders.iter().any(|(name, _, _)| name == folder) {
+                let can_read = |a: &ApiAuthed| a.folders.iter().any(|(name, _, _)| name == folder);
+                if can_read(authed) {
                     return Ok(());
+                }
+                // As `require_can_write_path` does: a folder created since the identity was
+                // cached has no deployed row for the probe below, so only a refresh finds it.
+                if let Some(db) = refresh_from {
+                    let refreshed = with_current_folders(authed.clone(), w_id, db).await?;
+                    if can_read(&refreshed) {
+                        return Ok(());
+                    }
                 }
             }
             _ => {}
