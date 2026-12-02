@@ -502,3 +502,43 @@ mod tests {
         assert_eq!(id("hub/flows/76"), None);
     }
 }
+
+/// Whether code at any of `paths` loads in a dedicated worker's process: a script that enables
+/// `dedicated_worker`, a script one of them imports, transitively, or a script a flow that enables
+/// it uses as a step or imports. That process starts with a workspace admin token, so only admins
+/// may change such code.
+pub async fn loads_in_dedicated_worker(
+    db: &crate::DB,
+    w_id: &str,
+    paths: &[String],
+) -> crate::error::Result<bool> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH RECURSIVE reach(path) AS (
+            SELECT unnest($2::text[])
+            UNION
+            SELECT d.importer_path FROM dependency_map d JOIN reach r ON d.imported_path = r.path
+            WHERE d.workspace_id = $1 AND d.importer_kind = 'script'
+        )
+        SELECT EXISTS (
+            SELECT 1 FROM (
+                SELECT DISTINCT ON (path) dedicated_worker FROM script
+                WHERE workspace_id = $1 AND archived = false AND path IN (SELECT path FROM reach)
+                ORDER BY path, created_at DESC
+            ) s WHERE s.dedicated_worker IS TRUE
+        ) OR EXISTS (
+            SELECT 1 FROM flow f
+            JOIN flow_version v ON v.id = f.versions[array_upper(f.versions, 1)]
+            WHERE f.workspace_id = $1 AND f.dedicated_worker IS TRUE AND f.archived = false
+                AND EXISTS (SELECT 1 FROM reach r WHERE
+                    jsonb_path_exists(v.value, '$.** ? (@.type == "script" && @.path == $p)',
+                        jsonb_build_object('p', r.path))
+                    OR EXISTS (SELECT 1 FROM dependency_map d WHERE d.workspace_id = $1
+                        AND d.importer_kind = 'flow' AND d.importer_path = f.path
+                        AND d.imported_path = r.path))
+        ) AS "loads!""#,
+        w_id,
+        paths
+    )
+    .fetch_one(db)
+    .await?)
+}

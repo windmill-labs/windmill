@@ -598,3 +598,7 @@ E'{"modules":[{"id":"a","value":{"type":"forloopflow","iterator":{"type":"javasc
 'system'
 );
 
+-- Only a flow that enables dedicated_worker gets dedicated subprocesses. The squashed-loop flows
+-- run on regular workers.
+UPDATE public.flow SET dedicated_worker = true
+WHERE path NOT IN ('f/system/dedicated_flow_runners', 'f/system/dedicated_flow_runners_bash');

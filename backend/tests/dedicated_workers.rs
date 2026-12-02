@@ -123,6 +123,51 @@ mod dedicated_worker_tests {
         Ok(())
     }
 
+    /// A flow named in a worker's config that does not enable dedicated_worker gets no
+    /// subprocesses: only admins can enable it, and its steps would start with an admin token.
+    #[sqlx::test(fixtures("base", "dedicated_flows"))]
+    #[serial]
+    async fn test_dedicated_flow_requires_flag(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let path = "f/system/dedicated_rawscript_flow";
+        sqlx::query("UPDATE flow SET dedicated_worker = NULL WHERE path = $1")
+            .bind(path)
+            .execute(&db)
+            .await?;
+        let uuid = RunJob::from(JobPayload::Flow {
+            path: path.to_string(),
+            dedicated_worker: Some(true),
+            apply_preprocessor: false,
+            labels: None,
+            version: 3000000000000001,
+            job_token_scopes: None,
+        })
+        .arg("x", json!(5))
+        .push(&db)
+        .await;
+        let listener = listen_for_completed_jobs(&db).await;
+        in_test_worker_dedicated(
+            db.clone(),
+            listener.find(&uuid),
+            port,
+            vec![wp("test-workspace", &format!("flow/{path}"))],
+        )
+        .await;
+        let job = completed_job(uuid, &db).await;
+        assert_eq!(job.json_result().unwrap(), json!(15));
+        let on_dedicated: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM job_logs l JOIN v2_job j ON j.id = l.job_id
+             WHERE j.parent_job = $1 AND l.logs LIKE '%dedicated worker bun:%')",
+        )
+        .bind(uuid)
+        .fetch_one(&db)
+        .await?;
+        assert!(!on_dedicated);
+        Ok(())
+    }
+
     /// Test a dedicated flow with a Script step referencing an external workspace script.
     #[sqlx::test(fixtures("base", "dedicated_flows"))]
     #[serial]
@@ -1345,20 +1390,34 @@ mod dedicated_worker_tests {
         Ok(())
     }
 
-    /// A script whose owner cannot read what it imports runs as a regular job, which imports it
-    /// with its caller's rights.
+    /// Code outside of main runs with the process's workspace admin token; each job still runs
+    /// main with its caller's.
     #[sqlx::test(fixtures("base", "dedicated_flows"))]
     #[serial]
-    async fn test_dedicated_import_owner_cannot_read(db: Pool<Postgres>) -> anyhow::Result<()> {
+    async fn test_dedicated_module_level_call(db: Pool<Postgres>) -> anyhow::Result<()> {
         initialize_tracing().await;
         let server = ApiServer::start(db.clone()).await?;
         let port = server.addr.port();
-        sqlx::query("UPDATE script SET created_by = 'test-user-2' WHERE hash = 300061")
-            .execute(&db)
-            .await?;
+        let code = r#"
+const get = () => fetch(
+    `${process.env.BASE_URL}/api/w/test-workspace/variables/get_value/u/test-user/private`,
+    { headers: { Authorization: "Bearer " + process.env.WM_TOKEN } },
+);
+const atStart = await (await get()).json();
+export async function main() {
+    return [atStart, (await get()).ok, process.env.WM_EMAIL];
+}"#;
+        insert_dedicated_script(&db, 300913, "bun", code).await;
+        sqlx::query(
+            "INSERT INTO variable(workspace_id, path, value, is_secret)
+             VALUES ('test-workspace', 'u/test-user/private', 'of-test-user', false)",
+        )
+        .execute(&db)
+        .await?;
+        let path = "f/system/identity_bun";
         let uuid = RunJob::from(JobPayload::ScriptHash {
-            hash: windmill_common::scripts::ScriptHash(300061),
-            path: "f/system/dedicated_with_import".to_string(),
+            hash: windmill_common::scripts::ScriptHash(300913),
+            path: path.to_string(),
             cache_ttl: None,
             cache_ignore_s3_path: None,
             dedicated_worker: Some(true),
@@ -1370,7 +1429,7 @@ mod dedicated_worker_tests {
             debouncing_settings: Default::default(),
             job_token_scopes: None,
         })
-        .arg("x", json!(5))
+        .as_user("test-user-2", "test2@windmill.dev")
         .push(&db)
         .await;
         let listener = listen_for_completed_jobs(&db).await;
@@ -1378,18 +1437,15 @@ mod dedicated_worker_tests {
             db.clone(),
             listener.find(&uuid),
             port,
-            vec![wp("test-workspace", "f/system/dedicated_with_import")],
+            vec![wp("test-workspace", path)],
         )
         .await;
-
         let job = completed_job(uuid, &db).await;
-        assert_eq!(job.json_result().unwrap(), json!(51));
-        let logs: Option<String> =
-            sqlx::query_scalar("SELECT logs FROM job_logs WHERE job_id = $1")
-                .bind(uuid)
-                .fetch_one(&db)
-                .await?;
-        assert!(!logs.unwrap_or_default().contains("dedicated worker bun:"));
+        assert_eq!(
+            job.json_result().unwrap(),
+            json!(["of-test-user", false, "test2@windmill.dev"])
+        );
+        assert_ran_on_dedicated_worker(&db, uuid, "bun").await;
         Ok(())
     }
 

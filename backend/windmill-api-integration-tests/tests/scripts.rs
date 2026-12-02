@@ -1034,3 +1034,119 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
 
     Ok(())
 }
+
+async fn deploy_as(
+    db: &Pool<Postgres>,
+    base: &str,
+    token: &str,
+    path: String,
+    dedicated: bool,
+) -> reqwest::StatusCode {
+    let mut body = new_script(&path, "", "export async function main() { return 1; }");
+    body["dedicated_worker"] = json!(dedicated);
+    let deployed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM script WHERE path = $1)")
+        .bind(&path)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let url = if deployed {
+        format!("{base}/scripts/update/{path}")
+    } else {
+        format!("{base}/scripts/create")
+    };
+    client()
+        .post(url)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// Code that loads in a dedicated worker's process runs with a workspace admin token there, so
+/// only admins deploy it: a dedicated script or flow, a script one imports, or a flow's step.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let deploy = |token: &'static str, path: String, dedicated: bool| {
+        deploy_as(&db, &base, token, path, dedicated)
+    };
+    let (admin, user) = ("SECRET_TOKEN", "SECRET_TOKEN_2");
+    let p = |name: &str| format!("u/test-user-2/{name}");
+
+    assert_eq!(deploy(user, p("dedicated"), true).await, 403);
+    assert_eq!(deploy(admin, p("dedicated"), true).await, 201);
+    assert_eq!(deploy(user, p("dedicated"), false).await, 403);
+
+    assert_eq!(deploy(user, p("helper"), false).await, 201);
+    assert_eq!(deploy(user, p("step"), false).await, 201);
+    sqlx::query(
+        "INSERT INTO dependency_map (workspace_id, importer_path, importer_kind, imported_path, importer_node_id)
+         VALUES ('test-workspace', $1, 'script', $2, '')",
+    )
+    .bind(p("dedicated"))
+    .bind(p("helper"))
+    .execute(&db)
+    .await?;
+    let flow = json!({ "modules": [{ "id": "a", "value": {
+        "type": "script", "path": p("step"), "input_transforms": {} } }] });
+    sqlx::query(
+        "WITH v AS (INSERT INTO flow_version (workspace_id, path, value, schema, created_by)
+            VALUES ('test-workspace', 'u/test-user/dedicated_flow', $1, '{}', 'test-user') RETURNING id)
+         INSERT INTO flow (workspace_id, path, summary, description, value, schema, edited_by,
+            versions, dedicated_worker)
+         SELECT 'test-workspace', 'u/test-user/dedicated_flow', '', '', $1, '{}', 'test-user',
+            ARRAY[v.id], true FROM v",
+    )
+    .bind(&flow)
+    .execute(&db)
+    .await?;
+
+    assert_eq!(
+        deploy(user, p("helper"), false).await,
+        403,
+        "imported by a dedicated script"
+    );
+    assert_eq!(
+        deploy(user, p("step"), false).await,
+        403,
+        "a dedicated flow's step"
+    );
+    assert_eq!(deploy(admin, p("helper"), false).await, 201);
+    assert_eq!(deploy(user, p("other"), false).await, 201);
+
+    let new_flow = |path: &str| {
+        json!({ "path": path, "summary": "", "description": "", "dedicated_worker": true,
+            "value": { "modules": [] }, "schema": {} })
+    };
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(user)
+        .json(&new_flow("u/test-user-2/flow"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403);
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(admin)
+        .json(&new_flow("u/test-user-2/flow"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let mut edit = new_flow("u/test-user-2/flow");
+    edit["dedicated_worker"] = json!(false);
+    let resp = client()
+        .post(format!("{base}/flows/update/u/test-user-2/flow"))
+        .bearer_auth(user)
+        .json(&edit)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403);
+    Ok(())
+}

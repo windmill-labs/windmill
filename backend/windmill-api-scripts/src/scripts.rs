@@ -1382,6 +1382,30 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
+    if !authed.is_admin {
+        let mut paths = vec![ns.path.clone()];
+        paths.extend(supersede_head_at.clone());
+        if let Some(parent) = &ns.parent_hash {
+            paths.extend(
+                sqlx::query_scalar!(
+                    "SELECT path FROM script WHERE hash = $1 AND workspace_id = $2",
+                    parent.0,
+                    &w_id
+                )
+                .fetch_optional(&db)
+                .await?,
+            );
+        }
+        if ns.dedicated_worker == Some(true)
+            || windmill_common::scripts::loads_in_dedicated_worker(&db, &w_id, &paths).await?
+        {
+            return Err(Error::PermissionDenied(
+                "Only workspace admins can deploy a script that runs on dedicated workers, or a \
+                 script one of them imports"
+                    .to_string(),
+            ));
+        }
+    }
 
     // Normalize positive-only settings so a `<= 0` value (e.g. a CLI-pushed `0`) persists as
     // disabled rather than as a zero-slot concurrency cap or a 0-second timeout. Deserialization

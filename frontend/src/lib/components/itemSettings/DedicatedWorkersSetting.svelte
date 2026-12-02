@@ -1,7 +1,7 @@
 <script lang="ts">
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import { isCloudHosted } from '$lib/cloud'
-	import { enterpriseLicense } from '$lib/stores'
+	import { enterpriseLicense, userStore } from '$lib/stores'
 	import SettingToggle from './SettingToggle.svelte'
 
 	interface Props {
@@ -12,10 +12,16 @@
 	}
 
 	let { kind, dedicatedWorker = $bindable(), unsupportedReason }: Props = $props()
+
+	const isAdmin = $derived(!!$userStore?.is_admin || !!$userStore?.is_super_admin)
 </script>
 
 {#snippet reason()}
 	{unsupportedReason}
+{/snippet}
+
+{#snippet adminOnly()}
+	Only workspace admins can change this setting, or deploy a {kind} that has it on.
 {/snippet}
 
 <!-- Not available on the cloud, where the toggle could only ever be disabled. -->
@@ -28,10 +34,10 @@
 			: 'The script runs on workers dedicated to it, which keep it warm so there is no cold start. A dedicated worker can reach more than 1500 runs per second.'}
 		documentationLink="https://www.windmill.dev/docs/core_concepts/dedicated_workers"
 		eeOnly
-		disabled={!$enterpriseLicense || (!!unsupportedReason && !dedicatedWorker)}
+		disabled={!$enterpriseLicense || !isAdmin || (!!unsupportedReason && !dedicatedWorker)}
 		checked={!!dedicatedWorker}
 		onchange={(on) => (dedicatedWorker = on || undefined)}
-		hint={unsupportedReason ? reason : undefined}
+		hint={unsupportedReason ? reason : !isAdmin ? adminOnly : undefined}
 	>
 		<Alert type="info" title="Requires a dedicated worker group" size="xs">
 			A worker group must listen to this {kind}. Select it in the dedicated workers section of the

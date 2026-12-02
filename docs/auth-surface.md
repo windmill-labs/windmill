@@ -211,6 +211,12 @@ Symbols, not line numbers, are cited: they drift less.
   the deployed version: an older script hash run by hash runs with that version's setting (a
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
+- **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
+  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  So only admins deploy what loads in that process: a script or flow with `dedicated_worker`, a
+  script one imports (`dependency_map`, transitively), or a dedicated flow's step
+  (`loads_in_dedicated_worker`). A flow without the flag gets no dedicated process even when a
+  worker group names it. Squashed loops start with the flow caller's own job token instead.
 - **A remote deploy token is a credential for another instance**, held per account and workspace
   (`remote_deploy_token`, encrypted under the workspace key, re-keyed by `set_encryption_key`).
   Its `email` references `password(email)` with `ON DELETE/UPDATE CASCADE`, so whatever deletes or

@@ -659,6 +659,36 @@ pub async fn validate_operator_composed_flow(
     Ok(())
 }
 
+/// A dedicated flow's steps load in a process that starts with a workspace admin token, so only
+/// admins enable `dedicated_worker` on a flow or deploy one that has it.
+async fn require_admin_for_dedicated_flow(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    dedicated_worker: Option<bool>,
+    paths: &[&str],
+) -> Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    let dedicated = dedicated_worker == Some(true)
+        || sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM flow WHERE workspace_id = $1 AND path = ANY($2)
+                AND dedicated_worker IS TRUE) AS "dedicated!""#,
+            w_id,
+            &paths
+        )
+        .fetch_one(db)
+        .await?;
+    if dedicated {
+        return Err(Error::PermissionDenied(
+            "Only workspace admins can deploy a flow that runs on dedicated workers".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn create_flow(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -671,6 +701,7 @@ async fn create_flow(
     let flows_level =
         check_operator_can_build(&db, &w_id, &authed, BuilderKind::Flows, "create flows").await?;
     check_scopes(&authed, || format!("flows:write:{}", nf.path))?;
+    require_admin_for_dedicated_flow(&authed, &db, &w_id, nf.dedicated_worker, &[&nf.path]).await?;
 
     // A `<= 0` flow timeout is "unset", not a 0-second limit that kills every run instantly.
     // (The concurrency settings inside the flow value are normalized on deserialization; see
@@ -1300,6 +1331,14 @@ async fn update_flow(
     if nf.path != flow_path {
         check_scopes(&authed, || format!("flows:write:{}", nf.path))?;
     }
+    require_admin_for_dedicated_flow(
+        &authed,
+        &db,
+        &w_id,
+        nf.dedicated_worker,
+        &[flow_path, &nf.path],
+    )
+    .await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,

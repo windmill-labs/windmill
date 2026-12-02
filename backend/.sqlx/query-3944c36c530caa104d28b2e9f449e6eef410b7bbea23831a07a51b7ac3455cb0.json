@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE reach(path) AS (\n            SELECT unnest($2::text[])\n            UNION\n            SELECT d.importer_path FROM dependency_map d JOIN reach r ON d.imported_path = r.path\n            WHERE d.workspace_id = $1 AND d.importer_kind = 'script'\n        )\n        SELECT EXISTS (\n            SELECT 1 FROM (\n                SELECT DISTINCT ON (path) dedicated_worker FROM script\n                WHERE workspace_id = $1 AND archived = false AND path IN (SELECT path FROM reach)\n                ORDER BY path, created_at DESC\n            ) s WHERE s.dedicated_worker IS TRUE\n        ) OR EXISTS (\n            SELECT 1 FROM flow f\n            JOIN flow_version v ON v.id = f.versions[array_upper(f.versions, 1)]\n            WHERE f.workspace_id = $1 AND f.dedicated_worker IS TRUE AND f.archived = false\n                AND EXISTS (SELECT 1 FROM reach r WHERE\n                    jsonb_path_exists(v.value, '$.** ? (@.type == \"script\" && @.path == $p)',\n                        jsonb_build_object('p', r.path))\n                    OR EXISTS (SELECT 1 FROM dependency_map d WHERE d.workspace_id = $1\n                        AND d.importer_kind = 'flow' AND d.importer_path = f.path\n                        AND d.imported_path = r.path))\n        ) AS \"loads!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "loads!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3944c36c530caa104d28b2e9f449e6eef410b7bbea23831a07a51b7ac3455cb0"
+}
