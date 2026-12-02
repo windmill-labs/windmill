@@ -138,7 +138,7 @@
 		class="flex flex-row items-center h-8 shrink-0 w-full px-2 pr-4 text-xs font-semibold text-emphasis"
 	>
 		<div class="w-1/12">ID</div>
-		<div class={showWorkspace ? 'w-2/12' : 'w-3/12'}>Timestamp</div>
+		<div class="w-2/12">Timestamp</div>
 		<div class="w-2/12">Username</div>
 		<div class={showWorkspace ? 'w-1/12' : 'w-2/12'}>Token</div>
 		{#if showWorkspace}
@@ -209,7 +209,7 @@
 										<div class="w-1/12 text-xs truncate">
 											{logOrDate.log.id}
 										</div>
-										<div class={showWorkspace ? 'w-2/12 text-xs' : 'w-3/12 text-xs'}>
+										<div class="w-2/12 text-xs">
 											{displayDate(logOrDate.log.timestamp)}
 										</div>
 										<div class="w-2/12 text-xs">

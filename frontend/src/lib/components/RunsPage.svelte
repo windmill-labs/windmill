@@ -313,6 +313,7 @@
 		selectedIds = []
 		openedRunId = undefined
 		delete filters.val.schedule_path
+		delete filters.val.trigger_path
 		selectedWorkspace = undefined
 		jobsLoader?.loadJobs(true)
 	}
@@ -706,6 +707,7 @@
 		delete filters.val.tag
 		delete filters.val.worker
 		delete filters.val.schedule_path
+		delete filters.val.trigger_path
 		filters.val.status = filters.val.status == f ? undefined : f
 		filters.val.job_kinds = 'all'
 	}
