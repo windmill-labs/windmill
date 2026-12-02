@@ -262,7 +262,7 @@ async fn read_hypertables(
     // A continuous aggregate's view reads a materialization hypertable in `_timescaledb_internal`,
     // which the dump leaves out, so its definition would fail to replay. It is left out with every
     // view built on it, and the copy has none of them.
-    plan.left_out_views = client
+    let left_out = client
         .query(
             "WITH RECURSIVE dependent(oid) AS (
                  SELECT format('%I.%I', view_schema, view_name)::regclass::oid
@@ -273,7 +273,7 @@ async fn read_hypertables(
                  JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
                  WHERE r.ev_class <> dependent.oid
              )
-             SELECT n.nspname::text, c.relname::text
+             SELECT n.nspname::text, c.relname::text, c.oid
              FROM dependent
              JOIN pg_class c ON c.oid = dependent.oid
              JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -282,7 +282,8 @@ async fn read_hypertables(
             &[&TIMESCALEDB_INTERNAL],
         )
         .await
-        .map_err(source_err(dbname))?
+        .map_err(source_err(dbname))?;
+    plan.left_out_views = left_out
         .iter()
         .map(|row| {
             format!(
@@ -292,6 +293,34 @@ async fn read_hypertables(
             )
         })
         .collect();
+    // Anything else built on them, such as a function reading one or returning its row type, would
+    // be dumped and fail to replay without them.
+    let oids: Vec<u32> = left_out.iter().map(|row| row.get(2)).collect();
+    let dependents: Vec<String> = client
+        .query(
+            "SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid)
+             FROM pg_depend d
+             WHERE d.deptype = 'n'
+               AND (d.refclassid = 'pg_class'::regclass AND d.refobjid = ANY($1)
+                    OR d.refclassid = 'pg_type'::regclass AND d.refobjid IN (
+                        SELECT reltype FROM pg_class WHERE oid = ANY($1)))
+               AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS (
+                   SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY($1)))
+             ORDER BY 1",
+            &[&oids],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !dependents.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "Database '{dbname}' has objects built on TimescaleDB continuous aggregates, which a \
+             copy leaves out: {}",
+            dependents.join(", ")
+        )));
+    }
 
     // A chunk inherits from its hypertable, internal compressed ones included, in every
     // TimescaleDB version, while its catalog's columns differ between them.
