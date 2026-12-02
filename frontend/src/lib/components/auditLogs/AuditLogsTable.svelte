@@ -18,6 +18,7 @@
 		selectedId?: number | undefined
 		usernameFilter?: string | undefined
 		resourceFilter?: string | undefined
+		tokenFilter?: string | undefined
 		showWorkspace?: boolean
 		loading?: boolean
 		loadingExtra?: boolean
@@ -38,6 +39,7 @@
 		selectedId = undefined,
 		usernameFilter = $bindable(),
 		resourceFilter = $bindable(),
+		tokenFilter = $bindable(),
 		showWorkspace = false,
 		batchProgress = null,
 		batchSize = null,
@@ -48,6 +50,11 @@
 		loadingExtra = false,
 		onLoadMore
 	}: Props = $props()
+
+	// `span` is the caller's token prefix, except on entries a job's own token made, where it
+	// names the job instead.
+	const tokenOf = (log: AuditLog) =>
+		log.span && !log.span.startsWith('job-span-') ? log.span : undefined
 
 	function groupLogsByDay(logs: AuditLog[]): Record<string, AuditLog[]> {
 		const groupedLogs = {}
@@ -132,7 +139,8 @@
 	>
 		<div class="w-1/12">ID</div>
 		<div class={showWorkspace ? 'w-2/12' : 'w-3/12'}>Timestamp</div>
-		<div class={showWorkspace ? 'w-2/12' : 'w-3/12'}>Username</div>
+		<div class="w-2/12">Username</div>
+		<div class={showWorkspace ? 'w-1/12' : 'w-2/12'}>Token</div>
 		{#if showWorkspace}
 			<div class="w-2/12">Workspace</div>
 		{/if}
@@ -204,7 +212,7 @@
 										<div class={showWorkspace ? 'w-2/12 text-xs' : 'w-3/12 text-xs'}>
 											{displayDate(logOrDate.log.timestamp)}
 										</div>
-										<div class={showWorkspace ? 'w-2/12 text-xs' : 'w-3/12 text-xs'}>
+										<div class="w-2/12 text-xs">
 											<div class="flex flex-row gap-2 items-center">
 												<!-- end_user can be an arbitrarily long token label; truncate it rather
 											than let it push the username out of the cell. -->
@@ -231,6 +239,28 @@
 													}}
 												/>
 											</div>
+										</div>
+										<div class={showWorkspace ? 'w-1/12 text-xs' : 'w-2/12 text-xs'}>
+											{#if tokenOf(logOrDate.log)}
+												{@const token = tokenOf(logOrDate.log)!}
+												<div class="flex flex-row gap-2 items-center min-w-0 pr-2">
+													<span
+														class="truncate"
+														title={`${token}****${logOrDate.log.token_label ? ` (${logOrDate.log.token_label})` : ''}`}
+													>
+														{token}****
+													</span>
+													<Button
+														variant="subtle"
+														unifiedSize="sm"
+														iconOnly
+														startIcon={{ icon: ListFilterPlus }}
+														on:click={() => {
+															tokenFilter = token
+														}}
+													/>
+												</div>
+											{/if}
 										</div>
 										{#if showWorkspace}
 											<div class="w-2/12 text-xs">

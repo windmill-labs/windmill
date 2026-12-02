@@ -245,6 +245,7 @@
 									bind:operation
 									bind:usernameFilter={username}
 									bind:resourceFilter={resource}
+									bind:tokenFilter={tokenPrefix}
 									hasMore={auditLogsLoader.hasMore}
 									loadingExtra={auditLogsLoader.loadingExtra}
 									onLoadMore={() => auditLogsLoader.loadMore()}
@@ -299,6 +300,7 @@
 					bind:operation
 					bind:usernameFilter={username}
 					bind:resourceFilter={resource}
+					bind:tokenFilter={tokenPrefix}
 					{batchProgress}
 					batchSize={auditLogsLoader.currentBatchSize}
 					onBatchSizeChange={(size) => auditLogsLoader.restreamWithBatchSize(size)}
