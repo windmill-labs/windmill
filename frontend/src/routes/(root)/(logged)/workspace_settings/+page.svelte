@@ -2174,7 +2174,8 @@
 											<span class="text-xs font-semibold text-emphasis">Archive workspace</span>
 											<span class="text-xs text-secondary">
 												Hides <span class="font-mono">{$workspaceStore}</span> from its members and archives
-												its AI sessions. It can be unarchived from the workspaces page.
+												its AI sessions. An instance superadmin can unarchive it from the workspaces
+												page.
 											</span>
 										</div>
 										<Button
