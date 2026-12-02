@@ -2495,7 +2495,7 @@ fn jsonb_text_len(value: &Value) -> u64 {
 
 // ============================================================================
 // Images the model reads: a result Windmill draws as an image, attached to
-// `get_run`'s answer for an MCP client.
+// `get_run`'s answer when `Ctx::reads_images`.
 // ============================================================================
 
 /// The images one answer carries at most, and their bytes together.
@@ -2654,7 +2654,11 @@ async fn attach_result_images(
                 Ok(None) => source,
                 Err(skip) => skip.key,
             };
-            windmill_common::feature_usage::log_feature_usage("mcp_workspace", "result_image", key);
+            windmill_common::feature_usage::log_feature_usage(
+                ctx.usage_feature(),
+                "result_image",
+                key,
+            );
             (name, outcome.map_err(|skip| skip.why))
         })
         .collect();

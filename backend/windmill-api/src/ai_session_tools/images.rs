@@ -1,4 +1,4 @@
-//! Image files handed to an MCP client's model: a file within the limits as it is, a file past
+//! Image files handed to the model, over MCP or the chat: a file within the limits as it is, a file past
 //! them as a JPEG copy, and why an image is left out. Which results are images is `runs.rs`'s.
 
 use std::time::Duration;
@@ -105,14 +105,15 @@ pub(super) async fn image_from_bytes(
     .await
 }
 
-/// Only an MCP client is handed images, and the image crates are built only with it.
+/// The image crates are built only with `windmill-api/mcp`, which the Windows build
+/// (`ee_windows`) leaves out.
 #[cfg(not(feature = "mcp"))]
 pub(super) async fn image_from_bytes(
     _bytes: Vec<u8>,
     _slot: Option<ReadSlot>,
 ) -> Result<Attachment, Unattached> {
     Err(unreadable(
-        "images are read only for MCP clients".to_string(),
+        "this server was built without image support".to_string(),
     ))
 }
 

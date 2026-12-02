@@ -255,7 +255,9 @@ pub(crate) fn session_tools(access: SessionAccess) -> impl Iterator<Item = ToolI
 /// What a tool hands back: the text the model reads, or the message of a failed call.
 pub(super) type ToolResult = Result<String, String>;
 
-/// An image the model reads beside a tool's text: an MCP `image` content block.
+/// An image the model reads beside a tool's text: an MCP `image` content block, or for the
+/// chat, an image of the message that follows the tool results.
+#[derive(serde::Serialize)]
 #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(crate) struct ToolImage {
     /// Standard base64.
@@ -282,7 +284,7 @@ pub(crate) struct Ctx<'a> {
     /// What the card draws of this call, as `(key, value)`: returned in the result's
     /// `_meta`, which the model never reads.
     pub view: std::sync::Mutex<Option<(&'static str, Value)>>,
-    /// The images the model reads beside the text, returned as MCP content blocks.
+    /// The images the model reads beside the text.
     pub images: std::sync::Mutex<Vec<ToolImage>>,
 }
 
@@ -308,11 +310,22 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Whether the model reads images beside the text. The chat's providers take a tool
-    /// result as text only (OpenAI's tool messages cannot carry an image), so only an MCP
-    /// client is handed any.
+    /// Whether the model reads images beside the text. The chat's tool results are text
+    /// only (OpenAI's tool messages cannot carry an image), so the chat hands them over in
+    /// a message of their own, and only when its model reads images.
     pub(super) fn reads_images(&self) -> bool {
-        self.surface == Surface::Mcp
+        match self.surface {
+            Surface::Mcp => true,
+            Surface::Chat => self.chat.is_some_and(|chat| chat.reads_images),
+        }
+    }
+
+    /// The `feature_usage` feature this surface's tool calls count under.
+    pub(super) fn usage_feature(&self) -> &'static str {
+        match self.surface {
+            Surface::Mcp => "mcp_workspace",
+            Surface::Chat => "ai_chat",
+        }
     }
 
     /// Hand the chat something to apply. A no-op for MCP, which has no editor.

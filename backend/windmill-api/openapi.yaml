@@ -16081,6 +16081,20 @@ paths:
                     items:
                       type: object
                       additionalProperties: true
+                  images:
+                    type: array
+                    description: images the model reads after the tool results, sent only when the context's reads_images is set
+                    items:
+                      type: object
+                      required:
+                        - data
+                        - mime_type
+                      properties:
+                        data:
+                          type: string
+                          description: standard base64
+                        mime_type:
+                          type: string
 
   /w/{workspace}/ai_session_tools/secret_request/open:
     post:
