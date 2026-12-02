@@ -3461,6 +3461,7 @@ mod debounce {
             runnable_settings_handle: rs_handle,
             job_token_scopes: None,
             mcp_client: None,
+            via_ext_jwt: None,
         };
 
         let pulled = PulledJob {
@@ -3705,6 +3706,7 @@ mod debounce {
             runnable_settings_handle: rs_handle,
             job_token_scopes: None,
             mcp_client: None,
+            via_ext_jwt: None,
         };
 
         let pulled = PulledJob {

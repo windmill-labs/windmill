@@ -100,6 +100,9 @@ pub struct ApiAuthed {
     /// The OAuth client of an external issuer acting for this user (`mcp_external_idp`).
     /// Recorded on the runs it starts and handed to their steps as `WM_MCP_CLIENT`.
     pub mcp_client: Option<String>,
+    /// Asserted by an external JWT issuer rather than resolved from an account here. Recorded on
+    /// the runs it starts, so their tokens keep the issuer's claims (`resolve_jwt_owner`).
+    pub via_ext_jwt: bool,
     /// The role's capabilities in the request's workspace (`AuthCache::get_opt_job_authed`); `None`
     /// outside a request.
     pub capabilities: Option<RoleCapabilities>,
@@ -185,6 +188,7 @@ impl From<ApiAuthed> for Authed {
             scopes: value.scopes,
             token_prefix: value.token_prefix,
             mcp_client: value.mcp_client,
+            via_ext_jwt: value.via_ext_jwt,
             capabilities: value.capabilities,
         }
     }
@@ -208,6 +212,7 @@ impl From<Authed> for ApiAuthed {
             job_id: None,
             credential_expiry: None,
             mcp_client: value.mcp_client,
+            via_ext_jwt: value.via_ext_jwt,
             capabilities: value.capabilities,
             allowed_ips: None,
             admin_withheld: false,
@@ -1333,6 +1338,7 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 job_id: None,
                 credential_expiry: None,
                 mcp_client: None,
+                via_ext_jwt: false,
                 capabilities: None,
                 allowed_ips: None,
                 admin_withheld: false,

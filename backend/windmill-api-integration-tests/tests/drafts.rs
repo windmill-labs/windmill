@@ -444,6 +444,7 @@ async fn test_transfer_drafts_to_fork(db: Pool<Postgres>) -> anyhow::Result<()> 
             scopes: None,
             audit_span: None,
             mcp_client: None,
+            via_ext_jwt: false,
             admin_withheld: false,
             super_admin_withheld: false,
         })

@@ -22,6 +22,8 @@ pub struct Authed {
     pub token_prefix: Option<String>,
     /// See `ApiAuthed::mcp_client`.
     pub mcp_client: Option<String>,
+    /// See `ApiAuthed::via_ext_jwt`.
+    pub via_ext_jwt: bool,
     /// See `ApiAuthed::capabilities`.
     pub capabilities: Option<RoleCapabilities>,
 }

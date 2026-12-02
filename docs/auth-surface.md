@@ -26,9 +26,11 @@ Symbols, not line numbers, are cited: they drift less.
   role, groups, folders) through a per-owner cache, so removing, disabling or demoting someone
   reaches their job tokens, and the tokens of jobs those start, within about two minutes. The
   claims only narrow the live rights (role, groups, folders): an MCP session JWT carries the
-  groups an external issuer asserted, fewer than those stored. Superadmins, the reserved `superadmin_*@windmill.dev`
-  identities (matched on the address or the username) and identities an external issuer asserted (`unique_ext_jwt_token`, consulted only
-  when no membership matches) keep their claims, since they hold no membership to lose.
+  groups an external issuer asserted, fewer than those stored. Superadmins, the reserved
+  `superadmin_*@windmill.dev` identities (matched on the address or the username) and runs started
+  through an external JWT keep their claims, since they hold no membership to lose. The last are
+  told apart by `via_ext_jwt`, set by the `jwt_ext_` arm and carried through `job_perms` into each
+  job token the run mints, never by `unique_ext_jwt_token`, which only records usage.
 - **Deleting a live MCP OAuth access token revokes its refresh grant**, by whatever path: the same
   trigger marks the `mcp_oauth_refresh_token` row issued with it (`access_token_hash`) revoked, so
   only that client's connection ends. A token past its expiration keeps its grant, since the

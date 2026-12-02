@@ -449,6 +449,7 @@ impl AuthCache {
                     job_id: None,
                     credential_expiry: Some(credential_expiry),
                     mcp_client: None,
+                    via_ext_jwt: false,
                     capabilities: None,
                     allowed_ips: None,
                     admin_withheld: false,
@@ -483,14 +484,13 @@ impl AuthCache {
                             tracing::error!("JWT auth error: token names no workspace");
                             return None;
                         };
-                        let (is_admin, is_operator, groups, folders) = match live_jwt_owner(
-                            &self.db,
-                            owner_w_id,
-                            &claims.username,
-                            &claims.email,
-                        )
-                        .await
-                        {
+                        let owner = if claims.via_ext_jwt {
+                            Some(JwtOwner::AsMinted)
+                        } else {
+                            live_jwt_owner(&self.db, owner_w_id, &claims.username, &claims.email)
+                                .await
+                        };
+                        let (is_admin, is_operator, groups, folders) = match owner {
                             Some(JwtOwner::AsMinted) => (
                                 claims.is_admin,
                                 claims.is_operator,
@@ -552,6 +552,7 @@ impl AuthCache {
                             job_id: None,
                             credential_expiry: None,
                             mcp_client: claims.mcp_client,
+                            via_ext_jwt: claims.via_ext_jwt,
                             capabilities: None,
                             allowed_ips: None,
                             admin_withheld: claims.admin_withheld,
@@ -705,6 +706,7 @@ impl AuthCache {
                                                 job_id: None,
                                                 credential_expiry: None,
                                                 mcp_client: None,
+                                                via_ext_jwt: false,
                                                 capabilities: None,
                                                 allowed_ips: None,
                                                 admin_withheld: false,
@@ -764,6 +766,7 @@ impl AuthCache {
                                                 job_id: None,
                                                 credential_expiry: None,
                                                 mcp_client: None,
+                                                via_ext_jwt: false,
                                                 capabilities: None,
                                                 allowed_ips: None,
                                                 admin_withheld: false,
@@ -868,6 +871,7 @@ impl AuthCache {
                                                 job_id: None,
                                                 credential_expiry: None,
                                                 mcp_client: None,
+                                                via_ext_jwt: false,
                                                 capabilities: None,
                                                 allowed_ips: None,
                                                 admin_withheld: false,
@@ -898,6 +902,7 @@ impl AuthCache {
                                                     job_id: None,
                                                     credential_expiry: None,
                                                     mcp_client: None,
+                                                    via_ext_jwt: false,
                                                     capabilities: None,
                                                     allowed_ips: None,
                                                     admin_withheld: false,
@@ -941,6 +946,7 @@ impl AuthCache {
                                                 job_id: None,
                                                 credential_expiry: None,
                                                 mcp_client: None,
+                                                via_ext_jwt: false,
                                                 capabilities: None,
                                                 allowed_ips: None,
                                                 admin_withheld: false,
@@ -966,6 +972,7 @@ impl AuthCache {
                                         job_id: None,
                                         credential_expiry: None,
                                         mcp_client: None,
+                                        via_ext_jwt: false,
                                         capabilities: None,
                                         allowed_ips: None,
                                         admin_withheld: false,
@@ -1017,6 +1024,7 @@ impl AuthCache {
                         job_id: None,
                         credential_expiry: None,
                         mcp_client: None,
+                        via_ext_jwt: false,
                         capabilities: None,
                         allowed_ips: None,
                         admin_withheld: false,
@@ -1045,8 +1053,8 @@ lazy_static::lazy_static! {
 
 #[derive(Clone)]
 enum JwtOwner {
-    /// A superadmin, a reserved internal identity or an external issuer's identity: none holds a
-    /// membership to lose, so the minted claims stand.
+    /// A superadmin, a reserved internal identity, or a run started through an external JWT
+    /// (`via_ext_jwt`): none holds a membership to lose, so the minted claims stand.
     AsMinted,
     Live(windmill_common::db::Authed),
 }
@@ -1124,19 +1132,7 @@ async fn resolve_jwt_owner(
             Err(e) => return Err(e),
         }
     }
-    // An external issuer's identity needs no account here and is revoked only by that issuer,
-    // so a job it started keeps the issuer's claims, as its own token does.
-    let external = sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM unique_ext_jwt_token
-            WHERE email = $1 AND username = $2 AND (workspace_id IS NULL OR workspace_id = $3))",
-        email,
-        username,
-        w_id
-    )
-    .fetch_one(db)
-    .await?
-    .unwrap_or(false);
-    Ok(external.then_some(JwtOwner::AsMinted))
+    Ok(None)
 }
 
 /// How long a guest JWT resolves from the auth cache before the arm re-runs (and
@@ -1604,6 +1600,7 @@ fn no_auth_admin_authed() -> ApiAuthed {
         job_id: None,
         credential_expiry: None,
         mcp_client: None,
+        via_ext_jwt: false,
         capabilities: None,
         allowed_ips: None,
         admin_withheld: false,

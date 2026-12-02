@@ -2894,6 +2894,7 @@ mod tests {
             runnable_settings_handle: None,
             job_token_scopes: None,
             mcp_client: None,
+            via_ext_jwt: None,
         }
     }
 

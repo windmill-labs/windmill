@@ -348,6 +348,9 @@ pub struct JWTAuthClaims {
     /// records the client on the runs it starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_client: Option<String>,
+    /// [`Authed::via_ext_jwt`]: the owner holds no account here to check the token against.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_ext_jwt: bool,
     /// The rights the credential this JWT was minted from withholds from its owner (a token's
     /// `admin` / `super_admin`), which `is_admin` alone cannot carry: superadmin gates key off
     /// the email, and `tokens/create` would otherwise mint them back.
@@ -404,6 +407,9 @@ pub struct JobPerms {
     /// The OAuth client of an external issuer the root run was started through.
     #[serde(default)]
     pub mcp_client: Option<String>,
+    /// [`Authed::via_ext_jwt`] of the identity the job runs as.
+    #[serde(default)]
+    pub via_ext_jwt: bool,
 }
 
 impl From<JobPerms> for Authed {
@@ -422,6 +428,7 @@ impl From<JobPerms> for Authed {
             scopes: None,
             token_prefix: None,
             mcp_client: value.mcp_client,
+            via_ext_jwt: value.via_ext_jwt,
             capabilities: None,
         }
     }
@@ -616,6 +623,7 @@ async fn fetch_authed_from_permissioned_as_inner(
                 scopes: None,
                 token_prefix: None,
                 mcp_client: None,
+                via_ext_jwt: false,
                 capabilities: None,
             })
         } else {
@@ -631,6 +639,7 @@ async fn fetch_authed_from_permissioned_as_inner(
                 scopes: None,
                 token_prefix: None,
                 mcp_client: None,
+                via_ext_jwt: false,
                 capabilities: None,
             })
         }
@@ -654,6 +663,7 @@ async fn fetch_authed_from_permissioned_as_inner(
             scopes: None,
             token_prefix: None,
             mcp_client: None,
+            via_ext_jwt: false,
             capabilities: None,
         })
     }
@@ -712,7 +722,7 @@ pub async fn get_job_perms<'a, E: sqlx::PgExecutor<'a>>(
     sqlx::query_as!(
         JobPerms,
         "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,
-            job_token_scopes, viewer_data_access, mcp_client
+            job_token_scopes, viewer_data_access, mcp_client, via_ext_jwt
         FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
         job_id,
         w_id
@@ -892,6 +902,7 @@ pub async fn create_jwt_token_withholding(
         scopes,
         audit_span,
         mcp_client: authed.mcp_client.clone(),
+        via_ext_jwt: authed.via_ext_jwt,
         admin_withheld,
         super_admin_withheld,
     };
@@ -1033,6 +1044,7 @@ mod tests {
             scopes: None,
             audit_span: None,
             mcp_client: None,
+            via_ext_jwt: false,
             admin_withheld: false,
             super_admin_withheld: false,
         };

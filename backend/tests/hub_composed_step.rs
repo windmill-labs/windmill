@@ -147,6 +147,7 @@ async fn a_hub_step_is_refused_on_a_one_connection_pool(
             scopes: None,
             token_prefix: None,
             mcp_client: None,
+            via_ext_jwt: false,
             capabilities: None,
         },
         "test-workspace",

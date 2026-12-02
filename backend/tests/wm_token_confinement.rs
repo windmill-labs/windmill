@@ -52,6 +52,7 @@ async fn wm_token(email: &str, username: &str, is_admin: bool) -> String {
         scopes: None,
         token_prefix: None,
         mcp_client: None,
+        via_ext_jwt: false,
         capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
     };
     create_jwt_token(
@@ -1141,6 +1142,7 @@ async fn test_privilege_gates_reject_a_job_token_directly(
             job_id,
             credential_expiry: None,
             mcp_client: None,
+            via_ext_jwt: false,
             capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
             allowed_ips: None,
             admin_withheld: false,
@@ -1308,7 +1310,7 @@ async fn test_wm_token_follows_its_owner_membership(db: Pool<Postgres>) -> anyho
     .await?;
     let removed = wm_token("leaver@windmill.dev", "leaver", false).await;
     // `whoami` reports the caller's own groups, rather than the stored ones, for an MCP client.
-    let with_groups = |email: &'static str, username: &'static str, groups: &[&str]| {
+    let mint = |email: &'static str, username: &'static str, groups: &[&str], via_ext_jwt| {
         let groups = groups.iter().map(|g| g.to_string()).collect();
         create_jwt_token(
             Authed {
@@ -1321,6 +1323,7 @@ async fn test_wm_token_follows_its_owner_membership(db: Pool<Postgres>) -> anyho
                 scopes: None,
                 token_prefix: None,
                 mcp_client: Some("client".to_string()),
+                via_ext_jwt,
                 capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
             },
             "test-workspace",
@@ -1331,9 +1334,9 @@ async fn test_wm_token_follows_its_owner_membership(db: Pool<Postgres>) -> anyho
             None,
         )
     };
-    let regrouped = with_groups("mover@windmill.dev", "mover", &["crew"]).await?;
+    let regrouped = mint("mover@windmill.dev", "mover", &["crew"], false).await?;
     // Minted without a group its owner holds, as an issuer asserting fewer groups is.
-    let narrowed = with_groups("keeper@windmill.dev", "keeper", &[]).await?;
+    let narrowed = mint("keeper@windmill.dev", "keeper", &[], false).await?;
     let unchanged = wm_token("original@windmill.dev", "original-user", false).await;
 
     sqlx::raw_sql(
@@ -1377,5 +1380,13 @@ async fn test_wm_token_follows_its_owner_membership(db: Pool<Postgres>) -> anyho
     .await;
     let resp = authed(client().get(&whoami), &non_member).send().await?;
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    // A run started through an external JWT, whose identity holds no account here.
+    let external = mint("ext@windmill.dev", "ext", &[], true).await?;
+    let resp = authed(client().get(&whoami), &external).send().await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let unmarked = mint("ext@windmill.dev", "ext", &[], false).await?;
+    let resp = authed(client().get(&whoami), &unmarked).send().await?;
+    assert_eq!(resp.status(), 401, "{}", resp.text().await?);
     Ok(())
 }

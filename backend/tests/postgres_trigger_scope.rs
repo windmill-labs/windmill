@@ -27,6 +27,7 @@ fn scoped_authed(scopes: Vec<&str>) -> ApiAuthed {
         job_id: None,
         credential_expiry: None,
         mcp_client: None,
+        via_ext_jwt: false,
         capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
         allowed_ips: None,
         admin_withheld: false,

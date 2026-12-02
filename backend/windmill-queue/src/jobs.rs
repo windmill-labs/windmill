@@ -3970,6 +3970,9 @@ pub struct MiniPulledJob {
     /// `job_perms.mcp_client`, read only on pull: see `ApiAuthed::mcp_client`.
     #[serde(default)]
     pub mcp_client: Option<String>,
+    /// `job_perms.via_ext_jwt`, read only on pull: see `ApiAuthed::via_ext_jwt`.
+    #[serde(default)]
+    pub via_ext_jwt: Option<bool>,
 }
 
 impl MiniPulledJob {
@@ -4043,6 +4046,7 @@ impl MiniPulledJob {
             concurrency_time_window_s: None,
             job_token_scopes: None,
             mcp_client: None,
+            via_ext_jwt: None,
         }
     }
 }
@@ -4358,6 +4362,7 @@ impl PulledJob {
                 job_token_scopes: self.job.job_token_scopes.clone(),
                 viewer_data_access: self.job.viewer_data_access.unwrap_or(false),
                 mcp_client: self.job.mcp_client.clone(),
+                via_ext_jwt: self.job.via_ext_jwt.unwrap_or(false),
             }),
             _ => None,
         };
@@ -4467,7 +4472,8 @@ pub async fn get_mini_pulled_job<'c>(
         NULL as permissioned_as_end_user_email,
         NULL::boolean as viewer_data_access,
         job_perms.job_token_scopes,
-        job_perms.mcp_client
+        job_perms.mcp_client,
+        job_perms.via_ext_jwt as \"via_ext_jwt?\"
         FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id
         LEFT JOIN job_perms ON job_perms.job_id = v2_job_queue.id WHERE v2_job_queue.id = $1",
         job_id,
@@ -8469,9 +8475,9 @@ async fn push_inner<'c, 'd>(
             INSERT INTO v2_job_runtime (id, ping) VALUES ($1, null)
         ),
         inserted_job_perms AS (
-            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
-            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
-            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
+            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client, via_ext_jwt)
+            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48, $49)
+            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client, via_ext_jwt = EXCLUDED.via_ext_jwt
         )
         INSERT INTO v2_job_queue
             (workspace_id, id, running, scheduled_for, started_at, tag, priority, cache_ignore_s3_path, runnable_settings_handle)
@@ -8532,6 +8538,8 @@ async fn push_inner<'c, 'd>(
         // From the pusher's identity, not `job_authed`: a run on behalf of another identity
         // re-fetches its permissions, but was still started through the same client.
         authed.and_then(|a| a.mcp_client.as_deref()),
+        // `job_authed`'s: a run on behalf of another identity re-fetches an account here.
+        job_authed.via_ext_jwt,
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -9596,7 +9604,7 @@ pub async fn get_same_worker_job(
                     COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
                     p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
                     p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
-                    p.viewer_data_access, p.mcp_client
+                    p.viewer_data_access, p.mcp_client, p.via_ext_jwt
                     FROM v2_job_queue
                     INNER JOIN v2_job ON v2_job.id = v2_job_queue.id
                     LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id

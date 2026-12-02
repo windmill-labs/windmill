@@ -447,6 +447,7 @@ async fn inject_agent_authed(
                 job_id: None,
                 credential_expiry: None,
                 mcp_client: None,
+                via_ext_jwt: false,
                 capabilities: None,
                 allowed_ips: None,
                 admin_withheld: false,
