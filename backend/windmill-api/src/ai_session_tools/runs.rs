@@ -2459,8 +2459,7 @@ fn too_big_image<'a>(result: Option<&Value>, root: Option<&'a Value>) -> Option<
 }
 
 /// The job read swaps a result past ~90 KB for a marker, so the card reads an image again
-/// by its one field. The step tree's head of the result says which it is. An image past the
-/// card's size is read holding a slot, to be kept through its copy.
+/// by its one field. The step tree's head of the result says which it is.
 async fn big_image_result(
     ctx: &Ctx<'_>,
     id: &str,
@@ -2474,18 +2473,10 @@ async fn big_image_result(
     } else {
         MAX_SOURCE_CHARS
     };
-    if length > max as u64 + 64 {
-        return None;
-    }
-    let slot = match length > CARD_IMAGE_CHARS as u64 + 64 {
-        true => Some(read_slot().await.ok()?),
-        false => None,
-    };
-    let whole = read_whole_image(ctx, id, kind, length)
+    read_whole_image(ctx, id, kind, length, max)
         .await
         .ok()
-        .flatten()?;
-    Some((whole, slot))
+        .flatten()
 }
 
 /// A PDF or file result the job read swapped for a marker, as the card names it and offers
@@ -2758,23 +2749,37 @@ pub(super) async fn load_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     Ok(text)
 }
 
-/// A swapped result read again by its one field `kind`, `length` being the result's text in
-/// characters: `None` when the result holds more than that field.
+/// A swapped result read again by its one field `kind` if its text, `length` characters, is
+/// within `max`: `None` when the result holds more than that field. A result past the card's
+/// size is read holding a read slot, handed on to be kept through the image's copy.
 async fn read_whole_image(
     ctx: &Ctx<'_>,
     id: &str,
     kind: &str,
     length: u64,
-) -> Result<Option<Value>, String> {
+    max: usize,
+) -> Result<Option<(Value, Option<ReadSlot>)>, Unattached> {
+    if length > max as u64 + 64 {
+        return Err(too_large());
+    }
+    let slot = match length > CARD_IMAGE_CHARS as u64 + 64 {
+        true => Some(read_slot().await?),
+        false => None,
+    };
     let route = ctx.ws(&format!(
         "jobs/completed/get_result/{}?json_path={kind}",
         enc(id)
     ));
-    let field = ctx.get(&route).await?;
+    let field = ctx.get(&route).await.map_err(|error| {
+        unreadable(format!(
+            "its read failed: {}",
+            js_head(api_message(&error), 300)
+        ))
+    })?;
     // The field alone must be the whole result, as `card_image` requires: a result with more
     // keys is no image, and keeps its marker. The length is the result's text, in characters.
     let whole = json!({ kind: field });
-    Ok((jsonb_text_len(&whole) == length).then_some(whole))
+    Ok((jsonb_text_len(&whole) == length).then_some((whole, slot)))
 }
 
 /// The length in characters of a value as PostgreSQL prints a jsonb: `", "` between items
@@ -3027,24 +3032,12 @@ async fn read_swapped_image(
     kind: &str,
     length: u64,
 ) -> Option<Result<Attachment, Unattached>> {
-    if length > MAX_SOURCE_CHARS as u64 + 64 {
-        return Some(Err(too_large()));
-    }
-    let slot = match read_slot().await {
-        Ok(slot) => slot,
-        Err(busy) => return Some(Err(busy)),
-    };
-    let whole = match read_whole_image(ctx, job_id, kind, length).await {
+    let (whole, slot) = match read_whole_image(ctx, job_id, kind, length, MAX_SOURCE_CHARS).await {
         Ok(whole) => whole?,
-        Err(error) => {
-            let why = format!("its read failed: {}", js_head(api_message(&error), 300));
-            return Some(Err(unreadable(why)));
-        }
+        Err(skip) => return Some(Err(skip)),
     };
     Some(match inline_image(&whole) {
-        Some(ImageRef::Inline { data, .. }) => {
-            decode_inline_image(data, Some(slot), MODEL_FIT).await
-        }
+        Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, slot, MODEL_FIT).await,
         _ => Err(not_image("its content is not base64")),
     })
 }
