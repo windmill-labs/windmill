@@ -105,14 +105,14 @@ pub(super) async fn image_from_bytes(
     .await
 }
 
-/// Only an MCP client is handed images, and the image crates are built only with it.
+/// The image crates are built only with `mcp`, which every published image includes.
 #[cfg(not(feature = "mcp"))]
 pub(super) async fn image_from_bytes(
     _bytes: Vec<u8>,
     _slot: Option<ReadSlot>,
 ) -> Result<Attachment, Unattached> {
     Err(unreadable(
-        "images are read only for MCP clients".to_string(),
+        "this server is built without the mcp feature, which reads images".to_string(),
     ))
 }
 
