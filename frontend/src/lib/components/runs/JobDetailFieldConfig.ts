@@ -161,13 +161,19 @@ export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: st
 }
 
 /** The page of the trigger or app that started the job, when it has one. */
-export function getTriggerHref(job: Job): string | null {
+export function getTriggerHref(job: Job, workspaceId: string): string | null {
 	const path = job.trigger_path
 	const kind = job.trigger_kind
 	if (!path || !kind) return null
-	if (kind === 'app') return `/apps/get/${path}`
+	const workspace = `workspace=${encodeURIComponent(job.workspace_id || workspaceId)}`
+	if (kind === 'app') return `/apps/get/${path}?${workspace}`
 	if (kind in TRIGGER_PAGES) {
-		return pageItemPageHref({ kind: 'trigger', triggerKind: kind as TriggerKind, path })
+		const [page, hash] = pageItemPageHref({
+			kind: 'trigger',
+			triggerKind: kind as TriggerKind,
+			path
+		}).split('#')
+		return `${page}?${workspace}#${hash}`
 	}
 	return null
 }
@@ -223,7 +229,7 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 			const triggerInfo = getTriggerInfo(job)
 			return triggerInfo ? triggerInfo.type : null
 		},
-		getHref: (job) => getTriggerHref(job)
+		getHref: (job, workspaceId) => getTriggerHref(job, workspaceId)
 	},
 
 	token: {
@@ -234,8 +240,10 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 			const label = job.token_label === 'session' ? 'Session' : job.token_label
 			return `${job.token_prefix}****${label ? ` (${label})` : ''}`
 		},
-		getHref: (job) =>
-			job.token_prefix ? `${AUDIT_LOGS_PATH}?token=${encodeURIComponent(job.token_prefix)}` : null
+		getHref: (job, workspaceId) =>
+			job.token_prefix
+				? `${AUDIT_LOGS_PATH}?token=${encodeURIComponent(job.token_prefix)}&workspace=${encodeURIComponent(job.workspace_id || workspaceId)}`
+				: null
 	},
 
 	parent_job: {
