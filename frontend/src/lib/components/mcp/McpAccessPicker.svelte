@@ -9,10 +9,20 @@
 	 *  tools. Grants nothing, so it is never shown. */
 	export const MCP_SESSION = 'mcp:session'
 
-	const ACCESS_SCOPES: Record<Exclude<McpAccess, 'selected'>, string[]> = {
+	export const ACCESS_SCOPES: Record<Exclude<McpAccess, 'selected'>, string[]> = {
 		read: ['mcp:all', 'mcp:read_only'],
 		read_run: ['mcp:all', 'mcp:read_run'],
 		full: ['mcp:all', MCP_SESSION]
+	}
+
+	/** What each access level lets the client do. */
+	export const ACCESS_HINTS: Record<McpAccess, string> = {
+		full: 'Everything you can do yourself: explore, write, test and deploy drafts, and run.',
+		read_run:
+			'Explore, and run deployed scripts, flows and agents. The client changes nothing itself; what it runs can.',
+		read: 'Explore and read. Nothing is run or changed.',
+		selected:
+			'The scripts and flows you pick, each as its own tool, and nothing else. To share a few automations.'
 	}
 
 	/** The access a token's MCP scopes give: `mcp:all` and how it is narrowed, or else a
@@ -30,10 +40,9 @@
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import McpScopeSelector from './McpScopeSelector.svelte'
-	import Popover from '$lib/components/Popover.svelte'
-	import { Badge } from '$lib/components/common'
+	import McpToolList from './McpToolList.svelte'
+	import { toolset } from './toolsets.svelte'
 	import Section from '$lib/components/Section.svelte'
-	import { SvelteMap } from 'svelte/reactivity'
 	import type { Snippet } from 'svelte'
 	import { resource } from 'runed'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
@@ -84,20 +93,9 @@
 				: ACCESS_SCOPES[access]
 	})
 
-	// The tools each access level gives, as the server lists them.
-	type ToolsetEntry = { name: string; description: string }
 	let toolsCollapsed = $state(true)
-	const toolsets = new SvelteMap<string, ToolsetEntry[]>()
 	const toolsetAccess = $derived(access === 'selected' ? undefined : access)
-	$effect(() => {
-		const level = toolsetAccess
-		if (toolsCollapsed || !level || toolsets.has(level)) return
-		fetch(`/api/mcp/toolset?access=${level}`)
-			.then((r) => (r.ok ? r.json() : []))
-			.then((tools: ToolsetEntry[]) => toolsets.set(level, tools))
-			.catch(() => toolsets.set(level, []))
-	})
-	const tools = $derived(toolsetAccess ? toolsets.get(toolsetAccess) : undefined)
+	const tools = $derived(toolsetAccess && !toolsCollapsed ? toolset(toolsetAccess) : undefined)
 
 	// Each workspace's access, as the chat resolves it, to compare with the level picked.
 	const workspaceAccess = resource(
@@ -120,29 +118,19 @@
 		<span class="block mb-1 text-emphasis text-xs font-semibold">Access</span>
 		<ToggleButtonGroup bind:selected={access} allowEmpty={false}>
 			{#snippet children({ item })}
-				<ToggleButton
-					{item}
-					value="full"
-					label={fullLabel}
-					tooltip="Everything you can do yourself: explore, write, test and deploy drafts, and run."
-				/>
+				<ToggleButton {item} value="full" label={fullLabel} tooltip={ACCESS_HINTS.full} />
 				<ToggleButton
 					{item}
 					value="read_run"
 					label="Read and run"
-					tooltip="Explore, and run deployed scripts, flows and agents. The client changes nothing itself; what it runs can."
+					tooltip={ACCESS_HINTS.read_run}
 				/>
-				<ToggleButton
-					{item}
-					value="read"
-					label="Read only"
-					tooltip="Explore and read. Nothing is run or changed."
-				/>
+				<ToggleButton {item} value="read" label="Read only" tooltip={ACCESS_HINTS.read} />
 				<ToggleButton
 					{item}
 					value="selected"
 					label="Scripts and flows as tools"
-					tooltip="The scripts and flows you pick, each as its own tool, and nothing else. To share a few automations."
+					tooltip={ACCESS_HINTS.selected}
 				/>
 			{/snippet}
 		</ToggleButtonGroup>
@@ -159,20 +147,8 @@
 	{@render afterAccess?.()}
 	{#if toolsetAccess}
 		<Section label="Tools the client gets" small collapsable bind:collapsed={toolsCollapsed}>
-			<div class="flex flex-col gap-1 -mt-2">
-				<span class="text-2xs text-secondary">
-					{tools ? `${tools.length} tools. Hover one for what it does.` : 'Loading tools…'}
-				</span>
-				<div class="flex flex-wrap gap-1">
-					{#each tools ?? [] as tool (tool.name)}
-						<Popover notClickable>
-							{#snippet text()}
-								<div class="text-xs max-w-md">{tool.description}</div>
-							{/snippet}
-							<Badge rounded small color="gray">{tool.name}</Badge>
-						</Popover>
-					{/each}
-				</div>
+			<div class="-mt-2">
+				<McpToolList {tools} />
 			</div>
 		</Section>
 	{/if}

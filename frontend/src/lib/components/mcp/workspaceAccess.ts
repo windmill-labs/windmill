@@ -1,6 +1,7 @@
 import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 import type { McpWorkspaceAccess } from '$lib/gen'
 import type { McpAccess } from './McpAccessPicker.svelte'
+import type { ToolsetLevel } from './toolsets.svelte'
 
 export type WorkspaceAccess = McpWorkspaceAccess['access']
 
@@ -39,9 +40,24 @@ export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): s
 	return LABELS[access]
 }
 
-/** Whether roles set the access in every workspace covered, which leaves nothing to choose. */
-export function accessIsSet(covered: McpWorkspaceAccess[]): boolean {
-	return covered.length > 0 && covered.every((w) => w.limited)
+/** The covered workspaces a connection serves. One set to scripts and flows as tools is served
+ *  only to a connection covering it alone. */
+export function servedOn(covered: McpWorkspaceAccess[], all: boolean): McpWorkspaceAccess[] {
+	const alone = !all && covered.length === 1
+	return covered.filter((w) => w.access !== 'runnables' || alone)
+}
+
+/** The session toolset a connection with the `picked` access gets in a workspace, none where it
+ *  gets scripts and flows as tools or nothing. */
+export function toolsetLevel(
+	workspace: McpWorkspaceAccess,
+	picked: McpAccess
+): ToolsetLevel | undefined {
+	const { access } = workspace
+	if (access === 'runnables' || access === 'off' || picked === 'selected') return undefined
+	if (picked === 'read' || access === 'read_only') return 'read'
+	if (picked === 'read_run' || access !== 'build_and_run') return 'read_run'
+	return 'full'
 }
 
 /** The MCP URL connecting to this workspace alone. */

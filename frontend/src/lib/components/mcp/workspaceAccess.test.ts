@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { McpWorkspaceAccess } from '$lib/gen'
-import { accessIsSet, accessLabel, connectsSeparately, defaultConnection } from './workspaceAccess'
+import {
+	accessLabel,
+	connectsSeparately,
+	defaultConnection,
+	servedOn,
+	toolsetLevel
+} from './workspaceAccess'
 
 const ws = (id: string, access: McpWorkspaceAccess['access']): McpWorkspaceAccess => ({
 	id,
@@ -31,7 +37,10 @@ it('names the lower of the picked access and the workspace one', () => {
 		'12 scripts and flows as tools'
 	)
 	expect(
-		accessLabel({ ...ws('a', 'run_and_edit'), edits: ['variables', 'schedules', 'triggers'] }, 'full')
+		accessLabel(
+			{ ...ws('a', 'run_and_edit'), edits: ['variables', 'schedules', 'triggers'] },
+			'full'
+		)
 	).toBe('Read and run, edit variables, schedules and triggers')
 	expect(accessLabel(ws('a', 'run_and_edit'), 'read_run')).toBe('Read and run')
 	expect(accessLabel(ws('a', 'read_only'), 'read_run')).toBe('Read only')
@@ -39,10 +48,21 @@ it('names the lower of the picked access and the workspace one', () => {
 	expect(accessLabel(ws('a', 'runnables'), 'read')).toBe('Not available')
 })
 
-it('leaves the access open as soon as one covered workspace does', () => {
-	expect(accessIsSet([ws('a', 'runnables')])).toBe(true)
-	expect(accessIsSet([ws('a', 'runnables'), ws('b', 'build_and_run')])).toBe(false)
-	expect(accessIsSet([])).toBe(false)
+it('serves a tools workspace only to a connection covering it alone', () => {
+	const tools = ws('a', 'runnables')
+	const session = ws('b', 'read_only')
+	expect(servedOn([tools], false)).toEqual([tools])
+	expect(servedOn([tools], true)).toEqual([])
+	expect(servedOn([tools, session], false)).toEqual([session])
+})
+
+it('lists the session tools of the lower of the picked access and the workspace one', () => {
+	expect(toolsetLevel(ws('a', 'build_and_run'), 'full')).toBe('full')
+	expect(toolsetLevel(ws('a', 'run_and_edit'), 'full')).toBe('read_run')
+	expect(toolsetLevel(ws('a', 'read_only'), 'read_run')).toBe('read')
+	expect(toolsetLevel(ws('a', 'build_and_run'), 'read')).toBe('read')
+	expect(toolsetLevel(ws('a', 'runnables'), 'full')).toBeUndefined()
+	expect(toolsetLevel(ws('a', 'build_and_run'), 'selected')).toBeUndefined()
 })
 
 it('tools are part of a connection to their workspace alone', () => {
