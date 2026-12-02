@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use super::chat::{Effect, RunPhase};
 use super::images::{
     decode_inline_image, image_from_bytes, not_image, read_slot, too_large, unreadable, Attachment,
-    Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS,
+    Fit, ReadSlot, Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS, MODEL_FIT,
 };
 use super::workspace::{
     api_message, get_draft, infer_script_schema, load_flow, load_script_to_run, path_enc,
@@ -2399,10 +2399,29 @@ async fn read_run(ctx: &Ctx<'_>, args: &Value, card: bool) -> ToolResult {
                 }
             }
         }
-        match big_image_result(ctx, id, job, entries.first()).await {
-            Some(image) => {
+        let (mut whole, slot) = big_image_result(ctx, id, job, entries.first())
+            .await
+            .unzip();
+        if whole.is_none() {
+            whole = big_file_result(ctx, id, job, entries.first()).await;
+        }
+        if let Some(result) = whole.as_ref().or(job.get("result")) {
+            if let Some(image) = read_card_image(ctx, result, slot.flatten()).await {
+                details.insert("image".into(), image);
+            }
+            let files = result_files(result);
+            if files.iter().any(ResultFile::downloadable) {
+                details.insert("download".into(), true.into());
+            }
+            if result.is_array() && !files.is_empty() {
+                details.insert("files".into(), card_files(ctx, &files).await.into());
+                details.insert("files_total".into(), files.len().into());
+            }
+        }
+        match whole {
+            Some(whole) => {
                 let mut job = job.clone();
-                job["result"] = image;
+                job["result"] = whole;
                 report_run(ctx, id, Some(&job), details);
             }
             None => report_run(ctx, id, Some(job), details),
@@ -2439,38 +2458,331 @@ fn too_big_image<'a>(result: Option<&Value>, root: Option<&'a Value>) -> Option<
         .then_some((kind, root["result_length"].as_u64()?))
 }
 
-/// The job read swaps a result past ~90 KB for a marker, so an image under the card's cap
-/// is read again by its one field. The step tree's head of the result says which it is.
+/// The job read swaps a result past ~90 KB for a marker, so the card reads an image again
+/// by its one field. The step tree's head of the result says which it is.
 async fn big_image_result(
     ctx: &Ctx<'_>,
     id: &str,
     job: &Value,
     root: Option<&Value>,
-) -> Option<Value> {
+) -> Option<(Value, Option<ReadSlot>)> {
     let (kind, length) = too_big_image(job.get("result"), root)?;
-    if length > CARD_IMAGE_CHARS as u64 + 64 {
-        return None;
-    }
-    read_whole_image(ctx, id, kind, length).await.ok().flatten()
+    // An SVG is drawn from its markup, never from a copy.
+    let max = if kind == "svg" {
+        CARD_IMAGE_CHARS
+    } else {
+        MAX_SOURCE_CHARS
+    };
+    read_whole_image(ctx, id, kind, length, max)
+        .await
+        .ok()
+        .flatten()
 }
 
-/// A swapped result read again by its one field `kind`, `length` being the result's text in
-/// characters: `None` when the result holds more than that field.
+/// A PDF or file result the job read swapped for a marker, as the card names it and offers
+/// it to download: its shape, from its keys and its `filename` read on its own, with the
+/// payload left out. `load_file` reads the bytes when the user downloads it.
+async fn big_file_result(
+    ctx: &Ctx<'_>,
+    id: &str,
+    job: &Value,
+    root: Option<&Value>,
+) -> Option<Value> {
+    if job.get("result")? != TOO_BIG {
+        return None;
+    }
+    let root = root?;
+    let prefix = root["result_prefix"].as_str()?;
+    let readable = root["result_length"].as_u64()? <= MAX_FILE_RESULT_CHARS as u64;
+    if !readable
+        || !["{\"pdf\": ", "{\"file\": "]
+            .iter()
+            .any(|p| prefix.starts_with(p))
+    {
+        return None;
+    }
+    let route = ctx.ws(&format!("jobs_u/completed/get_result_shape/{}", enc(id)));
+    let shape = ctx.get(&route).await.ok()?;
+    let keys: Vec<&str> = shape["keys"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    // The card names `{file, filename}` by its filename; `load_file` reads the name of any
+    // file from the result itself.
+    let name = match keys[..] {
+        ["file", "filename"] => {
+            let route = ctx.ws(&format!(
+                "jobs/completed/get_result/{}?json_path=filename",
+                enc(id)
+            ));
+            ctx.get(&route)
+                .await
+                .ok()
+                .and_then(|n| n.as_str().map(str::to_string))
+        }
+        _ => None,
+    };
+    file_stand_in(&keys, prefix.starts_with("{\"file\": {"), name.as_deref())
+}
+
+/// The shape `big_file_result` hands the card for a file result with these top-level `keys`,
+/// `nested` when its `file` is an object: a payload that reads as base64 where the result's
+/// is, so the card names it and offers to download it as it does a small one.
+fn file_stand_in(keys: &[&str], nested: bool, name: Option<&str>) -> Option<Value> {
+    const LEFT_OUT: &str = "AA==";
+    Some(match (keys, nested, name) {
+        (["pdf"], false, _) => json!({ "pdf": LEFT_OUT }),
+        (["file"], false, _) => json!({ "file": LEFT_OUT }),
+        (["file"], true, _) => json!({ "file": { "content": LEFT_OUT } }),
+        (["file", "filename"], false, Some(name)) => json!({ "file": LEFT_OUT, "filename": name }),
+        _ => return None,
+    })
+}
+
+/// The image the card draws for a result `card_image` leaves out: an inline image past the
+/// card's size, from a JPEG copy, and a file in object storage, read as the caller. `slot` is
+/// the one an inline image's read took. A copy names the file it stands for, which the card
+/// tells the user it is not showing.
+async fn read_card_image(ctx: &Ctx<'_>, result: &Value, slot: Option<ReadSlot>) -> Option<Value> {
+    let read = match image_refs(result).as_slice() {
+        [ImageRef::Inline { data, .. }] if data.len() > CARD_IMAGE_CHARS => {
+            decode_inline_image(data, slot, CARD_FIT).await
+        }
+        // A list of files is named and linked: the card draws one image.
+        [ImageRef::S3 { key, storage }] if !result.is_array() => {
+            read_s3_image(ctx, key, *storage, CARD_FIT).await
+        }
+        _ => return None,
+    };
+    let Attachment { image, copy } = read.ok()?;
+    let kind = image.mime_type.strip_prefix("image/")?;
+    let mut drawn = json!({ "type": kind, "data": image.data });
+    if let Some(copy) = copy {
+        drawn["original"] = json!({
+            "width": copy.of_width,
+            "height": copy.of_height,
+            "bytes": copy.of_bytes,
+            "type": copy.of_mime_type.strip_prefix("image/"),
+        });
+    }
+    Some(drawn)
+}
+
+/// A file a run's result is, which the card's Download button hands the user.
+#[derive(Debug, PartialEq)]
+enum ResultFile<'a> {
+    /// `disabled` by the file's `disable_download`, which hides the run page's download too.
+    S3 { key: &'a str, storage: Option<&'a str>, disabled: bool },
+    /// An image, PDF or other file as base64, or an SVG's markup, under the kind its key
+    /// names, and the name a `file` gives itself.
+    Inline { kind: &'a str, data: &'a str, name: Option<&'a str> },
+}
+
+impl ResultFile<'_> {
+    /// Object storage is read through Enterprise Edition's routes only.
+    fn downloadable(&self) -> bool {
+        match self {
+            ResultFile::S3 { disabled, .. } => {
+                !disabled && cfg!(all(feature = "private", feature = "parquet"))
+            }
+            ResultFile::Inline { .. } => true,
+        }
+    }
+}
+
+/// The files a result is, in the shapes the run page offers to download: a file in object
+/// storage or a list of them, whatever their extension, or a PNG, JPEG, GIF, PDF, SVG or
+/// named file inline.
+fn result_files(result: &Value) -> Vec<ResultFile<'_>> {
+    if let Some(items) = result.as_array() {
+        let files = items.iter().map(s3_object).collect::<Option<Vec<_>>>();
+        return files.filter(|_| items.len() <= 100).unwrap_or_default();
+    }
+    s3_object(result)
+        .or_else(|| inline_file(result))
+        .into_iter()
+        .collect()
+}
+
+fn s3_object(file: &Value) -> Option<ResultFile<'_>> {
+    let (key, storage) = s3_file(file).filter(|_| file.is_object())?;
+    let disabled = file.get("disable_download").and_then(Value::as_bool) == Some(true);
+    Some(ResultFile::S3 { key, storage, disabled })
+}
+
+fn inline_file(result: &Value) -> Option<ResultFile<'_>> {
+    let named = result.get("filename").and_then(Value::as_str);
+    let (kind, data, name) = match (result.get("file").and_then(Value::as_str), named) {
+        (Some(data), Some(name)) => ("file", data, Some(name)),
+        _ => {
+            let (kind, data) = single_file(result)?;
+            let name = result.pointer("/file/filename").and_then(Value::as_str);
+            (kind, data, name)
+        }
+    };
+    let inline = match kind {
+        "png" | "jpeg" | "gif" | "pdf" | "file" => is_base64(data),
+        "svg" => true,
+        _ => false,
+    };
+    inline.then_some(ResultFile::Inline { kind, data, name })
+}
+
+fn file_name(key: &str) -> &str {
+    key.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(key)
+}
+
+/// The tiles of a list's card, each image drawn from a copy of at most 640 px on a side and
+/// 180 KB, so that together they stay within one image's `CARD_IMAGE_CHARS`. A longer list
+/// tiles one file fewer: its last tile counts the files left out.
+const CARD_FILES: usize = 4;
+const THUMB_FIT: Fit = Fit { max_bytes: 180_000, copy_side: 640 };
+
+/// The first files of a list result as the card tiles them: each named, and an image drawn
+/// from a small copy. Read one at a time, as `get_run` reads a list. A read that waited its
+/// 5 s for a slot ends the reads, so a card waits that long once, not once per tile.
+async fn card_files(ctx: &Ctx<'_>, files: &[ResultFile<'_>]) -> Vec<Value> {
+    let mut tiles = Vec::new();
+    let mut busy = false;
+    let shown = if files.len() > CARD_FILES {
+        CARD_FILES - 1
+    } else {
+        CARD_FILES
+    };
+    for file in files.iter().take(shown) {
+        let ResultFile::S3 { key, storage, .. } = *file else {
+            continue;
+        };
+        let mut tile = json!({ "name": file_name(key), "download": file.downloadable() });
+        if has_image_extension(key) && !busy {
+            match read_s3_image(ctx, key, storage, THUMB_FIT).await {
+                Ok(read) => {
+                    if let Some(kind) = read.image.mime_type.strip_prefix("image/") {
+                        tile["image"] = json!({ "type": kind, "data": read.image.data });
+                    }
+                }
+                Err(unattached) => busy = unattached.key == "busy",
+            }
+        }
+        tiles.push(tile);
+    }
+    tiles
+}
+
+/// The longest result `load_file` reads: a file's base64 within the 30 MB limit, and the
+/// JSON around it. The card offers to download a result past the job read's cut up to it.
+const MAX_FILE_RESULT_CHARS: usize = MAX_SOURCE_CHARS + 1024;
+
+/// One file of a finished run's result, for the card's Download button: `index` picks one of
+/// a list. A file in object storage is read as the caller through the route the run page
+/// downloads it with, so the same storage permission rules apply. The whole result is read,
+/// past the job read's cut, holding a read slot.
+pub(super) async fn load_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    use base64::Engine;
+    let id = str_arg(args, "id")?;
+    let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let _slot = read_slot().await.map_err(|busy| busy.why)?;
+    let route = ctx.ws(&format!("jobs/completed/get_result/{}", enc(id)));
+    let result: Value = match ctx.get_bytes(&route, MAX_FILE_RESULT_CHARS).await? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| format!("Run {id}'s result cannot be read."))?,
+        None => return Err(format!("Run {id}'s result is {}.", too_large().why)),
+    };
+    let files = result_files(&result);
+    let file = files
+        .get(index)
+        .filter(|file| file.downloadable())
+        .ok_or_else(|| format!("File {index} of run {id}'s result cannot be downloaded."))?;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (name, mime_type, data) = match *file {
+        ResultFile::S3 { key, storage, .. } => {
+            let storage = storage
+                .map(|s| format!("&storage={}", enc(s)))
+                .unwrap_or_default();
+            let route = ctx.ws(&format!(
+                "job_helpers/download_s3_file?file_key={}{storage}",
+                enc(key)
+            ));
+            let bytes = ctx
+                .get_bytes(&route, MAX_SOURCE_BYTES)
+                .await?
+                .ok_or_else(|| format!("{key} is {}.", too_large().why))?;
+            let mime_type = mime_guess::from_path(key).first_or_octet_stream();
+            (
+                file_name(key).to_string(),
+                mime_type.to_string(),
+                encode(&bytes),
+            )
+        }
+        ResultFile::Inline { kind, data, name } => {
+            let (extension, mime_type) = match kind {
+                "png" => ("png", "image/png"),
+                "jpeg" => ("jpg", "image/jpeg"),
+                "gif" => ("gif", "image/gif"),
+                "svg" => ("svg", "image/svg+xml"),
+                "pdf" => ("pdf", "application/pdf"),
+                _ => ("bin", "application/octet-stream"),
+            };
+            let (name, mime_type) = match name {
+                Some(name) => {
+                    let mime_type = mime_guess::from_path(name).first_or_octet_stream();
+                    (file_name(name).to_string(), mime_type.to_string())
+                }
+                None => {
+                    let stem = id.get(..8).unwrap_or(id);
+                    (format!("{stem}.{extension}"), mime_type.to_string())
+                }
+            };
+            let data = match kind {
+                "svg" => encode(data.as_bytes()),
+                _ => data.chars().filter(|c| !matches!(c, '\n' | '\r')).collect(),
+            };
+            (name, mime_type, data)
+        }
+    };
+    let text = format!("{name} ({mime_type}), {} base64 characters.", data.len());
+    ctx.set_view(
+        "windmill/file",
+        json!({ "name": name, "mime_type": mime_type, "data": data }),
+    );
+    Ok(text)
+}
+
+/// A swapped result read again by its one field `kind` if its text, `length` characters, is
+/// within `max`: `None` when the result holds more than that field. A result past the card's
+/// size is read holding a read slot, handed on to be kept through the image's copy.
 async fn read_whole_image(
     ctx: &Ctx<'_>,
     id: &str,
     kind: &str,
     length: u64,
-) -> Result<Option<Value>, String> {
+    max: usize,
+) -> Result<Option<(Value, Option<ReadSlot>)>, Unattached> {
+    if length > max as u64 + 64 {
+        return Err(too_large());
+    }
+    let slot = match length > CARD_IMAGE_CHARS as u64 + 64 {
+        true => Some(read_slot().await?),
+        false => None,
+    };
     let route = ctx.ws(&format!(
         "jobs/completed/get_result/{}?json_path={kind}",
         enc(id)
     ));
-    let field = ctx.get(&route).await?;
+    let field = ctx.get(&route).await.map_err(|error| {
+        unreadable(format!(
+            "its read failed: {}",
+            js_head(api_message(&error), 300)
+        ))
+    })?;
     // The field alone must be the whole result, as `card_image` requires: a result with more
     // keys is no image, and keeps its marker. The length is the result's text, in characters.
     let whole = json!({ kind: field });
-    Ok((jsonb_text_len(&whole) == length).then_some(whole))
+    Ok((jsonb_text_len(&whole) == length).then_some((whole, slot)))
 }
 
 /// The length in characters of a value as PostgreSQL prints a jsonb: `", "` between items
@@ -2553,11 +2865,12 @@ fn s3_file(value: &Value) -> Option<(&str, Option<&str>)> {
 
 fn s3_image(value: &Value) -> Option<ImageRef<'_>> {
     let (key, storage) = s3_file(value)?;
+    has_image_extension(key).then_some(ImageRef::S3 { key, storage })
+}
+
+fn has_image_extension(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    IMAGE_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-        .then_some(ImageRef::S3 { key, storage })
+    IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// A one-key result's value as text, bare or as a file's `content`: how a script returns
@@ -2645,7 +2958,7 @@ async fn attach_result_images(
                 }
                 budget -= bytes;
                 ctx.images.lock().unwrap().push(image);
-                Ok(copy)
+                Ok(copy.map(|copy| copy.to_string()))
             });
             // Only an object storage file is named, by its key.
             let source = if name.is_some() { "s3" } else { "inline" };
@@ -2713,8 +3026,8 @@ fn image_note_text(
 /// One image as the model is handed it, or why not.
 async fn read_image(ctx: &Ctx<'_>, image: &ImageRef<'_>) -> Result<Attachment, Unattached> {
     match *image {
-        ImageRef::Inline { data, .. } => decode_inline_image(data, None).await,
-        ImageRef::S3 { key, storage } => read_s3_image(ctx, key, storage).await,
+        ImageRef::Inline { data, .. } => decode_inline_image(data, None, MODEL_FIT).await,
+        ImageRef::S3 { key, storage } => read_s3_image(ctx, key, storage, MODEL_FIT).await,
     }
 }
 
@@ -2726,22 +3039,12 @@ async fn read_swapped_image(
     kind: &str,
     length: u64,
 ) -> Option<Result<Attachment, Unattached>> {
-    if length > MAX_SOURCE_CHARS as u64 + 64 {
-        return Some(Err(too_large()));
-    }
-    let slot = match read_slot().await {
-        Ok(slot) => slot,
-        Err(busy) => return Some(Err(busy)),
-    };
-    let whole = match read_whole_image(ctx, job_id, kind, length).await {
+    let (whole, slot) = match read_whole_image(ctx, job_id, kind, length, MAX_SOURCE_CHARS).await {
         Ok(whole) => whole?,
-        Err(error) => {
-            let why = format!("its read failed: {}", js_head(api_message(&error), 300));
-            return Some(Err(unreadable(why)));
-        }
+        Err(skip) => return Some(Err(skip)),
     };
     Some(match inline_image(&whole) {
-        Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, Some(slot)).await,
+        Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, slot, MODEL_FIT).await,
         _ => Err(not_image("its content is not base64")),
     })
 }
@@ -2752,6 +3055,7 @@ async fn read_s3_image(
     ctx: &Ctx<'_>,
     key: &str,
     storage: Option<&str>,
+    fit: Fit,
 ) -> Result<Attachment, Unattached> {
     if !cfg!(all(feature = "private", feature = "parquet")) {
         let why = "reading object storage needs Windmill Enterprise Edition";
@@ -2766,7 +3070,7 @@ async fn read_s3_image(
     ));
     let slot = read_slot().await?;
     match ctx.get_bytes(&route, MAX_SOURCE_BYTES).await {
-        Ok(Some(bytes)) => image_from_bytes(bytes.into(), Some(slot)).await,
+        Ok(Some(bytes)) => image_from_bytes(bytes.into(), Some(slot), fit).await,
         Ok(None) => Err(too_large()),
         Err(error) => Err(unreadable(format!(
             "object storage answered: {}",
@@ -3042,9 +3346,10 @@ pub(super) async fn show_runs(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
 const CARD_RESULT_CHARS: usize = 1500;
 /// A loop's iterations the card lists, the latest ones: the rest are on the run page.
 const CARD_ITERATIONS: usize = 10;
-/// Past this an image result is named and linked rather than drawn: every refresh of the
-/// card carries it again.
+/// The most base64 the card draws an image from: every refresh of the card carries it
+/// again. A larger image is drawn from a JPEG copy, a larger SVG named and linked.
 const CARD_IMAGE_CHARS: usize = 1_000_000;
+const CARD_FIT: Fit = Fit { max_bytes: CARD_IMAGE_CHARS / 4 * 3, copy_side: 1600 };
 /// What the job read returns in place of a result too big to send.
 const TOO_BIG: &str = "WINDMILL_TOO_BIG";
 /// The card's `result` for a result too large to store.
@@ -3984,6 +4289,80 @@ mod tests {
         ] {
             assert!(image_refs(&not_an_image).is_empty(), "{not_an_image}");
         }
+    }
+
+    #[test]
+    fn a_result_is_downloadable_in_the_shapes_the_run_page_offers() {
+        let s3 = |key, storage| ResultFile::S3 { key, storage, disabled: false };
+        let inline = |kind, data, name| ResultFile::Inline { kind, data, name };
+        assert_eq!(
+            result_files(&json!({ "s3": "out/report.pdf" })),
+            vec![s3("out/report.pdf", None)]
+        );
+        assert_eq!(
+            result_files(&json!([{ "s3": "a.csv" }, { "s3": "b.png", "storage": "x" }])),
+            vec![s3("a.csv", None), s3("b.png", Some("x"))]
+        );
+        let hidden = json!({ "s3": "a.csv", "disable_download": true });
+        assert!(!result_files(&hidden)[0].downloadable());
+        assert_eq!(
+            result_files(&json!({ "file": "aGk=", "filename": "notes.txt" })),
+            vec![inline("file", "aGk=", Some("notes.txt"))]
+        );
+        assert_eq!(
+            result_files(&json!({ "file": { "content": "aGk=", "filename": "a.txt" } })),
+            vec![inline("file", "aGk=", Some("a.txt"))]
+        );
+        assert_eq!(
+            result_files(&json!({ "pdf": "JVBERi0=" })),
+            vec![inline("pdf", "JVBERi0=", None)]
+        );
+        assert_eq!(
+            result_files(&json!({ "svg": "<svg/>" })),
+            vec![inline("svg", "<svg/>", None)]
+        );
+        for no_file in [
+            json!("s3://bucket/a.csv"),
+            json!([{ "s3": "a.csv" }, 1]),
+            json!({ "html": "<p/>" }),
+            json!({ "png": "not base64!" }),
+            json!({ "rows": 1 }),
+        ] {
+            assert!(result_files(&no_file).is_empty(), "{no_file}");
+        }
+    }
+
+    /// A file result past the job read's cut reaches the card as a stand-in: it must be named
+    /// and offered to download as the result itself would be.
+    #[test]
+    fn a_big_file_stands_in_as_the_card_names_and_downloads_it() {
+        for (keys, nested, name, label, file_name) in [
+            (&["pdf"][..], false, None, "PDF document", None),
+            (&["file"], false, None, "File", None),
+            (&["file"], true, None, "File", None),
+            (
+                &["file", "filename"],
+                false,
+                Some("b.bin"),
+                "File b.bin",
+                Some("b.bin"),
+            ),
+        ] {
+            let stand_in = file_stand_in(keys, nested, name).unwrap();
+            assert_eq!(
+                describe_result(&stand_in).as_deref(),
+                Some(label),
+                "{stand_in}"
+            );
+            let files = result_files(&stand_in);
+            let [ResultFile::Inline { name, .. }] = &files[..] else {
+                panic!("{stand_in}: {files:?}");
+            };
+            assert_eq!(*name, file_name, "{stand_in}");
+            assert!(card_image(&stand_in).is_none(), "{stand_in}");
+        }
+        assert!(file_stand_in(&["file", "filename", "x"], false, Some("c")).is_none());
+        assert!(file_stand_in(&["file", "filename"], false, None).is_none());
     }
 
     #[test]

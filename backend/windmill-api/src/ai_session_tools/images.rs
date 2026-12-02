@@ -11,9 +11,22 @@ use super::ToolImage;
 /// characters: the 5 MB per image that Claude takes on Amazon Bedrock, the lowest of its
 /// platforms (the Claude API takes 10 MB).
 pub(super) const MAX_IMAGE_BYTES: usize = 3_750_000;
+/// The longest side of the JPEG copy handed for an image past either limit: the most Claude
+/// reads, which scales a larger image down itself.
+const COPY_SIDE: u32 = 2576;
+pub(super) const MODEL_FIT: Fit = Fit { max_bytes: MAX_IMAGE_BYTES, copy_side: COPY_SIDE };
 /// The largest file read to be copied, and its base64 in characters.
 pub(super) const MAX_SOURCE_BYTES: usize = 30_000_000;
 pub(super) const MAX_SOURCE_CHARS: usize = MAX_SOURCE_BYTES / 3 * 4;
+
+/// What an image handed on must fit in: as it is, within `max_bytes` and `MAX_IMAGE_SIDE`;
+/// past either, as a JPEG copy at most `copy_side` on its longest side, within `max_bytes`.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+pub(super) struct Fit {
+    pub max_bytes: usize,
+    pub copy_side: u32,
+}
 
 /// A server reads this many images at once, from the read of a file to the end of its copy:
 /// each holds its file, up to 30 MB, and decoding the largest peaks at about 200 MB. A call
@@ -37,7 +50,29 @@ pub(super) async fn read_slot() -> Result<ReadSlot, Unattached> {
 #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(super) struct Attachment {
     pub image: ToolImage,
-    pub copy: Option<String>,
+    pub copy: Option<ImageCopy>,
+}
+
+/// A JPEG copy's sides, and the file's it stands for, as viewers show them.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub(super) struct ImageCopy {
+    pub width: u32,
+    pub height: u32,
+    pub of_width: u32,
+    pub of_height: u32,
+    pub of_bytes: usize,
+    pub of_mime_type: &'static str,
+}
+
+impl std::fmt::Display for ImageCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { width, height, of_width, of_height, .. } = self;
+        write!(
+            f,
+            "a {width}x{height} JPEG copy of the {of_width}x{of_height} px file"
+        )
+    }
 }
 
 /// Why an image is left out of an answer: what the model reads, and the `feature_usage`
@@ -65,6 +100,7 @@ pub(super) fn unreadable(why: String) -> Unattached {
 pub(super) async fn decode_inline_image(
     data: &str,
     slot: Option<ReadSlot>,
+    fit: Fit,
 ) -> Result<Attachment, Unattached> {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
     use base64::Engine;
@@ -73,7 +109,7 @@ pub(super) async fn decode_inline_image(
         .decode(&data)
         .or_else(|_| STANDARD_NO_PAD.decode(&data))
         .map_err(|_| not_image("its content is not base64"))?;
-    image_from_bytes(bytes, slot).await
+    image_from_bytes(bytes, slot, fit).await
 }
 
 /// A file within the limits as it is, a file past them as a JPEG copy, made holding `slot`,
@@ -83,10 +119,11 @@ pub(super) async fn decode_inline_image(
 pub(super) async fn image_from_bytes(
     bytes: Vec<u8>,
     slot: Option<ReadSlot>,
+    fit: Fit,
 ) -> Result<Attachment, Unattached> {
     let (bytes, format, as_is) = blocking(move || {
         let format = image_format(&bytes)?;
-        let as_is = image_as_is(&bytes, format)?;
+        let as_is = image_as_is(&bytes, format, fit)?;
         Ok((bytes, format, as_is))
     })
     .await?;
@@ -100,7 +137,7 @@ pub(super) async fn image_from_bytes(
     blocking(move || {
         // Held until the decoding ends, also when the answer is no longer awaited.
         let _slot = slot;
-        image_copy(&bytes, format)
+        image_copy(&bytes, format, fit)
     })
     .await
 }
@@ -111,6 +148,7 @@ pub(super) async fn image_from_bytes(
 pub(super) async fn image_from_bytes(
     _bytes: Vec<u8>,
     _slot: Option<ReadSlot>,
+    _fit: Fit,
 ) -> Result<Attachment, Unattached> {
     Err(unreadable(
         "this server was built without image support".to_string(),
@@ -121,10 +159,6 @@ pub(super) async fn image_from_bytes(
 /// with it the whole request.
 #[cfg(feature = "mcp")]
 const MAX_IMAGE_SIDE: u32 = 8000;
-/// The longest side of the JPEG copy handed for an image past either limit: the most Claude
-/// reads, which scales a larger image down itself.
-#[cfg(feature = "mcp")]
-const COPY_SIDE: u32 = 2576;
 /// The most memory an image copied takes decoded: a 6000x4000 RGBA image, or a 42 MP photo.
 #[cfg(feature = "mcp")]
 const MAX_DECODED_BYTES: u64 = 128_000_000;
@@ -153,12 +187,16 @@ fn image_format(bytes: &[u8]) -> Result<image::ImageFormat, Unattached> {
 
 /// The file itself, when it is within the limits.
 #[cfg(feature = "mcp")]
-fn image_as_is(bytes: &[u8], format: image::ImageFormat) -> Result<Option<Attachment>, Unattached> {
+fn image_as_is(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    fit: Fit,
+) -> Result<Option<Attachment>, Unattached> {
     use base64::Engine;
     let (width, height) = image_reader(bytes, format)
         .into_dimensions()
         .map_err(|_| not_image("its width and height cannot be read"))?;
-    if bytes.len() > MAX_IMAGE_BYTES || width.max(height) > MAX_IMAGE_SIDE {
+    if bytes.len() > fit.max_bytes || width.max(height) > MAX_IMAGE_SIDE {
         return Ok(None);
     }
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -190,10 +228,15 @@ fn image_reader(
     reader
 }
 
-/// A JPEG copy of an image, at most `COPY_SIDE` on its longest side and its quality lowered
-/// until it is within `MAX_IMAGE_BYTES`.
+/// A JPEG copy of an image, at most `fit.copy_side` on its longest side and its quality
+/// lowered until it is within `fit.max_bytes`, then smaller: noise or a dense photo can stay
+/// past it even at quality 30.
 #[cfg(feature = "mcp")]
-fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Unattached> {
+fn image_copy(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    fit: Fit,
+) -> Result<Attachment, Unattached> {
     use base64::Engine;
     use image::codecs::jpeg::JpegEncoder;
     use image::metadata::Orientation;
@@ -213,12 +256,8 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
         _ => decoder.orientation().ok(),
     }
     .unwrap_or(Orientation::NoTransforms);
-    let mut pixels = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
-    if width.max(height) > COPY_SIDE {
-        pixels = pixels.thumbnail(COPY_SIDE, COPY_SIDE);
-    }
-    // The copy keeps no EXIF data, so a photo taken sideways is turned as viewers show it.
-    pixels.apply_orientation(orientation);
+    let source = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
+    let longest = width.max(height);
     if matches!(
         orientation,
         Orientation::Rotate90
@@ -228,24 +267,39 @@ fn image_copy(bytes: &[u8], format: image::ImageFormat) -> Result<Attachment, Un
     ) {
         (width, height) = (height, width);
     }
-    let pixels = over_white(pixels);
-    for quality in [85, 70, 50, 30] {
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, quality)
-            .encode_image(&pixels)
-            .map_err(|error| unreadable(format!("its copy cannot be encoded: {error}")))?;
-        if jpeg.len() <= MAX_IMAGE_BYTES {
-            let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-            let (copy_width, copy_height) = pixels.dimensions();
-            let copy =
-                format!("a {copy_width}x{copy_height} JPEG copy of the {width}x{height} px file");
-            let image = ToolImage { data, mime_type: "image/jpeg" };
-            return Ok(Attachment { image, copy: Some(copy) });
+    let first = longest.min(fit.copy_side);
+    for side in [first, first * 3 / 4, first / 2] {
+        let mut pixels = match longest > side {
+            true => source.thumbnail(side, side),
+            false => source.clone(),
+        };
+        // The copy keeps no EXIF data, so a photo taken sideways is turned as viewers show it.
+        pixels.apply_orientation(orientation);
+        let pixels = over_white(pixels);
+        for quality in [85, 70, 50, 30] {
+            let mut jpeg = Vec::new();
+            JpegEncoder::new_with_quality(&mut jpeg, quality)
+                .encode_image(&pixels)
+                .map_err(|error| unreadable(format!("its copy cannot be encoded: {error}")))?;
+            if jpeg.len() <= fit.max_bytes {
+                let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                let (copy_width, copy_height) = pixels.dimensions();
+                let copy = ImageCopy {
+                    width: copy_width,
+                    height: copy_height,
+                    of_width: width,
+                    of_height: height,
+                    of_bytes: bytes.len(),
+                    of_mime_type: format.to_mime_type(),
+                };
+                let image = ToolImage { data, mime_type: "image/jpeg" };
+                return Ok(Attachment { image, copy: Some(copy) });
+            }
         }
     }
     let why = format!(
         "larger than {} MB even as a JPEG copy",
-        MAX_IMAGE_BYTES as f64 / 1e6
+        fit.max_bytes as f64 / 1e6
     );
     Err(Unattached { key: "too_large", why })
 }
@@ -302,12 +356,14 @@ mod tests {
         // A `{"png": ...}` holding a JPEG goes out as one, unchanged but for its line breaks.
         let data = base64::engine::general_purpose::STANDARD.encode(jpeg(3, 2));
         let wrapped = format!("{}\n{}", &data[..8], &data[8..]);
-        let sent = decode_inline_image(&wrapped, None).await.unwrap();
+        let sent = decode_inline_image(&wrapped, None, MODEL_FIT)
+            .await
+            .unwrap();
         assert_eq!(
             (sent.image.mime_type, sent.image.data.as_str(), sent.copy),
             ("image/jpeg", data.as_str(), None)
         );
-        let page = decode_inline_image("PGh0bWw+", None).await;
+        let page = decode_inline_image("PGh0bWw+", None, MODEL_FIT).await;
         assert!(matches!(page, Err(Unattached { key: "not_image", .. })));
     }
 
@@ -317,9 +373,11 @@ mod tests {
         let exif = b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
         let file = jpeg(9000, 10);
         let sideways = [&file[..2], exif.as_slice(), &file[2..]].concat();
-        let sent = image_from_bytes(sideways, None).await.unwrap();
+        let sent = image_from_bytes(sideways.clone(), None, MODEL_FIT)
+            .await
+            .unwrap();
         assert_eq!(
-            sent.copy.as_deref(),
+            sent.copy.as_ref().map(ToString::to_string).as_deref(),
             Some("a 3x2576 JPEG copy of the 10x9000 px file")
         );
         let copy = decoded(&sent);
@@ -327,19 +385,45 @@ mod tests {
             (sent.image.mime_type, copy.width(), copy.height()),
             ("image/jpeg", 3, 2576)
         );
+        // A smaller fit gets a smaller copy.
+        let fit = Fit { copy_side: 1600, ..MODEL_FIT };
+        let drawn = decoded(&image_from_bytes(sideways, None, fit).await.unwrap());
+        assert_eq!(drawn.height(), 1600);
 
         // Transparent parts are drawn over white.
         let mut png = Vec::new();
         image::RgbaImage::new(9000, 2)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let copy = decoded(&image_from_bytes(png, None).await.unwrap()).to_rgb8();
+        let copy = decoded(&image_from_bytes(png, None, MODEL_FIT).await.unwrap()).to_rgb8();
         assert!(copy.pixels().all(|pixel| pixel.0.iter().all(|&c| c > 250)));
 
         // An image too large to decode is refused from its header: a 10000x10000 GIF.
         let gif = b"GIF89a\x10\x27\x10\x27\0\0\0,\0\0\0\0\x10\x27\x10\x27\0\x02\x02\x44\x01\0;";
-        let refused = image_from_bytes(gif.to_vec(), None).await;
+        let refused = image_from_bytes(gif.to_vec(), None, MODEL_FIT).await;
         assert!(matches!(refused, Err(Unattached { key: "too_large", .. })));
+    }
+
+    #[test]
+    fn a_copy_still_too_large_at_the_lowest_quality_is_made_smaller() {
+        use image::codecs::jpeg::JpegEncoder;
+        // Noise keeps a JPEG large at any quality.
+        let noise = image::RgbImage::from_fn(400, 400, |x, y| {
+            let v = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503))
+                .wrapping_mul(2_246_822_519);
+            image::Rgb([(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8])
+        });
+        let mut png = Vec::new();
+        noise
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut full_size = Vec::new();
+        JpegEncoder::new_with_quality(&mut full_size, 30)
+            .encode_image(&noise)
+            .unwrap();
+        let fit = Fit { max_bytes: full_size.len() / 2, copy_side: 400 };
+        let copy = decoded(&image_copy(&png, image::ImageFormat::Png, fit).unwrap());
+        assert!(copy.width() < 400, "{}", copy.width());
     }
 
     #[test]
@@ -371,10 +455,11 @@ mod tests {
             encoder
                 .write_image(&[0; 6], 2, 1, image::ExtendedColorType::Rgb8)
                 .unwrap();
-            image_copy(&webp, image::ImageFormat::WebP)
+            image_copy(&webp, image::ImageFormat::WebP, MODEL_FIT)
                 .unwrap()
                 .copy
                 .unwrap()
+                .to_string()
         };
         assert_eq!(copy(&exif), "a 1x2 JPEG copy of the 1x2 px file");
         exif.resize(MAX_METADATA_BYTES as usize + 1, 0);
