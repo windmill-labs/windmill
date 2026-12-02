@@ -378,8 +378,9 @@
 	// gets, but for a workspace whose role offers scripts and flows as tools: those are served to a
 	// connection to that workspace alone, which its own URL makes of any sign-in.
 	const mcpWorkspaceAccess = resource(
-		() => mcpCreationMode,
-		async (on) => (on ? await McpOauthService.listMcpWorkspaceAccess({}).catch(() => []) : [])
+		() => [mcpCreationMode, mcpSuperAdmin] as const,
+		async ([on, superAdmin]) =>
+			on ? await McpOauthService.listMcpWorkspaceAccess({ superAdmin }).catch(() => []) : []
 	)
 	const mcpAsTools = $derived(
 		!!mcpWorkspaceAccess.current?.some(
