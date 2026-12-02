@@ -634,7 +634,7 @@ pub async fn run_server(
         #[cfg(feature = "mcp")]
         if server_mode || mcp_mode {
             use mcp::{
-                add_www_authenticate_header, add_www_authenticate_header_gateway,
+                add_www_authenticate_header, add_www_authenticate_header_gateway, count_mcp_url,
                 extract_workspace_from_token, reject_token_query_param,
             };
             let (mcp_router, session_router, mcp_cancellation_token) = setup_mcp_server(
@@ -649,6 +649,7 @@ pub async fn run_server(
                 || axum::middleware::from_fn(mcp::external_idp::external_idp_auth);
             let workspaced_mcp_router = mcp_router
                 .clone()
+                .route_layer(from_fn_with_state("workspace", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(reject_token_query_param))
@@ -656,6 +657,7 @@ pub async fn run_server(
                 .layer(axum::middleware::from_fn(extract_and_store_workspace_id));
             // Gateway MCP router — resolves workspace from token
             let gateway_mcp_router = mcp_router
+                .route_layer(from_fn_with_state("gateway", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(extract_workspace_from_token))
@@ -665,6 +667,7 @@ pub async fn run_server(
                 ));
             // The workspace server. Its tools name their workspace; the token bounds which.
             let gateway_session_router = session_router
+                .route_layer(from_fn_with_state("global", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(extract_workspace_from_token))
