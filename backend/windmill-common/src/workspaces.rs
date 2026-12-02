@@ -1842,7 +1842,7 @@ const DATATABLE_REFERENCE_MAX_DEPTH: usize = 20;
 pub fn validate_datatable_shape(name: &str, dt: &DataTable) -> Result<()> {
     for pattern in &dt.schema_only_tables {
         let parts: Vec<&str> = pattern.split('.').collect();
-        if parts.len() > 2 || parts.iter().any(|p| p.trim().is_empty()) {
+        if parts.len() > 2 || parts.iter().any(|p| p.is_empty() || p.trim() != *p) {
             return Err(Error::BadRequest(format!(
                 "Data table '{name}': schema-only table pattern '{pattern}' must be a table name or \
                  schema.table, where * matches any characters"

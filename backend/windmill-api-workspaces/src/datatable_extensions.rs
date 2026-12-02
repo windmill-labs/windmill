@@ -113,8 +113,7 @@ pub(crate) async fn read_extension_plan(
     let read = async {
         let mut plan = read_plan(&client, &source.dbname, schema_only).await?;
         if !schema_only {
-            read_schema_only_tables(&client, &source.dbname, schema_only_tables, &mut plan)
-                .await?;
+            read_schema_only_tables(&client, &source.dbname, schema_only_tables, &mut plan).await?;
         }
         let hypertables: Vec<String> = if plan.uses_timescaledb() {
             client
@@ -278,28 +277,72 @@ async fn read_schema_only_tables(
         .iter()
         .map(|p| windmill_common::workspaces::schema_only_table_like(p))
         .unzip();
+    // `_wm_migrations` never matches: in a copy with data its rows are what tells the copy which
+    // migrations its schema already has.
     let rows = client
         .query(
-            "SELECT p.i, n.nspname::text, c.relname::text
+            "SELECT p.i, n.nspname::text, c.relname::text, c.oid
              FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS p(schema_like, name_like, i)
              LEFT JOIN (pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace)
                ON c.relkind IN ('r', 'p', 'm')
               AND n.nspname NOT IN ('pg_catalog', 'information_schema', $3)
               AND n.nspname NOT LIKE 'pg\\_%'
+              AND c.relname <> '_wm_migrations'
               AND n.nspname LIKE p.schema_like AND c.relname LIKE p.name_like
              ORDER BY 1, 2, 3",
             &[&schemas, &names, &TIMESCALEDB_INTERNAL],
         )
         .await
         .map_err(source_err(dbname))?;
+    let mut oids: Vec<u32> = vec![];
     for row in rows {
         let i: i64 = row.get(0);
-        match (row.get::<_, Option<String>>(1), row.get::<_, Option<String>>(2)) {
+        match (
+            row.get::<_, Option<String>>(1),
+            row.get::<_, Option<String>>(2),
+        ) {
             (Some(schema), Some(name)) => {
                 plan.schema_only_tables.insert((schema, name));
+                oids.push(row.get(3));
             }
-            _ => plan.unmatched_patterns.push(patterns[i as usize - 1].clone()),
+            _ => plan
+                .unmatched_patterns
+                .push(patterns[i as usize - 1].clone()),
         }
+    }
+
+    // A foreign key checks the rows already there when post-data adds it, so a table copied with
+    // its rows cannot reference one copied without. The partitions and chunks of a matched table
+    // are copied without rows too.
+    let references: Vec<String> = client
+        .query(
+            "WITH RECURSIVE emptied(oid) AS (
+                 SELECT unnest($1::oid[])
+                 UNION
+                 SELECT i.inhrelid FROM pg_inherits i JOIN emptied e ON i.inhparent = e.oid
+             )
+             SELECT DISTINCT format('%s references %s', k.conrelid::regclass, k.confrelid::regclass)
+             FROM pg_constraint k
+             WHERE k.contype = 'f' AND k.conparentid = 0
+               AND k.confrelid IN (SELECT oid FROM emptied)
+               AND k.conrelid NOT IN (SELECT oid FROM emptied)
+               AND k.conrelid NOT IN (
+                   SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = $2)
+             ORDER BY 1",
+            &[&oids, &TIMESCALEDB_INTERNAL],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !references.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "Database '{dbname}' has tables copied with their rows that reference tables its \
+             schema_only_tables leave empty ({}): add the referencing tables to the patterns too",
+            references.join(", ")
+        )));
     }
     Ok(())
 }
@@ -312,7 +355,7 @@ async fn read_hypertables(
     // A continuous aggregate's view reads a materialization hypertable in `_timescaledb_internal`,
     // which the dump leaves out, so its definition would fail to replay. It is left out with every
     // view built on it, and the copy has none of them.
-    plan.left_out_views = client
+    let left_out = client
         .query(
             "WITH RECURSIVE dependent(oid) AS (
                  SELECT format('%I.%I', view_schema, view_name)::regclass::oid
@@ -323,7 +366,7 @@ async fn read_hypertables(
                  JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
                  WHERE r.ev_class <> dependent.oid
              )
-             SELECT n.nspname::text, c.relname::text
+             SELECT n.nspname::text, c.relname::text, c.oid
              FROM dependent
              JOIN pg_class c ON c.oid = dependent.oid
              JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -332,7 +375,8 @@ async fn read_hypertables(
             &[&TIMESCALEDB_INTERNAL],
         )
         .await
-        .map_err(source_err(dbname))?
+        .map_err(source_err(dbname))?;
+    plan.left_out_views = left_out
         .iter()
         .map(|row| {
             format!(
@@ -342,6 +386,34 @@ async fn read_hypertables(
             )
         })
         .collect();
+    // Anything else built on them, such as a function reading one or returning its row type, would
+    // be dumped and fail to replay without them.
+    let oids: Vec<u32> = left_out.iter().map(|row| row.get(2)).collect();
+    let dependents: Vec<String> = client
+        .query(
+            "SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid)
+             FROM pg_depend d
+             WHERE d.deptype = 'n'
+               AND (d.refclassid = 'pg_class'::regclass AND d.refobjid = ANY($1)
+                    OR d.refclassid = 'pg_type'::regclass AND d.refobjid IN (
+                        SELECT reltype FROM pg_class WHERE oid = ANY($1)))
+               AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS (
+                   SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY($1)))
+             ORDER BY 1",
+            &[&oids],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !dependents.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "Database '{dbname}' has objects built on TimescaleDB continuous aggregates, which a \
+             copy leaves out: {}",
+            dependents.join(", ")
+        )));
+    }
 
     // A chunk inherits from its hypertable, internal compressed ones included, in every
     // TimescaleDB version, while its catalog's columns differ between them.

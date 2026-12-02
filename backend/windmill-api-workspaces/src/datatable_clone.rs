@@ -282,7 +282,7 @@ pub(crate) async fn authorize_copies(
             .iter()
             .find(|(_, earlier)| same_source(earlier, &governing))
         {
-            ensure_shares_copy(first.name, first.behavior, request)?;
+            ensure_shares_copy(first.name, first.behavior, first_governing, request, &governing)?;
             if first_governing.datatable.permissions.is_some() != under_roles {
                 return Err(Error::BadRequest(format!(
                     "Data tables '{}' and '{}' use the same database, which the fork copies once, \
@@ -310,12 +310,23 @@ fn same_source(a: &GoverningDatatable, b: &GoverningDatatable) -> bool {
 fn ensure_shares_copy(
     first: &str,
     behavior: DataTableForkBehavior,
+    first_governing: &GoverningDatatable,
     request: &CopyRequest<'_>,
+    governing: &GoverningDatatable,
 ) -> Result<()> {
     if behavior != request.behavior {
         return Err(Error::BadRequest(format!(
             "Data tables '{}' and '{}' use the same database, which the fork copies once: fork \
              them with the same behavior",
+            first, request.name
+        )));
+    }
+    if behavior == DataTableForkBehavior::SchemaAndData
+        && first_governing.datatable.schema_only_tables != governing.datatable.schema_only_tables
+    {
+        return Err(Error::BadRequest(format!(
+            "Data tables '{}' and '{}' use the same database, which the fork copies once, but \
+             name different tables to copy without rows: give them the same list",
             first, request.name
         )));
     }
@@ -342,7 +353,13 @@ pub(crate) async fn make_copies(
         };
         let shared = sources.iter().position(|s| same_source(s, &governing));
         if let Some(c) = shared {
-            if let Err(e) = ensure_shares_copy(&copies[c].names[0], copies[c].behavior, request) {
+            if let Err(e) = ensure_shares_copy(
+                &copies[c].names[0],
+                copies[c].behavior,
+                &sources[c],
+                request,
+                &governing,
+            ) {
                 return Err(drop_copies_after(db, copies, e).await);
             }
             copies[c].names.push(request.name.to_string());

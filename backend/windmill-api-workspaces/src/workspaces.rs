@@ -4189,12 +4189,9 @@ async fn create_pg_database(
     // The copy this database is for is refused a call later, and nothing collects an instance
     // database that no data table entry names. Refuse here too, so the clone stops before one
     // exists rather than leaving an empty registered `wm_fork_…` behind.
-    let mut schema_only_tables = vec![];
     if let Some(reference) = req.source.strip_prefix("datatable://") {
         let (name, _) = parse_datatable_ref_for(&db, &w_id, reference).await?;
-        let governing = ensure_datatable_is_clonable(&db, &w_id, &name).await?;
-        ensure_copied_without_roles(&governing)?;
-        schema_only_tables = governing.datatable.schema_only_tables;
+        ensure_copied_without_roles(&ensure_datatable_is_clonable(&db, &w_id, &name).await?)?;
     }
 
     // Non-superadmin: restrict dbname to wm_fork_ prefix
@@ -4473,14 +4470,13 @@ async fn import_pg_database(
     } else {
         None
     };
-    let mut extensions =
-        crate::datatable_extensions::read_extension_plan(
-            &db,
-            &source_pg,
-            schema_only,
-            &schema_only_tables,
-        )
-        .await?;
+    let mut extensions = crate::datatable_extensions::read_extension_plan(
+        &db,
+        &source_pg,
+        schema_only,
+        &schema_only_tables,
+    )
+    .await?;
     let dump = extensions.dump(&source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
