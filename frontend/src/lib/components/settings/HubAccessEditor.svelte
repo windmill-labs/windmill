@@ -1,8 +1,6 @@
 <script lang="ts">
 	import { Alert, Button, Skeleton } from '$lib/components/common'
 	import Checkbox from '$lib/components/common/checkbox/Checkbox.svelte'
-	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
-	import { createAsyncConfirmationModal } from '$lib/components/common/confirmationModal/asyncConfirmationModal.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
@@ -29,8 +27,6 @@
 
 	let { value, saved, readOnly = false, onchange }: Props = $props()
 
-	const BULK_WRITE_CONFIRM = 10
-
 	/** The Hub's integrations, lowercased as the server reads the list and the Hub's integration
 	 *  page its slug: the Hub can hold both `Slack` and `slack`. */
 	let hubNames: Set<string> = $state(new Set())
@@ -49,9 +45,7 @@
 	// first, and a row does not move while its level changes.
 	const all = $derived.by(() => {
 		const first = new Set(Object.keys(saved))
-		const names = readOnly
-			? Object.keys(value)
-			: [...first, ...Object.keys(value), ...hubNames]
+		const names = readOnly ? Object.keys(value) : [...first, ...Object.keys(value), ...hubNames]
 		return Array.from(new Set(names))
 			.map((name) => ({ name, label: integrationDisplayName(name) }))
 			.sort(
@@ -111,8 +105,6 @@
 		const levels = new Set(selection.map(level))
 		return levels.size === 1 ? [...levels][0] : undefined
 	})
-	// Remounts the bulk control after a refused change, which it would otherwise show as made.
-	let bulkControlKey = $state(0)
 	let lastToggled: string | undefined = undefined
 	let shiftHeld = false
 
@@ -140,28 +132,9 @@
 		onchange(next)
 	}
 
-	const plural = (n: number) => `${n} integration${n === 1 ? '' : 's'}`
-
-	const confirmation = createAsyncConfirmationModal()
-
-	async function setMany(names: string[], to: Level) {
+	function setMany(names: string[], to: Level) {
 		const changed = names.filter((n) => level(n) !== to)
-		if (changed.length === 0) return
-		const raised = changed.filter((n) => savedLevel(n) !== 'write')
-		if (to === 'write' && raised.length > BULK_WRITE_CONFIRM) {
-			const ok = await confirmation.ask({
-				title: `Allow writing on ${plural(raised.length)}?`,
-				confirmationText: 'Set to write',
-				type: 'info',
-				children:
-					'<span>Members whose role cannot write code may then use all of their approved Hub scripts, including those that change data.</span>'
-			})
-			if (!ok) {
-				bulkControlKey++
-				return
-			}
-		}
-		apply(changed, to)
+		if (changed.length > 0) apply(changed, to)
 	}
 
 	const changes = $derived.by(() => {
@@ -362,23 +335,21 @@
 						</span>
 						<div class="h-4 border-l"></div>
 						<span class="text-xs text-secondary">Set to</span>
-						{#key bulkControlKey}
-							<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
-							<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
-								{#snippet children({ item })}
-									{#each ['none', 'read', 'write'] as const as to (to)}
-										<ToggleButton
-											value={to}
-											label={LEVEL_LABELS[to]}
-											tooltip={LEVEL_TOOLTIPS[to]}
-											small
-											{item}
-											onActivate={() => setMany(selection, to)}
-										/>
-									{/each}
-								{/snippet}
-							</ToggleButtonGroup>
-						{/key}
+						<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
+						<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
+							{#snippet children({ item })}
+								{#each ['none', 'read', 'write'] as const as to (to)}
+									<ToggleButton
+										value={to}
+										label={LEVEL_LABELS[to]}
+										tooltip={LEVEL_TOOLTIPS[to]}
+										small
+										{item}
+										onActivate={() => setMany(selection, to)}
+									/>
+								{/each}
+							{/snippet}
+						</ToggleButtonGroup>
 						<div class="h-4 border-l"></div>
 						{#if selection.length < shown.length}
 							<Button
@@ -411,5 +382,3 @@
 			>{#if everyAllowed}. New Hub integrations start at None{/if}{/if}
 	</span>
 </div>
-
-<ConfirmationModal {...confirmation.props} />
