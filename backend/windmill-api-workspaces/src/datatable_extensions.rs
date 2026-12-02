@@ -49,7 +49,7 @@ pub(crate) struct ExtensionPlan {
     unmatched_patterns: Vec<String>,
     /// The TimescaleDB id of every hypertable, its continuous aggregates' included.
     hypertables: BTreeSet<i32>,
-    /// The quoted `"schema"."prefix"` each hypertable's chunks are named with.
+    /// The quoted `"schema"."prefix_"` each hypertable's chunks are named with.
     chunk_prefixes: Vec<String>,
     /// The hypertables users made, quoted, which the copy has as plain tables.
     plain_hypertables: Vec<String>,
@@ -347,7 +347,7 @@ async fn read_hypertables(
         plan.chunk_prefixes.push(format!(
             "{}.{}",
             quote_ident(&h.chunk_schema),
-            quote_ident(&h.chunk_prefix)
+            quote_ident(&format!("{}_", h.chunk_prefix))
         ));
         let relation = format!("{}.{}", quote_ident(&h.schema), quote_ident(&h.name));
         if h.users {
@@ -490,11 +490,12 @@ impl ExtensionPlan {
                 quote_ident(TIMESCALEDB_INTERNAL)
             ));
         }
-        // A quoted `*` is literal: the wildcard goes after the quotes.
+        // TimescaleDB names a chunk `<prefix>_<n>_chunk`, and a custom prefix in a custom schema
+        // can begin a user's table name too. A quoted `*` is literal: the wildcard is unquoted.
         lines.extend(
             self.chunk_prefixes
                 .iter()
-                .map(|prefix| format!("exclude table {prefix}*"))
+                .map(|prefix| format!("exclude table {prefix}*\"_chunk\""))
                 .chain(
                     self.left_out_views
                         .iter()
