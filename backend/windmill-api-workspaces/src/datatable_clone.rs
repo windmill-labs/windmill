@@ -285,7 +285,13 @@ pub(crate) async fn authorize_copies(
             .iter()
             .find(|(_, earlier)| same_source(earlier, &governing))
         {
-            ensure_shares_copy(first.name, first.behavior, first_governing, request, &governing)?;
+            ensure_shares_copy(
+                first.name,
+                first.behavior,
+                first_governing,
+                request,
+                &governing,
+            )?;
             if first_governing.datatable.permissions.is_some() != under_roles {
                 return Err(Error::BadRequest(format!(
                     "Data tables '{}' and '{}' use the same database, which the fork copies once, \
@@ -333,9 +339,8 @@ fn ensure_shares_copy(
             first, request.name
         )));
     }
-    if behavior == DataTableForkBehavior::SchemaAndData
-        && pattern_set(first_governing) != pattern_set(governing)
-    {
+    // Even for a schema-only copy: the fork's entries all take the list the copy was made with.
+    if pattern_set(first_governing) != pattern_set(governing) {
         return Err(Error::BadRequest(format!(
             "Data tables '{}' and '{}' use the same database, which the fork copies once, but \
              name different tables to copy without rows: give them the same list",
