@@ -16,6 +16,8 @@
 			 * owns no database of its own. Read-only here — only forking writes it, and the server
 			 * carries it across a save rather than taking it from this form. */
 			reference?: { workspace_id: string; datatable: string }
+			/** The `schema_only_tables` patterns as typed, comma-separated. */
+			schemaOnlyTables: string
 		}[]
 	}
 
@@ -24,11 +26,12 @@
 	): DataTableSettingsType {
 		const s: DataTableSettingsType = { dataTables: [] }
 		if (settings?.datatables) {
-			for (const [name, rest] of Object.entries(settings.datatables)) {
+			for (const [name, { schema_only_tables, ...rest }] of Object.entries(settings.datatables)) {
 				s.dataTables.push({
 					id: randomUUID(),
 					name,
 					...rest,
+					schemaOnlyTables: (schema_only_tables ?? []).join(', '),
 					// A pointer entry owns no database. The row renders read-only in that case, so this
 					// placeholder is never shown or sent.
 					database: rest.database ?? { resource_type: 'instance' }
@@ -55,8 +58,13 @@
 			if (database.resource_type === 'instance' && database.resource_path === 'windmill')
 				throw dataTable.name + ' database cannot be called "windmill"'
 
+			const schemaOnlyTables = dataTable.schemaOnlyTables
+				.split(',')
+				.map((pattern) => pattern.trim())
+				.filter((pattern) => pattern !== '')
 			s.datatables[dataTable.name] = {
-				database: dataTable.database
+				database: dataTable.database,
+				...(schemaOnlyTables.length > 0 ? { schema_only_tables: schemaOnlyTables } : {})
 			}
 		}
 		return s
@@ -530,6 +538,17 @@
 							/>
 						{/if}
 					</div>
+					{#if !dataTable.reference}
+						<Label
+							label="Tables forked without rows"
+							tooltip="When a fork copies this data table with its data, these tables are created empty. Separate patterns with commas: a table name, or schema.table, where * matches any characters, like history_* or archive.*. A name without a schema matches in every schema."
+						>
+							<TextInput
+								bind:value={dataTable.schemaOnlyTables}
+								inputProps={{ placeholder: 'history_*, archive.*' }}
+							/>
+						</Label>
+					{/if}
 					{#if connectionCheck?.name === dataTable.name && !connectionCheck.loading}
 						<DataTableConnectionReport
 							name={connectionCheck.name}

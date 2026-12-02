@@ -470,7 +470,13 @@ async fn make_copy(
     // Ownership never carries over: the restore runs as the target's connection user. Grants do,
     // except on a cluster Windmill manages, which plants its own and where the replay below is what
     // reproduces the roles'.
-    let mut extensions = read_extension_plan(db, &server, schema_only).await?;
+    let mut extensions = read_extension_plan(
+        db,
+        &server,
+        schema_only,
+        &governing.datatable.schema_only_tables,
+    )
+    .await?;
     let dump = extensions.dump(&server, schema_only, managed).await?;
     let applied = match migrations_lock {
         Some(client) => Some(read_applied_migrations(&client).await?),
