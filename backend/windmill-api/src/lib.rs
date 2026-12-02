@@ -1459,7 +1459,7 @@ const EDITION: &str = "EE";
 const EDITION: &str = "CE";
 
 /// Load balancers and k8s probes call this without credentials, so it must keep answering 200
-/// to them; only the exact version, which tells a scanner which advisories apply, needs a login.
+/// to them; the exact version is kept for authenticated callers.
 async fn git_v(authed: Option<ApiAuthed>) -> String {
     if authed.is_some() {
         format!("{EDITION} {GIT_VERSION}")

@@ -41,7 +41,7 @@
 <!-- Anchored to the top, not centered: the card grows when the password form opens or an
 	error appears, and centering would slide the mark and the fields under the pointer. -->
 <div class="flex flex-col pt-24 pb-12 sm:px-6 lg:px-8 relative bg-surface-secondary min-h-screen">
-	<LoginPageHeader showUptodate={false} />
+	<LoginPageHeader />
 	<div class="sm:mx-auto sm:w-full sm:max-w-sm">
 		<h2 class="mt-6 text-center text-2xl font-semibold tracking-tight text-emphasis">
 			Reset password

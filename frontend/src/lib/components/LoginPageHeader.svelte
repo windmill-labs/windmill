@@ -3,18 +3,16 @@
 	import Version from './Version.svelte'
 	import DarkModeToggle from './sidebar/DarkModeToggle.svelte'
 	import WindmillIcon from './icons/WindmillIcon.svelte'
-	import { whitelabelNameStore } from '$lib/stores'
+	import { superadmin, whitelabelNameStore } from '$lib/stores'
 	import { capitalize } from '$lib/utils'
 
 	interface Props {
 		/** Off for the login page, which puts the mark and the instance name in the middle. */
 		showBrand?: boolean
 		showVersion?: boolean
-		/** Off where nobody is logged in yet: the update check needs a session. */
-		showUptodate?: boolean
 	}
 
-	let { showBrand = true, showVersion = true, showUptodate = true }: Props = $props()
+	let { showBrand = true, showVersion = true }: Props = $props()
 </script>
 
 <div class="absolute top-0 inset-x-0 flex items-center justify-between gap-2 px-4 py-2">
@@ -37,7 +35,8 @@
 		{#if showVersion}
 			<div class="font-mono flex-col flex p-2 justify-center">
 				<Version />
-				{#if showUptodate}
+				<!-- The update check needs a session, and only a superadmin can act on it. -->
+				{#if $superadmin}
 					<Uptodate />
 				{/if}
 			</div>
