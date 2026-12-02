@@ -631,12 +631,19 @@
       el('div', { class: 'name' }, el('span', {}, plural(more, 'more file')), icon('external'))));
     return el('div', { class: 'files' }, ...tiles);
   }
+  // An image drawn from a copy says what the file is: Download saves the file, not the copy.
+  function copyNote({ width, height, bytes, type }) {
+    const size = bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+    const kind = type === 'webp' ? 'WebP' : String(type).toUpperCase();
+    return `Smaller copy · original ${width} × ${height}, ${size} ${kind}`;
+  }
   // Under a file result: its tiles, its name, the run page, and saving it.
   function fileParts(of, url) {
     const parts = [];
     const tiled = of.files?.length > 0;
     if (tiled) parts.push(fileTiles(of, url));
     if (!of.image) parts.push(el('div', { class: 'step' }, of.result));
+    else if (of.image.original) parts.push(el('div', { class: 'step' }, copyNote(of.image.original)));
     // A drawn image opens on the run page from its own corner, and a list's other files from
     // their tile.
     const more = (of.files_total ?? 0) - (of.files?.length ?? 0);

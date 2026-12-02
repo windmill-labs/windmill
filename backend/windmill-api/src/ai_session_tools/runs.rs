@@ -2552,7 +2552,8 @@ fn file_stand_in(keys: &[&str], nested: bool, name: Option<&str>) -> Option<Valu
 
 /// The image the card draws for a result `card_image` leaves out: an inline image past the
 /// card's size, from a JPEG copy, and a file in object storage, read as the caller. `slot` is
-/// the one an inline image's read took.
+/// the one an inline image's read took. A copy names the file it stands for, which the card
+/// tells the user it is not showing.
 async fn read_card_image(ctx: &Ctx<'_>, result: &Value, slot: Option<ReadSlot>) -> Option<Value> {
     let read = match image_refs(result).as_slice() {
         [ImageRef::Inline { data, .. }] if data.len() > CARD_IMAGE_CHARS => {
@@ -2564,9 +2565,18 @@ async fn read_card_image(ctx: &Ctx<'_>, result: &Value, slot: Option<ReadSlot>) 
         }
         _ => return None,
     };
-    let image = read.ok()?.image;
+    let Attachment { image, copy } = read.ok()?;
     let kind = image.mime_type.strip_prefix("image/")?;
-    Some(json!({ "type": kind, "data": image.data }))
+    let mut drawn = json!({ "type": kind, "data": image.data });
+    if let Some(copy) = copy {
+        drawn["original"] = json!({
+            "width": copy.of_width,
+            "height": copy.of_height,
+            "bytes": copy.of_bytes,
+            "type": copy.of_mime_type.strip_prefix("image/"),
+        });
+    }
+    Some(drawn)
 }
 
 /// A file a run's result is, which the card's Download button hands the user.
@@ -2940,7 +2950,7 @@ async fn attach_result_images(
                 }
                 budget -= bytes;
                 ctx.images.lock().unwrap().push(image);
-                Ok(copy)
+                Ok(copy.map(|copy| copy.to_string()))
             });
             // Only an object storage file is named, by its key.
             let source = if name.is_some() { "s3" } else { "inline" };

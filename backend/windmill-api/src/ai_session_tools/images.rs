@@ -50,7 +50,29 @@ pub(super) async fn read_slot() -> Result<ReadSlot, Unattached> {
 #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(super) struct Attachment {
     pub image: ToolImage,
-    pub copy: Option<String>,
+    pub copy: Option<ImageCopy>,
+}
+
+/// A JPEG copy's sides, and the file's it stands for, as viewers show them.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub(super) struct ImageCopy {
+    pub width: u32,
+    pub height: u32,
+    pub of_width: u32,
+    pub of_height: u32,
+    pub of_bytes: usize,
+    pub of_mime_type: &'static str,
+}
+
+impl std::fmt::Display for ImageCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { width, height, of_width, of_height, .. } = self;
+        write!(
+            f,
+            "a {width}x{height} JPEG copy of the {of_width}x{of_height} px file"
+        )
+    }
 }
 
 /// Why an image is left out of an answer: what the model reads, and the `feature_usage`
@@ -261,9 +283,14 @@ fn image_copy(
             if jpeg.len() <= fit.max_bytes {
                 let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
                 let (copy_width, copy_height) = pixels.dimensions();
-                let copy = format!(
-                    "a {copy_width}x{copy_height} JPEG copy of the {width}x{height} px file"
-                );
+                let copy = ImageCopy {
+                    width: copy_width,
+                    height: copy_height,
+                    of_width: width,
+                    of_height: height,
+                    of_bytes: bytes.len(),
+                    of_mime_type: format.to_mime_type(),
+                };
                 let image = ToolImage { data, mime_type: "image/jpeg" };
                 return Ok(Attachment { image, copy: Some(copy) });
             }
@@ -349,7 +376,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            sent.copy.as_deref(),
+            sent.copy.as_ref().map(ToString::to_string).as_deref(),
             Some("a 3x2576 JPEG copy of the 10x9000 px file")
         );
         let copy = decoded(&sent);
@@ -431,6 +458,7 @@ mod tests {
                 .unwrap()
                 .copy
                 .unwrap()
+                .to_string()
         };
         assert_eq!(copy(&exif), "a 1x2 JPEG copy of the 1x2 px file");
         exif.resize(MAX_METADATA_BYTES as usize + 1, 0);
