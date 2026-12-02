@@ -810,3 +810,110 @@ async fn test_folder_default_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
 
     Ok(())
 }
+
+/// An instance group (e.g. SCIM-provisioned) has no `group_` row in the workspace, yet is a
+/// valid `g/` principal: a folder rule or an explicit on_behalf_of naming it must deploy.
+#[sqlx::test(fixtures("folder_default_permissioned_as"))]
+async fn test_instance_group_permissioned_as(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace");
+
+    sqlx::query("INSERT INTO instance_group (name) VALUES ('scim-group')")
+        .execute(&db)
+        .await?;
+
+    let resp = authed(
+        client().post(format!("{base}/folders/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({
+        "name": "hub",
+        "default_permissioned_as": [{ "path_glob": "**", "permissioned_as": "g/scim-group" }]
+    }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "create folder: {}", resp.text().await?);
+
+    let stored_on_behalf_of = |path: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query!(
+                "SELECT on_behalf_of FROM script WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
+                path,
+                "test-workspace"
+            )
+            .fetch_one(&db)
+            .await
+            .map(|r| r.on_behalf_of)
+        }
+    };
+
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&new_script("f/hub/from_rule"))
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "folder rule naming an instance group: {}",
+        resp.text().await?
+    );
+    assert_eq!(
+        stored_on_behalf_of("f/hub/from_rule").await?.as_deref(),
+        Some("g/scim-group")
+    );
+
+    let mut explicit = new_script("u/test-user/explicit");
+    explicit["on_behalf_of"] = json!("g/scim-group");
+    explicit["preserve_on_behalf_of"] = json!(true);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&explicit)
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "explicit on_behalf_of naming an instance group: {}",
+        resp.text().await?
+    );
+    assert_eq!(
+        stored_on_behalf_of("u/test-user/explicit")
+            .await?
+            .as_deref(),
+        Some("g/scim-group")
+    );
+
+    let mut by_email = new_script("u/test-user/by_email");
+    by_email["on_behalf_of_email"] = json!("group-scim-group@windmill.dev");
+    by_email["preserve_on_behalf_of"] = json!(true);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&by_email)
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "on_behalf_of_email naming an instance group: {}",
+        resp.text().await?
+    );
+    assert_eq!(
+        stored_on_behalf_of("u/test-user/by_email")
+            .await?
+            .as_deref(),
+        Some("g/scim-group")
+    );
+
+    Ok(())
+}
