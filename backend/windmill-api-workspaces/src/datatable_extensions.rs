@@ -28,6 +28,7 @@ use crate::workspaces::{
 };
 
 const TIMESCALEDB: &str = "timescaledb";
+const TIMESCALEDB_INTERNAL: &str = "_timescaledb_internal";
 
 /// What a copy of one database needs done about the extensions it uses.
 #[derive(Default)]
@@ -40,6 +41,18 @@ pub(crate) struct ExtensionPlan {
     extension_schemas: Vec<String>,
     /// The source objects whose archive entries are not replayed, as `(catalog oid, object oid)`.
     skipped_entries: BTreeSet<(u32, u32)>,
+    /// The tables a copy with data copies without rows, as `(schema, name)`.
+    schema_only_tables: BTreeSet<(String, String)>,
+    /// The data table's `schema_only_tables` patterns that match no table.
+    unmatched_patterns: Vec<String>,
+    /// Every TimescaleDB hypertable, its continuous aggregates' included, as `(schema, name)`.
+    hypertables: BTreeSet<(String, String)>,
+    /// The quoted `"schema"."prefix"` each hypertable's chunks are named with.
+    chunk_prefixes: Vec<String>,
+    /// The hypertables users made, quoted, which the copy has as plain tables.
+    plain_hypertables: Vec<String>,
+    /// Continuous aggregates and the views built on them, quoted: the copy goes without them.
+    left_out_views: Vec<String>,
 }
 
 fn quote_ident(name: &str) -> String {
@@ -55,16 +68,17 @@ fn source_err(dbname: &str) -> impl FnOnce(tokio_postgres::Error) -> Error + '_ 
     }
 }
 
-/// Read what copying `source` takes: its extensions. Refuses, before anything is created, what a
-/// copy cannot carry.
+/// Read what copying `source` takes: its extensions and the tables it copies without rows.
+/// Refuses, before anything is created, what a copy cannot carry.
 pub(crate) async fn read_extension_plan(
     db: &DB,
     source: &PgDatabase,
     schema_only: bool,
+    schema_only_tables: &[String],
 ) -> Result<ExtensionPlan> {
     let (client, connection) = source.connect(Some(db)).await?;
     let join_handle = tokio::spawn(async move { connection.await });
-    let plan = read_plan(&client, &source.dbname, schema_only).await;
+    let plan = read_plan(&client, &source.dbname, schema_only, schema_only_tables).await;
     drop(client);
     windmill_common::shutdown_pg_connection(join_handle).await?;
     plan
@@ -74,6 +88,7 @@ async fn read_plan(
     client: &tokio_postgres::Client,
     dbname: &str,
     schema_only: bool,
+    schema_only_tables: &[String],
 ) -> Result<ExtensionPlan> {
     // An extension's schema is dumped unless it is Postgres's own, `public`, which every database
     // already has, or one an extension created as part of itself.
@@ -108,8 +123,11 @@ async fn read_plan(
     }
     plan.extension_schemas = extension_schemas.into_iter().collect();
 
-    if plan.extensions.iter().any(|e| e.name == TIMESCALEDB) {
-        refuse_hypertables(client, dbname).await?;
+    if !schema_only {
+        read_schema_only_tables(client, dbname, schema_only_tables, &mut plan).await?;
+    }
+    if plan.uses_timescaledb() {
+        read_hypertables(client, dbname, schema_only, &mut plan).await?;
     }
     if !schema_only {
         refuse_extension_rows(client, dbname).await?;
@@ -120,7 +138,7 @@ async fn read_plan(
 /// Refuse a copy with data of a database whose extensions' configuration tables hold rows of its
 /// users, such as PostGIS's custom spatial references: leaving the extensions out of the dump
 /// leaves those rows out too, and the copy's role could not write them anyway. TimescaleDB's always
-/// hold bookkeeping its copy in the new database writes again, and its hypertables are refused on
+/// hold bookkeeping its copy in the new database writes again, and its hypertables are read on
 /// their own.
 async fn refuse_extension_rows(client: &tokio_postgres::Client, dbname: &str) -> Result<()> {
     // `extcondition` is the filter pg_dump applies to pick the rows that are the user's.
@@ -162,30 +180,305 @@ async fn refuse_extension_rows(client: &tokio_postgres::Client, dbname: &str) ->
     Ok(())
 }
 
-/// Refuse a database with TimescaleDB hypertables: their rows live in chunk tables and catalog
-/// rows of TimescaleDB's, which a replay as the copy's role can neither write nor reproduce.
-async fn refuse_hypertables(client: &tokio_postgres::Client, dbname: &str) -> Result<()> {
-    let hypertables: Vec<String> = client
+/// Resolve the `schema_only_tables` patterns of the data table being copied to the tables they
+/// match.
+async fn read_schema_only_tables(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+    patterns: &[String],
+    plan: &mut ExtensionPlan,
+) -> Result<()> {
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let (schemas, names): (Vec<String>, Vec<String>) = patterns
+        .iter()
+        .map(|p| windmill_common::workspaces::schema_only_table_like(p))
+        .unzip();
+    // `_wm_migrations` never matches: in a copy with data its rows are what tells the copy which
+    // migrations its schema already has.
+    let rows = client
         .query(
-            "SELECT format('%I.%I', hypertable_schema, hypertable_name)
-             FROM timescaledb_information.hypertables ORDER BY 1",
-            &[],
+            "SELECT p.i, n.nspname::text, c.relname::text, c.oid
+             FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS p(schema_like, name_like, i)
+             LEFT JOIN (pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace)
+               ON c.relkind IN ('r', 'p', 'm')
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema', $3)
+              AND n.nspname NOT LIKE 'pg\\_%'
+              AND c.relname <> '_wm_migrations'
+              AND n.nspname LIKE p.schema_like AND c.relname LIKE p.name_like
+             ORDER BY 1, 2, 3",
+            &[&schemas, &names, &TIMESCALEDB_INTERNAL],
+        )
+        .await
+        .map_err(source_err(dbname))?;
+    let mut oids: Vec<u32> = vec![];
+    for row in rows {
+        let i: i64 = row.get(0);
+        match (
+            row.get::<_, Option<String>>(1),
+            row.get::<_, Option<String>>(2),
+        ) {
+            (Some(schema), Some(name)) => {
+                plan.schema_only_tables.insert((schema, name));
+                oids.push(row.get(3));
+            }
+            _ => plan
+                .unmatched_patterns
+                .push(patterns[i as usize - 1].clone()),
+        }
+    }
+
+    // A foreign key checks the rows already there when post-data adds it, so a table copied with
+    // its rows cannot reference one copied without. The partitions and chunks of a matched table
+    // are copied without rows too.
+    let references: Vec<String> = client
+        .query(
+            "WITH RECURSIVE emptied(oid) AS (
+                 SELECT unnest($1::oid[])
+                 UNION
+                 SELECT i.inhrelid FROM pg_inherits i JOIN emptied e ON i.inhparent = e.oid
+             )
+             SELECT DISTINCT format(
+                 '%s references %s',
+                 COALESCE(pg_partition_root(k.conrelid), k.conrelid::regclass),
+                 COALESCE(pg_partition_root(k.confrelid), k.confrelid::regclass))
+             FROM pg_constraint k
+             WHERE k.contype = 'f'
+               AND k.confrelid IN (SELECT oid FROM emptied)
+               AND k.conrelid NOT IN (SELECT oid FROM emptied)
+               AND k.conrelid NOT IN (
+                   SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = $2)
+             ORDER BY 1",
+            &[&oids, &TIMESCALEDB_INTERNAL],
         )
         .await
         .map_err(source_err(dbname))?
         .iter()
         .map(|row| row.get(0))
         .collect();
-    if !hypertables.is_empty() {
+    if !references.is_empty() {
         return Err(Error::BadRequest(format!(
-            "Database '{dbname}' has TimescaleDB hypertables ({}), which a copy cannot carry yet",
-            hypertables.join(", ")
+            "Database '{dbname}' has tables copied with their rows that reference tables its \
+             schema_only_tables leave empty ({}): add the referencing tables to the patterns too",
+            references.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// A TimescaleDB hypertable as `(schema, name, chunk prefix, kind)`, the kind `user`,
+/// `materialization` (a continuous aggregate's) or `compressed`.
+type HypertableRow = (String, String, String, String);
+
+async fn list_hypertables(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+) -> Result<Vec<HypertableRow>> {
+    Ok(client
+        .query(
+            "SELECT h.schema_name::text, h.table_name::text,
+                    h.associated_schema_name::text || '.' || h.associated_table_prefix::text,
+                    CASE
+                        WHEN EXISTS (SELECT 1 FROM _timescaledb_catalog.continuous_agg a
+                                     WHERE a.mat_hypertable_id = h.id) THEN 'materialization'
+                        WHEN EXISTS (SELECT 1 FROM _timescaledb_catalog.hypertable o
+                                     WHERE o.compressed_hypertable_id = h.id) THEN 'compressed'
+                        ELSE 'user'
+                    END
+             FROM _timescaledb_catalog.hypertable h
+             ORDER BY 1, 2",
+            &[],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect())
+}
+
+/// A hypertable's rows live in chunk tables and catalog rows of TimescaleDB's, in schemas only it
+/// may write to, which a replay as the copy's role can neither write nor reproduce. So a copy has
+/// only the hypertables it copies without rows, as plain empty tables: their chunks are left out,
+/// and so are the triggers TimescaleDB put on them, which refuse writes to a plain table. A
+/// continuous aggregate reads a table in `_timescaledb_internal`, so it is left out, with every
+/// view built on it.
+async fn read_hypertables(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+    schema_only: bool,
+    plan: &mut ExtensionPlan,
+) -> Result<()> {
+    let mut with_rows = vec![];
+    for (schema, name, prefix, kind) in list_hypertables(client, dbname).await? {
+        let (prefix_schema, prefix_name) = prefix.split_once('.').unwrap_or_default();
+        plan.chunk_prefixes.push(format!(
+            "{}.{}",
+            quote_ident(prefix_schema),
+            quote_ident(prefix_name)
+        ));
+        let relation = format!("{}.{}", quote_ident(&schema), quote_ident(&name));
+        if kind == "user" {
+            if !schema_only
+                && !plan
+                    .schema_only_tables
+                    .contains(&(schema.clone(), name.clone()))
+            {
+                with_rows.push(relation.clone());
+            }
+            plan.plain_hypertables.push(relation);
+        }
+        plan.hypertables.insert((schema, name));
+    }
+    if !with_rows.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "Database '{dbname}' has TimescaleDB hypertables ({}), whose rows a copy cannot carry: \
+             add them to the data table's tables forked without rows, and the copy has them as \
+             plain empty tables",
+            with_rows.join(", ")
+        )));
+    }
+    let triggers = client
+        .query(
+            "SELECT 'pg_trigger'::regclass::oid, t.oid
+             FROM pg_trigger t
+             JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = t.tgfoid
+                             AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+             JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = $1
+             WHERE NOT t.tgisinternal",
+            &[&TIMESCALEDB],
+        )
+        .await
+        .map_err(source_err(dbname))?;
+    plan.skipped_entries
+        .extend(triggers.iter().map(|row| (row.get(0), row.get(1))));
+
+    let left_out = client
+        .query(
+            "WITH RECURSIVE dependent(oid) AS (
+                 SELECT format('%I.%I', view_schema, view_name)::regclass::oid
+                 FROM timescaledb_information.continuous_aggregates
+                 UNION
+                 SELECT r.ev_class FROM dependent
+                 JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = dependent.oid
+                 JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+                 WHERE r.ev_class <> dependent.oid
+             )
+             SELECT n.nspname::text, c.relname::text, c.oid
+             FROM dependent
+             JOIN pg_class c ON c.oid = dependent.oid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname <> $1
+             ORDER BY 1, 2",
+            &[&TIMESCALEDB_INTERNAL],
+        )
+        .await
+        .map_err(source_err(dbname))?;
+    plan.left_out_views = left_out
+        .iter()
+        .map(|row| {
+            format!(
+                "{}.{}",
+                quote_ident(row.get::<_, &str>(0)),
+                quote_ident(row.get::<_, &str>(1))
+            )
+        })
+        .collect();
+    // Anything else built on them, such as a function returning a view's row type, would be dumped
+    // and fail to replay without them.
+    let oids: Vec<u32> = left_out.iter().map(|row| row.get(2)).collect();
+    let dependents: Vec<String> = client
+        .query(
+            "SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid)
+             FROM pg_depend d
+             WHERE d.deptype = 'n'
+               AND (d.refclassid = 'pg_class'::regclass AND d.refobjid = ANY($1)
+                    OR d.refclassid = 'pg_type'::regclass AND d.refobjid IN (
+                        SELECT reltype FROM pg_class WHERE oid = ANY($1)))
+               AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS (
+                   SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY($1)))
+             ORDER BY 1",
+            &[&oids],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !dependents.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "Database '{dbname}' has objects built on TimescaleDB continuous aggregates, which a \
+             copy leaves out: {}",
+            dependents.join(", ")
         )));
     }
     Ok(())
 }
 
 impl ExtensionPlan {
+    fn uses_timescaledb(&self) -> bool {
+        self.extensions.iter().any(|e| e.name == TIMESCALEDB)
+    }
+
+    /// What the copy goes without, for the user who asked for it.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut warnings = vec![];
+        if !self.left_out_views.is_empty() {
+            warnings.push(format!(
+                "Not copied: TimescaleDB continuous aggregates and the views built on them ({})",
+                self.left_out_views.join(", ")
+            ));
+        }
+        if !self.plain_hypertables.is_empty() {
+            warnings.push(format!(
+                "Copied as plain empty tables, without TimescaleDB's partitioning: {}",
+                self.plain_hypertables.join(", ")
+            ));
+        }
+        if !self.unmatched_patterns.is_empty() {
+            warnings.push(format!(
+                "Tables forked without rows: patterns matching no table: {}",
+                self.unmatched_patterns.join(", ")
+            ));
+        }
+        warnings
+    }
+
+    fn filter_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .extensions
+            .iter()
+            .map(|e| format!("exclude extension {}", quote_ident(&e.name)))
+            .collect();
+        if self.uses_timescaledb() {
+            lines.push(format!(
+                "exclude schema {}",
+                quote_ident(TIMESCALEDB_INTERNAL)
+            ));
+        }
+        // A quoted `*` is literal: the wildcard goes after the quotes.
+        lines.extend(
+            self.chunk_prefixes
+                .iter()
+                .map(|prefix| format!("exclude table {prefix}*"))
+                .chain(
+                    self.left_out_views
+                        .iter()
+                        .map(|view| format!("exclude table {view}")),
+                ),
+        );
+        // With its partitions' rows: a partition is matched by its own name, not its parent's.
+        lines.extend(self.schema_only_tables.iter().map(|(schema, name)| {
+            format!(
+                "exclude table_data_and_children {}.{}",
+                quote_ident(schema),
+                quote_ident(name)
+            )
+        }));
+        lines
+    }
+
     /// The extensions a database made to be this copy is created with, on a cluster Windmill
     /// manages, by its administrator.
     pub(crate) fn database_extensions(&self) -> Vec<DatabaseExtension> {
@@ -203,13 +496,7 @@ impl ExtensionPlan {
         schema_only: bool,
         no_acl: bool,
     ) -> Result<DumpFile> {
-        let filter = write_lines(
-            &self
-                .extensions
-                .iter()
-                .map(|e| format!("exclude extension {}", quote_ident(&e.name)))
-                .collect::<Vec<_>>(),
-        )?;
+        let filter = write_lines(&self.filter_lines())?;
         let archive = pg_dump_database(
             source,
             PgDumpOptions {
@@ -220,15 +507,28 @@ impl ExtensionPlan {
             },
         )
         .await?;
-        // A hypertable made since the plan was read would be dumped as a plain table without its
-        // chunks. One made after the dump's snapshot is not in the dump at all.
-        if self.extensions.iter().any(|e| e.name == TIMESCALEDB) {
+        // A hypertable made since the plan was read would be dumped with its rows and chunks. One
+        // made after the dump's snapshot is not in the dump at all.
+        if self.uses_timescaledb() {
             let (client, connection) = source.connect(Some(db)).await?;
             let join_handle = tokio::spawn(async move { connection.await });
-            let refused = refuse_hypertables(&client, &source.dbname).await;
+            let listed = list_hypertables(&client, &source.dbname).await;
             drop(client);
             windmill_common::shutdown_pg_connection(join_handle).await?;
-            refused?;
+            let added: Vec<String> = listed?
+                .into_iter()
+                .filter(|(schema, name, _, _)| {
+                    !self.hypertables.contains(&(schema.clone(), name.clone()))
+                })
+                .map(|(schema, name, _, _)| format!("{schema}.{name}"))
+                .collect();
+            if !added.is_empty() {
+                return Err(Error::BadRequest(format!(
+                    "Database '{}' got TimescaleDB hypertables while it was copied ({}): retry",
+                    source.dbname,
+                    added.join(", ")
+                )));
+            }
         }
         let list = self.restore_list(&archive).await?;
         pg_restore_script(
