@@ -170,6 +170,15 @@ impl ApiServer {
     }
 }
 
+/// The id of a job that stays queued (scheduled far ahead, so no test worker pulls it), for
+/// minting a job token the API accepts: a job token is valid only while its job is queued.
+pub async fn queued_job_id(db: &Pool<Postgres>) -> Uuid {
+    RunJob::from(JobPayload::Noop)
+        .push_arg_scheduled_for_o(Some(chrono::Utc::now() + chrono::Duration::days(1)))
+        .push(db)
+        .await
+}
+
 #[derive(Debug, Clone)]
 pub struct RunJob {
     pub payload: JobPayload,

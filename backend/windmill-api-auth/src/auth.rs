@@ -521,14 +521,17 @@ impl AuthCache {
                             },
                             None => None,
                         };
+                        let mut expiry =
+                            chrono::Utc.timestamp_nanos(claims.exp as i64 * 1_000_000_000);
+                        if let Some(job_id) = job_id {
+                            if !job_token_job_live(&self.db, job_id).await {
+                                return None;
+                            }
+                            expiry = expiry.min(chrono::Utc::now() + JOB_LIVE_TTL);
+                        }
                         AUTH_CACHE.insert(
                             key,
-                            ExpiringAuthCache {
-                                authed: authed.clone(),
-                                expiry: chrono::Utc
-                                    .timestamp_nanos(claims.exp as i64 * 1_000_000_000),
-                                job_id,
-                            },
+                            ExpiringAuthCache { authed: authed.clone(), expiry, job_id },
                         );
 
                         Some(OptJobAuthed { authed, job_id })
@@ -976,6 +979,44 @@ impl AuthCache {
                     None
                 }
             }
+        }
+    }
+}
+
+/// How long a job token outlives its job at most: the auth cache entry and the liveness answer
+/// are each held this long.
+const JOB_LIVE_TTL: chrono::Duration = chrono::Duration::seconds(30);
+
+lazy_static::lazy_static! {
+    static ref JOB_LIVE_CACHE: Cache<uuid::Uuid, (bool, chrono::DateTime<chrono::Utc>)> =
+        Cache::new(10_000);
+}
+
+/// A job token is valid while its job, or the top-level flow it belongs to, is queued or running.
+/// The flow is needed: the worker keeps a finished step's token to fetch earlier results for the
+/// next steps' inputs, up through every enclosing flow, and on zombie recovery.
+async fn job_token_job_live(db: &DB, job_id: uuid::Uuid) -> bool {
+    if let Some((live, at)) = JOB_LIVE_CACHE.get(&job_id) {
+        if chrono::Utc::now() < at + JOB_LIVE_TTL {
+            return live;
+        }
+    }
+    match sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM v2_job_queue WHERE id = $1 OR id = (
+            SELECT COALESCE(root_job, flow_innermost_root_job, parent_job) FROM v2_job WHERE id = $1))",
+        job_id
+    )
+    .fetch_one(db)
+    .await
+    {
+        Ok(live) => {
+            let live = live.unwrap_or(false);
+            JOB_LIVE_CACHE.insert(job_id, (live, chrono::Utc::now()));
+            live
+        }
+        Err(e) => {
+            tracing::error!("Could not check whether job {job_id} is still queued: {e:#}");
+            false
         }
     }
 }
