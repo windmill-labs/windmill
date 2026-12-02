@@ -23,7 +23,7 @@
 		/** Seeded when the custom timeout is turned on. */
 		defaultTimeout?: number
 		/** Whether the script imports other workspace scripts. */
-		usesWorkspaceScripts?: boolean
+		usesWorkspaceScripts?: Promise<boolean>
 	}
 
 	let {
@@ -31,7 +31,7 @@
 		workspaceId,
 		tagPlaceholder,
 		defaultTimeout = 300,
-		usesWorkspaceScripts = false
+		usesWorkspaceScripts
 	}: Props = $props()
 
 	const DEDICATED_WORKER_LANGUAGES = ['bun', 'bunnative', 'python3', 'deno']

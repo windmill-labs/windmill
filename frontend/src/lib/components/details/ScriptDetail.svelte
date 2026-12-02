@@ -20,8 +20,6 @@
 		isTagTemplate
 	} from '$lib/utils'
 	import Tooltip from '$lib/components/Tooltip.svelte'
-	import DedicatedImportsWarning from '$lib/components/itemSettings/DedicatedImportsWarning.svelte'
-	import { importsWorkspaceScripts } from '$lib/workspaceImports'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import {
 		disableHubStore,
@@ -1034,12 +1032,6 @@
 											<p>The content of this script was deleted (by an admin, no less)</p>
 										</Alert>
 									{/if}
-								</div>
-							{/if}
-
-							{#if script.dedicated_worker && importsWorkspaceScripts(script.language, script.content)}
-								<div class="my-2">
-									<DedicatedImportsWarning kind="script" />
 								</div>
 							{/if}
 

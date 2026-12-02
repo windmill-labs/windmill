@@ -11,14 +11,14 @@
 		/** Why this item cannot run on dedicated workers, e.g. its language. */
 		unsupportedReason?: string
 		/** Whether its code uses other workspace scripts, which run in the same process. */
-		usesWorkspaceScripts?: boolean
+		usesWorkspaceScripts?: Promise<boolean>
 	}
 
 	let {
 		kind,
 		dedicatedWorker = $bindable(),
 		unsupportedReason,
-		usesWorkspaceScripts = false
+		usesWorkspaceScripts
 	}: Props = $props()
 
 	const isAdmin = $derived(!!$userStore?.is_admin || !!$userStore?.is_super_admin)
@@ -51,8 +51,10 @@
 			A worker group must listen to this {kind}. Select it in the dedicated workers section of the
 			worker group configuration.
 		</Alert>
-		{#if usesWorkspaceScripts}
-			<DedicatedImportsWarning {kind} />
-		{/if}
+		{#await usesWorkspaceScripts then uses}
+			{#if uses}
+				<DedicatedImportsWarning {kind} />
+			{/if}
+		{/await}
 	</SettingToggle>
 {/if}
