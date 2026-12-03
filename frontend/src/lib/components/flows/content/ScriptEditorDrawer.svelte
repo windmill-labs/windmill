@@ -7,7 +7,7 @@
 	import { inferArgs } from '$lib/infer'
 	import { Loader2, Save, DiffIcon, Settings } from 'lucide-svelte'
 	import ScriptRuntimeSettings from '$lib/components/itemSettings/ScriptRuntimeSettings.svelte'
-	import { importsWorkspaceScripts } from '$lib/workspaceImports'
+	import { importsWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import {
@@ -147,6 +147,13 @@
 						lock: undefined
 					}
 				})
+				if (script.dedicated_worker) {
+					warnAfterDedicatedDeploy(
+						'script',
+						script.path,
+						importsWorkspaceScripts(script.language, script.content)
+					)
+				}
 				savedScript = structuredClone($state.snapshot(script))
 				callback?.()
 			} catch (error) {

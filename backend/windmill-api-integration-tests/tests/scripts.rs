@@ -1103,6 +1103,15 @@ async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let mut plain = new_flow("u/test-user-2/plain_flow");
+    plain["dedicated_worker"] = json!(false);
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(user)
+        .json(&plain)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
     let mut edit = new_flow("u/test-user-2/flow");
     edit["dedicated_worker"] = json!(false);
     let resp = client()

@@ -52,10 +52,12 @@ export function warnAfterDedicatedDeploy(
 	uses: Promise<boolean>
 ) {
 	const what = kind === 'flow' ? 'uses workspace scripts in its steps' : 'imports workspace scripts'
-	void uses.then((uses) => {
-		if (uses) {
-			const msg = `${path} runs on dedicated workers and ${what}: keep them where only workspace admins can edit them.`
-			sendUserToast(msg, 'warning', [], undefined, 15000)
-		}
-	})
+	void uses
+		.catch(() => false)
+		.then((uses) => {
+			if (uses) {
+				const msg = `${path} runs on dedicated workers and ${what}: keep them where only workspace admins can edit them.`
+				sendUserToast(msg, 'warning', [], undefined, 15000)
+			}
+		})
 }

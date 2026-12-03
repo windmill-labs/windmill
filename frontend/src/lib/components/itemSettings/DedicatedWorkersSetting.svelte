@@ -1,7 +1,8 @@
 <script lang="ts">
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import { isCloudHosted } from '$lib/cloud'
-	import { enterpriseLicense, userStore } from '$lib/stores'
+	import { enterpriseLicense } from '$lib/stores'
+	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
 	import SettingToggle from './SettingToggle.svelte'
 	import DedicatedImportsWarning from './DedicatedImportsWarning.svelte'
 	import { resource } from 'runed'
@@ -22,7 +23,10 @@
 		usesWorkspaceScripts
 	}: Props = $props()
 
-	const isAdmin = $derived(!!$userStore?.is_admin || !!$userStore?.is_super_admin)
+	const operatingUser = useOperatingUser()
+	const isAdmin = $derived(
+		!!operatingUser.current?.is_admin || !!operatingUser.current?.is_super_admin
+	)
 
 	// Keeps the last answer while the next one is computed, so the warning does not flicker on edits.
 	const uses = resource(

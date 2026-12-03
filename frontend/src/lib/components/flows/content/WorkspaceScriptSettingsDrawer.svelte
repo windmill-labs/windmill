@@ -2,7 +2,7 @@
 	import { Button, Drawer, DrawerContent } from '$lib/components/common'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import ScriptRuntimeSettings from '$lib/components/itemSettings/ScriptRuntimeSettings.svelte'
-	import { importsWorkspaceScripts } from '$lib/workspaceImports'
+	import { importsWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
 	import { ScriptService, type Script } from '$lib/gen'
 	import { emptyString, sendUserToast } from '$lib/utils'
@@ -95,6 +95,13 @@
 				}
 			})
 			sendUserToast('Script settings saved')
+			if (script.dedicated_worker) {
+				warnAfterDedicatedDeploy(
+					'script',
+					script.path,
+					importsWorkspaceScripts(script.language, script.content)
+				)
+			}
 			cb?.()
 			if (seq === openSeq) drawer?.closeDrawer()
 		} catch (e) {
