@@ -277,7 +277,7 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     assert!(
         out["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("read-only")),
+            .is_some_and(|m| m.contains("in workspace test-workspace this session can only read")),
         "{out}"
     );
     let out = call(DEFAULT, "ROLEUNBOUND_TOKEN", "list_workspaces", json!({})).await;
