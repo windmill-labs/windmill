@@ -176,11 +176,12 @@ Symbols, not line numbers, are cited: they drift less.
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
   token stored as a secret, never `$WM_TOKEN`. Token scopes cannot narrow superadmin routes.
 - **A job token lasts as long as its job**: the `jwt_` arm (`job_token_job_live`) accepts one
-  only while its `job_id`, or that job's top-level flow, is in `v2_job_queue`, read through a
-  30 s cache, so it stops working within about a minute of the job ending. The top-level flow is
+  only while its `job_id`, or a job up its `parent_job` chain, is in `v2_job_queue`, read through
+  a 30 s cache, so it stops working within about a minute of the job ending. The ancestors are
   load-bearing: the worker keeps a finished step's token to fetch earlier results for the next
-  steps' inputs, up through every enclosing flow. A test minting a job token needs a queued job
-  (`queued_job_id`).
+  steps' inputs, up through every enclosing flow. Checking only the root is not enough: an error
+  or success handler flow is a child of the job it handles, which has already ended. A test
+  minting a job token needs a queued job (`queued_job_id`).
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

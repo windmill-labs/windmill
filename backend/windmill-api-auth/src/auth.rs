@@ -992,9 +992,10 @@ lazy_static::lazy_static! {
         Cache::new(10_000);
 }
 
-/// A job token is valid while its job, or the top-level flow it belongs to, is queued or running.
-/// The flow is needed: the worker keeps a finished step's token to fetch earlier results for the
-/// next steps' inputs, up through every enclosing flow, and on zombie recovery.
+/// A job token is valid while its job, or any job up its `parent_job` chain, is queued or running.
+/// The ancestors are needed: the worker keeps a finished step's token to fetch earlier results for
+/// the next steps' inputs, up through every enclosing flow. The root alone is not enough: an error
+/// or success handler flow is a child of the job that already finished.
 async fn job_token_job_live(db: &DB, job_id: uuid::Uuid) -> bool {
     if let Some((live, at)) = JOB_LIVE_CACHE.get(&job_id) {
         if chrono::Utc::now() < at + JOB_LIVE_TTL {
@@ -1002,8 +1003,12 @@ async fn job_token_job_live(db: &DB, job_id: uuid::Uuid) -> bool {
         }
     }
     match sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM v2_job_queue WHERE id = $1 OR id = (
-            SELECT COALESCE(root_job, flow_innermost_root_job, parent_job) FROM v2_job WHERE id = $1))",
+        "WITH RECURSIVE up AS (
+            SELECT $1::uuid AS id, (SELECT parent_job FROM v2_job WHERE id = $1) AS parent_job
+            UNION
+            SELECT j.id, j.parent_job FROM v2_job j JOIN up ON j.id = up.parent_job
+        )
+        SELECT EXISTS(SELECT 1 FROM v2_job_queue q JOIN up ON q.id = up.id)",
         job_id
     )
     .fetch_one(db)

@@ -16,7 +16,7 @@ async fn job_token(
     viewer: Option<&str>,
     viewer_data_access: bool,
 ) -> anyhow::Result<String> {
-    let id = Uuid::new_v4();
+    let id = queued_job_id(db).await;
     sqlx::query(
         "INSERT INTO v2_job (id, workspace_id, created_by, permissioned_as, permissioned_as_email,
             kind, script_lang, runnable_path, tag)
