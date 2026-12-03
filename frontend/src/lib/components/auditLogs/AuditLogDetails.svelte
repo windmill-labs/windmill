@@ -2,7 +2,8 @@
 	import Button from '$lib/components/common/button/Button.svelte'
 	import { type AuditLog } from '$lib/gen'
 	import { displayDate } from '$lib/utils'
-	import { ExternalLink, X } from 'lucide-svelte'
+	import { ExternalLink, ListFilterPlus, X } from 'lucide-svelte'
+	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import { Highlight } from 'svelte-highlight'
 	import { json } from 'svelte-highlight/languages'
 	import HighlightTheme from '$lib/components/HighlightTheme.svelte'
@@ -63,21 +64,26 @@
 							<span class="text-xs break-all">{log.span.slice(JOB_SPAN_PREFIX.length)}</span>
 						{:else}
 							{@const tokenText = `${log.span}****${log.token_label ? ` (${log.token_label})` : ''}`}
-							{#if onFilterToken}
-								<div class="flex">
+							<div class="flex items-center gap-1">
+								{#if log.token_owner}
+									<Tooltip small>
+										{#snippet text()}Owned by {log.token_owner}{/snippet}
+										<span class="text-xs break-all">{tokenText}</span>
+									</Tooltip>
+								{:else}
+									<span class="text-xs break-all">{tokenText}</span>
+								{/if}
+								{#if onFilterToken}
 									<Button
-										wrapperClasses="-ml-2"
 										variant="subtle"
-										unifiedSize="xs"
+										unifiedSize="sm"
+										iconOnly
+										startIcon={{ icon: ListFilterPlus }}
 										title="Show every entry made with this token"
 										onClick={() => onFilterToken(log.span!)}
-									>
-										{tokenText}
-									</Button>
-								</div>
-							{:else}
-								<span class="text-xs break-all">{tokenText}</span>
-							{/if}
+									/>
+								{/if}
+							</div>
 						{/if}
 					</div>
 				{/if}

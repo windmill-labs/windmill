@@ -290,6 +290,19 @@
 				</Tooltip>
 			{/if}
 		</span>
+	{:else if config.field === 'token' && href && job.token_owner}
+		<Tooltip small>
+			{#snippet text()}Owned by {job.token_owner}{/snippet}
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+			>
+				<span class="truncate flex-shrink min-w-0">{displayValue}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
+		</Tooltip>
 	{:else if config.field === 'memory_peak'}
 		{@const memoryParts = fullValue.split('|')}
 		{@const displayMem = memoryParts[0] || fullValue}
@@ -384,7 +397,7 @@
 								? 'Flow version'
 								: 'Script hash'
 					}: ${fullValue}`
-				: (config.getTitle?.(job) ?? fullValue)}
+				: fullValue}
 		>
 			<span class="truncate flex-shrink min-w-0">{displayValue}</span>
 			<ExternalLink size={12} class="flex-shrink-0" />

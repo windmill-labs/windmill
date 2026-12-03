@@ -35424,6 +35424,9 @@ components:
         token_label:
           type: string
           description: Label of the token whose prefix is in span, while that token still exists
+        token_owner:
+          type: string
+          description: Workspace username of that token's owner, while the token and the user still exist
         client_ip:
           type: string
           description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.

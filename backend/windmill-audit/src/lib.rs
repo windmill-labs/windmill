@@ -29,6 +29,8 @@ pub struct AuditLog {
     #[sqlx(default)]
     pub token_label: Option<String>,
     #[sqlx(default)]
+    pub token_owner: Option<String>,
+    #[sqlx(default)]
     pub client_ip: Option<String>,
     #[sqlx(default)]
     pub user_agent: Option<String>,

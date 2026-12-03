@@ -57,7 +57,6 @@ export interface FieldConfig {
 	label: string
 	getValue: (job: Job) => string | null
 	getHref?: (job: Job, workspaceId: string) => string | null
-	getTitle?: (job: Job) => string | null
 }
 
 /**
@@ -246,7 +245,6 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 			const label = job.token_label === 'session' ? 'Session' : job.token_label
 			return `${job.token_prefix}****${label ? ` (${label})` : ''}`
 		},
-		getTitle: (job) => (job.token_owner ? `Owned by ${job.token_owner}` : null),
 		getHref: (job, workspaceId) =>
 			job.token_prefix
 				? `${AUDIT_LOGS_PATH}?token=${encodeURIComponent(job.token_prefix)}&workspace=${encodeURIComponent(job.workspace_id || workspaceId)}`

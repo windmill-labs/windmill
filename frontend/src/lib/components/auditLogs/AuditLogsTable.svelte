@@ -8,6 +8,7 @@
 	import VirtualList from '@tutorlatin/svelte-tiny-virtual-list'
 	import { twMerge } from 'tailwind-merge'
 	import BatchLoadProgress from '../BatchLoadProgress.svelte'
+	import Tooltip from '../meltComponents/Tooltip.svelte'
 
 	interface Props {
 		logs?: AuditLog[]
@@ -244,12 +245,16 @@
 											{#if tokenOf(logOrDate.log)}
 												{@const token = tokenOf(logOrDate.log)!}
 												<div class="flex flex-row gap-2 items-center min-w-0 pr-2">
-													<span
-														class="truncate"
-														title={`${token}****${logOrDate.log.token_label ? ` (${logOrDate.log.token_label})` : ''}`}
-													>
+													<Tooltip small class="truncate min-w-0">
+														{#snippet text()}
+															{token}****{logOrDate.log.token_label
+																? ` (${logOrDate.log.token_label})`
+																: ''}{logOrDate.log.token_owner
+																? `, owned by ${logOrDate.log.token_owner}`
+																: ''}
+														{/snippet}
 														{token}****
-													</span>
+													</Tooltip>
 													<Button
 														variant="subtle"
 														unifiedSize="sm"
