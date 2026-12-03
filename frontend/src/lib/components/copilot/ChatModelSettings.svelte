@@ -185,6 +185,7 @@
 		     growing upward, does not jump under the pointer twice for one load. -->
 		<div
 			class={twMerge('overflow-hidden', sec.maxHeight ?? 'max-h-48')}
+			role="status"
 			aria-busy="true"
 			aria-label="Loading"
 		>
