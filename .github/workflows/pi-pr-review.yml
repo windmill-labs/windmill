@@ -241,24 +241,21 @@ jobs:
         run: |
           # Anyone can comment on a PR, so only the PR author, the review bots and repo
           # writers are kept. Keep in sync with pr-ready-review / codex-pr-review.
-          COMMENTS=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" --paginate | jq -s '[.[][]]') || COMMENTS='[]'
-          TRUSTED='[]'
-          for login in $(jq -r '[.[].user.login] | unique | .[]' <<<"$COMMENTS"); do
-            case "$login" in
-              "$PR_AUTHOR"|'github-actions[bot]'|'claude[bot]') ok=1 ;;
-              *'[bot]') ok=0 ;;
-              *)
-                PERM=$(gh api "repos/$REPO/collaborators/$login/permission" --jq '.permission' 2>/dev/null || echo none)
-                case "$PERM" in admin|maintain|write) ok=1 ;; *) ok=0 ;; esac
-                ;;
-            esac
-            if [ "$ok" = 1 ]; then TRUSTED=$(jq -c --arg l "$login" '. + [$l]' <<<"$TRUSTED"); fi
+          # Only the last 100 comments, bodies cut at fetch, so a comment flood costs neither
+          # memory nor more than one permission lookup per remaining login.
+          COMMENTS=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" --paginate \
+            --jq '.[] | {user: .user.login, assoc: .author_association, created_at: .created_at, body: ((.body // "") | .[:4000])}' \
+            | jq -s 'sort_by(.created_at) | .[-100:]') || COMMENTS='[]'
+          TRUSTED=$(jq -c --arg a "$PR_AUTHOR" '[.[] | select(.user == $a or .user == "github-actions[bot]" or .user == "claude[bot]" or (.assoc | IN("OWNER", "MEMBER"))) | .user] | unique' <<<"$COMMENTS")
+          for login in $(jq -r --argjson t "$TRUSTED" '[.[].user | select(endswith("[bot]") | not) | select(. as $l | $t | index($l) | not)] | unique | .[]' <<<"$COMMENTS"); do
+            PERM=$(gh api "repos/$REPO/collaborators/$login/permission" --jq '.permission' 2>/dev/null || echo none)
+            case "$PERM" in admin|maintain|write) TRUSTED=$(jq -c --arg l "$login" '. + [$l]' <<<"$TRUSTED") ;; esac
           done
           # Write outside the checkout: on the fork path the merge tree is
           # attacker-controlled, and a committed symlink at this path would
           # redirect the write.
           jq --argjson trusted "$TRUSTED" \
-            '[.[] | select(.user.login as $l | $trusted | index($l)) | {user: .user.login, created_at: .created_at, body: (.body | .[:4000])}] | sort_by(.created_at) | .[-20:]' \
+            '[.[] | select(.user as $l | $trusted | index($l)) | {user, created_at, body}] | .[-20:]' \
             <<<"$COMMENTS" > "$RUNNER_TEMP/prior-comments.json" || echo "[]" > "$RUNNER_TEMP/prior-comments.json"
 
       - name: Write Pi review context
