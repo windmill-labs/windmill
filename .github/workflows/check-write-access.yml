@@ -1,6 +1,6 @@
 name: Check Write Access
 
-# Authorizes a user to trigger privileged command workflows (/review, /ai, /plan,
+# Authorizes a user to trigger privileged command workflows (/review, /ai,
 # /updatesqlx, ...). The webhook author_association reports PRIVATE org members as
 # CONTRIBUTOR/NONE (only public members show as MEMBER), so command jobs can't gate on
 # it alone. This mints the internal GitHub App token — which can see private members —

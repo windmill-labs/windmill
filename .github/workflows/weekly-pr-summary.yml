@@ -96,7 +96,7 @@ jobs:
             - Sort PRs within each category by merge date (most recent first)
             - If a PR has no description, write "(No description provided)"
             - Extract meaningful summary from PR body - look for the first paragraph or key bullet points
-            - Parse JSON responses carefully using `jq` or similar tools
+            - Parse JSON responses with `gh`'s `--jq` flag
             - If summary exceeds 5000 chars, shorten PR descriptions and add "_and X more PRs_" at the end
             - Count PRs in each category and display in both overview and section headers
 
