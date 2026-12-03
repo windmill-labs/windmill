@@ -608,9 +608,6 @@
 					/>
 				</div>
 			{/if}
-				</div>
-			{/if}
-
 
 			<Modal
 				title="Edit access"
