@@ -4266,8 +4266,7 @@ async fn update_app_internal<'a>(
                 // policy names, so the identity rebinds as for a submitted policy. Rebinding to
                 // the caller needs no pool lookup, so it can run under this lock.
                 if !caller_sent_policy && policy_runs_as_another(&npolicy, &authed) {
-                    let may_keep = !composes_only
-                        && ns.preserve_on_behalf_of.unwrap_or(false)
+                    let may_keep = ns.preserve_on_behalf_of.unwrap_or(false)
                         && windmill_common::can_preserve_on_behalf_of(&authed);
                     if may_keep {
                         preserved_on_behalf_of = audited_on_behalf_of(&npolicy, &authed);
