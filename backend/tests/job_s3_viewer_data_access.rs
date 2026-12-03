@@ -7,7 +7,6 @@
 
 use serde_json::json;
 use sqlx::{Pool, Postgres};
-use uuid::Uuid;
 use windmill_test_utils::*;
 
 /// A job of `test-user-3`, run for `viewer`, reading data as that viewer or not.
