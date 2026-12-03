@@ -4737,7 +4737,9 @@ async fn deployed_ctx_inputs(
     path: &str,
 ) -> Result<HashMap<String, HashMap<String, String>>> {
     let runnables = sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
-        "SELECT app_version.value -> 'runnables' FROM app
+        // Strips odd-parity `\u0000` (22P05 on `->`) from rows written before `strip_json_nul`.
+        "SELECT (replace(replace(replace(app_version.value::text, chr(92) || chr(92), chr(1)),
+            chr(92) || 'u0000', ''), chr(1), chr(92) || chr(92)))::json -> 'runnables' FROM app
         JOIN app_version ON app_version.id = app.versions[array_upper(app.versions, 1)]
         WHERE app.path = $1 AND app.workspace_id = $2",
     )
@@ -5009,7 +5011,9 @@ async fn execute_component(
                             WHERE s.app = a.id AND s.code_sha256 = $4::text
                                 AND jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',
                                     jsonb_build_object('id', s.id)))
-                        ELSE coalesce(jsonb_path_exists(coalesce(l.value, v.value::jsonb),
+                        ELSE coalesce(jsonb_path_exists(coalesce(l.value,
+                            (replace(replace(replace(v.value::text, chr(92) || chr(92), chr(1)),
+                                chr(92) || 'u0000', ''), chr(1), chr(92) || chr(92)))::jsonb),
                             '$.**.inlineScript.id ? (@ == $id)',
                             jsonb_build_object('id', $3::bigint)), false)
                         END as \"may_run!\"
