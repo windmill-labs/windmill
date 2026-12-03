@@ -906,6 +906,21 @@ pub async fn add_www_authenticate_header_gateway(
     }
 }
 
+/// The tools server's runner, for the consent page to list what a connection would get. Set
+/// once the MCP server is set up; unset in a process that serves no MCP.
+pub(crate) static PREVIEW_RUNNER: std::sync::OnceLock<Runner<WindmillBackend>> =
+    std::sync::OnceLock::new();
+
+impl From<windmill_mcp::server::Tool> for ToolsetEntry {
+    fn from(tool: windmill_mcp::server::Tool) -> Self {
+        ToolsetEntry {
+            name: tool.name.to_string(),
+            description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
+            parameters: serde_json::Value::Object((*tool.input_schema).clone()),
+        }
+    }
+}
+
 /// Setup the MCP server with HTTP transport
 pub async fn setup_mcp_server(
     db: DB,
@@ -919,6 +934,7 @@ pub async fn setup_mcp_server(
     let backend = WindmillBackend::new(db.clone(), user_db, base_internal_url, auth_cache);
     let session_runner = SessionRunner::new(backend.clone());
     let runner = Runner::new(backend);
+    let _ = PREVIEW_RUNNER.set(runner.clone());
 
     let service_config = StreamableHttpServerConfig::default()
         .with_sse_keep_alive(Some(Duration::from_secs(15)))
@@ -1026,7 +1042,7 @@ struct ToolsetQuery {
 }
 
 #[derive(serde::Serialize)]
-struct ToolsetEntry {
+pub(crate) struct ToolsetEntry {
     name: String,
     description: String,
     /// The JSON Schema of its arguments.
@@ -1046,11 +1062,7 @@ async fn list_toolset_handler(
     Ok(Json(
         session::session_tools(access)
             .into_iter()
-            .map(|tool| ToolsetEntry {
-                name: tool.name.to_string(),
-                description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
-                parameters: serde_json::Value::Object((*tool.input_schema).clone()),
-            })
+            .map(ToolsetEntry::from)
             .collect(),
     ))
 }

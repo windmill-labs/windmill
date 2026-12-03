@@ -1301,6 +1301,10 @@ pub fn gateway_authed_service() -> Router {
             "/workspace_access",
             get(super::role_access::list_workspace_access),
         )
+        .route(
+            "/runnable_tools",
+            get(super::role_access::list_runnable_tools),
+        )
 }
 
 #[cfg(test)]

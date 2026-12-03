@@ -11,7 +11,6 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
-	import Popover from '$lib/components/Popover.svelte'
 	import McpAccessPicker, {
 		ACCESS_SCOPES,
 		MCP_SESSION,
@@ -202,6 +201,12 @@
 	// A role limit settles the access; a narrower one the client asked for stays editable.
 	const editable = $derived(served.every((w) => !w.limited) || access !== 'full')
 	// One tool list per connection: the picked level's, or what a bound workspace leaves.
+	// A connection bound to a workspace whose role offers scripts and flows as tools lists those.
+	const runnablesHere = $derived(
+		bound && isTools(bound) && access !== 'selected' && givesAnything(bound, access)
+			? bound.id
+			: undefined
+	)
 	const connectionTools = $derived(
 		served.some((w) => givesAnything(w, access)) ? connectionToolset(access, bound) : undefined
 	)
@@ -587,7 +592,7 @@
 				{/if}
 			{/snippet}
 			{#snippet toolsToggle()}
-				{#if connectionTools}
+				{#if connectionTools || runnablesHere}
 					<Button
 						variant="subtle"
 						unifiedSize="xs"
@@ -604,24 +609,18 @@
 						<p class="text-xs font-semibold text-emphasis">Access</p>
 						{#if !same}
 							{@render pen()}
-							{@render toolsToggle()}
 						{/if}
+						{@render toolsToggle()}
 					</div>
 					{#if same}
 						{@const restricted = restriction(first, access)}
 						<div class="flex flex-wrap items-center gap-x-1.5">
 							<span class="text-xs text-primary">{accessLabel(first, access)}</span>
 							{#if restricted}
-								<Popover notClickable>
-									{#snippet text()}
-										<div class="text-xs max-w-xs">{restricted}</div>
-									{/snippet}
-									<Badge color="gray" small>Restricted</Badge>
-								</Popover>
+								<Badge color="gray" small>Restricted</Badge>
 							{/if}
-							<Tooltip small>{accessHint(first, access)}</Tooltip>
+							<Tooltip small>{restricted ?? accessHint(first, access)}</Tooltip>
 							{@render pen()}
-							{@render toolsToggle()}
 						</div>
 					{:else if served.length > 0}
 						<McpWorkspaceAccessList
@@ -651,7 +650,13 @@
 					>
 						{one ? 'Workspace' : 'Workspaces'}
 						{leftOut.map((w) => w.name).join(', ')}
-						{one ? 'connects on its own' : 'connect on their own'}
+						{toolsOnly
+							? one
+								? 'connects on its own'
+								: 'connect on their own'
+							: one
+								? 'is not included'
+								: 'are not included'}
 					</Button>
 					{#if leftOutOpen}
 						<p class="text-xs text-primary">
@@ -683,8 +688,8 @@
 				</div>
 			{/if}
 
-			{#if connectionTools}
-				<McpToolsModal bind:open={toolsOpen} level={connectionTools} />
+			{#if connectionTools || runnablesHere}
+				<McpToolsModal bind:open={toolsOpen} level={connectionTools} workspace={runnablesHere} />
 			{/if}
 
 			<Modal

@@ -60,7 +60,8 @@ export function restriction(workspace: McpWorkspaceAccess, picked: McpAccess): s
 	const edits = workspace.edits ?? []
 	const last = edits.at(-1)
 	const listed = edits.length > 1 ? `${edits.slice(0, -1).join(', ')} and ${last}` : last
-	return `Your role writes no scripts, flows or apps. The client runs them${listed ? ` and edits ${listed}` : ''}.`
+	const set = workspace.limited ? ' Set by your role.' : ''
+	return `Your role writes no scripts, flows or apps. The client runs them${listed ? ` and edits ${listed}` : ''}.${set}`
 }
 
 /** The covered workspaces a connection serves. One set to scripts and flows as tools is served

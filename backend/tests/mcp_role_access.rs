@@ -140,6 +140,23 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     }
     assert!(tools(port, WORKSPACE, "ROLESEL_TOKEN").await.is_empty());
     assert!(tools(port, WORKSPACE, "ROLEREAD_TOKEN").await.is_empty());
+    // The consent page's preview of a sign-in bound here lists what the connection lists.
+    let preview: Value = reqwest::Client::new()
+        .get(format!(
+            "http://localhost:{port}/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=test-workspace"
+        ))
+        .bearer_auth("SECRET_TOKEN")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let names: Vec<&str> = preview
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["in_set"], "{preview}");
     let call = |url: &'static str, token: &'static str, name: &'static str, args: Value| async move {
         mcp(
             port,

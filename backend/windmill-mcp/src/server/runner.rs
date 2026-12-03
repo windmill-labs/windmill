@@ -819,6 +819,27 @@ impl<B: McpBackend> Runner<B> {
             .collect())
     }
 
+    /// What a sign-in bound to `workspace_id` lists where the caller's role offers scripts and
+    /// flows as tools, for the consent page to show; empty under any other role. `auth` is the
+    /// caller as a member of that workspace.
+    pub async fn role_runnable_tools(
+        &self,
+        auth: &B::Auth,
+        workspace_id: &str,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let Some(limit @ McpLimit::Runnables { .. }) =
+            self.backend.mcp_limit(auth, workspace_id).await?
+        else {
+            return Ok(ListToolsResult::default());
+        };
+        let scope_config = parse_mcp_scopes(&["mcp:all".to_string()])
+            .map_err(|e| ErrorData::internal_error(e, None))?
+            .limited_by(&limit);
+        let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
+        self.list_tools_single(auth, workspace_id, &scope_config, read_only)
+            .await
+    }
+
     /// List tools for a single, bound workspace (URL-path or token-bound).
     async fn list_tools_single(
         &self,

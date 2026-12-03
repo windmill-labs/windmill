@@ -320,6 +320,57 @@ pub async fn list_workspace_access(
     Ok(Json(out))
 }
 
+#[derive(Deserialize)]
+pub struct RunnableToolsQuery {
+    workspace_id: String,
+}
+
+/// GET /api/mcp/gateway/oauth/server/runnable_tools: the scripts and flows a sign-in bound to a
+/// workspace would list where the caller's role offers them as tools, with their arguments.
+pub async fn list_runnable_tools(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    Query(query): Query<RunnableToolsQuery>,
+) -> JsonResult<Vec<super::core::ToolsetEntry>> {
+    if authed
+        .scopes
+        .as_deref()
+        .is_some_and(|s| s.iter().any(|x| !x.starts_with("if_jobs:filter_tags:")))
+    {
+        return Err(Error::NotAuthorized(
+            "A scope-restricted token cannot list its owner's tools".to_string(),
+        ));
+    }
+    let w_id = query.workspace_id;
+    let username = accesses(
+        &db,
+        &authed.email,
+        vec![w_id.clone()],
+        SessionAccess::Full,
+        false,
+    )
+    .await?
+    .remove(&w_id)
+    .and_then(|m| m.username)
+    .ok_or_else(|| Error::NotFound(format!("You are not a member of '{w_id}'")))?;
+    let runner = super::core::PREVIEW_RUNNER
+        .get()
+        .ok_or_else(|| Error::BadRequest("This server does not serve MCP".to_string()))?;
+    let there: ApiAuthed = windmill_common::auth::fetch_authed_from_permissioned_as(
+        &format!("u/{username}"),
+        &authed.email,
+        &w_id,
+        &db,
+    )
+    .await?
+    .into();
+    let tools = runner
+        .role_runnable_tools(&there, &w_id)
+        .await
+        .map_err(|e| Error::internal_err(e.message.into_owned()))?;
+    Ok(Json(tools.tools.into_iter().map(Into::into).collect()))
+}
+
 async fn count_runnables(
     db: &DB,
     user_db: &UserDB,

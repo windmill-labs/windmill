@@ -29923,6 +29923,40 @@ paths:
                 items:
                   $ref: "#/components/schemas/McpWorkspaceAccess"
 
+  /mcp/gateway/oauth/server/runnable_tools:
+    get:
+      summary: list the scripts and flows a role offers as MCP tools in a workspace
+      description: |
+        What a sign-in bound to the workspace lists where the caller's role offers scripts and
+        flows as tools, with their arguments; empty under any other role.
+      operationId: listMcpRunnableTools
+      tags:
+        - mcp_oauth
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the tools
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    description:
+                      type: string
+                    parameters:
+                      type: object
+                      description: The JSON Schema of its arguments.
+                  required: [name, description, parameters]
+
   /mcp/gateway/oauth/server/client/{client_id}:
     get:
       summary: get an MCP client registered with Windmill's OAuth server

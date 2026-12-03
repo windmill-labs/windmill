@@ -8,19 +8,31 @@ export type ToolsetEntry = {
 }
 export type ToolsetLevel = 'read' | 'read_run' | 'full'
 
-const toolsets = new SvelteMap<ToolsetLevel, ToolsetEntry[]>()
-const loading = new Set<ToolsetLevel>()
+const toolsets = new SvelteMap<string, ToolsetEntry[]>()
+const loading = new Set<string>()
+
+function load(url: string): ToolsetEntry[] | undefined {
+	if (!toolsets.has(url) && !loading.has(url)) {
+		loading.add(url)
+		fetch(url)
+			.then((r) => (r.ok ? r.json() : []))
+			.then((tools: ToolsetEntry[]) => toolsets.set(url, tools))
+			.catch(() => toolsets.set(url, []))
+			.finally(() => loading.delete(url))
+	}
+	return toolsets.get(url)
+}
 
 /** The tools the server lists for an access level, undefined until loaded. The first read
  *  starts the load. */
 export function toolset(level: ToolsetLevel): ToolsetEntry[] | undefined {
-	if (!toolsets.has(level) && !loading.has(level)) {
-		loading.add(level)
-		fetch(`/api/mcp/toolset?access=${level}`)
-			.then((r) => (r.ok ? r.json() : []))
-			.then((tools: ToolsetEntry[]) => toolsets.set(level, tools))
-			.catch(() => toolsets.set(level, []))
-			.finally(() => loading.delete(level))
-	}
-	return toolsets.get(level)
+	return load(`/api/mcp/toolset?access=${level}`)
+}
+
+/** The scripts and flows a connection to `workspace` lists where the caller's role offers them
+ *  as tools. */
+export function runnableToolset(workspace: string): ToolsetEntry[] | undefined {
+	return load(
+		`/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=${encodeURIComponent(workspace)}`
+	)
 }

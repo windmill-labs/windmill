@@ -2,7 +2,6 @@
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
-	import Popover from '$lib/components/Popover.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import { Badge } from '$lib/components/common'
 	import {
@@ -40,16 +39,11 @@
 					<div class="flex items-center justify-between gap-2">
 						<span class="text-xs text-emphasis truncate">{workspace.name}</span>
 						<span class="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
-							{accessLabel(workspace, access)}{separate ? ', connect separately' : ''}
 							{#if restricted}
-								<Popover notClickable>
-									{#snippet text()}
-										<div class="text-xs max-w-xs">{restricted}</div>
-									{/snippet}
-									<Badge color="gray" small>Restricted</Badge>
-								</Popover>
+								<Badge color="gray" small>Restricted</Badge>
 							{/if}
-							<Tooltip small>{accessHint(workspace, access)}</Tooltip>
+							{accessLabel(workspace, access)}{separate ? ', connect separately' : ''}
+							<Tooltip small>{restricted ?? accessHint(workspace, access)}</Tooltip>
 						</span>
 					</div>
 					{#if separate}
