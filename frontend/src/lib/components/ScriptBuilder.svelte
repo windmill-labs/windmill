@@ -1993,7 +1993,9 @@
 								<div class="p-4 pb-8">
 									<ScriptRuntimeSettings
 										bind:script
-										usesWorkspaceScripts={importsWorkspaceScripts(script.language, script.content)}
+										usesWorkspaceScripts={script.dedicated_worker
+											? importsWorkspaceScripts(script.language, script.content)
+											: undefined}
 										tagPlaceholder={customUi?.tagSelectPlaceholder}
 										defaultTimeout={customUi?.defaultTimeout}
 									/>

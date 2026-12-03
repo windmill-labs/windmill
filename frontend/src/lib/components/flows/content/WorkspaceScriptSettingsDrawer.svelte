@@ -2,6 +2,7 @@
 	import { Button, Drawer, DrawerContent } from '$lib/components/common'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import ScriptRuntimeSettings from '$lib/components/itemSettings/ScriptRuntimeSettings.svelte'
+	import { importsWorkspaceScripts } from '$lib/workspaceImports'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
 	import { ScriptService, type Script } from '$lib/gen'
 	import { emptyString, sendUserToast } from '$lib/utils'
@@ -136,7 +137,13 @@
 					Saving creates a new version of the workspace script with these runtime settings. The code
 					is left unchanged.
 				</p>
-				<ScriptRuntimeSettings {script} workspaceId={opWs} />
+				<ScriptRuntimeSettings
+					{script}
+					workspaceId={opWs}
+					usesWorkspaceScripts={script.dedicated_worker
+						? importsWorkspaceScripts(script.language, script.content)
+						: undefined}
+				/>
 			</div>
 		{/if}
 		{#snippet actions()}

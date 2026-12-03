@@ -7,6 +7,7 @@
 	import { inferArgs } from '$lib/infer'
 	import { Loader2, Save, DiffIcon, Settings } from 'lucide-svelte'
 	import ScriptRuntimeSettings from '$lib/components/itemSettings/ScriptRuntimeSettings.svelte'
+	import { importsWorkspaceScripts } from '$lib/workspaceImports'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import {
@@ -356,7 +357,13 @@
 				<p class="text-xs text-secondary">
 					These runtime settings are saved together with the script when you press Save.
 				</p>
-				<ScriptRuntimeSettings {script} workspaceId={opWs} />
+				<ScriptRuntimeSettings
+					{script}
+					workspaceId={opWs}
+					usesWorkspaceScripts={script.dedicated_worker
+						? importsWorkspaceScripts(script.language, script.content)
+						: undefined}
+				/>
 			</div>
 		{/if}
 		{#snippet actions()}

@@ -4,6 +4,7 @@
 	import { enterpriseLicense, userStore } from '$lib/stores'
 	import SettingToggle from './SettingToggle.svelte'
 	import DedicatedImportsWarning from './DedicatedImportsWarning.svelte'
+	import { resource } from 'runed'
 
 	interface Props {
 		kind: 'flow' | 'script'
@@ -22,6 +23,12 @@
 	}: Props = $props()
 
 	const isAdmin = $derived(!!$userStore?.is_admin || !!$userStore?.is_super_admin)
+
+	// Keeps the last answer while the next one is computed, so the warning does not flicker on edits.
+	const uses = resource(
+		() => usesWorkspaceScripts,
+		async (pending) => (await pending) ?? false
+	)
 </script>
 
 {#snippet reason()}
@@ -51,10 +58,8 @@
 			A worker group must listen to this {kind}. Select it in the dedicated workers section of the
 			worker group configuration.
 		</Alert>
-		{#await usesWorkspaceScripts then uses}
-			{#if uses}
-				<DedicatedImportsWarning {kind} />
-			{/if}
-		{/await}
+		{#if uses.current && usesWorkspaceScripts}
+			<DedicatedImportsWarning {kind} />
+		{/if}
 	</SettingToggle>
 {/if}

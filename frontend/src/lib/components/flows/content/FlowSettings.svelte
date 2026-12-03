@@ -387,7 +387,9 @@
 									<DedicatedWorkersSetting
 										kind="flow"
 										bind:dedicatedWorker={flowStore.val.dedicated_worker}
-										usesWorkspaceScripts={flowUsesWorkspaceScripts(flowStore.val.value)}
+										usesWorkspaceScripts={flowStore.val.dedicated_worker
+											? flowUsesWorkspaceScripts(flowStore.val.value)
+											: undefined}
 									/>
 									{#if customUi?.settingsTabs?.sharedDiretory != false}
 										<SettingToggle
