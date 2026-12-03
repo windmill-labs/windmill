@@ -157,22 +157,31 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert_eq!(names, ["in_set"], "{preview}");
-    // A token holding back its owner's admin rights would list scripts only an admin reads.
-    sqlx::query(
-        "INSERT INTO token (token_hash, token_prefix, email, label, super_admin, admin)
-         VALUES (encode(sha256('NOADMIN_TOKEN'::bytea), 'hex'), 'NOADMIN_TO', $1, 'mcp', false, false)",
-    )
-    .bind(admin)
-    .execute(&db)
-    .await?;
-    let refused = reqwest::Client::new()
-        .get(format!(
-            "http://localhost:{port}/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=test-workspace"
-        ))
-        .bearer_auth("NOADMIN_TOKEN")
-        .send()
+    // A token holding back its owner's admin or superadmin rights would list scripts only those
+    // rights read.
+    for (name, admin_rights) in [("NOADMIN_TOKEN", false), ("NOSUPER_TOKEN", true)] {
+        sqlx::query(
+            "INSERT INTO token (token_hash, token_prefix, email, label, super_admin, admin)
+             VALUES (encode(sha256($1::text::bytea), 'hex'), left($1::text, 10), $2, 'mcp', false, $3)",
+        )
+        .bind(name)
+        .bind(admin)
+        .bind(admin_rights)
+        .execute(&db)
         .await?;
-    assert!(!refused.status().is_success(), "{}", refused.status());
+        let refused = reqwest::Client::new()
+            .get(format!(
+                "http://localhost:{port}/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=test-workspace"
+            ))
+            .bearer_auth(name)
+            .send()
+            .await?;
+        assert!(
+            !refused.status().is_success(),
+            "{name}: {}",
+            refused.status()
+        );
+    }
     let call = |url: &'static str, token: &'static str, name: &'static str, args: Value| async move {
         mcp(
             port,

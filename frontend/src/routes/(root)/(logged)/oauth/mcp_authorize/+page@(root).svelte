@@ -610,10 +610,10 @@
 					{#if same}
 						{@const restricted = restriction(first, access)}
 						<div class="flex flex-wrap items-center gap-x-1.5">
+							<span class="text-xs text-primary">{accessLabel(first, access)}</span>
 							{#if restricted}
 								<Badge color="gray" small>Restricted</Badge>
 							{/if}
-							<span class="text-xs text-primary">{accessLabel(first, access)}</span>
 							<Tooltip small>{restricted ?? accessHint(first, access)}</Tooltip>
 							{@render pen()}
 						</div>
@@ -662,7 +662,9 @@
 						<div class="flex flex-col gap-1">
 							{#each leftOut as w (w.id)}
 								<div class="flex items-center justify-between gap-2">
-									<span class="text-xs text-emphasis truncate">{w.name}</span>
+									{#if !one}
+										<span class="text-xs font-semibold text-emphasis truncate">{w.name}</span>
+									{/if}
 									<div class="flex shrink-0 gap-1">
 										<Button
 											variant="default"

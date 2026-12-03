@@ -7,7 +7,7 @@ export type WorkspaceAccess = McpWorkspaceAccess['access']
 
 /** What each access level lets the client do. */
 export const ACCESS_HINTS: Record<McpAccess, string> = {
-	full: 'Everything you can do yourself: explore, write, test and deploy drafts, and run.',
+	full: 'Everything you can do yourself: explore, build, test, deploy and run.',
 	read_run:
 		'Explore, and run deployed scripts, flows and agents. The client changes nothing itself; what it runs can.',
 	read: 'Explore and read. Nothing is run or changed.',
