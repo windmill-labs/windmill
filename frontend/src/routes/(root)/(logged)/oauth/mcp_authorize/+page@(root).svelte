@@ -214,7 +214,11 @@
 	function openEdit() {
 		beforeEdit = { access, scopes, all: allWorkspaces, picked: pickedWorkspaces }
 		// The dialog offers the level shown and those below it, so it opens on the level shown.
-		if (ceiling && access !== 'selected' && RANK[access] > RANK[ceiling]) setAccess(ceiling)
+		// The picker starts from `scopes`, so they move down with it.
+		if (ceiling && access !== 'selected' && RANK[access] > RANK[ceiling]) {
+			setAccess(ceiling)
+			scopes = ACCESS_SCOPES[ceiling]
+		}
 		editing = true
 	}
 	function closeEdit(keep: boolean) {
