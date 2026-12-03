@@ -431,6 +431,11 @@
 	<div class="flex flex-col gap-3">
 		{#if !lockWorkspace}
 			{@render mcpWorkspacePicker()}
+		{:else if mcpBoundWorkspace}
+			<div class="flex flex-col gap-1">
+				<span class="text-emphasis text-xs font-semibold">Workspace</span>
+				<p class="text-xs text-primary">{mcpBoundWorkspace}</p>
+			</div>
 		{/if}
 		<McpAccessPicker
 			workspaceId={scopeWorkspaceId}

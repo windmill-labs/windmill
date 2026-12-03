@@ -506,7 +506,7 @@
 							placeholder="Choose a workspace"
 						/>
 						<p class="text-2xs text-secondary">
-							Your role gives scripts and flows as tools, one workspace per connection.
+							Your role lets you connect scripts and flows as tools, one workspace per connection.
 						</p>
 					{:else if toolsAlone}
 						<div class="flex items-center gap-1">

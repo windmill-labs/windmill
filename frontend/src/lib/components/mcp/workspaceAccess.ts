@@ -9,10 +9,10 @@ export type WorkspaceAccess = McpWorkspaceAccess['access']
 export const ACCESS_HINTS: Record<McpAccess, string> = {
 	full: 'Everything you can do yourself: explore, build, test, deploy and run.',
 	read_run:
-		'Explore, and run deployed scripts, flows and agents. The client changes nothing itself; what it runs can.',
+		'Explore, and run deployed scripts, flows and agents, without building or deploying anything.',
 	read: 'Explore and read. Nothing is run or changed.',
 	selected:
-		'The scripts and flows you pick, each as its own tool, and nothing else. To share a few automations.'
+		'The scripts and flows you pick, each as its own tool. To share a few automations.'
 }
 
 const LABELS: Record<WorkspaceAccess, string> = {
@@ -157,7 +157,7 @@ export function accessHint(workspace: McpWorkspaceAccess, picked: McpAccess): st
 	const hint = !givesAnything(workspace, picked)
 		? 'Nothing the client can use there with this access.'
 		: workspace.access === 'runnables'
-			? 'The scripts and flows your role offers, each as its own tool, and nothing else.'
+			? 'The scripts and flows your role offers, each as its own tool.'
 			: ACCESS_HINTS[level ?? picked]
 	return workspace.limited ? `${hint} Set by your role.` : hint
 }
