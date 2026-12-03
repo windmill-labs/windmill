@@ -23,7 +23,7 @@ export type ModelChoice = {
 }
 
 export type ChoiceSection = {
-	/** Section heading, e.g. 'Provider' or 'Model'. */
+	/** Section heading, e.g. 'Provider' or 'Model'. Unique within the menu. */
 	label: string
 	options: ModelChoice[]
 	/** Fetched lists render one consistent loading line instead of the options. */
