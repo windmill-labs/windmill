@@ -333,6 +333,7 @@
 							? data.instance_mcp[name]
 							: undefined}
 						caps={runUnknown(name) ? undefined : caps}
+						inherits={!!role}
 						{workspace}
 						frozen={!data?.custom_roles_enabled}
 						onchange={(mcp) => setMcp(name, mcp)}
