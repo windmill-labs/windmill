@@ -31,7 +31,8 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import McpAccessSection from './McpAccessSection.svelte'
 	import type { Snippet } from 'svelte'
-	import { ACCESS_HINTS, RANK } from './workspaceAccess'
+	import { ACCESS_HINTS, RANK, connectionLevel } from './workspaceAccess'
+	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { ToolsetLevel } from './toolsets.svelte'
 
 	interface Props {
@@ -49,6 +50,8 @@
 		afterAccess?: Snippet
 		/** Offers the chosen level's tools in a dialog. */
 		showTools?: boolean
+		/** The workspaces the connection serves, whose best level is the one listed. */
+		served?: McpWorkspaceAccess[]
 		/** The highest level offered; scripts and flows as tools stay offered under it. */
 		max?: ToolsetLevel
 	}
@@ -62,7 +65,8 @@
 		belowAccess,
 		afterAccess,
 		showTools = false,
-		max
+		max,
+		served
 	}: Props = $props()
 
 	const LEVELS = $derived(
@@ -71,9 +75,7 @@
 			{ value: 'read_run', label: 'Read and run' },
 			{ value: 'read', label: 'Read only' },
 			{ value: 'selected', label: 'Scripts and flows as tools' }
-		].filter(
-			(l) => !max || l.value === 'selected' || RANK[l.value as ToolsetLevel] <= RANK[max]
-		)
+		].filter((l) => !max || l.value === 'selected' || RANK[l.value as ToolsetLevel] <= RANK[max])
 	)
 
 	const initialAccess = mcpAccessOf(initialScopes)
@@ -94,7 +96,13 @@
 				: ACCESS_SCOPES[access]
 	})
 
-	const toolsetAccess = $derived(access === 'selected' ? undefined : access)
+	const toolsetAccess = $derived(
+		access === 'selected' || !access
+			? undefined
+			: served?.length
+				? connectionLevel(served, access).level
+				: access
+	)
 </script>
 
 <div class="flex flex-col gap-4">

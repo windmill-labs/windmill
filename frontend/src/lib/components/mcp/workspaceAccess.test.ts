@@ -8,7 +8,6 @@ import {
 	narrows,
 	restriction,
 	servedOn,
-	connectionToolset,
 	toolsetLevel
 } from './workspaceAccess'
 
@@ -69,15 +68,6 @@ it('lists the session tools of the lower of the picked access and the workspace 
 	expect(toolsetLevel(ws('a', 'build_and_run'), 'read')).toBe('read')
 	expect(toolsetLevel(ws('a', 'runnables'), 'full')).toBeUndefined()
 	expect(toolsetLevel(ws('a', 'build_and_run'), 'selected')).toBeUndefined()
-})
-
-it('lists one toolset per connection, trimmed only for a bound workspace', () => {
-	expect(connectionToolset('full', undefined)).toBe('full')
-	expect(connectionToolset('read_run', undefined)).toBe('read_run')
-	expect(connectionToolset('full', { ...ws('a', 'read_and_run'), limited: true })).toBe('read_run')
-	expect(connectionToolset('full', ws('a', 'read_only'))).toBe('read')
-	expect(connectionToolset('full', ws('a', 'run_and_edit'))).toBe('full')
-	expect(connectionToolset('full', ws('a', 'runnables'))).toBeUndefined()
 })
 
 describe('narrows', () => {

@@ -459,6 +459,7 @@
 			bind:scopes={mcpScopes}
 			bind:access={() => mcpAccess, setMcpAccess}
 			showTools
+			served={mcpServed}
 		>
 			{#snippet belowAccess()}
 				<div class="mt-1"><McpWorkspaceAccessList workspaces={mcpServed} access={mcpAccess} /></div>
