@@ -576,6 +576,15 @@ impl McpBackend for WindmillBackend {
         super::role_access::workspace_accesses(&self.db, &auth.email, workspaces, access).await
     }
 
+    async fn listed_access(
+        &self,
+        auth: &ApiAuthed,
+        workspaces: &[WorkspaceInfo],
+        access: SessionAccess,
+    ) -> BackendResult<Option<SessionAccess>> {
+        super::role_access::listed_access(&self.db, &auth.email, workspaces, access).await
+    }
+
     async fn session_instructions(
         &self,
         auth: &ApiAuthed,

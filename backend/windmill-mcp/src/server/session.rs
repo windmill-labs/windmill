@@ -237,14 +237,10 @@ impl<B: McpBackend> SessionRunner<B> {
                         // Connecting succeeds so the client shows why no tool works there.
                         Some(limit @ (McpLimit::Off | McpLimit::Runnables { .. })) =>
                             limit_refusal(&only.id, &limit).message.into_owned(),
-                        _ =>
-                            self.backend
-                                .session_instructions(
-                                    &auth,
-                                    &only.id,
-                                    access(&auth, &caller.scope),
-                                )
-                                .await?,
+                        _ => self
+                            .backend
+                            .session_instructions(&auth, &only.id, access(&auth, &caller.scope),)
+                            .await?,
                     }
                 )
             }
@@ -331,37 +327,23 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
         if let McpMode::Multi(_) = caller.mode {
             tools.push(get_workspace_context_tool());
         }
-        let mut access = access(&caller.auth, &caller.scope);
-        // A bound token's one workspace decides its toolset as it decides its instructions:
-        // a role there that cannot run gets the read-only tools.
-        if let McpMode::Single(bound) = &caller.mode {
-            match self.backend.mcp_limit(&caller.auth, bound).await? {
-                Some(limit) => match session_limit(bound, &limit) {
-                    Ok(most) => access = access.min(most),
-                    Err(_) => {
-                        return Ok(ListToolsResult::with_all_items(tools)
-                            .with_ttl_ms(LIST_TTL_MS)
-                            .with_cache_scope(LIST_CACHE_SCOPE))
-                    }
-                },
-                None => {}
-            }
-            if access != SessionAccess::ReadOnly
-                && !self
-                    .backend
-                    .can_run(&caller.auth, bound)
-                    .await
-                    .unwrap_or(true)
-            {
-                access = SessionAccess::ReadOnly;
-            }
+        let workspaces = self.workspaces(&caller).await?;
+        let listed = self
+            .backend
+            .listed_access(
+                &caller.auth,
+                &workspaces,
+                access(&caller.auth, &caller.scope),
+            )
+            .await?;
+        if let Some(listed) = listed {
+            tools.extend(
+                self.backend
+                    .session_tools(listed)
+                    .into_iter()
+                    .map(with_workspace_id_arg),
+            );
         }
-        tools.extend(
-            self.backend
-                .session_tools(access)
-                .into_iter()
-                .map(with_workspace_id_arg),
-        );
         if declines_cards(context.meta.client_capabilities().as_ref()) {
             tools.retain(|tool| {
                 !tool.meta.as_ref().is_some_and(|m| {

@@ -295,6 +295,16 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
         access: SessionAccess,
     ) -> BackendResult<HashMap<String, String>>;
 
+    /// The toolset a connection lists: the highest access any of `workspaces` gives one granted
+    /// `access`, reckoned as `workspace_accesses` is; `None` when none of them serves the session
+    /// toolset. A workspace giving less refuses per call what it does not allow.
+    async fn listed_access(
+        &self,
+        auth: &Self::Auth,
+        workspaces: &[WorkspaceInfo],
+        access: SessionAccess,
+    ) -> BackendResult<Option<SessionAccess>>;
+
     /// The instructions a client reaching one workspace receives on connecting, built for
     /// this user and what the token lets them do.
     async fn session_instructions(

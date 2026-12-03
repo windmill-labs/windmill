@@ -228,7 +228,36 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
         );
     }
 
+    // A workspace that disables direct deployment lists the read-and-run tools, as the consent
+    // page shows it.
+    sqlx::raw_sql(
+        "UPDATE workspace_settings SET role_overrides = NULL WHERE workspace_id = 'test-workspace';
+         INSERT INTO workspace_protection_rule (workspace_id, name, rules, bypass_groups, bypass_users)
+         VALUES ('test-workspace', 'locked', 1, '{}', '{}');",
+    )
+    .execute(&db)
+    .await?;
+    windmill_common::roles::invalidate_workspace_roles_cache("test-workspace");
+    windmill_common::workspaces::invalidate_protection_rules_cache("test-workspace");
+    for t in ["ROLESESS_TOKEN", "ROLEUNBOUND_TOKEN"] {
+        let listed = tools(port, DEFAULT, t).await;
+        assert!(
+            has(&listed, "run_script") && !has(&listed, "deploy_workspace_item"),
+            "{t}: {listed:?}"
+        );
+    }
+    sqlx::query("DELETE FROM workspace_protection_rule WHERE workspace_id = 'test-workspace'")
+        .execute(&db)
+        .await?;
+    windmill_common::workspaces::invalidate_protection_rules_cache("test-workspace");
+
     set_access(&db, json!({"access": "read_only"})).await;
+    // A connection covering several workspaces lists what the best of them gives.
+    let listed = tools(port, DEFAULT, "ROLEUNBOUND_TOKEN").await;
+    assert!(
+        has(&listed, "list_workspace_items") && !has(&listed, "run_script"),
+        "{listed:?}"
+    );
     for url in [WORKSPACE, DEFAULT, GATEWAY] {
         let t = tools(port, url, "ROLEPLAIN_TOKEN").await;
         assert!(has(&t, "list_workspace_items"), "{url}: {t:?}");

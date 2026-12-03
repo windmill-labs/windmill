@@ -116,6 +116,30 @@ pub(super) async fn workspace_accesses(
         .collect())
 }
 
+/// The highest session access any of `workspaces` gives, for the tool listing, so the client lists
+/// what the consent page shows.
+pub(super) async fn listed_access(
+    db: &DB,
+    email: &str,
+    workspaces: &[WorkspaceInfo],
+    access: SessionAccess,
+) -> BackendResult<Option<SessionAccess>> {
+    let ids = workspaces.iter().map(|w| w.id.clone()).collect();
+    Ok(accesses(db, email, ids, access, false)
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+        .into_values()
+        .filter_map(|m| match m.access {
+            WorkspaceMcpAccess::BuildAndRun | WorkspaceMcpAccess::RunAndEdit => {
+                Some(SessionAccess::Full)
+            }
+            WorkspaceMcpAccess::ReadAndRun => Some(SessionAccess::ReadAndRun),
+            WorkspaceMcpAccess::ReadOnly => Some(SessionAccess::ReadOnly),
+            WorkspaceMcpAccess::Runnables | WorkspaceMcpAccess::Off => None,
+        })
+        .max())
+}
+
 /// `super_admin`: the connection carries its owner's superadmin rights. In three queries however many workspaces there are.
 async fn accesses(
     db: &DB,
