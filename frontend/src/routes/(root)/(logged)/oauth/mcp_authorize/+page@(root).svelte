@@ -174,6 +174,12 @@
 	const pickable = $derived(
 		workspaceAccess.filter((w) => !isTools(w)).map((w) => ({ value: w.id, label: w.name }))
 	)
+	// A selection covers one workspace, so a tools workspace can be picked for it too.
+	const selectable = $derived(
+		workspaceAccess
+			.filter((w) => givesAnything(w, 'selected'))
+			.map((w) => ({ value: w.id, label: w.name }))
+	)
 	const toolsAlone = $derived(
 		isGateway && !toolsOnly && !allWorkspaces && covered.length === 1 && isTools(covered[0])
 	)
@@ -637,7 +643,7 @@
 							<div class="flex flex-col gap-1">
 								<span class="text-xs font-semibold text-emphasis">Workspace</span>
 								<Select
-									items={pickable}
+									items={selectable}
 									bind:value={() => pickedWorkspaces[0], (v) => (pickedWorkspaces = v ? [v] : [])}
 									placeholder="Choose a workspace"
 								/>
