@@ -52,27 +52,15 @@ export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): s
 	return LABELS[access]
 }
 
-const joined = (items: string[], last: string) =>
-	items.length > 1 ? `${items.slice(0, -1).join(', ')} ${last} ${items.at(-1)}` : (items[0] ?? '')
-
-/** What build and run holds back in a workspace all the same, which keeps the label of the level
- *  picked: a role writing no scripts, flows or apps, or only some kinds, and deploy rules. */
-export function restriction(workspace: McpWorkspaceAccess, picked: McpAccess): string | undefined {
-	if (picked !== 'full') return undefined
-	if (workspace.access === 'run_and_edit') {
-		const edits = joined(workspace.edits ?? [], 'and')
-		return `Your role writes no scripts, flows or apps. The client runs them${edits ? ` and edits ${edits}` : ''}.`
-	}
-	if (workspace.access !== 'build_and_run') return undefined
-	const withheld = workspace.withheld ?? []
-	const kinds = withheld.filter((w) => w !== 'deploy')
-	const parts = [
-		kinds.length > 0 ? `Your role can't build ${joined(kinds, 'or')}.` : '',
-		withheld.includes('deploy')
-			? "The deploy rules don't let you deploy, so the client saves drafts only."
-			: ''
-	].filter(Boolean)
-	return parts.length > 0 ? parts.join(' ') : undefined
+/** Whether build and run holds back something in a workspace all the same, keeping the label
+ *  of the level picked: a role writing no scripts, flows or apps, or only some kinds, or deploy
+ *  rules blocking the user. */
+export function restricted(workspace: McpWorkspaceAccess, picked: McpAccess): boolean {
+	return (
+		picked === 'full' &&
+		(workspace.access === 'run_and_edit' ||
+			(workspace.access === 'build_and_run' && workspace.restricted))
+	)
 }
 
 /** The covered workspaces a connection serves. One set to scripts and flows as tools is served
@@ -127,7 +115,7 @@ export function connectionLevel(
 			less: false
 		}
 	}
-	const less = served.some((w, i) => levels[i] !== level || restriction(w, picked) !== undefined)
+	const less = served.some((w, i) => levels[i] !== level || restricted(w, picked))
 	return { level, label: LEVEL_LABELS[level], hint: ACCESS_HINTS[level], less }
 }
 
@@ -155,20 +143,19 @@ export function defaultConnection(workspaces: McpWorkspaceAccess[]): ConnectionD
 	return { all: false, picked: [first.id], oneEach: asTools.length > 1 }
 }
 
-/** What a level means in a workspace, and whether its role set it. */
+/** What a level means in a workspace. */
 export function accessHint(workspace: McpWorkspaceAccess, picked: McpAccess): string {
 	const level = toolsetLevel(workspace, picked)
-	const hint = !givesAnything(workspace, picked)
+	return !givesAnything(workspace, picked)
 		? 'Nothing the client can use there with this access.'
 		: workspace.access === 'runnables'
 			? 'The scripts and flows your role offers, each as its own tool.'
 			: ACCESS_HINTS[level ?? picked]
-	return workspace.limited ? `${hint} Set by your role.` : hint
 }
 
 /** Whether a workspace gives less than, or other than, the `picked` access. */
 export function narrows(workspace: McpWorkspaceAccess, picked: McpAccess): boolean {
-	if (!givesAnything(workspace, picked) || restriction(workspace, picked)) return true
+	if (!givesAnything(workspace, picked) || restricted(workspace, picked)) return true
 	if (picked === 'read' || picked === 'selected') return false
 	return workspace.access === 'runnables' || toolsetLevel(workspace, picked) !== picked
 }

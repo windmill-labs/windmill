@@ -300,10 +300,7 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
         .iter()
         .find(|w| w["id"] == "test-workspace")
         .unwrap();
-    assert_eq!(
-        (&here["access"], &here["limited"]),
-        (&json!("read_only"), &json!(true))
-    );
+    assert_eq!(here["access"], json!("read_only"));
     assert!(
         !listed("ROLEUNBOUND_TOKEN").await.status().is_success(),
         "a scoped token must not list its owner's other workspaces"

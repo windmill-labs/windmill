@@ -99,7 +99,7 @@
 	const toolsetAccess = $derived(
 		access === 'selected' || !access
 			? undefined
-			: served?.length
+			: served
 				? connectionLevel(served, access).level
 				: access
 	)

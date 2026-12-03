@@ -55,6 +55,29 @@ pub fn session_limit(workspace_id: &str, limit: &McpLimit) -> Result<SessionAcce
     }
 }
 
+/// What a session granted `access` gets in a workspace, or why it gets none: the role's MCP
+/// `limit`, a workspace disabling direct deployment (`locked`) and a role that cannot run each
+/// lower it. Every call, the tool listing and the consent page reckon it here.
+pub fn session_in(
+    workspace_id: &str,
+    access: SessionAccess,
+    limit: Option<&McpLimit>,
+    locked: bool,
+    can_run: bool,
+) -> Result<SessionAccess, ErrorData> {
+    let mut access = match limit {
+        Some(limit) => access.min(session_limit(workspace_id, limit)?),
+        None => access,
+    };
+    if locked {
+        access = access.min(SessionAccess::ReadAndRun);
+    }
+    if !can_run {
+        access = SessionAccess::ReadOnly;
+    }
+    Ok(access)
+}
+
 /// The MCP URL connecting to this workspace alone.
 pub fn workspace_mcp_url(workspace_id: &str) -> String {
     format!(
@@ -327,15 +350,21 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
         if let McpMode::Multi(_) = caller.mode {
             tools.push(get_workspace_context_tool());
         }
-        let workspaces = self.workspaces(&caller).await?;
-        let listed = self
-            .backend
-            .listed_access(
-                &caller.auth,
-                &workspaces,
-                access(&caller.auth, &caller.scope),
-            )
-            .await?;
+        // The highest access a covered workspace gives, as each call there is checked; one giving
+        // less refuses per call what it does not allow.
+        let granted = access(&caller.auth, &caller.scope);
+        let mut listed = None;
+        for w in self.workspaces(&caller).await? {
+            let Ok(auth) = self.auth_in(&caller, &w.id).await else {
+                continue;
+            };
+            if let Ok(got) = self.backend.session_access(&auth, &w.id, granted).await {
+                listed = listed.max(Some(got));
+                if got == granted {
+                    break;
+                }
+            }
+        }
         if let Some(listed) = listed {
             tools.extend(
                 self.backend

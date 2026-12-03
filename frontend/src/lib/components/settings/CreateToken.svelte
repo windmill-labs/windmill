@@ -35,7 +35,7 @@
 	import { servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
 	import McpNotIncludedCard from '../mcp/McpNotIncludedCard.svelte'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
-	import McpWorkspaceAccessList from '../mcp/McpWorkspaceAccessList.svelte'
+	import McpAccessLine from '../mcp/McpAccessLine.svelte'
 	import MultiSelect from '../select/MultiSelect.svelte'
 	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../common/toggleButton-v2/ToggleButton.svelte'
@@ -462,7 +462,7 @@
 			served={mcpServed}
 		>
 			{#snippet belowAccess()}
-				<div class="mt-1"><McpWorkspaceAccessList workspaces={mcpServed} access={mcpAccess} /></div>
+				<div class="mt-1"><McpAccessLine workspaces={mcpServed} access={mcpAccess} /></div>
 			{/snippet}
 			{#snippet afterAccess()}
 				{#if canCarryAdmin}

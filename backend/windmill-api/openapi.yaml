@@ -42390,23 +42390,13 @@ components:
         access:
           type: string
           enum: [build_and_run, run_and_edit, read_and_run, read_only, runnables, "off"]
-        limited:
-          type: boolean
-          description: Whether the caller's role sets an MCP access there.
         runnables:
           type: integer
           description: With `runnables`, how many scripts and flows are offered.
-        edits:
-          type: array
-          description: With `run_and_edit`, the kinds the caller's role edits.
-          items:
-            type: string
-        withheld:
-          type: array
-          description: With `build_and_run`, what is held back all the same - `scripts`, `flows` or `apps` the role does not author, and `deploy` where the deploy rules block the caller.
-          items:
-            type: string
-      required: [id, name, access, limited]
+        restricted:
+          type: boolean
+          description: With `build_and_run`, whether the caller's role still authors only some kinds, or the deploy rules block the caller.
+      required: [id, name, access, restricted]
 
     McpRoleSetting:
       type: object

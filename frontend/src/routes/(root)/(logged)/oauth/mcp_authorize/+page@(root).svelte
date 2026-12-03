@@ -19,11 +19,12 @@
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
 	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
-	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
+	import McpAccessLine from '$lib/components/mcp/McpAccessLine.svelte'
 	import {
 		defaultConnection,
 		connectionLevel,
 		givesAnything,
+		RANK,
 		servedOn
 	} from '$lib/components/mcp/workspaceAccess'
 	import {
@@ -212,6 +213,8 @@
 		| undefined
 	function openEdit() {
 		beforeEdit = { access, scopes, all: allWorkspaces, picked: pickedWorkspaces }
+		// The dialog offers the level shown and those below it, so it opens on the level shown.
+		if (ceiling && access !== 'selected' && RANK[access] > RANK[ceiling]) setAccess(ceiling)
 		editing = true
 	}
 	function closeEdit(keep: boolean) {
@@ -589,7 +592,7 @@
 				<div class="mb-6">
 					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }} edit={pen}>
 						{#if served.length > 0}
-							<McpWorkspaceAccessList labelled workspaces={served} {access} />
+							<McpAccessLine labelled workspaces={served} {access} />
 						{:else}
 							<p class="text-xs text-primary">
 								Scripts and flows as tools. Choose the workspace and its scripts and flows.

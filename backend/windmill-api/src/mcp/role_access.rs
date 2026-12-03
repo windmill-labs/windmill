@@ -16,7 +16,8 @@ use windmill_common::{
     DB,
 };
 use windmill_mcp::server::{
-    workspace_mcp_url, BackendResult, ErrorData, McpLimit, PathFilter, SessionAccess, WorkspaceInfo,
+    session_in, workspace_mcp_url, BackendResult, ErrorData, McpLimit, PathFilter, SessionAccess,
+    WorkspaceInfo,
 };
 
 use super::utils::count_items;
@@ -77,9 +78,9 @@ struct MemberAccess {
     can_run: bool,
     /// With `RunAndEdit`, what the role edits.
     edits: Vec<&'static str>,
-    /// With `BuildAndRun`, what is held back all the same: the kinds the role does not author,
-    /// and `deploy` where the deploy rules block the member.
-    withheld: Vec<&'static str>,
+    /// With `BuildAndRun`, whether the role still authors only some kinds, or the deploy rules
+    /// block the member.
+    restricted: bool,
 }
 
 /// What a connection with `access` gets in each workspace, for `list_workspaces`. Community, where
@@ -114,30 +115,6 @@ pub(super) async fn workspace_accesses(
             (id, text)
         })
         .collect())
-}
-
-/// The highest session access any of `workspaces` gives, for the tool listing, so the client lists
-/// what the consent page shows.
-pub(super) async fn listed_access(
-    db: &DB,
-    email: &str,
-    workspaces: &[WorkspaceInfo],
-    access: SessionAccess,
-) -> BackendResult<Option<SessionAccess>> {
-    let ids = workspaces.iter().map(|w| w.id.clone()).collect();
-    Ok(accesses(db, email, ids, access, false)
-        .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
-        .into_values()
-        .filter_map(|m| match m.access {
-            WorkspaceMcpAccess::BuildAndRun | WorkspaceMcpAccess::RunAndEdit => {
-                Some(SessionAccess::Full)
-            }
-            WorkspaceMcpAccess::ReadAndRun => Some(SessionAccess::ReadAndRun),
-            WorkspaceMcpAccess::ReadOnly => Some(SessionAccess::ReadOnly),
-            WorkspaceMcpAccess::Runnables | WorkspaceMcpAccess::Off => None,
-        })
-        .max())
 }
 
 /// `super_admin`: the connection carries its owner's superadmin rights. In three queries however many workspaces there are.
@@ -189,11 +166,11 @@ async fn accesses(
 
     let mut out = HashMap::with_capacity(ids.len());
     for id in ids {
-        let mut session = access;
+        let mut can_run = true;
         let mut builds = true;
+        let mut restricted = false;
         let mut limit = None;
         let mut edits = vec![];
-        let mut withheld = vec![];
         let member = members.iter().find(|m| m.workspace_id == id);
         if let Some(m) = member {
             // Roles that cannot be read refuse every call there, as `caller_mcp_limit` does.
@@ -213,19 +190,11 @@ async fn accesses(
             };
             if !m.is_admin && !super_admin {
                 let caps = role.map_or(RoleCapabilities::NONE, |r| r.capabilities);
-                if !caps.run {
-                    session = SessionAccess::ReadOnly;
-                }
+                can_run = caps.run;
                 builds = caps.is_author();
-                if !caps.code {
-                    withheld.push("scripts");
-                }
-                if caps.flows == roles::AuthorLevel::None {
-                    withheld.push("flows");
-                }
-                if caps.apps == roles::AuthorLevel::None {
-                    withheld.push("apps");
-                }
+                restricted = !caps.code
+                    || caps.flows == roles::AuthorLevel::None
+                    || caps.apps == roles::AuthorLevel::None;
                 // Folder rights, not the role, gate these two.
                 edits.extend(["resources", "variables"]);
                 if caps.manage_schedules {
@@ -236,44 +205,32 @@ async fn accesses(
                 }
             }
         }
-        if locked.contains(&id) {
-            session = session.min(SessionAccess::ReadAndRun);
-        }
-        let can_run = session != SessionAccess::ReadOnly;
-        let session = match limit {
-            Some(McpLimit::ReadAndRun) => session.min(SessionAccess::ReadAndRun),
-            Some(McpLimit::ReadOnly) => SessionAccess::ReadOnly,
-            _ => session,
-        };
+        let session = session_in(&id, access, limit.as_ref(), locked.contains(&id), can_run);
         let access = match (&limit, session) {
-            (Some(McpLimit::Off), _) => WorkspaceMcpAccess::Off,
-            (Some(McpLimit::Runnables { .. }), _) => WorkspaceMcpAccess::Runnables,
-            (_, SessionAccess::ReadOnly) => WorkspaceMcpAccess::ReadOnly,
-            (_, SessionAccess::ReadAndRun) => WorkspaceMcpAccess::ReadAndRun,
-            (_, SessionAccess::Full) if !builds => WorkspaceMcpAccess::RunAndEdit,
-            (_, SessionAccess::Full) => WorkspaceMcpAccess::BuildAndRun,
+            (Some(McpLimit::Runnables { .. }), Err(_)) => WorkspaceMcpAccess::Runnables,
+            (_, Err(_)) => WorkspaceMcpAccess::Off,
+            (_, Ok(SessionAccess::ReadOnly)) => WorkspaceMcpAccess::ReadOnly,
+            (_, Ok(SessionAccess::ReadAndRun)) => WorkspaceMcpAccess::ReadAndRun,
+            (_, Ok(SessionAccess::Full)) if !builds => WorkspaceMcpAccess::RunAndEdit,
+            (_, Ok(SessionAccess::Full)) => WorkspaceMcpAccess::BuildAndRun,
         };
         // Checked per member, only where a rule keeps deploying to deployers.
-        if let Some(m) = member
-            .filter(|_| access == WorkspaceMcpAccess::BuildAndRun && deployers_only.contains(&id))
-        {
+        if let Some(m) = member.filter(|_| {
+            access == WorkspaceMcpAccess::BuildAndRun && !restricted && deployers_only.contains(&id)
+        }) {
             let groups =
                 windmill_common::auth::get_groups_for_user(&id, &m.username, email, db).await?;
-            if matches!(
+            restricted = matches!(
                 check_deploy_rules(&id, &m.username, &groups, m.is_admin || super_admin, db)
                     .await?,
                 RuleCheckResult::Blocked(_)
-            ) {
-                withheld.push("deploy");
-            }
+            );
         }
-        if access != WorkspaceMcpAccess::BuildAndRun {
-            withheld.clear();
-        }
+        let restricted = restricted && access == WorkspaceMcpAccess::BuildAndRun;
         let username = member.map(|m| m.username.clone());
         out.insert(
             id,
-            MemberAccess { access, limit, username, can_run, edits, withheld },
+            MemberAccess { access, limit, username, can_run, edits, restricted },
         );
     }
     Ok(out)
@@ -284,18 +241,12 @@ pub struct WorkspaceAccessEntry {
     id: String,
     name: String,
     access: WorkspaceMcpAccess,
-    /// Whether the caller's role sets the access there, rather than only narrowing it.
-    limited: bool,
     /// With `runnables`, how many scripts and flows the caller would be offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     runnables: Option<usize>,
-    /// With `run_and_edit`, the kinds the caller's role edits.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    edits: Vec<&'static str>,
-    /// With `build_and_run`, what is held back all the same: `scripts`, `flows`, `apps` the role
-    /// does not author, and `deploy` where the deploy rules block the caller.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    withheld: Vec<&'static str>,
+    /// With `build_and_run`, whether the role still authors only some kinds, or the deploy rules
+    /// block the caller.
+    restricted: bool,
 }
 
 #[derive(Deserialize)]
@@ -378,14 +329,8 @@ pub async fn list_workspace_access(
         };
         out.push(WorkspaceAccessEntry {
             access: member.access,
-            limited: member.limit.is_some(),
             runnables,
-            edits: if member.access == WorkspaceMcpAccess::RunAndEdit {
-                member.edits.clone()
-            } else {
-                vec![]
-            },
-            withheld: member.withheld.clone(),
+            restricted: member.restricted,
             id: w.id,
             name: w.name,
         });

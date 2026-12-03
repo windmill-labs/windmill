@@ -6,7 +6,7 @@ import {
 	connectionLevel,
 	defaultConnection,
 	narrows,
-	restriction,
+	restricted,
 	servedOn,
 	toolsetLevel
 } from './workspaceAccess'
@@ -15,7 +15,7 @@ const ws = (id: string, access: McpWorkspaceAccess['access']): McpWorkspaceAcces
 	id,
 	name: id,
 	access,
-	limited: access === 'runnables' || access === 'off'
+	restricted: false
 })
 
 describe('defaultConnection', () => {
@@ -39,12 +39,10 @@ it('names the lower of the picked access and the workspace one', () => {
 	expect(accessLabel({ ...ws('a', 'runnables'), runnables: 12 }, 'full')).toBe(
 		'12 scripts and flows as tools'
 	)
-	const edits = { ...ws('a', 'run_and_edit'), edits: ['variables', 'schedules', 'triggers'] }
+	const edits = ws('a', 'run_and_edit')
 	expect(accessLabel(edits, 'full')).toBe('Build and run')
-	expect(restriction(edits, 'full')).toBe(
-		'Your role writes no scripts, flows or apps. The client runs them and edits variables, schedules and triggers.'
-	)
-	expect(restriction(edits, 'read_run')).toBeUndefined()
+	expect(restricted(edits, 'full')).toBe(true)
+	expect(restricted(edits, 'read_run')).toBe(false)
 	expect(accessLabel(ws('a', 'run_and_edit'), 'read_run')).toBe('Read and run')
 	expect(accessLabel(ws('a', 'read_only'), 'read_run')).toBe('Read only')
 	expect(accessLabel(ws('a', 'read_only'), 'selected')).toBe('Not available')
@@ -80,11 +78,8 @@ describe('narrows', () => {
 		expect(narrows(ws('a', 'runnables'), 'full')).toBe(true)
 		expect(narrows(ws('a', 'read_only'), 'selected')).toBe(true)
 		expect(narrows(ws('a', 'off'), 'read')).toBe(true)
-		const partial = { ...ws('a', 'build_and_run'), withheld: ['scripts', 'deploy'] }
+		const partial = { ...ws('a', 'build_and_run'), restricted: true }
 		expect(narrows(partial, 'full')).toBe(true)
-		expect(restriction(partial, 'full')).toBe(
-			"Your role can't build scripts. The deploy rules don't let you deploy, so the client saves drafts only."
-		)
 		expect(narrows(partial, 'read_run')).toBe(false)
 	})
 })
