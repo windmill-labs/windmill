@@ -3,8 +3,15 @@
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
 	import Popover from '$lib/components/Popover.svelte'
+	import Tooltip from '$lib/components/Tooltip.svelte'
 	import { Badge } from '$lib/components/common'
-	import { accessLabel, connectsSeparately, restriction, workspaceMcpUrl } from './workspaceAccess'
+	import {
+		accessHint,
+		accessLabel,
+		connectsSeparately,
+		restriction,
+		workspaceMcpUrl
+	} from './workspaceAccess'
 
 	interface Props {
 		workspaces: McpWorkspaceAccess[]
@@ -12,24 +19,27 @@
 		covered: string[]
 		all: boolean
 		access: McpAccess
+		title?: string
 	}
 
-	let { workspaces, covered, all, access }: Props = $props()
+	let { workspaces, covered, all, access, title }: Props = $props()
 
 	const listed = $derived(workspaces.filter((w) => all || covered.includes(w.id)))
 </script>
 
 {#if listed.length > 0}
 	<div class="flex flex-col gap-1">
-		<p class="text-xs font-semibold text-emphasis">What it gets</p>
+		{#if title}
+			<p class="text-xs font-semibold text-emphasis">{title}</p>
+		{/if}
 		<ul class="flex flex-col divide-y rounded-md border max-h-60 overflow-y-auto">
 			{#each listed as workspace (workspace.id)}
 				{@const separate = connectsSeparately(workspace, all, covered, access)}
 				{@const restricted = restriction(workspace, access)}
 				<li class="flex flex-col gap-1 px-2 py-1.5">
-					<div class="flex items-baseline justify-between gap-2">
+					<div class="flex items-center justify-between gap-2">
 						<span class="text-xs text-emphasis truncate">{workspace.name}</span>
-						<span class="text-xs text-secondary text-right">
+						<span class="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
 							{accessLabel(workspace, access)}{separate ? ', connect separately' : ''}
 							{#if restricted}
 								<Popover notClickable>
@@ -39,6 +49,7 @@
 									<Badge color="gray" small>Restricted</Badge>
 								</Popover>
 							{/if}
+							<Tooltip small>{accessHint(workspace, access)}</Tooltip>
 						</span>
 					</div>
 					{#if separate}

@@ -13,7 +13,6 @@
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import McpAccessPicker, {
-		ACCESS_HINTS,
 		ACCESS_SCOPES,
 		MCP_SESSION,
 		RUNNABLES_AS_TOOLS,
@@ -21,14 +20,15 @@
 		type McpAccess
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
+	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
 	import {
+		accessHint,
 		accessLabel,
 		defaultConnection,
 		connectionToolset,
 		givesAnything,
 		restriction,
 		servedOn,
-		toolsetLevel,
 		workspaceMcpUrl
 	} from '$lib/components/mcp/workspaceAccess'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
@@ -189,30 +189,16 @@
 			? workspaceAccess.filter((w) => isTools(w) && !served.includes(w))
 			: []
 	)
-	// Served workspaces grouped by what they get, so a role's access reads once per level.
-	const groups = $derived.by(() => {
-		const byLabel = new Map<string, McpWorkspaceAccess[]>()
-		for (const w of served) {
-			const key = `${accessLabel(w, access)}\n${restriction(w, access) ?? ''}`
-			byLabel.set(key, [...(byLabel.get(key) ?? []), w])
-		}
-		return [...byLabel].map(([key, ws]) => {
-			const label = accessLabel(ws[0], access)
-			const level = toolsetLevel(ws[0], access)
-			const hint = !givesAnything(ws[0], access)
-				? 'Nothing the client can use there with this access.'
-				: isTools(ws[0])
-					? 'The scripts and flows your role offers, each as its own tool, and nothing else.'
-					: ACCESS_HINTS[level ?? access]
-			return {
-				key,
-				label,
-				ws,
-				restricted: restriction(ws[0], access),
-				hint: ws.every((w) => w.limited) ? `${hint} Set by your role.` : hint
-			}
-		})
-	})
+	// One line when every served workspace gets the same, else one row per workspace.
+	const same = $derived(
+		served.length > 0 &&
+			served.every(
+				(w) =>
+					accessLabel(w, access) === accessLabel(served[0], access) &&
+					restriction(w, access) === restriction(served[0], access) &&
+					accessHint(w, access) === accessHint(served[0], access)
+			)
+	)
 	// A role limit settles the access; a narrower one the client asked for stays editable.
 	const editable = $derived(served.every((w) => !w.limited) || access !== 'full')
 	// One tool list per connection: the picked level's, or what a bound workspace leaves.
@@ -611,51 +597,39 @@
 					</Button>
 				{/if}
 			{/snippet}
-			{#snippet accessRow(group: (typeof groups)[number], named: boolean)}
-				<div class="flex flex-col gap-1">
-					<div class="flex flex-wrap items-center gap-x-1.5">
-						<span class="text-xs text-primary">
-							{#if named}
-								<span class="font-semibold text-emphasis">{group.label}</span> in
-								{group.ws.map((w) => w.name).join(', ')}
-							{:else}
-								{group.label}
-							{/if}
-						</span>
-						{#if group.restricted}
-							<Popover notClickable>
-								{#snippet text()}
-									<div class="text-xs max-w-xs">{group.restricted}</div>
-								{/snippet}
-								<Badge color="gray" small>Restricted</Badge>
-							</Popover>
-						{/if}
-						<Tooltip small>{group.hint}</Tooltip>
-						{#if !named}
-							{@render pen()}
-							{@render toolsToggle()}
-						{/if}
-					</div>
-				</div>
-			{/snippet}
-
-			{#if !loadingWorkspaces && (groups.length > 0 || access === 'selected')}
+			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
+				{@const first = served[0]}
 				<div class="mb-6 flex flex-col gap-1">
 					<div class="flex items-center gap-1.5">
 						<p class="text-xs font-semibold text-emphasis">Access</p>
-						{#if groups.length !== 1}
+						{#if !same}
 							{@render pen()}
 							{@render toolsToggle()}
 						{/if}
 					</div>
-					{#if groups.length === 1}
-						{@render accessRow(groups[0], false)}
-					{:else if groups.length > 1}
-						<div class="flex flex-col divide-y rounded-md border">
-							{#each groups as group (group.key)}
-								<div class="px-2 py-1.5">{@render accessRow(group, true)}</div>
-							{/each}
+					{#if same}
+						{@const restricted = restriction(first, access)}
+						<div class="flex flex-wrap items-center gap-x-1.5">
+							<span class="text-xs text-primary">{accessLabel(first, access)}</span>
+							{#if restricted}
+								<Popover notClickable>
+									{#snippet text()}
+										<div class="text-xs max-w-xs">{restricted}</div>
+									{/snippet}
+									<Badge color="gray" small>Restricted</Badge>
+								</Popover>
+							{/if}
+							<Tooltip small>{accessHint(first, access)}</Tooltip>
+							{@render pen()}
+							{@render toolsToggle()}
 						</div>
+					{:else if served.length > 0}
+						<McpWorkspaceAccessList
+							workspaces={served}
+							covered={served.map((w) => w.id)}
+							all={false}
+							{access}
+						/>
 					{:else}
 						<p class="text-xs text-primary">
 							Scripts and flows as tools. Choose the workspace and its scripts and flows.

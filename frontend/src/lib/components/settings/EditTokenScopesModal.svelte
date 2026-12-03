@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
-	import { UserService } from '$lib/gen'
+	import { McpOauthService, UserService } from '$lib/gen'
+	import { resource } from 'runed'
+	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
+	import { narrows } from '$lib/components/mcp/workspaceAccess'
 	import { sendUserToast } from '$lib/toast'
 	import Button from '../common/button/Button.svelte'
 	import Modal from '../common/modal/Modal.svelte'
@@ -101,6 +104,16 @@
 		[MCP_SESSION, RUNNABLES_AS_TOOLS, 'mcp:read_only', 'mcp:read_run'].includes(s)
 	const warnsFor = $derived(
 		mcpEdited || (initialScopes ?? []).some(describedByPicker) ? mcpReached : []
+	)
+	const mcpWorkspaceAccess = resource(
+		() => isMcp,
+		async (on) => (on ? await McpOauthService.listMcpWorkspaceAccess({}).catch(() => []) : [])
+	)
+	const mcpAccess = $derived(mcpAccessOf(mcpScopes))
+	const mcpNarrowed = $derived(
+		(mcpWorkspaceAccess.current ?? []).some(
+			(w) => warnsFor.includes(w.id) && narrows(w, mcpAccess)
+		)
 	)
 	// Carried over as is, the picker knowing nothing of them: dropping the workspace list
 	// would widen the token to every workspace, dropping `mcp:session` would move a sign-in
@@ -249,11 +262,19 @@
 					>
 						<McpAccessPicker
 							workspaceId={mcpWorkspaceId}
-							workspaces={warnsFor}
 							initialScopes={(initialScopes ?? []).filter((s) => !isWorkspaceList(s))}
 							bind:scopes={mcpScopes}
 						/>
 					</div>
+					{#if mcpNarrowed}
+						<McpWorkspaceAccessList
+							workspaces={mcpWorkspaceAccess.current ?? []}
+							covered={warnsFor}
+							all={false}
+							access={mcpAccess}
+							title="What it gets"
+						/>
+					{/if}
 				{:else}
 					<ScopesPicker workspaceId={mcpWorkspaceId} {initialScopes} bind:value={pickedScopes} />
 				{/if}

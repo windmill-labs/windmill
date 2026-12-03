@@ -32,7 +32,7 @@
 	import Select from '../select/Select.svelte'
 	import Section from '../Section.svelte'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
-	import { workspaceMcpUrl } from '../mcp/workspaceAccess'
+	import { narrows, workspaceMcpUrl } from '../mcp/workspaceAccess'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
 	import McpWorkspaceAccessList from '../mcp/McpWorkspaceAccessList.svelte'
 	import MultiSelect from '../select/MultiSelect.svelte'
@@ -387,10 +387,10 @@
 			(w) => w.id === mcpBoundWorkspace && w.access === 'runnables'
 		)
 	)
-	// Shown only where a role sets the access: elsewhere the picked access is what the token gets.
-	const mcpRoleLimited = $derived(
+	// Shown only where a workspace gives other than the picked access.
+	const mcpNarrowed = $derived(
 		!!mcpWorkspaceAccess.current?.some(
-			(w) => w.limited && (mcpAllWorkspaces || mcpWorkspaces.includes(w.id))
+			(w) => (mcpAllWorkspaces || mcpWorkspaces.includes(w.id)) && narrows(w, mcpAccess)
 		)
 	)
 	const mcpUrl = $derived(
@@ -428,9 +428,6 @@
 		{/if}
 		<McpAccessPicker
 			workspaceId={scopeWorkspaceId}
-			workspaces={mcpAllWorkspaces
-				? ($usersWorkspaceStore?.workspaces ?? []).map((w) => w.id)
-				: mcpWorkspaces}
 			bind:scopes={mcpScopes}
 			bind:access={() => mcpAccess, setMcpAccess}
 			showTools
@@ -456,12 +453,13 @@
 				{/if}
 			{/snippet}
 		</McpAccessPicker>
-		{#if mcpRoleLimited}
+		{#if mcpNarrowed}
 			<McpWorkspaceAccessList
 				workspaces={mcpWorkspaceAccess.current ?? []}
 				covered={mcpWorkspaces}
 				all={mcpAllWorkspaces}
 				access={mcpAccess}
+				title="What it gets"
 			/>
 		{/if}
 		{#if !mcpOnly}

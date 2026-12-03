@@ -15,16 +15,6 @@
 		full: ['mcp:all', MCP_SESSION]
 	}
 
-	/** What each access level lets the client do. */
-	export const ACCESS_HINTS: Record<McpAccess, string> = {
-		full: 'Everything you can do yourself: explore, write, test and deploy drafts, and run.',
-		read_run:
-			'Explore, and run deployed scripts, flows and agents. The client changes nothing itself; what it runs can.',
-		read: 'Explore and read. Nothing is run or changed.',
-		selected:
-			'The scripts and flows you pick, each as its own tool, and nothing else. To share a few automations.'
-	}
-
 	/** The access a token's MCP scopes give: `mcp:all` and how it is narrowed, or else a
 	 *  selection of scripts, flows and endpoints. */
 	export function mcpAccessOf(scopes: string[]): McpAccess {
@@ -42,17 +32,11 @@
 	import McpToolsModal from './McpToolsModal.svelte'
 	import { Button } from '$lib/components/common'
 	import type { Snippet } from 'svelte'
-	import { resource } from 'runed'
-	import Alert from '$lib/components/common/alert/Alert.svelte'
-	import { resolveSessionAccess } from '$lib/components/copilot/chat/global/sessionAccess'
-	import { accessNarrowing } from './accessNarrowing'
-	import { userWorkspaces } from '$lib/stores'
+	import { ACCESS_HINTS } from './workspaceAccess'
 
 	interface Props {
 		/** The workspace the selection picker browses. */
 		workspaceId: string
-		/** The workspaces the token reaches, to warn where one holds it to less than `access`. */
-		workspaces?: string[]
 		/** The token's MCP scopes, the workspace list aside. */
 		scopes?: string[]
 		access?: McpAccess
@@ -67,7 +51,6 @@
 
 	let {
 		workspaceId,
-		workspaces = [],
 		scopes = $bindable(),
 		access = $bindable(),
 		initialScopes = [],
@@ -103,21 +86,6 @@
 
 	let toolsOpen = $state(false)
 	const toolsetAccess = $derived(access === 'selected' ? undefined : access)
-
-	// Each workspace's access, as the chat resolves it, to compare with the level picked.
-	const workspaceAccess = resource(
-		// Rerun once the workspace list loads: until then a role reads as its legacy defaults.
-		() => ({ ids: [...workspaces], roles: $userWorkspaces }),
-		({ ids }) => Promise.all(ids.map(async (id) => ({ id, there: await resolveSessionAccess(id) })))
-	)
-	const narrowed = $derived(
-		access
-			? (workspaceAccess.current ?? []).flatMap(({ id, there }) => {
-					const why = accessNarrowing(access!, there)
-					return why ? [{ id, why }] : []
-				})
-			: []
-	)
 </script>
 
 <div class="flex flex-col gap-4">
@@ -135,15 +103,6 @@
 			</div>
 		{/if}
 	</div>
-	{#if narrowed.length > 0}
-		<Alert type="warning" size="xs" title="Narrower in some workspaces">
-			<ul class="flex flex-col gap-0.5">
-				{#each narrowed as { id, why } (id)}
-					<li>In <span class="font-semibold">{id}</span>, {why}.</li>
-				{/each}
-			</ul>
-		</Alert>
-	{/if}
 	{@render afterAccess?.()}
 	{#if access === 'selected'}
 		<!-- A selection names paths of one workspace, so switching workspace starts it over. -->

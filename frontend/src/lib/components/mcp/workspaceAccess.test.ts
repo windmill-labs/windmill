@@ -4,6 +4,7 @@ import {
 	accessLabel,
 	connectsSeparately,
 	defaultConnection,
+	narrows,
 	restriction,
 	servedOn,
 	connectionToolset,
@@ -84,4 +85,17 @@ it('tools are part of a connection to their workspace alone', () => {
 	expect(connectsSeparately(ws('a', 'runnables'), true, [], 'full')).toBe(true)
 	expect(connectsSeparately(ws('a', 'runnables'), true, [], 'read')).toBe(false)
 	expect(connectsSeparately(ws('a', 'read_only'), true, [], 'full')).toBe(false)
+})
+
+describe('narrows', () => {
+	it('flags a workspace giving less or other than the pick', () => {
+		expect(narrows(ws('a', 'build_and_run'), 'full')).toBe(false)
+		expect(narrows(ws('a', 'read_and_run'), 'full')).toBe(true)
+		expect(narrows(ws('a', 'run_and_edit'), 'full')).toBe(true)
+		expect(narrows(ws('a', 'read_only'), 'read_run')).toBe(true)
+		expect(narrows(ws('a', 'read_only'), 'read')).toBe(false)
+		expect(narrows(ws('a', 'runnables'), 'full')).toBe(true)
+		expect(narrows(ws('a', 'read_only'), 'selected')).toBe(true)
+		expect(narrows(ws('a', 'off'), 'read')).toBe(true)
+	})
 })

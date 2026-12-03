@@ -5,6 +5,16 @@ import type { ToolsetLevel } from './toolsets.svelte'
 
 export type WorkspaceAccess = McpWorkspaceAccess['access']
 
+/** What each access level lets the client do. */
+export const ACCESS_HINTS: Record<McpAccess, string> = {
+	full: 'Everything you can do yourself: explore, write, test and deploy drafts, and run.',
+	read_run:
+		'Explore, and run deployed scripts, flows and agents. The client changes nothing itself; what it runs can.',
+	read: 'Explore and read. Nothing is run or changed.',
+	selected:
+		'The scripts and flows you pick, each as its own tool, and nothing else. To share a few automations.'
+}
+
 const LABELS: Record<WorkspaceAccess, string> = {
 	build_and_run: 'Build and run',
 	run_and_edit: 'Build and run',
@@ -126,4 +136,22 @@ export function connectsSeparately(
 	picked: McpAccess
 ) {
 	return workspace.access === 'runnables' && picked !== 'read' && (all || covered.length > 1)
+}
+
+/** What a level means in a workspace, and whether its role set it. */
+export function accessHint(workspace: McpWorkspaceAccess, picked: McpAccess): string {
+	const level = toolsetLevel(workspace, picked)
+	const hint = !givesAnything(workspace, picked)
+		? 'Nothing the client can use there with this access.'
+		: workspace.access === 'runnables'
+			? 'The scripts and flows your role offers, each as its own tool, and nothing else.'
+			: ACCESS_HINTS[level ?? picked]
+	return workspace.limited ? `${hint} Set by your role.` : hint
+}
+
+/** Whether a workspace gives less than, or other than, the `picked` access. */
+export function narrows(workspace: McpWorkspaceAccess, picked: McpAccess): boolean {
+	if (!givesAnything(workspace, picked) || restriction(workspace, picked)) return true
+	if (picked === 'read' || picked === 'selected') return false
+	return workspace.access === 'runnables' || toolsetLevel(workspace, picked) !== picked
 }
