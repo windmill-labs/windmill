@@ -40,7 +40,7 @@ it('names the lower of the picked access and the workspace one', () => {
 		'12 scripts and flows as tools'
 	)
 	const edits = ws('a', 'run_and_edit')
-	expect(accessLabel(edits, 'full')).toBe('Build and run')
+	expect(accessLabel(edits, 'full')).toBe('Everything your role allows')
 	expect(restricted(edits, 'full')).toBe(true)
 	expect(restricted(edits, 'read_run')).toBe(false)
 	expect(accessLabel(ws('a', 'run_and_edit'), 'read_run')).toBe('Read and run')
@@ -93,12 +93,15 @@ describe('connectionLevel', () => {
 		expect(level([ws('a', 'read_only')])).toEqual(['Read only', false])
 		expect(level([ws('a', 'read_only'), ws('b', 'read_only')])).toEqual(['Read only', false])
 		expect(level([ws('a', 'read_only'), ws('b', 'read_and_run')])).toEqual(['Read and run', true])
-		expect(level([ws('a', 'build_and_run'), ws('b', 'read_only')])).toEqual(['Build and run', true])
+		expect(level([ws('a', 'build_and_run'), ws('b', 'read_only')])).toEqual([
+			'Everything your role allows',
+			true
+		])
 		expect(level([ws('a', 'build_and_run'), ws('b', 'build_and_run')])).toEqual([
-			'Build and run',
+			'Everything your role allows',
 			false
 		])
-		expect(level([ws('a', 'run_and_edit')])).toEqual(['Build and run', true])
+		expect(level([ws('a', 'run_and_edit')])).toEqual(['Everything your role allows', true])
 	})
 	it('caps it at what the client asked for', () => {
 		expect(level([ws('a', 'build_and_run'), ws('b', 'read_only')], 'read')).toEqual([

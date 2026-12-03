@@ -19,7 +19,12 @@
 
 	const shown = $derived(connectionLevel(workspaces, access))
 	// Under a select, a workspace giving less than the level picked is what the sentence is about.
-	const less = $derived(labelled ? shown.less : workspaces.some((w) => narrows(w, access)))
+	// The top level names the role already.
+	const less = $derived(
+		labelled
+			? shown.less && shown.level !== 'full'
+			: access !== 'full' && workspaces.some((w) => narrows(w, access))
+	)
 </script>
 
 {#if labelled}

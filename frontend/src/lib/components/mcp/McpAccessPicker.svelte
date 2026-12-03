@@ -42,8 +42,6 @@
 		scopes?: string[]
 		access?: McpAccess
 		initialScopes?: string[]
-		/** Names the level that narrows nothing. */
-		fullLabel?: string
 		/** Rendered right under the access choice, as part of it. */
 		belowAccess?: Snippet
 		/** Rendered after the access choice. */
@@ -61,7 +59,6 @@
 		scopes = $bindable(),
 		access = $bindable(),
 		initialScopes = [],
-		fullLabel = 'Build and run',
 		belowAccess,
 		afterAccess,
 		showTools = false,
@@ -71,7 +68,7 @@
 
 	const LEVELS = $derived(
 		[
-			{ value: 'full', label: fullLabel },
+			{ value: 'full', label: 'Everything your role allows' },
 			{ value: 'read_run', label: 'Read and run' },
 			{ value: 'read', label: 'Read only' },
 			{ value: 'selected', label: 'Scripts and flows as tools' }

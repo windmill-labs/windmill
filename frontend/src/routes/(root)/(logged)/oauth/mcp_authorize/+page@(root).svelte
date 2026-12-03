@@ -187,8 +187,11 @@
 	// below it; nothing is left to lower under read only.
 	const ceiling = $derived(connectionLevel(served, requestedAccess).level)
 	// A tools workspace connected alone gives what its role offers; there is nothing to lower.
+	// A selection the client asked for still needs picking.
 	const editable = $derived(
-		served.length === 0 || (ceiling !== 'read' && !(bound && isTools(bound)))
+		served.length === 0 ||
+			requestedAccess === 'selected' ||
+			(ceiling !== 'read' && !(bound && isTools(bound)))
 	)
 	// One tool list per connection: the level shown, a workspace's role refusing per call what it
 	// does not allow.
@@ -623,7 +626,7 @@
 					bind:access={() => access, setAccess}
 				>
 					{#snippet belowAccess()}
-						{#if !bound && access !== 'selected'}
+						{#if !bound && access === 'read_run'}
 							<p class="text-2xs text-secondary">
 								In each workspace, the client can do at most what your role allows there.
 							</p>
