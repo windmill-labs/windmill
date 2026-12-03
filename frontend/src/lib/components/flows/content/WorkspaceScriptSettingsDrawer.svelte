@@ -70,6 +70,7 @@
 		// user. The captured callback still fires — it refreshes the script it belongs to.
 		const seq = openSeq
 		const cb = callback
+		const saved = script
 		saving = true
 		try {
 			// Spread the full loaded script so fields we don't edit here (codebase,
@@ -95,11 +96,11 @@
 				}
 			})
 			sendUserToast('Script settings saved')
-			if (script.dedicated_worker) {
+			if (saved.dedicated_worker) {
 				warnAfterDedicatedDeploy(
 					'script',
-					script.path,
-					importsWorkspaceScripts(script.language, script.content)
+					saved.path,
+					importsWorkspaceScripts(saved.language, saved.content)
 				)
 			}
 			cb?.()
