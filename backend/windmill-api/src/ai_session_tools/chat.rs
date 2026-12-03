@@ -36,6 +36,8 @@ struct ToolResponse {
     #[serde(flatten)]
     outcome: ToolOutcome,
     effects: Vec<Effect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<super::ToolImage>,
 }
 
 async fn call_tool(
@@ -63,7 +65,11 @@ async fn call_tool(
                 | CallRefused::NotAvailable(message) => Error::BadRequest(message),
             })?;
     let effects = ctx.effects.into_inner().unwrap();
-    Ok(Json(ToolResponse { outcome, effects }))
+    let images = match outcome.is_error {
+        true => Vec::new(),
+        false => ctx.images.into_inner().unwrap(),
+    };
+    Ok(Json(ToolResponse { outcome, effects, images }))
 }
 
 /// Browser-held state a tool needs and the server cannot see.
@@ -98,6 +104,10 @@ pub(crate) struct ChatContext {
     /// resolves what will run, `start` queues it with the arguments the form settled on.
     #[serde(default)]
     pub run: Option<RunPhase>,
+    /// The session's model reads images, which the chat hands it in a message after the
+    /// tool results. A text-only model would fail the turn on that message.
+    #[serde(default)]
+    pub reads_images: bool,
 }
 
 #[derive(Deserialize)]
