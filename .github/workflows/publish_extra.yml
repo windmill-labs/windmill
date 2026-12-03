@@ -235,12 +235,12 @@ jobs:
         run: |
           mkdir -p scan
           trivy() { docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" -v "$PWD/scan:/out" "$TRIVY_IMAGE" "$@"; }
-          trivy image -q --platform linux/amd64 \
+          trivy image -q --platform linux/amd64 --timeout 15m \
             --scanners vuln --format json -o /out/full.json "$IMAGE_REF"
           .github/scripts/image-vex.sh \
             "https://github.com/windmill-labs/windmill/releases/tag/${GITHUB_REF_NAME}#${{ matrix.image }}" \
             scan/full.json > "scan/${{ matrix.image }}.openvex.json"
-          trivy image -q --platform linux/amd64 \
+          trivy image -q --platform linux/amd64 --timeout 15m \
             --scanners vuln --vex "/out/${{ matrix.image }}.openvex.json" \
             --format json -o "/out/${{ matrix.image }}.trivy.json" "$IMAGE_REF"
           trivy convert --format table \
