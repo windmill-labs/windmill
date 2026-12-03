@@ -519,10 +519,18 @@
 							Your role gives scripts and flows as tools, one workspace per connection.
 						</p>
 					{:else if toolsAlone}
-						<p class="text-xs text-primary">{covered[0].name} only</p>
-						<Button variant="subtle" unifiedSize="xs" btnClasses="w-fit" onClick={coverDefault}>
-							Back to my other workspaces
-						</Button>
+						<div class="flex items-center gap-1">
+							<p class="text-xs text-primary">{covered[0].name} only</p>
+							<Button
+								variant="subtle"
+								unifiedSize="xs"
+								iconOnly
+								startIcon={{ icon: Pencil }}
+								aria-label="Change workspaces"
+								title="Change workspaces"
+								onClick={coverDefault}
+							/>
+						</div>
 					{:else}
 						<Toggle
 							bind:checked={allWorkspaces}
@@ -713,7 +721,6 @@
 				<McpAccessPicker
 					workspaceId={scopeWorkspaceId ?? ''}
 					initialScopes={scopes}
-					asSelect
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>

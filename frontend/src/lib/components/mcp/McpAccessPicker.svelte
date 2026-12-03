@@ -37,13 +37,10 @@
 </script>
 
 <script lang="ts">
-	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
-	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import McpScopeSelector from './McpScopeSelector.svelte'
 	import Select from '$lib/components/select/Select.svelte'
-	import McpToolList from './McpToolList.svelte'
-	import { toolset } from './toolsets.svelte'
-	import Section from '$lib/components/Section.svelte'
+	import McpToolsModal from './McpToolsModal.svelte'
+	import { Button } from '$lib/components/common'
 	import type { Snippet } from 'svelte'
 	import { resource } from 'runed'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
@@ -64,8 +61,8 @@
 		fullLabel?: string
 		/** Rendered between the access choice and the tool list. */
 		afterAccess?: Snippet
-		/** A select, with the chosen level's meaning under it, for a narrow dialog. */
-		asSelect?: boolean
+		/** Offers the chosen level's tools in a dialog. */
+		showTools?: boolean
 	}
 
 	let {
@@ -76,7 +73,7 @@
 		initialScopes = [],
 		fullLabel = 'Build and run',
 		afterAccess,
-		asSelect = false
+		showTools = false
 	}: Props = $props()
 
 	const LEVELS = $derived([
@@ -104,9 +101,8 @@
 				: ACCESS_SCOPES[access]
 	})
 
-	let toolsCollapsed = $state(true)
+	let toolsOpen = $state(false)
 	const toolsetAccess = $derived(access === 'selected' ? undefined : access)
-	const tools = $derived(toolsetAccess && !toolsCollapsed ? toolset(toolsetAccess) : undefined)
 
 	// Each workspace's access, as the chat resolves it, to compare with the level picked.
 	const workspaceAccess = resource(
@@ -127,30 +123,16 @@
 <div class="flex flex-col gap-4">
 	<div>
 		<span class="block mb-1 text-emphasis text-xs font-semibold">Access</span>
-		{#if asSelect}
-			<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
-			{#if access}
-				<p class="mt-1 text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
-			{/if}
-		{:else}
-			<ToggleButtonGroup bind:selected={access} allowEmpty={false}>
-				{#snippet children({ item })}
-					<ToggleButton {item} value="full" label={fullLabel} tooltip={ACCESS_HINTS.full} />
-					<ToggleButton
-						{item}
-						value="read_run"
-						label="Read and run"
-						tooltip={ACCESS_HINTS.read_run}
-					/>
-					<ToggleButton {item} value="read" label="Read only" tooltip={ACCESS_HINTS.read} />
-					<ToggleButton
-						{item}
-						value="selected"
-						label="Scripts and flows as tools"
-						tooltip={ACCESS_HINTS.selected}
-					/>
-				{/snippet}
-			</ToggleButtonGroup>
+		<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
+		{#if access}
+			<div class="mt-1 flex items-start justify-between gap-2">
+				<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
+				{#if showTools && toolsetAccess}
+					<Button variant="subtle" unifiedSize="xs" onClick={() => (toolsOpen = true)}>
+						Show tools
+					</Button>
+				{/if}
+			</div>
 		{/if}
 	</div>
 	{#if narrowed.length > 0}
@@ -163,24 +145,13 @@
 		</Alert>
 	{/if}
 	{@render afterAccess?.()}
-	<!-- A dialog's caller lists the tools, and the select's caption says what a selection is. -->
-	{#if toolsetAccess && !asSelect}
-		<Section label="Tools the client gets" small collapsable bind:collapsed={toolsCollapsed}>
-			<div class="-mt-2">
-				<McpToolList {tools} />
-			</div>
-		</Section>
-	{/if}
 	{#if access === 'selected'}
-		{#if !asSelect}
-			<p class="text-2xs text-secondary -mt-2">
-				The client can run these scripts and flows and nothing else: it cannot explore the
-				workspace, read runs, build, or run anything outside the selection.
-			</p>
-		{/if}
 		<!-- A selection names paths of one workspace, so switching workspace starts it over. -->
 		{#key workspaceId}
 			<McpScopeSelector {workspaceId} bind:scope={selection} initialScope={initialSelection} />
 		{/key}
 	{/if}
 </div>
+{#if toolsetAccess}
+	<McpToolsModal bind:open={toolsOpen} level={toolsetAccess} />
+{/if}

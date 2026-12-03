@@ -433,6 +433,7 @@
 				: mcpWorkspaces}
 			bind:scopes={mcpScopes}
 			bind:access={() => mcpAccess, setMcpAccess}
+			showTools
 		>
 			{#snippet afterAccess()}
 				{#if canCarryAdmin}
@@ -640,6 +641,15 @@
 						{/if}
 					</p>
 				</div>
+				{#if lockWorkspace && !mcpAsTools && mcpBoundWorkspace}
+					<div class="flex flex-col gap-1">
+						<span class="text-xs font-semibold text-emphasis">Or only {mcpBoundWorkspace}</span>
+						<ClipboardPanel content={workspaceMcpUrl(mcpBoundWorkspace)} size="sm" />
+						<p class="text-2xs text-secondary">
+							The sign-in skips the workspace choice, and the client reaches no other workspace.
+						</p>
+					</div>
+				{/if}
 
 				{#if mcpUrlPolicy === 'token'}
 					<Section label="Use a token instead of signing in" small collapsable collapsed>
