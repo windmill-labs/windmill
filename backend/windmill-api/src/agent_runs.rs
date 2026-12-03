@@ -94,15 +94,18 @@ pub(crate) async fn run_agent_as(
             PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into()),
         )
     };
-    if let Some(obo) = on_behalf_of.as_ref() {
-        // The worker would interpolate such an input with the job's token, which is the
-        // identity's. Checked as a whole so an argument name serde_json unwraps is refused too.
-        if untrusted_arg_interpolates(&serde_json::to_string(args)?) {
-            return Err(Error::BadRequest(format!(
-                "Agent {path} runs on behalf of {}, so its inputs cannot reference variables or resources",
-                obo.permissioned_as
-            )));
-        }
+    // The worker would interpolate such an input with the job's token, which is the identity's,
+    // or carries none of a scoped caller's restrictions. Checked as a whole so an argument name
+    // serde_json unwraps is refused too.
+    if (on_behalf_of.is_some() || crate::jobs::restricted_caller(authed))
+        && untrusted_arg_interpolates(&serde_json::to_string(args)?)
+    {
+        return Err(Error::BadRequest(format!(
+            "Agent {path} runs on behalf of another identity or is run with a scoped token, so \
+             its inputs cannot reference variables or resources"
+        )));
+    }
+    if on_behalf_of.is_some() {
         #[cfg(all(feature = "parquet", feature = "private"))]
         check_attachments_readable(db, authed, w_id, args).await?;
     }
