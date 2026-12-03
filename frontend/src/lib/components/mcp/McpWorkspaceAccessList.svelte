@@ -32,9 +32,13 @@
 			accessHint(w, access),
 			connectsSeparately(w, all, covered, access)
 		].join('\n')
-	// Every workspace getting the same reads as one line; differing ones as one row each.
+	// Every workspace getting the same reads as one line; differing ones as one row each, and so do
+	// workspaces that connect separately, each row carrying its own URL.
 	const same = $derived(
-		listed.length > 0 && listed.every((w) => describe(w) === describe(listed[0]))
+		listed.length === 1 ||
+			(listed.length > 1 &&
+				!connectsSeparately(listed[0], all, covered, access) &&
+				listed.every((w) => describe(w) === describe(listed[0])))
 	)
 </script>
 
@@ -59,7 +63,7 @@
 		{/if}
 		{@render access_(listed[0], false)}
 	</div>
-	{#if listed.length === 1 && connectsSeparately(listed[0], all, covered, access)}
+	{#if connectsSeparately(listed[0], all, covered, access)}
 		<ClipboardPanel content={workspaceMcpUrl(listed[0].id)} size="sm" />
 	{/if}
 {:else if listed.length > 1}
