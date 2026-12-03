@@ -179,7 +179,7 @@
 		isGateway && !toolsOnly && !allWorkspaces && covered.length === 1 && isTools(covered[0])
 	)
 	const leftOut = $derived(
-		isGateway && access !== 'selected' && access !== 'read'
+		isGateway && access !== 'selected'
 			? workspaceAccess.filter((w) => isTools(w) && !served.includes(w))
 			: []
 	)
@@ -620,11 +620,16 @@
 								? 'is not included'
 								: 'are not included'}
 					</Button>
-					{#if leftOutOpen}
+					{#if leftOutOpen && access === 'read'}
+						<p class="text-xs text-primary">
+							{one ? 'Its role offers' : 'Their roles offer'} only scripts and flows as tools, which
+							a read-only client cannot run.
+						</p>
+					{:else if leftOutOpen}
 						<p class="text-xs text-primary">
 							Scripts and flows as tools need a connection of their own: add {one
 								? 'its'
-								: 'each'} workspace URL to your AI client, or connect it alone here.
+								: 'each'} workspace URL to your AI client, or select it here instead.
 						</p>
 						<div class="flex flex-col gap-1">
 							{#each leftOut as w (w.id)}
@@ -643,7 +648,7 @@
 											Copy workspace URL
 										</Button>
 										<Button variant="default" unifiedSize="xs" onClick={() => connectOnly(w.id)}>
-											Connect only
+											Select it
 										</Button>
 									</div>
 								</div>

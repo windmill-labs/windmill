@@ -77,14 +77,14 @@ export function restriction(workspace: McpWorkspaceAccess, picked: McpAccess): s
 }
 
 /** The covered workspaces a connection serves. One set to scripts and flows as tools is served
- *  only to a connection covering it alone; a read-only one lists it as giving nothing. */
+ *  only to a connection covering it alone. */
 export function servedOn(
 	covered: McpWorkspaceAccess[],
 	all: boolean,
 	picked: McpAccess
 ): McpWorkspaceAccess[] {
 	const alone = !all && covered.length === 1
-	return covered.filter((w) => w.access !== 'runnables' || alone || picked === 'read')
+	return covered.filter((w) => w.access !== 'runnables' || alone)
 }
 
 /** The session toolset a connection with the `picked` access gets in a workspace, none where it

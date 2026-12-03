@@ -56,7 +56,7 @@ it('serves a tools workspace only to a connection covering it alone', () => {
 	const session = ws('b', 'read_only')
 	expect(servedOn([tools], false, 'full')).toEqual([tools])
 	expect(servedOn([tools], true, 'full')).toEqual([])
-	expect(servedOn([tools], true, 'read')).toEqual([tools])
+	expect(servedOn([tools], true, 'read')).toEqual([])
 	expect(servedOn([tools, session], false, 'full')).toEqual([session])
 })
 
