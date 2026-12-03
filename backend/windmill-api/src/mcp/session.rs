@@ -55,7 +55,7 @@ fn tool_title(name: &str) -> String {
 /// what the tool put in its result's `_meta` (`Ctx::view`), or loads it with `load_card`
 /// from the call named in `structuredContent`, and acts by calling tools. Hosts cache a
 /// view by its URI: bump the version when a change breaks what the deployed card reads.
-pub(super) const CARD_URI: &str = "ui://windmill/card-v2";
+pub(super) const CARD_URI: &str = "ui://windmill/card-v5";
 const CARD_HTML: &str = include_str!("card.html");
 
 /// The `ui://` views the session's tools render in, as `(uri, html)`.
@@ -89,7 +89,13 @@ pub(super) fn session_tools(session_access: SessionAccess) -> Vec<Tool> {
                 .filter(|(name, ..)| tools::view_allowed(name, access))
                 .map(|(name, description, schema)| {
                     let mut meta = result_size_meta();
-                    let ui = if name == tools::LOAD_CARD {
+                    // A file's base64, which no model reads: up to 40M characters, and 53.3M
+                    // for an inline SVG, whose 40M characters of markup it encodes.
+                    if name == tools::LOAD_FILE {
+                        meta.0
+                            .insert("anthropic/maxResultSizeChars".into(), 60_000_000.into());
+                    }
+                    let ui = if tools::APP_ONLY.contains(&name) {
                         json!({ "resourceUri": CARD_URI, "visibility": ["app"] })
                     } else {
                         json!({ "resourceUri": CARD_URI })
@@ -145,15 +151,18 @@ pub(super) async fn call_session_tool(
     };
     if let Some((key, view)) = ctx.view.lock().unwrap().take() {
         result.structured_content = Some(structured_content(name, call, key, &view));
-        result.meta = Some(MetaObject(Map::from_iter([(key.to_string(), view)])));
+        // A file's bytes, up to 53.3M characters, ride once.
+        if name != tools::LOAD_FILE {
+            result.meta = Some(MetaObject(Map::from_iter([(key.to_string(), view)])));
+        }
     }
     Ok(result)
 }
 
 /// Codex's and ChatGPT's models read `structuredContent`, so a show tool's names only its
-/// call. `load_card`'s holds the card data: only the card calls it.
+/// call. An app-only tool's holds its data: only the card calls it.
 fn structured_content(name: &str, call: Value, key: &str, view: &Value) -> Value {
-    if name == tools::LOAD_CARD {
+    if tools::APP_ONLY.contains(&name) {
         json!({ key: view })
     } else {
         call
@@ -181,10 +190,11 @@ mod tests {
         }
     }
 
-    /// The card loads its data through `load_card`; a model that could call it would read
-    /// every card's data, which the show tools keep out of its context.
+    /// The card loads its data through `load_card` and files through `load_file`; a model
+    /// that could call them would read every card's data and whole files, which the show
+    /// tools keep out of its context.
     #[test]
-    fn only_load_card_is_hidden_from_the_model() {
+    fn only_the_card_loaders_are_hidden_from_the_model() {
         let app_only: Vec<String> = session_tools(SessionAccess::Full)
             .into_iter()
             .filter(|tool| {
@@ -193,11 +203,11 @@ mod tests {
             })
             .map(|tool| tool.name.to_string())
             .collect();
-        assert_eq!(app_only, [tools::LOAD_CARD]);
+        assert_eq!(app_only, ["load_file", "load_card"]);
     }
 
     #[test]
-    fn only_load_card_puts_card_data_in_structured_content() {
+    fn only_the_card_loaders_put_their_data_in_structured_content() {
         let call = json!({ "tool": "show_run", "workspace_id": "w", "arguments": { "id": "1" } });
         let view = json!({ "status": "success", "logs": "tick" });
         assert_eq!(
@@ -205,7 +215,7 @@ mod tests {
             call
         );
         assert_eq!(
-            structured_content(tools::LOAD_CARD, call, "windmill/run", &view),
+            structured_content("load_card", call, "windmill/run", &view),
             json!({ "windmill/run": view })
         );
     }

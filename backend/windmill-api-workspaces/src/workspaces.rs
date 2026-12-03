@@ -4383,9 +4383,12 @@ async fn import_pg_database(
         return Ok("No action needed for KeepOriginal behavior".to_string());
     }
 
+    let mut schema_only_tables = vec![];
     if let Some(reference) = req.source.strip_prefix("datatable://") {
         let (name, _) = parse_datatable_ref_for(&db, &w_id, reference).await?;
-        ensure_copied_without_roles(&ensure_datatable_is_clonable(&db, &w_id, &name).await?)?;
+        let governing = ensure_datatable_is_clonable(&db, &w_id, &name).await?;
+        ensure_copied_without_roles(&governing)?;
+        schema_only_tables = governing.datatable.schema_only_tables;
     }
 
     if req.fork_behavior == DataTableForkBehavior::SchemaAndData {
@@ -4457,8 +4460,13 @@ async fn import_pg_database(
     } else {
         None
     };
-    let extensions =
-        crate::datatable_extensions::read_extension_plan(&db, &source_pg, schema_only).await?;
+    let extensions = crate::datatable_extensions::read_extension_plan(
+        &db,
+        &source_pg,
+        schema_only,
+        &schema_only_tables,
+    )
+    .await?;
     let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
@@ -4478,10 +4486,11 @@ async fn import_pg_database(
         tx.commit().await?;
     }
 
-    Ok(format!(
-        "Imported from '{}' into '{}'",
-        req.source, target_pg.dbname
-    ))
+    let mut message = format!("Imported from '{}' into '{}'", req.source, target_pg.dbname);
+    for warning in extensions.warnings() {
+        message.push_str(&format!("\n{warning}"));
+    }
+    Ok(message)
 }
 
 #[derive(Deserialize)]
@@ -8581,7 +8590,10 @@ async fn clone_scripts(
                  WHEN on_behalf_of LIKE 'g/%' THEN
                     (SELECT on_behalf_of WHERE EXISTS (
                         SELECT 1 FROM group_ g WHERE g.workspace_id = $1::varchar
-                          AND g.name = substring(on_behalf_of from 3)))
+                          AND g.name = substring(on_behalf_of from 3)
+                        UNION ALL
+                        SELECT 1 FROM instance_group ig
+                          WHERE ig.name = substring(on_behalf_of from 3)))
                  ELSE
                     (SELECT on_behalf_of WHERE EXISTS (
                         SELECT 1 FROM usr u WHERE u.workspace_id = $1::varchar
@@ -8828,7 +8840,10 @@ fn principal_resolves_sql(principal: &str) -> String {
                        OR pw.email = substring({principal} from 3)))
               WHEN {principal} LIKE 'g/%' THEN EXISTS (
                 SELECT 1 FROM group_ g WHERE g.workspace_id = $1
-                  AND g.name = substring({principal} from 3))
+                  AND g.name = substring({principal} from 3)
+                UNION ALL
+                SELECT 1 FROM instance_group ig
+                  WHERE ig.name = substring({principal} from 3))
               ELSE EXISTS (
                 SELECT 1 FROM usr u WHERE u.workspace_id = $1 AND u.username = {principal}
                 UNION ALL
@@ -9010,7 +9025,10 @@ async fn clone_flows(
                     WHEN on_behalf_of LIKE 'g/%' THEN
                        (SELECT on_behalf_of WHERE EXISTS (
                            SELECT 1 FROM group_ g WHERE g.workspace_id = $2::varchar
-                             AND g.name = substring(on_behalf_of from 3)))
+                             AND g.name = substring(on_behalf_of from 3)
+                           UNION ALL
+                           SELECT 1 FROM instance_group ig
+                             WHERE ig.name = substring(on_behalf_of from 3)))
                     ELSE
                        (SELECT on_behalf_of WHERE EXISTS (
                            SELECT 1 FROM usr u WHERE u.workspace_id = $2::varchar
@@ -9768,6 +9786,7 @@ async fn point_kept_datatables_at_parent(
             forked_from: None,
             migrations_enabled: dt.migrations_enabled,
             permissions: None,
+            schema_only_tables: vec![],
         })
         .map_err(|e| Error::internal_err(format!("serializing data table '{name}': {e}")))?;
         changed = true;
@@ -10032,6 +10051,25 @@ async fn apply_forked_datatable(
     .bind(&fdt.name)
     .bind(governed_by)
     .bind(forked_from)
+    .execute(&mut **tx)
+    .await?;
+
+    // The rule the copy was made with: a pointer handed down by the settings clone carries none,
+    // and the source's may have been saved since the copy was made.
+    sqlx::query(
+        r#"UPDATE workspace_settings
+           SET datatable = CASE WHEN $3::jsonb IS NULL
+               THEN datatable #- ARRAY['datatables', $2, 'schema_only_tables']
+               ELSE jsonb_set(datatable, ARRAY['datatables', $2, 'schema_only_tables'], $3::jsonb)
+           END
+           WHERE workspace_id = $1"#,
+    )
+    .bind(forked_w_id)
+    .bind(&fdt.name)
+    .bind(
+        (!copy.schema_only_tables.is_empty())
+            .then(|| serde_json::json!(copy.schema_only_tables)),
+    )
     .execute(&mut **tx)
     .await?;
 
@@ -10424,7 +10462,7 @@ async fn create_workspace_fork(
              created_by = EXCLUDED.created_by,
              creation_id = EXCLUDED.creation_id,
              started_at = now(), heartbeat_at = now(), step = NULL, finished_at = NULL,
-             error = NULL
+             error = NULL, warnings = NULL
          WHERE workspace_fork_creation.finished_at IS NOT NULL
             OR workspace_fork_creation.heartbeat_at < now() - $4 * interval '1 second'
          RETURNING creation_id",
@@ -10553,6 +10591,9 @@ struct ForkCreationStatus {
     step: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// What a completed fork goes without.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 async fn get_fork_creation_status(
@@ -10561,7 +10602,7 @@ async fn get_fork_creation_status(
     Path((parent_workspace_id, creation_id)): Path<(String, Uuid)>,
 ) -> JsonResult<ForkCreationStatus> {
     let row = sqlx::query(
-        "SELECT c.created_by, c.finished_at IS NOT NULL AS finished, c.error, c.step,
+        "SELECT c.created_by, c.finished_at IS NOT NULL AS finished, c.error, c.step, c.warnings,
                 c.heartbeat_at < now() - $3 * interval '1 second' AS stale
          FROM workspace_fork_creation c
          WHERE c.creation_id = $1 AND c.parent_workspace_id = $2",
@@ -10580,8 +10621,20 @@ async fn get_fork_creation_status(
     let error: Option<String> = row.get("error");
     let status = if row.get::<bool, _>("finished") {
         match error {
-            Some(error) => ForkCreationStatus { status: "failed", step: None, error: Some(error) },
-            None => ForkCreationStatus { status: "completed", step: None, error: None },
+            Some(error) => ForkCreationStatus {
+                status: "failed",
+                step: None,
+                error: Some(error),
+                warnings: vec![],
+            },
+            None => ForkCreationStatus {
+                status: "completed",
+                step: None,
+                error: None,
+                warnings: row
+                    .get::<Option<Vec<String>>, _>("warnings")
+                    .unwrap_or_default(),
+            },
         }
     } else if row.get::<bool, _>("stale") {
         ForkCreationStatus {
@@ -10592,9 +10645,15 @@ async fn get_fork_creation_status(
                  and whether the fork exists before retrying"
                     .to_string(),
             ),
+            warnings: vec![],
         }
     } else {
-        ForkCreationStatus { status: "running", step: row.get("step"), error: None }
+        ForkCreationStatus {
+            status: "running",
+            step: row.get("step"),
+            error: None,
+            warnings: vec![],
+        }
     };
     Ok(Json(status))
 }
@@ -11278,13 +11337,15 @@ async fn write_workspace_fork(
         (!copied.is_empty()).then(|| [("copied_datatables", copied.as_str())].into()),
     )
     .await?;
+    let warnings: Vec<String> = copies.iter().flat_map(|c| c.warnings.clone()).collect();
     // Committed with the fork, so its attempt reads complete exactly when the fork exists.
     if let Some(creation_id) = progress.creation_id {
         sqlx::query(
-            "UPDATE workspace_fork_creation SET finished_at = now(), error = NULL
+            "UPDATE workspace_fork_creation SET finished_at = now(), error = NULL, warnings = $2
              WHERE creation_id = $1",
         )
         .bind(creation_id)
+        .bind((!warnings.is_empty()).then_some(&warnings))
         .execute(&mut *tx)
         .await?;
     }
@@ -11305,7 +11366,11 @@ async fn write_workspace_fork(
     }
 
     // Clients that ask for a background fork recognise a server without it by this answer.
-    Ok(format!("Created forked workspace {}", &forked_id))
+    let mut message = format!("Created forked workspace {}", &forked_id);
+    for warning in &warnings {
+        message.push_str(&format!("\n{warning}"));
+    }
+    Ok(message)
 }
 
 #[derive(Deserialize)]
