@@ -20,7 +20,10 @@ Symbols, not line numbers, are cited: they drift less.
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
   instance for `session` and `mcp-oauth-*` rows, within the notify poll (≤10 s), and
   `delete_token` also evicts at once on the instance serving it. Other labels deleted by other
-  paths stay cached until the TTL, which ignores the token's own expiration.
+  paths stay cached until the TTL, which ignores the token's own expiration. Deleting a workspace
+  drops every entry under its id (and `API_AUTHED_CACHE`'s), at once on the instance serving it
+  and elsewhere through `notify_workspace_auth_reset` within the poll, since the id can be created
+  again. A rename frees no id: the old one stays archived until deleted.
 - **Deleting a live MCP OAuth access token revokes its refresh grant**, by whatever path: the same
   trigger marks the `mcp_oauth_refresh_token` row issued with it (`access_token_hash`) revoked, so
   only that client's connection ends. A token past its expiration keeps its grant, since the
