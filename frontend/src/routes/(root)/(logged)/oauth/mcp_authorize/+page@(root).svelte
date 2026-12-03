@@ -186,7 +186,10 @@
 	// Limiting offers the highest level the client asked for and the workspaces give, and those
 	// below it; nothing is left to lower under read only.
 	const ceiling = $derived(connectionLevel(served, requestedAccess).level)
-	const editable = $derived(served.length === 0 || ceiling !== 'read')
+	// A tools workspace connected alone gives what its role offers; there is nothing to lower.
+	const editable = $derived(
+		served.length === 0 || (ceiling !== 'read' && !(bound && isTools(bound)))
+	)
 	// One tool list per connection: the level shown, a workspace's role refusing per call what it
 	// does not allow.
 	// A connection bound to a workspace whose role offers scripts and flows as tools lists those.
@@ -619,6 +622,14 @@
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>
+					{#snippet belowAccess()}
+						{#if !bound && access !== 'selected'}
+							<p class="text-2xs text-secondary">
+								In each workspace, the client gets the stricter of this access and what your role
+								allows there.
+							</p>
+						{/if}
+					{/snippet}
 					{#snippet afterAccess()}
 						{#if access === 'selected' && isGateway}
 							<div class="flex flex-col gap-1">
