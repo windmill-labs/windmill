@@ -1,5 +1,4 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
@@ -21,11 +20,9 @@
 		access: McpAccess
 		/** Names the workspaces on the single line, for when it sits under a level being picked. */
 		named?: boolean
-		/** After the single line, such as a control to change it. */
-		trailing?: Snippet
 	}
 
-	let { workspaces, covered, all, access, named = false, trailing }: Props = $props()
+	let { workspaces, covered, all, access, named = false }: Props = $props()
 
 	const listed = $derived(workspaces.filter((w) => all || covered.includes(w.id)))
 	const describe = (w: McpWorkspaceAccess) =>
@@ -61,7 +58,6 @@
 			<span class="text-secondary">In {listed.map((w) => w.name).join(', ')}:</span>
 		{/if}
 		{@render access_(listed[0], false)}
-		{@render trailing?.()}
 	</div>
 	{#if listed.length === 1 && connectsSeparately(listed[0], all, covered, access)}
 		<ClipboardPanel content={workspaceMcpUrl(listed[0].id)} size="sm" />

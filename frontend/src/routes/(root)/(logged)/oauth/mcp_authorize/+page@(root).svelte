@@ -20,12 +20,9 @@
 	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
 	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
 	import {
-		accessHint,
-		accessLabel,
 		defaultConnection,
 		connectionToolset,
 		givesAnything,
-		restriction,
 		servedOn,
 		workspaceMcpUrl
 	} from '$lib/components/mcp/workspaceAccess'
@@ -185,16 +182,6 @@
 		isGateway && access !== 'selected' && access !== 'read'
 			? workspaceAccess.filter((w) => isTools(w) && !served.includes(w))
 			: []
-	)
-	// One line when every served workspace gets the same, else one row per workspace.
-	const same = $derived(
-		served.length > 0 &&
-			served.every(
-				(w) =>
-					accessLabel(w, access) === accessLabel(served[0], access) &&
-					restriction(w, access) === restriction(served[0], access) &&
-					accessHint(w, access) === accessHint(served[0], access)
-			)
 	)
 	// A role limit settles the access; a narrower one the client asked for stays editable.
 	const editable = $derived(served.every((w) => !w.limited) || access !== 'full')
@@ -475,9 +462,22 @@
 
 			{#if isGateway}
 				<div class="mb-6 flex flex-col gap-2">
-					<p class="text-xs font-semibold text-emphasis">
-						{access === 'selected' || toolsOnly || toolsAlone ? 'Workspace' : 'Workspaces'}
-					</p>
+					<div class="flex items-center gap-1.5">
+						<p class="text-xs font-semibold text-emphasis">
+							{access === 'selected' || toolsOnly || toolsAlone ? 'Workspace' : 'Workspaces'}
+						</p>
+						{#if toolsAlone && !loadingWorkspaces}
+							<Button
+								variant="subtle"
+								unifiedSize="xs"
+								iconOnly
+								startIcon={{ icon: Pencil }}
+								aria-label="Change workspaces"
+								title="Change workspaces"
+								onClick={coverDefault}
+							/>
+						{/if}
+					</div>
 					{#if loadingWorkspaces}
 						<p class="text-xs text-secondary">Loading workspaces...</p>
 					{:else if accessLoadFailed}
@@ -507,18 +507,7 @@
 							Your role lets you connect scripts and flows as tools, one workspace per connection.
 						</p>
 					{:else if toolsAlone}
-						<div class="flex items-center gap-1">
-							<p class="text-xs text-primary">{covered[0].name}</p>
-							<Button
-								variant="subtle"
-								unifiedSize="xs"
-								iconOnly
-								startIcon={{ icon: Pencil }}
-								aria-label="Change workspaces"
-								title="Change workspaces"
-								onClick={coverDefault}
-							/>
-						</div>
+						<p class="text-xs text-primary">{covered[0].name}</p>
 					{:else}
 						<Toggle
 							bind:checked={allWorkspaces}
@@ -589,11 +578,10 @@
 				{/if}
 			{/snippet}
 			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
-				{@const sameEverywhere = served.length > 0 && same}
 				<div class="mb-6">
 					<McpAccessSection
 						tools={{ level: connectionTools, workspace: runnablesHere }}
-						edit={sameEverywhere ? undefined : pen}
+						edit={pen}
 					>
 						{#if served.length > 0}
 							<McpWorkspaceAccessList
@@ -601,7 +589,6 @@
 								covered={served.map((w) => w.id)}
 								all={false}
 								{access}
-								trailing={pen}
 							/>
 						{:else}
 							<p class="text-xs text-primary">
