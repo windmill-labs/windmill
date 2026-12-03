@@ -625,8 +625,7 @@
 					{#snippet belowAccess()}
 						{#if !bound && access !== 'selected'}
 							<p class="text-2xs text-secondary">
-								In each workspace, the client gets the stricter of this access and what your role
-								allows there.
+								In each workspace, the client can do at most what your role allows there.
 							</p>
 						{/if}
 					{/snippet}

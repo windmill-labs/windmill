@@ -31,6 +31,6 @@
 {/if}
 {#if less}
 	<p class="text-2xs text-secondary">
-		In each workspace it can do at most what your role there allows.
+		In each workspace, the client can do at most what your role allows there.
 	</p>
 {/if}
