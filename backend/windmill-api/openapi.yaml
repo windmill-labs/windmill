@@ -33967,6 +33967,9 @@ components:
         token_label:
           type: string
           description: Label of that token, while it still exists
+        token_owner:
+          type: string
+          description: Workspace username of that token's owner, while the token and the user still exist
         worker:
           type: string
       required:
@@ -34124,6 +34127,9 @@ components:
         token_label:
           type: string
           description: Label of that token, while it still exists
+        token_owner:
+          type: string
+          description: Workspace username of that token's owner, while the token and the user still exist
         worker:
           type: string
       required:

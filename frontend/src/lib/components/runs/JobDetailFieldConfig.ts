@@ -243,7 +243,8 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 		getValue: (job) => {
 			if (!job.token_prefix) return null
 			const label = job.token_label === 'session' ? 'Session' : job.token_label
-			return `${job.token_prefix}****${label ? ` (${label})` : ''}`
+			const owner = job.token_owner ? `, owned by ${job.token_owner}` : ''
+			return `${job.token_prefix}****${label ? ` (${label})` : ''}${owner}`
 		},
 		getHref: (job, workspaceId) =>
 			job.token_prefix

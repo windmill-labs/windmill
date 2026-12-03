@@ -54,6 +54,9 @@ pub struct JobExtended<T: JobCommon> {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_label: Option<String>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_owner: Option<String>,
 }
 
 pub trait JobCommon {
@@ -88,6 +91,7 @@ impl<T: JobCommon> JobExtended<T> {
             aggregate_wait_time_ms,
             token_prefix: None,
             token_label: None,
+            token_owner: None,
         }
     }
 }
@@ -272,18 +276,26 @@ impl Job {
         db: &sqlx::Pool<sqlx::Postgres>,
     ) -> Result<(), sqlx::Error> {
         let r = sqlx::query!(
-            "SELECT jt.token_prefix, (SELECT label FROM token WHERE token_prefix = jt.token_prefix LIMIT 1) AS label
-             FROM job_token jt WHERE jt.job_id = $1",
+            "SELECT jt.token_prefix, t.label, u.username AS \"owner?\"
+             FROM job_token jt
+             LEFT JOIN token t ON t.token_prefix = jt.token_prefix
+             LEFT JOIN usr u ON u.workspace_id = jt.workspace_id AND u.email = t.email
+             WHERE jt.job_id = $1
+             LIMIT 1",
             self.id()
         )
         .fetch_optional(db)
         .await?;
-        let (prefix, label) = r
-            .map(|x| (Some(x.token_prefix), x.label))
+        let (prefix, label, owner) = r
+            .map(|x| (Some(x.token_prefix), x.label, x.owner))
             .unwrap_or_default();
         match self {
-            Job::QueuedJob(job) => (job.token_prefix, job.token_label) = (prefix, label),
-            Job::CompletedJob(job) => (job.token_prefix, job.token_label) = (prefix, label),
+            Job::QueuedJob(job) => {
+                (job.token_prefix, job.token_label, job.token_owner) = (prefix, label, owner)
+            }
+            Job::CompletedJob(job) => {
+                (job.token_prefix, job.token_label, job.token_owner) = (prefix, label, owner)
+            }
         }
         Ok(())
     }

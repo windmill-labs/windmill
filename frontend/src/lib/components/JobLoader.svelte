@@ -459,6 +459,7 @@
 									njob.raw_flow = job?.raw_flow ?? njob.raw_flow
 									njob.token_prefix ??= job?.token_prefix
 									njob.token_label ??= job?.token_label
+									njob.token_owner ??= job?.token_owner
 									job = njob
 									await onJobCompleted(testId, job, callbacks)
 								}
@@ -896,6 +897,7 @@
 									// Only the single-job GET carries the token that started the run.
 									njob.token_prefix ??= job?.token_prefix
 									njob.token_label ??= job?.token_label
+									njob.token_owner ??= job?.token_owner
 									job = njob
 									onJobCompleted(id, job, callbacks)
 								}
