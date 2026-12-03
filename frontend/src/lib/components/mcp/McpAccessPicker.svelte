@@ -31,7 +31,8 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import McpAccessSection from './McpAccessSection.svelte'
 	import type { Snippet } from 'svelte'
-	import { ACCESS_HINTS } from './workspaceAccess'
+	import { ACCESS_HINTS, RANK } from './workspaceAccess'
+	import type { ToolsetLevel } from './toolsets.svelte'
 
 	interface Props {
 		/** The workspace the selection picker browses. */
@@ -48,6 +49,8 @@
 		afterAccess?: Snippet
 		/** Offers the chosen level's tools in a dialog. */
 		showTools?: boolean
+		/** The highest level offered; scripts and flows as tools stay offered under it. */
+		max?: ToolsetLevel
 	}
 
 	let {
@@ -58,15 +61,20 @@
 		fullLabel = 'Build and run',
 		belowAccess,
 		afterAccess,
-		showTools = false
+		showTools = false,
+		max
 	}: Props = $props()
 
-	const LEVELS = $derived([
-		{ value: 'full', label: fullLabel },
-		{ value: 'read_run', label: 'Read and run' },
-		{ value: 'read', label: 'Read only' },
-		{ value: 'selected', label: 'Scripts and flows as tools' }
-	])
+	const LEVELS = $derived(
+		[
+			{ value: 'full', label: fullLabel },
+			{ value: 'read_run', label: 'Read and run' },
+			{ value: 'read', label: 'Read only' },
+			{ value: 'selected', label: 'Scripts and flows as tools' }
+		].filter(
+			(l) => !max || l.value === 'selected' || RANK[l.value as ToolsetLevel] <= RANK[max]
+		)
+	)
 
 	const initialAccess = mcpAccessOf(initialScopes)
 	access = initialAccess

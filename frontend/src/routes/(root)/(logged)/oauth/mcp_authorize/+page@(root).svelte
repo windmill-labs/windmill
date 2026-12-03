@@ -19,10 +19,10 @@
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
 	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
-	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
+	import Tooltip from '$lib/components/Tooltip.svelte'
 	import {
 		defaultConnection,
-		connectionToolset,
+		connectionLevel,
 		givesAnything,
 		servedOn
 	} from '$lib/components/mcp/workspaceAccess'
@@ -181,21 +181,20 @@
 			? workspaceAccess.filter((w) => isTools(w) && !served.includes(w))
 			: []
 	)
-	// Narrowing only ever lowers what each workspace gets, so it is offered unless every role limit
-	// already settles the access; a narrower one the client asked for stays editable.
-	const editable = $derived(
-		served.length === 0 || served.some((w) => !w.limited) || access !== 'full'
-	)
-	// One tool list per connection: the picked level's, or what a bound workspace leaves.
+	const shown = $derived(connectionLevel(served, access))
+	// Limiting offers the highest level the client asked for and the workspaces give, and those
+	// below it; nothing is left to lower under read only.
+	const ceiling = $derived(connectionLevel(served, requestedAccess).level)
+	const editable = $derived(served.length === 0 || ceiling !== 'read')
+	// One tool list per connection: the level shown, a workspace's role refusing per call what it
+	// does not allow.
 	// A connection bound to a workspace whose role offers scripts and flows as tools lists those.
 	const runnablesHere = $derived(
 		bound && isTools(bound) && access !== 'selected' && givesAnything(bound, access)
 			? bound.id
 			: undefined
 	)
-	const connectionTools = $derived(
-		served.some((w) => givesAnything(w, access)) ? connectionToolset(access, bound) : undefined
-	)
+	const connectionTools = $derived(shown.level)
 	function coverDefault() {
 		const initial = defaultConnection(workspaceAccess)
 		allWorkspaces = initial.all
@@ -579,8 +578,8 @@
 						unifiedSize="xs"
 						iconOnly
 						startIcon={{ icon: Pencil }}
-						aria-label="Edit access"
-						title="Edit access"
+						aria-label="Limit access"
+						title="Limit access"
 						disabled={loadingWorkspaces}
 						onClick={openEdit}
 					/>
@@ -593,10 +592,15 @@
 						edit={pen}
 					>
 						{#if served.length > 0}
-							<McpWorkspaceAccessList
-								workspaces={served}
-								{access}
-							/>
+							<div class="flex items-center gap-1.5 text-xs text-primary">
+								{shown.label}
+								{#if shown.hint}<Tooltip small>{shown.hint}</Tooltip>{/if}
+							</div>
+							{#if shown.less}
+								<p class="text-2xs text-secondary">
+									In each workspace it can do at most what your role there allows.
+								</p>
+							{/if}
 						{:else}
 							<p class="text-xs text-primary">
 								Scripts and flows as tools. Choose the workspace and its scripts and flows.
@@ -607,12 +611,13 @@
 			{/if}
 
 			<Modal
-				title="Edit access"
+				title="Limit access"
 				enterConfirms={false}
 				bind:open={() => editing, (v) => (v ? (editing = true) : closeEdit(false))}
 			>
 				<McpAccessPicker
 					workspaceId={scopeWorkspaceId ?? ''}
+					max={ceiling}
 					initialScopes={scopes}
 					bind:scopes
 					bind:access={() => access, setAccess}

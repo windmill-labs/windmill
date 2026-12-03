@@ -11,8 +11,7 @@ export const ACCESS_HINTS: Record<McpAccess, string> = {
 	read_run:
 		'Explore, and run deployed scripts, flows and agents, without building or deploying anything.',
 	read: 'Explore and read. Nothing is run or changed.',
-	selected:
-		'The scripts and flows you pick, each as its own tool. To share a few automations.'
+	selected: 'The scripts and flows you pick, each as its own tool. To share a few automations.'
 }
 
 const LABELS: Record<WorkspaceAccess, string> = {
@@ -114,6 +113,37 @@ export function connectionToolset(
 	if (bound.access === 'read_only') return 'read'
 	if (bound.limited && bound.access === 'read_and_run' && picked === 'full') return 'read_run'
 	return picked
+}
+
+export const RANK: Record<ToolsetLevel, number> = { read: 0, read_run: 1, full: 2 }
+const LEVEL_LABELS: Record<ToolsetLevel, string> = {
+	full: LABELS.build_and_run,
+	read_run: LABELS.read_and_run,
+	read: LABELS.read_only
+}
+
+/** The one access a connection is shown: the highest level a served workspace gives, and whether
+ *  another gives less. Which one gives less is not named, its role refusing per call. */
+export function connectionLevel(
+	served: McpWorkspaceAccess[],
+	picked: McpAccess
+): { level?: ToolsetLevel; label: string; hint: string; less: boolean } {
+	const levels = served.map((w) => toolsetLevel(w, picked))
+	const level = levels.reduce<ToolsetLevel | undefined>(
+		(top, l) => (l && (!top || RANK[l] > RANK[top]) ? l : top),
+		undefined
+	)
+	if (!level) {
+		// Nothing of the session toolset: a selection, scripts and flows as tools, or nothing.
+		const first = served[0]
+		return {
+			label: first ? accessLabel(first, picked) : LABELS.off,
+			hint: first ? accessHint(first, picked) : '',
+			less: false
+		}
+	}
+	const less = served.some((w, i) => levels[i] !== level || restriction(w, picked) !== undefined)
+	return { level, label: LEVEL_LABELS[level], hint: ACCESS_HINTS[level], less }
 }
 
 /** The MCP URL connecting to this workspace alone. */

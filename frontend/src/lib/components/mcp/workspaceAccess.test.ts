@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type { McpWorkspaceAccess } from '$lib/gen'
+import type { McpAccess } from './McpAccessPicker.svelte'
 import {
 	accessLabel,
+	connectionLevel,
 	defaultConnection,
 	narrows,
 	restriction,
@@ -94,5 +96,29 @@ describe('narrows', () => {
 			"Your role can't build scripts. The deploy rules don't let you deploy, so the client saves drafts only."
 		)
 		expect(narrows(partial, 'read_run')).toBe(false)
+	})
+})
+
+describe('connectionLevel', () => {
+	const level = (served: McpWorkspaceAccess[], picked: McpAccess = 'full') => {
+		const { label, less } = connectionLevel(served, picked)
+		return [label, less]
+	}
+	it('shows the highest level a workspace gives, and whether another gives less', () => {
+		expect(level([ws('a', 'read_only')])).toEqual(['Read only', false])
+		expect(level([ws('a', 'read_only'), ws('b', 'read_only')])).toEqual(['Read only', false])
+		expect(level([ws('a', 'read_only'), ws('b', 'read_and_run')])).toEqual(['Read and run', true])
+		expect(level([ws('a', 'build_and_run'), ws('b', 'read_only')])).toEqual(['Build and run', true])
+		expect(level([ws('a', 'build_and_run'), ws('b', 'build_and_run')])).toEqual([
+			'Build and run',
+			false
+		])
+		expect(level([ws('a', 'run_and_edit')])).toEqual(['Build and run', true])
+	})
+	it('caps it at what the client asked for', () => {
+		expect(level([ws('a', 'build_and_run'), ws('b', 'read_only')], 'read')).toEqual([
+			'Read only',
+			false
+		])
 	})
 })
