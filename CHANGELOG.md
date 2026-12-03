@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.896.0](https://github.com/windmill-labs/windmill/compare/v1.895.1...v1.896.0) (2026-12-02)
+
+
+### Features
+
+* draw result images and files in the run card, with a Download button ([#12769](https://github.com/windmill-labs/windmill/issues/12769)) ([d303cb8](https://github.com/windmill-labs/windmill/commit/d303cb855a33b970fb69331d1caa86095b1bbe01))
+* grant and remove access from the access view ([#12143](https://github.com/windmill-labs/windmill/issues/12143)) ([9f7d00e](https://github.com/windmill-labs/windmill/commit/9f7d00ef4e1391eb697f37b4bdeae779eaeda30f))
+* let a data table name tables its forks copy without rows ([#12825](https://github.com/windmill-labs/windmill/issues/12825)) ([76bfdf3](https://github.com/windmill-labs/windmill/commit/76bfdf32a98b81cbde7871e936e4200c47d3ffec))
+* require typing the workspace ID to archive or delete a root workspace ([#12821](https://github.com/windmill-labs/windmill/issues/12821)) ([48d2b46](https://github.com/windmill-labs/windmill/commit/48d2b46a6534f524675bdacafed0e095f84ca11b))
+* show run image results to the in-app AI chat's model ([#12789](https://github.com/windmill-labs/windmill/issues/12789)) ([1dedda7](https://github.com/windmill-labs/windmill/commit/1dedda79ca3be13969c8fc6e58ed2a328907a9dd))
+
+
+### Bug Fixes
+
+* accept instance groups as g/ principals in deploy identity checks ([#12823](https://github.com/windmill-labs/windmill/issues/12823)) ([5cf82bc](https://github.com/windmill-labs/windmill/commit/5cf82bcbb8c6a507368be393907898c44bd187fd))
+* forward the browser's host from the dev proxy to the backend ([#12818](https://github.com/windmill-labs/windmill/issues/12818)) ([0dd0a78](https://github.com/windmill-labs/windmill/commit/0dd0a78384e24dc57bfc648762e79420877966c2))
+* load the sandboxed app viewer when a stylesheet is refused ([#12815](https://github.com/windmill-labs/windmill/issues/12815)) ([047e153](https://github.com/windmill-labs/windmill/commit/047e1530c0d9c00e65813ac82deacd1ebfa2a4fb))
+* show only the edition on /api/version to logged-out callers ([#12812](https://github.com/windmill-labs/windmill/issues/12812)) ([61c4ae6](https://github.com/windmill-labs/windmill/commit/61c4ae6d61c50771a4df8c878123a519f606fbd0))
+* stop hidden tabs locking AI sessions, add take over ([#12813](https://github.com/windmill-labs/windmill/issues/12813)) ([3706226](https://github.com/windmill-labs/windmill/commit/37062260a8aeaa267e07c40a65301e3ddd1c8710))
+
 ## [1.895.1](https://github.com/windmill-labs/windmill/compare/v1.895.0...v1.895.1) (2026-12-02)
 
 

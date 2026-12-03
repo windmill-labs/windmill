@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.895.1
+  version: 1.896.0
   title: Windmill API
 
   contact:
@@ -30,6 +30,10 @@ paths:
   /version:
     get:
       summary: get backend version
+      description: |
+        The edition and version (e.g. `EE v1.893.0`) for an authenticated caller. Without
+        credentials it answers 200 with the edition alone (`EE` or `CE`), so it stays usable as a
+        liveness probe.
       operationId: backendVersion
       tags:
         - settings
@@ -1765,6 +1769,11 @@ paths:
                     description: the part of the copy a running fork is in
                   error:
                     type: string
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+                    description: what a completed fork goes without, such as objects its data table copies could not carry
                 required:
                   - status
 
@@ -16077,6 +16086,20 @@ paths:
                     items:
                       type: object
                       additionalProperties: true
+                  images:
+                    type: array
+                    description: images the model reads after the tool results, sent only when the context's reads_images is set
+                    items:
+                      type: object
+                      required:
+                        - data
+                        - mime_type
+                      properties:
+                        data:
+                          type: string
+                          description: standard base64
+                        mime_type:
+                          type: string
 
   /w/{workspace}/ai_session_tools/secret_request/open:
     post:
@@ -16882,7 +16905,7 @@ paths:
       summary: get app by path
       operationId: getAppByPath
       x-mcp-tool: true
-      x-mcp-instructions: "Returns the app's whole `value`, which is what updateApp needs: it takes the whole thing, not a patch. A big enough app is truncated by the tool-result limit; sending that back fails the build rather than deploying something partial, so edit those in the app editor or with the CLI. `raw_app` says whether this is a full-code app (its value holds `files`/`runnables`) or a low-code one (a `grid`), and only a full-code app can be deployed through MCP."
+      x-mcp-instructions: "Returns the app's whole `value` and its `policy`, which is what updateApp needs: it takes the whole thing, not a patch. A big enough app is truncated by the tool-result limit; sending that back fails the build rather than deploying something partial, so edit those in the app editor or with the CLI. `raw_app` says whether this is a full-code app (its value holds `files`/`runnables`) or a low-code one (a `grid`), and only a full-code app can be deployed through MCP."
       x-mcp-tool-include-query-params: []
       tags:
         - app
@@ -17346,7 +17369,7 @@ paths:
       operationId: updateAppRawSource
       x-mcp-tool: true
       x-mcp-tool-name: updateApp
-      x-mcp-instructions: "Use this to change a raw (full-code) app — an app whose `raw_app` field is true. Send the whole `value` (`files`, `runnables`, `data`), not a patch: read the current one with getAppByPath first and edit it. The sources are compiled on a worker by the same build the editor and the CLI run, so a compile error comes back as the error of this call. Compiling runs the app's own dependencies on a worker, so this tool can execute code there. Low-code apps are legacy and have no MCP tool at all — they are edited in their editor."
+      x-mcp-instructions: "Use this to change a raw (full-code) app — an app whose `raw_app` field is true. Send the whole `value` (`files`, `runnables`, `data`), not a patch: read the current one with getAppByPath first and edit it. Send the `policy` getAppByPath returned with it: an app that runs as someone else refuses a value sent without its policy unless you are an admin or in wm_deployers, and a deploy with its policy makes the app run as you. The sources are compiled on a worker by the same build the editor and the CLI run, so a compile error comes back as the error of this call. Compiling runs the app's own dependencies on a worker, so this tool can execute code there. Low-code apps are legacy and have no MCP tool at all — they are edited in their editor."
       x-mcp-tool-include-fields:
         - path
         - value
@@ -26898,6 +26921,102 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PrincipalAccess"
+
+  /w/{workspace}/access/browse_folders:
+    get:
+      summary: list the folders the caller can read, with the principal's direct grant on each
+      operationId: browseAccessFolders
+      tags:
+        - granular_acl
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: principal
+          description: "`u/<username>` or `g/<group>`"
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: folders
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    grant:
+                      description: the principal's entry in the folder's extra_perms; absent when none, false for read, true for write
+                      type: boolean
+                      nullable: true
+                    target_owner:
+                      type: boolean
+                    blocked:
+                      description: why the caller cannot change this grant
+                      type: string
+                  required: [name, target_owner]
+
+  /w/{workspace}/access/browse_items:
+    get:
+      summary: list items the caller can read, with the principal's direct grant on each
+      operationId: browseAccessItems
+      tags:
+        - granular_acl
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: principal
+          description: "`u/<username>` or `g/<group>`"
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: prefix
+          description: only paths starting with this, e.g. `f/billing/`
+          in: query
+          schema:
+            type: string
+        - name: kind
+          in: query
+          schema:
+            type: string
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: offset
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: a page of 100 items
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                        path:
+                          type: string
+                        grant:
+                          type: boolean
+                          nullable: true
+                        blocked:
+                          description: why the caller cannot change this grant
+                          type: string
+                      required: [kind, path]
+                  has_more:
+                    type: boolean
+                required: [items, has_more]
 
   /w/{workspace}/acls/get/{kind}/{path}:
     get:
@@ -39539,6 +39658,12 @@ components:
                 type: array
                 items:
                   type: string
+              grant:
+                description: the principal's own entry on the folder; absent when none, false for read, true for write
+                type: boolean
+              blocked:
+                description: why the caller cannot change the principal's own entry; set only where there is one
+                type: string
             required: [name, write, owner, via]
         items:
           type: array
@@ -39555,6 +39680,9 @@ components:
                 type: array
                 items:
                   $ref: "#/components/schemas/AccessReason"
+              blocked:
+                description: why the caller cannot change the principal's own grant; set only where there is one
+                type: string
             required: [kind, path, write, reasons]
       required: [principal, is_admin, groups, folders, items]
 
@@ -41185,6 +41313,14 @@ components:
               migrations_enabled:
                 type: boolean
                 description: Whether the SQL migrations feature is opted in for this data table
+              schema_only_tables:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Tables a fork's copy with data copies without their rows, as `[schema.]name`
+                  patterns where `*` matches any characters and an unqualified name matches in
+                  every schema.
               forked_from:
                 type: object
                 description: Fork origin info with schema snapshot

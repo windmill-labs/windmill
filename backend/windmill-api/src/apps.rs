@@ -2707,6 +2707,43 @@ fn policy_runs_as_another(policy: &Policy, authed: &ApiAuthed) -> bool {
             .is_some_and(|e| e != authed.email)
 }
 
+/// A value deployed without a policy keeps whoever the app runs as, and the value is not inert
+/// under that identity: the policy pins an inline script by the hash of its own code, while the
+/// modules and lock it runs with, and a source deploy's pins, come from the value. So only
+/// someone who may keep another's identity deploys a value alone; anyone else sends the policy,
+/// which rebinds the app to them. An unreadable policy counts as another's.
+fn refuse_value_without_policy(
+    path: &str,
+    deployed: Option<serde_json::Value>,
+    authed: &ApiAuthed,
+) -> Result<()> {
+    let Some(deployed) = deployed else {
+        return Ok(());
+    };
+    if windmill_common::can_preserve_on_behalf_of(authed) {
+        return Ok(());
+    }
+    let deployed = serde_json::from_value::<Policy>(deployed).ok();
+    if deployed
+        .as_ref()
+        .is_some_and(|p| !policy_runs_as_another(p, authed))
+    {
+        return Ok(());
+    }
+    let runs_as = deployed
+        .as_ref()
+        .and_then(|p| {
+            p.on_behalf_of_email
+                .as_deref()
+                .or(p.on_behalf_of.as_deref())
+        })
+        .unwrap_or("another user");
+    Err(Error::PermissionDenied(format!(
+        "app {path} runs as {runs_as}: only admins and members of wm_deployers can deploy it \
+         without its policy, and a deploy with its policy makes it run as you"
+    )))
+}
+
 async fn require_runnables_readable(
     authed: &ApiAuthed,
     db: &DB,
@@ -3662,6 +3699,19 @@ async fn update_app_raw_source(
     if !ns.allow_kind_change.unwrap_or(false) {
         reject_kind_change(path, true, Some(deployed_raw_app))?;
     }
+    // Also before the compile; the binding check runs again under the row lock.
+    if ns.policy.is_none() && !windmill_common::can_preserve_on_behalf_of(&authed) {
+        let mut tx = user_db.clone().begin(&authed).await?;
+        let deployed = sqlx::query_scalar!(
+            "SELECT policy FROM app WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+            path,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        refuse_value_without_policy(path, deployed, &authed)?;
+    }
 
     let bundled = apps_raw_bundle::bundle_raw_app_sources(
         &db,
@@ -4061,8 +4111,8 @@ async fn update_app_internal<'a>(
     // Resolved on the (non-RLS) pool before the RLS transaction opens, for the reason
     // `create_app` states, with the same known, accepted rename race (see
     // `resolve_on_behalf_of`). Submitting a policy is how a deployer claims the app's execution
-    // identity; a source deploy that sent none claims nothing, so whoever the app already runs as
-    // stays.
+    // identity; a deploy that sent none claims nothing, so whoever the app already runs as
+    // stays, which `refuse_value_without_policy` allows only to who may keep it.
     let mut preserved_on_behalf_of: Option<String> = None;
     if let Some(npolicy) = ns.policy.as_mut() {
         let should_preserve = ns.preserve_on_behalf_of.unwrap_or(false)
@@ -4119,6 +4169,22 @@ async fn update_app_internal<'a>(
             None => None,
         };
         reject_kind_change(path, raw_app, deployed_raw_app)?;
+    }
+
+    // Under the row lock, so a policy naming someone else cannot land between this check and
+    // the version appended below.
+    if ns.value.is_some()
+        && ns.policy.is_none()
+        && !windmill_common::can_preserve_on_behalf_of(&authed)
+    {
+        let deployed = sqlx::query_scalar!(
+            "SELECT policy FROM app WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+            path,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        refuse_value_without_policy(path, deployed, &authed)?;
     }
 
     let npath = if ns.policy.is_some()
