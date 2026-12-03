@@ -110,9 +110,6 @@ workflows:
         - 'actions/setup-python@v7.1.0'
     '.github/workflows/check-write-access.yml':
         - 'actions/create-github-app-token@v2.2.2'
-    '.github/workflows/claude.yml':
-        - 'actions/checkout@v4.4.0'
-        - 'anthropics/claude-code-action@v1.0.271'
     '.github/workflows/cli-tests.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'
