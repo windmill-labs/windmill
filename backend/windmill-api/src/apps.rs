@@ -4061,8 +4061,8 @@ async fn update_app_internal<'a>(
     // Resolved on the (non-RLS) pool before the RLS transaction opens, for the reason
     // `create_app` states, with the same known, accepted rename race (see
     // `resolve_on_behalf_of`). Submitting a policy is how a deployer claims the app's execution
-    // identity; a source deploy that sent none claims nothing, so whoever the app already runs as
-    // stays.
+    // identity. A source deploy that sent none is rebound the same way under the row lock below,
+    // where the policy it carries forward is read.
     let mut preserved_on_behalf_of: Option<String> = None;
     if let Some(npolicy) = ns.policy.as_mut() {
         let should_preserve = ns.preserve_on_behalf_of.unwrap_or(false)
@@ -4262,6 +4262,20 @@ async fn update_app_internal<'a>(
             if let Some(triggerables) = derived_triggerables {
                 npolicy.triggerables = None;
                 npolicy.triggerables_v2 = Some(triggerables);
+                // The deployer's runnables would otherwise run as whoever the carried-forward
+                // policy names, so the identity rebinds as for a submitted policy. Rebinding to
+                // the caller needs no pool lookup, so it can run under this lock.
+                if !caller_sent_policy && policy_runs_as_another(&npolicy, &authed) {
+                    let may_keep = !composes_only
+                        && ns.preserve_on_behalf_of.unwrap_or(false)
+                        && windmill_common::can_preserve_on_behalf_of(&authed);
+                    if may_keep {
+                        preserved_on_behalf_of = audited_on_behalf_of(&npolicy, &authed);
+                    } else {
+                        npolicy.on_behalf_of = Some(username_to_permissioned_as(&authed.username));
+                        npolicy.on_behalf_of_email = Some(authed.email.clone());
+                    }
+                }
             }
             if let Some(mode) = ns.execution_mode {
                 // A policy write from someone who cannot keep the run-as user rebinds it
@@ -7737,5 +7751,116 @@ mod raw_app_file_key_tests {
             validate_raw_app_path_keys(&v).is_err(),
             "the last of duplicate `files` fields must be validated"
         );
+    }
+}
+
+#[cfg(test)]
+mod raw_source_deploy_identity_tests {
+    use super::{update_app_internal, EditApp};
+    use crate::db::ApiAuthed;
+    use std::collections::HashMap;
+    use windmill_common::db::UserDB;
+    use windmill_common::DB;
+
+    fn writer() -> ApiAuthed {
+        ApiAuthed {
+            email: "writer@windmill.dev".to_string(),
+            username: "writer".to_string(),
+            is_admin: false,
+            is_operator: false,
+            groups: vec!["all".to_string()],
+            folders: vec![],
+            scopes: None,
+            username_override: None,
+            username_override_is_token_label: false,
+            is_session_token: false,
+            token_prefix: None,
+            read_only: false,
+            job_id: None,
+            credential_expiry: None,
+            mcp_client: None,
+            capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+            allowed_ips: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
+        }
+    }
+
+    /// A source deploy that sends no policy must not let a writer who may not keep the run-as
+    /// identity ship runnables that then run as the app's publisher.
+    #[sqlx::test(migrations = "../migrations")]
+    async fn source_deploy_without_policy_rebinds_run_as(db: DB) -> anyhow::Result<()> {
+        sqlx::raw_sql(
+            "INSERT INTO workspace (id, name, owner) VALUES ('w', 'w', 'publisher');
+             INSERT INTO workspace_settings (workspace_id) VALUES ('w');
+             INSERT INTO group_ (workspace_id, name, summary, extra_perms)
+                 VALUES ('w', 'all', '', '{}'), ('w', 'wm_deployers', '', '{}');
+             INSERT INTO usr (workspace_id, email, username, is_admin, role) VALUES
+                 ('w', 'publisher@windmill.dev', 'publisher', false, 'User'),
+                 ('w', 'writer@windmill.dev', 'writer', false, 'User');
+             INSERT INTO app (id, workspace_id, path, summary, policy, versions, extra_perms)
+                 VALUES (1, 'w', 'u/publisher/app', '',
+                     '{\"execution_mode\": \"publisher\", \"triggerables_v2\": {},
+                       \"on_behalf_of\": \"u/publisher\",
+                       \"on_behalf_of_email\": \"publisher@windmill.dev\"}',
+                     '{1}', '{\"u/writer\": true}');
+             INSERT INTO app_version (id, app_id, value, created_by, raw_app)
+                 VALUES (1, 1, '{\"files\": {}, \"runnables\": {}}', 'publisher', true);",
+        )
+        .execute(&db)
+        .await?;
+
+        for preserve in [None, Some(true)] {
+            let ns = EditApp {
+                path: None,
+                summary: None,
+                value: Some(sqlx::types::Json(
+                    serde_json::value::RawValue::from_string(
+                        r#"{"files": {}, "runnables": {}}"#.to_string(),
+                    )
+                    .unwrap(),
+                )),
+                policy: None,
+                execution_mode: None,
+                deployment_message: None,
+                custom_path: None,
+                preserve_on_behalf_of: preserve,
+                labels: None,
+                skip_draft_deletion: None,
+                allow_kind_change: None,
+            };
+            let (tx, _, _) = update_app_internal(
+                writer(),
+                db.clone(),
+                UserDB::new(db.clone()),
+                "w",
+                "u/publisher/app",
+                true,
+                ns,
+                Some(HashMap::new()),
+            )
+            .await?;
+            tx.commit().await?;
+
+            let policy: serde_json::Value = sqlx::query_scalar(
+                "SELECT policy FROM app WHERE workspace_id = 'w' AND path = 'u/publisher/app'",
+            )
+            .fetch_one(&db)
+            .await?;
+            assert_eq!(policy["on_behalf_of"], "u/writer", "preserve={preserve:?}");
+            assert_eq!(
+                policy["on_behalf_of_email"], "writer@windmill.dev",
+                "preserve={preserve:?}"
+            );
+
+            sqlx::query(
+                "UPDATE app SET policy = policy || '{\"on_behalf_of\": \"u/publisher\",
+                     \"on_behalf_of_email\": \"publisher@windmill.dev\"}'::jsonb
+                 WHERE workspace_id = 'w' AND path = 'u/publisher/app'",
+            )
+            .execute(&db)
+            .await?;
+        }
+        Ok(())
     }
 }
