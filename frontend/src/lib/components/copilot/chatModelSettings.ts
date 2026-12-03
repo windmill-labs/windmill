@@ -29,7 +29,8 @@ export type ChoiceSection = {
 	/** Section heading, e.g. 'Provider' or 'Model'. Unique within the menu. */
 	label: string
 	options: ModelChoice[]
-	/** Fetched lists render one consistent loading line instead of the options. */
+	/** While a fetched list loads, placeholder rows sized like the last list it showed take the
+	 *  options' place; the custom entry stays usable. */
 	loading?: boolean
 	/** Shown when the list is empty and settled. */
 	emptyMessage?: string
