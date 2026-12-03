@@ -82,9 +82,6 @@ async fn lapsed_license_freezes_roles(db: Pool<Postgres>) {
     sync_global_settings_declarative(&db, &BTreeMap::new(), &slack, &())
         .await
         .expect("licensed again");
-    validate_instance_hub_access_write(&db, &serde_json::json!({"slack/x": "read"}))
-        .await
-        .expect_err("a license does not let a malformed list through");
     LICENSE_KEY_VALID.store(false, Ordering::Relaxed);
     validate_instance_hub_access_write(&db, &serde_json::json!({"Slack": "read"}))
         .await

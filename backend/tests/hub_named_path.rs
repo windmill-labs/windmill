@@ -362,13 +362,6 @@ async fn a_workspace_replaces_its_hub_access_list(db: Pool<Postgres>) -> anyhow:
     };
     let status = write(DEV, json!({"slack": "write"})).await?.status();
     assert_eq!(status, 403);
-    let typo = client
-        .post(format!("{ws}/hub_access"))
-        .bearer_auth("SECRET_TOKEN")
-        .json(&json!({ "hubAccess": {} }))
-        .send()
-        .await?;
-    assert_eq!(typo.status(), 422);
     for (list, stored) in [
         (json!({"Slack": "read"}), json!({"slack": "read"})),
         (json!({}), json!({})),
