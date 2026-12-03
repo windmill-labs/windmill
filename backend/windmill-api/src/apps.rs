@@ -89,7 +89,6 @@ use windmill_common::{
 };
 #[cfg(feature = "parquet")]
 use windmill_object_store::object_store_reexports::{Attribute, Attributes};
-use windmill_store::resources::get_resource_value_interpolated_internal;
 
 use windmill_api_auth::{
     create_token_internal, ensure_scopes_within_caller, forbid_elevated_job_token, NewToken,
@@ -7027,36 +7026,18 @@ async fn build_args(
                 key.and_then(|x| x.clone().strip_prefix("$res:").map(|x| x.to_string()))
             {
                 if let Some(authed) = authed {
-                    let viewer = policy_granted_viewer(authed);
-                    let db_with_opt_authed =
-                        DbWithOptAuthed::from_authed(&viewer, db.clone(), Some(user_db.clone()));
-                    let res = get_resource_value_interpolated_internal(
-                        &db_with_opt_authed,
+                    let job_id = *job_id.get_or_insert_with(|| ulid::Ulid::new().into());
+                    let value = windmill_api_jobs::execution::resource_for_job(
+                        db,
+                        user_db,
+                        &policy_granted_viewer(authed),
                         w_id,
                         &path,
                         None,
-                        None,
-                        false,
+                        job_id,
                     )
                     .await?;
-                    if res.is_none() {
-                        return Err(Error::BadRequest(format!(
-                            "Resource {} not found or not allowed for viewer",
-                            path
-                        )));
-                    }
-                    let job_id = if let Some(job_id) = job_id {
-                        job_id
-                    } else {
-                        job_id = Some(ulid::Ulid::new().into());
-                        job_id.unwrap()
-                    };
-                    let mc = build_crypt_with_key_suffix(&db, &w_id, &job_id.to_string()).await?;
-                    let encrypted = encrypt(&mc, to_raw_value(&res.unwrap()).get());
-                    safe_args.insert(
-                        k.to_string(),
-                        to_raw_value(&format!("$encrypted:{encrypted}")),
-                    );
+                    safe_args.insert(k.to_string(), value);
                 } else {
                     return Err(Error::BadRequest(
                         "User resources are not allowed without being logged in".to_string(),

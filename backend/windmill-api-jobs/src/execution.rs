@@ -298,24 +298,16 @@ pub async fn caller_run_args(
         let types = resource_inputs(db, w_id, schema.as_ref().unwrap()).await?;
         for (k, path) in picked {
             if let Some(rt) = types.get(&k) {
-                let value = caller_resource(db, user_db, authed, w_id, &path, rt).await?;
+                let job_id = *run_query.job_id.get_or_insert_with(|| ulid::Ulid::new().into());
+                let value =
+                    resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id).await?;
                 args.remove(&k);
                 resolved.push((k, value));
             }
         }
     }
     let mut args = PushArgsOwned { args, extra }.omit_untrusted_interpolation();
-    if !resolved.is_empty() {
-        let job_id = *run_query
-            .job_id
-            .get_or_insert_with(|| ulid::Ulid::new().into());
-        let mc = build_crypt_with_key_suffix(db, w_id, &job_id.to_string()).await?;
-        for (k, value) in resolved {
-            let encrypted = encrypt(&mc, to_raw_value(&value).get());
-            args.args
-                .insert(k, to_raw_value(&format!("$encrypted:{encrypted}")));
-        }
-    }
+    args.args.extend(resolved);
     Ok(args)
 }
 
@@ -355,31 +347,36 @@ async fn resource_inputs(
         .collect())
 }
 
-/// The value of resource `path`, of type `resource_type`, as the caller reads it.
-async fn caller_resource(
+/// Resource `path` as `authed` reads it, as an `$encrypted:` arg only the job whose root is
+/// `job_id` can decrypt, so the stored args never hold its value. With `resource_type`, the
+/// resource must be of that type.
+pub async fn resource_for_job(
     db: &DB,
     user_db: &UserDB,
     authed: &ApiAuthed,
     w_id: &str,
     path: &str,
-    resource_type: &str,
-) -> error::Result<serde_json::Value> {
-    let mut tx = user_db.clone().begin(authed).await?;
-    let actual = sqlx::query_scalar!(
-        "SELECT resource_type FROM resource WHERE path = $1 AND workspace_id = $2",
-        path,
-        w_id
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    if actual.as_deref() != Some(resource_type) {
-        return Err(Error::BadRequest(format!(
-            "Resource {path} is not a {resource_type} resource you can read"
-        )));
+    resource_type: Option<&str>,
+    job_id: Uuid,
+) -> error::Result<Box<RawValue>> {
+    if let Some(resource_type) = resource_type {
+        let mut tx = user_db.clone().begin(authed).await?;
+        let actual = sqlx::query_scalar!(
+            "SELECT resource_type FROM resource WHERE path = $1 AND workspace_id = $2",
+            path,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if actual.as_deref() != Some(resource_type) {
+            return Err(Error::BadRequest(format!(
+                "Resource {path} is not a {resource_type} resource you can read"
+            )));
+        }
     }
     let db_with_authed = DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
-    windmill_store::resources::get_resource_value_interpolated_internal(
+    let value = windmill_store::resources::get_resource_value_interpolated_internal(
         &db_with_authed,
         w_id,
         path,
@@ -388,7 +385,10 @@ async fn caller_resource(
         false,
     )
     .await?
-    .ok_or_else(|| Error::BadRequest(format!("Resource {path} has no value")))
+    .ok_or_else(|| Error::BadRequest(format!("Resource {path} not found or not allowed")))?;
+    let mc = build_crypt_with_key_suffix(db, w_id, &job_id.to_string()).await?;
+    let encrypted = encrypt(&mc, to_raw_value(&value).get());
+    Ok(to_raw_value(&format!("$encrypted:{encrypted}")))
 }
 
 fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
