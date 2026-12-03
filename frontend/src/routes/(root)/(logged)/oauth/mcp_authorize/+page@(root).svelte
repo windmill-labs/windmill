@@ -193,10 +193,11 @@
 	// below it; nothing is left to lower under read only.
 	const ceiling = $derived(connectionLevel(served, requestedAccess).level)
 	// A tools workspace connected alone gives what its role offers; there is nothing to lower.
-	// A selection the client asked for still needs picking.
+	// A selection, asked for or made here, can always be changed.
 	const editable = $derived(
 		served.length === 0 ||
 			requestedAccess === 'selected' ||
+			access === 'selected' ||
 			(ceiling !== 'read' && !(bound && isTools(bound)))
 	)
 	// One tool list per connection: the level shown, a workspace's role refusing per call what it
