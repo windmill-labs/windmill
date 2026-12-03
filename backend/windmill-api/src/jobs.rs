@@ -8421,6 +8421,19 @@ pub async fn restart_flow(
         .await?
         .with_context(|| "Unable to find completed job with the given job UUID")?;
     drop(tx);
+    // An `$encrypted:` arg is a resource its caller handed to that one run: its key is the run's
+    // id, and reusing it in a run someone else starts would lend them the caller's resource.
+    if completed_job
+        .args
+        .as_ref()
+        .is_some_and(|a| a.0.values().any(|v| v.get().starts_with("\"$encrypted:")))
+    {
+        return Err(Error::BadRequest(
+            "This run received resources picked for it, which a restart cannot reuse. Run it \
+             again with the inputs instead."
+                .to_string(),
+        ));
+    }
 
     let flow_path = completed_job
         .script_path
