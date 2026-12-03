@@ -332,7 +332,7 @@
 						instanceLimit={role && data && Object.hasOwn(data.instance_mcp, name)
 							? data.instance_mcp[name]
 							: undefined}
-						canRun={runUnknown(name) ? undefined : caps.run}
+						caps={runUnknown(name) ? undefined : caps}
 						{workspace}
 						frozen={!data?.custom_roles_enabled}
 						onchange={(mcp) => setMcp(name, mcp)}

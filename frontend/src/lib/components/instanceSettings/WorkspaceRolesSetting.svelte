@@ -104,7 +104,10 @@
 	const flipDurationMs = 200
 
 	function addRole() {
-		rows = [...rows, { id: nextId++, name: '', label: '', capabilities: {}, mcp: undefined, open: true }]
+		rows = [
+			...rows,
+			{ id: nextId++, name: '', label: '', capabilities: {}, mcp: undefined, open: true }
+		]
 	}
 
 	function summary(caps: RoleCapabilities): string {
@@ -246,7 +249,7 @@
 						/>
 						<RoleMcpAccessEditor
 							setting={row.mcp}
-							canRun={caps.run}
+							{caps}
 							frozen={unlicensed}
 							disabled={loading}
 							onchange={(mcp) => (row.mcp = mcp)}
