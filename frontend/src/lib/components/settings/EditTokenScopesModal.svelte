@@ -264,17 +264,21 @@
 							workspaceId={mcpWorkspaceId}
 							initialScopes={(initialScopes ?? []).filter((s) => !isWorkspaceList(s))}
 							bind:scopes={mcpScopes}
-						/>
+						>
+							{#snippet belowAccess()}
+								{#if mcpNarrowed}
+									<div class="mt-2">
+										<McpWorkspaceAccessList
+											workspaces={mcpWorkspaceAccess.current ?? []}
+											covered={warnsFor}
+											all={false}
+											access={mcpAccess}
+										/>
+									</div>
+								{/if}
+							{/snippet}
+						</McpAccessPicker>
 					</div>
-					{#if mcpNarrowed}
-						<McpWorkspaceAccessList
-							workspaces={mcpWorkspaceAccess.current ?? []}
-							covered={warnsFor}
-							all={false}
-							access={mcpAccess}
-							title="What it gets"
-						/>
-					{/if}
 				{:else}
 					<ScopesPicker workspaceId={mcpWorkspaceId} {initialScopes} bind:value={pickedScopes} />
 				{/if}

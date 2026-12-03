@@ -97,5 +97,11 @@ describe('narrows', () => {
 		expect(narrows(ws('a', 'runnables'), 'full')).toBe(true)
 		expect(narrows(ws('a', 'read_only'), 'selected')).toBe(true)
 		expect(narrows(ws('a', 'off'), 'read')).toBe(true)
+		const partial = { ...ws('a', 'build_and_run'), withheld: ['scripts', 'deploy'] }
+		expect(narrows(partial, 'full')).toBe(true)
+		expect(restriction(partial, 'full')).toBe(
+			"Your role can't build scripts. The deploy rules don't let you deploy, so the client saves drafts only."
+		)
+		expect(narrows(partial, 'read_run')).toBe(false)
 	})
 })

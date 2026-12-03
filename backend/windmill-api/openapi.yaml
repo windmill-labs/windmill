@@ -42272,6 +42272,11 @@ components:
           description: With `run_and_edit`, the kinds the caller's role edits.
           items:
             type: string
+        withheld:
+          type: array
+          description: With `build_and_run`, what is held back all the same - `scripts`, `flows` or `apps` the role does not author, and `deploy` where the deploy rules block the caller.
+          items:
+            type: string
       required: [id, name, access, limited]
 
     McpRoleSetting:

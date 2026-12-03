@@ -9,7 +9,7 @@ use windmill_common::{
     db::UserDB,
     error::{Error, JsonResult},
     roles::{self, McpRoleAccess, McpRoleSetting, RoleCapabilities},
-    workspaces::ProtectionRules,
+    workspaces::{check_deploy_rules, ProtectionRules, RuleCheckResult},
     DB,
 };
 use windmill_mcp::server::{
@@ -74,6 +74,9 @@ struct MemberAccess {
     can_run: bool,
     /// With `RunAndEdit`, what the role edits.
     edits: Vec<&'static str>,
+    /// With `BuildAndRun`, what is held back all the same: the kinds the role does not author,
+    /// and `deploy` where the deploy rules block the member.
+    withheld: Vec<&'static str>,
 }
 
 /// What a connection with `access` gets in each workspace, for `list_workspaces`. Community, where
@@ -147,6 +150,14 @@ async fn accesses(
     )
     .fetch_all(db)
     .await?;
+    let deployers_only: Vec<String> = sqlx::query_scalar!(
+        "SELECT DISTINCT workspace_id FROM workspace_protection_rule
+         WHERE workspace_id = ANY($1) AND rules & $2 <> 0",
+        &ids,
+        ProtectionRules::RESTRICT_DEPLOY_TO_DEPLOYERS.bits()
+    )
+    .fetch_all(db)
+    .await?;
     let instance = roles::instance_roles(db).await?;
 
     let mut out = HashMap::with_capacity(ids.len());
@@ -155,6 +166,7 @@ async fn accesses(
         let mut builds = true;
         let mut limit = None;
         let mut edits = vec![];
+        let mut withheld = vec![];
         let member = members.iter().find(|m| m.workspace_id == id);
         if let Some(m) = member {
             // Roles that cannot be read refuse every call there, as `caller_mcp_limit` does.
@@ -178,6 +190,15 @@ async fn accesses(
                     session = SessionAccess::ReadOnly;
                 }
                 builds = caps.is_author();
+                if !caps.code {
+                    withheld.push("scripts");
+                }
+                if caps.flows == roles::AuthorLevel::None {
+                    withheld.push("flows");
+                }
+                if caps.apps == roles::AuthorLevel::None {
+                    withheld.push("apps");
+                }
                 // Folder rights, not the role, gate these two.
                 edits.extend(["resources", "variables"]);
                 if caps.manage_schedules {
@@ -205,8 +226,28 @@ async fn accesses(
             (_, SessionAccess::Full) if !builds => WorkspaceMcpAccess::RunAndEdit,
             (_, SessionAccess::Full) => WorkspaceMcpAccess::BuildAndRun,
         };
+        // Checked per member, only where a rule keeps deploying to deployers.
+        if let Some(m) = member
+            .filter(|_| access == WorkspaceMcpAccess::BuildAndRun && deployers_only.contains(&id))
+        {
+            let groups =
+                windmill_common::auth::get_groups_for_user(&id, &m.username, email, db).await?;
+            if matches!(
+                check_deploy_rules(&id, &m.username, &groups, m.is_admin || super_admin, db)
+                    .await?,
+                RuleCheckResult::Blocked(_)
+            ) {
+                withheld.push("deploy");
+            }
+        }
+        if access != WorkspaceMcpAccess::BuildAndRun {
+            withheld.clear();
+        }
         let username = member.map(|m| m.username.clone());
-        out.insert(id, MemberAccess { access, limit, username, can_run, edits });
+        out.insert(
+            id,
+            MemberAccess { access, limit, username, can_run, edits, withheld },
+        );
     }
     Ok(out)
 }
@@ -224,6 +265,10 @@ pub struct WorkspaceAccessEntry {
     /// With `run_and_edit`, the kinds the caller's role edits.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     edits: Vec<&'static str>,
+    /// With `build_and_run`, what is held back all the same: `scripts`, `flows`, `apps` the role
+    /// does not author, and `deploy` where the deploy rules block the caller.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    withheld: Vec<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -313,6 +358,7 @@ pub async fn list_workspace_access(
             } else {
                 vec![]
             },
+            withheld: member.withheld.clone(),
             id: w.id,
             name: w.name,
         });
@@ -329,6 +375,8 @@ pub struct RunnableToolsQuery {
 /// workspace would list where the caller's role offers them as tools, with their arguments.
 pub async fn list_runnable_tools(
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Extension(auth_cache): Extension<std::sync::Arc<crate::auth::AuthCache>>,
     authed: ApiAuthed,
     Query(query): Query<RunnableToolsQuery>,
 ) -> JsonResult<Vec<super::core::ToolsetEntry>> {
@@ -339,6 +387,12 @@ pub async fn list_runnable_tools(
     {
         return Err(Error::NotAuthorized(
             "A scope-restricted token cannot list its owner's tools".to_string(),
+        ));
+    }
+    // The listing runs with the owner's admin rights, which this token does not carry.
+    if authed.admin_withheld {
+        return Err(Error::NotAuthorized(
+            "A token without its owner's admin rights cannot list its owner's tools".to_string(),
         ));
     }
     let w_id = query.workspace_id;
@@ -353,9 +407,13 @@ pub async fn list_runnable_tools(
     .remove(&w_id)
     .and_then(|m| m.username)
     .ok_or_else(|| Error::NotFound(format!("You are not a member of '{w_id}'")))?;
-    let runner = super::core::PREVIEW_RUNNER
-        .get()
-        .ok_or_else(|| Error::BadRequest("This server does not serve MCP".to_string()))?;
+    // Listing reads the database only, so no internal URL is needed.
+    let runner = windmill_mcp::server::Runner::new(super::core::WindmillBackend::new(
+        db.clone(),
+        user_db,
+        String::new(),
+        auth_cache,
+    ));
     let there: ApiAuthed = windmill_common::auth::fetch_authed_from_permissioned_as(
         &format!("u/{username}"),
         &authed.email,

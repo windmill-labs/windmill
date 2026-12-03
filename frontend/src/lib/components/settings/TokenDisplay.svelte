@@ -8,11 +8,14 @@
 	interface Props {
 		token: string
 		mcpUrl?: string
+		/** The same token on one workspace's own URL. */
+		workspaceMcpUrl?: string
+		workspace?: string
 		title?: string
 		onClose?: () => void
 	}
 
-	let { token, mcpUrl, title, onClose }: Props = $props()
+	let { token, mcpUrl, workspaceMcpUrl, workspace, title, onClose }: Props = $props()
 
 	const displayTitle = $derived(
 		title || (mcpUrl ? 'MCP URL generated successfully' : 'Token created successfully')
@@ -62,6 +65,10 @@
 			<div class="flex flex-col gap-y-1">
 				<!-- Token display with proper surface and border styling -->
 				<CopyableCodeBlock code={tokenOrUrl} language={shell} wrap />
+				{#if workspaceMcpUrl}
+					<p class="mt-1 text-xs font-semibold text-emphasis">Or only {workspace}</p>
+					<CopyableCodeBlock code={workspaceMcpUrl} language={shell} wrap />
+				{/if}
 
 				<!-- Warning alert using existing Alert component -->
 				<div class="mt-1">

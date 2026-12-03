@@ -53,15 +53,27 @@ export function accessLabel(workspace: McpWorkspaceAccess, picked: McpAccess): s
 	return LABELS[access]
 }
 
-/** How a role that writes no scripts, flows or apps holds back build and run, which keeps the
- *  label of the level picked. */
+const joined = (items: string[], last: string) =>
+	items.length > 1 ? `${items.slice(0, -1).join(', ')} ${last} ${items.at(-1)}` : (items[0] ?? '')
+
+/** What build and run holds back in a workspace all the same, which keeps the label of the level
+ *  picked: a role writing no scripts, flows or apps, or only some kinds, and deploy rules. */
 export function restriction(workspace: McpWorkspaceAccess, picked: McpAccess): string | undefined {
-	if (workspace.access !== 'run_and_edit' || picked !== 'full') return undefined
-	const edits = workspace.edits ?? []
-	const last = edits.at(-1)
-	const listed = edits.length > 1 ? `${edits.slice(0, -1).join(', ')} and ${last}` : last
-	const set = workspace.limited ? ' Set by your role.' : ''
-	return `Your role writes no scripts, flows or apps. The client runs them${listed ? ` and edits ${listed}` : ''}.${set}`
+	if (picked !== 'full') return undefined
+	if (workspace.access === 'run_and_edit') {
+		const edits = joined(workspace.edits ?? [], 'and')
+		return `Your role writes no scripts, flows or apps. The client runs them${edits ? ` and edits ${edits}` : ''}.`
+	}
+	if (workspace.access !== 'build_and_run') return undefined
+	const withheld = workspace.withheld ?? []
+	const kinds = withheld.filter((w) => w !== 'deploy')
+	const parts = [
+		kinds.length > 0 ? `Your role can't build ${joined(kinds, 'or')}.` : '',
+		withheld.includes('deploy')
+			? "The deploy rules don't let you deploy, so the client saves drafts only."
+			: ''
+	].filter(Boolean)
+	return parts.length > 0 ? parts.join(' ') : undefined
 }
 
 /** The covered workspaces a connection serves. One set to scripts and flows as tools is served

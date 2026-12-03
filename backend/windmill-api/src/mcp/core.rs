@@ -906,11 +906,6 @@ pub async fn add_www_authenticate_header_gateway(
     }
 }
 
-/// The tools server's runner, for the consent page to list what a connection would get. Set
-/// once the MCP server is set up; unset in a process that serves no MCP.
-pub(crate) static PREVIEW_RUNNER: std::sync::OnceLock<Runner<WindmillBackend>> =
-    std::sync::OnceLock::new();
-
 impl From<windmill_mcp::server::Tool> for ToolsetEntry {
     fn from(tool: windmill_mcp::server::Tool) -> Self {
         ToolsetEntry {
@@ -934,7 +929,6 @@ pub async fn setup_mcp_server(
     let backend = WindmillBackend::new(db.clone(), user_db, base_internal_url, auth_cache);
     let session_runner = SessionRunner::new(backend.clone());
     let runner = Runner::new(backend);
-    let _ = PREVIEW_RUNNER.set(runner.clone());
 
     let service_config = StreamableHttpServerConfig::default()
         .with_sse_keep_alive(Some(Duration::from_secs(15)))

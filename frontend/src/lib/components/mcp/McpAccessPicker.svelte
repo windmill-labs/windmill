@@ -43,7 +43,9 @@
 		initialScopes?: string[]
 		/** Names the level that narrows nothing. */
 		fullLabel?: string
-		/** Rendered between the access choice and the tool list. */
+		/** Rendered right under the access choice, as part of it. */
+		belowAccess?: Snippet
+		/** Rendered after the access choice. */
 		afterAccess?: Snippet
 		/** Offers the chosen level's tools in a dialog. */
 		showTools?: boolean
@@ -55,6 +57,7 @@
 		access = $bindable(),
 		initialScopes = [],
 		fullLabel = 'Build and run',
+		belowAccess,
 		afterAccess,
 		showTools = false
 	}: Props = $props()
@@ -90,18 +93,19 @@
 
 <div class="flex flex-col gap-4">
 	<div>
-		<span class="block mb-1 text-emphasis text-xs font-semibold">Access</span>
+		<div class="mb-1 flex items-center gap-1.5">
+			<span class="text-emphasis text-xs font-semibold">Access</span>
+			{#if showTools && toolsetAccess}
+				<Button variant="default" unifiedSize="xs" onClick={() => (toolsOpen = true)}>
+					Show tools
+				</Button>
+			{/if}
+		</div>
 		<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
 		{#if access}
-			<div class="mt-1 flex items-start justify-between gap-2">
-				<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
-				{#if showTools && toolsetAccess}
-					<Button variant="subtle" unifiedSize="xs" onClick={() => (toolsOpen = true)}>
-						Show tools
-					</Button>
-				{/if}
-			</div>
+			<p class="mt-1 text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
 		{/if}
+		{@render belowAccess?.()}
 	</div>
 	{@render afterAccess?.()}
 	{#if access === 'selected'}

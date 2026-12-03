@@ -30,7 +30,6 @@
 		servedOn,
 		workspaceMcpUrl
 	} from '$lib/components/mcp/workspaceAccess'
-	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import {
 		McpOauthService,
 		UserService,
@@ -511,7 +510,7 @@
 						</p>
 					{:else if toolsAlone}
 						<div class="flex items-center gap-1">
-							<p class="text-xs text-primary">{covered[0].name} only</p>
+							<p class="text-xs text-primary">{covered[0].name}</p>
 							<Button
 								variant="subtle"
 								unifiedSize="xs"
@@ -593,11 +592,7 @@
 			{/snippet}
 			{#snippet toolsToggle()}
 				{#if connectionTools || runnablesHere}
-					<Button
-						variant="subtle"
-						unifiedSize="xs"
-						onClick={() => (toolsOpen = true)}
-					>
+					<Button variant="default" unifiedSize="xs" onClick={() => (toolsOpen = true)}>
 						Show tools
 					</Button>
 				{/if}
@@ -615,10 +610,10 @@
 					{#if same}
 						{@const restricted = restriction(first, access)}
 						<div class="flex flex-wrap items-center gap-x-1.5">
-							<span class="text-xs text-primary">{accessLabel(first, access)}</span>
 							{#if restricted}
 								<Badge color="gray" small>Restricted</Badge>
 							{/if}
+							<span class="text-xs text-primary">{accessLabel(first, access)}</span>
 							<Tooltip small>{restricted ?? accessHint(first, access)}</Tooltip>
 							{@render pen()}
 						</div>
@@ -660,30 +655,31 @@
 					</Button>
 					{#if leftOutOpen}
 						<p class="text-xs text-primary">
-							Scripts and flows as tools need a connection of their own.
+							Scripts and flows as tools need a connection of their own: add {one
+								? 'its'
+								: 'each'} workspace URL to your AI client, or connect it alone here.
 						</p>
-						{#each leftOut as w (w.id)}
-							<div class="flex flex-col gap-3">
-								<div class="flex flex-col gap-1">
-									<p class="text-xs font-semibold text-emphasis">
-										Add {one ? 'its' : `${w.name}'s`} URL to your AI client
-									</p>
-									<ClipboardPanel content={workspaceMcpUrl(w.id)} size="sm" />
+						<div class="flex flex-col gap-1">
+							{#each leftOut as w (w.id)}
+								<div class="flex items-center justify-between gap-2">
+									<span class="text-xs text-emphasis truncate">{w.name}</span>
+									<div class="flex shrink-0 gap-1">
+										<Button
+											variant="default"
+											unifiedSize="xs"
+											startIcon={{ icon: Copy }}
+											title={workspaceMcpUrl(w.id)}
+											onClick={() => copyToClipboard(workspaceMcpUrl(w.id), true)}
+										>
+											Copy workspace URL
+										</Button>
+										<Button variant="default" unifiedSize="xs" onClick={() => connectOnly(w.id)}>
+											Connect only
+										</Button>
+									</div>
 								</div>
-								<div class="flex flex-col gap-1">
-									<p class="text-xs font-semibold text-emphasis">Or connect only {w.name} here</p>
-									<p class="text-2xs text-secondary">In place of the other workspaces.</p>
-									<Button
-										variant="default"
-										unifiedSize="sm"
-										btnClasses="w-fit"
-										onClick={() => connectOnly(w.id)}
-									>
-										Connect {w.name} only
-									</Button>
-								</div>
-							</div>
-						{/each}
+							{/each}
+						</div>
 					{/if}
 				</div>
 			{/if}

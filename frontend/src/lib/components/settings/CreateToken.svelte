@@ -73,6 +73,7 @@
 	let newTokenTestOpen = $state(false)
 	let newMcpToken = $state<string | undefined>(undefined)
 	let newMcpTokenUrl = $state('')
+	let newMcpWorkspaceTokenUrl = $state('')
 	// What an MCP token may do, as the access picker sets it.
 	let mcpAccess = $state<McpAccess>('full')
 	let mcpScopes = $state<string[]>(['mcp:all'])
@@ -291,6 +292,9 @@
 				newToken = undefined
 				newMcpToken = `${createdToken}`
 				newMcpTokenUrl = `${mcpUrl}?token=${createdToken}`
+				newMcpWorkspaceTokenUrl = workspaceUrlOffered
+					? `${workspaceMcpUrl(mcpBoundWorkspace!)}?token=${createdToken}`
+					: ''
 			} else {
 				newMcpToken = undefined
 				newToken = `${createdToken}`
@@ -393,6 +397,8 @@
 			(w) => (mcpAllWorkspaces || mcpWorkspaces.includes(w.id)) && narrows(w, mcpAccess)
 		)
 	)
+	// The home page's tab also offers the workspace's own URL where `/api/mcp` is the main one.
+	const workspaceUrlOffered = $derived(lockWorkspace && !mcpAsTools && !!mcpBoundWorkspace)
 	const mcpUrl = $derived(
 		mcpAsTools && mcpBoundWorkspace
 			? workspaceMcpUrl(mcpBoundWorkspace)
@@ -432,6 +438,18 @@
 			bind:access={() => mcpAccess, setMcpAccess}
 			showTools
 		>
+			{#snippet belowAccess()}
+				{#if mcpNarrowed}
+					<div class="mt-2">
+						<McpWorkspaceAccessList
+							workspaces={mcpWorkspaceAccess.current ?? []}
+							covered={mcpWorkspaces}
+							all={mcpAllWorkspaces}
+							access={mcpAccess}
+						/>
+					</div>
+				{/if}
+			{/snippet}
 			{#snippet afterAccess()}
 				{#if canCarryAdmin}
 					{@render adminToggle(mcpSuperAdmin)}
@@ -453,15 +471,6 @@
 				{/if}
 			{/snippet}
 		</McpAccessPicker>
-		{#if mcpNarrowed}
-			<McpWorkspaceAccessList
-				workspaces={mcpWorkspaceAccess.current ?? []}
-				covered={mcpWorkspaces}
-				all={mcpAllWorkspaces}
-				access={mcpAccess}
-				title="What it gets"
-			/>
-		{/if}
 		{#if !mcpOnly}
 			<div>
 				<span class="block mb-1 text-emphasis text-xs font-semibold"
@@ -639,7 +648,7 @@
 						{/if}
 					</p>
 				</div>
-				{#if lockWorkspace && !mcpAsTools && mcpBoundWorkspace}
+				{#if workspaceUrlOffered && mcpBoundWorkspace}
 					<div class="flex flex-col gap-1">
 						<span class="text-xs font-semibold text-emphasis">Or only {mcpBoundWorkspace}</span>
 						<ClipboardPanel content={workspaceMcpUrl(mcpBoundWorkspace)} size="sm" />
@@ -852,6 +861,11 @@
 	{/if}
 
 	{#if newMcpToken && displayCreateToken}
-		<TokenDisplay token={newMcpToken} mcpUrl={newMcpTokenUrl} />
+		<TokenDisplay
+			token={newMcpToken}
+			mcpUrl={newMcpTokenUrl}
+			workspaceMcpUrl={newMcpWorkspaceTokenUrl || undefined}
+			workspace={mcpBoundWorkspace}
+		/>
 	{/if}
 </div>
