@@ -93,8 +93,10 @@
 	const gets = $derived.by(() => {
 		if (effective === 'off') return 'Nothing: members of this role cannot connect an AI client.'
 		if (canRun === false) {
-			return effective === 'runnables'
-				? 'No tools: this role cannot run scripts and flows.'
+			if (effective === 'runnables') return 'No tools: this role cannot run scripts and flows.'
+			// Workspace admins holding the role run all the same, unless read only holds them.
+			return effective === 'read_only'
+				? 'Explore and read. Nothing is run.'
 				: 'Explore and read. Nothing is run, except by workspace admins holding this role.'
 		}
 		if (effective === 'runnables') return 'These scripts and flows, each as its own tool.'
