@@ -30,12 +30,7 @@ export function toolset(level: ToolsetLevel): ToolsetEntry[] | undefined {
 }
 
 /** The scripts and flows a connection to `workspace` lists where the caller's role offers them
- *  as tools; with `superAdmin`, one carrying the caller's superadmin rights. */
-export function runnableToolset(
-	workspace: string,
-	superAdmin = false
-): ToolsetEntry[] | undefined {
-	return load(
-		`/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=${encodeURIComponent(workspace)}&super_admin=${superAdmin}`
-	)
+ *  as tools. */
+export function runnableToolset(workspace: string): ToolsetEntry[] | undefined {
+	return load(`/api/w/${encodeURIComponent(workspace)}/mcp/runnable_tools`)
 }

@@ -7,7 +7,7 @@
 	interface Props {
 		/** The tools "Show tools" lists: a level's, or the scripts and flows a role offers as tools
 		 *  in `workspace`. None hides the button. */
-		tools?: { level?: ToolsetLevel; workspace?: string; superAdmin?: boolean }
+		tools?: { level?: ToolsetLevel; workspace?: string }
 		/** Next to the label, to change the access. */
 		edit?: Snippet
 		children: Snippet
@@ -30,10 +30,5 @@
 	{@render children()}
 </div>
 {#if shown}
-	<McpToolsModal
-		bind:open
-		level={tools?.level}
-		workspace={tools?.workspace}
-		superAdmin={tools?.superAdmin}
-	/>
+	<McpToolsModal bind:open level={tools?.level} workspace={tools?.workspace} />
 {/if}

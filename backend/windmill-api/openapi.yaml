@@ -29923,21 +29923,18 @@ paths:
                 items:
                   $ref: "#/components/schemas/McpWorkspaceAccess"
 
-  /mcp/gateway/oauth/server/runnable_tools:
+  /w/{workspace}/mcp/runnable_tools:
     get:
       summary: list the scripts and flows a role offers as MCP tools in a workspace
       description: |
         What a sign-in bound to the workspace lists where the caller's role offers scripts and
-        flows as tools, with their arguments; empty under any other role.
+        flows as tools, with their arguments; empty under any other role. Listed with the rights
+        the caller's credential carries in the workspace.
       operationId: listMcpRunnableTools
       tags:
         - mcp_oauth
       parameters:
-        - name: workspace_id
-          in: query
-          required: true
-          schema:
-            type: string
+        - $ref: "#/components/parameters/WorkspaceId"
       responses:
         "200":
           description: the tools

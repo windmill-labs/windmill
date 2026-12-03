@@ -143,7 +143,7 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     // The consent page's preview of a sign-in bound here lists what the connection lists.
     let preview: Value = reqwest::Client::new()
         .get(format!(
-            "http://localhost:{port}/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=test-workspace"
+            "http://localhost:{port}/api/w/test-workspace/mcp/runnable_tools"
         ))
         .bearer_auth("SECRET_TOKEN")
         .send()
@@ -175,7 +175,7 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     let preview = |bearer: &'static str| async move {
         let tools: Value = reqwest::Client::new()
             .get(format!(
-                "http://localhost:{port}/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=test-workspace"
+                "http://localhost:{port}/api/w/test-workspace/mcp/runnable_tools"
             ))
             .bearer_auth(bearer)
             .send()

@@ -6,19 +6,17 @@
 	let {
 		open = $bindable(false),
 		level,
-		workspace,
-		superAdmin = false
+		workspace
 	}: {
 		open: boolean
 		level?: ToolsetLevel
 		/** Lists the scripts and flows the role offers as tools there, in place of a level's. */
 		workspace?: string
-		superAdmin?: boolean
 	} = $props()
 
 	let blocksClose = $state(false)
 	const tools = $derived(
-		!open ? undefined : workspace ? runnableToolset(workspace, superAdmin) : level ? toolset(level) : []
+		!open ? undefined : workspace ? runnableToolset(workspace) : level ? toolset(level) : []
 	)
 	const summaries = $derived(
 		(tools ?? [])

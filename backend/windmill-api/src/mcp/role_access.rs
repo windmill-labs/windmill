@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use axum::{extract::Query, Extension, Json};
+use axum::{
+    extract::{Path, Query},
+    Extension, Json,
+};
 use serde::{Deserialize, Serialize};
 use windmill_api_auth::ApiAuthed;
 use windmill_common::{
@@ -71,8 +74,6 @@ struct MemberAccess {
     /// The role's own limit there.
     limit: Option<McpLimit>,
     username: Option<String>,
-    /// Admin of the workspace by membership, superadmin rights aside.
-    is_admin: bool,
     can_run: bool,
     /// With `RunAndEdit`, what the role edits.
     edits: Vec<&'static str>,
@@ -246,10 +247,9 @@ async fn accesses(
             withheld.clear();
         }
         let username = member.map(|m| m.username.clone());
-        let is_admin = member.is_some_and(|m| m.is_admin);
         out.insert(
             id,
-            MemberAccess { access, limit, username, is_admin, can_run, edits, withheld },
+            MemberAccess { access, limit, username, can_run, edits, withheld },
         );
     }
     Ok(out)
@@ -324,6 +324,9 @@ pub async fn list_workspace_access(
         query.super_admin,
     )
     .await?;
+    // Counted as the owner, who as a superadmin sees more than a connection without those rights.
+    let owner_is_super_admin =
+        windmill_common::auth::is_super_admin_email(&db, &authed.email).await?;
     let mut out = Vec::with_capacity(workspaces.len());
     for w in workspaces {
         let Some(member) = found.get(&w.id) else {
@@ -332,14 +335,15 @@ pub async fn list_workspace_access(
         let runnables = match (&member.limit, &member.username) {
             // A role that cannot run is offered none of them.
             (Some(McpLimit::Runnables { .. }), _) if !member.can_run => Some(0),
-            (Some(McpLimit::Runnables { scripts, flows }), Some(_)) if query.with_counts => {
+            (Some(McpLimit::Runnables { scripts, flows }), Some(username))
+                if query.with_counts && !owner_is_super_admin =>
+            {
                 count_runnables(
                     &db,
                     &user_db,
-                    &authed,
-                    member,
+                    &authed.email,
+                    username,
                     &w.id,
-                    query.super_admin,
                     scripts,
                     flows,
                 )
@@ -365,50 +369,20 @@ pub async fn list_workspace_access(
     Ok(Json(out))
 }
 
-#[derive(Deserialize)]
-pub struct RunnableToolsQuery {
-    workspace_id: String,
-    /// As a connection carrying the caller's superadmin rights.
-    #[serde(default)]
-    super_admin: bool,
+/// Mounted at /api/w/{workspace}/mcp/runnable_tools.
+pub fn runnable_tools_service() -> axum::Router {
+    axum::Router::new().route("/", axum::routing::get(list_runnable_tools))
 }
 
-/// The caller as a member of `w_id`, holding there only what the credential carries, as a
-/// workspace URL's authentication would: admin where the member is one and the credential carries
-/// admin rights, or where the owner is a superadmin and it carries those (and `super_admin` asks).
-/// Rebuilt from the account alone, an admin identity would read past row-level security what the
-/// credential cannot.
-async fn member_identity(
-    db: &DB,
-    authed: &ApiAuthed,
-    member: &MemberAccess,
-    w_id: &str,
-    super_admin: bool,
-) -> windmill_common::error::Result<ApiAuthed> {
-    let username = member.username.as_deref().unwrap_or_default();
-    let mut there: ApiAuthed = windmill_common::auth::fetch_authed_from_permissioned_as(
-        &format!("u/{username}"),
-        &authed.email,
-        w_id,
-        db,
-    )
-    .await?
-    .into();
-    let carries_super_admin = super_admin
-        && !authed.super_admin_withheld
-        && windmill_common::auth::is_super_admin_email(db, &authed.email).await?;
-    there.is_admin = (member.is_admin && !authed.admin_withheld) || carries_super_admin;
-    Ok(there)
-}
-
-/// GET /api/mcp/gateway/oauth/server/runnable_tools: the scripts and flows a sign-in bound to a
-/// workspace would list where the caller's role offers them as tools, with their arguments.
-pub async fn list_runnable_tools(
+/// GET /api/w/{workspace}/mcp/runnable_tools: the scripts and flows a sign-in bound to the
+/// workspace would list where the caller's role offers them as tools, with their arguments. The
+/// caller is authenticated in that workspace, holding there only the rights its credential carries.
+async fn list_runnable_tools(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Extension(auth_cache): Extension<std::sync::Arc<crate::auth::AuthCache>>,
+    Path(w_id): Path<String>,
     authed: ApiAuthed,
-    Query(query): Query<RunnableToolsQuery>,
 ) -> JsonResult<Vec<super::core::ToolsetEntry>> {
     if authed
         .scopes
@@ -419,28 +393,15 @@ pub async fn list_runnable_tools(
             "A scope-restricted token cannot list its owner's tools".to_string(),
         ));
     }
-    let w_id = query.workspace_id;
-    let member = accesses(
-        &db,
-        &authed.email,
-        vec![w_id.clone()],
-        SessionAccess::Full,
-        false,
-    )
-    .await?
-    .remove(&w_id)
-    .filter(|m| m.username.is_some())
-    .ok_or_else(|| Error::NotFound(format!("You are not a member of '{w_id}'")))?;
     // Listing reads the database only, so no internal URL is needed.
     let runner = windmill_mcp::server::Runner::new(super::core::WindmillBackend::new(
-        db.clone(),
+        db,
         user_db,
         String::new(),
         auth_cache,
     ));
-    let there = member_identity(&db, &authed, &member, &w_id, query.super_admin).await?;
     let tools = runner
-        .role_runnable_tools(&there, &w_id)
+        .role_runnable_tools(&authed, &w_id)
         .await
         .map_err(|e| Error::internal_err(e.message.into_owned()))?;
     Ok(Json(tools.tools.into_iter().map(Into::into).collect()))
@@ -449,14 +410,20 @@ pub async fn list_runnable_tools(
 async fn count_runnables(
     db: &DB,
     user_db: &UserDB,
-    authed: &ApiAuthed,
-    member: &MemberAccess,
+    email: &str,
+    username: &str,
     w_id: &str,
-    super_admin: bool,
     scripts: &[String],
     flows: &[String],
 ) -> windmill_common::error::Result<usize> {
-    let there = member_identity(db, authed, member, w_id, super_admin).await?;
+    let there: ApiAuthed = windmill_common::auth::fetch_authed_from_permissioned_as(
+        &format!("u/{username}"),
+        email,
+        w_id,
+        db,
+    )
+    .await?
+    .into();
     let mut count = 0;
     for (kind, patterns) in [("script", scripts), ("flow", flows)] {
         let filter = Some(PathFilter::Patterns(patterns));

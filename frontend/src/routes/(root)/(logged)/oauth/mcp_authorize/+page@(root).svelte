@@ -592,7 +592,7 @@
 				{@const sameEverywhere = served.length > 0 && same}
 				<div class="mb-6">
 					<McpAccessSection
-						tools={{ level: connectionTools, workspace: runnablesHere, superAdmin }}
+						tools={{ level: connectionTools, workspace: runnablesHere }}
 						edit={sameEverywhere ? undefined : pen}
 					>
 						{#if served.length > 0}

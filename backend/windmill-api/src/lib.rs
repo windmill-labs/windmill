@@ -845,6 +845,15 @@ pub async fn run_server(
                             #[cfg(not(feature = "mcp"))]
                             Router::new()
                         })
+                        .nest("/mcp/runnable_tools", {
+                            #[cfg(feature = "mcp")]
+                            {
+                                mcp::runnable_tools_service()
+                            }
+
+                            #[cfg(not(feature = "mcp"))]
+                            Router::new()
+                        })
                         .nest("/ai", ai::workspaced_service())
                         .nest(
                             "/ai_session_tools",
