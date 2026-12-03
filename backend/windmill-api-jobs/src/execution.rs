@@ -28,7 +28,7 @@ use windmill_audit::{
     ActionKind,
 };
 use windmill_common::{
-    db::{UserDB, UserDbWithAuthed},
+    db::{DbWithOptAuthed, UserDB, UserDbWithAuthed},
     error::{self, Error},
     flow_conversations::{
         add_message_to_conversation_tx, message_attachments, MessageExtras, MessageType,
@@ -42,6 +42,8 @@ use windmill_common::{
     runnable_ref::RunnableRef,
     triggers::TriggerMetadata,
     users::username_to_permissioned_as,
+    variables::{build_crypt_with_key_suffix, encrypt},
+    worker::to_raw_value,
     FlowVersionInfo, DB,
 };
 use windmill_queue::{
@@ -245,22 +247,153 @@ pub async fn unclaimable_run_lineage(
     Ok(referenced)
 }
 
+/// The runnable whose schema says which inputs take a resource, and of which type.
+pub enum RunSchema {
+    Script(i64),
+    Flow(i64),
+}
+
+impl RunSchema {
+    pub fn of(payload: &JobPayload) -> Option<Self> {
+        match payload {
+            JobPayload::ScriptHash { hash, .. } => Some(Self::Script(hash.0)),
+            _ => None,
+        }
+    }
+}
+
 /// The args of a run started through a `/jobs/run*` route, with the references the worker would
 /// resolve omitted when it would resolve them with more than the caller holds: the run executes
-/// as an `on_behalf_of` identity other than the caller's, or the caller's token is restricted by
-/// scopes the job's token does not carry. A job token passes its own cap on to the job it starts
-/// (`caller_scope_ceiling`), so only its identity is compared. An `mcp:all` token already reaches
-/// everything its owner can read, so its references resolve as the owner's.
-pub fn caller_run_args(
+/// as an `on_behalf_of` identity other than the caller's, or the caller is
+/// [`restricted_caller`]. A plain `$res:` in an input the schema declares as a resource of the
+/// type it names is resolved here instead, with the caller's own access, and passed encrypted.
+pub async fn caller_run_args(
+    db: &DB,
+    user_db: &UserDB,
     authed: &ApiAuthed,
+    w_id: &str,
     run_as: Option<&OnBehalfOf>,
+    schema: Option<RunSchema>,
+    run_query: &mut RunJobQuery,
     args: PushArgsOwned,
-) -> PushArgsOwned {
-    if omits_references(authed, run_as) {
-        args.omit_untrusted_interpolation()
-    } else {
-        args
+) -> error::Result<PushArgsOwned> {
+    if !omits_references(authed, run_as) {
+        return Ok(args);
     }
+    let PushArgsOwned { mut args, extra } = args;
+    // The worker decrypts with the key of the job's root, which is this job's own id only when
+    // it is pushed without a parent.
+    let picked: Vec<(String, String)> = match schema {
+        Some(_) if run_query.parent_job.is_none() && run_query.root_job.is_none() => args
+            .iter()
+            .filter_map(|(k, v)| {
+                let path = serde_json::from_str::<String>(v.get()).ok()?;
+                Some((k.clone(), path.strip_prefix("$res:")?.to_string()))
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let mut resolved = vec![];
+    if !picked.is_empty() {
+        let types = resource_inputs(db, w_id, schema.as_ref().unwrap()).await?;
+        for (k, path) in picked {
+            if let Some(rt) = types.get(&k) {
+                let value = caller_resource(db, user_db, authed, w_id, &path, rt).await?;
+                args.remove(&k);
+                resolved.push((k, value));
+            }
+        }
+    }
+    let mut args = PushArgsOwned { args, extra }.omit_untrusted_interpolation();
+    if !resolved.is_empty() {
+        let job_id = *run_query
+            .job_id
+            .get_or_insert_with(|| ulid::Ulid::new().into());
+        let mc = build_crypt_with_key_suffix(db, w_id, &job_id.to_string()).await?;
+        for (k, value) in resolved {
+            let encrypted = encrypt(&mc, to_raw_value(&value).get());
+            args.args
+                .insert(k, to_raw_value(&format!("$encrypted:{encrypted}")));
+        }
+    }
+    Ok(args)
+}
+
+/// The top-level inputs of `schema` declared as a resource (`format: resource-<type>`), by type.
+async fn resource_inputs(
+    db: &DB,
+    w_id: &str,
+    schema: &RunSchema,
+) -> error::Result<HashMap<String, String>> {
+    let schema = match schema {
+        RunSchema::Script(hash) => sqlx::query_scalar!(
+            "SELECT schema::jsonb FROM script WHERE hash = $1 AND workspace_id = $2",
+            hash,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten(),
+        RunSchema::Flow(version) => sqlx::query_scalar!(
+            "SELECT schema::jsonb FROM flow_version WHERE id = $1 AND workspace_id = $2",
+            version,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten(),
+    };
+    Ok(schema
+        .as_ref()
+        .and_then(|s| s.get("properties")?.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, p)| {
+            let rt = p.get("format")?.as_str()?.strip_prefix("resource-")?;
+            Some((k.clone(), rt.to_string()))
+        })
+        .collect())
+}
+
+/// The value of resource `path`, of type `resource_type`, as the caller reads it.
+async fn caller_resource(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    path: &str,
+    resource_type: &str,
+) -> error::Result<serde_json::Value> {
+    let mut tx = user_db.clone().begin(authed).await?;
+    let actual = sqlx::query_scalar!(
+        "SELECT resource_type FROM resource WHERE path = $1 AND workspace_id = $2",
+        path,
+        w_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if actual.as_deref() != Some(resource_type) {
+        return Err(Error::BadRequest(format!(
+            "Resource {path} is not a {resource_type} resource you can read"
+        )));
+    }
+    let db_with_authed = DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
+    windmill_store::resources::get_resource_value_interpolated_internal(
+        &db_with_authed,
+        w_id,
+        path,
+        None,
+        None,
+        false,
+    )
+    .await?
+    .ok_or_else(|| Error::BadRequest(format!("Resource {path} has no value")))
+}
+
+fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
+    run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username))
+        || restricted_caller(authed)
 }
 
 /// Whether a run's args lose their references, by the rule of [`caller_run_args`].
@@ -1475,10 +1608,16 @@ pub async fn run_flow<'c>(
     take_over_memory_turn(db, authed, w_id, flow_path, &run_query).await?;
     let on_behalf_of = flow_version_info.on_behalf_of(w_id, &db).await?;
     let args = caller_run_args(
+        db,
+        &user_db,
         authed,
+        w_id,
         on_behalf_of.as_ref().filter(|_| tx_o.is_none()),
+        Some(RunSchema::Flow(flow_version_info.version)),
+        &mut run_query,
         args,
-    );
+    )
+    .await?;
     let FlowVersionInfo {
         version,
         tag,
@@ -1743,10 +1882,16 @@ pub async fn push_script_job_by_path_into_queue<'c>(
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
 
     let args = caller_run_args(
+        &db,
+        &user_db,
         &authed,
+        &w_id,
         on_behalf_of.as_ref().filter(|_| tx_o.is_none()),
+        RunSchema::of(&job_payload),
+        &mut run_query,
         args,
-    );
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
@@ -2063,11 +2208,7 @@ mod caller_run_args_tests {
 
     fn resolves(authed: &ApiAuthed, run_as: Option<&str>) -> bool {
         let run_as = run_as.map(|p| OnBehalfOf { email: String::new(), permissioned_as: p.into() });
-        let args = PushArgsOwned {
-            args: HashMap::from([("x".into(), serde_json::from_str(r#""$var:f/a/b""#).unwrap())]),
-            extra: None,
-        };
-        caller_run_args(authed, run_as.as_ref(), args).args["x"].get() == r#""$var:f/a/b""#
+        !omits_references(authed, run_as.as_ref())
     }
 
     #[test]
