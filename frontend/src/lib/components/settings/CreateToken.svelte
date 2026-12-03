@@ -32,7 +32,7 @@
 	import Select from '../select/Select.svelte'
 	import Section from '../Section.svelte'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
-	import { narrows, servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
+	import { servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
 	import McpNotIncludedCard from '../mcp/McpNotIncludedCard.svelte'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
 	import McpWorkspaceAccessList from '../mcp/McpWorkspaceAccessList.svelte'
@@ -413,7 +413,6 @@
 			? []
 			: mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
 	)
-	const mcpNarrowed = $derived(mcpServed.some((w) => narrows(w, mcpAccess)))
 	// The home page's tab also offers the workspace's own URL where `/api/mcp` is the main one.
 	const workspaceUrlOffered = $derived(!!homeWorkspace && !mcpAsTools)
 	const urlFor = (id: string | undefined) =>
@@ -462,16 +461,7 @@
 			showTools
 		>
 			{#snippet belowAccess()}
-				{#if mcpNarrowed}
-					<div class="mt-2">
-						<McpWorkspaceAccessList
-							named
-							workspaces={mcpServed}
-							access={mcpAccess}
-						/>
-					</div>
-				{/if}
-
+				<div class="mt-1"><McpWorkspaceAccessList workspaces={mcpServed} access={mcpAccess} /></div>
 			{/snippet}
 			{#snippet afterAccess()}
 				{#if canCarryAdmin}

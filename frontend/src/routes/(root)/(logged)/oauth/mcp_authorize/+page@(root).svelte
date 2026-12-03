@@ -19,7 +19,7 @@
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
 	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
-	import Tooltip from '$lib/components/Tooltip.svelte'
+	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
 	import {
 		defaultConnection,
 		connectionLevel,
@@ -587,20 +587,9 @@
 			{/snippet}
 			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
 				<div class="mb-6">
-					<McpAccessSection
-						tools={{ level: connectionTools, workspace: runnablesHere }}
-						edit={pen}
-					>
+					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }} edit={pen}>
 						{#if served.length > 0}
-							<div class="flex items-center gap-1.5 text-xs text-primary">
-								{shown.label}
-								{#if shown.hint}<Tooltip small>{shown.hint}</Tooltip>{/if}
-							</div>
-							{#if shown.less}
-								<p class="text-2xs text-secondary">
-									In each workspace it can do at most what your role there allows.
-								</p>
-							{/if}
+							<McpWorkspaceAccessList labelled workspaces={served} {access} />
 						{:else}
 							<p class="text-xs text-primary">
 								Scripts and flows as tools. Choose the workspace and its scripts and flows.

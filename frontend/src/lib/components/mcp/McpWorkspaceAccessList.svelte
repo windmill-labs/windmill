@@ -2,55 +2,31 @@
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
-	import { Badge } from '$lib/components/common'
-	import { accessHint, accessLabel, restriction } from './workspaceAccess'
+	import { connectionLevel, narrows } from './workspaceAccess'
 
 	interface Props {
 		/** The workspaces the connection serves. */
 		workspaces: McpWorkspaceAccess[]
 		access: McpAccess
-		/** Names the workspaces on the single line, for when it sits under a level being picked. */
-		named?: boolean
+		/** Names the level, for where no select already shows it. */
+		labelled?: boolean
 	}
 
-	let { workspaces, access, named = false }: Props = $props()
+	let { workspaces, access, labelled = false }: Props = $props()
 
-	const describe = (w: McpWorkspaceAccess) =>
-		[accessLabel(w, access), restriction(w, access), accessHint(w, access)].join('\n')
-	// Every workspace getting the same reads as one line; differing ones as one row each.
-	const same = $derived(
-		workspaces.length > 0 && workspaces.every((w) => describe(w) === describe(workspaces[0]))
-	)
+	const shown = $derived(connectionLevel(workspaces, access))
+	// Under a select, a workspace giving less than the level picked is what the sentence is about.
+	const less = $derived(labelled ? shown.less : workspaces.some((w) => narrows(w, access)))
 </script>
 
-{#snippet access_(workspace: McpWorkspaceAccess, badgeFirst: boolean)}
-	{@const restricted = restriction(workspace, access)}
-	{#if restricted && badgeFirst}
-		<Badge color="gray" small>Restricted</Badge>
-	{/if}
-	{accessLabel(workspace, access)}
-	{#if restricted && !badgeFirst}
-		<Badge color="gray" small>Restricted</Badge>
-	{/if}
-	<Tooltip small>{restricted ?? accessHint(workspace, access)}</Tooltip>
-{/snippet}
-
-{#if same}
-	<div class="flex flex-wrap items-center gap-x-1.5 text-xs text-primary">
-		{#if named}
-			<span class="text-secondary">In {workspaces.map((w) => w.name).join(', ')}:</span>
-		{/if}
-		{@render access_(workspaces[0], false)}
+{#if labelled}
+	<div class="flex items-center gap-1.5 text-xs text-primary">
+		{shown.label}
+		{#if shown.hint}<Tooltip small>{shown.hint}</Tooltip>{/if}
 	</div>
-{:else if workspaces.length > 1}
-	<ul class="flex flex-col divide-y rounded-md border max-h-60 overflow-y-auto">
-		{#each workspaces as workspace (workspace.id)}
-			<li class="flex items-center justify-between gap-2 px-2 py-1.5">
-				<span class="text-xs text-emphasis truncate">{workspace.name}</span>
-				<span class="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
-					{@render access_(workspace, true)}
-				</span>
-			</li>
-		{/each}
-	</ul>
+{/if}
+{#if less}
+	<p class="text-2xs text-secondary">
+		In each workspace it can do at most what your role there allows.
+	</p>
 {/if}

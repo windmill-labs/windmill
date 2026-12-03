@@ -3,7 +3,7 @@
 	import { McpOauthService, UserService } from '$lib/gen'
 	import { resource } from 'runed'
 	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
-	import { narrows, servedOn } from '$lib/components/mcp/workspaceAccess'
+	import { servedOn } from '$lib/components/mcp/workspaceAccess'
 	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import Button from '../common/button/Button.svelte'
@@ -120,7 +120,6 @@
 			? []
 			: mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
 	)
-	const mcpNarrowed = $derived(mcpServed.some((w) => narrows(w, mcpAccess)))
 	// Carried over as is, the picker knowing nothing of them: dropping the workspace list
 	// would widen the token to every workspace, dropping `mcp:session` would move a sign-in
 	// back to the endpoint tools once it is given `mcp:all` again.
@@ -272,21 +271,12 @@
 							bind:scopes={mcpScopes}
 						>
 							{#snippet belowAccess()}
-								{#if mcpNarrowed}
-									<div class="mt-2">
-										<McpWorkspaceAccessList
-											named
-											workspaces={mcpServed}
-											access={mcpAccess}
-										/>
-									</div>
-								{/if}
+								<div class="mt-1"
+									><McpWorkspaceAccessList workspaces={mcpServed} access={mcpAccess} /></div
+								>
 								{#if mcpLeftOut.length > 0}
 									<div class="mt-2">
-										<McpNotIncludedCard
-											workspaces={mcpLeftOut}
-											readOnly={mcpAccess === 'read'}
-										/>
+										<McpNotIncludedCard workspaces={mcpLeftOut} readOnly={mcpAccess === 'read'} />
 									</div>
 								{/if}
 							{/snippet}
