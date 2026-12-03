@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte'
 	import { Button } from '$lib/components/common'
+	import { Wrench } from 'lucide-svelte'
 	import McpToolsModal from './McpToolsModal.svelte'
 	import type { ToolsetLevel } from './toolsets.svelte'
 
@@ -24,7 +25,15 @@
 		<span class="text-xs font-semibold text-emphasis">Access</span>
 		{@render edit?.()}
 		{#if shown}
-			<Button variant="default" unifiedSize="xs" onClick={() => (open = true)}>Show tools</Button>
+			<div class="grow"></div>
+			<Button
+				variant="subtle"
+				unifiedSize="2xs"
+				startIcon={{ icon: Wrench }}
+				onClick={() => (open = true)}
+			>
+				Show tools
+			</Button>
 		{/if}
 	</div>
 	{@render children()}
