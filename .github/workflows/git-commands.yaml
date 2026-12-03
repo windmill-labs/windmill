@@ -154,11 +154,12 @@ jobs:
       (contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) || needs.check-access.outputs.authorized == 'true') &&
       startsWith(github.event.comment.body, '/demo')
     runs-on: ubicloud-standard-2
+    # The action gets this job's token rather than minting its own app token, which
+    # would carry contents: write regardless of the permissions below.
     permissions:
       contents: read
-      pull-requests: read
-      issues: read
-      id-token: write
+      pull-requests: write
+      issues: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4.4.0
@@ -169,6 +170,7 @@ jobs:
         uses: anthropics/claude-code-action@beta
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
           timeout_minutes: "10"
           allowed_tools: "Bash"
           direct_prompt: |
