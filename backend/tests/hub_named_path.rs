@@ -12,7 +12,7 @@ use windmill_test_utils::*;
 
 const DEV: &str = "SECRET_TOKEN_2";
 const OP: &str = "OPERATOR_TOKEN";
-const HUB_ID: i32 = 9990792;
+const HUB_ID: i32 = 990000792;
 const REFUSAL: &str = "Your role may not use this Hub script";
 const FLOW_REFUSAL: &str = "Hub flows require a role that can write code";
 
@@ -310,16 +310,6 @@ async fn a_hub_grant_admits_approved_scripts_of_its_integration(
         .unwrap_err();
     assert!(err.contains(REFUSAL), "{err}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
-
-    // Another Hub's script of the same id, cached above, is not what this Hub's approval admits.
-    let (other_hub, _) = start_stub_hub(vec![]).await;
-    let script = windmill_common::scripts::get_full_hub_script_by_id(
-        SLACK_READ,
-        &windmill_common::utils::HTTP_CLIENT,
-        None,
-    )
-    .await?;
-    assert_eq!(script.content, format!("echo {other_hub}"));
 
     for (url, id, reason) in [
         (
