@@ -464,22 +464,9 @@
 
 			{#if isGateway}
 				<div class="mb-6 flex flex-col gap-2">
-					<div class="flex items-center gap-1.5">
-						<p class="text-xs font-semibold text-emphasis">
-							{access === 'selected' || toolsOnly || toolsAlone ? 'Workspace' : 'Workspaces'}
-						</p>
-						{#if toolsAlone && !loadingWorkspaces}
-							<Button
-								variant="subtle"
-								unifiedSize="xs"
-								iconOnly
-								startIcon={{ icon: Pencil }}
-								aria-label="Change workspaces"
-								title="Change workspaces"
-								onClick={coverDefault}
-							/>
-						{/if}
-					</div>
+					<p class="text-xs font-semibold text-emphasis">
+						{access === 'selected' || toolsOnly || toolsAlone ? 'Workspace' : 'Workspaces'}
+					</p>
 					{#if loadingWorkspaces}
 						<p class="text-xs text-secondary">Loading workspaces...</p>
 					{:else if accessLoadFailed}
@@ -509,7 +496,18 @@
 							Your role lets you connect scripts and flows as tools, one workspace per connection.
 						</p>
 					{:else if toolsAlone}
-						<p class="text-xs text-primary">{covered[0].name}</p>
+						<div class="flex items-center gap-1.5">
+							<p class="text-xs text-primary">{covered[0].name}</p>
+							<Button
+								variant="subtle"
+								unifiedSize="xs"
+								iconOnly
+								startIcon={{ icon: Pencil }}
+								aria-label="Change workspaces"
+								title="Change workspaces"
+								onClick={coverDefault}
+							/>
+						</div>
 					{:else}
 						<Toggle
 							bind:checked={allWorkspaces}
@@ -590,13 +588,16 @@
 			{/snippet}
 			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
 				<div class="mb-6">
-					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }} edit={pen}>
+					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }}>
 						{#if served.length > 0}
-							<McpAccessLine labelled workspaces={served} {access} />
+							<McpAccessLine labelled workspaces={served} {access} edit={pen} />
 						{:else}
-							<p class="text-xs text-primary">
-								Scripts and flows as tools. Choose the workspace and its scripts and flows.
-							</p>
+							<div class="flex items-center gap-1.5">
+								<p class="text-xs text-primary">
+									Scripts and flows as tools. Choose the workspace and its scripts and flows.
+								</p>
+								{@render pen()}
+							</div>
 						{/if}
 					</McpAccessSection>
 				</div>
