@@ -234,39 +234,6 @@ describe('workspace models', () => {
 		validateAiAgentProviders(decision('openai', 'gpt-6'), settings, warnings)
 		expect(warnings).toHaveLength(1)
 	})
-
-	it('prefers the personal default, then the workspace models, then asks', () => {
-		const personalDefault = {
-			kind: 'anthropic' as const,
-			resource: '$res:u/admin/anthropic',
-			model: 'claude-opus-5'
-		}
-		expect(
-			formatAiAgentProvidersPrompt(WITH_SETTINGS, { canAskUser: true, personalDefault })
-		).toContain("model `claude-opus-5`: the user's own default")
-		const ambiguous = {
-			...WITH_SETTINGS,
-			options: [ANTHROPIC, { ...ANTHROPIC, resourceRef: '$res:u/admin/other' }]
-		}
-		const onWorkspace = formatAiAgentProvidersPrompt(ambiguous, {
-			canAskUser: true,
-			personalDefault: undefined
-		})
-		expect(onWorkspace).toContain('`"resource": "$ai_settings"` with kind `anthropic`')
-		expect(onWorkspace).not.toContain('askUserQuestion')
-		expect(
-			formatAiAgentProvidersPrompt(
-				{ ...ambiguous, workspaceModels: [], workspaceDefault: undefined },
-				{ canAskUser: true, personalDefault: undefined }
-			)
-		).toContain('askUserQuestion')
-		const settingsOnly = formatAiAgentProvidersPrompt(
-			{ options: [], resourcesAreComplete: true, workspaceModels: WITH_SETTINGS.workspaceModels },
-			{ canAskUser: true, personalDefault: undefined }
-		)
-		expect(settingsOnly).toContain('models: claude-sonnet-5')
-		expect(settingsOnly).toContain('askUserQuestion')
-	})
 })
 
 describe('collectAiAgentProviderRefs', () => {

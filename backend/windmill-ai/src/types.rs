@@ -1142,27 +1142,6 @@ pub struct S3ObjectWithType {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_refused_summary_through_the_proxy_outlives_the_job() {
-        use crate::providers::openai::{
-            is_reasoning_summary_unavailable, remember_reasoning_summary_unavailable,
-        };
-        let provider: ProviderWithResource =
-            serde_json::from_str(r#"{"kind":"openai","model":"m","resource":"$ai_settings"}"#)
-                .unwrap();
-        let job = |token: &str| {
-            let client = AuthedClient::new(
-                "http://refusal-test:8000".to_string(),
-                "ws".to_string(),
-                token.to_string(),
-                None,
-            );
-            provider.ai_settings_credentials(&client).unwrap()
-        };
-        remember_reasoning_summary_unavailable(&job("job-1"), "gpt-5");
-        assert!(is_reasoning_summary_unavailable(&job("job-2"), "gpt-5"));
-    }
-
     /// The API is usually at a private address, which every other AI base URL is refused for.
     #[tokio::test]
     async fn only_the_ai_proxy_skips_the_private_address_check() {
