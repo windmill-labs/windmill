@@ -539,6 +539,15 @@
 							Showing workspaces you are a member of. Superadmin rights opens the rest.
 						</p>
 					{/if}
+					{#if leftOut.length > 0}
+						<McpNotIncludedCard
+							workspaces={leftOut}
+							onTheirOwn={toolsOnly}
+							readOnly={access === 'read'}
+							showUrl
+							onSelect={connectOnly}
+						/>
+					{/if}
 				</div>
 			{/if}
 
@@ -594,18 +603,6 @@
 							</p>
 						{/if}
 					</McpAccessSection>
-				</div>
-			{/if}
-
-			{#if leftOut.length > 0}
-				<div class="mb-6">
-					<McpNotIncludedCard
-						workspaces={leftOut}
-						onTheirOwn={toolsOnly}
-						readOnly={access === 'read'}
-						showUrl
-						onSelect={connectOnly}
-					/>
 				</div>
 			{/if}
 

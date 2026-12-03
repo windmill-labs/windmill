@@ -445,6 +445,16 @@
 {#snippet mcpTokenForm()}
 	<div class="flex flex-col gap-3">
 		{@render mcpWorkspacePicker()}
+		{#if mcpLeftOut.length > 0}
+			<McpNotIncludedCard
+				workspaces={mcpLeftOut}
+				readOnly={mcpAccess === 'read'}
+				onSelect={(id) => {
+					mcpAllWorkspaces = false
+					mcpWorkspaces = [id]
+				}}
+			/>
+		{/if}
 		<McpAccessPicker
 			workspaceId={scopeWorkspaceId}
 			bind:scopes={mcpScopes}
@@ -461,18 +471,7 @@
 						/>
 					</div>
 				{/if}
-				{#if mcpLeftOut.length > 0}
-					<div class="mt-2">
-						<McpNotIncludedCard
-							workspaces={mcpLeftOut}
-							readOnly={mcpAccess === 'read'}
-							onSelect={(id) => {
-								mcpAllWorkspaces = false
-								mcpWorkspaces = [id]
-							}}
-						/>
-					</div>
-				{/if}
+
 			{/snippet}
 			{#snippet afterAccess()}
 				{#if canCarryAdmin}
