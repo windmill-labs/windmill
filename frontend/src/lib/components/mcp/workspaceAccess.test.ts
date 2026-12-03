@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import type { McpWorkspaceAccess } from '$lib/gen'
 import {
 	accessLabel,
-	connectsSeparately,
 	defaultConnection,
 	narrows,
 	restriction,
@@ -77,14 +76,6 @@ it('lists one toolset per connection, trimmed only for a bound workspace', () =>
 	expect(connectionToolset('full', ws('a', 'read_only'))).toBe('read')
 	expect(connectionToolset('full', ws('a', 'run_and_edit'))).toBe('full')
 	expect(connectionToolset('full', ws('a', 'runnables'))).toBeUndefined()
-})
-
-it('tools are part of a connection to their workspace alone', () => {
-	expect(connectsSeparately(ws('a', 'runnables'), false, ['a'], 'full')).toBe(false)
-	expect(connectsSeparately(ws('a', 'runnables'), false, ['a', 'b'], 'full')).toBe(true)
-	expect(connectsSeparately(ws('a', 'runnables'), true, [], 'full')).toBe(true)
-	expect(connectsSeparately(ws('a', 'runnables'), true, [], 'read')).toBe(false)
-	expect(connectsSeparately(ws('a', 'read_only'), true, [], 'full')).toBe(false)
 })
 
 describe('narrows', () => {

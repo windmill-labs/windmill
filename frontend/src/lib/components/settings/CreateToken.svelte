@@ -32,7 +32,8 @@
 	import Select from '../select/Select.svelte'
 	import Section from '../Section.svelte'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
-	import { narrows, workspaceMcpUrl } from '../mcp/workspaceAccess'
+	import { narrows, servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
+	import McpNotIncludedCard from '../mcp/McpNotIncludedCard.svelte'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
 	import McpWorkspaceAccessList from '../mcp/McpWorkspaceAccessList.svelte'
 	import MultiSelect from '../select/MultiSelect.svelte'
@@ -400,11 +401,19 @@
 	const signInWorkspace = $derived(homeWorkspace ?? mcpBoundWorkspace)
 	const mcpAsTools = $derived(asTools(signInWorkspace))
 	// Shown only where a workspace gives other than the picked access.
-	const mcpNarrowed = $derived(
-		!!mcpWorkspaceAccess.current?.some(
-			(w) => (mcpAllWorkspaces || mcpWorkspaces.includes(w.id)) && narrows(w, mcpAccess)
+	const mcpCovered = $derived(
+		(mcpWorkspaceAccess.current ?? []).filter(
+			(w) => mcpAllWorkspaces || mcpWorkspaces.includes(w.id)
 		)
 	)
+	const mcpServed = $derived(servedOn(mcpCovered, mcpAllWorkspaces, mcpAccess))
+	// Left out of a token reaching several workspaces, as on the consent page.
+	const mcpLeftOut = $derived(
+		mcpAccess === 'selected'
+			? []
+			: mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
+	)
+	const mcpNarrowed = $derived(mcpServed.some((w) => narrows(w, mcpAccess)))
 	// The home page's tab also offers the workspace's own URL where `/api/mcp` is the main one.
 	const workspaceUrlOffered = $derived(!!homeWorkspace && !mcpAsTools)
 	const urlFor = (id: string | undefined) =>
@@ -447,10 +456,20 @@
 					<div class="mt-2">
 						<McpWorkspaceAccessList
 							named
-							workspaces={mcpWorkspaceAccess.current ?? []}
-							covered={mcpWorkspaces}
-							all={mcpAllWorkspaces}
+							workspaces={mcpServed}
 							access={mcpAccess}
+						/>
+					</div>
+				{/if}
+				{#if mcpLeftOut.length > 0}
+					<div class="mt-2">
+						<McpNotIncludedCard
+							workspaces={mcpLeftOut}
+							readOnly={mcpAccess === 'read'}
+							onSelect={(id) => {
+								mcpAllWorkspaces = false
+								mcpWorkspaces = [id]
+							}}
 						/>
 					</div>
 				{/if}
@@ -640,7 +659,9 @@
 		{:else if mcpCreationMode}
 			<div class="flex flex-col gap-6">
 				<div class="flex flex-col gap-1">
-					<span class="text-xs font-semibold text-emphasis">MCP URL</span>
+					<span class="text-xs font-semibold text-emphasis"
+						>{workspaceUrlOffered ? 'Global MCP URL' : 'MCP URL'}</span
+					>
 					<ClipboardPanel content={mcpUrl} size="sm" />
 					<p class="text-2xs text-secondary">
 						Add it to your client as a remote MCP server.
@@ -655,7 +676,7 @@
 				</div>
 				{#if workspaceUrlOffered && homeWorkspace}
 					<div class="flex flex-col gap-1">
-						<span class="text-xs font-semibold text-emphasis">Or only {homeWorkspace}</span>
+						<span class="text-xs font-semibold text-emphasis">{homeWorkspace} MCP URL</span>
 						<ClipboardPanel content={workspaceMcpUrl(homeWorkspace)} size="sm" />
 						<p class="text-2xs text-secondary">
 							The sign-in skips the workspace choice, and the client reaches no other workspace.

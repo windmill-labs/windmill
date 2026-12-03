@@ -140,17 +140,6 @@ export function defaultConnection(workspaces: McpWorkspaceAccess[]): ConnectionD
 	return { all: false, picked: [first.id], oneEach: asTools.length > 1 }
 }
 
-/** Whether `workspace`, set to tools, needs its own connection next to the `covered` ones. A
- *  read-only connection runs nothing there either way. */
-export function connectsSeparately(
-	workspace: McpWorkspaceAccess,
-	all: boolean,
-	covered: string[],
-	picked: McpAccess
-) {
-	return workspace.access === 'runnables' && picked !== 'read' && (all || covered.length > 1)
-}
-
 /** What a level means in a workspace, and whether its role set it. */
 export function accessHint(workspace: McpWorkspaceAccess, picked: McpAccess): string {
 	const level = toolsetLevel(workspace, picked)

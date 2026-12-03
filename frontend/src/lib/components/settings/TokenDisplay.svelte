@@ -35,6 +35,9 @@
 		{/if}
 	</div>
 	<div class="flex flex-col gap-1">
+		{#if workspaceMcpUrl}
+			<span class="text-xs font-semibold text-emphasis">Global MCP URL</span>
+		{/if}
 		<ClipboardPanel content={mcpUrl ?? token} size="sm" />
 		{#if mcpUrl}
 			<p class="text-2xs text-secondary">Add it to your AI client as a remote MCP server.</p>
@@ -42,7 +45,7 @@
 	</div>
 	{#if workspaceMcpUrl}
 		<div class="flex flex-col gap-1">
-			<span class="text-xs font-semibold text-emphasis">Or only {workspace}</span>
+			<span class="text-xs font-semibold text-emphasis">{workspace} MCP URL</span>
 			<ClipboardPanel content={workspaceMcpUrl} size="sm" />
 		</div>
 	{/if}

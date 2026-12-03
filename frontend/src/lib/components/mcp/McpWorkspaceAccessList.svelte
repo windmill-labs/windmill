@@ -1,44 +1,25 @@
 <script lang="ts">
-	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import { Badge } from '$lib/components/common'
-	import {
-		accessHint,
-		accessLabel,
-		connectsSeparately,
-		restriction,
-		workspaceMcpUrl
-	} from './workspaceAccess'
+	import { accessHint, accessLabel, restriction } from './workspaceAccess'
 
 	interface Props {
+		/** The workspaces the connection serves. */
 		workspaces: McpWorkspaceAccess[]
-		/** The workspaces the connection covers; with `all`, every one. */
-		covered: string[]
-		all: boolean
 		access: McpAccess
 		/** Names the workspaces on the single line, for when it sits under a level being picked. */
 		named?: boolean
 	}
 
-	let { workspaces, covered, all, access, named = false }: Props = $props()
+	let { workspaces, access, named = false }: Props = $props()
 
-	const listed = $derived(workspaces.filter((w) => all || covered.includes(w.id)))
 	const describe = (w: McpWorkspaceAccess) =>
-		[
-			accessLabel(w, access),
-			restriction(w, access),
-			accessHint(w, access),
-			connectsSeparately(w, all, covered, access)
-		].join('\n')
-	// Every workspace getting the same reads as one line; differing ones as one row each, and so do
-	// workspaces that connect separately, each row carrying its own URL.
+		[accessLabel(w, access), restriction(w, access), accessHint(w, access)].join('\n')
+	// Every workspace getting the same reads as one line; differing ones as one row each.
 	const same = $derived(
-		listed.length === 1 ||
-			(listed.length > 1 &&
-				!connectsSeparately(listed[0], all, covered, access) &&
-				listed.every((w) => describe(w) === describe(listed[0])))
+		workspaces.length > 0 && workspaces.every((w) => describe(w) === describe(workspaces[0]))
 	)
 </script>
 
@@ -47,9 +28,7 @@
 	{#if restricted && badgeFirst}
 		<Badge color="gray" small>Restricted</Badge>
 	{/if}
-	{accessLabel(workspace, access)}{connectsSeparately(workspace, all, covered, access)
-		? ', connect separately'
-		: ''}
+	{accessLabel(workspace, access)}
 	{#if restricted && !badgeFirst}
 		<Badge color="gray" small>Restricted</Badge>
 	{/if}
@@ -59,26 +38,18 @@
 {#if same}
 	<div class="flex flex-wrap items-center gap-x-1.5 text-xs text-primary">
 		{#if named}
-			<span class="text-secondary">In {listed.map((w) => w.name).join(', ')}:</span>
+			<span class="text-secondary">In {workspaces.map((w) => w.name).join(', ')}:</span>
 		{/if}
-		{@render access_(listed[0], false)}
+		{@render access_(workspaces[0], false)}
 	</div>
-	{#if connectsSeparately(listed[0], all, covered, access)}
-		<ClipboardPanel content={workspaceMcpUrl(listed[0].id)} size="sm" />
-	{/if}
-{:else if listed.length > 1}
+{:else if workspaces.length > 1}
 	<ul class="flex flex-col divide-y rounded-md border max-h-60 overflow-y-auto">
-		{#each listed as workspace (workspace.id)}
-			<li class="flex flex-col gap-1 px-2 py-1.5">
-				<div class="flex items-center justify-between gap-2">
-					<span class="text-xs text-emphasis truncate">{workspace.name}</span>
-					<span class="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
-						{@render access_(workspace, true)}
-					</span>
-				</div>
-				{#if connectsSeparately(workspace, all, covered, access)}
-					<ClipboardPanel content={workspaceMcpUrl(workspace.id)} size="sm" />
-				{/if}
+		{#each workspaces as workspace (workspace.id)}
+			<li class="flex items-center justify-between gap-2 px-2 py-1.5">
+				<span class="text-xs text-emphasis truncate">{workspace.name}</span>
+				<span class="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
+					{@render access_(workspace, true)}
+				</span>
 			</li>
 		{/each}
 	</ul>

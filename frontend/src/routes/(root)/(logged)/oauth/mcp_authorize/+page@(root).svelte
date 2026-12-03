@@ -18,13 +18,13 @@
 		type McpAccess
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
+	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
 	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
 	import {
 		defaultConnection,
 		connectionToolset,
 		givesAnything,
-		servedOn,
-		workspaceMcpUrl
+		servedOn
 	} from '$lib/components/mcp/workspaceAccess'
 	import {
 		McpOauthService,
@@ -36,8 +36,6 @@
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
 	import Pencil from 'lucide-svelte/icons/pencil'
-	import ChevronDown from 'lucide-svelte/icons/chevron-down'
-	import ChevronRight from 'lucide-svelte/icons/chevron-right'
 	import Copy from 'lucide-svelte/icons/copy'
 	import Check from 'lucide-svelte/icons/check'
 
@@ -198,7 +196,6 @@
 	const connectionTools = $derived(
 		served.some((w) => givesAnything(w, access)) ? connectionToolset(access, bound) : undefined
 	)
-	let leftOutOpen = $state(false)
 	function coverDefault() {
 		const initial = defaultConnection(workspaceAccess)
 		allWorkspaces = initial.all
@@ -589,8 +586,6 @@
 						{#if served.length > 0}
 							<McpWorkspaceAccessList
 								workspaces={served}
-								covered={served.map((w) => w.id)}
-								all={false}
 								{access}
 							/>
 						{:else}
@@ -603,61 +598,16 @@
 			{/if}
 
 			{#if leftOut.length > 0}
-				{@const one = leftOut.length === 1}
-				<div class="mb-6 flex flex-col gap-2 rounded-md border bg-surface-secondary p-3">
-					<Button
-						variant="subtle"
-						unifiedSize="xs"
-						btnClasses="-m-1 w-fit font-semibold text-emphasis"
-						startIcon={{ icon: leftOutOpen ? ChevronDown : ChevronRight }}
-						aria-expanded={leftOutOpen}
-						onClick={() => (leftOutOpen = !leftOutOpen)}
-					>
-						{one ? 'Workspace' : 'Workspaces'}
-						{leftOut.map((w) => w.name).join(', ')}
-						{toolsOnly
-							? one
-								? 'connects on its own'
-								: 'connect on their own'
-							: one
-								? 'is not included'
-								: 'are not included'}
-					</Button>
-					{#if leftOutOpen && access === 'read'}
-						<p class="text-xs text-primary">
-							{one ? 'Its role offers' : 'Their roles offer'} only scripts and flows as tools, which
-							a read-only client cannot run.
-						</p>
-					{:else if leftOutOpen}
-						<p class="text-xs text-primary">
-							Scripts and flows as tools need a connection of their own: add {one
-								? 'its'
-								: 'each'} workspace URL to your AI client, or select it here instead.
-						</p>
-						<div class="flex flex-col gap-1">
-							{#each leftOut as w (w.id)}
-								<div class="flex items-center justify-between gap-2">
-									{#if !one}
-										<span class="text-xs font-semibold text-emphasis truncate">{w.name}</span>
-									{/if}
-									<div class="flex shrink-0 gap-1">
-										<Button
-											variant="default"
-											unifiedSize="xs"
-											startIcon={{ icon: Copy }}
-											title={workspaceMcpUrl(w.id)}
-											onClick={() => copyToClipboard(workspaceMcpUrl(w.id), true)}
-										>
-											Copy workspace URL
-										</Button>
-										<Button variant="default" unifiedSize="xs" onClick={() => connectOnly(w.id)}>
-											Select it
-										</Button>
-									</div>
-								</div>
-							{/each}
-						</div>
-					{/if}
+				<div class="mb-6">
+					<McpNotIncludedCard
+						workspaces={leftOut}
+						onTheirOwn={toolsOnly}
+						readOnly={access === 'read'}
+						showUrl
+						onSelect={connectOnly}
+					/>
+				</div>
+			{/if}
 				</div>
 			{/if}
 

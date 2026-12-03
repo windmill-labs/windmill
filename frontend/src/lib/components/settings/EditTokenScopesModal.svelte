@@ -3,7 +3,8 @@
 	import { McpOauthService, UserService } from '$lib/gen'
 	import { resource } from 'runed'
 	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
-	import { narrows } from '$lib/components/mcp/workspaceAccess'
+	import { narrows, servedOn } from '$lib/components/mcp/workspaceAccess'
+	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import Button from '../common/button/Button.svelte'
 	import Modal from '../common/modal/Modal.svelte'
@@ -110,11 +111,16 @@
 		async (on) => (on ? await McpOauthService.listMcpWorkspaceAccess({}).catch(() => []) : [])
 	)
 	const mcpAccess = $derived(mcpAccessOf(mcpScopes))
-	const mcpNarrowed = $derived(
-		(mcpWorkspaceAccess.current ?? []).some(
-			(w) => warnsFor.includes(w.id) && narrows(w, mcpAccess)
-		)
+	const mcpCovered = $derived(
+		(mcpWorkspaceAccess.current ?? []).filter((w) => warnsFor.includes(w.id))
 	)
+	const mcpServed = $derived(servedOn(mcpCovered, false, mcpAccess))
+	const mcpLeftOut = $derived(
+		mcpAccess === 'selected'
+			? []
+			: mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
+	)
+	const mcpNarrowed = $derived(mcpServed.some((w) => narrows(w, mcpAccess)))
 	// Carried over as is, the picker knowing nothing of them: dropping the workspace list
 	// would widen the token to every workspace, dropping `mcp:session` would move a sign-in
 	// back to the endpoint tools once it is given `mcp:all` again.
@@ -269,11 +275,17 @@
 								{#if mcpNarrowed}
 									<div class="mt-2">
 										<McpWorkspaceAccessList
-							named
-											workspaces={mcpWorkspaceAccess.current ?? []}
-											covered={warnsFor}
-											all={false}
+											named
+											workspaces={mcpServed}
 											access={mcpAccess}
+										/>
+									</div>
+								{/if}
+								{#if mcpLeftOut.length > 0}
+									<div class="mt-2">
+										<McpNotIncludedCard
+											workspaces={mcpLeftOut}
+											readOnly={mcpAccess === 'read'}
 										/>
 									</div>
 								{/if}
