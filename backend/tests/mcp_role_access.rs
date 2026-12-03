@@ -157,31 +157,49 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert_eq!(names, ["in_set"], "{preview}");
-    // A token holding back its owner's admin or superadmin rights would list scripts only those
-    // rights read.
-    for (name, admin_rights) in [("NOADMIN_TOKEN", false), ("NOSUPER_TOKEN", true)] {
-        sqlx::query(
-            "INSERT INTO token (token_hash, token_prefix, email, label, super_admin, admin)
-             VALUES (encode(sha256($1::text::bytea), 'hex'), left($1::text, 10), $2, 'mcp', false, $3)",
-        )
-        .bind(name)
-        .bind(admin)
-        .bind(admin_rights)
-        .execute(&db)
-        .await?;
-        let refused = reqwest::Client::new()
+    // A credential holding back its owner's admin rights is previewed without them: a script only
+    // an admin reads is listed to the full credential alone.
+    sqlx::raw_sql(
+        "INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock) VALUES
+            ('test-workspace', 'test-user-2', 'export function main() { return 1 }', '{}', '', '', 'u/test-user-2/private', 7788403, 'bun', '');
+         INSERT INTO token (token_hash, token_prefix, email, label, super_admin, admin)
+         VALUES (encode(sha256('NOADMIN_TOKEN'::bytea), 'hex'), 'NOADMIN_TO', 'test@windmill.dev', 'mcp', false, false);",
+    )
+    .execute(&db)
+    .await?;
+    set_access(
+        &db,
+        json!({"access": "runnables", "scripts": ["u/test-user/in_set", "u/test-user-2/private"]}),
+    )
+    .await;
+    let preview = |bearer: &'static str| async move {
+        let tools: Value = reqwest::Client::new()
             .get(format!(
                 "http://localhost:{port}/api/mcp/gateway/oauth/server/runnable_tools?workspace_id=test-workspace"
             ))
-            .bearer_auth(name)
+            .bearer_auth(bearer)
             .send()
-            .await?;
-        assert!(
-            !refused.status().is_success(),
-            "{name}: {}",
-            refused.status()
-        );
-    }
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut names: Vec<String> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(preview("SECRET_TOKEN").await, ["in_set", "private"]);
+    assert_eq!(preview("NOADMIN_TOKEN").await, ["in_set"]);
+    set_access(
+        &db,
+        json!({"access": "runnables", "scripts": ["u/test-user/in_set"]}),
+    )
+    .await;
     let call = |url: &'static str, token: &'static str, name: &'static str, args: Value| async move {
         mcp(
             port,

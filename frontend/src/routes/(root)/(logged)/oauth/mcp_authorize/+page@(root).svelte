@@ -10,7 +10,6 @@
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import Tooltip from '$lib/components/Tooltip.svelte'
 	import McpAccessPicker, {
 		ACCESS_SCOPES,
 		MCP_SESSION,
@@ -18,7 +17,7 @@
 		mcpAccessOf,
 		type McpAccess
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
-	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
+	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
 	import McpWorkspaceAccessList from '$lib/components/mcp/McpWorkspaceAccessList.svelte'
 	import {
 		accessHint,
@@ -209,7 +208,6 @@
 	const connectionTools = $derived(
 		served.some((w) => givesAnything(w, access)) ? connectionToolset(access, bound) : undefined
 	)
-	let toolsOpen = $state(false)
 	let leftOutOpen = $state(false)
 	function coverDefault() {
 		const initial = defaultConnection(workspaceAccess)
@@ -590,45 +588,27 @@
 					/>
 				{/if}
 			{/snippet}
-			{#snippet toolsToggle()}
-				{#if connectionTools || runnablesHere}
-					<Button variant="default" unifiedSize="xs" onClick={() => (toolsOpen = true)}>
-						Show tools
-					</Button>
-				{/if}
-			{/snippet}
 			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
-				{@const first = served[0]}
-				<div class="mb-6 flex flex-col gap-1">
-					<div class="flex items-center gap-1.5">
-						<p class="text-xs font-semibold text-emphasis">Access</p>
-						{#if !same}
-							{@render pen()}
+				{@const sameEverywhere = served.length > 0 && same}
+				<div class="mb-6">
+					<McpAccessSection
+						tools={{ level: connectionTools, workspace: runnablesHere, superAdmin }}
+						edit={sameEverywhere ? undefined : pen}
+					>
+						{#if served.length > 0}
+							<McpWorkspaceAccessList
+								workspaces={served}
+								covered={served.map((w) => w.id)}
+								all={false}
+								{access}
+								trailing={pen}
+							/>
+						{:else}
+							<p class="text-xs text-primary">
+								Scripts and flows as tools. Choose the workspace and its scripts and flows.
+							</p>
 						{/if}
-						{@render toolsToggle()}
-					</div>
-					{#if same}
-						{@const restricted = restriction(first, access)}
-						<div class="flex flex-wrap items-center gap-x-1.5">
-							<span class="text-xs text-primary">{accessLabel(first, access)}</span>
-							{#if restricted}
-								<Badge color="gray" small>Restricted</Badge>
-							{/if}
-							<Tooltip small>{restricted ?? accessHint(first, access)}</Tooltip>
-							{@render pen()}
-						</div>
-					{:else if served.length > 0}
-						<McpWorkspaceAccessList
-							workspaces={served}
-							covered={served.map((w) => w.id)}
-							all={false}
-							{access}
-						/>
-					{:else}
-						<p class="text-xs text-primary">
-							Scripts and flows as tools. Choose the workspace and its scripts and flows.
-						</p>
-					{/if}
+					</McpAccessSection>
 				</div>
 			{/if}
 
@@ -686,9 +666,6 @@
 				</div>
 			{/if}
 
-			{#if connectionTools || runnablesHere}
-				<McpToolsModal bind:open={toolsOpen} level={connectionTools} workspace={runnablesHere} />
-			{/if}
 
 			<Modal
 				title="Edit access"

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { Snippet } from 'svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { McpAccess } from './McpAccessPicker.svelte'
@@ -18,12 +19,26 @@
 		covered: string[]
 		all: boolean
 		access: McpAccess
-		title?: string
+		/** Names the workspaces on the single line, for when it sits under a level being picked. */
+		named?: boolean
+		/** After the single line, such as a control to change it. */
+		trailing?: Snippet
 	}
 
-	let { workspaces, covered, all, access, title }: Props = $props()
+	let { workspaces, covered, all, access, named = false, trailing }: Props = $props()
 
 	const listed = $derived(workspaces.filter((w) => all || covered.includes(w.id)))
+	const describe = (w: McpWorkspaceAccess) =>
+		[
+			accessLabel(w, access),
+			restriction(w, access),
+			accessHint(w, access),
+			connectsSeparately(w, all, covered, access)
+		].join('\n')
+	// Every workspace getting the same reads as one line; differing ones as one row each.
+	const same = $derived(
+		listed.length > 0 && listed.every((w) => describe(w) === describe(listed[0]))
+	)
 </script>
 
 {#snippet access_(workspace: McpWorkspaceAccess, badgeFirst: boolean)}
@@ -40,35 +55,31 @@
 	<Tooltip small>{restricted ?? accessHint(workspace, access)}</Tooltip>
 {/snippet}
 
-<!-- Under a level that is picked, so it names what the workspace makes of it. One workspace reads as a
-     line; several as rows, labels aligned right. -->
-{#if listed.length === 1}
+{#if same}
 	<div class="flex flex-wrap items-center gap-x-1.5 text-xs text-primary">
-		<span class="text-secondary">In {listed[0].name}:</span>
+		{#if named}
+			<span class="text-secondary">In {listed.map((w) => w.name).join(', ')}:</span>
+		{/if}
 		{@render access_(listed[0], false)}
+		{@render trailing?.()}
 	</div>
-	{#if connectsSeparately(listed[0], all, covered, access)}
+	{#if listed.length === 1 && connectsSeparately(listed[0], all, covered, access)}
 		<ClipboardPanel content={workspaceMcpUrl(listed[0].id)} size="sm" />
 	{/if}
 {:else if listed.length > 1}
-	<div class="flex flex-col gap-1">
-		{#if title}
-			<p class="text-xs font-semibold text-emphasis">{title}</p>
-		{/if}
-		<ul class="flex flex-col divide-y rounded-md border max-h-60 overflow-y-auto">
-			{#each listed as workspace (workspace.id)}
-				<li class="flex flex-col gap-1 px-2 py-1.5">
-					<div class="flex items-center justify-between gap-2">
-						<span class="text-xs text-emphasis truncate">{workspace.name}</span>
-						<span class="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
-							{@render access_(workspace, true)}
-						</span>
-					</div>
-					{#if connectsSeparately(workspace, all, covered, access)}
-						<ClipboardPanel content={workspaceMcpUrl(workspace.id)} size="sm" />
-					{/if}
-				</li>
-			{/each}
-		</ul>
-	</div>
+	<ul class="flex flex-col divide-y rounded-md border max-h-60 overflow-y-auto">
+		{#each listed as workspace (workspace.id)}
+			<li class="flex flex-col gap-1 px-2 py-1.5">
+				<div class="flex items-center justify-between gap-2">
+					<span class="text-xs text-emphasis truncate">{workspace.name}</span>
+					<span class="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
+						{@render access_(workspace, true)}
+					</span>
+				</div>
+				{#if connectsSeparately(workspace, all, covered, access)}
+					<ClipboardPanel content={workspaceMcpUrl(workspace.id)} size="sm" />
+				{/if}
+			</li>
+		{/each}
+	</ul>
 {/if}

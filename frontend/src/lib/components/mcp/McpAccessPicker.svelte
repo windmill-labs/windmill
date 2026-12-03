@@ -29,8 +29,7 @@
 <script lang="ts">
 	import McpScopeSelector from './McpScopeSelector.svelte'
 	import Select from '$lib/components/select/Select.svelte'
-	import McpToolsModal from './McpToolsModal.svelte'
-	import { Button } from '$lib/components/common'
+	import McpAccessSection from './McpAccessSection.svelte'
 	import type { Snippet } from 'svelte'
 	import { ACCESS_HINTS } from './workspaceAccess'
 
@@ -87,26 +86,17 @@
 				: ACCESS_SCOPES[access]
 	})
 
-	let toolsOpen = $state(false)
 	const toolsetAccess = $derived(access === 'selected' ? undefined : access)
 </script>
 
 <div class="flex flex-col gap-4">
-	<div>
-		<div class="mb-1 flex items-center gap-1.5">
-			<span class="text-emphasis text-xs font-semibold">Access</span>
-			{#if showTools && toolsetAccess}
-				<Button variant="default" unifiedSize="xs" onClick={() => (toolsOpen = true)}>
-					Show tools
-				</Button>
-			{/if}
-		</div>
+	<McpAccessSection tools={showTools && toolsetAccess ? { level: toolsetAccess } : undefined}>
 		<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
 		{#if access}
-			<p class="mt-1 text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
+			<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
 		{/if}
 		{@render belowAccess?.()}
-	</div>
+	</McpAccessSection>
 	{@render afterAccess?.()}
 	{#if access === 'selected'}
 		<!-- A selection names paths of one workspace, so switching workspace starts it over. -->
@@ -115,6 +105,3 @@
 		{/key}
 	{/if}
 </div>
-{#if toolsetAccess}
-	<McpToolsModal bind:open={toolsOpen} level={toolsetAccess} />
-{/if}

@@ -447,6 +447,7 @@
 				{#if mcpNarrowed}
 					<div class="mt-2">
 						<McpWorkspaceAccessList
+							named
 							workspaces={mcpWorkspaceAccess.current ?? []}
 							covered={mcpWorkspaces}
 							all={mcpAllWorkspaces}
