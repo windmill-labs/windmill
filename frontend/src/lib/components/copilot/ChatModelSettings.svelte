@@ -186,9 +186,8 @@
 		<div
 			class={twMerge('overflow-hidden', sec.maxHeight ?? 'max-h-48')}
 			role="status"
-			aria-busy="true"
-			aria-label="Loading"
 		>
+			<span class="sr-only">Loading models</span>
 			{#each { length: placeholderRows(sec.label) }, i (i)}
 				<div class="px-3 py-1.5">
 					<div class="h-4 w-3/4 rounded bg-surface-secondary animate-pulse"></div>
