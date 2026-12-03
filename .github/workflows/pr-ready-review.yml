@@ -107,8 +107,14 @@ jobs:
         id: ee
         env:
           EE_TOKEN: ${{ secrets.WINDMILL_EE_PRIVATE_ACCESS }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
         run: |
-          if [ -n "$EE_TOKEN" ]; then
+          # A fork's diff is written by someone outside the org and is read by the reviewer,
+          # so private EE sources are never placed beside it. Fails closed on an API error.
+          IS_FORK=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.repo.fork | if . == null then true else . end' 2>/dev/null || echo true)
+          if [ -n "$EE_TOKEN" ] && [ "$IS_FORK" = "false" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
             echo "ee_repo_ref=$(cat ./backend/ee-repo-ref.txt)" >> "$GITHUB_OUTPUT"
           else

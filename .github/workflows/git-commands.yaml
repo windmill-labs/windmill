@@ -133,7 +133,7 @@ jobs:
         run: |
           git add backend/.sqlx
           git commit -m "Update SQLx metadata"
-          git push origin ${{ env.BRANCH_NAME }}
+          git push origin "$BRANCH_NAME"
 
       - name: Comment on PR - Completed
         uses: actions/github-script@v6.4.1
