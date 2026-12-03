@@ -384,7 +384,7 @@
 								? 'Flow version'
 								: 'Script hash'
 					}: ${fullValue}`
-				: fullValue}
+				: (config.getTitle?.(job) ?? fullValue)}
 		>
 			<span class="truncate flex-shrink min-w-0">{displayValue}</span>
 			<ExternalLink size={12} class="flex-shrink-0" />
