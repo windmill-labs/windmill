@@ -7,6 +7,18 @@ FROM usr_to_group
 WHERE group_ = 'all'
    OR NOT EXISTS (SELECT 1 FROM instance_group WHERE instance_group.name = usr_to_group.group_);
 
+-- Every group a user is in for a workspace: the workspace groups left by the view above, plus
+-- their instance groups. Resolve membership through this rather than either table alone.
+CREATE FUNCTION user_groups(p_workspace_id varchar, p_username varchar, p_email varchar)
+ RETURNS SETOF varchar
+ LANGUAGE sql
+ STABLE
+AS $$
+    SELECT group_ FROM effective_usr_to_group WHERE workspace_id = p_workspace_id AND usr = p_username
+  UNION ALL
+    SELECT igroup FROM email_to_igroup WHERE email = p_email
+$$;
+
 CREATE OR REPLACE FUNCTION list_ws_specific_versions(seed_workspace text, user_email text, item_kind text, item_path text)
  RETURNS TABLE(ws character varying)
  LANGUAGE plpgsql
@@ -78,21 +90,10 @@ BEGIN
                     COALESCE(string_agg(g, ','), ''),
                     COALESCE(string_agg('g/' || g, ','), '')
                 INTO groups_csv, pgroups_csv
-                FROM (
-                    SELECT group_ AS g FROM effective_usr_to_group usr_to_group
-                    WHERE usr_to_group.usr = usr_row.username
-                      AND usr_to_group.workspace_id = rel.ws_id
-                  UNION ALL
-                    SELECT igroup FROM email_to_igroup WHERE email = user_email
-                ) gs;
+                FROM user_groups(rel.ws_id, usr_row.username, user_email) g;
 
                 user_perms := ARRAY['u/' || usr_row.username] || ARRAY(
-                    SELECT 'g/' || g FROM (
-                        SELECT group_ AS g FROM effective_usr_to_group usr_to_group
-                        WHERE usr = usr_row.username AND workspace_id = rel.ws_id
-                      UNION ALL
-                        SELECT igroup FROM email_to_igroup WHERE email = user_email
-                    ) gs2
+                    SELECT 'g/' || g FROM user_groups(rel.ws_id, usr_row.username, user_email) g
                 );
 
                 -- folders_read: every folder the user can see (write implies read);

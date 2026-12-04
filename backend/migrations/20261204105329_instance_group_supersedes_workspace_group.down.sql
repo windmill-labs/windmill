@@ -145,4 +145,5 @@ $function$
 
 ;
 
+DROP FUNCTION user_groups(varchar, varchar, varchar);
 DROP VIEW effective_usr_to_group;

@@ -13365,13 +13365,10 @@ async fn list_password_login_members(
     let members = sqlx::query_as!(
         PasswordLoginMember,
         r#"SELECT u.username, u.email,
-                  array_cat(COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}'),
-                            ARRAY(SELECT igroup FROM email_to_igroup WHERE email = u.email)) AS "groups!"
+                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS "groups!"
            FROM usr u
            JOIN password p ON p.email = u.email AND p.login_type = 'password'
-           LEFT JOIN effective_usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.workspace_id = $1 AND NOT u.is_service_account
-           GROUP BY u.username, u.email
            ORDER BY u.username"#,
         &w_id,
     )

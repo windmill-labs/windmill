@@ -692,9 +692,9 @@ pub async fn get_groups_for_user<'e, E: sqlx::PgExecutor<'e>>(
     db: E,
 ) -> Result<Vec<String>> {
     let groups = sqlx::query_scalar!(
-        "SELECT group_ FROM effective_usr_to_group WHERE usr = $1 AND workspace_id = $2 UNION ALL SELECT igroup FROM email_to_igroup WHERE email = $3",
-        username,
+        "SELECT g FROM user_groups($1, $2, $3) g",
         w_id,
+        username,
         email
     )
     .fetch_all(db)
