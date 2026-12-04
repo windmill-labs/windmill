@@ -61,6 +61,8 @@ const APPROVAL_FLOW: &str = "9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a";
 const LOGIN_APPROVAL_FLOW: &str = "9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c";
 // Same step, on a run the viewer launched through an app running test-user-2's flow.
 const LAUNCHED_APPROVAL_FLOW: &str = "9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e";
+// Same step, in a sub-flow the viewer can read under a root flow they can't.
+const SHARED_SUBFLOW_APPROVAL: &str = "8e8e8e8e-8e8e-8e8e-8e8e-8e8e8e8e8e8e";
 
 // Secrets that must never leak to an unauthorized viewer.
 const RESULT_SECRET: &str = "RESULT_SECRET";
@@ -247,14 +249,17 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
         status.is_success(),
         "owner, login step (got {status}): {body}"
     );
-    // Home lists the same: not the run the viewer can't read, but the one they launched.
+    // Home lists the same: not the run the viewer can't read, but the one they launched and
+    // the sub-flow they can read under a root they can't.
     let (status, body) = get(&authed_base, "approvals/waiting", Some("SECRET_TOKEN_3")).await;
     assert!(
         status.is_success(),
         "approvals/waiting (got {status}): {body}"
     );
     assert!(
-        !body.contains(LOGIN_APPROVAL_FLOW) && body.contains(LAUNCHED_APPROVAL_FLOW),
+        !body.contains(LOGIN_APPROVAL_FLOW)
+            && body.contains(LAUNCHED_APPROVAL_FLOW)
+            && body.contains(SHARED_SUBFLOW_APPROVAL),
         "viewer's Home approvals: {body}"
     );
 

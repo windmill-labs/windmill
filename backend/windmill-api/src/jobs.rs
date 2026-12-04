@@ -6229,29 +6229,16 @@ async fn list_waiting_approvals(
         })
         .collect();
 
-    let root_ids: Vec<Uuid> = candidates
-        .iter()
-        .filter(|(_, names_groups)| !names_groups)
-        .map(|(r, _)| r.root_job_id)
-        .collect();
-    let readable: std::collections::HashSet<Uuid> = if root_ids.is_empty() {
-        Default::default()
-    } else {
-        let mut tx = user_db.begin(&authed).await?;
-        let ids = sqlx::query_scalar!("SELECT id FROM v2_job WHERE id = ANY($1)", &root_ids)
-            .fetch_all(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        ids.into_iter().collect()
-    };
-
-    let listed: Vec<WaitingApproval> = candidates
-        .into_iter()
-        .filter_map(|(r, names_groups)| {
-            // `created_by == username` is `require_job_read_access`'s grant to whoever launched
-            // the run (an app's viewer on its publisher's flow), which RLS alone doesn't give.
-            let reads = r.created_by == authed.username || readable.contains(&r.root_job_id);
-            (names_groups || reads).then(|| WaitingApproval {
+    // The same read check as the approval page and its resume, so Home lists exactly the
+    // approvals they would let the caller answer.
+    let mut listed: Vec<WaitingApproval> = Vec::new();
+    for (r, names_groups) in candidates {
+        let reads = names_groups
+            || require_job_read_access(&db, &user_db, &authed, &w_id, &r.id, &r.created_by, None)
+                .await
+                .is_ok();
+        if reads {
+            listed.push(WaitingApproval {
                 job_id: r.id,
                 flow_path: r.flow_path,
                 flow_summary: r.flow_summary,
@@ -6260,9 +6247,9 @@ async fn list_waiting_approvals(
                 created_at: r.created_at,
                 approvals: r.approvals,
                 required_approvals: r.required_approvals,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     let total = listed.len();
     let approvals = listed
         .into_iter()
