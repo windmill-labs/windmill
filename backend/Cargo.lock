@@ -16279,6 +16279,7 @@ dependencies = [
  "uuid",
  "windmill-api-auth",
  "windmill-api-client",
+ "windmill-api-groups",
  "windmill-common",
  "windmill-git-sync",
  "windmill-native-triggers",

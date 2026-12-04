@@ -21,63 +21,11 @@ pub(crate) async fn refuse_name_with_leftovers(
     if authed.is_admin {
         return Ok(());
     }
-    // The path tables are those whose RLS policies grant by folder or group name, plus drafts.
-    // History (jobs, trigger_history) is left out: no index serves a prefix match on its path, and
-    // trigger_history is never pruned, so counting it would lock a name for good.
-    let in_use = sqlx::query_scalar!(
-        r#"SELECT
-            EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM app WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM raw_app WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM resource WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM eval_dataset WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM schedule WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM draft WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM http_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM websocket_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM kafka_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM postgres_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM mqtt_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM amqp_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM nats_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM sqs_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM gcp_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM azure_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM email_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM capture_config WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM capture WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM app WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM raw_app WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM resource WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM eval_dataset WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM schedule WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM folder WHERE workspace_id = $1 AND (extra_perms ? $2 OR $2 = ANY(owners)))
-            OR EXISTS(SELECT 1 FROM volume WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM http_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM websocket_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM kafka_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM postgres_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM mqtt_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM amqp_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM nats_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM sqs_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM gcp_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM azure_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM email_trigger WHERE workspace_id = $1 AND extra_perms ? $2)
-            OR EXISTS(SELECT 1 FROM workspace_protection_rule WHERE workspace_id = $1
-                AND starts_with($2, 'g/') AND substr($2, 3) = ANY(bypass_groups))
-            AS "in_use!""#,
-        w_id,
-        principal,
-    )
-    .fetch_one(db)
-    .await?;
+    let in_use: bool = sqlx::query_scalar(&LEFTOVERS_QUERY)
+        .bind(w_id)
+        .bind(principal)
+        .fetch_one(db)
+        .await?;
     if in_use {
         return Err(Error::BadRequest(format!(
             "Items or permissions still refer to {principal}. Only a workspace admin can create it again."
@@ -85,6 +33,88 @@ pub(crate) async fn refuse_name_with_leftovers(
     }
     Ok(())
 }
+
+/// Tables whose RLS policies grant by the folder or group name in `path`, plus `draft`.
+/// `test_name_leftover_tables_cover_schema` fails when a table granting by name is in neither
+/// this list nor `NAME_LEFTOVER_EXCLUDED`.
+pub const NAME_LEFTOVER_PATH_TABLES: &[&str] = &[
+    "script",
+    "flow",
+    "app",
+    "raw_app",
+    "resource",
+    "variable",
+    "eval_dataset",
+    "schedule",
+    "draft",
+    "http_trigger",
+    "websocket_trigger",
+    "kafka_trigger",
+    "postgres_trigger",
+    "mqtt_trigger",
+    "amqp_trigger",
+    "nats_trigger",
+    "sqs_trigger",
+    "gcp_trigger",
+    "azure_trigger",
+    "email_trigger",
+    "capture_config",
+    "capture",
+];
+
+/// Tables with an `extra_perms` column, whose keys name `g/<group>` principals.
+pub const NAME_LEFTOVER_EXTRA_PERMS_TABLES: &[&str] = &[
+    "script",
+    "flow",
+    "app",
+    "raw_app",
+    "resource",
+    "variable",
+    "eval_dataset",
+    "schedule",
+    "group_",
+    "folder",
+    "volume",
+    "http_trigger",
+    "websocket_trigger",
+    "kafka_trigger",
+    "postgres_trigger",
+    "mqtt_trigger",
+    "amqp_trigger",
+    "nats_trigger",
+    "sqs_trigger",
+    "gcp_trigger",
+    "azure_trigger",
+    "email_trigger",
+];
+
+/// History is left out: no index serves a prefix match on its path, and `trigger_history` is
+/// never pruned, so counting it would lock a name for good.
+pub const NAME_LEFTOVER_EXCLUDED: &[&str] = &["v2_job", "trigger_history"];
+
+static LEFTOVERS_QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let path = NAME_LEFTOVER_PATH_TABLES.iter().map(|t| {
+        format!(
+            "EXISTS(SELECT 1 FROM {t} WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))"
+        )
+    });
+    let perms = NAME_LEFTOVER_EXTRA_PERMS_TABLES
+        .iter()
+        .map(|t| format!("EXISTS(SELECT 1 FROM {t} WHERE workspace_id = $1 AND extra_perms ? $2)"));
+    let other = [
+        "EXISTS(SELECT 1 FROM folder WHERE workspace_id = $1 AND $2 = ANY(owners))".to_string(),
+        "EXISTS(SELECT 1 FROM workspace_protection_rule WHERE workspace_id = $1 \
+         AND starts_with($2, 'g/') AND substr($2, 3) = ANY(bypass_groups))"
+            .to_string(),
+    ];
+    format!(
+        "SELECT {}",
+        path.chain(perms)
+            .chain(other)
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    )
+});
 
 /// The public demo workspace on the managed cloud is kept clean and consistent by
 /// restricting folder creation, item sharing, and group creation for non-admins.

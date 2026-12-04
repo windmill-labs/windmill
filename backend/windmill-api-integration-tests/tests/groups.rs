@@ -1152,6 +1152,42 @@ async fn test_reserved_group_names_admin_only(db: Pool<Postgres>) -> anyhow::Res
     Ok(())
 }
 
+/// A table that grants access by folder or group name must be counted when the name is reused,
+/// or be excluded on purpose.
+#[sqlx::test(migrations = "../migrations")]
+async fn test_name_leftover_tables_cover_schema(db: Pool<Postgres>) -> anyhow::Result<()> {
+    use windmill_api_groups::{
+        NAME_LEFTOVER_EXCLUDED, NAME_LEFTOVER_EXTRA_PERMS_TABLES, NAME_LEFTOVER_PATH_TABLES,
+    };
+    let by_name: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT tablename::text FROM pg_policies WHERE schemaname = 'public'
+         AND coalesce(qual, '') || coalesce(with_check, '') ~ 'session\\.(folders|groups)'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let with_perms: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT table_name::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND column_name = 'extra_perms'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let missing: Vec<_> = by_name
+        .iter()
+        .filter(|t| !NAME_LEFTOVER_PATH_TABLES.contains(&t.as_str()))
+        .chain(
+            with_perms
+                .iter()
+                .filter(|t| !NAME_LEFTOVER_EXTRA_PERMS_TABLES.contains(&t.as_str())),
+        )
+        .filter(|t| !NAME_LEFTOVER_EXCLUDED.contains(&t.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "add {missing:?} to the lists in windmill-api-groups/src/lib.rs"
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_name_reuse_refused_while_referenced(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
