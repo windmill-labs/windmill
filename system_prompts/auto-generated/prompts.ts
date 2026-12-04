@@ -6317,7 +6317,7 @@ main <- function(x) {
 }
 \`\`\`
 
-The sourced script is the latest deployed version, read with the permissions of the job, and the packages it loads are installed with the script's own. Only a string path starting with \`/f/\`, \`/u/\`, \`./\` or \`../\` names a Windmill script; R handles any other \`source()\` itself.
+The sourced script is the latest deployed version, read with the permissions of the job, and the packages it loads are installed with the script's own. A string path starting with \`/f/\` or \`/u/\` must name a script; one starting with \`./\` or \`../\` that names no script, such as a file a previous flow step wrote, is left to R. Keep \`main\` out of the scripts you source: the last definition of \`main\` is the one that runs.
 
 ## Resources and Variables
 

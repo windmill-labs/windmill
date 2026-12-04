@@ -13,6 +13,7 @@ use uuid::Uuid;
 use windmill_common::{
     client::AuthedClient,
     error::Error,
+    jobs::JobKind,
     sensitive_log_masks,
     utils::calculate_hash,
     worker::{write_file, Connection, RlangAnnotations},
@@ -380,7 +381,29 @@ pub async fn handle_r_job<'a>(
     }
 
     // --- Sourced scripts ---
-    let imports = source_imports(args.inner_content, args.job.runnable_path(), args.client).await?;
+    // Only a preview may name not yet deployed scripts: the args of a deployed run are the
+    // caller's, who must not swap the code a deployed script sources.
+    let temp_script_refs: Option<HashMap<String, String>> =
+        if matches!(args.job.kind, JobKind::Preview) {
+            args.job
+                .args
+                .as_ref()
+                .and_then(|x| x.get("_TEMP_SCRIPT_REFS"))
+                .and_then(|v| serde_json::from_str(v.get()).ok())
+        } else {
+            None
+        };
+    let imports = source_imports(
+        args.inner_content,
+        args.job.runnable_path(),
+        args.client,
+        temp_script_refs.as_ref(),
+    )
+    .await?;
+    if let Some((path, _, reason)) = imports.missing.iter().find(|(_, relative, _)| !relative) {
+        return Err(Error::ExecutionErr(format!("source() of {path}: {reason}")));
+    }
+    let imports = imports.scripts;
     let local_root = if jailed {
         "/tmp/wm_imports".to_string()
     } else {
@@ -522,24 +545,42 @@ pub async fn handle_r_job<'a>(
     }
 }
 
-/// The scripts that R code `source()`s, transitively, with their code, read through the API as
-/// the job so that its permissions apply.
+/// What R code `source()`s, transitively, read through the API as the job so that its
+/// permissions apply.
+#[derive(Default)]
+pub struct SourceImports {
+    /// Each sourced script's path and code.
+    pub scripts: Vec<(String, String)>,
+    /// The imports that name no script the job can read: path, whether written `./` or `../`,
+    /// and why.
+    pub missing: Vec<(String, bool, String)>,
+}
+
+/// `temp_script_refs` maps a path to the hash of a script the CLI holds but has not deployed.
 pub async fn source_imports(
     code: &str,
     script_path: &str,
     client: &AuthedClient,
-) -> Result<Vec<(String, String)>, Error> {
-    let mut found: Vec<(String, String)> = vec![];
-    let mut queue: Vec<String> = parse_r_source_imports(code, script_path)?
+    temp_script_refs: Option<&HashMap<String, String>>,
+) -> Result<SourceImports, Error> {
+    let mut found = SourceImports::default();
+    let mut queue: Vec<(String, bool)> = parse_r_source_imports(code, script_path)?
         .into_iter()
-        .map(|i| i.path)
+        .map(|i| (i.path, i.relative))
         .collect();
-    while let Some(path) = queue.pop() {
-        if path == script_path || found.iter().any(|(p, _)| *p == path) {
+    while let Some((path, relative)) = queue.pop() {
+        if path == script_path
+            || found.scripts.iter().any(|(p, _)| *p == path)
+            || found.missing.iter().any(|(p, _, _)| *p == path)
+        {
             continue;
         }
+        let temp_hash = temp_script_refs
+            .and_then(|refs| refs.get(&path))
+            .map(|hash| format!("?temp_script_hash={hash}"))
+            .unwrap_or_default();
         let url = format!(
-            "{}/api/w/{}/scripts/raw/p/{path}.r",
+            "{}/api/w/{}/scripts/raw/p/{path}.r{temp_hash}",
             client.base_internal_url, client.workspace
         );
         let response = client
@@ -547,10 +588,12 @@ pub async fn source_imports(
             .await
             .map_err(|e| Error::ExecutionErr(format!("could not read the script {path}: {e}")))?;
         if !response.status().is_success() {
-            return Err(Error::ExecutionErr(format!(
-                "source() of {path}: no script there that this job can read ({})",
+            let reason = format!(
+                "no script there that this job can read ({})",
                 response.status()
-            )));
+            );
+            found.missing.push((path, relative, reason));
+            continue;
         }
         let content = response
             .text()
@@ -559,9 +602,9 @@ pub async fn source_imports(
         queue.extend(
             parse_r_source_imports(&content, &path)?
                 .into_iter()
-                .map(|i| i.path),
+                .map(|i| (i.path, i.relative)),
         );
-        found.push((path, content));
+        found.scripts.push((path, content));
     }
     Ok(found)
 }
@@ -576,16 +619,19 @@ pub fn with_source_imports(code: &str, imports: &[(String, String)]) -> String {
     all
 }
 
-/// Points each `source()` of a Windmill script at its file under `local_root`.
+/// Points each `source()` of one of `scripts` at its file under `local_root`. Any other
+/// `source()`, such as a `./` path that names a file next to the job, is left to R.
 fn rewrite_source_imports(
     code: &str,
     script_path: &str,
+    scripts: &[(String, String)],
     local_root: &str,
 ) -> Result<String, Error> {
     let mut code = code.to_string();
     for import in parse_r_source_imports(&code, script_path)?
         .into_iter()
         .rev()
+        .filter(|i| scripts.iter().any(|(path, _)| *path == i.path))
     {
         let local = escape_r_double_quoted(&format!("{local_root}/{}.r", import.path));
         code.replace_range(import.range, &format!("\"{local}\""));
@@ -607,9 +653,13 @@ async fn write_source_imports(
         if let Some(dir) = std::path::Path::new(&file).parent() {
             fs::create_dir_all(dir).await?;
         }
-        fs::write(&file, rewrite_source_imports(content, path, local_root)?).await?;
+        fs::write(
+            &file,
+            rewrite_source_imports(content, path, imports, local_root)?,
+        )
+        .await?;
     }
-    rewrite_source_imports(code, script_path, local_root)
+    rewrite_source_imports(code, script_path, imports, local_root)
 }
 
 pub async fn prepare<'a>(
@@ -1397,10 +1447,15 @@ mod tests {
 
     #[test]
     fn test_rewrite_source_imports() {
-        let code = "source(\"./lib/util\")\nsource(file = \"/f/shared/consts.r\", local = TRUE)\nsource(\"data.R\")\n";
+        let code = "source(\"./lib/util\")\nsource(file = \"/f/shared/consts.r\", local = TRUE)\nsource(\"./data.R\")\n";
+        // f/app/data is no script, so `./data.R` stays a file next to the job.
+        let scripts = [
+            ("f/app/lib/util".to_string(), String::new()),
+            ("f/shared/consts".to_string(), String::new()),
+        ];
         assert_eq!(
-            rewrite_source_imports(code, "f/app/main", "/tmp/wm_imports").unwrap(),
-            "source(\"/tmp/wm_imports/f/app/lib/util.r\")\nsource(file = \"/tmp/wm_imports/f/shared/consts.r\", local = TRUE)\nsource(\"data.R\")\n"
+            rewrite_source_imports(code, "f/app/main", &scripts, "/tmp/wm_imports").unwrap(),
+            "source(\"/tmp/wm_imports/f/app/lib/util.r\")\nsource(file = \"/tmp/wm_imports/f/shared/consts.r\", local = TRUE)\nsource(\"./data.R\")\n"
         );
     }
 

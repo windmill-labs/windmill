@@ -124,6 +124,9 @@ pub struct RSourceImport {
     pub range: std::ops::Range<usize>,
     /// The script it names, such as `f/lib/utils`.
     pub path: String,
+    /// Written `./...` or `../...`, so it may also be a file next to the job rather than a
+    /// script.
+    pub relative: bool,
 }
 
 /// The `source("...")` calls of R code that name a Windmill script: `/f/...` or `/u/...`, or
@@ -150,8 +153,8 @@ pub fn parse_r_source_imports(code: &str, script_path: &str) -> anyhow::Result<V
                 .filter(|v| v.kind() == "string");
             if let (true, Some(literal)) = (is_source, literal) {
                 let text = literal.utf8_text(code.as_bytes()).unwrap_or("");
-                if let Some(path) = windmill_source_path(text, script_path) {
-                    imports.push(RSourceImport { range: literal.byte_range(), path });
+                if let Some((path, relative)) = windmill_source_path(text, script_path) {
+                    imports.push(RSourceImport { range: literal.byte_range(), path, relative });
                 }
             }
         }
@@ -162,7 +165,7 @@ pub fn parse_r_source_imports(code: &str, script_path: &str) -> anyhow::Result<V
     Ok(imports)
 }
 
-fn windmill_source_path(literal: &str, script_path: &str) -> Option<String> {
+fn windmill_source_path(literal: &str, script_path: &str) -> Option<(String, bool)> {
     let quote = literal.chars().next().filter(|c| *c == '"' || *c == '\'')?;
     let raw = literal.strip_prefix(quote)?.strip_suffix(quote)?;
     if raw.contains('\\') {
@@ -172,9 +175,17 @@ fn windmill_source_path(literal: &str, script_path: &str) -> Option<String> {
         .strip_suffix(".r")
         .or_else(|| raw.strip_suffix(".R"))
         .unwrap_or(raw);
+    // Only the characters of a Windmill path, so the path fetched and the file written agree.
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    {
+        return None;
+    }
+    let relative = raw.starts_with("./") || raw.starts_with("../");
     let joined = if raw.starts_with("/f/") || raw.starts_with("/u/") {
         raw[1..].to_string()
-    } else if raw.starts_with("./") || raw.starts_with("../") {
+    } else if relative {
         let dir = script_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         format!("{dir}/{raw}")
     } else {
@@ -191,7 +202,7 @@ fn windmill_source_path(literal: &str, script_path: &str) -> Option<String> {
         }
     }
     let valid = matches!(parts.first(), Some(&"f") | Some(&"u")) && parts.len() >= 3;
-    valid.then(|| parts.join("/"))
+    valid.then(|| (parts.join("/"), relative))
 }
 
 /// The text of every comment in R code, each starting with `#`.
@@ -398,6 +409,10 @@ source("data/local_file.R")
 source(paste0("/f/lib/", name))
 x <- "source('/f/lib/not_a_call')"
 source("../../../escape")
+source("/f/../../x")
+source("/f/a/..")
+source("/f/a/b?temp_script_hash=1")
+source("/f/a/b%2Fc")
 "#;
         let imports = super::parse_r_source_imports(code, "f/scoring/models/main").unwrap();
         let paths: Vec<&str> = imports.iter().map(|i| i.path.as_str()).collect();
@@ -410,6 +425,8 @@ source("../../../escape")
             ]
         );
         assert_eq!(&code[imports[1].range.clone()], "'./helpers'");
+        let relative: Vec<bool> = imports.iter().map(|i| i.relative).collect();
+        assert_eq!(relative, [false, true, true]);
     }
 
     #[test]

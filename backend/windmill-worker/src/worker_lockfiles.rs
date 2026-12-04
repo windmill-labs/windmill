@@ -3803,8 +3803,23 @@ async fn capture_dependency_job(
                 token.to_string(),
                 None,
             );
-            let imports = r_executor::source_imports(job_raw_code, script_path, &client).await?;
-            let deps_code = r_executor::with_source_imports(job_raw_code, &imports);
+            let imports = r_executor::source_imports(
+                job_raw_code,
+                script_path,
+                &client,
+                temp_script_refs.as_ref(),
+            )
+            .await?;
+            for (path, _, reason) in &imports.missing {
+                append_logs(
+                    job_id,
+                    w_id,
+                    format!("\nsource() of {path}: {reason}. Its packages are not locked\n"),
+                    &Connection::Sql(db.clone()),
+                )
+                .await;
+            }
+            let deps_code = r_executor::with_source_imports(job_raw_code, &imports.scripts);
             match workspace_dependencies.get_r()? {
                 Some(lock) => {
                     r_executor::check_workspace_lock(
