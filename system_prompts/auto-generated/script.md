@@ -1259,6 +1259,22 @@ main <- function(x, name = "default", flag = TRUE) {
 - `jsonlite` is always available (used internally for argument parsing)
 - Return values must be JSON-serializable
 
+## Package versions
+
+Pin a package to an exact version with a `# pin: package@version` comment, on its `library()` line or on a line of its own. A pin also applies to packages the script only uses through another package, and to `jsonlite`:
+
+```r
+library(xgboost) # pin: xgboost@1.7.8.1
+# pin: Matrix@1.6-5
+# pin: jsonlite@1.8.8
+
+main <- function() {
+    # ...
+}
+```
+
+Packages without a pin resolve to the latest version the repository has for the worker's R version. A pinned version older than the repository's latest is built from source.
+
 ## Parameters
 
 R types map to Windmill types:
