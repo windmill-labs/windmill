@@ -144,9 +144,16 @@
 							: joined(paths),
 						...(setting.instructions ? ['with instructions'] : [])
 					].join(', ')
-				: gets
+				: // Following the role, what members get is the capabilities listed above.
+					effective === ROLE && canRun !== false
+					? ''
+					: gets
 		return body ? `${head} · ${body}` : head
 	})
+
+	const showUrls = $derived(
+		effective === 'runnables' ? !!workspace && !error && canRun !== false : effective !== 'off'
+	)
 
 	const globalUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
 	const workspaceUrl = $derived(workspace ? `${apiBaseUrl('mcp')}/api/mcp/w/${workspace}/mcp` : '')
@@ -192,12 +199,48 @@
 	}
 </script>
 
+{#snippet urls()}
+	{#if effective === 'runnables'}
+		{#if workspace && !error && canRun !== false}
+			<div class="flex flex-col gap-1">
+				<span class="text-2xs font-semibold text-emphasis">URL for members of this role</span>
+				<ClipboardPanel content={workspaceUrl} size="sm" />
+				<span class="text-2xs text-secondary">
+					They add it to their AI client and sign in. The global URL does not serve these tools.
+				</span>
+			</div>
+		{/if}
+	{:else if effective !== 'off'}
+		{#if workspace}
+			<div class="flex flex-col gap-1">
+				<span class="text-2xs font-semibold text-emphasis">URL for this workspace</span>
+				<ClipboardPanel content={workspaceUrl} size="sm" />
+				<span class="text-2xs font-semibold text-emphasis">URL for several workspaces</span>
+				<ClipboardPanel content={globalUrl} size="sm" />
+				<span class="text-2xs text-secondary">
+					Members add one to their AI client and sign in. With the second, they choose the
+					workspaces then.
+				</span>
+			</div>
+		{:else}
+			<div class="flex flex-col gap-1">
+				<span class="text-2xs font-semibold text-emphasis">URL for members</span>
+				<ClipboardPanel content={globalUrl} size="sm" />
+				<span class="text-2xs text-secondary">
+					They add it to their AI client, sign in and choose the workspaces. Each workspace also has
+					its own URL, in its role settings.
+				</span>
+			</div>
+		{/if}
+	{/if}
+{/snippet}
+
 <!-- A section and rows shaped like RoleCapabilitiesEditor's, so the role reads as one list. -->
 <div class="flex flex-col divide-y">
 	<span class="text-xs font-semibold text-secondary pb-1">MCP</span>
 	<div class="flex items-center gap-4 py-1.5">
 		<div class="flex flex-col grow min-w-0">
-			<span class="text-xs font-semibold text-emphasis">AI client access</span>
+			<span class="text-xs font-semibold text-emphasis">Access</span>
 			<span class="text-2xs text-secondary">{summary}</span>
 			{#if error}
 				<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
@@ -226,6 +269,9 @@
 			{/if}
 		</div>
 	</div>
+	{#if showUrls}
+		<div class="py-1.5">{@render urls()}</div>
+	{/if}
 </div>
 
 <Modal
@@ -296,39 +342,6 @@
 			{/if}
 			{#if (frozen || disabled) && setting.instructions}
 				<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
-			{/if}
-		{/if}
-		{#if effective === 'runnables'}
-			{#if workspace && !error && canRun !== false}
-				<div class="flex flex-col gap-1">
-					<span class="text-2xs font-semibold text-emphasis">URL for members of this role</span>
-					<ClipboardPanel content={workspaceUrl} size="sm" />
-					<span class="text-2xs text-secondary">
-						They add it to their AI client and sign in. The global URL does not serve these tools.
-					</span>
-				</div>
-			{/if}
-		{:else if effective !== 'off'}
-			{#if workspace}
-				<div class="flex flex-col gap-1">
-					<span class="text-2xs font-semibold text-emphasis">URL for this workspace</span>
-					<ClipboardPanel content={workspaceUrl} size="sm" />
-					<span class="text-2xs font-semibold text-emphasis">URL for several workspaces</span>
-					<ClipboardPanel content={globalUrl} size="sm" />
-					<span class="text-2xs text-secondary">
-						Members add one to their AI client and sign in. With the second, they choose the
-						workspaces then.
-					</span>
-				</div>
-			{:else}
-				<div class="flex flex-col gap-1">
-					<span class="text-2xs font-semibold text-emphasis">URL for members</span>
-					<ClipboardPanel content={globalUrl} size="sm" />
-					<span class="text-2xs text-secondary">
-						They add it to their AI client, sign in and choose the workspaces. Each workspace also
-						has its own URL, in its role settings.
-					</span>
-				</div>
 			{/if}
 		{/if}
 	</div>
