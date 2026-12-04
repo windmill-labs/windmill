@@ -1066,7 +1066,6 @@ pub fn toolset_service() -> Router {
 mod tests {
     use super::{
         locked, scoped_to_selection, serves_session_toolset, ProtectionRules, ProtectionRuleset,
-        SessionAccess,
     };
 
     #[test]
