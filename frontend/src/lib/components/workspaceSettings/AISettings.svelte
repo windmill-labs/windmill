@@ -326,8 +326,8 @@
 			.filter(([_, prompt]) => prompt.trim().length > 0)
 			.reduce((acc, [mode, prompt]) => ({ ...acc, [mode]: prompt }), {})
 
-		// The flags, the retention and the search API are what a workspace on instance
-		// defaults still stores of its own.
+		// The flags, the retention, the search API and the prompts are what a workspace on
+		// instance defaults still stores of its own.
 		const copilot_disabled = copilotDisabled ? true : undefined
 		const sessions_storage_disabled = sessionsStorageDisabled ? true : undefined
 		const sessions_retention_days = sessionsRetentionDays
@@ -349,7 +349,13 @@
 					sessions_retention_days,
 					web_search
 				}
-			: { copilot_disabled, sessions_storage_disabled, sessions_retention_days, web_search }
+			: {
+					custom_prompts: Object.keys(custom_prompts).length > 0 ? custom_prompts : undefined,
+					copilot_disabled,
+					sessions_storage_disabled,
+					sessions_retention_days,
+					web_search
+				}
 	}
 
 	// The server refuses anything outside this range; the input holds the same bounds.
@@ -691,7 +697,10 @@
 				assumed: getKnownModelContextWindow(model) === undefined
 			})}
 		/>
+	{/if}
 
+	<!-- A workspace's prompts apply on whichever providers serve it, instance defaults included. -->
+	{#if showWorkspaceOverrideEditor || promptScope === 'workspace'}
 		<SettingCard label="Custom system prompts" description={promptDescription}>
 			<div class="flex items-center gap-2 pt-1">
 				<Button
@@ -699,7 +708,7 @@
 					variant="default"
 					unifiedSize="sm"
 					startIcon={{ icon: Settings }}
-					disabled={Object.keys(aiProviders ?? {}).length === 0}
+					disabled={promptScope === 'instance' && Object.keys(aiProviders ?? {}).length === 0}
 				>
 					Configure AI prompts
 				</Button>

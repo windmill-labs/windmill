@@ -129,11 +129,7 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	let loading = $state(false)
 	let saving = $state(false)
 
-	// True when the workspace has no AI providers of its own (it uses instance defaults).
-	// In that case the backend never makes workspace custom_prompts effective, so a saved
-	// workspace prompt would be dead config — mirror the settings page and show it read-only.
-	let workspaceMissingProviders = $state(false)
-	let workspaceReadOnly = $derived(!isAdmin || workspaceMissingProviders || forkPending)
+	let workspaceReadOnly = $derived(!isAdmin || forkPending)
 	let readOnlyReason = $derived(
 		forkPending
 			? `This session has not created its workspace yet, so these would be saved to "${pendingForkParent()}" and given to every chat already in it. Send a message first.`
@@ -141,9 +137,7 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 				? `Checking your access to ${ws}.`
 				: roleUnknown
 					? `Could not read your access to ${ws}. Reopen this section to try again.`
-					: !isAdmin
-						? 'Only workspace admins can edit the workspace instructions.'
-						: 'This workspace uses instance AI defaults, so a workspace prompt would have no effect. Configure workspace AI providers in AI settings first.'
+					: 'Only workspace admins can edit the workspace instructions.'
 	)
 
 	let workspaceChanged = $derived(!workspaceReadOnly && workspaceDraft !== workspaceSaved)
@@ -255,14 +249,11 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			targetRole = { workspace: target, user: resolved }
 			const user = getUserCustomPrompts()[mode] ?? ''
 			// Seeded from the same source `saveWorkspace` writes to (the raw workspace
-			// ai_config), which also says whether the workspace has providers of its own.
-			// Non-admins cannot read raw settings, so they get the effective prompt.
+			// ai_config). Non-admins cannot read raw settings, so they get the effective prompt.
 			let workspace = aiChatManager.aiInfo?.customPrompts?.[mode] ?? ''
-			let missingProviders = false
 			if (isAdmin) {
 				try {
 					const settings = await WorkspaceService.getSettings({ workspace: target })
-					missingProviders = Object.keys(settings?.ai_config?.providers ?? {}).length === 0
 					workspace = settings?.ai_config?.custom_prompts?.[mode] ?? ''
 				} catch (err) {
 					sendUserToast(`Failed to load workspace AI prompt: ${err}`, true)
@@ -270,7 +261,6 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			}
 			await loadFolders(target, resolved)
 			if (seq !== loadSeq) return
-			workspaceMissingProviders = missingProviders
 			// Read before the assignments below move the baseline they compare against.
 			// Each half is then seeded only while it still holds what it was loaded with:
 			// the effect that starts this checks `dirty` before the request, not after it,
