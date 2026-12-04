@@ -3,9 +3,8 @@
 //! template (`EXTERNAL_PROMPT` in the chat's `global/core.ts`) and, per access profile, the
 //! flags and variables the generator computed for it: what the caller may do is decided there,
 //! and only rendered here. The profile is the token's scope and, for a full token, the caller's
-//! role in the workspace. The folder guidance differs per workspace, so a connection spanning
-//! several workspaces gets the rest up front and each workspace's part from
-//! `get_workspace_context`.
+//! role in the workspace. A connection spanning several workspaces gets the rules for its token
+//! up front, and `get_workspace_context` gives each workspace's instructions in full.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -258,11 +257,25 @@ fn folder_guidance(auth: &crate::db::ApiAuthed, profile: &Profile) -> String {
         .replace("{{readonly_folders}}", &folder_list(&readonly))
 }
 
-/// The workspace's skills and its admin-written instructions.
+/// The workspace's admin-written instructions and its skills.
 async fn appendix(ctx: &Ctx<'_>) -> String {
     let mut text = String::new();
     // Either lookup failing leaves its section out: a client that cannot connect at all
     // is worse than one that connects without the skills list.
+    if let Ok(info) = ctx.get(&ctx.ws("workspaces/get_copilot_info")).await {
+        let workspace = info
+            .pointer("/custom_prompts/global")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(workspace) = workspace {
+            text.push_str(
+                &PARTS
+                    .workspace_instructions
+                    .replace("{{workspace_instructions}}", workspace),
+            );
+        }
+    }
     if let Ok(skills) = list_skills(ctx).await {
         if !skills.is_empty() {
             text.push_str(&PARTS.skills_header);
@@ -279,40 +292,63 @@ async fn appendix(ctx: &Ctx<'_>) -> String {
             text.push_str(&lines);
         }
     }
-    if let Ok(info) = ctx.get(&ctx.ws("workspaces/get_copilot_info")).await {
-        let workspace = info
-            .pointer("/custom_prompts/global")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(workspace) = workspace {
-            text.push_str(
-                &PARTS
-                    .workspace_instructions
-                    .replace("{{workspace_instructions}}", workspace),
-            );
-        }
-    }
     text
 }
 
-/// The whole prompt, for a connection that reaches one workspace.
-pub(crate) async fn session_instructions(ctx: &Ctx<'_>, profile: &str) -> String {
+/// The whole prompt, for a connection that reaches one workspace. `initialize` sends it
+/// `cut` for clients that keep only its start; `get_workspace_context` returns it whole.
+pub(crate) async fn session_instructions(ctx: &Ctx<'_>, profile: &str, cut: bool) -> String {
     let profile = profile_for(profile);
-    let mut text = render(
+    let appendix = appendix(ctx).await;
+    let mut text = if cut {
+        format!("{CUT_NOTE}{}", leading(&appendix))
+    } else {
+        whole(&appendix)
+    };
+    text.push_str(&render(
         profile,
         ctx.auth.username(),
         &folder_guidance(ctx.auth, profile),
-    );
-    text.push_str(&appendix(ctx).await);
+    ));
     text
+}
+
+/// Some clients keep only the first 4096 characters of the instructions (Claude Code does),
+/// and the rendered prompt alone can exceed that. So the instructions say up front where to
+/// read them whole, and the workspace's own part goes next, cut short enough to leave room
+/// for the rules.
+const CUT_NOTE: &str = "Some clients cut these instructions short. If they seem to stop \
+                        mid-way, call get_workspace_context: it returns them in full.\n\n";
+const MAX_LEADING_APPENDIX_CHARS: usize = 1500;
+
+fn leading(appendix: &str) -> String {
+    let appendix = appendix.trim();
+    match appendix.char_indices().nth(MAX_LEADING_APPENDIX_CHARS) {
+        Some((cut, _)) => format!(
+            "{}\n… [cut short: get_workspace_context returns the rest]\n\n",
+            &appendix[..cut]
+        ),
+        None => whole(appendix),
+    }
+}
+
+fn whole(appendix: &str) -> String {
+    let appendix = appendix.trim();
+    if appendix.is_empty() {
+        String::new()
+    } else {
+        format!("{appendix}\n\n")
+    }
 }
 
 /// The prompt without anything specific to a workspace, for a connection that reaches
 /// several: usernames and roles are per workspace, so paths read `u/<username>/...` and a full
-/// token reads the unrestricted prompt until `workspace_context` narrows it.
+/// token reads the unrestricted prompt until `get_workspace_context` gives a workspace's own.
 pub(crate) fn generic_session_instructions(access: SessionAccess) -> String {
-    render(profile_for(generic_profile(access)), "<username>", "")
+    format!(
+        "{CUT_NOTE}{}",
+        render(profile_for(generic_profile(access)), "<username>", "")
+    )
 }
 
 fn generic_profile(access: SessionAccess) -> &'static str {
@@ -323,45 +359,21 @@ fn generic_profile(access: SessionAccess) -> &'static str {
     }
 }
 
-/// What `generic_session_instructions(token_access)` leaves out, for one workspace. A role or
-/// workspace that narrows the prompt gets its own in full, since its rules replace the general
-/// ones; `ctx.access` may be narrower than the token's.
-pub(crate) async fn workspace_context(
-    ctx: &Ctx<'_>,
-    profile: &str,
-    token_access: SessionAccess,
-) -> String {
-    let username = ctx.auth.username();
-    let header = format!(
-        "Workspace `{}`. Your username here is \"{username}\", so your personal paths are \
-         `u/{username}/<name>`.\n",
-        ctx.w_id
-    );
-    let profile = profile_for(profile);
-    let folders = folder_guidance(ctx.auth, profile);
-    // Roles that differ in name can read the same prompt, so the text decides.
-    let general =
-        render(profile, "", "") == render(profile_for(generic_profile(token_access)), "", "");
-    let body = if general {
-        folders.trim_end().to_string()
-    } else {
-        format!(
-            "Your access in this workspace is narrower than the general instructions assume. \
-             Here, these rules replace them:\n\n{}",
-            render(profile, username, &folders)
-        )
-    };
-    format!(
-        "{header}{}{}",
-        body.trim_start_matches('\n'),
-        appendix(ctx).await
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn a_long_appendix_is_cut_on_a_char_boundary_with_a_pointer() {
+        assert_eq!(leading("  \n"), "");
+        assert_eq!(leading("\n\nshort"), "short\n\n");
+        let long = "é".repeat(MAX_LEADING_APPENDIX_CHARS + 1);
+        let cut = leading(&long);
+        assert!(cut.starts_with(&"é".repeat(MAX_LEADING_APPENDIX_CHARS)));
+        assert!(!cut.starts_with(&long));
+        assert!(cut.contains("get_workspace_context"));
+    }
 
     #[test]
     fn folder_guidance_follows_the_template() {
