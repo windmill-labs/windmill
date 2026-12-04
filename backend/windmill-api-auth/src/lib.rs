@@ -638,6 +638,27 @@ pub fn ensure_scopes_within_caller(
     ensure_scopes_within(authed.scopes.as_deref(), requested_scopes)
 }
 
+/// Whether scopes mix MCP access with access to the regular API. The job tag fence narrows both.
+pub fn mixes_mcp_scopes(scopes: Option<&[String]>) -> bool {
+    let mut scopes = scopes
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| !s.starts_with("if_jobs:filter_tags:"))
+        .map(|s| s.starts_with("mcp:"));
+    scopes.next().is_some_and(|first| scopes.any(|s| s != first))
+}
+
+/// Refuses giving a token MCP scopes next to regular ones: an MCP token calls tools only, and a
+/// regular scope on it opens routes its MCP access level does not limit.
+pub fn ensure_mcp_scopes_unmixed(scopes: Option<&[String]>) -> error::Result<()> {
+    if mixes_mcp_scopes(scopes) {
+        return Err(Error::BadRequest(
+            "a token cannot mix MCP scopes with other scopes: create a token for each".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a credential holding `holder_scopes` covers `requested_scopes`, by the rules of
 /// [`ensure_scopes_within_caller`].
 pub fn ensure_scopes_within(

@@ -20,7 +20,10 @@ Symbols, not line numbers, are cited: they drift less.
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
   instance for `session` and `mcp-oauth-*` rows, within the notify poll (≤10 s), and
   `delete_token` also evicts at once on the instance serving it. Other labels deleted by other
-  paths stay cached until the TTL, which ignores the token's own expiration.
+  paths stay cached until the TTL, which ignores the token's own expiration. Deleting a workspace
+  drops every entry under its id (and `API_AUTHED_CACHE`'s), at once on the instance serving it
+  and elsewhere through `notify_workspace_auth_reset` within the poll, since the id can be created
+  again. A rename frees no id: the old one stays archived until deleted.
 - **Deleting a live MCP OAuth access token revokes its refresh grant**, by whatever path: the same
   trigger marks the `mcp_oauth_refresh_token` row issued with it (`access_token_hash`) revoked, so
   only that client's connection ends. A token past its expiration keeps its grant, since the
@@ -175,6 +178,13 @@ Symbols, not line numbers, are cited: they drift less.
   (`windmill-api-auth/src/lib.rs`) errors on `authed.job_id.is_some()`. A script that needs
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
   token stored as a secret, never `$WM_TOKEN`. Token scopes cannot narrow superadmin routes.
+- **A job token lasts as long as its job**: the `jwt_` arm (`job_token_job_live`) accepts one
+  only while its `job_id`, or a job up its `parent_job` chain, is in `v2_job_queue`, read through
+  a 30 s cache, so it stops working within about a minute of the job ending. The ancestors are
+  load-bearing: the worker keeps a finished step's token to fetch earlier results for the next
+  steps' inputs, up through every enclosing flow. Checking only the root is not enough: an error
+  or success handler flow is a child of the job it handles, which has already ended. A test
+  minting a job token needs a queued job (`queued_job_id`).
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

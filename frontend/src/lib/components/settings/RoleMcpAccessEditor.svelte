@@ -1,0 +1,242 @@
+<script lang="ts">
+	import Select from '$lib/components/select/Select.svelte'
+	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
+	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
+	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
+	import type { McpRoleSetting, RoleCapabilities } from '$lib/gen'
+	import { MCP_ROLE_LIMIT_LABELS, mcpSettingError } from '$lib/workspaceRoles'
+
+	type Access = McpRoleSetting['access']
+
+	interface Props {
+		setting: McpRoleSetting | undefined
+		/** The limit of the layer below, which an unset `setting` inherits. */
+		instanceLimit?: McpRoleSetting
+		/** The role is the instance's, overridden here: unset follows the instance's setting. */
+		inherits?: boolean
+		/** What the role allows; undefined while not known. */
+		caps?: RoleCapabilities
+		/** The workspace overriding the role. Without one the role is the instance's, which cannot
+		 * choose scripts and flows: their paths are a workspace's. */
+		workspace?: string
+		/** Without a valid license a stored setting keeps applying and can only be removed. */
+		frozen?: boolean
+		disabled?: boolean
+		onchange: (setting: McpRoleSetting | undefined) => void
+	}
+
+	let {
+		setting,
+		instanceLimit,
+		inherits = false,
+		caps,
+		workspace,
+		frozen = false,
+		disabled = false,
+		onchange
+	}: Props = $props()
+
+	const INHERIT = 'inherit'
+	const ROLE = 'follow_role'
+
+	const canRun = $derived(caps?.run)
+
+	function limitLabel(access: Access): string {
+		return access === ROLE ? 'What the role allows' : MCP_ROLE_LIMIT_LABELS[access]
+	}
+
+	function inheritedLabel(limit: McpRoleSetting): string {
+		const label = limitLabel(limit.access)
+		return `From instance (${label.charAt(0).toLowerCase()}${label.slice(1)})`
+	}
+
+	const effective = $derived(setting?.access ?? instanceLimit?.access ?? ROLE)
+	// Unset follows the layer below: the instance's setting, or the role itself.
+	const unset = $derived(inherits ? INHERIT : ROLE)
+	const selected = $derived(setting?.access ?? unset)
+
+	// Only what lowers the access: a role that cannot run already reads only, and gets nothing
+	// from running tools. Read only stays, since workspace admins holding the role still run. A
+	// stored entry stays listed.
+	const lowers = (value: Access) =>
+		value === 'off' ||
+		value === 'read_only' ||
+		(canRun !== false && (workspace !== undefined || value !== 'runnables'))
+
+	const items = $derived(
+		[
+			...(inherits ? [INHERIT] : []),
+			ROLE,
+			...(Object.keys(MCP_ROLE_LIMIT_LABELS) as Access[]).filter(
+				(value) => value === setting?.access || (!frozen && lowers(value))
+			)
+		]
+			// Frozen, a stored setting can only be removed.
+			.filter((value) => !frozen || value === selected || value === unset)
+			.filter((value, i, all) => all.indexOf(value) === i)
+			.map((value) => ({
+				value,
+				label:
+					value === INHERIT
+						? inheritedLabel(instanceLimit ?? { access: ROLE })
+						: limitLabel(value as Access)
+			}))
+	)
+
+	const error = $derived(mcpSettingError(setting, !workspace))
+
+	const joined = (items: string[]) =>
+		items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : (items[0] ?? '')
+
+	// What members of the role get, in the role's own terms: an operator on no limit is served the
+	// full toolset, but only what the role allows works.
+	const gets = $derived.by(() => {
+		if (effective === 'off') return 'Nothing: members of this role cannot connect an AI client.'
+		if (canRun === false) {
+			if (effective === 'runnables') return 'No tools: this role cannot run scripts and flows.'
+			// Workspace admins holding the role run all the same, unless read only holds them.
+			return effective === 'read_only'
+				? 'Explore and read. Nothing is run.'
+				: 'Explore and read. Nothing is run, except by workspace admins holding this role.'
+		}
+		if (effective === 'runnables') return 'These scripts and flows, each as its own tool.'
+		if (effective === 'read_only') return 'Explore and read. Nothing is run.'
+		if (effective === 'read_run') return 'Explore, and run deployed scripts, flows and agents.'
+		if (!caps) return 'Everything the role allows.'
+		const builds = [
+			...(caps.code ? ['scripts'] : []),
+			...(caps.flows !== 'none' ? ['flows'] : []),
+			...(caps.apps !== 'none' ? ['apps'] : [])
+		]
+		const manages = [
+			...(caps.manage_schedules ? ['schedules'] : []),
+			...(caps.manage_triggers ? ['triggers'] : [])
+		]
+		return [
+			'Explore, run',
+			...(builds.length ? [`build ${joined(builds)}`] : []),
+			...(manages.length ? [`manage ${joined(manages)}`] : [])
+		]
+			.join(', ')
+			.concat(builds.length ? '.' : '. No building.')
+	})
+
+	const globalUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
+	const workspaceUrl = $derived(workspace ? `${apiBaseUrl('mcp')}/api/mcp/w/${workspace}/mcp` : '')
+
+	function setAccess(value: string) {
+		if (value === selected) return
+		if (value === INHERIT) return onchange(undefined)
+		// Over an instance role, following the role is stored: it holds whatever the instance sets.
+		if (value === ROLE) return onchange(inherits ? { access: ROLE } : undefined)
+		onchange({ access: value as Access })
+	}
+
+	function setPaths(scripts: string[], flows: string[]) {
+		// Compared as sets: the selector rewrites the order of the paths it was given.
+		const key = (s: string[] | undefined) => JSON.stringify([...(s ?? [])].sort())
+		if (key(scripts) === key(setting?.scripts) && key(flows) === key(setting?.flows)) return
+		onchange({ access: 'runnables', scripts, flows })
+	}
+
+	function parsePaths(text: string): string[] {
+		return text
+			.split(',')
+			.map((p) => p.trim())
+			.filter((p) => p.length > 0)
+	}
+
+	function scopeOf(s: McpRoleSetting | undefined): string {
+		return [
+			...(s?.scripts?.length ? [`mcp:scripts:${s.scripts.join(',')}`] : []),
+			...(s?.flows?.length ? [`mcp:flows:${s.flows.join(',')}`] : [])
+		].join(' ')
+	}
+
+	function pathsOf(scope: string, kind: 'scripts' | 'flows'): string[] {
+		const prefix = `mcp:${kind}:`
+		const part = scope.split(' ').find((p) => p.startsWith(prefix))
+		return part ? parsePaths(part.slice(prefix.length)) : []
+	}
+</script>
+
+<div class="flex flex-col gap-2">
+	<div class="flex items-center gap-4">
+		<div class="flex flex-col grow min-w-0">
+			<span class="text-xs font-semibold text-emphasis">MCP access</span>
+			<span class="text-2xs text-secondary">
+				What an AI client may do for members of this role, admins holding it included, at most what
+				the role allows. Does not affect the chat in Windmill.
+			</span>
+		</div>
+		<!-- Lines up with the toggles and status column of RoleCapabilitiesEditor. -->
+		<div class="w-60 shrink-0">
+			<Select
+				size="sm"
+				{items}
+				disabled={disabled || (frozen && !setting)}
+				bind:value={() => selected, (v) => v && setAccess(v)}
+			/>
+		</div>
+		<div class="w-32 shrink-0"></div>
+	</div>
+	<span class="text-2xs text-primary">
+		<span class="font-semibold">Members get:</span>
+		{gets}
+	</span>
+	{#if setting?.access === 'runnables'}
+		{#if frozen || disabled}
+			<span class="text-2xs text-secondary font-mono break-all">
+				{[...(setting.scripts ?? []), ...(setting.flows ?? [])].join(', ')}
+			</span>
+		{:else if workspace}
+			<div class="rounded-md border p-3">
+				<McpScopeSelector
+					workspaceId={workspace}
+					pathsOnly
+					initialScope={scopeOf(setting)}
+					bind:scope={
+						() => scopeOf(setting),
+						(scope) => setPaths(pathsOf(scope, 'scripts'), pathsOf(scope, 'flows'))
+					}
+				/>
+			</div>
+		{/if}
+		{#if error}
+			<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
+		{/if}
+	{/if}
+	{#if effective === 'runnables'}
+		{#if workspace && !error && canRun !== false}
+			<div class="flex flex-col gap-1">
+				<span class="text-2xs font-semibold text-emphasis">URL for members of this role</span>
+				<ClipboardPanel content={workspaceUrl} size="sm" />
+				<span class="text-2xs text-secondary">
+					They add it to their AI client and sign in. The global URL does not serve these tools.
+				</span>
+			</div>
+		{/if}
+	{:else if effective !== 'off'}
+		{#if workspace}
+			<div class="flex flex-col gap-1">
+				<span class="text-2xs font-semibold text-emphasis">URL for this workspace</span>
+				<ClipboardPanel content={workspaceUrl} size="sm" />
+				<span class="text-2xs font-semibold text-emphasis">URL for several workspaces</span>
+				<ClipboardPanel content={globalUrl} size="sm" />
+				<span class="text-2xs text-secondary">
+					Members add one to their AI client and sign in. With the second, they choose the
+					workspaces then.
+				</span>
+			</div>
+		{:else}
+			<div class="flex flex-col gap-1">
+				<span class="text-2xs font-semibold text-emphasis">URL for members</span>
+				<ClipboardPanel content={globalUrl} size="sm" />
+				<span class="text-2xs text-secondary">
+					They add it to their AI client, sign in and choose the workspaces. Each workspace also has
+					its own URL, in its role settings.
+				</span>
+			</div>
+		{/if}
+	{/if}
+</div>

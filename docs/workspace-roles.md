@@ -57,6 +57,28 @@ Unlike `fork`, withdrawing `run` makes a role restricted: it is an enforced gate
 and the fast path is what spares every unrestricted caller a role lookup on each run. It does not
 change seats: a role is a full seat by what it authors, not by whether it runs.
 
+## MCP access
+
+A role may carry an MCP setting beside its capabilities (`McpRoleSetting`, EE): `follow_role`,
+`read_run`, `read_only`, `runnables` (listed scripts and flows as tools, nothing else) or `off`.
+`runnables` is refused on an instance role, since the paths are a workspace's. The setting
+is a maximum for every MCP connection of the role's members, whatever the token and whenever it was
+made, and never widens one; the in-app chat does not read it. Layers fall through as capabilities
+do, so `follow_role` is stored by a workspace lifting the instance's limit. It is not a capability:
+it must not restrict a role, cost a seat or reach an authoring gate.
+
+- Workspace admins are held to the setting of the role they carry, as `DisableDirectDeployment`
+  holds them. A superadmin who is no member carries no role.
+- `caller_mcp_limit` reads the member's role only where some role carries a limit. An error or a
+  role no longer defined refuses, unlike `can_run`, which fails open.
+- A connection to one workspace is served by the role, not the URL (`served_under_limit`):
+  `runnables` gets the tools server whatever the token, and an `mcp:all` token under another limit
+  the session toolset, since endpoint tools are never served under one. Where a connection covers
+  several workspaces the list is one for all, so the limit refuses at call time.
+- A selection intersects with the token's own (`McpScopeConfig::limited_by`).
+- A lapsed license freezes it as it does roles: it keeps applying and can be removed, not changed.
+  On Community it is ignored and refused at write.
+
 ## Forks
 
 A member's role carries into a fork: the forker, and every member `copy_members` or

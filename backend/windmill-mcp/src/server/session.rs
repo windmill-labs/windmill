@@ -5,7 +5,7 @@
 //! Every tool takes the workspace it acts in, whether the token reaches one workspace or
 //! several, so a client's tool schemas do not change with the token it signed in with.
 
-use crate::common::scope::{parse_mcp_scopes, McpScopeConfig};
+use crate::common::scope::{parse_mcp_scopes, McpLimit, McpScopeConfig};
 use crate::common::types::WorkspaceInfo;
 use crate::server::backend::{McpAuth, McpBackend, SessionAccess};
 use crate::server::endpoints::{list_workspaces_tool, with_workspace_id_arg};
@@ -30,7 +30,7 @@ use std::sync::Arc;
 /// `mcp:all`, and no scope from outside `mcp:` that confines the token to some routes
 /// or paths (`variables:read:f/x/*`): the tools call the API without a route scope, so
 /// that confinement would be lost here. The job tag fence is carried through instead.
-fn admits(scopes: &[String], all: bool) -> bool {
+pub fn admits(scopes: &[String], all: bool) -> bool {
     all && scopes
         .iter()
         .all(|s| s.starts_with("mcp:") || s.starts_with("if_jobs:filter_tags:"))
@@ -44,6 +44,34 @@ fn access<A: McpAuth>(auth: &A, scope: &McpScopeConfig) -> SessionAccess {
     } else {
         SessionAccess::Full
     }
+}
+
+/// The access a role's limit leaves the session toolset, or why it leaves none.
+pub fn session_limit(workspace_id: &str, limit: &McpLimit) -> Result<SessionAccess, ErrorData> {
+    match limit {
+        McpLimit::ReadAndRun => Ok(SessionAccess::ReadAndRun),
+        McpLimit::ReadOnly => Ok(SessionAccess::ReadOnly),
+        McpLimit::Runnables { .. } | McpLimit::Off => Err(limit_refusal(workspace_id, limit)),
+    }
+}
+
+/// Says what is allowed there instead, so the model does not retry.
+pub(super) fn limit_refusal(workspace_id: &str, limit: &McpLimit) -> ErrorData {
+    let allowed = match limit {
+        McpLimit::Off => "your role has no MCP access there".to_string(),
+        McpLimit::Runnables { .. } => format!(
+            "your role is limited there to chosen scripts and flows as tools, which a connection \
+             to that workspace's own MCP URL (/api/mcp/w/{workspace_id}/mcp) serves"
+        ),
+        McpLimit::ReadOnly => "your role is limited there to reading, through /api/mcp".to_string(),
+        McpLimit::ReadAndRun => {
+            "your role is limited there to reading and running, through /api/mcp".to_string()
+        }
+    };
+    ErrorData::invalid_params(
+        format!("Not available in workspace '{workspace_id}': {allowed}"),
+        None,
+    )
 }
 
 const GET_WORKSPACE_CONTEXT: &str = "get_workspace_context";
@@ -196,9 +224,19 @@ impl<B: McpBackend> SessionRunner<B> {
                     "Every tool takes a `workspace_id`: pass `{}`, the workspace this connection \
                      works in.\n\n{}",
                     only.id,
-                    self.backend
-                        .session_instructions(&auth, &only.id, access(&auth, &caller.scope))
-                        .await?
+                    match self.backend.mcp_limit(&auth, &only.id).await? {
+                        // Connecting succeeds so the client shows why no tool works there.
+                        Some(limit @ (McpLimit::Off | McpLimit::Runnables { .. })) =>
+                            limit_refusal(&only.id, &limit).message.into_owned(),
+                        _ =>
+                            self.backend
+                                .session_instructions(
+                                    &auth,
+                                    &only.id,
+                                    access(&auth, &caller.scope),
+                                )
+                                .await?,
+                    }
                 )
             }
             _ => {
@@ -288,6 +326,17 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
         // A bound token's one workspace decides its toolset as it decides its instructions:
         // a role there that cannot run gets the read-only tools.
         if let McpMode::Single(bound) = &caller.mode {
+            match self.backend.mcp_limit(&caller.auth, bound).await? {
+                Some(limit) => match session_limit(bound, &limit) {
+                    Ok(most) => access = access.min(most),
+                    Err(_) => {
+                        return Ok(ListToolsResult::with_all_items(tools)
+                            .with_ttl_ms(LIST_TTL_MS)
+                            .with_cache_scope(LIST_CACHE_SCOPE))
+                    }
+                },
+                None => {}
+            }
             if access != SessionAccess::ReadOnly
                 && !self
                     .backend
@@ -371,8 +420,26 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
         let caller = Self::caller(&context)?;
         if request.name == "list_workspaces" {
             let workspaces = self.workspaces(&caller).await?;
+            let accesses = self
+                .backend
+                .workspace_accesses(
+                    &caller.auth,
+                    &workspaces,
+                    access(&caller.auth, &caller.scope),
+                )
+                .await?;
+            let listed: Vec<Value> = workspaces
+                .iter()
+                .map(|w| {
+                    let mut entry = serde_json::json!({ "id": w.id, "name": w.name });
+                    if let Some(access) = accesses.get(&w.id) {
+                        entry["access"] = (*access).into();
+                    }
+                    entry
+                })
+                .collect();
             return Ok(CallToolResult::success(vec![ContentBlock::text(
-                serde_json::to_string_pretty(&workspaces).unwrap_or_default(),
+                serde_json::to_string_pretty(&listed).unwrap_or_default(),
             )])
             .into());
         }
@@ -391,7 +458,7 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
             let text = self
                 .backend
                 .workspace_context(&auth, &workspace_id, access(&auth, &caller.scope))
-                .await;
+                .await?;
             return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
         }
         let result = self

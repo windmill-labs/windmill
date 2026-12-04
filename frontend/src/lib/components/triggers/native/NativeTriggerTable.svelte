@@ -10,7 +10,8 @@
 	import Button from '$lib/components/common/button/Button.svelte'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
-	import { Eye, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { Eye, List, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { MediaQuery } from 'svelte/reactivity'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import { isNewTabClick } from '$lib/navigation'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
@@ -37,6 +38,11 @@
 	let { service, triggers = [], loading = false, onEdit, onRecreate, onUpdate }: Props = $props()
 
 	const serviceConfig = $derived(getServiceConfig(service))
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
+	// A native trigger's runs record its external id as their trigger.
+	const runsHref = (externalId: string) =>
+		`/runs?trigger_path=${encodeURIComponent(externalId)}&job_trigger_kind=${service}`
 	let deleteConfirmationOpen = $state(false)
 	let triggerToDelete = $state<ExtendedNativeTrigger | null>(null)
 	let isDeleting = $state(false)
@@ -175,6 +181,15 @@
 								hideDropdown
 							/>
 							<Button
+								href={runsHref(trigger.external_id)}
+								unifiedSize="md"
+								startIcon={{ icon: List }}
+								variant="subtle"
+								wrapperClasses="max-md:hidden"
+							>
+								Runs
+							</Button>
+							<Button
 								on:click={() => onEdit?.(trigger)}
 								unifiedSize="md"
 								startIcon={{ icon: canEdit ? Pen : Eye }}
@@ -194,7 +209,14 @@
 									{
 										displayName: canEdit ? 'Edit' : 'View',
 										icon: canEdit ? Pen : Eye,
+										hide: wide.current,
 										action: () => onEdit?.(trigger)
+									},
+									{
+										displayName: 'View runs',
+										icon: List,
+										hide: wide.current,
+										href: runsHref(trigger.external_id)
 									},
 									{
 										displayName: 'Delete',

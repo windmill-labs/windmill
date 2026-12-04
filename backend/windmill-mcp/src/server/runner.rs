@@ -4,7 +4,7 @@
 //! and delegates to a McpBackend for actual functionality.
 
 use crate::common::schema::extract_resource_types_from_schema;
-use crate::common::scope::parse_mcp_scopes;
+use crate::common::scope::{parse_mcp_scopes, McpLimit};
 use crate::common::transform::{
     assign_tool_names, extract_hub_version_id_from_hashed, extract_path_prefix_from_hashed,
     is_encoded_tool_name, parse_tool_prefix, reverse_transform, reverse_transform_key,
@@ -19,6 +19,7 @@ use crate::server::endpoints::{
     endpoint_tool_to_mcp_tool, endpoint_tool_to_mcp_tool_multi, list_workspaces_tool, EndpointTool,
 };
 use crate::server::list_changes::ListChanges;
+use crate::server::session::limit_refusal;
 use crate::server::tools::create_tool_from_item;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -647,6 +648,13 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         scope_config.no_endpoints |= no_endpoints;
 
         // v1 has no read-and-run access: such a token reads only.
+        // Multi-workspace mode lists before any workspace is named: a role's limit refuses there
+        // at call time.
+        if let McpMode::Single(workspace_id) = &mode {
+            if let Some(limit) = self.backend.mcp_limit(&auth, workspace_id).await? {
+                scope_config = scope_config.limited_by(&limit);
+            }
+        }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
         match mode {
@@ -675,6 +683,20 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         let mut scope_config =
             parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
         scope_config.no_endpoints |= no_endpoints;
+        // Refused in the single-workspace arm, so the refusal is audited as any other.
+        let mut refused = None;
+        if let McpMode::Single(workspace_id) = &mode {
+            match self.backend.mcp_limit(&auth, workspace_id).await {
+                Ok(Some(limit)) => {
+                    if matches!(limit, McpLimit::Off | McpLimit::ReadOnly) {
+                        refused = Some(limit_refusal(workspace_id, &limit));
+                    }
+                    scope_config = scope_config.limited_by(&limit);
+                }
+                Ok(None) => {}
+                Err(e) => refused = Some(e),
+            }
+        }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
@@ -684,17 +706,21 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         // client for input, so the MRTR variants of `CallToolResponse` are never built.
         let result = match mode {
             McpMode::Single(workspace_id) => {
-                let result = self
-                    .call_tool_single(
-                        &auth,
-                        &workspace_id,
-                        &scope_config,
-                        read_only,
-                        request.name.clone(),
-                        args,
-                        &mcp_request,
-                    )
-                    .await;
+                let result = match refused {
+                    Some(e) => Err(e),
+                    None => {
+                        self.call_tool_single(
+                            &auth,
+                            &workspace_id,
+                            &scope_config,
+                            read_only,
+                            request.name.clone(),
+                            args,
+                            &mcp_request,
+                        )
+                        .await
+                    }
+                };
                 let refusal = result.as_ref().err().map(|e| e.message.as_ref());
                 self.backend
                     .after_tool_call(&auth, &workspace_id, &request.name, refusal)
@@ -1294,6 +1320,10 @@ impl<B: McpBackend> Runner<B> {
                 .resolve_workspace_auth(token, &workspace_id)
                 .await
                 .map_err(|e| ErrorData::internal_error(e.message, None))?;
+            // Endpoint tools, the only ones here, are never served under a role's limit.
+            if let Some(limit) = self.backend.mcp_limit(&resolved, &workspace_id).await? {
+                return Err(limit_refusal(&workspace_id, &limit));
+            }
             (workspace_id, resolved)
         } else {
             (String::new(), base_auth.clone())
