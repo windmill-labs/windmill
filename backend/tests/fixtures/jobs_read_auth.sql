@@ -385,3 +385,20 @@ INSERT INTO public.v2_job (
 INSERT INTO public.v2_job_queue (id, workspace_id, scheduled_for, running, tag) VALUES
     ('66666666-6666-6666-6666-666666666666', 'test-workspace', '2023-01-01 00:00:00', true, 'flow'),
     ('55555555-5555-5555-5555-555555555555', 'test-workspace', '2023-01-01 00:00:00', true, 'flow');
+
+-- A run of test-user-2's flow waiting on an approval step that sets no conditions.
+INSERT INTO public.v2_job (
+    id, workspace_id, created_by, created_at, permissioned_as, permissioned_as_email,
+    kind, runnable_path, tag, visible_to_owner, args
+) VALUES (
+    '9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a', 'test-workspace', 'test-user-2',
+    '2023-01-01 00:00:00', 'u/test-user-2', 'test2@windmill.dev',
+    'flow', 'u/test-user-2/approval_flow', 'flow', true,
+    '{"secret": "LEAK_TEST_ARGS"}'
+);
+INSERT INTO public.v2_job_queue (id, workspace_id, scheduled_for, running, tag, suspend) VALUES
+    ('9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a', 'test-workspace', '2023-01-01 00:00:00', true, 'flow', 1);
+INSERT INTO public.v2_job_status (id, flow_status) VALUES (
+    '9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a',
+    '{"step": 0, "modules": [{"type": "WaitingForEvents", "id": "a", "count": 1, "job": "9b9b9b9b-9b9b-9b9b-9b9b-9b9b9b9b9b9b"}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null}'
+);

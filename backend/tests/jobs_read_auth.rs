@@ -55,6 +55,8 @@ const APP_INLINE_JOB: &str = "16161616-1616-1616-1616-161616161616";
 // Queued sub-flow test-user-3 can see (folder `shared`), whose parent top flow they
 // cannot. Force cancel walks up to that parent.
 const QUEUED_VISIBLE_MID: &str = "55555555-5555-5555-5555-555555555555";
+// A run of test-user-2's flow waiting on an approval step with no conditions.
+const APPROVAL_FLOW: &str = "9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a";
 
 // Secrets that must never leak to an unauthorized viewer.
 const RESULT_SECRET: &str = "RESULT_SECRET";
@@ -192,6 +194,77 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
         body.to_lowercase().contains("share"),
         "403 body should guide the user to request a share link: {body}"
     );
+
+    // ---- APPROVAL PAGE: a step that sets no approval conditions is open to whoever holds
+    //      its link, and without the link only to those who can read the run. Neither the
+    //      page nor its run link (`view_token`) goes to any other member.
+    for job in [VICTIM, APPROVAL_FLOW] {
+        let (status, body) = get(
+            &base,
+            &format!("flow/approval_info/{job}"),
+            Some("SECRET_TOKEN_3"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NOT_FOUND,
+            "viewer must not get the approval page of {job} (got {status}): {body}"
+        );
+    }
+    let (status, body) = post_json(
+        &format!("{base}/flow/resume_suspended/{APPROVAL_FLOW}"),
+        Some("SECRET_TOKEN_3"),
+        serde_json::json!({ "approved": true }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::NOT_FOUND,
+        "viewer must not answer an approval without its link (got {status}): {body}"
+    );
+    let approved: i64 = sqlx::query_scalar("SELECT count(*) FROM resume_job WHERE flow = $1")
+        .bind(uuid::Uuid::parse_str(APPROVAL_FLOW)?)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(approved, 0, "the refused resume must not be recorded");
+
+    let approval_info = |body: &str| -> serde_json::Value {
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("approval_info body: {body}"))
+    };
+    let (status, body) = get(
+        &base,
+        &format!("flow/approval_info/{APPROVAL_FLOW}"),
+        Some("SECRET_TOKEN_2"),
+    )
+    .await;
+    assert!(status.is_success(), "owner (got {status}): {body}");
+    assert!(approval_info(&body)["view_token"].is_string(), "{body}");
+
+    let (status, urls) = get(
+        &authed_base,
+        &format!("resume_urls/{APPROVAL_FLOW}/0"),
+        Some("SECRET_TOKEN"),
+    )
+    .await;
+    assert!(status.is_success(), "resume_urls (got {status}): {urls}");
+    let page: String = approval_info(&urls)["approvalPage"]
+        .as_str()
+        .expect("approvalPage")
+        .to_string();
+    let approval_token = page.split("token=").nth(1).expect("token in approvalPage");
+    for token in [Some("SECRET_TOKEN_3"), None] {
+        let (status, body) = get(
+            &base,
+            &format!("flow/approval_info/{APPROVAL_FLOW}?token={approval_token}"),
+            token,
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "the link must open the page (caller {token:?}, got {status}): {body}"
+        );
+        assert!(approval_info(&body)["view_token"].is_string(), "{body}");
+    }
 
     // A genuinely non-existent job is a 404, not a 403 — existence is only disclosed
     // for jobs that actually exist in the workspace.
