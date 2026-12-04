@@ -23,7 +23,7 @@ pub use endpoints::{
     list_workspaces_tool, non_empty_body_fields, with_workspace_id_arg, EndpointTool,
 };
 pub use runner::{has_endpoint_path_policy, Runner, MAX_TOOL_RESULT_BYTES};
-pub use session::{admits, session_limit, SessionRunner};
+pub use session::{admits, session_in, session_limit, workspace_mcp_url, SessionRunner};
 pub use tools::create_tool_from_item;
 
 // Re-export rmcp types for convenience

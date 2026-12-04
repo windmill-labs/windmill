@@ -75,6 +75,8 @@ it must not restrict a role, cost a seat or reach an authoring gate.
   `runnables` gets the tools server whatever the token, and an `mcp:all` token under another limit
   the session toolset, since endpoint tools are never served under one. Where a connection covers
   several workspaces the list is one for all, so the limit refuses at call time.
+- The connect page and the MCP tab of the home page read `workspace_access`, the same computation
+  as `list_workspaces`, so a user is shown what they get rather than what they ask for.
 - A selection intersects with the token's own (`McpScopeConfig::limited_by`).
 - A lapsed license freezes it as it does roles: it keeps applying and can be removed, not changed.
   On Community it is ignored and refused at write.

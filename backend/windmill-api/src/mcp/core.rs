@@ -14,7 +14,7 @@ use windmill_mcp::common::types::{
     FlowInfo, HubScriptInfo, ResourceInfo, ResourceType, SchemaType, ScriptInfo, WorkspaceInfo,
 };
 use windmill_mcp::server::{
-    admits, session_limit, BackendResult, CallToolResult, EndpointTool, ErrorData, McpBackend,
+    admits, session_in, BackendResult, CallToolResult, EndpointTool, ErrorData, McpBackend,
     McpLimit, McpRequest, PathFilter, RunOutcome, SessionAccess, Tool,
 };
 
@@ -74,16 +74,12 @@ pub struct WindmillBackend {
 /// chat applies the same rule (`protects` in `chat/global/sessionAccess.ts`): change both. The
 /// chat alone lets a bypasser opt one session into working there directly, behind a confirmation
 /// an MCP client has no equivalent of, so a token stays held.
-fn workspace_access(access: SessionAccess, rules: Option<&[ProtectionRuleset]>) -> SessionAccess {
-    let locked = rules.map_or(true, |rules| {
+fn locked(rules: Option<&[ProtectionRuleset]>) -> bool {
+    rules.map_or(true, |rules| {
         rules
             .iter()
             .any(|r| r.rules.contains(ProtectionRules::DISABLE_DIRECT_DEPLOYMENT))
-    });
-    match access {
-        SessionAccess::Full if locked => SessionAccess::ReadAndRun,
-        other => other,
-    }
+    })
 }
 
 impl WindmillBackend {
@@ -93,26 +89,7 @@ impl WindmillBackend {
         w_id: &'a str,
         access: SessionAccess,
     ) -> BackendResult<session::Ctx<'a>> {
-        let access = match self.mcp_limit(auth, w_id).await? {
-            Some(limit) => access.min(session_limit(w_id, &limit)?),
-            None => access,
-        };
-        let access = match access {
-            SessionAccess::Full => {
-                let rules = get_protection_rules(w_id, &self.db).await.ok();
-                workspace_access(access, rules.as_deref().map(Vec::as_slice))
-            }
-            other => other,
-        };
-        // A role without `run` reads only, whatever the token grants. The in-app chat applies the
-        // same rule (`resolveSessionAccess` in `chat/global/sessionAccess.ts`): change both.
-        let access = if access != SessionAccess::ReadOnly
-            && !self.can_run(auth, w_id).await.unwrap_or(true)
-        {
-            SessionAccess::ReadOnly
-        } else {
-            access
-        };
+        let access = self.session_access(auth, w_id, access).await?;
         Ok(session::Ctx::new(
             auth,
             w_id,
@@ -572,8 +549,28 @@ impl McpBackend for WindmillBackend {
         auth: &ApiAuthed,
         workspaces: &[WorkspaceInfo],
         access: SessionAccess,
-    ) -> BackendResult<HashMap<String, &'static str>> {
+    ) -> BackendResult<HashMap<String, String>> {
         super::role_access::workspace_accesses(&self.db, &auth.email, workspaces, access).await
+    }
+
+    async fn session_access(
+        &self,
+        auth: &ApiAuthed,
+        workspace_id: &str,
+        access: SessionAccess,
+    ) -> BackendResult<SessionAccess> {
+        // The in-app chat applies the same rules (`resolveSessionAccess` in
+        // `chat/global/sessionAccess.ts`): change both.
+        let limit = self.mcp_limit(auth, workspace_id).await?;
+        let rules = get_protection_rules(workspace_id, &self.db).await.ok();
+        let can_run = self.can_run(auth, workspace_id).await.unwrap_or(true);
+        session_in(
+            workspace_id,
+            access,
+            limit.as_ref(),
+            locked(rules.as_deref().map(Vec::as_slice)),
+            can_run,
+        )
     }
 
     async fn session_instructions(
@@ -906,6 +903,16 @@ pub async fn add_www_authenticate_header_gateway(
     }
 }
 
+impl From<windmill_mcp::server::Tool> for ToolsetEntry {
+    fn from(tool: windmill_mcp::server::Tool) -> Self {
+        ToolsetEntry {
+            name: tool.name.to_string(),
+            description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
+            parameters: serde_json::Value::Object((*tool.input_schema).clone()),
+        }
+    }
+}
+
 /// Setup the MCP server with HTTP transport
 pub async fn setup_mcp_server(
     db: DB,
@@ -1026,9 +1033,11 @@ struct ToolsetQuery {
 }
 
 #[derive(serde::Serialize)]
-struct ToolsetEntry {
+pub(crate) struct ToolsetEntry {
     name: String,
     description: String,
+    /// The JSON Schema of its arguments.
+    parameters: serde_json::Value,
 }
 
 /// The tools `/api/mcp` offers an `mcp:all` token at each access level, for the token
@@ -1044,10 +1053,7 @@ async fn list_toolset_handler(
     Ok(Json(
         session::session_tools(access)
             .into_iter()
-            .map(|tool| ToolsetEntry {
-                name: tool.name.to_string(),
-                description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
-            })
+            .map(ToolsetEntry::from)
             .collect(),
     ))
 }
@@ -1059,8 +1065,8 @@ pub fn toolset_service() -> Router {
 #[cfg(test)]
 mod tests {
     use super::{
-        scoped_to_selection, serves_session_toolset, workspace_access, ProtectionRules,
-        ProtectionRuleset, SessionAccess,
+        locked, scoped_to_selection, serves_session_toolset, ProtectionRules, ProtectionRuleset,
+        SessionAccess,
     };
 
     #[test]
@@ -1073,14 +1079,12 @@ mod tests {
             bypass_users: vec!["admin".to_string()],
             fork_role_mapping: Default::default(),
         };
-        let locked = [ruleset(ProtectionRules::DISABLE_DIRECT_DEPLOYMENT)];
+        let held = [ruleset(ProtectionRules::DISABLE_DIRECT_DEPLOYMENT)];
         let open = [ruleset(ProtectionRules::RESTRICT_DEPLOY_TO_DEPLOYERS)];
-        use SessionAccess::*;
-        assert_eq!(workspace_access(Full, Some(&locked)), ReadAndRun);
-        assert_eq!(workspace_access(Full, None), ReadAndRun);
-        assert_eq!(workspace_access(Full, Some(&open)), Full);
-        assert_eq!(workspace_access(Full, Some(&[])), Full);
-        assert_eq!(workspace_access(ReadOnly, Some(&locked)), ReadOnly);
+        assert!(locked(Some(&held)));
+        assert!(locked(None));
+        assert!(!locked(Some(&open)));
+        assert!(!locked(Some(&[])));
     }
 
     #[test]

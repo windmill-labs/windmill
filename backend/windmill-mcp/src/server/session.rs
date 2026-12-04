@@ -55,13 +55,45 @@ pub fn session_limit(workspace_id: &str, limit: &McpLimit) -> Result<SessionAcce
     }
 }
 
+/// What a session granted `access` gets in a workspace, or why it gets none: the role's MCP
+/// `limit`, a workspace disabling direct deployment (`locked`) and a role that cannot run each
+/// lower it. Every call, the tool listing and the consent page reckon it here.
+pub fn session_in(
+    workspace_id: &str,
+    access: SessionAccess,
+    limit: Option<&McpLimit>,
+    locked: bool,
+    can_run: bool,
+) -> Result<SessionAccess, ErrorData> {
+    let mut access = match limit {
+        Some(limit) => access.min(session_limit(workspace_id, limit)?),
+        None => access,
+    };
+    if locked {
+        access = access.min(SessionAccess::ReadAndRun);
+    }
+    if !can_run {
+        access = SessionAccess::ReadOnly;
+    }
+    Ok(access)
+}
+
+/// The MCP URL connecting to this workspace alone.
+pub fn workspace_mcp_url(workspace_id: &str) -> String {
+    format!(
+        "{}/api/mcp/w/{workspace_id}/mcp",
+        windmill_common::global_settings::mcp_base_url()
+    )
+}
+
 /// Says what is allowed there instead, so the model does not retry.
 pub(super) fn limit_refusal(workspace_id: &str, limit: &McpLimit) -> ErrorData {
     let allowed = match limit {
         McpLimit::Off => "your role has no MCP access there".to_string(),
         McpLimit::Runnables { .. } => format!(
             "your role is limited there to chosen scripts and flows as tools, which a connection \
-             to that workspace's own MCP URL (/api/mcp/w/{workspace_id}/mcp) serves"
+             to that workspace's own MCP URL, {}, serves",
+            workspace_mcp_url(workspace_id)
         ),
         McpLimit::ReadOnly => "your role is limited there to reading, through /api/mcp".to_string(),
         McpLimit::ReadAndRun => {
@@ -228,14 +260,10 @@ impl<B: McpBackend> SessionRunner<B> {
                         // Connecting succeeds so the client shows why no tool works there.
                         Some(limit @ (McpLimit::Off | McpLimit::Runnables { .. })) =>
                             limit_refusal(&only.id, &limit).message.into_owned(),
-                        _ =>
-                            self.backend
-                                .session_instructions(
-                                    &auth,
-                                    &only.id,
-                                    access(&auth, &caller.scope),
-                                )
-                                .await?,
+                        _ => self
+                            .backend
+                            .session_instructions(&auth, &only.id, access(&auth, &caller.scope),)
+                            .await?,
                     }
                 )
             }
@@ -322,37 +350,29 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
         if let McpMode::Multi(_) = caller.mode {
             tools.push(get_workspace_context_tool());
         }
-        let mut access = access(&caller.auth, &caller.scope);
-        // A bound token's one workspace decides its toolset as it decides its instructions:
-        // a role there that cannot run gets the read-only tools.
-        if let McpMode::Single(bound) = &caller.mode {
-            match self.backend.mcp_limit(&caller.auth, bound).await? {
-                Some(limit) => match session_limit(bound, &limit) {
-                    Ok(most) => access = access.min(most),
-                    Err(_) => {
-                        return Ok(ListToolsResult::with_all_items(tools)
-                            .with_ttl_ms(LIST_TTL_MS)
-                            .with_cache_scope(LIST_CACHE_SCOPE))
-                    }
-                },
-                None => {}
-            }
-            if access != SessionAccess::ReadOnly
-                && !self
-                    .backend
-                    .can_run(&caller.auth, bound)
-                    .await
-                    .unwrap_or(true)
-            {
-                access = SessionAccess::ReadOnly;
+        // The highest access a covered workspace gives, as each call there is checked; one giving
+        // less refuses per call what it does not allow.
+        let granted = access(&caller.auth, &caller.scope);
+        let mut listed = None;
+        for w in self.workspaces(&caller).await? {
+            let Ok(auth) = self.auth_in(&caller, &w.id).await else {
+                continue;
+            };
+            if let Ok(got) = self.backend.session_access(&auth, &w.id, granted).await {
+                listed = listed.max(Some(got));
+                if got == granted {
+                    break;
+                }
             }
         }
-        tools.extend(
-            self.backend
-                .session_tools(access)
-                .into_iter()
-                .map(with_workspace_id_arg),
-        );
+        if let Some(listed) = listed {
+            tools.extend(
+                self.backend
+                    .session_tools(listed)
+                    .into_iter()
+                    .map(with_workspace_id_arg),
+            );
+        }
         if declines_cards(context.meta.client_capabilities().as_ref()) {
             tools.retain(|tool| {
                 !tool.meta.as_ref().is_some_and(|m| {
@@ -433,7 +453,7 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
                 .map(|w| {
                     let mut entry = serde_json::json!({ "id": w.id, "name": w.name });
                     if let Some(access) = accesses.get(&w.id) {
-                        entry["access"] = (*access).into();
+                        entry["access"] = access.as_str().into();
                     }
                     entry
                 })

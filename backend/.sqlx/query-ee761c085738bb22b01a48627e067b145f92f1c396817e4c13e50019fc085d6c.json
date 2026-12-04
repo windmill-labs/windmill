@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT workspace_id, is_admin, operator, workspace_role FROM usr\n         WHERE email = $1 AND workspace_id = ANY($2) AND disabled = false",
+  "query": "SELECT workspace_id, username, is_admin, operator, workspace_role FROM usr\n         WHERE email = $1 AND workspace_id = ANY($2) AND disabled = false",
   "describe": {
     "columns": [
       {
@@ -10,16 +10,21 @@
       },
       {
         "ordinal": 1,
+        "name": "username",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
         "name": "is_admin",
         "type_info": "Bool"
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "operator",
         "type_info": "Bool"
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "workspace_role",
         "type_info": "Varchar"
       }
@@ -34,8 +39,9 @@
       false,
       false,
       false,
+      false,
       true
     ]
   },
-  "hash": "cc2d27c55c3dac7b0f287b56c66ec1ee8856df25ebe62074bb1628ee7f39415b"
+  "hash": "ee761c085738bb22b01a48627e067b145f92f1c396817e4c13e50019fc085d6c"
 }

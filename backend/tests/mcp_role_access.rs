@@ -140,6 +140,66 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     }
     assert!(tools(port, WORKSPACE, "ROLESEL_TOKEN").await.is_empty());
     assert!(tools(port, WORKSPACE, "ROLEREAD_TOKEN").await.is_empty());
+    // The consent page's preview of a sign-in bound here lists what the connection lists.
+    let preview: Value = reqwest::Client::new()
+        .get(format!(
+            "http://localhost:{port}/api/w/test-workspace/mcp/runnable_tools"
+        ))
+        .bearer_auth("SECRET_TOKEN")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let names: Vec<&str> = preview
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["in_set"], "{preview}");
+    // A credential holding back its owner's admin rights is previewed without them: a script only
+    // an admin reads is listed to the full credential alone.
+    sqlx::raw_sql(
+        "INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock) VALUES
+            ('test-workspace', 'test-user-2', 'export function main() { return 1 }', '{}', '', '', 'u/test-user-2/private', 7788403, 'bun', '');
+         INSERT INTO token (token_hash, token_prefix, email, label, super_admin, admin)
+         VALUES (encode(sha256('NOADMIN_TOKEN'::bytea), 'hex'), 'NOADMIN_TO', 'test@windmill.dev', 'mcp', false, false);",
+    )
+    .execute(&db)
+    .await?;
+    set_access(
+        &db,
+        json!({"access": "runnables", "scripts": ["u/test-user/in_set", "u/test-user-2/private"]}),
+    )
+    .await;
+    let preview = |bearer: &'static str| async move {
+        let tools: Value = reqwest::Client::new()
+            .get(format!(
+                "http://localhost:{port}/api/w/test-workspace/mcp/runnable_tools"
+            ))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut names: Vec<String> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(preview("SECRET_TOKEN").await, ["in_set", "private"]);
+    assert_eq!(preview("NOADMIN_TOKEN").await, ["in_set"]);
+    set_access(
+        &db,
+        json!({"access": "runnables", "scripts": ["u/test-user/in_set"]}),
+    )
+    .await;
     let call = |url: &'static str, token: &'static str, name: &'static str, args: Value| async move {
         mcp(
             port,
@@ -168,7 +228,36 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
         );
     }
 
+    // A workspace that disables direct deployment lists the read-and-run tools, as the consent
+    // page shows it.
+    sqlx::raw_sql(
+        "UPDATE workspace_settings SET role_overrides = NULL WHERE workspace_id = 'test-workspace';
+         INSERT INTO workspace_protection_rule (workspace_id, name, rules, bypass_groups, bypass_users)
+         VALUES ('test-workspace', 'locked', 1, '{}', '{}');",
+    )
+    .execute(&db)
+    .await?;
+    windmill_common::roles::invalidate_workspace_roles_cache("test-workspace");
+    windmill_common::workspaces::invalidate_protection_rules_cache("test-workspace");
+    for t in ["ROLESESS_TOKEN", "ROLEUNBOUND_TOKEN"] {
+        let listed = tools(port, DEFAULT, t).await;
+        assert!(
+            has(&listed, "run_script") && !has(&listed, "deploy_workspace_item"),
+            "{t}: {listed:?}"
+        );
+    }
+    sqlx::query("DELETE FROM workspace_protection_rule WHERE workspace_id = 'test-workspace'")
+        .execute(&db)
+        .await?;
+    windmill_common::workspaces::invalidate_protection_rules_cache("test-workspace");
+
     set_access(&db, json!({"access": "read_only"})).await;
+    // A connection covering several workspaces lists what the best of them gives.
+    let listed = tools(port, DEFAULT, "ROLEUNBOUND_TOKEN").await;
+    assert!(
+        has(&listed, "list_workspace_items") && !has(&listed, "run_script"),
+        "{listed:?}"
+    );
     for url in [WORKSPACE, DEFAULT, GATEWAY] {
         let t = tools(port, url, "ROLEPLAIN_TOKEN").await;
         assert!(has(&t, "list_workspace_items"), "{url}: {t:?}");
@@ -188,11 +277,34 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     assert!(
         out["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("read-only")),
+            .is_some_and(|m| m.contains("in workspace test-workspace this session can only read")),
         "{out}"
     );
     let out = call(DEFAULT, "ROLEUNBOUND_TOKEN", "list_workspaces", json!({})).await;
     assert!(out["result"].to_string().contains("read only"), "{out}");
+
+    let listed = |bearer: &'static str| async move {
+        reqwest::Client::new()
+            .get(format!(
+                "http://localhost:{port}/api/mcp/gateway/oauth/server/workspace_access"
+            ))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+    };
+    let access: Value = listed("SECRET_TOKEN").await.json().await?;
+    let here = access
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "test-workspace")
+        .unwrap();
+    assert_eq!(here["access"], json!("read_only"));
+    assert!(
+        !listed("ROLEUNBOUND_TOKEN").await.status().is_success(),
+        "a scoped token must not list its owner's other workspaces"
+    );
 
     set_access(&db, json!({"access": "off"})).await;
     assert!(tools(port, WORKSPACE, "ROLESEL_TOKEN").await.is_empty());
