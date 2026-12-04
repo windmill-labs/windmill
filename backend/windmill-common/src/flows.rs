@@ -554,6 +554,33 @@ mod tests {
     }
 
     #[test]
+    fn stored_step_references_are_refused_at_any_depth() {
+        let step = |value: serde_json::Value| {
+            check_no_flow_node_refs(&flow(
+                serde_json::json!({"modules": [{"id": "a", "value": value}]}),
+            ))
+        };
+        let inline = serde_json::json!({"type": "rawscript", "content": "x", "language": "bun",
+            "input_transforms": {}});
+        let stored = serde_json::json!({"type": "flowscript", "id": 1, "language": "bun",
+            "input_transforms": {}});
+        let iterator = serde_json::json!({"type": "javascript", "expr": "[1]"});
+        assert!(step(inline).is_ok());
+        for value in [
+            stored.clone(),
+            serde_json::json!({"type": "forloopflow", "iterator": iterator, "skip_failures": false,
+                "modules": [], "modules_node": 1}),
+            serde_json::json!({"type": "forloopflow", "iterator": iterator, "skip_failures": false,
+                "modules": [{"id": "b", "value": stored}]}),
+            serde_json::json!({"type": "aiagent", "input_transforms": {}, "tools": [{"id": "t",
+                "value": {"tool_type": "flowmodule", "type": "flowscript", "id": 1,
+                    "language": "bun", "input_transforms": {}}}]}),
+        ] {
+            assert!(step(value).is_err());
+        }
+    }
+
+    #[test]
     fn bound_agent_inputs_must_be_left_to_the_model() {
         // Two tools share the id: the overlay binds both, so the second's `query` counts.
         let tools: Vec<AgentTool> = serde_json::from_value(serde_json::json!([
