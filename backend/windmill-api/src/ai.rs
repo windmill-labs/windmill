@@ -1110,8 +1110,8 @@ pub struct AIConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchConfig>,
     /// Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents and
-    /// eval judges included); other callers of the proxy are not restricted. Read from the
-    /// workspace's own row like `copilot_disabled`.
+    /// eval judges included); other callers of the proxy are not restricted. Set on the instance,
+    /// it applies to the workspaces running on the instance's providers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace_models_in_flows_disabled: bool,
 }
@@ -2068,8 +2068,16 @@ async fn global_proxy(
     Ok((status_code, headers, body))
 }
 
-/// The workspace's own switch, which holds even when its providers come from the instance.
+/// The workspace's own switch, which holds even when its providers come from the instance, or
+/// the instance's when they do.
 async fn workspace_models_in_flows_disabled(db: &DB, w_id: &str) -> Result<bool> {
+    let Some((config, _, instance_revision)) = effective_ai_config(db, w_id).await? else {
+        return Ok(false);
+    };
+    // The revision, not the source workspace, marks the instance's config: `admins` runs on it too.
+    if config.workspace_models_in_flows_disabled || instance_revision.is_none() {
+        return Ok(config.workspace_models_in_flows_disabled);
+    }
     let workspace_ai_config = sqlx::query_scalar!(
         "SELECT ai_config FROM workspace_settings WHERE workspace_id = $1",
         w_id

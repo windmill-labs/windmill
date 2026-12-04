@@ -187,7 +187,7 @@ pub(crate) async fn edit_copilot_config(
     effective_ai_config.sessions_storage_disabled = sessions_storage_disabled;
     effective_ai_config.sessions_retention_days = sessions_retention_days;
     effective_ai_config.web_search = web_search;
-    effective_ai_config.workspace_models_in_flows_disabled = workspace_models_in_flows_disabled;
+    effective_ai_config.workspace_models_in_flows_disabled |= workspace_models_in_flows_disabled;
 
     Ok(Json(EditCopilotConfigResponse {
         effective_ai_config,
@@ -265,7 +265,7 @@ async fn get_copilot_info(
     effective.sessions_storage_disabled = sessions_storage_disabled;
     effective.sessions_retention_days = sessions_retention_days;
     effective.web_search = web_search;
-    effective.workspace_models_in_flows_disabled = workspace_models_in_flows_disabled;
+    effective.workspace_models_in_flows_disabled |= workspace_models_in_flows_disabled;
     Ok(Json(effective))
 }
 

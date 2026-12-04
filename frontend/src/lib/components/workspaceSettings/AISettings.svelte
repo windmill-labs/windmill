@@ -260,6 +260,12 @@
 			? 'Customize AI behavior with instance-level system prompts. These apply when a workspace uses instance AI defaults.'
 			: 'Customize AI behavior with workspace-level system prompts. These apply to all workspace members.'
 	)
+	// The instance's switch reaches only a workspace that runs on the instance's providers.
+	let instanceWorkspaceModelsOff = $derived(
+		usesInstanceAiConfig &&
+			Object.keys(aiProviders).length === 0 &&
+			instanceAiSummary?.workspace_models_in_flows_disabled === true
+	)
 	let showWorkspaceOverrideEditor = $derived(
 		!usesInstanceAiConfig || Object.keys(aiProviders).length > 0 || workspaceOverrideEditorOpened
 	)
@@ -774,18 +780,33 @@
 				{/if}
 			</div>
 		</SettingCard>
-		<SettingCard
-			label="Workspace models in flows"
-			description="AI agent and AI decision steps, saved agents and eval judges can run on the models enabled here, with no AI resource of their own. Every flow author can then spend the workspace's AI budget, within the output limits set above. Turned off, these steps can only use AI resources, and those already set to workspace models fail until they are changed. It does not restrict scripts that call the configured providers through the API."
-		>
-			<Toggle
-				checked={!workspaceModelsDisabled}
-				on:change={(e) => {
-					workspaceModelsDisabled = !e.detail
-				}}
-				options={{ right: 'Let AI agent steps, saved agents and eval judges run on these models' }}
-			/>
-		</SettingCard>
+	{/if}
+
+	<SettingCard
+		label="Workspace models in flows"
+		description={promptScope === 'instance'
+			? 'AI agent and AI decision steps, saved agents and eval judges can run on the models enabled here, with no AI resource of their own. When this is on, it applies to every workspace that uses these instance settings: their steps can only use AI resources, and those already set to workspace models fail until they are changed. Workspaces with their own providers decide in their own AI settings.'
+			: "AI agent and AI decision steps, saved agents and eval judges can run on the models enabled here, with no AI resource of their own. Every flow author can then spend the workspace's AI budget, within the output limits set above. When this is on, these steps can only use AI resources, and those already set to workspace models fail until they are changed. It does not restrict scripts that call the configured providers through the API."}
+	>
+		<Toggle
+			checked={workspaceModelsDisabled || instanceWorkspaceModelsOff}
+			disabled={instanceWorkspaceModelsOff}
+			on:change={(e) => {
+				workspaceModelsDisabled = e.detail
+			}}
+			options={{
+				right:
+					promptScope === 'instance'
+						? 'Turn off workspace models for flows in workspaces using these settings'
+						: 'Turn off workspace models for flows in this workspace'
+			}}
+		/>
+		{#if instanceWorkspaceModelsOff}
+			<p class="text-xs text-secondary mt-1">Turned off in the instance AI settings.</p>
+		{/if}
+	</SettingCard>
+
+	{#if promptScope === 'workspace'}
 		<SettingCard
 			label="Hide AI sessions"
 			description="Hides AI sessions and every other AI assistant button (chat, code generation and completion, AI fix) from all members of this workspace. AI agent steps and the AI sandbox in flows are not affected and keep using the providers configured above. This hides the assistant in the UI only; it does not restrict API access to the configured providers."
