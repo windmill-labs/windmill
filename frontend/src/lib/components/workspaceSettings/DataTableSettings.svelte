@@ -416,8 +416,6 @@
 
 <MissingWorkerTagAlert tag="postgresql" subject="Browsing and querying data tables" class="mb-4" />
 
-<PostForkScriptSetting />
-
 {#if tempSettings.dataTables.length == 0}
 	<EmptyState
 		icon={Database}
@@ -684,6 +682,8 @@
 	{onDiscard}
 	saveLabel="Save data table settings"
 />
+
+<PostForkScriptSetting />
 
 <ConfirmationModal {...confirmationModal.props} />
 
