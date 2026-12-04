@@ -4,7 +4,12 @@
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
 	import type { McpRoleSetting, RoleCapabilities } from '$lib/gen'
-	import { MCP_ROLE_LIMIT_LABELS, mcpSettingError } from '$lib/workspaceRoles'
+	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import {
+		MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
+		MCP_ROLE_LIMIT_LABELS,
+		mcpSettingError
+	} from '$lib/workspaceRoles'
 
 	type Access = McpRoleSetting['access']
 
@@ -136,7 +141,12 @@
 		// Compared as sets: the selector rewrites the order of the paths it was given.
 		const key = (s: string[] | undefined) => JSON.stringify([...(s ?? [])].sort())
 		if (key(scripts) === key(setting?.scripts) && key(flows) === key(setting?.flows)) return
-		onchange({ access: 'runnables', scripts, flows })
+		onchange({ ...setting, access: 'runnables', scripts, flows })
+	}
+
+	function setInstructions(text: string) {
+		if (setting?.access !== 'runnables' || text === (setting.instructions ?? '')) return
+		onchange({ ...setting, instructions: text.trim() ? text : undefined })
 	}
 
 	function parsePaths(text: string): string[] {
@@ -204,6 +214,28 @@
 		{/if}
 		{#if error}
 			<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
+		{/if}
+		{#if workspace && !(frozen || disabled)}
+			<div class="flex flex-col gap-1">
+				<span class="text-2xs font-semibold text-emphasis">Instructions for the AI client</span>
+				<TextInput
+					underlyingInputEl="textarea"
+					bind:value={() => setting?.instructions ?? '', (v) => setInstructions(String(v ?? ''))}
+					inputProps={{
+						rows: 2,
+						maxlength: MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
+						placeholder: 'Optional, e.g. Always confirm the customer ID before running a refund.'
+					}}
+					class="min-h-10 resize-y"
+					size="sm"
+				/>
+				<span class="text-2xs text-secondary">
+					Sent when a client connects. Keep it short and about what spans several tools: what one
+					script or flow does belongs in its description. A request to the model, not a permission.
+				</span>
+			</div>
+		{:else if setting.instructions}
+			<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
 		{/if}
 	{/if}
 	{#if effective === 'runnables'}

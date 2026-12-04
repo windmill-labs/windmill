@@ -30,6 +30,7 @@ fn limit_of(setting: &McpRoleSetting) -> Option<McpLimit> {
         McpRoleAccess::Runnables => Some(McpLimit::Runnables {
             scripts: setting.scripts.clone(),
             flows: setting.flows.clone(),
+            instructions: setting.instructions.clone(),
         }),
         McpRoleAccess::Off => Some(McpLimit::Off),
     }
@@ -332,7 +333,7 @@ pub async fn list_workspace_access(
         let runnables = match (&member.limit, &member.username) {
             // A role that cannot run is offered none of them.
             (Some(McpLimit::Runnables { .. }), _) if !member.can_run => Some(0),
-            (Some(McpLimit::Runnables { scripts, flows }), Some(username))
+            (Some(McpLimit::Runnables { scripts, flows, .. }), Some(username))
                 if query.with_counts && !owner_is_super_admin =>
             {
                 count_runnables(

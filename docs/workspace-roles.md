@@ -80,6 +80,12 @@ it must not restrict a role, cost a seat or reach an authoring gate.
 - The connect page and the MCP tab of the home page read `workspace_access`, the same computation
   as `list_workspaces`, so a user is shown what they get rather than what they ask for.
 - A selection intersects with the token's own (`McpScopeConfig::limited_by`).
+- `runnables` may carry `instructions`, which the tools server appends to its own on `initialize`
+  and `discover` for a connection to that one workspace. They are a request to the model, never a
+  permission: what a member may call is the listed paths and their own rights. Capped at 2000
+  characters because clients truncate server instructions (Claude Code at 4096). Other limits take
+  none, since a session connection already reads the workspace's AI instructions, and the tools
+  server does not.
 - A lapsed license freezes it where it freezes capabilities, on workspace-only roles: it keeps
   applying and can be removed, not changed. An instance role's override stays editable.
 

@@ -136,6 +136,22 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     }
     assert!(tools(port, WORKSPACE, "ROLESEL_TOKEN").await.is_empty());
     assert!(tools(port, WORKSPACE, "ROLEREAD_TOKEN").await.is_empty());
+    // The role's instructions reach a connection to this workspace, appended to the server's own.
+    set_access(
+        &db,
+        json!({"access": "runnables", "scripts": ["u/test-user/in_set"], "instructions": "ROLE_TEXT"}),
+    )
+    .await;
+    let init = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}});
+    let text = mcp(port, WORKSPACE, "ROLEPLAIN_TOKEN", "initialize", init).await["result"]
+        ["instructions"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        text.ends_with("\n\nROLE_TEXT") && text.len() > "ROLE_TEXT".len() + 2,
+        "{text}"
+    );
     // The consent page's preview of a sign-in bound here lists what the connection lists.
     let preview: Value = reqwest::Client::new()
         .get(format!(
