@@ -345,8 +345,8 @@ pub fn setup_deno_runtime() -> anyhow::Result<()> {
 
     let mut init_err: Option<String> = None;
     INIT.call_once(|| {
-        // deno_fetch requires a TLS provider; install ring as default (idempotent).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // deno_fetch requires a TLS provider; install the same one as the binary's main (idempotent).
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let unrecognized_v8_flags = deno_core::v8_set_flags(vec!["--stack-size=1024".to_string()])
             .into_iter()
