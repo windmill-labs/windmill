@@ -981,6 +981,7 @@ async fn oauth_approve_inner(
     if scopes.iter().any(|s| s == "mcp:all") && !scopes.iter().any(|s| s == SESSION_SCOPE) {
         scopes.push(SESSION_SCOPE.to_string());
     }
+    windmill_api_auth::ensure_mcp_scopes_unmixed(Some(&scopes))?;
 
     // The approver's own token bounds what it may grant: a scope-restricted MCP
     // token must not approve a broader one (e.g. mcp:scripts:f/x -> mcp:all). An

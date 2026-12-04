@@ -42268,6 +42268,26 @@ components:
           additionalProperties:
             type: boolean
 
+    McpRoleSetting:
+      type: object
+      description: The most a role's members may do through MCP, whatever their token grants (EE). Unset falls through to the layer below.
+      properties:
+        access:
+          type: string
+          enum: [follow_role, read_run, read_only, runnables, "off"]
+          description: "`follow_role` sets no limit, and lifts the instance's when a workspace states it. `runnables` offers the listed scripts and flows as tools and nothing else, and is only accepted in a workspace's overrides."
+        scripts:
+          type: array
+          description: With `runnables`, script paths, `*` or an exact path or a `<prefix>/*` subtree.
+          items:
+            type: string
+        flows:
+          type: array
+          description: With `runnables`, flow paths, as for scripts.
+          items:
+            type: string
+      required: [access]
+
     RoleDefinition:
       type: object
       description: One entry of the `workspace_roles` instance setting.
@@ -42278,6 +42298,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
       required: [name]
 
     RoleOverride:
@@ -42287,6 +42309,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
 
     RoleOverrides:
       type: object
@@ -42303,6 +42327,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
         source:
           type: string
           enum: [instance, workspace]
@@ -42319,6 +42345,11 @@ components:
             $ref: "#/components/schemas/EffectiveRole"
         overrides:
           $ref: "#/components/schemas/RoleOverrides"
+        instance_mcp:
+          type: object
+          description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/McpRoleSetting"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42327,7 +42358,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_mcp, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object

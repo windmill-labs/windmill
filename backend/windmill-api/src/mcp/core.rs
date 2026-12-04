@@ -14,8 +14,8 @@ use windmill_mcp::common::types::{
     FlowInfo, HubScriptInfo, ResourceInfo, ResourceType, SchemaType, ScriptInfo, WorkspaceInfo,
 };
 use windmill_mcp::server::{
-    BackendResult, CallToolResult, EndpointTool, ErrorData, McpBackend, McpRequest, PathFilter,
-    RunOutcome, SessionAccess, Tool,
+    admits, session_limit, BackendResult, CallToolResult, EndpointTool, ErrorData, McpBackend,
+    McpLimit, McpRequest, PathFilter, RunOutcome, SessionAccess, Tool,
 };
 
 use crate::auth::{AuthCache, Tokened};
@@ -92,7 +92,11 @@ impl WindmillBackend {
         auth: &'a ApiAuthed,
         w_id: &'a str,
         access: SessionAccess,
-    ) -> session::Ctx<'a> {
+    ) -> BackendResult<session::Ctx<'a>> {
+        let access = match self.mcp_limit(auth, w_id).await? {
+            Some(limit) => access.min(session_limit(w_id, &limit)?),
+            None => access,
+        };
         let access = match access {
             SessionAccess::Full => {
                 let rules = get_protection_rules(w_id, &self.db).await.ok();
@@ -109,7 +113,12 @@ impl WindmillBackend {
         } else {
             access
         };
-        session::Ctx::new(auth, w_id, &self.base_internal_url, session::access(access))
+        Ok(session::Ctx::new(
+            auth,
+            w_id,
+            &self.base_internal_url,
+            session::access(access),
+        ))
     }
 
     pub fn new(
@@ -550,13 +559,30 @@ impl McpBackend for WindmillBackend {
         all_tools()
     }
 
+    async fn mcp_limit(
+        &self,
+        auth: &ApiAuthed,
+        workspace_id: &str,
+    ) -> BackendResult<Option<McpLimit>> {
+        super::role_access::mcp_limit(&self.db, auth, workspace_id).await
+    }
+
+    async fn workspace_accesses(
+        &self,
+        auth: &ApiAuthed,
+        workspaces: &[WorkspaceInfo],
+        access: SessionAccess,
+    ) -> BackendResult<HashMap<String, &'static str>> {
+        super::role_access::workspace_accesses(&self.db, &auth.email, workspaces, access).await
+    }
+
     async fn session_instructions(
         &self,
         auth: &ApiAuthed,
         workspace_id: &str,
         access: SessionAccess,
     ) -> BackendResult<String> {
-        let ctx = self.session_ctx_with(auth, workspace_id, access).await;
+        let ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         let profile = session::prompt_profile(&self.db, auth, workspace_id, ctx.access).await;
         Ok(session::session_instructions(&ctx, &profile).await)
     }
@@ -570,10 +596,10 @@ impl McpBackend for WindmillBackend {
         auth: &ApiAuthed,
         workspace_id: &str,
         access: SessionAccess,
-    ) -> String {
-        let ctx = self.session_ctx_with(auth, workspace_id, access).await;
+    ) -> BackendResult<String> {
+        let ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         let profile = session::prompt_profile(&self.db, auth, workspace_id, ctx.access).await;
-        session::workspace_context(&ctx, &profile, session::access(access)).await
+        Ok(session::workspace_context(&ctx, &profile, session::access(access)).await)
     }
 
     fn session_tools(&self, access: SessionAccess) -> Vec<Tool> {
@@ -593,7 +619,7 @@ impl McpBackend for WindmillBackend {
         access: SessionAccess,
         origin: Option<&str>,
     ) -> BackendResult<CallToolResult> {
-        let mut ctx = self.session_ctx_with(auth, workspace_id, access).await;
+        let mut ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         ctx.origin = origin;
         session::call_session_tool(&ctx, name, args).await
     }
@@ -619,6 +645,40 @@ fn serves_session_toolset(scopes: &[String]) -> bool {
         && scopes
             .iter()
             .any(|scope| [SESSION_SCOPE, "mcp:read_only", "mcp:read_run"].contains(&scope.as_str()))
+}
+
+/// Whether the session server answers a request to one workspace, given what its URL and token
+/// say (`session`) and its member's role: a role limited to chosen scripts and flows is served
+/// them by the tools server whatever the token, and an `mcp:all` token under any other limit the
+/// session toolset, as endpoint tools are never served under one.
+async fn served_under_limit(
+    db: &DB,
+    extensions: &http::Extensions,
+    session: bool,
+) -> Result<bool, Response> {
+    let (Some(WorkspaceId(w_id)), Some(authed)) = (
+        extensions.get::<WorkspaceId>(),
+        extensions.get::<ApiAuthed>(),
+    ) else {
+        return Ok(session);
+    };
+    let limit = super::role_access::mcp_limit(db, authed, w_id)
+        .await
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                e.message.into_owned(),
+            )
+                .into_response()
+        })?;
+    Ok(match limit {
+        None => session,
+        Some(McpLimit::Runnables { .. }) => false,
+        Some(_) => {
+            let scopes = authed.scopes.as_deref().unwrap_or_default();
+            session || admits(scopes, scopes.iter().any(|s| s == "mcp:all"))
+        }
+    })
 }
 
 /// The path of a workspace-less MCP URL, when it is not the tools server's
@@ -856,7 +916,7 @@ pub async fn setup_mcp_server(
     let cancellation_token = CancellationToken::new();
     let session_manager = Arc::new(LocalSessionManager::default());
 
-    let backend = WindmillBackend::new(db, user_db, base_internal_url, auth_cache);
+    let backend = WindmillBackend::new(db.clone(), user_db, base_internal_url, auth_cache);
     let session_runner = SessionRunner::new(backend.clone());
     let runner = Runner::new(backend);
 
@@ -891,13 +951,20 @@ pub async fn setup_mcp_server(
         "/",
         axum::routing::any({
             let (service, session_service) = (service.clone(), session_service.clone());
+            let db = db.clone();
             move |request: Request<axum::body::Body>| {
                 let (service, session_service) = (service.clone(), session_service.clone());
+                let db = db.clone();
                 async move {
                     use tower::ServiceExt;
                     let session = request.extensions().get::<ApiAuthed>().is_some_and(|a| {
                         serves_session_toolset(a.scopes.as_deref().unwrap_or_default())
                     });
+                    let session = match served_under_limit(&db, request.extensions(), session).await
+                    {
+                        Ok(session) => session,
+                        Err(refused) => return refused,
+                    };
                     let response = if session {
                         session_service.oneshot(request).await
                     } else {
@@ -918,9 +985,15 @@ pub async fn setup_mcp_server(
         "/mcp",
         axum::routing::any(move |mut request: Request<axum::body::Body>| {
             let (service, session_service) = (service.clone(), session_service.clone());
+            let db = db.clone();
             async move {
                 use tower::ServiceExt;
-                let response = if request.extensions().get::<McpSelection>().is_some() {
+                let session = request.extensions().get::<McpSelection>().is_none();
+                let session = match served_under_limit(&db, request.extensions(), session).await {
+                    Ok(session) => session,
+                    Err(refused) => return refused,
+                };
+                let response = if !session {
                     request.extensions_mut().insert(NoEndpointTools);
                     service.oneshot(request).await
                 } else {

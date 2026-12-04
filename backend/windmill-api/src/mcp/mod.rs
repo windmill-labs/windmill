@@ -6,6 +6,7 @@
 mod auto_generated_endpoints;
 mod core;
 pub mod external_idp;
+mod role_access;
 mod session;
 mod utils;
 
