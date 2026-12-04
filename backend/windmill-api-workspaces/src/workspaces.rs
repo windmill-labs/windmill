@@ -355,7 +355,7 @@ pub struct WorkspaceSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_expiration_handler: Option<serde_json::Value>,
     /// The `script/<path>` or `flow/<path>` each new fork of this workspace runs in itself, as
-    /// its creator, once its data tables are copied.
+    /// `g/post_fork_script`, once its data tables are copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_fork_script: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,7 +394,7 @@ pub struct WorkspacePublicSettings {
     pub mute_critical_alerts: Option<bool>,
     /// Read by the fork dialog, which tells the forker who else the fork will include.
     pub add_admins_and_developers_to_forks: bool,
-    /// Read by the fork dialog, which tells the forker what the fork will run as them.
+    /// Read by the fork dialog, which tells the forker what the fork will run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_fork_script: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
