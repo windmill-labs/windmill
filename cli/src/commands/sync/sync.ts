@@ -6354,8 +6354,11 @@ export async function push(
                   // A `.lock` is the script's generated lockfile — except inside
                   // a dbt bundle, where the project may author one (`uv.lock`).
                   // Skipping it there would report the add on every push and
-                  // never apply it, because no state file is written either.
-                  (change.path.endsWith(".lock") && !isDbtModulePath(change.path)) ||
+                  // never apply it, because no state file is written either. An R
+                  // workspace dependencies file is also an authored `renv.lock`.
+                  (change.path.endsWith(".lock") &&
+                    !isDbtModulePath(change.path) &&
+                    !isWorkspaceDependencies(change.path)) ||
                   isFileResource(change.path))
               ) {
                 continue;
@@ -6440,11 +6443,13 @@ export async function push(
               // Same as the added branch: a dbt project's own `.lock` is one of
               // its files, so deleting it has to reach the parent script. A raw
               // app's `.lock` is part of its bundle, and a raw-app group is
-              // collapsed to one change, so skipping it drops the whole app.
+              // collapsed to one change, so skipping it drops the whole app. An R
+              // workspace dependencies file is an `renv.lock`, authored, not generated.
               if (
                 !isRawAppFile(change.path) &&
                 change.path.endsWith(".lock") &&
-                !isDbtModulePath(change.path)
+                !isDbtModulePath(change.path) &&
+                !isWorkspaceDependencies(change.path)
               ) {
                 continue;
               }

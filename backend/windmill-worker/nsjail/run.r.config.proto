@@ -77,7 +77,6 @@ mount {
     is_bind: true
 }
 
-{R_INSTALL_MOUNT}
 mount {
     src: "{R_CACHE_DIR}"
     dst: "{R_CACHE_DIR}"
