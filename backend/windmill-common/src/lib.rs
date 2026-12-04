@@ -189,6 +189,7 @@ pub const RESERVED_GROUP_NAMES: &[&str] = &[
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
+    "post_fork_script",
     "slack",
     "teams",
 ];

@@ -1151,9 +1151,9 @@
 					</Alert>
 				{/if}
 				{#if basePostForkScript}
-					<Alert type="info" size="xs" title="This fork runs {basePostForkScript} as you">
+					<Alert type="info" size="xs" title="This fork runs {basePostForkScript}">
 						{baseWorkspaceId} runs <code>{basePostForkScript}</code> in each new fork once its data
-						tables are copied, with your permissions in the fork. Its run shows in the fork's runs.
+						tables are copied, as the group g/post_fork_script. Its run shows in the fork's runs.
 					</Alert>
 				{/if}
 				{#if baseWorkspaceId && createAsDevWorkspace}

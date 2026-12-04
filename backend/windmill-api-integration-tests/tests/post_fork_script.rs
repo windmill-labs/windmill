@@ -3,11 +3,11 @@ use sqlx::{Pool, Postgres};
 
 use windmill_test_utils::*;
 
-/// A parent's post-fork script starts in each new fork as the forker, with the forker's own
-/// identity in the fork rather than the parent's; one the fork lacks is reported, not run, and the
-/// fork stands either way.
+/// A parent's post-fork script starts in each new fork as `g/post_fork_script`, not as whoever
+/// forks, so editing the script never runs code as a forking admin; one the fork lacks is
+/// reported, not run, and the fork stands either way.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
-async fn test_post_fork_script_runs_as_forker(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn test_post_fork_script_runs_as_its_group(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let base_url = format!(
@@ -60,7 +60,7 @@ async fn test_post_fork_script_runs_as_forker(db: Pool<Postgres>) -> anyhow::Res
         jobs,
         vec![(
             "u/test-user/setup".to_string(),
-            "u/test-user-2".to_string(),
+            "g/post_fork_script".to_string(),
             Some(false),
             vec!["post_fork_script".to_string()],
         )]

@@ -14,7 +14,9 @@ use windmill_api_users::users::WorkspaceInvite;
 use windmill_common::email_oss::send_email_if_possible;
 use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::ssrf::{validate_webhook_url, webhook_ssrf_error_message};
-use windmill_common::usernames::{get_instance_username_or_create_pending, validate_username};
+use windmill_common::usernames::{
+    get_instance_username_or_create_pending, validate_username, POST_FORK_SCRIPT_USERNAME,
+};
 use windmill_common::webhook::WebhookShared;
 use windmill_common::{BASE_URL, DB};
 use windmill_dep_map::lock_hash::record_lock_hashes_for_workspace;
@@ -6712,6 +6714,8 @@ async fn edit_variable_expiration_handler(
     ))
 }
 
+const POST_FORK_SCRIPT_USER_EMAIL: &str = "post_fork_script@windmill.dev";
+
 #[derive(Deserialize)]
 pub struct EditPostForkScript {
     /// `script/<path>` or `flow/<path>`; none to stop running one.
@@ -6726,6 +6730,19 @@ async fn edit_post_fork_script(
 ) -> Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
     let mut tx = db.begin().await?;
+
+    // Created with no access: an admin grants it what the script needs. Forks copy it with the
+    // parent's groups, grants included.
+    sqlx::query!(
+        "INSERT INTO group_ (workspace_id, name, summary, extra_perms) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        w_id,
+        POST_FORK_SCRIPT_USERNAME,
+        "The group the post-fork script acts on behalf of",
+        serde_json::json!({username_to_permissioned_as(&authed.username): true})
+    )
+    .execute(&mut *tx)
+    .await?;
+
     let path = match es.path.as_deref().filter(|p| !p.is_empty()) {
         Some(path) => {
             // Not checked to exist: a sync push applies settings before the scripts it adds, and
@@ -11524,26 +11541,28 @@ async fn post_fork_runnable(
     Ok(Ok(Some(runnable)))
 }
 
-/// Run `runnable` in the new fork `w_id` as its creator, with no arguments. Its path was checked
-/// when an admin of the parent saved it, as for a deployed trigger. The creator's identity is read
-/// in the fork, not carried from the parent: their groups and folders there are the fork's.
+/// Run `runnable` in the new fork `w_id` as `g/post_fork_script`, with no arguments. Not as the
+/// forker: whoever can edit the script would otherwise run code as every admin who forks.
 async fn start_post_fork_script(
     db: &DB,
     authed: &ApiAuthed,
     w_id: &str,
     runnable: &RunnableRef,
 ) -> Result<Uuid> {
-    // A script deployed to run on behalf of someone still runs as the forker here: the setting
-    // promises the forker's identity, and that someone may not be a member of the fork.
-    let (payload, tag, _on_behalf_of) = windmill_common::jobs::runnable_ref_to_payload(
+    let (payload, tag, on_behalf_of) = windmill_common::jobs::runnable_ref_to_payload(
         runnable,
         windmill_common::jobs::RunOrigin::Deployed,
         db,
         w_id,
     )
     .await?;
-    let email = authed.email.clone();
-    let permissioned_as = username_to_permissioned_as(&authed.username);
+    let (email, permissioned_as) = match on_behalf_of {
+        Some(o) => (o.email, o.permissioned_as),
+        None => (
+            POST_FORK_SCRIPT_USER_EMAIL.to_string(),
+            format!("g/{POST_FORK_SCRIPT_USERNAME}"),
+        ),
+    };
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(db, authed).await?;
     let args = HashMap::new();
     let (uuid, mut tx) = windmill_queue::push(
@@ -11552,11 +11571,11 @@ async fn start_post_fork_script(
         w_id,
         payload,
         windmill_queue::PushArgs { extra: None, args: &args },
-        authed.display_username(),
+        POST_FORK_SCRIPT_USERNAME,
         &email,
         permissioned_as,
-        authed.token_prefix.as_deref(),
-        authed.username_override.as_deref(),
+        None,
+        None,
         None,
         None,
         None,

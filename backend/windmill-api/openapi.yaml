@@ -4737,7 +4737,7 @@ paths:
                     description: Whether every new fork of this workspace starts with its admins and developers as members, keeping their role.
                   post_fork_script:
                     type: string
-                    description: The `script/<path>` or `flow/<path>` every new fork of this workspace runs in itself, as the user who created it, once its data tables are copied.
+                    description: The `script/<path>` or `flow/<path>` every new fork of this workspace runs in itself, as the group `g/post_fork_script`, once its data tables are copied.
                 required:
                   - workspace_id
                   - add_admins_and_developers_to_forks
@@ -4840,7 +4840,7 @@ paths:
                     description: Whether every new fork of this workspace starts with its admins and developers as members, keeping their role.
                   post_fork_script:
                     type: string
-                    description: The `script/<path>` or `flow/<path>` every new fork of this workspace runs in itself, as the user who created it, once its data tables are copied.
+                    description: The `script/<path>` or `flow/<path>` every new fork of this workspace runs in itself, as the group `g/post_fork_script`, once its data tables are copied.
 
   /w/{workspace}/workspaces/get_deploy_to:
     get:
@@ -7366,8 +7366,9 @@ paths:
     post:
       summary: set the script or flow every new fork of this workspace runs
       description: >-
-        Every fork created from this workspace then runs it in itself, with no arguments, as the
-        user who created the fork, once its data tables are copied. It is not checked to exist
+        Every fork created from this workspace then runs it in itself, with no arguments, once its
+        data tables are copied, as the group `g/post_fork_script` (created with no access; grant
+        it what the script needs), or as the user a script is set to run as. It is not checked to exist
         when saved: a fork that lacks it reports a warning instead of running it. The fork is kept
         whatever the script does. The setting is
         copied into each fork, so forks of a fork run it too. Workspace-admin gated.
