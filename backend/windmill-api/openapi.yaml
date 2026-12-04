@@ -42397,7 +42397,7 @@ components:
 
     McpRoleSetting:
       type: object
-      description: The most a role's members may do through MCP, whatever their token grants (EE). Unset falls through to the layer below.
+      description: The most a role's members may do through MCP, whatever their token grants. Unset falls through to the layer below.
       properties:
         access:
           type: string

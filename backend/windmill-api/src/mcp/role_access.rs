@@ -84,8 +84,7 @@ struct MemberAccess {
     is_admin: bool,
 }
 
-/// What a connection with `access` gets in each workspace, for `list_workspaces`. Community, where
-/// no role limits anything, queries nothing and lists none.
+/// What a connection with `access` gets in each workspace, for `list_workspaces`.
 pub(super) async fn workspace_accesses(
     db: &DB,
     email: &str,
@@ -93,9 +92,6 @@ pub(super) async fn workspace_accesses(
     access: SessionAccess,
     admin: bool,
 ) -> BackendResult<HashMap<String, String>> {
-    if !cfg!(feature = "enterprise") {
-        return Ok(HashMap::new());
-    }
     let ids = workspaces.iter().map(|w| w.id.clone()).collect();
     Ok(accesses(db, email, ids, access, false, admin)
         .await
@@ -190,7 +186,7 @@ async fn accesses(
                     .iter()
                     .any(|r| r.mcp_limit().is_some())
                     .then_some(McpLimit::Off),
-                (None, _) => cfg!(feature = "enterprise").then_some(McpLimit::Off),
+                (None, _) => Some(McpLimit::Off),
             };
             // A credential without its owner's admin rights is no operator either: `is_operator`
             // reads the membership, so an admin member's role capabilities never bind it.
