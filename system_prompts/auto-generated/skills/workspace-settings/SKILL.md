@@ -62,6 +62,7 @@ write a secret you were not given: keep the placeholder.
 | `public_app_execution_limit_per_minute` | Rate limit for public apps, `null` for none. |
 | `guest_jwt_public_key`, `guest_jwt_jwks_url` | The key that signs guest JWTs for apps set to Guests. |
 | `add_admins_and_developers_to_forks` | Add the workspace's admins and developers to each fork. |
+| `post_fork_script` | `script/<path>` or `flow/<path>` each new fork runs in itself, with no arguments, as the group `g/post_fork_script`, once its data tables are copied. |
 | `color` | Workspace color, `#rrggbb`. |
 
 ## From the command line
@@ -79,8 +80,8 @@ With `includeSettings: true` in `wmill.yaml`, `wmill sync pull` writes the docum
 document: a setting the file omits is cleared, except `operator_settings`, `role_overrides`, `color`, the auto-invite
 instance groups, and the keys `ducklake`, `dbt_warehouses`, `deploy_ui`, `teams_command_script`,
 `public_app_execution_limit_per_minute`, `guest_jwt_public_key`, `guest_jwt_jwks_url`,
-`error_handler_fallback_to_instance_alerts` and
-`add_admins_and_developers_to_forks`, which are managed only when the file states them.
+`error_handler_fallback_to_instance_alerts`, `add_admins_and_developers_to_forks` and
+`post_fork_script`, which are managed only when the file states them.
 `datatable_permissions` is pushed only with `includeDatatablePermissions: true` (or
 `--include-datatable-permissions`). A push ignores `protection_rules`: `protection-rules.yaml` and
 `wmill protection-rules push` sync them.
