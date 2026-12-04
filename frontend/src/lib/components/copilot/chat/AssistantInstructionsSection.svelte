@@ -129,15 +129,20 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	let loading = $state(false)
 	let saving = $state(false)
 
-	let workspaceReadOnly = $derived(!isAdmin || forkPending)
+	// The effective prompt shown after a failed load may hold the instance's too, so it must
+	// not be saved to the workspace.
+	let workspaceLoadFailed = $state(false)
+	let workspaceReadOnly = $derived(!isAdmin || forkPending || workspaceLoadFailed)
 	let readOnlyReason = $derived(
 		forkPending
 			? `This session has not created its workspace yet, so these would be saved to "${pendingForkParent()}" and given to every chat already in it. Send a message first.`
-			: !roleResolved
-				? `Checking your access to ${ws}.`
-				: roleUnknown
-					? `Could not read your access to ${ws}. Reopen this section to try again.`
-					: 'Only workspace admins can edit the workspace instructions.'
+			: workspaceLoadFailed
+				? `Could not load the instructions saved in ${ws}. Reopen this section to try again.`
+				: !roleResolved
+					? `Checking your access to ${ws}.`
+					: roleUnknown
+						? `Could not read your access to ${ws}. Reopen this section to try again.`
+						: 'Only workspace admins can edit the workspace instructions.'
 	)
 
 	let workspaceChanged = $derived(!workspaceReadOnly && workspaceDraft !== workspaceSaved)
@@ -251,16 +256,19 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			// Seeded from the same source `saveWorkspace` writes to (the raw workspace
 			// ai_config). Non-admins cannot read raw settings, so they get the effective prompt.
 			let workspace = aiChatManager.aiInfo?.customPrompts?.[mode] ?? ''
+			let loadFailed = false
 			if (isAdmin) {
 				try {
 					const settings = await WorkspaceService.getSettings({ workspace: target })
 					workspace = settings?.ai_config?.custom_prompts?.[mode] ?? ''
 				} catch (err) {
+					loadFailed = true
 					sendUserToast(`Failed to load workspace AI prompt: ${err}`, true)
 				}
 			}
 			await loadFolders(target, resolved)
 			if (seq !== loadSeq) return
+			workspaceLoadFailed = loadFailed
 			// Read before the assignments below move the baseline they compare against.
 			// Each half is then seeded only while it still holds what it was loaded with:
 			// the effect that starts this checks `dirty` before the request, not after it,

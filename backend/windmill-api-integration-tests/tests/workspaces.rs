@@ -898,7 +898,8 @@ async fn test_get_copilot_info_ignores_empty_instance_ai_row(
 }
 
 /// A workspace with no provider of its own is served the instance config, but the
-/// `copilot_disabled` flag must still come from the workspace's own row.
+/// `copilot_disabled` flag must still come from the workspace's own row, and its prompts
+/// still apply after the instance's.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fallback(
     db: Pool<Postgres>,
@@ -909,7 +910,10 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
     let base = format!("http://localhost:{port}/api/w/test-workspace/workspaces");
 
     sqlx::query("UPDATE workspace_settings SET ai_config = $1 WHERE workspace_id = $2")
-        .bind(json!({ "copilot_disabled": true }))
+        .bind(json!({
+            "copilot_disabled": true,
+            "custom_prompts": { "global": "W", "script": "S" }
+        }))
         .bind("test-workspace")
         .execute(&db)
         .await?;
@@ -924,7 +928,8 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
                 "resource_path": "u/test-user/openai_instance",
                 "models": ["gpt-4o-mini"]
             }
-        }
+        },
+        "custom_prompts": { "global": "I" }
     }))
     .execute(&db)
     .await?;
@@ -940,6 +945,8 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
         "instance providers are still served"
     );
     assert_eq!(settings["copilot_disabled"], true);
+    assert_eq!(settings["custom_prompts"]["global"], "I\n\nW");
+    assert_eq!(settings["custom_prompts"]["script"], "S");
 
     Ok(())
 }

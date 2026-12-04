@@ -118,8 +118,10 @@
 				const settings = workspace ? await WorkspaceService.getSettings({ workspace }) : undefined
 				initialPrompt = settings?.ai_config?.custom_prompts?.[activeMode] ?? ''
 			} catch (err) {
+				// The effective prompt may hold the instance's too, so it must not seed an editor
+				// that saves to the workspace.
 				sendUserToast(`Failed to load workspace AI prompt: ${err}`, true)
-				initialPrompt = chatHost.aiInfo?.customPrompts?.[activeMode] ?? ''
+				return
 			}
 		}
 		customPrompts = { [activeMode]: initialPrompt }
