@@ -138,15 +138,14 @@
 		const paths = [...(setting?.scripts ?? []), ...(setting?.flows ?? [])]
 		const body =
 			effective === 'runnables' && setting?.access === 'runnables' && canRun !== false
-				? (error ??
-					[
+				? [
 						paths.length > 3
 							? `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`
 							: joined(paths),
 						...(setting.instructions ? ['with instructions'] : [])
-					].join(', '))
+					].join(', ')
 				: gets
-		return `${head} · ${body}`
+		return body ? `${head} · ${body}` : head
 	})
 
 	const globalUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
@@ -200,6 +199,9 @@
 		<div class="flex flex-col grow min-w-0">
 			<span class="text-xs font-semibold text-emphasis">AI client access</span>
 			<span class="text-2xs text-secondary">{summary}</span>
+			{#if error}
+				<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
+			{/if}
 		</div>
 		<div class="flex justify-end w-60 shrink-0">
 			<Button variant="default" unifiedSize="sm" onclick={() => (open = true)}>
