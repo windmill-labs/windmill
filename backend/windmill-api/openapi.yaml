@@ -30023,6 +30023,11 @@ paths:
           description: As a connection carrying the caller's superadmin rights, in every workspace of the instance.
           schema:
             type: boolean
+        - name: admin
+          in: query
+          description: As a connection carrying the caller's workspace admin rights. Without them, an admin member is held to their role.
+          schema:
+            type: boolean
         - name: with_counts
           in: query
           description: Count the scripts and flows offered as tools.
@@ -42396,7 +42401,10 @@ components:
         restricted:
           type: boolean
           description: With `build_and_run`, whether the caller's role still authors only some kinds, or the deploy rules block the caller.
-      required: [id, name, access, restricted]
+        admin:
+          type: boolean
+          description: The caller is an admin of this workspace, rights a connection may carry or not.
+      required: [id, name, access, restricted, admin]
 
     McpRoleSetting:
       type: object
