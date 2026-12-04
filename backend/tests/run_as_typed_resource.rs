@@ -119,3 +119,47 @@ async fn caller_references_are_encrypted_for_the_job(db: Pool<Postgres>) -> anyh
     }
     Ok(())
 }
+
+/// An `mcp:all` token reaches everything its user can read, which the scopes it carries do not
+/// grant on their own: its references resolve as its user, as a token without scopes does.
+#[sqlx::test(fixtures("base"))]
+async fn mcp_all_references_resolve_as_the_caller(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    seed(&db).await?;
+    let authed = windmill_api_auth::ApiAuthed {
+        email: "test2@windmill.dev".into(),
+        username: "test-user-2".into(),
+        scopes: Some(vec!["mcp:all".into()]),
+        ..Default::default()
+    };
+    let run_as = windmill_common::jobs::OnBehalfOf {
+        email: "test@windmill.dev".into(),
+        permissioned_as: "u/test-user".into(),
+    };
+    let mut run_query = windmill_api::jobs::RunJobQuery::default();
+    let args = windmill_queue::PushArgsOwned {
+        args: [(
+            "other".to_string(),
+            serde_json::value::to_raw_value("$var:u/test-user-2/mine")?,
+        )]
+        .into(),
+        extra: None,
+    };
+    let args = windmill_api::jobs::caller_run_args(
+        &db,
+        &windmill_common::db::UserDB::new(db.clone()),
+        &authed,
+        "test-workspace",
+        Some(&run_as),
+        None,
+        &mut run_query,
+        args,
+    )
+    .await?;
+    let id = run_query.job_id.expect("a job id to encrypt for");
+    let mc = build_crypt_with_key_suffix(&db, "test-workspace", &id.to_string()).await?;
+    let encrypted: String = serde_json::from_str(args.args["other"].get())?;
+    let encrypted = encrypted.strip_prefix("$encrypted:").expect("encrypted");
+    assert_eq!(decrypt(&mc, encrypted.to_string())?, "\"mine-secret\"");
+    Ok(())
+}

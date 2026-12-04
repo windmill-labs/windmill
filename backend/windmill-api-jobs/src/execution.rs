@@ -290,8 +290,11 @@ pub async fn caller_run_args(
     // it is pushed without a parent.
     let top_level = run_query.parent_job.is_none() && run_query.root_job.is_none();
     if top_level && !restricted_caller(authed) {
+        // Such a caller reads everything its user can, which the walker's scope check does not
+        // know of an `mcp:all` token.
+        let caller = ApiAuthed { scopes: None, ..authed.clone() };
         let db_with_authed =
-            DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
+            DbWithOptAuthed::from_authed(&caller, db.clone(), Some(user_db.clone()));
         let picked: Vec<String> = args
             .iter()
             .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
