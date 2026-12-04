@@ -1034,3 +1034,92 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
 
     Ok(())
 }
+
+async fn deploy_as(
+    db: &Pool<Postgres>,
+    base: &str,
+    token: &str,
+    path: String,
+    dedicated: bool,
+) -> reqwest::StatusCode {
+    let mut body = new_script(&path, "", "export async function main() { return 1; }");
+    body["dedicated_worker"] = json!(dedicated);
+    let deployed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM script WHERE path = $1)")
+        .bind(&path)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let url = if deployed {
+        format!("{base}/scripts/update/{path}")
+    } else {
+        format!("{base}/scripts/create")
+    };
+    client()
+        .post(url)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// A dedicated worker's process starts with a workspace admin token, so only admins deploy a
+/// script or flow that runs on dedicated workers.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let deploy = |token: &'static str, path: String, dedicated: bool| {
+        deploy_as(&db, &base, token, path, dedicated)
+    };
+    let (admin, user) = ("SECRET_TOKEN", "SECRET_TOKEN_2");
+    let p = |name: &str| format!("u/test-user-2/{name}");
+
+    assert_eq!(deploy(user, p("dedicated"), true).await, 403);
+    assert_eq!(deploy(admin, p("dedicated"), true).await, 201);
+    assert_eq!(deploy(user, p("dedicated"), false).await, 403);
+    assert_eq!(deploy(user, p("other"), false).await, 201);
+
+    let new_flow = |path: &str| {
+        json!({ "path": path, "summary": "", "description": "", "dedicated_worker": true,
+            "value": { "modules": [] }, "schema": {} })
+    };
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(user)
+        .json(&new_flow("u/test-user-2/flow"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403);
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(admin)
+        .json(&new_flow("u/test-user-2/flow"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let mut plain = new_flow("u/test-user-2/plain_flow");
+    plain["dedicated_worker"] = json!(false);
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(user)
+        .json(&plain)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let mut edit = new_flow("u/test-user-2/flow");
+    edit["dedicated_worker"] = json!(false);
+    let resp = client()
+        .post(format!("{base}/flows/update/u/test-user-2/flow"))
+        .bearer_auth(user)
+        .json(&edit)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403);
+    Ok(())
+}

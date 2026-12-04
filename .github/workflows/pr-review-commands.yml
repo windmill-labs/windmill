@@ -228,8 +228,8 @@ jobs:
       needs.plan.outputs.launch_claude == 'true'
     permissions:
       contents: read
-      pull-requests: read
-      id-token: write
+      pull-requests: write
+      issues: write
     uses: ./.github/workflows/pr-ready-review.yml
     with:
       pr_number: ${{ github.event.issue.number }}

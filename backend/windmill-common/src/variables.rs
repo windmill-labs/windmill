@@ -436,6 +436,109 @@ pub fn approval_token_from_key(key: &str, job_id: uuid::Uuid) -> crate::error::R
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
+/// Resume URLs are signed with a key of their own derived from the workspace key, which signs
+/// other kinds of message too. Every message the workspace key itself signs is longer than this
+/// domain, so none of their signatures equals the derived key.
+const RESUME_KEY_DOMAIN: &[u8] = b"resume_v2";
+
+fn resume_mac(
+    key: &[u8],
+    job_id: uuid::Uuid,
+    resume_id: u32,
+    approver: Option<&str>,
+) -> crate::error::Result<hmac::Hmac<sha2::Sha256>> {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key)
+        .map_err(|e| crate::Error::internal_err(format!("HMAC key error: {e}")))?;
+    mac.update(job_id.as_bytes());
+    mac.update(&resume_id.to_be_bytes());
+    if let Some(approver) = approver {
+        mac.update(approver.as_bytes());
+    }
+    Ok(mac)
+}
+
+fn resume_key(workspace_key: &str) -> crate::error::Result<Vec<u8>> {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(workspace_key.as_bytes())
+        .map_err(|e| crate::Error::internal_err(format!("HMAC key error: {e}")))?;
+    mac.update(RESUME_KEY_DOMAIN);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// The signature in a resume or cancel URL of a suspended job.
+pub fn resume_signature(
+    workspace_key: &str,
+    job_id: uuid::Uuid,
+    resume_id: u32,
+    approver: Option<&str>,
+) -> crate::error::Result<String> {
+    use hmac::Mac;
+    let mac = resume_mac(&resume_key(workspace_key)?, job_id, resume_id, approver)?;
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Whether the bare-key message of a resume URL has the layout of another message the workspace
+/// key signs or has signed: a job token, a Slack payload, an S3 object or an OAuth state (four to
+/// six fields, depending on the release). Any new kind of message must be signed with a key of
+/// its own (as [`resume_key`]) or be listed here.
+fn reads_as_other_token(job_id: uuid::Uuid, resume_id: u32, approver: Option<&str>) -> bool {
+    let tail = [
+        &resume_id.to_be_bytes()[..],
+        approver.unwrap_or_default().as_bytes(),
+    ]
+    .concat();
+    let message = [&job_id.as_bytes()[..], &tail].concat();
+    [
+        VIEW_TOKEN_DOMAIN,
+        PUBLIC_VIEW_TOKEN_DOMAIN,
+        b"approval_token",
+    ]
+    .contains(&tail.as_slice())
+        || message.starts_with(b"slack_payload_v1\0")
+        || message.starts_with(b"file_key=")
+        || std::str::from_utf8(&message).is_ok_and(|m| m.split(':').count() >= 4)
+}
+
+/// Migration whose `installed_on` is when the instance started signing with the resume key.
+const RESUME_KEY_MIGRATION: i64 = 20261201163725;
+
+/// Verify a signature made by [`resume_signature`]. One made with the bare workspace key is taken
+/// only for a job that predates the resume key, plus a day for a rolling upgrade, whose processes
+/// on an older release still sign that way.
+pub async fn verify_resume_signature(
+    db: &DB,
+    w_id: &str,
+    job_id: uuid::Uuid,
+    resume_id: u32,
+    approver: Option<&str>,
+    signature: &[u8],
+) -> crate::error::Result<bool> {
+    use hmac::Mac;
+    let workspace_key = get_workspace_key(w_id, db).await?;
+    let verifies = |key: &[u8]| -> crate::error::Result<bool> {
+        Ok(resume_mac(key, job_id, resume_id, approver)?
+            .verify_slice(signature)
+            .is_ok())
+    };
+    if verifies(&resume_key(&workspace_key)?)? {
+        return Ok(true);
+    }
+    if reads_as_other_token(job_id, resume_id, approver) || !verifies(workspace_key.as_bytes())? {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM v2_job j, _sqlx_migrations m
+            WHERE j.id = $1 AND j.workspace_id = $2 AND m.version = $3
+              AND j.created_at < m.installed_on + interval '1 day') AS \"accepted!\"",
+        job_id,
+        w_id,
+        RESUME_KEY_MIGRATION,
+    )
+    .fetch_one(db)
+    .await?)
+}
+
 /// Domain separator of the member-audience view token (see [`generate_view_token`]).
 pub const VIEW_TOKEN_DOMAIN: &[u8] = b"view_token";
 

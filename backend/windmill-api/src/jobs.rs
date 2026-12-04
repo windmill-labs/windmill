@@ -2568,6 +2568,12 @@ async fn get_job(
             view_token.as_deref(),
         )
         .await?;
+        // Not for an approval link or a public share, which reach the run without the
+        // read access the token's identity belongs behind. A share's view token also admits
+        // a signed-in member the check above would otherwise refuse.
+        if opt_authed.is_some() && view_token.is_none() {
+            job.fetch_token_origin(&db).await?;
+        }
     }
 
     log_job_view(
@@ -2640,7 +2646,7 @@ macro_rules! get_job_query {
                 END
             ELSE '{{\"reason\": \"WINDMILL_TOO_BIG\"}}'::jsonb END as args, flow_status, workflow_as_code_status, \
             {logs} as logs, {code} as raw_code, canceled_by is not null as canceled, canceled_by, canceled_reason, kind as job_kind, \
-            CASE WHEN trigger_kind = 'schedule'::job_trigger_kind THEN trigger END AS schedule_path, v2_job.trigger_kind, permissioned_as, \
+            CASE WHEN trigger_kind = 'schedule'::job_trigger_kind THEN trigger END AS schedule_path, v2_job.trigger_kind, v2_job.trigger AS trigger_path, permissioned_as, \
             {flow} as raw_flow, flow_step_id IS NOT NULL AS is_flow_step, script_lang as language, \
             {lock} as raw_lock, permissioned_as_email as email, visible_to_owner, memory_peak as mem_peak, v2_job.tag, v2_job.priority, preprocessed, worker,\
             {additional_fields} \
@@ -6638,15 +6644,18 @@ async fn verify_suspended_secret(
     approver: &QueryApprover,
     secret: String,
 ) -> Result<(), Error> {
-    let key = get_workspace_key(w_id, db).await?;
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(to_anyhow)?;
-    mac.update(job_id.as_bytes());
-    mac.update(resume_id.to_be_bytes().as_ref());
-    if let Some(approver) = approver.approver.clone() {
-        mac.update(approver.as_bytes());
+    let valid = windmill_common::variables::verify_resume_signature(
+        db,
+        w_id,
+        job_id,
+        resume_id,
+        approver.approver.as_deref(),
+        &hex::decode(secret)?,
+    )
+    .await?;
+    if !valid {
+        return Err(anyhow::anyhow!("Invalid signature").into());
     }
-    mac.verify_slice(hex::decode(secret)?.as_ref())
-        .map_err(|_| anyhow::anyhow!("Invalid signature"))?;
     Ok(())
 }
 
@@ -7183,13 +7192,7 @@ fn create_signature(
     resume_id: u32,
     approver: Option<String>,
 ) -> Result<String, Error> {
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(to_anyhow)?;
-    mac.update(job_id.as_bytes());
-    mac.update(resume_id.to_be_bytes().as_ref());
-    if let Some(approver) = approver {
-        mac.update(approver.as_bytes());
-    }
-    Ok(hex::encode(mac.finalize().into_bytes()))
+    windmill_common::variables::resume_signature(&key, job_id, resume_id, approver.as_deref())
 }
 
 fn build_resume_url(

@@ -373,7 +373,7 @@ export function writeIfChanged(path: string, content: string): boolean {
 export async function fetchRemoteVersion(
   workspace: Workspace
 ): Promise<string> {
-  const version = await fetchVersion(workspace.remote);
+  const version = await fetchVersion(workspace.remote, workspace.token);
   if (version) {
     updateGlobalVersions(version);
   }

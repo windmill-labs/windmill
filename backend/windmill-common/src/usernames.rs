@@ -32,6 +32,7 @@ pub const SCHEDULE_ERROR_HANDLER_USERNAME: &str = "schedule_error_handler";
 pub const GLOBAL_ERROR_HANDLER_USERNAME: &str = "global";
 pub const SUCCESS_HANDLER_USERNAME: &str = "success_handler";
 pub const VARIABLE_EXPIRATION_HANDLER_USERNAME: &str = "variable_expiration_handler";
+pub const POST_FORK_SCRIPT_USERNAME: &str = "post_fork_script";
 pub const SCHEDULE_RECOVERY_HANDLER_USERNAME: &str = "schedule_recovery_handler";
 pub const AUTOSCALING_USERNAME: &str = "autoscaling";
 
@@ -46,6 +47,7 @@ pub const RESERVED_JOB_USERNAMES: &[&str] = &[
     GLOBAL_ERROR_HANDLER_USERNAME,
     SUCCESS_HANDLER_USERNAME,
     VARIABLE_EXPIRATION_HANDLER_USERNAME,
+    POST_FORK_SCRIPT_USERNAME,
     SCHEDULE_RECOVERY_HANDLER_USERNAME,
     AUTOSCALING_USERNAME,
 ];
@@ -277,6 +279,7 @@ mod tests {
             "global",
             "success_handler",
             "variable_expiration_handler",
+            "post_fork_script",
             "schedule_recovery_handler",
             "autoscaling",
             "scim",

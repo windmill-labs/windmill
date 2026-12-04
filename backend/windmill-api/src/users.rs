@@ -554,6 +554,18 @@ pub(crate) async fn move_handler_paths(
         .await?;
     }
 
+    sqlx::query(&format!(
+        "UPDATE workspace_settings SET post_fork_script = {}
+         WHERE workspace_id = $3 AND {}",
+        moved_kind("post_fork_script"),
+        names_old("post_fork_script"),
+    ))
+    .bind(old_prefix)
+    .bind(new_prefix)
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
+
     // The command scripts are read with `RunnableRef::from_setting`, which takes a bare script
     // path as well as a prefixed one, so both forms are moved.
     let moved_command = |col: &str| {

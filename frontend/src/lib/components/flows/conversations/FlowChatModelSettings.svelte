@@ -14,7 +14,11 @@
 		type ChatModelSettingsConfig
 	} from '$lib/components/copilot/chatModelSettings'
 	import AppConnect from '$lib/components/AppConnectDrawer.svelte'
-	import { AI_PROVIDERS, fetchAvailableModels } from '$lib/components/copilot/lib'
+	import {
+		AI_PROVIDERS,
+		aiProviderDetails,
+		fetchAvailableModels
+	} from '$lib/components/copilot/lib'
 	import {
 		explicitOffToken,
 		getReasoningCapability
@@ -188,11 +192,19 @@
 		})
 	}
 
+	// Resources are per user: the workspace may well hold some this person cannot use. Repeated
+	// as the tooltip, the only way a cut-off disabled row shows its full text.
+	const noResourceLabel = $derived(
+		allowedResourceTypes.length === 1
+			? `No ${aiProviderDetails(allowedResourceTypes[0] as AIProvider).label} resource you can use`
+			: 'No AI resource you can use'
+	)
+
 	function providerItem(close: () => void): Item {
 		const rows: Item[] = resources.loading
 			? [{ displayName: 'Loading resources...', disabled: true }]
 			: (resources.current ?? []).length === 0
-				? [{ displayName: 'No AI resource in this workspace', disabled: true }]
+				? [{ displayName: noResourceLabel, tooltip: noResourceLabel, disabled: true }]
 				: (resources.current ?? []).map((r) => ({
 						displayName: r.path,
 						selected: r.path === resourcePath,
