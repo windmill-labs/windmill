@@ -1226,7 +1226,10 @@ async fn test_name_reuse_refused_while_referenced(db: Pool<Postgres>) -> anyhow:
         "INSERT INTO variable (workspace_id, path, value, is_secret, description)
             VALUES ('test-workspace', 'f/gone/secret', 'v', true, '');
          INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
-            VALUES ('test-workspace', 'u/test-user/shared', 'v', true, '', '{\"g/gone_group\": false}');",
+            VALUES ('test-workspace', 'u/test-user/shared', 'v', true, '', '{\"g/gone_group\": false}');
+         INSERT INTO folder (workspace_id, name, display_name, owners, default_permissioned_as)
+            VALUES ('test-workspace', 'kept', 'kept', '{}',
+                    '[{\"path_glob\": \"**\", \"permissioned_as\": \"g/rule_group\"}]');",
     )
     .execute(&db)
     .await?;
@@ -1235,6 +1238,7 @@ async fn test_name_reuse_refused_while_referenced(db: Pool<Postgres>) -> anyhow:
     for (url, name) in [
         (format!("{ws}/folders/create"), "gone"),
         (format!("{ws}/groups/create"), "gone_group"),
+        (format!("{ws}/groups/create"), "rule_group"),
     ] {
         let resp = create(non_admin, url, name).await?;
         assert_eq!(resp.status(), 400, "{name}: {}", resp.text().await?);
