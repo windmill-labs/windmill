@@ -5413,10 +5413,19 @@ struct ApprovalInfo {
     view_token: Option<String>,
 }
 
+/// Whether the step names groups of approvers. Requiring a login without naming any only
+/// narrows who may answer: it never opens the approval to members who could not reach it
+/// without that setting.
+fn names_approver_groups(approval_conditions: &Option<ApprovalConditions>) -> bool {
+    approval_conditions
+        .as_ref()
+        .is_some_and(|ac| ac.user_auth_required && !ac.user_groups_required.is_empty())
+}
+
 /// Whether a signed-in caller without the approval link may see or answer this approval. A step
-/// that names its approvers (`user_auth_required`) is open to them; one that doesn't is open to
-/// whoever holds its link, and without the link only to those who can read the run (a run share
-/// link included, as the approval page hands one out), as on Home's waiting approvals list.
+/// that names groups of approvers is open to their members; any other is open to whoever holds
+/// its link, and without the link only to those who can read the run (a run share link
+/// included, as the approval page hands one out), as on Home's waiting approvals list.
 fn approval_open_without_link(
     reads_run: bool,
     authed: &ApiAuthed,
@@ -5424,10 +5433,7 @@ fn approval_open_without_link(
     script_path: Option<&str>,
     trigger_email: &str,
 ) -> bool {
-    if approval_conditions
-        .as_ref()
-        .is_some_and(|ac| ac.user_auth_required)
-    {
+    if names_approver_groups(approval_conditions) {
         return can_approve_step(
             &Some(authed.clone()),
             approval_conditions,
@@ -5528,7 +5534,7 @@ fn last_reached_approval_step<'a>(
 /// The approval conditions a step's own settings give, as the worker records them when the step
 /// suspends. The worker drops them from the run once the step is approved, so a run that has
 /// moved on is gated by these. Groups computed by an expression can't be re-evaluated outside
-/// the run, so such a step falls back to any signed-in user.
+/// the run, so such a step falls back to naming none.
 fn approval_conditions_from_settings(suspend: &Suspend) -> Option<ApprovalConditions> {
     let user_auth_required = suspend.user_auth_required.unwrap_or(false);
     let self_approval_disabled = suspend.self_approval_disabled.unwrap_or(false);
@@ -5780,30 +5786,28 @@ async fn get_approval_info(
     // When the step requires auth, the approval details must be revealed only to authorized
     // approvers — a valid token alone is not sufficient. Return a stripped response that lets
     // the frontend render the sign-in / not-authorized state without leaking the form,
-    // description, prefilled args, or other approvers' identities. A step that doesn't require
-    // auth is shown to the link's holders and, without the link, to those who can read the run.
-    let can_view = if user_auth_required {
-        can_approve
-    } else {
-        has_token
-            || match opt_authed.as_ref() {
-                Some(authed) => require_job_read_access(
-                    &db,
-                    &user_db,
-                    authed,
-                    &w_id,
-                    &row.id,
-                    &row.created_by,
-                    view_token.as_deref(),
-                )
-                .await
-                .is_ok(),
-                None => false,
-            }
+    // description, prefilled args, or other approvers' identities. Without the link, a caller
+    // reaches the approval only as a member of a group it names or as a reader of the run
+    // (`approval_open_without_link`); anyone else is told the run doesn't exist.
+    let names_groups = names_approver_groups(&approval_conditions);
+    let reads_run = match opt_authed.as_ref() {
+        Some(authed) if !has_token && !names_groups => require_job_read_access(
+            &db,
+            &user_db,
+            authed,
+            &w_id,
+            &row.id,
+            &row.created_by,
+            view_token.as_deref(),
+        )
+        .await
+        .is_ok(),
+        _ => false,
     };
-    if !can_view && !user_auth_required {
+    if !has_token && !names_groups && !reads_run {
         return Err(Error::NotFound(format!("Job {job_id} not found")));
     }
+    let can_view = !user_auth_required || can_approve;
     if !can_view {
         return Ok(Json(ApprovalInfo {
             flow_id: row.id,
@@ -6150,9 +6154,9 @@ async fn list_nested_approvals(
 }
 
 /// The runs waiting on an approval step set to show on Home that the caller can approve, by the
-/// same check the resume boundary runs. A step anyone holding its link can approve is listed
-/// only to those who can read its run, or every member would learn the names of flows they
-/// have no access to.
+/// same check the resume boundary runs. A step that names no groups of approvers is listed only
+/// to those who can read its run, or every member would learn the names of flows they have no
+/// access to.
 async fn list_waiting_approvals(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -6220,16 +6224,14 @@ async fn list_waiting_approvals(
                 .as_ref()
                 .and_then(|v| serde_json::from_value::<ApprovalConditions>(v.clone()).ok());
             let opt_authed = Some(authed.clone());
-            can_approve_step(&opt_authed, &ac, r.runnable_path.as_deref(), &r.email).then(|| {
-                let auth_required = ac.as_ref().is_some_and(|ac| ac.user_auth_required);
-                (r, auth_required)
-            })
+            can_approve_step(&opt_authed, &ac, r.runnable_path.as_deref(), &r.email)
+                .then(|| (r, names_approver_groups(&ac)))
         })
         .collect();
 
     let root_ids: Vec<Uuid> = candidates
         .iter()
-        .filter(|(_, auth_required)| !auth_required)
+        .filter(|(_, names_groups)| !names_groups)
         .map(|(r, _)| r.root_job_id)
         .collect();
     let readable: std::collections::HashSet<Uuid> = if root_ids.is_empty() {
@@ -6245,8 +6247,8 @@ async fn list_waiting_approvals(
 
     let listed: Vec<WaitingApproval> = candidates
         .into_iter()
-        .filter_map(|(r, auth_required)| {
-            (auth_required || readable.contains(&r.root_job_id)).then(|| WaitingApproval {
+        .filter_map(|(r, names_groups)| {
+            (names_groups || readable.contains(&r.root_job_id)).then(|| WaitingApproval {
                 job_id: r.id,
                 flow_path: r.flow_path,
                 flow_summary: r.flow_summary,

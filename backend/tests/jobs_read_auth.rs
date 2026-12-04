@@ -57,6 +57,8 @@ const APP_INLINE_JOB: &str = "16161616-1616-1616-1616-161616161616";
 const QUEUED_VISIBLE_MID: &str = "55555555-5555-5555-5555-555555555555";
 // A run of test-user-2's flow waiting on an approval step with no conditions.
 const APPROVAL_FLOW: &str = "9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a";
+// Same, on a step requiring a login without naming groups of approvers.
+const LOGIN_APPROVAL_FLOW: &str = "9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c";
 
 // Secrets that must never leak to an unauthorized viewer.
 const RESULT_SECRET: &str = "RESULT_SECRET";
@@ -198,7 +200,8 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
     // ---- APPROVAL PAGE: a step that sets no approval conditions is open to whoever holds
     //      its link, and without the link only to those who can read the run. Neither the
     //      page nor its run link (`view_token`) goes to any other member.
-    for job in [VICTIM, APPROVAL_FLOW] {
+    //      Requiring a login without naming groups doesn't widen that.
+    for job in [VICTIM, APPROVAL_FLOW, LOGIN_APPROVAL_FLOW] {
         let (status, body) = get(
             &base,
             &format!("flow/approval_info/{job}"),
@@ -211,22 +214,37 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
             "viewer must not get the approval page of {job} (got {status}): {body}"
         );
     }
-    let (status, body) = post_json(
-        &format!("{base}/flow/resume_suspended/{APPROVAL_FLOW}"),
-        Some("SECRET_TOKEN_3"),
-        serde_json::json!({ "approved": true }),
+    for job in [APPROVAL_FLOW, LOGIN_APPROVAL_FLOW] {
+        let (status, body) = post_json(
+            &format!("{base}/flow/resume_suspended/{job}"),
+            Some("SECRET_TOKEN_3"),
+            serde_json::json!({ "approved": true }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NOT_FOUND,
+            "viewer must not answer the approval of {job} without its link (got {status}): {body}"
+        );
+        let approved: i64 = sqlx::query_scalar("SELECT count(*) FROM resume_job WHERE flow = $1")
+            .bind(uuid::Uuid::parse_str(job)?)
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(
+            approved, 0,
+            "the refused resume of {job} must not be recorded"
+        );
+    }
+    let (status, body) = get(
+        &base,
+        &format!("flow/approval_info/{LOGIN_APPROVAL_FLOW}"),
+        Some("SECRET_TOKEN_2"),
     )
     .await;
-    assert_eq!(
-        status,
-        reqwest::StatusCode::NOT_FOUND,
-        "viewer must not answer an approval without its link (got {status}): {body}"
+    assert!(
+        status.is_success(),
+        "owner, login step (got {status}): {body}"
     );
-    let approved: i64 = sqlx::query_scalar("SELECT count(*) FROM resume_job WHERE flow = $1")
-        .bind(uuid::Uuid::parse_str(APPROVAL_FLOW)?)
-        .fetch_one(&db)
-        .await?;
-    assert_eq!(approved, 0, "the refused resume must not be recorded");
 
     let approval_info = |body: &str| -> serde_json::Value {
         serde_json::from_str(body).unwrap_or_else(|_| panic!("approval_info body: {body}"))

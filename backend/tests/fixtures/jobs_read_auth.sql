@@ -402,3 +402,20 @@ INSERT INTO public.v2_job_status (id, flow_status) VALUES (
     '9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a',
     '{"step": 0, "modules": [{"type": "WaitingForEvents", "id": "a", "count": 1, "job": "9b9b9b9b-9b9b-9b9b-9b9b-9b9b9b9b9b9b"}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null}'
 );
+
+-- Same, on a step that requires approvers to be logged in without naming groups.
+INSERT INTO public.v2_job (
+    id, workspace_id, created_by, created_at, permissioned_as, permissioned_as_email,
+    kind, runnable_path, tag, visible_to_owner, args
+) VALUES (
+    '9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c', 'test-workspace', 'test-user-2',
+    '2023-01-01 00:00:00', 'u/test-user-2', 'test2@windmill.dev',
+    'flow', 'u/test-user-2/approval_flow', 'flow', true,
+    '{"secret": "LEAK_TEST_ARGS"}'
+);
+INSERT INTO public.v2_job_queue (id, workspace_id, scheduled_for, running, tag, suspend) VALUES
+    ('9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c', 'test-workspace', '2023-01-01 00:00:00', true, 'flow', 1);
+INSERT INTO public.v2_job_status (id, flow_status) VALUES (
+    '9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c',
+    '{"step": 0, "modules": [{"type": "WaitingForEvents", "id": "a", "count": 1, "job": "9d9d9d9d-9d9d-9d9d-9d9d-9d9d9d9d9d9d"}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null, "approval_conditions": {"user_auth_required": true, "user_groups_required": [], "self_approval_disabled": false}}'
+);
