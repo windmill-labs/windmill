@@ -1185,6 +1185,25 @@ async fn test_name_leftover_tables_cover_schema(db: Pool<Postgres>) -> anyhow::R
         missing.is_empty(),
         "add {missing:?} to the lists in windmill-api-groups/src/lib.rs"
     );
+    let with_path: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT table_name::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND column_name = 'path'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let unknown: Vec<_> = NAME_LEFTOVER_PATH_TABLES
+        .iter()
+        .filter(|t| !with_path.iter().any(|p| p == *t))
+        .chain(
+            NAME_LEFTOVER_EXTRA_PERMS_TABLES
+                .iter()
+                .filter(|t| !with_perms.iter().any(|p| p == *t)),
+        )
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "{unknown:?} in windmill-api-groups/src/lib.rs lack the column they are listed for"
+    );
     Ok(())
 }
 
