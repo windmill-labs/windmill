@@ -60,7 +60,7 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
 //   flow              the `Flow` object (`path, summary, description, value, schema`, +
 //                     `version_id` when forked from a deploy)
 //   raw_app           `{summary, files, runnables, data, policy?, custom_path?, labels?,
-//                     parent_version?, draft_path?}` (`normalize_app_draft`)
+//                     icon?, parent_version?, draft_path?}` (`normalize_app_draft`)
 //   trigger_schedule  the schedule request body; `trigger_<kind>` that trigger's body
 //   resource          `{path, description, args, labels, wsSpecific, resource_type}`
 //   variable          `{path, variable: {value, is_secret, description}, labels,
@@ -466,6 +466,7 @@ pub(super) fn normalize_app_draft(value: &Value) -> Value {
         "policy",
         "custom_path",
         "labels",
+        "icon",
         "parent_version",
         "draft_path",
     ] {
@@ -745,6 +746,24 @@ pub(super) fn compact_flow(
     (Value::Object(out), scripts)
 }
 
+/// An app icon's own fields, or none for anything that is not an icon (`asAppIcon`).
+pub(super) fn as_app_icon(icon: &Value) -> Option<Value> {
+    let field = |key: &str| icon.get(key).and_then(Value::as_str);
+    match field("kind")? {
+        "lucide" => {
+            Some(json!({ "kind": "lucide", "name": field("name")?, "color": field("color")? }))
+        }
+        "image" if field("src").is_some() || field("hash").is_some() => {
+            let mut out = Map::new();
+            out.insert("kind".into(), json!("image"));
+            put(&mut out, "src", field("src").map(|s| json!(s)));
+            put(&mut out, "hash", field("hash").map(|h| json!(h)));
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -> Value {
     // A deployed app nests its source under `value`; a draft carries it at the top.
     let source = app.get("value").filter(|v| !v.is_null()).unwrap_or(app);
@@ -797,6 +816,15 @@ pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -
     put(&mut out, "policy", or_fallback("policy"));
     put(&mut out, "custom_path", or_fallback("custom_path"));
     put(&mut out, "labels", or_fallback("labels"));
+    // A draft's `null` removes the icon, so only an absent key takes the fallback's.
+    let icon = match app.get("icon") {
+        Some(icon) => Some(icon),
+        None => fallback.and_then(|f| f.get("icon")),
+    };
+    out.insert(
+        "icon".into(),
+        icon.and_then(as_app_icon).unwrap_or(Value::Null),
+    );
     // The fork base: the head of a deployed app's versions, or what a draft already pinned.
     let head = app
         .get("versions")
@@ -2350,6 +2378,23 @@ mod tests {
         assert_eq!(
             normalize_app_draft(&draft).get("labels"),
             Some(&json!(["a"]))
+        );
+    }
+
+    #[test]
+    fn app_drafts_keep_a_removed_icon() {
+        // `null` removes the deployed icon; dropping it would bring the deployed one back.
+        let draft = json!({ "files": {}, "icon": null });
+        assert_eq!(normalize_app_draft(&draft).get("icon"), Some(&Value::Null));
+        let deployed =
+            json!({ "icon": { "kind": "lucide", "name": "rocket", "color": "#e11d48" } });
+        assert_eq!(
+            app_source_to_draft_value(&draft, Some(&deployed))["icon"],
+            Value::Null
+        );
+        assert_eq!(
+            app_source_to_draft_value(&json!({ "files": {} }), Some(&deployed))["icon"],
+            deployed["icon"]
         );
     }
 

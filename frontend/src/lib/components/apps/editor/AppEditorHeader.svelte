@@ -78,6 +78,7 @@
 	import DeployButton from '$lib/components/DeployButton.svelte'
 	import { updatePolicy } from './appPolicy'
 	import { appDraftSettings, withoutSharedPolicySettings } from './appDraftSettings'
+	import type { AppIcon } from '$lib/components/apps/appIcon'
 	import ShareDialog from '$lib/components/itemSettings/ShareDialog.svelte'
 	import { showAppLinks } from '$lib/components/itemSettings/AppLinksModal.svelte'
 	import { isSessionPreviewFrame } from '$lib/components/sessions/sessionMode.svelte'
@@ -104,6 +105,7 @@
 					policy: any
 					custom_path?: string
 					labels?: string[]
+					icon?: AppIcon
 			  }
 			| undefined
 		version?: number | undefined
@@ -114,6 +116,8 @@
 		newPath?: string
 		/** Initial labels for the app, threaded from the loaded app data via AppEditor. */
 		labels?: string[]
+		/** Initial icon, threaded like `labels`. */
+		icon?: AppIcon
 		/** URL path the draft is keyed under; empty on `/apps/add` (no draft yet). */
 		userDraftPath?: string
 		onSavedNewAppPath?: (path: string) => void
@@ -154,6 +158,7 @@
 		newApp,
 		newPath = '',
 		labels: initialLabels = undefined,
+		icon: initialIcon = undefined,
 		userDraftPath = '',
 		onSavedNewAppPath,
 		onShowLeftPanel,
@@ -233,7 +238,8 @@
 		const s = $summary
 		const settings = appDraftSettings({
 			policy: $state.snapshot(policy),
-			labels: $state.snapshot(labels)
+			labels: $state.snapshot(labels),
+			icon
 		})
 		const a = $app
 		if (!a) return
@@ -243,6 +249,7 @@
 			const same = (x: unknown, y: unknown) => orderedJsonStringify(x) === orderedJsonStringify(y)
 			if (!same(a.policy, settings.policy)) a.policy = settings.policy
 			if (!same(a.labels, settings.labels)) a.labels = settings.labels
+			if (!same(a.icon, settings.icon)) a.icon = settings.icon
 		})
 	})
 
@@ -341,7 +348,8 @@
 					// The user the deploy dialog confirmed, which the backend keeps only for a deployer
 					// who may preserve one.
 					preserve_on_behalf_of: true,
-					labels
+					labels,
+					icon
 				}
 			})
 			// New path now exists server-side — drop the autocomplete cache so
@@ -353,7 +361,8 @@
 				path: path,
 				policy: $state.snapshot(policy),
 				custom_path: customPath,
-				labels: $state.snapshot(labels)
+				labels: $state.snapshot(labels),
+				icon
 			}
 			sendUserToast('App deployed successfully')
 			deployButton?.clearMessage()
@@ -399,7 +408,8 @@
 							path: newEditedPath || savedApp.path,
 							policy,
 							custom_path: customPath,
-							labels
+							labels,
+							icon
 						})
 					)
 			) {
@@ -464,7 +474,9 @@
 				// Absent keeps the custom URL, which the Share dialog sets.
 				custom_path: undefined,
 				preserve_on_behalf_of: true,
-				labels
+				labels,
+				// `null` removes a deployed icon; absent would keep it.
+				icon: icon ?? null
 			}
 		})
 		invalidateWorkspacePaths($workspaceStore!)
@@ -476,7 +488,8 @@
 			path: npath,
 			policy: $state.snapshot(policy),
 			custom_path: customPath,
-			labels: $state.snapshot(labels)
+			labels: $state.snapshot(labels),
+			icon
 		}
 		const head = await AppService.getAppLatestVersion({
 			workspace: $workspaceStore!,
@@ -904,7 +917,8 @@
 							path: newEditedPath || savedApp.path,
 							policy,
 							custom_path: customPath,
-							labels
+							labels,
+							icon
 						},
 						aiReview: $workspaceStore
 							? { workspaceId: $workspaceStore, kind: 'app', path: savedApp.path }
@@ -983,6 +997,7 @@
 		}
 	}
 	let labels = $state(untrack(() => initialLabels))
+	let icon = $state.raw(untrack(() => initialIcon))
 
 	$effect(() => {
 		if ($openDebugRun == undefined) {
@@ -1029,7 +1044,8 @@
 		path: newEditedPath || savedApp?.path,
 		policy,
 		custom_path: customPath,
-		labels
+		labels,
+		icon
 	}}
 />
 
@@ -1061,6 +1077,7 @@
 	bind:pathError
 	bind:newEditedPath
 	bind:labels
+	bind:icon
 	bind:customPath
 	onAppChanged={applyAppAccess}
 />

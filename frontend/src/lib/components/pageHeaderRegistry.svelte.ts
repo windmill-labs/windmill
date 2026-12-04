@@ -31,6 +31,8 @@ export type PageHeaderItem = {
 	/** Rendered in place of the plain summary, for a page whose summary is itself a control —
 	 *  a detail page's rename-and-labels popover, an editor's editable title. */
 	summaryContent?: Snippet
+	/** The item's own icon, drawn before the summary at the size the band passes: an app's. */
+	icon?: Snippet<[number]>
 }
 
 /** A page with no item of its own, such as a list: the breadcrumb is the section alone. */

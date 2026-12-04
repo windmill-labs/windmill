@@ -1,0 +1,148 @@
+<script lang="ts">
+	import { Upload } from 'lucide-svelte'
+	import { Button } from '$lib/components/common'
+	import Label from '$lib/components/Label.svelte'
+	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
+	import IconSelectInput from './settingsPanel/inputEditor/IconSelectInput.svelte'
+	import AppIconBadge from '$lib/components/apps/AppIconBadge.svelte'
+	import { sendUserToast } from '$lib/toast'
+	import { logFeatureUsage } from '$lib/utils/featureUsage'
+	import AppIconCropModal from './AppIconCropModal.svelte'
+	import {
+		defaultIconColor,
+		loadIconSource,
+		type AppIcon,
+		type IconSource
+	} from '$lib/components/apps/appIcon'
+
+	let {
+		icon = $bindable(),
+		workspace,
+		path
+	}: {
+		/** Undefined for none: the app keeps its kind glyph. */
+		icon: AppIcon | undefined
+		/** Where the app lives, which picks a new Lucide icon's starting color. */
+		workspace: string
+		path: string
+	} = $props()
+
+	type Kind = 'none' | 'lucide' | 'image'
+	// Choosing Image shows the upload before there is an image to set.
+	let awaitingUpload = $state(false)
+	const kind = $derived<Kind>(awaitingUpload ? 'image' : (icon?.kind ?? 'none'))
+	// Remembered across switches, so trying another kind and coming back restores the pick.
+	let lastLucide = $state<{ name: string; color: string } | undefined>()
+	let lastImage = $state<string | undefined>()
+	const lucide = $derived(
+		icon?.kind === 'lucide'
+			? { name: icon.name, color: icon.color }
+			: (lastLucide ?? { name: 'app-window', color: defaultIconColor(`${workspace}/${path}`) })
+	)
+	let fileInput: HTMLInputElement | undefined = $state()
+
+	function choose(next: Kind) {
+		if (icon?.kind === 'lucide') lastLucide = { name: icon.name, color: icon.color }
+		if (icon?.kind === 'image' && icon.src) lastImage = icon.src
+		awaitingUpload = false
+		if (next === 'none') icon = undefined
+		else if (next === 'lucide') {
+			icon = { kind: 'lucide', ...lucide }
+			logFeatureUsage('app_icon', 'set', { key: 'lucide' })
+		} else if (lastImage) {
+			icon = { kind: 'image', src: lastImage }
+			logFeatureUsage('app_icon', 'set', { key: 'image' })
+		} else awaitingUpload = true
+	}
+
+	function setLucide(change: Partial<{ name: string; color: string }>) {
+		const next = { ...lucide, ...change }
+		// The icon list reports its value again after each pick; in the low-code editor every
+		// write is a write to the whole app, so an unchanged pick writes nothing.
+		if (icon?.kind === 'lucide' && icon.name === next.name && icon.color === next.color) return
+		icon = { kind: 'lucide', ...next }
+	}
+
+	/** The uploaded image while the crop dialog is open. */
+	let cropping = $state.raw<IconSource | undefined>()
+
+	async function upload(input: HTMLInputElement) {
+		const file = input.files?.[0]
+		input.value = ''
+		if (!file) return
+		try {
+			cropping = await loadIconSource(file)
+		} catch (e) {
+			sendUserToast(`Could not read this image: ${(e as Error).message}`, true)
+		}
+	}
+
+	function closeCrop() {
+		if (cropping) URL.revokeObjectURL(cropping.src)
+		cropping = undefined
+	}
+
+	function applyCrop(next: AppIcon) {
+		icon = next
+		awaitingUpload = false
+		logFeatureUsage('app_icon', 'set', { key: 'image' })
+		closeCrop()
+	}
+</script>
+
+<Label label="Icon" tooltip="Shown on the home page, in the app's header and in its browser tab.">
+	<div class="flex items-start gap-3">
+		{#if icon}
+			<AppIconBadge {icon} {workspace} {path} size={48} />
+		{/if}
+		<div class="flex flex-col gap-2 min-w-0 grow">
+			<ToggleButtonGroup selected={kind} onSelected={(v) => choose(v as Kind)} noWFull>
+				{#snippet children({ item })}
+					<ToggleButton value="none" label="None" small {item} />
+					<ToggleButton value="lucide" label="Icon" small {item} />
+					<ToggleButton value="image" label="Image" small {item} />
+				{/snippet}
+			</ToggleButtonGroup>
+			{#if kind === 'lucide'}
+				<div class="flex items-center gap-2">
+					<div class="min-w-0">
+						<IconSelectInput
+							bind:value={() => lucide.name, (v) => v && setLucide({ name: v })}
+							floatingConfig={{ strategy: 'fixed', placement: 'bottom-start' }}
+						/>
+					</div>
+					<input
+						type="color"
+						class="!w-16 h-8 shrink-0 cursor-pointer"
+						aria-label="Icon color"
+						value={lucide.color}
+						oninput={(e) => setLucide({ color: e.currentTarget.value })}
+					/>
+				</div>
+			{:else if kind === 'image'}
+				<div class="flex items-center gap-2">
+					<Button
+						unifiedSize="sm"
+						variant="default"
+						startIcon={{ icon: Upload }}
+						onclick={() => fileInput?.click()}
+						>{icon?.kind === 'image' ? 'Replace image' : 'Upload image'}</Button
+					>
+					<span class="text-2xs text-secondary">PNG, JPG, WebP or SVG</span>
+				</div>
+				<input
+					bind:this={fileInput}
+					type="file"
+					accept="image/png,image/jpeg,image/svg+xml,image/webp"
+					class="hidden no-default-style"
+					onchange={(e) => upload(e.currentTarget)}
+				/>
+			{/if}
+		</div>
+	</div>
+</Label>
+
+{#if cropping}
+	<AppIconCropModal source={cropping} onApply={applyCrop} onCancel={closeCrop} />
+{/if}

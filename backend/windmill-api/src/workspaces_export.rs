@@ -1006,7 +1006,9 @@ pub(crate) async fn tarball_workspace(
         let apps = sqlx::query_as::<_, AppWithLastVersion>(
              "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
              app.extra_perms, app_version.value,
-             app_version.created_at, app_version.created_by, app_version.raw_app, app.labels from app, app_version
+             app_version.created_at, app_version.created_by, app_version.raw_app, app.labels,
+             CASE WHEN app.icon->>'kind' = 'image' THEN jsonb_build_object('kind', 'image', 'src', app.icon_image) ELSE app.icon END AS icon
+             from app, app_version
              WHERE app.workspace_id = $1 AND app_version.id = app.versions[array_upper(app.versions, 1)]",
          )
          .bind(&w_id)

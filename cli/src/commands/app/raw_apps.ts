@@ -11,7 +11,7 @@ import * as windmillUtils from "@windmill-labs/shared-utils";
 import { yamlParseFile } from "../../utils/yaml.ts";
 import { stringify as yamlStringify } from "yaml";
 import * as wmill from "../../../gen/services.gen.ts";
-import { Policy } from "../../../gen/types.gen.ts";
+import { AppIcon, Policy } from "../../../gen/types.gen.ts";
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 
@@ -25,6 +25,8 @@ import {
   changedCustomPath,
   executionModeForPush,
   finalizeDerivedPolicy,
+  iconForUpdate,
+  iconUpToDate,
   isolationUpToDate,
   markAccessFromPolicy,
   preserveOnBehalfOfFields,
@@ -58,6 +60,7 @@ export interface AppFile {
   frontend_api?: string[];
   summary: string;
   policy: Policy;
+  icon?: AppIcon;
   data?: {
     tables?: string[];
     datatable?: string;
@@ -518,6 +521,7 @@ export async function pushRawApp(
     // Files need separate comparison because isSuperset only checks if local keys exist in remote
     const metadataUpToDate =
       isSuperset({ ...localAppNoPerms, runnables }, app) &&
+      iconUpToDate(localApp.icon, app) &&
       changedCustomPath(customPath, app) === undefined &&
       isolationUpToDate(isolation, deployedPolicy, true);
     const filesUpToDate =
@@ -537,6 +541,7 @@ export async function pushRawApp(
             path: remotePath,
             summary: localApp.summary,
             policy: appForPolicy.policy,
+            icon: iconForUpdate(localApp.icon),
             ...preserveFields,
             deployment_message: message,
             // Preserve any user draft at this path (see backend skip_draft_deletion).
@@ -558,6 +563,7 @@ export async function pushRawApp(
           path: remotePath,
           summary: localApp.summary,
           policy: appForPolicy.policy,
+          ...(localApp.icon ? { icon: localApp.icon } : {}),
           deployment_message: message,
           // Preserve any user draft at this path (see backend skip_draft_deletion).
           skip_draft_deletion: true,

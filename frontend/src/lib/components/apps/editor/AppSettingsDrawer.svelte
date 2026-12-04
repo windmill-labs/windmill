@@ -23,6 +23,8 @@
 	import DeployedAppAccess from '$lib/components/itemSettings/DeployedAppAccess.svelte'
 	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
 	import { AppService, type AppWithLastVersion } from '$lib/gen'
+	import AppIconSetting from './AppIconSetting.svelte'
+	import type { AppIcon } from '$lib/components/apps/appIcon'
 
 	const operatingWorkspaceStore = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
@@ -39,6 +41,7 @@
 		newEditedPath = $bindable(),
 		newPath,
 		labels = $bindable(),
+		icon = $bindable(),
 		rawApp = false,
 		newApp = false,
 		operatingWorkspace = undefined,
@@ -55,6 +58,7 @@
 		newEditedPath: string
 		newPath: string
 		labels?: string[] | undefined
+		icon?: AppIcon | undefined
 		// Only raw apps are offered frontend API access, which exists for sandboxed raw apps.
 		rawApp?: boolean
 		/** True while the editor is on a draft-only URL (`/edit/u/{user}/draft_{uuid}`
@@ -150,6 +154,9 @@
 							/>
 						</Label>
 						<div data-setting="labels" class="-mt-4"><LabelsInput bind:labels /></div>
+						<div data-setting="icon">
+							<AppIconSetting bind:icon workspace={opWs ?? ''} path={newEditedPath} />
+						</div>
 						<Label label="Path">
 							{#snippet header()}
 								<Tooltip

@@ -79,6 +79,7 @@ mod ai_shared_artifacts;
 mod ai_shared_sessions;
 mod app_versions_retention;
 pub use app_versions_retention::prune_raw_app_versions;
+mod app_icon;
 mod apps;
 mod apps_raw_bundle;
 pub use apps::invalidate_app_policy_cache;
