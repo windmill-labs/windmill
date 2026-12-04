@@ -1,4 +1,7 @@
-use std::{collections::HashMap, process::Stdio};
+use std::{
+    collections::{BTreeMap, HashMap},
+    process::Stdio,
+};
 
 use itertools::Itertools;
 use tokio::{
@@ -15,7 +18,7 @@ use windmill_common::{
     worker::{write_file, Connection, RlangAnnotations},
 };
 use windmill_parser::Arg;
-use windmill_parser_r::{parse_r_requirements, parse_r_signature};
+use windmill_parser_r::{parse_r_comments, parse_r_requirements, parse_r_signature};
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -159,20 +162,14 @@ impl RRuntime {
     }
 }
 
-/// The packages a script needs, as the resolution cache knows them: what the parser finds plus
-/// jsonlite, which the wrapper uses to read arguments and write the result. renv is left out:
-/// it ships with the image and locks never install it.
-fn required_packages(inner_content: &str) -> Result<Vec<String>, Error> {
-    let mut packages = parse_r_requirements(inner_content)?
-        .lines()
-        .filter(|p| *p != "renv")
-        .map(str::to_string)
-        .collect_vec();
-    if !packages.iter().any(|p| p == "jsonlite") {
-        packages.push("jsonlite".to_string());
-        packages.sort();
-    }
-    Ok(packages)
+/// What a script needs from its lock, as the resolution cache knows it.
+struct RDeps {
+    /// What the parser finds plus jsonlite, which the wrapper uses to read arguments and write
+    /// the result. renv is left out: it ships with the image and locks never install it.
+    packages: Vec<String>,
+    /// `# pin: pkg@version` comments, which hold a package at that version whether the code
+    /// uses it directly or through another package.
+    pins: BTreeMap<String, String>,
 }
 
 /// The `major.minor` of the R a lock was resolved under.
@@ -182,17 +179,82 @@ fn lock_r_minor(lockfile: &str) -> Option<String> {
     Some(version.split('.').take(2).join("."))
 }
 
-/// The packages of `required` that `lockfile` does not list.
-fn missing_from_lock(lockfile: &str, required: &[String]) -> Result<Vec<String>, Error> {
-    let locked = parse_renv_lock(lockfile)?
-        .into_iter()
-        .map(|p| p.name)
-        .collect::<std::collections::HashSet<_>>();
-    Ok(required
-        .iter()
-        .filter(|p| !locked.contains(*p))
-        .cloned()
-        .collect())
+impl RDeps {
+    fn parse(inner_content: &str) -> Result<RDeps, Error> {
+        let mut packages = parse_r_requirements(inner_content)?
+            .lines()
+            .filter(|p| *p != "renv")
+            .map(str::to_string)
+            .collect_vec();
+        if !packages.iter().any(|p| p == "jsonlite") {
+            packages.push("jsonlite".to_string());
+            packages.sort();
+        }
+        Ok(RDeps { packages, pins: parse_pins(inner_content)? })
+    }
+
+    /// The text the resolution cache is keyed on, apart from the R version and repository.
+    fn cache_key(&self) -> String {
+        let mut key = self.packages.join("\n");
+        for (name, version) in &self.pins {
+            key.push_str(&format!("\n#pin:{name}@{version}"));
+        }
+        key
+    }
+
+    /// How `lockfile` falls short of these needs: packages it does not list, and pinned
+    /// packages it locks at another version.
+    fn lock_gaps(&self, lockfile: &str) -> Result<Vec<String>, Error> {
+        let locked = parse_renv_lock(lockfile)?
+            .into_iter()
+            .map(|p| (p.name, p.version))
+            .collect::<HashMap<_, _>>();
+        let mut gaps = self
+            .packages
+            .iter()
+            .filter(|p| !locked.contains_key(*p))
+            .cloned()
+            .collect_vec();
+        gaps.extend(self.unmet_pins(&locked));
+        Ok(gaps)
+    }
+
+    fn unmet_pins(&self, locked: &HashMap<String, String>) -> Vec<String> {
+        self.pins
+            .iter()
+            .filter_map(|(name, version)| match locked.get(name) {
+                Some(v) if v == version => None,
+                Some(v) => Some(format!("{name}@{version} (locked {v})")),
+                None => Some(format!("{name}@{version} (not locked)")),
+            })
+            .collect()
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref PIN_RE: regex::Regex = regex::Regex::new(r"^#\s*pin:\s*(\S*)").unwrap();
+}
+
+fn parse_pins(code: &str) -> Result<BTreeMap<String, String>, Error> {
+    let mut pins = BTreeMap::new();
+    let comments = parse_r_comments(code)?;
+    for cap in comments.iter().filter_map(|c| PIN_RE.captures(c)) {
+        let pin = &cap[1];
+        let Some((name, version)) = pin.split_once('@') else {
+            return Err(Error::ExecutionErr(format!(
+                "invalid pin `{pin}`: expected `# pin: package@version`, e.g. `# pin: xgboost@1.0.0.2`"
+            )));
+        };
+        validate_renv_package(name, version)?;
+        if let Some(other) = pins.insert(name.to_string(), version.to_string()) {
+            if other != version {
+                return Err(Error::ExecutionErr(format!(
+                    "{name} is pinned to both {other} and {version}"
+                )));
+            }
+        }
+    }
+    Ok(pins)
 }
 
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
@@ -254,8 +316,7 @@ pub async fn handle_r_job<'a>(
         .filter(|l| !l.is_empty())
     {
         Some(lock) => {
-            let required = required_packages(args.inner_content)?;
-            match missing_from_lock(lock, &required) {
+            match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
                 Ok(missing) if missing.is_empty() => {
                     if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
                         append_logs(
@@ -409,14 +470,13 @@ pub async fn resolve<'a>(
     verbose: bool,
     runtime: &RRuntime,
 ) -> Result<String, Error> {
-    let required = required_packages(inner_content)?;
-    let packages = required.join("\n");
+    let deps = RDeps::parse(inner_content)?;
 
     let custom_repo = configured_cran_repo_url(job_id, w_id, conn).await;
 
     // A mirror resolves its own versions, and renv picks versions the running R supports, so
     // neither may share a cache entry with another.
-    let mut key = format!("{packages}\n#r:{}", runtime.minor());
+    let mut key = format!("{}\n#r:{}", deps.cache_key(), runtime.minor());
     if let Some(repo) = &custom_repo {
         key.push_str(&format!("\n#repo:{repo}"));
     }
@@ -462,11 +522,24 @@ pub async fn resolve<'a>(
 )
 renv::consent(provided = TRUE)
 suppressMessages(renv::init(bare = TRUE, restart = FALSE))
-suppressMessages(renv::install(prompt = FALSE))
-suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
+pins <- c({pins})
+pinned <- sub("@.*$", "", pins)
+base <- rownames(installed.packages(priority = "base"))
+roots <- setdiff(unique(suppressMessages(renv::dependencies(progress = FALSE))$Package), c("renv", base))
+# One install, so renv resolves the pinned versions together with everything else: a separate
+# install would either upgrade a pinned package another one depends on, or first fail on a
+# latest version the running R cannot build.
+suppressMessages(renv::install(c(pins, setdiff(roots, pinned)), prompt = FALSE))
+suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE))
 "#,
         verbose_r = if verbose { "TRUE" } else { "FALSE" },
         repo_url = escape_r_double_quoted(repo_url),
+        // Names and versions passed validate_renv_package.
+        pins = deps
+            .pins
+            .iter()
+            .map(|(name, version)| format!("\"{name}@{version}\""))
+            .join(", "),
     );
 
     write_file(&resolve_dir, "resolve.r", &resolve_script)?;
@@ -511,14 +584,27 @@ suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
 
     // A lock without a package the script needs must not be cached: every script with the same
     // package list would be served it until the entry expires.
-    let missing = missing_from_lock(&lock, &required)?;
-    if !missing.is_empty() {
+    // renv reports a package it fails to build without failing, and goes on with the version
+    // it had: a pin it could not honour must fail the job instead.
+    let locked = parse_renv_lock(&lock)?
+        .into_iter()
+        .map(|p| (p.name, p.version))
+        .collect::<HashMap<_, _>>();
+    let unmet = deps.unmet_pins(&locked);
+    if !unmet.is_empty() {
+        return Err(Error::ExecutionErr(format!(
+            "could not install the pinned {}: see the renv output above",
+            unmet.join(", ")
+        )));
+    }
+    let gaps = deps.lock_gaps(&lock)?;
+    if !gaps.is_empty() {
         append_logs(
             job_id,
             w_id,
             format!(
                 "renv did not resolve {}: the lock is not cached\n",
-                missing.join(", ")
+                gaps.join(", ")
             ),
             conn,
         )
@@ -1078,20 +1164,46 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, missing_from_lock, parse_renv_lock, required_packages,
-        strip_repo_credentials, validate_renv_package,
+        escape_r_double_quoted, parse_renv_lock, strip_repo_credentials, validate_renv_package,
+        RDeps,
     };
 
     #[test]
     fn test_a_lock_holding_only_renv_covers_nothing() {
-        let required =
-            required_packages("library(R6)\nx <- renv::status\nmain <- function() 1").unwrap();
-        assert_eq!(required, vec!["R6", "jsonlite"]);
+        let deps = RDeps::parse("library(R6)\nx <- renv::status\nmain <- function() 1").unwrap();
+        assert_eq!(deps.packages, vec!["R6", "jsonlite"]);
         let renv_only = r#"{"Packages": {"renv": {"Package": "renv", "Version": "1.2.0"}}}"#;
+        assert_eq!(deps.lock_gaps(renv_only).unwrap(), vec!["R6", "jsonlite"]);
+    }
+
+    #[test]
+    fn test_pins_key_the_cache_and_check_the_lock() {
+        let code =
+            "library(xgboost) # pin: xgboost@1.0.0.2\n# pin: Matrix@1.2-18\nmain <- function() 1\n";
+        let deps = RDeps::parse(code).unwrap();
+        assert!(deps
+            .cache_key()
+            .contains("#pin:Matrix@1.2-18\n#pin:xgboost@1.0.0.2"));
+
+        let lock = r#"{"Packages": {
+            "xgboost": {"Package": "xgboost", "Version": "1.7.8.1"},
+            "Matrix": {"Package": "Matrix", "Version": "1.2-18"},
+            "jsonlite": {"Package": "jsonlite", "Version": "1.8.8"}}}"#;
         assert_eq!(
-            missing_from_lock(renv_only, &required).unwrap(),
-            vec!["R6", "jsonlite"]
+            deps.lock_gaps(lock).unwrap(),
+            vec!["xgboost@1.0.0.2 (locked 1.7.8.1)"]
         );
+
+        let in_string = RDeps::parse("main <- function() \"# pin: R6@2.5.1\"\n").unwrap();
+        assert!(in_string.pins.is_empty());
+
+        for bad in [
+            "# pin: xgboost",
+            "# pin: x@1\n# pin: x@2",
+            "# pin: x@1\");system(\"id",
+        ] {
+            assert!(RDeps::parse(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]

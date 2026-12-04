@@ -117,6 +117,28 @@ fn find_library_calls(node: Node, code: &str, packages: &mut Vec<String>) {
     }
 }
 
+/// The text of every comment in R code, each starting with `#`.
+pub fn parse_r_comments(code: &str) -> anyhow::Result<Vec<String>> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_r::LANGUAGE.into())
+        .map_err(|e| anyhow!("Error setting R as language: {e}"))?;
+    let tree = parser
+        .parse(code, None)
+        .ok_or(anyhow!("Failed to parse code"))?;
+    let mut comments = vec![];
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "comment" {
+            comments.push(node.utf8_text(code.as_bytes()).unwrap_or("").to_string());
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    Ok(comments)
+}
+
 /// The first positional argument, or the one named `package`.
 fn package_argument<'a>(args_node: Node<'a>, code: &str) -> Option<Node<'a>> {
     let mut cursor = args_node.walk();
