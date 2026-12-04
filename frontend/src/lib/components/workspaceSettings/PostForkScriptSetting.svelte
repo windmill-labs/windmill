@@ -52,9 +52,10 @@
 
 <div class="mt-8">
 	<CollapseLink text="Post-fork script" bind:open>
-		<SettingCard
-			description="Each new fork of this workspace runs this script or flow in itself, with no arguments, once its data tables are copied. Use it to grant roles, set up foreign servers or seed data in the fork's data tables; a data table the forker keeps shared is this workspace's own, so it writes there. If it fails, the fork is kept and the failure shows in its runs. Forks of a fork run it too."
-		>
+		<SettingCard>
+			<span class="text-secondary font-normal text-xs mb-1">
+				Each new fork of this workspace runs this script or flow in itself, with no arguments, once its data tables are copied. Use it to grant roles, set up foreign servers or seed data in the fork's data tables; a data table the forker keeps shared is this workspace's own, so it writes there. If it fails, the fork is kept and the failure shows in its runs. Forks of a fork run it too.
+			</span>
 			<Alert type="info" title="Runs as g/post_fork_script" size="xs" class="mb-2">
 				Not as the user who forks, so whoever can edit the script cannot act as them. The group starts
 				with no access: grant it what the script needs, such as the data table permissions it uses.
