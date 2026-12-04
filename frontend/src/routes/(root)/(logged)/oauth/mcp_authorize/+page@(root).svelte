@@ -19,6 +19,7 @@
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
 	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
+	import AdminRelianceNotice from '$lib/components/settings/AdminRelianceNotice.svelte'
 	import McpAccessLine from '$lib/components/mcp/McpAccessLine.svelte'
 	import {
 		defaultConnection,
@@ -621,6 +622,14 @@
 									'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
 							}}
 							size="xs"
+						/>
+					{/if}
+					{#if adminSomewhere && !admin && !superAdmin}
+						<AdminRelianceNotice
+							noun="connection"
+							workspaceIds={coversAll ? undefined : coveredIds}
+							{scopes}
+							readOnly={access === 'read'}
 						/>
 					{/if}
 				</div>
