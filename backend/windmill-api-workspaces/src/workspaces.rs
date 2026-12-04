@@ -434,6 +434,8 @@ pub struct InstanceAISummary {
     pub metadata_model: Option<InstanceAIModelSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_completion_model: Option<InstanceAIModelSummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_models_in_flows_disabled: bool,
 }
 
 /// #[derive(sqlx::Type, Serialize, Deserialize, Debug)]
@@ -1640,6 +1642,7 @@ pub fn build_instance_ai_summary(config: Option<&serde_json::Value>) -> Option<I
         default_model: extract_instance_ai_model_summary(config, "default_model"),
         metadata_model: extract_instance_ai_model_summary(config, "metadata_model"),
         code_completion_model: extract_instance_ai_model_summary(config, "code_completion_model"),
+        workspace_models_in_flows_disabled: config["workspace_models_in_flows_disabled"] == true,
     })
 }
 
