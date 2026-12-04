@@ -89,6 +89,7 @@ struct SettingsRow {
     guest_jwt_jwks_url: Option<String>,
     error_handler_fallback_to_instance_alerts: Option<bool>,
     add_admins_and_developers_to_forks: Option<bool>,
+    post_fork_script: Option<String>,
 }
 
 /// Server-owned git sync state (the webhook secret and hook id, the synced sha, the admin
@@ -360,7 +361,7 @@ pub async fn load_settings_document(
              slack_oauth_client_id, slack_oauth_client_secret, ducklake, dbt_warehouses, hub_access, deploy_ui,
              teams_command_script, public_app_execution_limit_per_minute,
              guest_jwt_public_key, guest_jwt_jwks_url, error_handler_fallback_to_instance_alerts,
-             add_admins_and_developers_to_forks
+             add_admins_and_developers_to_forks, post_fork_script
          FROM workspace_settings
          LEFT JOIN workspace ON workspace.id = workspace_settings.workspace_id
          WHERE workspace_id = $1"#,
@@ -418,7 +419,7 @@ pub async fn load_settings_document(
     // In the order `wmill sync pull` has always written settings.yaml. A key that predates the
     // document and is not marked `always` is written only when set, as it always was; a key
     // added since is always written, so a pulled file states it and from then on manages it.
-    let entries: [(&str, Option<Value>, bool); 34] = [
+    let entries: [(&str, Option<Value>, bool); 35] = [
         ("auto_invite", row.auto_invite, false),
         ("webhook", webhook.map(Value::String), false),
         ("webhook_events", row.webhook_events.map(|e| json!(e)), true),
@@ -501,6 +502,11 @@ pub async fn load_settings_document(
             Some(json!(row
                 .add_admins_and_developers_to_forks
                 .unwrap_or(false))),
+            true,
+        ),
+        (
+            "post_fork_script",
+            row.post_fork_script.map(Value::String),
             true,
         ),
         ("datatable_permissions", Some(datatable_permissions), true),
@@ -782,6 +788,7 @@ const KNOWN_KEYS: &[&str] = &[
     "guest_jwt_jwks_url",
     "error_handler_fallback_to_instance_alerts",
     "add_admins_and_developers_to_forks",
+    "post_fork_script",
     "datatable_permissions",
     "protection_rules",
 ];
@@ -1194,6 +1201,7 @@ fn plan_document(
         "teams_command_script",
         "guest_jwt_public_key",
         "guest_jwt_jwks_url",
+        "post_fork_script",
     ] {
         typed(key, desired.get(key), Value::is_string, "a string")?;
     }
@@ -1730,6 +1738,14 @@ fn plan_document(
         forks,
         Target::Edit(SettingsEdit::AddAdminsAndDevelopersToForks),
         |v| json!({ "add_admins_and_developers_to_forks": v.as_bool().unwrap_or(false) }),
+    );
+
+    let post_fork = p.managed("post_fork_script");
+    p.simple(
+        "post_fork_script",
+        post_fork,
+        Target::Edit(SettingsEdit::PostForkScript),
+        |v| json!({ "path": v.as_str() }),
     );
 
     // As `wmill sync push` always did: a document whose stated settings all match changes

@@ -312,6 +312,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'workspaces.edit_remote_deploy_target',
 	'workspaces.edit_success_handler',
 	'workspaces.edit_variable_expiration_handler',
+	'workspaces.edit_post_fork_script',
 	'workspaces.edit_webhook',
 	'workspaces.enable_datatable_migrations',
 	'workspace.set_environment_variable',

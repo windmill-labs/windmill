@@ -79,6 +79,7 @@ export interface SimplifiedSettings {
   guest_jwt_jwks_url?: string | null;
   error_handler_fallback_to_instance_alerts?: boolean;
   add_admins_and_developers_to_forks?: boolean;
+  post_fork_script?: string | null;
   datatable_permissions?: Record<string, unknown> | null;
 }
 
@@ -95,6 +96,7 @@ export const SETTINGS_MANAGED_ONLY_WHEN_PRESENT = [
   "guest_jwt_jwks_url",
   "error_handler_fallback_to_instance_alerts",
   "add_admins_and_developers_to_forks",
+  "post_fork_script",
   "variable_expiration_handler",
   "role_overrides",
   "hub_access",
