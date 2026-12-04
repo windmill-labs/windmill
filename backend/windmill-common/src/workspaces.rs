@@ -1657,7 +1657,8 @@ pub async fn check_password_login_allowed(
 ) -> Result<()> {
     let memberships = sqlx::query!(
         r#"SELECT u.workspace_id, u.username,
-                  COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
+                  array_cat(COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}'),
+                            ARRAY(SELECT igroup FROM email_to_igroup WHERE email = u.email)) AS "groups!"
            FROM usr u
            LEFT JOIN effective_usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.email = $1 AND NOT u.is_service_account

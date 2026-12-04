@@ -732,7 +732,9 @@ pub async fn rename_instance_group_in_workspace_settings(
     ] {
         sqlx::query(&format!(
             "UPDATE {table} SET extra_perms = extra_perms - ('g/' || $1) \
-             || jsonb_build_object('g/' || $2, extra_perms->('g/' || $1)) \
+             || jsonb_build_object('g/' || $2, \
+                  COALESCE((extra_perms->>('g/' || $2))::bool, false) \
+                  OR (extra_perms->>('g/' || $1))::bool) \
              WHERE extra_perms ? ('g/' || $1)"
         ))
         .bind(old_name)
