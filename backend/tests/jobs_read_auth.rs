@@ -265,6 +265,28 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
         );
         assert!(approval_info(&body)["view_token"].is_string(), "{body}");
     }
+    // The run link the page hands out is enough to answer from the run page, which sends it
+    // but not the approval token.
+    let (_, body) = get(
+        &base,
+        &format!("flow/approval_info/{APPROVAL_FLOW}?token={approval_token}"),
+        Some("SECRET_TOKEN_3"),
+    )
+    .await;
+    let view_token = approval_info(&body)["view_token"]
+        .as_str()
+        .expect("view_token")
+        .to_string();
+    let (status, body) = post_json(
+        &format!("{base}/flow/resume_suspended/{APPROVAL_FLOW}?view_token={view_token}"),
+        Some("SECRET_TOKEN_3"),
+        serde_json::json!({ "approved": true }),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "the run link must let its holder answer (got {status}): {body}"
+    );
 
     // A genuinely non-existent job is a 404, not a 403 — existence is only disclosed
     // for jobs that actually exist in the workspace.

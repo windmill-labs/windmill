@@ -5204,6 +5204,7 @@ struct ResumeSuspendedBody {
 }
 
 async fn resume_suspended(
+    OptViewToken(view_token): OptViewToken,
     OptAuthed(opt_authed): OptAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -5289,6 +5290,7 @@ async fn resume_suspended(
                 if !approval_open_without_link(
                     &db,
                     &user_db,
+                    view_token.as_deref(),
                     authed,
                     &w_id,
                     &flow.id,
@@ -5415,14 +5417,14 @@ struct ApprovalInfo {
     view_token: Option<String>,
 }
 
-/// Whether `opt_authed` is allowed to approve — and therefore view — this approval step.
 /// Whether a signed-in caller without the approval link may see or answer this approval. A step
 /// that names its approvers (`user_auth_required`) is open to them; one that doesn't is open to
-/// whoever holds its link, and without the link only to those who can read the run, as on Home's
-/// waiting approvals list.
+/// whoever holds its link, and without the link only to those who can read the run (a run share
+/// link included, as the approval page hands one out), as on Home's waiting approvals list.
 async fn approval_open_without_link(
     db: &DB,
     user_db: &UserDB,
+    view_token: Option<&str>,
     authed: &ApiAuthed,
     w_id: &str,
     job_id: &Uuid,
@@ -5442,11 +5444,12 @@ async fn approval_open_without_link(
             trigger_email,
         );
     }
-    require_job_read_access(db, user_db, authed, w_id, job_id, created_by, None)
+    require_job_read_access(db, user_db, authed, w_id, job_id, created_by, view_token)
         .await
         .is_ok()
 }
 
+/// Whether `opt_authed` is allowed to approve — and therefore view — this approval step.
 /// Mirrors the authorization performed at the resume boundary: workspace admins always qualify;
 /// self_approval_disabled then bars the triggerer even when they own the runnable; otherwise
 /// owners qualify and the remaining approval conditions (user_auth_required /
@@ -5537,6 +5540,7 @@ struct ApprovalStepView {
 }
 
 async fn get_approval_info(
+    OptViewToken(view_token): OptViewToken,
     OptAuthed(opt_authed): OptAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -5772,6 +5776,7 @@ async fn get_approval_info(
                     approval_open_without_link(
                         &db,
                         &user_db,
+                        view_token.as_deref(),
                         authed,
                         &w_id,
                         &row.id,
