@@ -3613,6 +3613,7 @@ async fn create_token(
     token_config.admin = Some(token_config.admin.unwrap_or(false));
 
     windmill_api_auth::ensure_scopes_within_caller(&authed, token_config.scopes.as_deref())?;
+    windmill_api_auth::ensure_mcp_scopes_unmixed(token_config.scopes.as_deref())?;
     // Mirrors the MCP OAuth approve: a scoped token cannot mint superadmin access it may lack.
     if token_config.super_admin == Some(true)
         && authed
@@ -4592,6 +4593,10 @@ async fn update_token_scopes(
         return Err(Error::NotFound(format!(
             "token {token_prefix} not found, not owned by user, or not rescopable"
         )));
+    }
+    // A token that mixes them already stays editable.
+    if !windmill_api_auth::mixes_mcp_scopes(token.scopes.as_deref()) {
+        windmill_api_auth::ensure_mcp_scopes_unmixed(req.scopes.as_deref())?;
     }
     let widens =
         windmill_api_auth::ensure_scopes_within(token.scopes.as_deref(), req.scopes.as_deref())

@@ -324,6 +324,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: span
+          in: query
+          description: only the entries made with this token, by its prefix
+          schema:
+            type: string
 
       responses:
         "200":
@@ -19007,6 +19012,8 @@ paths:
         - $ref: "#/components/parameters/ScriptExactPath"
         - $ref: "#/components/parameters/ScriptStartPath"
         - $ref: "#/components/parameters/SchedulePath"
+        - $ref: "#/components/parameters/TriggerPath"
+        - $ref: "#/components/parameters/JobTriggerKind"
         - $ref: "#/components/parameters/ScriptExactHash"
         - $ref: "#/components/parameters/StartedBefore"
         - $ref: "#/components/parameters/StartedAfter"
@@ -19096,6 +19103,8 @@ paths:
         - $ref: "#/components/parameters/ScriptExactPath"
         - $ref: "#/components/parameters/ScriptStartPath"
         - $ref: "#/components/parameters/SchedulePath"
+        - $ref: "#/components/parameters/TriggerPath"
+        - $ref: "#/components/parameters/JobTriggerKind"
         - $ref: "#/components/parameters/ScriptExactHash"
         - $ref: "#/components/parameters/StartedBefore"
         - $ref: "#/components/parameters/StartedAfter"
@@ -19655,6 +19664,7 @@ paths:
         - $ref: "#/components/parameters/ScriptExactPath"
         - $ref: "#/components/parameters/ScriptStartPath"
         - $ref: "#/components/parameters/SchedulePath"
+        - $ref: "#/components/parameters/TriggerPath"
         - $ref: "#/components/parameters/ScriptExactHash"
         - $ref: "#/components/parameters/StartedBefore"
         - $ref: "#/components/parameters/StartedAfter"
@@ -28890,6 +28900,7 @@ paths:
         - $ref: "#/components/parameters/ScriptExactPath"
         - $ref: "#/components/parameters/ScriptStartPath"
         - $ref: "#/components/parameters/SchedulePath"
+        - $ref: "#/components/parameters/TriggerPath"
         - $ref: "#/components/parameters/ScriptExactHash"
         - $ref: "#/components/parameters/StartedBefore"
         - $ref: "#/components/parameters/StartedAfter"
@@ -30037,6 +30048,67 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/EndpointTool"
+
+  /mcp/gateway/oauth/server/workspace_access:
+    get:
+      summary: list what an MCP connection gets in each workspace
+      description: |
+        For each workspace the caller is a member of, what a connection asking for everything gets
+        there once their role and the workspace's rules have narrowed it.
+      operationId: listMcpWorkspaceAccess
+      tags:
+        - mcp_oauth
+      parameters:
+        - name: super_admin
+          in: query
+          description: As a connection carrying the caller's superadmin rights, in every workspace of the instance.
+          schema:
+            type: boolean
+        - name: with_counts
+          in: query
+          description: Count the scripts and flows offered as tools.
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: the workspaces and their access
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/McpWorkspaceAccess"
+
+  /w/{workspace}/mcp/runnable_tools:
+    get:
+      summary: list the scripts and flows a role offers as MCP tools in a workspace
+      description: |
+        What a sign-in bound to the workspace lists where the caller's role offers scripts and
+        flows as tools, with their arguments; empty under any other role. Listed with the rights
+        the caller's credential carries in the workspace.
+      operationId: listMcpRunnableTools
+      tags:
+        - mcp_oauth
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the tools
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    description:
+                      type: string
+                    parameters:
+                      type: object
+                      description: The JSON Schema of its arguments.
+                  required: [name, description, parameters]
 
   /mcp/gateway/oauth/server/client/{client_id}:
     get:
@@ -34093,6 +34165,17 @@ components:
         trigger_path:
           type: string
           description: Path of the trigger, schedule or app that started the job, if any
+        token_prefix:
+          type: string
+          description: >-
+            Prefix of the token whose request started the job. Only returned by getJob, to a
+            caller with read access to the job
+        token_label:
+          type: string
+          description: Label of that token, while it still exists
+        token_owner:
+          type: string
+          description: Workspace username of that token's owner, while the token and the user still exist
         worker:
           type: string
       required:
@@ -34242,6 +34325,17 @@ components:
         trigger_path:
           type: string
           description: Path of the trigger, schedule or app that started the job, if any
+        token_prefix:
+          type: string
+          description: >-
+            Prefix of the token whose request started the job. Only returned by getJob, to a
+            caller with read access to the job
+        token_label:
+          type: string
+          description: Label of that token, while it still exists
+        token_owner:
+          type: string
+          description: Workspace username of that token's owner, while the token and the user still exist
         worker:
           type: string
       required:
@@ -35523,98 +35617,7 @@ components:
           type: string
         operation:
           type: string
-          enum:
-            - "jobs.run"
-            - "jobs.run.script"
-            - "jobs.run.preview"
-            - "jobs.run.flow"
-            - "jobs.run.flow_preview"
-            - "jobs.run.script_hub"
-            - "jobs.run.dependencies"
-            - "jobs.run.identity"
-            - "jobs.run.noop"
-            - "jobs.flow_dependencies"
-            - "jobs"
-            - "jobs.cancel"
-            - "jobs.force_cancel"
-            - "jobs.run_now"
-            - "jobs.disapproval"
-            - "jobs.delete"
-            - "account.delete"
-            - "ai.request"
-            - "resources.create"
-            - "resources.update"
-            - "resources.delete"
-            - "resource_types.create"
-            - "resource_types.update"
-            - "resource_types.delete"
-            - "resource_types.sync"
-            - "schedule.create"
-            - "schedule.setenabled"
-            - "schedule.edit"
-            - "schedule.delete"
-            - "scripts.create"
-            - "scripts.update"
-            - "scripts.archive"
-            - "scripts.delete"
-            - "users.create"
-            - "users.delete"
-            - "users.update"
-            - "users.login"
-            - "users.login_failure"
-            - "users.logout"
-            - "users.accept_invite"
-            - "users.decline_invite"
-            - "users.token.create"
-            - "users.token.delete"
-            - "users.add_to_workspace"
-            - "users.add_global"
-            - "users.setpassword"
-            - "users.impersonate"
-            - "users.leave_workspace"
-            - "oauth.login"
-            - "oauth.login_failure"
-            - "oauth.signup"
-            - "variables.create"
-            - "variables.delete"
-            - "variables.update"
-            - "flows.create"
-            - "flows.update"
-            - "flows.delete"
-            - "flows.archive"
-            - "apps.create"
-            - "apps.update"
-            - "apps.delete"
-            - "folder.create"
-            - "folder.update"
-            - "folder.delete"
-            - "folder.add_owner"
-            - "folder.remove_owner"
-            - "group.create"
-            - "group.delete"
-            - "group.edit"
-            - "group.adduser"
-            - "group.removeuser"
-            - "igroup.create"
-            - "igroup.delete"
-            - "igroup.adduser"
-            - "igroup.removeuser"
-            - "instance_groups.jit_adduser"
-            - "instance_groups.jit_removeuser"
-            - "variables.decrypt_secret"
-            - "workspaces.read_encryption_key"
-            - "workspaces.edit_command_script"
-            - "workspaces.edit_deploy_to"
-            - "workspaces.edit_auto_invite_domain"
-            - "workspaces.edit_webhook"
-            - "workspaces.edit_copilot_config"
-            - "workspaces.edit_error_handler"
-            - "workspaces.edit_variable_expiration_handler"
-            - "workspaces.create"
-            - "workspaces.update"
-            - "workspaces.archive"
-            - "workspaces.unarchive"
-            - "workspaces.delete"
+          description: what was done, as `<domain>.<action>` (e.g. `jobs.run.script`, `jobs.suspend_resume`)
         action_kind:
           type: string
           enum: ["Created", "Updated", "Delete", "Execute"]
@@ -35624,6 +35627,12 @@ components:
           type: object
         span:
           type: string
+        token_label:
+          type: string
+          description: Label of the token whose prefix is in span, while that token still exists
+        token_owner:
+          type: string
+          description: Workspace username of that token's owner, while the token and the user still exist
         client_ip:
           type: string
           description: Address of the client that made the request. Forwarding headers are believed only from the proxies listed in the TRUSTED_PROXIES environment variable, or, when it is unset, from loopback and the private ranges, where a reverse proxy usually sits. Any host that reaches the server directly from a private address can then name any address here; peer_ip and forwarded_for tell such an entry apart. Absent on entries no request stands behind.
@@ -36703,6 +36712,7 @@ components:
         - sqs
         - gcp
         - azure
+        - nextcloud
         - google
         - github
         - asset
@@ -42362,6 +42372,44 @@ components:
           additionalProperties:
             type: boolean
 
+    McpWorkspaceAccess:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        access:
+          type: string
+          enum: [build_and_run, run_and_edit, read_and_run, read_only, runnables, "off"]
+        runnables:
+          type: integer
+          description: With `runnables`, how many scripts and flows are offered.
+        restricted:
+          type: boolean
+          description: With `build_and_run`, whether the caller's role still authors only some kinds, or the deploy rules block the caller.
+      required: [id, name, access, restricted]
+
+    McpRoleSetting:
+      type: object
+      description: The most a role's members may do through MCP, whatever their token grants (EE). Unset falls through to the layer below.
+      properties:
+        access:
+          type: string
+          enum: [follow_role, read_run, read_only, runnables, "off"]
+          description: "`follow_role` sets no limit, and lifts the instance's when a workspace states it. `runnables` offers the listed scripts and flows as tools and nothing else, and is only accepted in a workspace's overrides."
+        scripts:
+          type: array
+          description: With `runnables`, script paths, `*` or an exact path or a `<prefix>/*` subtree.
+          items:
+            type: string
+        flows:
+          type: array
+          description: With `runnables`, flow paths, as for scripts.
+          items:
+            type: string
+      required: [access]
+
     RoleDefinition:
       type: object
       description: One entry of the `workspace_roles` instance setting.
@@ -42372,6 +42420,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
       required: [name]
 
     RoleOverride:
@@ -42381,6 +42431,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
 
     RoleOverrides:
       type: object
@@ -42397,6 +42449,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
         source:
           type: string
           enum: [instance, workspace]
@@ -42420,6 +42474,11 @@ components:
             - $ref: "#/components/schemas/HubAccessList"
         instance_hub_access:
           $ref: "#/components/schemas/HubAccessList"
+        instance_mcp:
+          type: object
+          description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/McpRoleSetting"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42428,7 +42487,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, instance_hub_access, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_hub_access, instance_mcp, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object

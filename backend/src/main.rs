@@ -1862,6 +1862,10 @@ async fn process_notify_event(
             );
             windmill_api::auth::invalidate_token_from_cache(payload);
         }
+        "notify_workspace_auth_reset" => {
+            tracing::info!("Workspace id {payload} freed, dropping its cached identities");
+            windmill_api::auth::invalidate_workspace_from_cache(payload);
+        }
         "notify_user_email_change" => {
             // `<workspace_id>:<username>`, or `*:<username>` from a `password` change, which
             // knows the name but no workspace. Workspace ids can't contain ':'.

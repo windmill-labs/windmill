@@ -1362,3 +1362,57 @@ async fn archiving_a_workspace_makes_its_public_apps_private(
     );
     Ok(())
 }
+
+/// A deleted workspace's id can be created again at once. What a token was resolved to in the
+/// deleted workspace must not apply to the new one.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn recreated_workspace_id_does_not_inherit_cached_identity(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::query("UPDATE password SET username = 'test-user-2' WHERE email = 'test2@windmill.dev'")
+        .execute(&db)
+        .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!("http://localhost:{}/api", server.addr.port());
+    let w_id = "reused-id-auth-cache";
+    let create_with_member = |is_admin: bool| {
+        let api = api.clone();
+        async move {
+            let resp = authed(client().post(format!("{api}/workspaces/create")))
+                .json(&json!({"id": w_id, "name": w_id}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+            let resp = authed(client().post(format!("{api}/w/{w_id}/workspaces/add_user")))
+                .json(&json!({"email": "test2@windmill.dev", "is_admin": is_admin, "operator": false}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+            anyhow::Ok(())
+        }
+    };
+    let member_is_admin = || async {
+        let whoami: serde_json::Value = client()
+            .get(format!("{api}/w/{w_id}/users/whoami"))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        anyhow::Ok(whoami["is_admin"].as_bool().unwrap())
+    };
+
+    create_with_member(true).await?;
+    assert!(member_is_admin().await?);
+
+    let resp = authed(client().delete(format!("{api}/workspaces/delete/{w_id}")))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    create_with_member(false).await?;
+
+    assert!(!member_is_admin().await?);
+    Ok(())
+}

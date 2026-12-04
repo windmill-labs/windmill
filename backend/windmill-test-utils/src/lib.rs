@@ -170,6 +170,22 @@ impl ApiServer {
     }
 }
 
+/// The id of a queued job, for minting a job token the API accepts: a job token is valid only
+/// while its job is queued. Only the queue row exists, with no `job_perms`, so a token minted
+/// for it keeps the identity its caller passes. Scheduled far ahead so no test worker pulls it.
+pub async fn queued_job_id(db: &Pool<Postgres>) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+        VALUES ($1, 'test-workspace', now() + interval '1 day', false)",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+    id
+}
+
 #[derive(Debug, Clone)]
 pub struct RunJob {
     pub payload: JobPayload,

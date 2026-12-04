@@ -8,7 +8,8 @@ use windmill_common::ee_oss::LICENSE_KEY_VALID;
 use windmill_common::instance_config::sync_global_settings_declarative;
 use windmill_common::roles::{
     self, check_frozen_overrides, instance_roles, load_role_overrides,
-    validate_instance_hub_access_write, validate_instance_roles_write, RoleOverrides,
+    validate_instance_hub_access_write, validate_instance_roles_write, McpRoleAccess,
+    McpRoleSetting, RoleOverride, RoleOverrides,
 };
 
 /// A lapsed license freezes the configured roles: falling back to the defaults would give a
@@ -52,6 +53,15 @@ async fn lapsed_license_freezes_roles(db: Pool<Postgres>) {
     validate_instance_roles_write(&db, Some(&restricted))
         .await
         .expect("resaving the stored roles is a no-op");
+    validate_instance_roles_write(
+        &db,
+        Some(&serde_json::json!([
+            {"name": "developer", "capabilities": {"code": false, "flows": "none", "apps": "none"},
+             "mcp": {"access": "follow_role"}}
+        ])),
+    )
+    .await
+    .expect_err("adding an instance MCP setting needs a license");
     validate_instance_roles_write(&db, None)
         .await
         .expect("resetting to the defaults stays open");
@@ -96,6 +106,54 @@ async fn lapsed_license_freezes_roles(db: Pool<Postgres>) {
         dev.capabilities.hub.contains_key("slack"),
         "the stored list keeps applying"
     );
+
+    let mut capped_auditor = previous.clone();
+    capped_auditor.get_mut("auditor").unwrap().mcp =
+        Some(McpRoleSetting { access: McpRoleAccess::Off, ..Default::default() });
+    check_frozen_overrides(&instance, &capped_auditor, &previous)
+        .expect("removing a workspace-only role's MCP setting stays open");
+    let mcp = |access: McpRoleAccess| {
+        RoleOverrides::from([(
+            "developer".to_string(),
+            RoleOverride {
+                mcp: Some(McpRoleSetting { access, ..Default::default() }),
+                ..Default::default()
+            },
+        )])
+    };
+    let capped = mcp(McpRoleAccess::ReadOnly);
+    check_frozen_overrides(&instance, &capped, &mcp(McpRoleAccess::FollowRole))
+        .expect_err("changing an MCP setting needs a license");
+    check_frozen_overrides(&instance, &RoleOverrides::new(), &capped)
+        .expect_err("adding an MCP setting needs a license");
+    check_frozen_overrides(&instance, &capped, &capped).expect("an unchanged MCP setting passes");
+    check_frozen_overrides(&instance, &capped, &RoleOverrides::new())
+        .expect("removing an MCP setting stays open");
+    assert!(
+        roles::effective_roles(&instance, &capped)
+            .unwrap()
+            .iter()
+            .any(|r| r.name == "developer" && r.mcp_limit().is_some()),
+        "a configured MCP limit keeps applying"
+    );
+
     LICENSE_KEY_VALID.store(true, Ordering::Relaxed);
     check_frozen_overrides(&instance, &previous, &relabelled).expect("licensed again");
+
+    let with_mcp = |mcp: serde_json::Value| serde_json::json!([{"name": "developer", "mcp": mcp}]);
+    validate_instance_roles_write(
+        &db,
+        Some(&with_mcp(serde_json::json!({"access": "read_run"}))),
+    )
+    .await
+    .expect("an instance role may limit MCP access");
+    let err = validate_instance_roles_write(
+        &db,
+        Some(&with_mcp(
+            serde_json::json!({"access": "runnables", "scripts": ["f/support/*"]}),
+        )),
+    )
+    .await
+    .expect_err("specific scripts and flows are a workspace's to choose");
+    assert!(err.to_string().contains("chosen per workspace"), "{err}");
 }

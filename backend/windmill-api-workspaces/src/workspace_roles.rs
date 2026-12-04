@@ -1,5 +1,7 @@
 //! The workspace's roles and its overrides of them. See `windmill_common::roles`.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Extension, Path},
     routing::{get, post},
@@ -11,7 +13,8 @@ use windmill_audit::{audit_oss::audit_log, ActionKind};
 use windmill_common::{
     error::{Error, JsonResult, Result},
     roles::{
-        self, instance_roles, load_role_overrides, EffectiveRole, HubAccessList, RoleCapabilities,
+        self, instance_roles, load_role_overrides, EffectiveRole, HubAccessList, McpRoleSetting,
+        RoleCapabilities,
         RoleOverrides, RoleSource, OPERATOR_ROLE,
     },
     utils::require_admin,
@@ -33,6 +36,8 @@ struct WorkspaceRoles {
     /// The workspace's own Hub access list, `None` while it follows `instance_hub_access`.
     hub_access: Option<HubAccessList>,
     instance_hub_access: HubAccessList,
+    /// The instance's own MCP limit per role: `roles` has it replaced by this workspace's setting.
+    instance_mcp: HashMap<String, McpRoleSetting>,
     /// Whether this workspace may add roles of its own.
     custom_roles_enabled: bool,
     /// The caller's role, `None` for a caller with no membership (a superadmin, a guest).
@@ -63,11 +68,17 @@ async fn list_roles(
         Some(role) => roles::role_capabilities_by_name(&db, &w_id, role).await?,
         None => roles::RoleCapabilities::NONE,
     };
+    let instance_mcp = instance_roles(&db)
+        .await?
+        .iter()
+        .filter_map(|r| Some((r.name.clone(), r.mcp_limit()?.clone())))
+        .collect();
     Ok(Json(WorkspaceRoles {
         roles: roles.as_ref().clone(),
         overrides,
         hub_access: hub.workspace,
         instance_hub_access: hub.instance,
+        instance_mcp,
         custom_roles_enabled: roles::custom_roles_enabled(),
         my_role,
         my_capabilities,
@@ -98,11 +109,8 @@ pub(crate) async fn write_role_overrides(
 ) -> Result<()> {
     let instance = instance_roles(db).await?;
     roles::validate_overrides(&instance, &overrides)?;
-    roles::check_frozen_overrides(
-        &instance,
-        &roles::load_role_overrides(db, w_id).await?,
-        &overrides,
-    )?;
+    let previous_overrides = load_role_overrides(db, w_id).await?;
+    roles::check_frozen_overrides(&instance, &previous_overrides, &overrides)?;
 
     let previous = roles::workspace_roles(db, w_id).await?;
     let removed: Vec<String> = previous
@@ -168,6 +176,21 @@ pub(crate) async fn write_role_overrides(
     .await?;
     tx.commit().await?;
     roles::invalidate_workspace_roles_cache(w_id);
+    roles::log_mcp_role_changes(
+        previous_overrides
+            .keys()
+            .chain(
+                overrides
+                    .keys()
+                    .filter(|n| !previous_overrides.contains_key(*n)),
+            )
+            .map(|n| {
+                (
+                    previous_overrides.get(n).and_then(|o| o.mcp.as_ref()),
+                    overrides.get(n).and_then(|o| o.mcp.as_ref()),
+                )
+            }),
+    );
 
     handle_deployment_metadata(
         &authed.email,
@@ -345,7 +368,7 @@ pub(crate) async fn update_operator_settings(
 
     let entry = overrides.entry(OPERATOR_ROLE.to_string()).or_default();
     entry.capabilities = roles::diff_capabilities(&base, &target);
-    if entry.label.is_none() && entry.capabilities == Default::default() {
+    if *entry == Default::default() {
         overrides.remove(OPERATOR_ROLE);
     }
 

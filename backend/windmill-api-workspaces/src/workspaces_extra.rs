@@ -791,6 +791,15 @@ pub(crate) async fn change_workspace_id(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query!(
+        "UPDATE job_token SET workspace_id = $1
+         WHERE workspace_id = $2 AND job_id IN (SELECT id FROM v2_job WHERE workspace_id = $1)",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     info!("Updating raw_app table");
     sqlx::query!(
         "UPDATE raw_app SET workspace_id = $1 WHERE workspace_id = $2",
@@ -1224,6 +1233,7 @@ pub(crate) async fn delete_workspace(
         "WITH ids AS (SELECT id FROM v2_job WHERE workspace_id = $1),
               _de AS (DELETE FROM dispatch_event WHERE workspace_id = $1),
               _jr AS (DELETE FROM job_resolution WHERE workspace_id = $1),
+              _jt AS (DELETE FROM job_token WHERE workspace_id = $1),
               _fc AS (DELETE FROM flow_conversation_message WHERE job_id IN (SELECT id FROM ids))
          DELETE FROM zombie_job_counter WHERE job_id IN (SELECT id FROM ids)",
         &w_id
@@ -1451,7 +1461,17 @@ pub(crate) async fn delete_workspace(
         None,
     )
     .await?;
+    // The id is free once this commits, and a workspace created under it next must not inherit
+    // what callers were resolved to here: every server drops those identities. A rename does not
+    // free the old id, which stays archived until deleted here.
+    sqlx::query!(
+        "INSERT INTO notify_event (channel, payload) VALUES ('notify_workspace_auth_reset', $1)",
+        &w_id
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+    windmill_api_auth::auth::invalidate_workspace_from_cache(&w_id);
 
     // Physical ducklake-namespace cleanup, post-commit, from the pre-read snapshot: fork
     // namespaces are deterministic from (id, lake), so an orphan would silently REATTACH to a
