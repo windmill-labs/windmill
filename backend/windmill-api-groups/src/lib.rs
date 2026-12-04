@@ -22,8 +22,8 @@ pub(crate) async fn refuse_name_with_leftovers(
         return Ok(());
     }
     // The path tables are those whose RLS policies grant by folder or group name, plus drafts.
-    // Job history is left out: no index serves a prefix match on `runnable_path` under a non-C
-    // collation, so probing it scans every run of the workspace.
+    // History (jobs, trigger_history) is left out: no index serves a prefix match on its path, and
+    // trigger_history is never pruned, so counting it would lock a name for good.
     let in_use = sqlx::query_scalar!(
         r#"SELECT
             EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
@@ -46,7 +46,6 @@ pub(crate) async fn refuse_name_with_leftovers(
             OR EXISTS(SELECT 1 FROM gcp_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
             OR EXISTS(SELECT 1 FROM azure_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
             OR EXISTS(SELECT 1 FROM email_trigger WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
-            OR EXISTS(SELECT 1 FROM trigger_history WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
             OR EXISTS(SELECT 1 FROM capture_config WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
             OR EXISTS(SELECT 1 FROM capture WHERE workspace_id = $1 AND starts_with(path, $2 || '/'))
             OR EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND extra_perms ? $2)
