@@ -201,7 +201,8 @@ Symbols, not line numbers, are cited: they drift less.
   `scopes: Some([])` reads as unscoped. Every `push` takes a `scope_ceiling`, and the job gets the
   ceiling ∩ the target's own setting: flow steps take their flow job's, agent tools their agent's,
   WAC children their parent's, retries the run they replace, and API pushes the calling job's
-  (`caller_scope_ceiling`) — a scoped user or webhook token caps nothing. The row is swept once a
+  (`caller_scope_ceiling`) — a scoped user or webhook token caps nothing; a fork's post-fork
+  script is such a push, under the forking request's ceiling. The row is swept once a
   job leaves the queue, so a restart of a completed flow takes the flow's current setting. Schedules,
   triggers and error/success handlers start from the target's own setting. A restricted token
   keeps only the runtime routes about its own job (`is_own_job_runtime_route`) and the reads of
