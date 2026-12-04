@@ -18,7 +18,7 @@ use windmill_common::{
     worker::{write_file, Connection, RlangAnnotations},
 };
 use windmill_parser::Arg;
-use windmill_parser_r::{parse_r_requirements, parse_r_signature};
+use windmill_parser_r::{parse_r_comments, parse_r_requirements, parse_r_signature};
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -223,20 +223,22 @@ impl RDeps {
         self.pins
             .iter()
             .filter_map(|(name, version)| match locked.get(name) {
-                Some(v) if v != version => Some(format!("{name}@{version} (locked {v})")),
-                _ => None,
+                Some(v) if v == version => None,
+                Some(v) => Some(format!("{name}@{version} (locked {v})")),
+                None => Some(format!("{name}@{version} (not locked)")),
             })
             .collect()
     }
 }
 
 lazy_static::lazy_static! {
-    static ref PIN_RE: regex::Regex = regex::Regex::new(r"#\s*pin:\s*(\S*)").unwrap();
+    static ref PIN_RE: regex::Regex = regex::Regex::new(r"^#\s*pin:\s*(\S*)").unwrap();
 }
 
 fn parse_pins(code: &str) -> Result<BTreeMap<String, String>, Error> {
     let mut pins = BTreeMap::new();
-    for cap in PIN_RE.captures_iter(code) {
+    let comments = parse_r_comments(code)?;
+    for cap in comments.iter().filter_map(|c| PIN_RE.captures(c)) {
         let pin = &cap[1];
         let Some((name, version)) = pin.split_once('@') else {
             return Err(Error::ExecutionErr(format!(
@@ -520,24 +522,24 @@ pub async fn resolve<'a>(
 )
 renv::consent(provided = TRUE)
 suppressMessages(renv::init(bare = TRUE, restart = FALSE))
-suppressMessages(renv::install(prompt = FALSE)){install_pins}
-suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
+pins <- c({pins})
+pinned <- sub("@.*$", "", pins)
+base <- rownames(installed.packages(priority = "base"))
+roots <- setdiff(unique(suppressMessages(renv::dependencies(progress = FALSE))$Package), c("renv", base))
+# One install, so renv resolves the pinned versions together with everything else: a separate
+# install would either upgrade a pinned package another one depends on, or first fail on a
+# latest version the running R cannot build.
+suppressMessages(renv::install(c(pins, setdiff(roots, pinned)), prompt = FALSE))
+suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE))
 "#,
         verbose_r = if verbose { "TRUE" } else { "FALSE" },
         repo_url = escape_r_double_quoted(repo_url),
-        // After the unpinned install, which would otherwise upgrade a pinned package that
-        // another one depends on. Names and versions passed validate_renv_package.
-        install_pins = if deps.pins.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\nsuppressMessages(renv::install(c({}), prompt = FALSE))",
-                deps.pins
-                    .iter()
-                    .map(|(name, version)| format!("\"{name}@{version}\""))
-                    .join(", ")
-            )
-        },
+        // Names and versions passed validate_renv_package.
+        pins = deps
+            .pins
+            .iter()
+            .map(|(name, version)| format!("\"{name}@{version}\""))
+            .join(", "),
     );
 
     write_file(&resolve_dir, "resolve.r", &resolve_script)?;
@@ -1191,6 +1193,9 @@ mod tests {
             deps.lock_gaps(lock).unwrap(),
             vec!["xgboost@1.0.0.2 (locked 1.7.8.1)"]
         );
+
+        let in_string = RDeps::parse("main <- function() \"# pin: R6@2.5.1\"\n").unwrap();
+        assert!(in_string.pins.is_empty());
 
         for bad in [
             "# pin: xgboost",
