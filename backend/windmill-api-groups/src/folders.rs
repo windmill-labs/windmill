@@ -294,6 +294,7 @@ async fn create_folder(
         )));
     }
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
+    crate::refuse_name_with_leftovers(&authed, &db, &w_id, &format!("f/{}", ng.name)).await?;
     let owner = username_to_permissioned_as(&authed.username);
     let owners = ng.owners.unwrap_or_else(|| vec![owner.clone()]);
     let owners = if owners.contains(&owner) {

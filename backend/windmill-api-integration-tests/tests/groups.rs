@@ -1151,3 +1151,42 @@ async fn test_reserved_group_names_admin_only(db: Pool<Postgres>) -> anyhow::Res
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_name_reuse_refused_while_referenced(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+    let create = |token: &'static str, url: String, name: &'static str| {
+        client()
+            .post(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "name": name }))
+            .send()
+    };
+
+    // what a deleted folder and a deleted group leave behind
+    sqlx::raw_sql(
+        "INSERT INTO variable (workspace_id, path, value, is_secret, description)
+            VALUES ('test-workspace', 'f/gone/secret', 'v', true, '');
+         INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
+            VALUES ('test-workspace', 'u/test-user/shared', 'v', true, '', '{\"g/gone_group\": false}');",
+    )
+    .execute(&db)
+    .await?;
+
+    let non_admin = "SECRET_TOKEN_2";
+    for (url, name) in [
+        (format!("{ws}/folders/create"), "gone"),
+        (format!("{ws}/groups/create"), "gone_group"),
+    ] {
+        let resp = create(non_admin, url, name).await?;
+        assert_eq!(resp.status(), 400, "{name}: {}", resp.text().await?);
+    }
+    let resp = create(non_admin, format!("{ws}/groups/create"), "fresh_group").await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let resp = create("SECRET_TOKEN", format!("{ws}/folders/create"), "gone").await?;
+    assert_eq!(resp.status(), 200, "admin: {}", resp.text().await?);
+    Ok(())
+}
