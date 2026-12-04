@@ -45,6 +45,7 @@
 			case 'bun':
 			case 'php':
 			case 'powershell':
+			case 'rlang':
 				return 'json'
 			case 'python3':
 				return 'plaintext'
@@ -65,6 +66,8 @@
 				return 'composer.json'
 			case 'powershell':
 				return 'modules.json'
+			case 'rlang':
+				return 'renv.lock'
 			default:
 				return null
 		}
@@ -129,7 +132,8 @@
 		{ value: 'bun', label: 'TypeScript (Bun/Bunnative)' },
 		// { value: 'go', label: 'Go' },
 		{ value: 'php', label: 'PHP' },
-		{ value: 'powershell', label: 'PowerShell' }
+		{ value: 'powershell', label: 'PowerShell' },
+		{ value: 'rlang', label: 'R' }
 	]
 
 	// Default templates for each language
@@ -179,6 +183,17 @@ numpy>=1.24.0
   "modules": {
     "PSWriteColor": "*",
     "ImportExcel": "7.8.6"
+  }
+}`,
+
+		rlang: `{
+  "R": {
+    "Version": "4.4.2",
+    "Repositories": [{ "Name": "CRAN", "URL": "https://cloud.r-project.org" }]
+  },
+  "Packages": {
+    "glue": { "Package": "glue", "Version": "1.8.0", "Source": "Repository" },
+    "jsonlite": { "Package": "jsonlite", "Version": "1.8.9", "Source": "Repository" }
   }
 }`
 	}
@@ -535,6 +550,13 @@ numpy>=1.24.0
 						or <code>null</code> for latest version, or a specific version string to pin. These
 						modules are merged with script-level
 						<code>Import-Module</code> statements at runtime (workspace versions take precedence).
+					</div>
+				{:else if workspaceDependencies.language === 'rlang'}
+					<div class="text-sm text-tertiary mt-2">
+						An <code>renv.lock</code>, as <code>renv::snapshot()</code> writes it. R scripts run with
+						exactly these versions, never resolved again; include <code>jsonlite</code>, which
+						Windmill loads to read arguments. A script uses a named lock with
+						<code># renv_lock: name</code>.
 					</div>
 				{/if}
 			</Section>

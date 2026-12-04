@@ -106,6 +106,7 @@
 	import { type TriggerContext, type ScheduleTrigger } from './triggers'
 	import type { SavedAndModifiedValue } from './common/confirmationModal/unsavedTypes'
 	import DeployButton, { type DeployDropdownItem } from './DeployButton.svelte'
+	import { flowUsesWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import OpenInSessionButton from './sessions/OpenInSessionButton.svelte'
 	import { invalidateWorkspacePaths } from './PathNameAutocomplete.svelte'
 	import type { Trigger } from './triggers/utils'
@@ -869,6 +870,9 @@
 			// included: read the version just written.
 			void deployedItem.refetch()
 			deployButton?.clearMessage()
+			if (flow.dedicated_worker) {
+				warnAfterDedicatedDeploy('flow', $pathStore, flowUsesWorkspaceScripts(flow.value))
+			}
 			onDeploy?.({ path: $pathStore })
 		} catch (err) {
 			onDeployError?.({ error: err })

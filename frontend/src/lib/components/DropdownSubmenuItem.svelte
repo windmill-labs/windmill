@@ -41,7 +41,12 @@
 	)}
 >
 	{#if item.icon}
-		<item.icon size={className ? 16 : 14} color={item.iconColor} class="shrink-0" />
+		<item.icon
+			size={className ? 16 : 14}
+			color={item.iconColor}
+			class="shrink-0"
+			{...item.iconProps ?? {}}
+		/>
 	{/if}
 	<p class="truncate grow min-w-0 whitespace-nowrap text-left">
 		{item.displayName}

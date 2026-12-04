@@ -2568,6 +2568,12 @@ async fn get_job(
             view_token.as_deref(),
         )
         .await?;
+        // Not for an approval link or a public share, which reach the run without the
+        // read access the token's identity belongs behind. A share's view token also admits
+        // a signed-in member the check above would otherwise refuse.
+        if opt_authed.is_some() && view_token.is_none() {
+            job.fetch_token_origin(&db).await?;
+        }
     }
 
     log_job_view(
@@ -2640,7 +2646,7 @@ macro_rules! get_job_query {
                 END
             ELSE '{{\"reason\": \"WINDMILL_TOO_BIG\"}}'::jsonb END as args, flow_status, workflow_as_code_status, \
             {logs} as logs, {code} as raw_code, canceled_by is not null as canceled, canceled_by, canceled_reason, kind as job_kind, \
-            CASE WHEN trigger_kind = 'schedule'::job_trigger_kind THEN trigger END AS schedule_path, v2_job.trigger_kind, permissioned_as, \
+            CASE WHEN trigger_kind = 'schedule'::job_trigger_kind THEN trigger END AS schedule_path, v2_job.trigger_kind, v2_job.trigger AS trigger_path, permissioned_as, \
             {flow} as raw_flow, flow_step_id IS NOT NULL AS is_flow_step, script_lang as language, \
             {lock} as raw_lock, permissioned_as_email as email, visible_to_owner, memory_peak as mem_peak, v2_job.tag, v2_job.priority, preprocessed, worker,\
             {additional_fields} \
@@ -9099,11 +9105,22 @@ pub async fn run_wait_result_job_by_path_get(
         )
         .await?;
 
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_authed.as_ref(),
+        RunSchema::of(&job_payload),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) =
         if let Some(on_behalf_of) = on_behalf_authed.as_ref() {
@@ -9271,11 +9288,22 @@ pub async fn run_wait_result_script_by_path_internal(
         )
         .await?;
 
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_of.as_ref(),
+        RunSchema::of(&job_payload),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) =
         if let Some(on_behalf_of) = on_behalf_of.as_ref() {
@@ -9392,11 +9420,22 @@ pub async fn run_wait_result_script_by_hash(
     }
     check_scopes(&authed, || format!("jobs:run:scripts:{path}"))?;
 
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_of.as_ref(),
+        Some(RunSchema::Script(hash)),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) = if let Some(obo) = on_behalf_of.as_ref() {
         (
@@ -11786,12 +11825,23 @@ pub async fn run_job_by_hash_inner(
         cache_ignore_s3_path = run_query.cache_ignore_s3_path;
     }
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_of.as_ref(),
+        Some(RunSchema::Script(hash)),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
 
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) = if let Some(obo) = on_behalf_of.as_ref() {
         (

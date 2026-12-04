@@ -400,9 +400,11 @@ pub async fn transform_json_value(
 
             let name = y.strip_prefix("$").unwrap();
 
+            // The job's token never becomes an argument: an argument is caller-controlled and the
+            // result echoes it back to the caller, who would hold the run-as identity's token.
             let value = variables
                 .iter()
-                .find(|x| x.0 == name)
+                .find(|x| x.0 == name && name != "WM_TOKEN")
                 .map(|x| x.1.clone())
                 .unwrap_or_else(|| y);
             Ok(json!(value))
@@ -647,6 +649,136 @@ async fn get_job_variables(
 
     Ok(build_envs_map(variables).await)
 }
+
+#[cfg(feature = "private")]
+pub(crate) const DEDICATED_JOB_VARS: [&str; 11] = [
+    "WM_TOKEN",
+    "WM_EMAIL",
+    "WM_USERNAME",
+    "WM_PERMISSIONED_AS",
+    "WM_JOB_ID",
+    "WM_END_USER_EMAIL",
+    "WM_FLOW_JOB_ID",
+    "WM_ROOT_FLOW_JOB_ID",
+    "WM_ROOT_JOB_ID",
+    "WM_FLOW_STEP_ID",
+    "WM_FLOW_PATH",
+];
+
+/// The variables of one job that a dedicated process is given along with it: the
+/// [`DEDICATED_JOB_VARS`]. The flow's path takes a query, so only a flow runner's jobs have it.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_job_env(
+    job: &MiniPulledJob,
+    token: &str,
+    flow_runner: bool,
+    db: &DB,
+) -> HashMap<&'static str, String> {
+    let flow_path = if flow_runner {
+        parent_flow_path(job.parent_job, &db.into())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("Error reading the flow path of job {}: {e:#}", job.id);
+                None
+            })
+    } else {
+        None
+    };
+    let id = |x: Option<uuid::Uuid>| x.map(|x| x.to_string()).unwrap_or_default();
+    HashMap::from([
+        ("WM_FLOW_JOB_ID", id(job.parent_job)),
+        ("WM_ROOT_FLOW_JOB_ID", id(job.flow_innermost_root_job)),
+        ("WM_ROOT_JOB_ID", get_root_job_id(job).to_string()),
+        ("WM_FLOW_STEP_ID", job.flow_step_id.clone().unwrap_or_default()),
+        ("WM_FLOW_PATH", flow_path.unwrap_or_default()),
+        ("WM_TOKEN", token.to_string()),
+        ("WM_EMAIL", job.permissioned_as_email.clone()),
+        ("WM_USERNAME", job.created_by.clone()),
+        ("WM_PERMISSIONED_AS", job.permissioned_as.clone()),
+        ("WM_JOB_ID", job.id.to_string()),
+        (
+            "WM_END_USER_EMAIL",
+            job.permissioned_as_end_user_email
+                .clone()
+                .unwrap_or_default(),
+        ),
+    ])
+}
+
+/// A job's arguments as JSON, its references resolved with its own token.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_job_args(
+    job: &MiniPulledJob,
+    token: &str,
+    base_internal_url: &str,
+    db: &DB,
+) -> error::Result<String> {
+    let Some(args) = job.args.as_ref() else {
+        return Ok("{}".to_string());
+    };
+    let client = AuthedClient::new(
+        base_internal_url.to_string(),
+        job.workspace_id.clone(),
+        token.to_string(),
+        None,
+    );
+    let resolved = transform_json(&client, &job.workspace_id, &args.0, job, &db.into()).await?;
+    Ok(match resolved {
+        Some(x) => serde_json::to_string(&x),
+        None => serde_json::to_string(args),
+    }
+    .unwrap_or_else(|_| "{}".to_string()))
+}
+
+/// Sets a job's variables in a JS wrapper. `windmill-client`, possibly a copy bundled in the
+/// script, keeps the token it read at import or in `setClient`: a request to this instance
+/// carrying a token the process was given is sent with the job's. The token follows the job's
+/// async context, so a call it left running never goes out with the next job's.
+#[cfg(any(feature = "private", test))]
+pub(crate) const JOB_ENV_JS: &str = r#"
+import { AsyncLocalStorage as _WmAsyncLocalStorage } from "node:async_hooks";
+import _wmProcess from "node:process";
+
+const _wmJobToken = new _WmAsyncLocalStorage();
+const _wmSpawnAuth = "Bearer " + _wmProcess.env.WM_TOKEN;
+const _wmOrigins = new Set();
+for (const name of ["BASE_INTERNAL_URL", "BASE_URL", "WM_BASE_URL"]) {
+    try { _wmOrigins.add(new URL(_wmProcess.env[name]).origin); } catch {}
+}
+// Any job token, rather than the ones seen: a process runs too many jobs to remember them.
+const _wmStale = (auth, input) => auth === _wmSpawnAuth
+    || /^Bearer jwt_(?!ext_)/.test(auth ?? "")
+        && _wmOrigins.has(new URL(input instanceof Request ? input.url : input).origin);
+
+globalThis.fetch = new Proxy(globalThis.fetch, {
+    apply(target, thisArg, args) {
+        const token = _wmJobToken.getStore();
+        if (token) {
+            try {
+                const [input, init] = args;
+                const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+                if (_wmStale(headers.get("authorization"), input)) {
+                    headers.set("authorization", "Bearer " + token);
+                    args = [input, { ...init, headers }];
+                }
+            } catch {}
+        }
+        return Reflect.apply(target, thisArg, args);
+    },
+});
+
+function _wmSetJobEnv(json) {
+    const env = JSON.parse(json);
+    Object.assign(_wmProcess.env, env);
+    _wmJobToken.enterWith(env.WM_TOKEN);
+}
+"#;
+
+/// Takes the variables of [`start_execution_with_env`], set before the script is evaluated.
+///
+/// [`start_execution_with_env`]: windmill_runtime_nativets::PrewarmedIsolate::start_execution_with_env
+#[cfg(all(feature = "private", feature = "deno_core"))]
+pub(crate) const JOB_ENV_NATIVE_JS: &str = "\nObject.assign(process.env, globalThis.__wmJobEnv);\n";
 
 pub async fn build_envs_map(context: Vec<ContextualVariable>) -> HashMap<String, String> {
     let mut r: HashMap<String, String> =
@@ -3033,6 +3165,23 @@ mod tests {
         let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_transform_keeps_token_reference_literal() {
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or("postgres://postgres:changeme@localhost:5432/windmill".to_string());
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        let conn = Connection::Sql(pool);
+        let client = test_client();
+        let job = test_job();
+
+        let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
+        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
     }
 
     // A profile that loses `{ENVARS}` silently drops the script's env, since a

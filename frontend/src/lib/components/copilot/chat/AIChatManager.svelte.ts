@@ -616,8 +616,8 @@ export class AIChatManager implements ChatViewHost {
 	// them after a reload.
 	#modelNotes: string[] = []
 	/** Tell the model about something that happened outside a turn, on its next turn. */
-	async queueModelNote(note: string) {
-		this.#modelNotes = [...this.#modelNotes, note]
+	async queueModelNote(...notes: string[]) {
+		this.#modelNotes = [...this.#modelNotes, ...notes]
 		await this.historyManager.setModelNotes(
 			this.historyManager.getCurrentChatId(),
 			this.#modelNotes
@@ -1636,10 +1636,9 @@ export class AIChatManager implements ChatViewHost {
 		if (status === 'canceled') return
 		// Queue a completion note for the model. Delivered on the next turn —
 		// either the user's next message or an idle auto-resume (fired by the poller).
-		this.pendingJobNotes = [
-			...this.pendingJobNotes,
-			backgroundJobCompletionNote(job.jobId, job.label, completed, formatted?.llmText)
-		]
+		const note = backgroundJobCompletionNote(job.jobId, job.label, completed, formatted?.llmText)
+		if (this.#handOffs > 0) this.#queueHandedOffNotes(note)
+		else this.pendingJobNotes = [...this.pendingJobNotes, note]
 	}
 
 	/**
@@ -1674,6 +1673,30 @@ export class AIChatManager implements ChatViewHost {
 			released = true
 			this.#autoResumeHolds--
 			void this.#maybeAutoResumeFromJobs()
+		}
+	}
+
+	#handOffs = 0
+	#queueHandedOffNotes(...notes: string[]) {
+		this.queueModelNote(...notes).catch((e) => console.error('Failed to save job notes', e))
+	}
+
+	/** holdAutoResume for a tab that gave the session up: the job is already saved as
+	 *  reported, so its note goes on the chat record, where the next turn in any tab
+	 *  delivers it, instead of this tab's memory, which a reload or a catch-up loses. */
+	handOffAutoResume(): () => void {
+		if (this.pendingJobNotes.length > 0) {
+			this.#queueHandedOffNotes(...this.pendingJobNotes)
+			this.pendingJobNotes = []
+		}
+		this.#handOffs++
+		const release = this.holdAutoResume()
+		let released = false
+		return () => {
+			if (released) return
+			released = true
+			this.#handOffs--
+			release()
 		}
 	}
 

@@ -845,6 +845,15 @@ pub async fn run_server(
                             #[cfg(not(feature = "mcp"))]
                             Router::new()
                         })
+                        .nest("/mcp/runnable_tools", {
+                            #[cfg(feature = "mcp")]
+                            {
+                                mcp::runnable_tools_service()
+                            }
+
+                            #[cfg(not(feature = "mcp"))]
+                            Router::new()
+                        })
                         .nest("/ai", ai::workspaced_service())
                         .nest(
                             "/ai_session_tools",
@@ -1219,7 +1228,7 @@ pub async fn run_server(
                 .nest("/health/status", health::status_service())
                 .route("/min_keep_alive_version", get(min_keep_alive_version))
                 .route("/uptodate", get(is_up_to_date))
-                .route("/ee_license", get(ee_license))
+                .route("/ee_license", get(ee_license).layer(cors.clone()))
                 .route("/openapi.yaml", get(openapi))
                 .route("/openapi.json", get(openapi_json)),
         )

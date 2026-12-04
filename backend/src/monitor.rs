@@ -2052,6 +2052,10 @@ async fn delete_expired_otel_traces(db: &DB, retention_secs: i64) -> u64 {
     deleted
 }
 
+/// Set once no token is left for the cleanup to delete.
+static DEDICATED_WORKER_TOKENS_DELETED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub async fn delete_expired_items(db: &DB) -> () {
     let expired_tokens_r = sqlx::query_as!(
         TokenRow,
@@ -4493,6 +4497,32 @@ pub async fn monitor_db(
         }
     };
 
+    // run every 40 minutes or more: 240 iterations of at least 10s
+    let dedicated_worker_tokens_f = async {
+        if server_mode
+            && !DEDICATED_WORKER_TOKENS_DELETED.load(std::sync::atomic::Ordering::Relaxed)
+            && iteration.is_some()
+            && iteration.as_ref().unwrap().should_run(240)
+            && windmill_common::min_version::MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS
+                .met_conservatively()
+        {
+            if let Some(db) = conn.as_sql() {
+                match windmill_worker::delete_dedicated_worker_tokens(db).await {
+                    Ok((deleted, left)) => {
+                        if deleted > 0 {
+                            tracing::info!("deleted {deleted} unused dedicated worker tokens");
+                        }
+                        if !left {
+                            DEDICATED_WORKER_TOKENS_DELETED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) => tracing::error!("Error deleting dedicated worker tokens: {e:#}"),
+                }
+            }
+        }
+    };
+
     // Not gated on server_mode: feature-usage counters accumulate wherever an
     // instrumented call site runs, and a worker that never flushed would lose
     // its counts on shutdown.
@@ -4887,6 +4917,7 @@ pub async fn monitor_db(
 
     join!(
         expired_items_f,
+        dedicated_worker_tokens_f,
         feature_usage_f,
         zombie_jobs_f,
         stale_jobs_f,
