@@ -41,7 +41,8 @@
 	// The row's buttons show from md up; their menu entries are there for narrower screens.
 	const wide = new MediaQuery('min-width: 768px')
 	// A native trigger's runs record its external id as their trigger. The runnable's path is
-	// what lets the runs query use an index: `trigger` has none.
+	// what lets the runs query use an index: `trigger` has none. The cost: runs made before the
+	// trigger was pointed at its current script or flow are not listed.
 	const runsHref = (externalId: string, runnablePath: string) =>
 		`/runs?trigger_path=${encodeURIComponent(externalId)}&job_trigger_kind=${service}&path=${encodeURIComponent(runnablePath)}`
 	let deleteConfirmationOpen = $state(false)
