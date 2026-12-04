@@ -391,11 +391,6 @@ pub async fn resource_for_job(
     Ok(to_raw_value(&format!("$encrypted:{encrypted}")))
 }
 
-fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
-    run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username))
-        || restricted_caller(authed)
-}
-
 /// Whether a run's args lose their references, by the rule of [`caller_run_args`].
 pub fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
     run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username))

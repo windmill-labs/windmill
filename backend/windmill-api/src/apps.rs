@@ -55,6 +55,8 @@ use sqlx::{types::Uuid, FromRow};
 use std::str;
 use windmill_audit::audit_oss::{audit_log, AuditAuthorable};
 use windmill_audit::ActionKind;
+#[cfg(feature = "parquet")]
+use windmill_common::db::DbWithOptAuthed;
 use windmill_common::roles::{caller_capabilities, AuthorLevel};
 use windmill_common::{
     apps::{
@@ -63,7 +65,7 @@ use windmill_common::{
     },
     auth::{APP_EMBED_TOKEN_LABEL_PREFIX, RAW_APP_SDK_TOKEN_LABEL_PREFIX, TOKEN_PREFIX_LEN},
     cache,
-    db::{DbWithOptAuthed, UserDB},
+    db::UserDB,
     error::{to_anyhow, Error, JsonResult, Result},
     jobs::{
         normalize_nul_in_args, resolve_delete_after_secs, runnable_ref_to_payload,
