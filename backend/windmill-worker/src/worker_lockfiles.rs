@@ -3818,7 +3818,13 @@ async fn capture_dependency_job(
                 worker_name,
                 w_id,
                 false,
-                &r_executor::RRuntime::for_code(job_raw_code).await?,
+                &r_executor::RRuntime::for_lock(
+                    job_raw_code,
+                    job_id,
+                    w_id,
+                    &Connection::Sql(db.clone()),
+                )
+                .await?,
             )
             .await?,
         },
