@@ -6785,6 +6785,16 @@ async fn edit_post_fork_script(
     )
     .await?;
 
+    windmill_common::feature_usage::log_feature_usage(
+        "post_fork_script",
+        "configured",
+        match path.as_deref() {
+            None => "cleared",
+            Some(p) if p.starts_with("flow/") => "flow",
+            Some(_) => "script",
+        },
+    );
+
     Ok(format!("Edit post_fork_script for workspace {w_id}"))
 }
 
@@ -11463,7 +11473,17 @@ async fn write_workspace_fork(
     // After the commit, so the job reads the fork it runs in. The fork stands whatever the script
     // does: a failure to start it is reported like the copies' warnings.
     if let Some(runnable) = post_fork_script {
-        if let Err(e) = start_post_fork_script(&db, &authed, &forked_id, &runnable).await {
+        let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
+        windmill_common::feature_usage::log_feature_usage(
+            "post_fork_script",
+            if started.is_ok() { "started" } else { "skipped" },
+            match (&started, runnable.is_flow()) {
+                (Err(_), _) => "start_failed",
+                (Ok(_), true) => "flow",
+                (Ok(_), false) => "script",
+            },
+        );
+        if let Err(e) = started {
             let warning = format!(
                 "Could not start the post-fork script {}: {e}",
                 runnable.prefixed()
@@ -11512,6 +11532,7 @@ async fn post_fork_runnable(
         return Ok(Ok(None));
     };
     let Ok(runnable) = RunnableRef::from_prefixed(&path) else {
+        windmill_common::feature_usage::log_feature_usage("post_fork_script", "skipped", "invalid");
         return Ok(Err(format!(
             "The post-fork script {path} is not a script/ or flow/ path, so it was not run"
         )));
@@ -11534,6 +11555,7 @@ async fn post_fork_runnable(
         .await?
     };
     if !exists.unwrap_or(false) {
+        windmill_common::feature_usage::log_feature_usage("post_fork_script", "skipped", "missing");
         return Ok(Err(format!(
             "The post-fork script {path} is not in the fork, so it was not run"
         )));
