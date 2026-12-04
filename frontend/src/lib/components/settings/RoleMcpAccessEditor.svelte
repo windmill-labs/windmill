@@ -140,7 +140,7 @@
 					paths.length > 3
 						? `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`
 						: joined(paths),
-					...(setting.instructions ? ['with instructions'] : [])
+					...(setting.instructions?.trim() ? ['with instructions'] : [])
 				].join(', ')
 			: // Following the role, what members get is the capabilities listed above.
 				effective === ROLE && canRun !== false
@@ -352,7 +352,7 @@
 			{#if error}
 				<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
 			{/if}
-			{#if (frozen || disabled) && setting.instructions}
+			{#if (frozen || disabled) && setting.instructions?.trim()}
 				<div class="flex flex-col gap-1">
 					<span class="text-xs font-semibold">Instructions for the AI client</span>
 					<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
