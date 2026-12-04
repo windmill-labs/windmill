@@ -400,9 +400,11 @@ pub async fn transform_json_value(
 
             let name = y.strip_prefix("$").unwrap();
 
+            // The job's token never becomes an argument: an argument is caller-controlled and the
+            // result echoes it back to the caller, who would hold the run-as identity's token.
             let value = variables
                 .iter()
-                .find(|x| x.0 == name)
+                .find(|x| x.0 == name && name != "WM_TOKEN")
                 .map(|x| x.1.clone())
                 .unwrap_or_else(|| y);
             Ok(json!(value))
@@ -3163,6 +3165,23 @@ mod tests {
         let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_transform_keeps_token_reference_literal() {
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or("postgres://postgres:changeme@localhost:5432/windmill".to_string());
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        let conn = Connection::Sql(pool);
+        let client = test_client();
+        let job = test_job();
+
+        let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
+        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
     }
 
     // A profile that loses `{ENVARS}` silently drops the script's env, since a

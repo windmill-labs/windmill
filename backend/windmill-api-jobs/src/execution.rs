@@ -22,7 +22,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use windmill_api_auth::{check_scopes, get_scope_tags, ApiAuthed};
+use windmill_api_auth::{check_scopes, get_scope_tags, is_effectively_unscoped, ApiAuthed};
 use windmill_audit::{
     audit_oss::{audit_log_many, AuditAuthorable},
     ActionKind,
@@ -37,7 +37,7 @@ use windmill_common::{
     get_latest_flow_version_info_for_path,
     jobs::{
         check_tag_available_for_workspace_internal, format_result, script_path_to_payload,
-        ChosenBy, JobPayload,
+        ChosenBy, JobPayload, OnBehalfOf,
     },
     runnable_ref::RunnableRef,
     triggers::TriggerMetadata,
@@ -243,6 +243,39 @@ pub async fn unclaimable_run_lineage(
     };
     referenced.retain(|id| !in_workspace.contains(id));
     Ok(referenced)
+}
+
+/// The args of a run started through a `/jobs/run*` route, with the references the worker would
+/// resolve omitted when it would resolve them with more than the caller holds: the run executes
+/// as an `on_behalf_of` identity other than the caller's, or the caller's token is restricted by
+/// scopes the job's token does not carry. A job token passes its own cap on to the job it starts
+/// (`caller_scope_ceiling`), so only its identity is compared. An `mcp:all` token already reaches
+/// everything its owner can read, so its references resolve as the owner's.
+pub fn caller_run_args(
+    authed: &ApiAuthed,
+    run_as: Option<&OnBehalfOf>,
+    args: PushArgsOwned,
+) -> PushArgsOwned {
+    if omits_references(authed, run_as) {
+        args.omit_untrusted_interpolation()
+    } else {
+        args
+    }
+}
+
+/// Whether a run's args lose their references, by the rule of [`caller_run_args`].
+pub fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
+    run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username))
+        || restricted_caller(authed)
+}
+
+/// Whether `authed` is a token restricted by scopes the job it starts does not inherit, so the
+/// references in its args must not resolve with its owner's full rights.
+pub fn restricted_caller(authed: &ApiAuthed) -> bool {
+    let scopes = authed.scopes.as_deref();
+    authed.job_id.is_none()
+        && !is_effectively_unscoped(scopes)
+        && !scopes.is_some_and(|s| s.iter().any(|s| s == "mcp:all"))
 }
 
 /// `WM_END_USER_EMAIL` of a run started through a `/jobs/run*` route. `WM_EMAIL` names the
@@ -1441,6 +1474,11 @@ pub async fn run_flow<'c>(
     drop_unclaimable_run_lineage(db, w_id, &mut run_query, authed).await?;
     take_over_memory_turn(db, authed, w_id, flow_path, &run_query).await?;
     let on_behalf_of = flow_version_info.on_behalf_of(w_id, &db).await?;
+    let args = caller_run_args(
+        authed,
+        on_behalf_of.as_ref().filter(|_| tx_o.is_none()),
+        args,
+    );
     let FlowVersionInfo {
         version,
         tag,
@@ -1704,6 +1742,11 @@ pub async fn push_script_job_by_path_into_queue<'c>(
     let resolved_delete_secs = resolve_delete_after_secs(delete_after_use, delete_after_secs);
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
 
+    let args = caller_run_args(
+        &authed,
+        on_behalf_of.as_ref().filter(|_| tx_o.is_none()),
+        args,
+    );
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
@@ -2011,5 +2054,45 @@ mod result_to_response_tests {
             msg.contains("\"content-type: image/svg+xml\"") && msg.contains("image/png"),
             "error must name the refused key and value and suggest a fix: {msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod caller_run_args_tests {
+    use super::*;
+
+    fn resolves(authed: &ApiAuthed, run_as: Option<&str>) -> bool {
+        let run_as = run_as.map(|p| OnBehalfOf { email: String::new(), permissioned_as: p.into() });
+        let args = PushArgsOwned {
+            args: HashMap::from([("x".into(), serde_json::from_str(r#""$var:f/a/b""#).unwrap())]),
+            extra: None,
+        };
+        caller_run_args(authed, run_as.as_ref(), args).args["x"].get() == r#""$var:f/a/b""#
+    }
+
+    #[test]
+    fn omits_only_for_another_identity_or_a_scoped_token() {
+        let alice = ApiAuthed { username: "alice".into(), ..Default::default() };
+        assert!(resolves(&alice, None));
+        assert!(resolves(&alice, Some("u/alice")));
+        assert!(!resolves(&alice, Some("u/bob")));
+
+        let scoped = ApiAuthed {
+            username: "alice".into(),
+            scopes: Some(vec!["jobs:run:scripts:u/alice/s".into()]),
+            ..Default::default()
+        };
+        assert!(!resolves(&scoped, None));
+        let tag_filter_only =
+            ApiAuthed { scopes: Some(vec!["if_jobs:filter_tags:t".into()]), ..scoped.clone() };
+        assert!(resolves(&tag_filter_only, None));
+        let mcp_all = ApiAuthed { scopes: Some(vec!["mcp:all".into()]), ..scoped.clone() };
+        assert!(resolves(&mcp_all, None));
+        assert!(!resolves(&mcp_all, Some("u/bob")));
+        let mcp_selection =
+            ApiAuthed { scopes: Some(vec!["mcp:scripts:u/alice/s".into()]), ..scoped.clone() };
+        assert!(!resolves(&mcp_selection, None));
+        let job = ApiAuthed { job_id: Some(Uuid::nil()), ..scoped };
+        assert!(resolves(&job, None));
     }
 }
