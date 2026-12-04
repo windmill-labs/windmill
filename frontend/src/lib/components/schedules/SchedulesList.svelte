@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { MediaQuery } from 'svelte/reactivity'
 	import { getLocalDraftHint } from '$lib/localDraftHints.svelte'
 	import {
 		ScheduleService,
@@ -383,6 +384,8 @@
 	})
 
 	let items = $derived(filteredItems)
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
 </script>
 
 {#snippet scheduleRow(s: ScheduleWJobs, inTree: boolean, depth: number)}
@@ -567,7 +570,6 @@
 				{/key}
 			</div>
 			<div class="flex gap-2 items-center justify-end shrink-0">
-				<!-- Below md these two live only in the dropdown, which has both. -->
 				<Button
 					href={`/runs/?schedule_path=${path}&job_trigger_kind=schedule&show_future_jobs=true`}
 					disabled={draft_only}
@@ -621,6 +623,7 @@
 						{
 							displayName: canEdit ? 'Edit' : 'View',
 							icon: canEdit ? Pen : Eye,
+							hide: wide.current,
 							action: () => {
 								editSchedule(path, is_flow)
 							}
@@ -644,6 +647,7 @@
 							displayName: 'View runs',
 							icon: List,
 							disabled: draft_only,
+							hide: wide.current,
 							href: `/runs/?schedule_path=${path}&job_trigger_kind=schedule&show_future_jobs=true`
 						},
 						{

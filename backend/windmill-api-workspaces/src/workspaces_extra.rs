@@ -791,6 +791,15 @@ pub(crate) async fn change_workspace_id(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query!(
+        "UPDATE job_token SET workspace_id = $1
+         WHERE workspace_id = $2 AND job_id IN (SELECT id FROM v2_job WHERE workspace_id = $1)",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     info!("Updating raw_app table");
     sqlx::query!(
         "UPDATE raw_app SET workspace_id = $1 WHERE workspace_id = $2",
@@ -1224,6 +1233,7 @@ pub(crate) async fn delete_workspace(
         "WITH ids AS (SELECT id FROM v2_job WHERE workspace_id = $1),
               _de AS (DELETE FROM dispatch_event WHERE workspace_id = $1),
               _jr AS (DELETE FROM job_resolution WHERE workspace_id = $1),
+              _jt AS (DELETE FROM job_token WHERE workspace_id = $1),
               _fc AS (DELETE FROM flow_conversation_message WHERE job_id IN (SELECT id FROM ids))
          DELETE FROM zombie_job_counter WHERE job_id IN (SELECT id FROM ids)",
         &w_id
