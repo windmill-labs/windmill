@@ -129,21 +129,20 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	let loading = $state(false)
 	let saving = $state(false)
 
-	// True when the workspace has no AI providers of its own (it uses instance defaults).
-	// In that case the backend never makes workspace custom_prompts effective, so a saved
-	// workspace prompt would be dead config — mirror the settings page and show it read-only.
-	let workspaceMissingProviders = $state(false)
-	let workspaceReadOnly = $derived(!isAdmin || workspaceMissingProviders || forkPending)
+	// The effective prompt shown after a failed load may hold the instance's too, so it must
+	// not be saved to the workspace.
+	let workspaceLoadFailed = $state(false)
+	let workspaceReadOnly = $derived(!isAdmin || forkPending || workspaceLoadFailed)
 	let readOnlyReason = $derived(
 		forkPending
 			? `This session has not created its workspace yet, so these would be saved to "${pendingForkParent()}" and given to every chat already in it. Send a message first.`
-			: !roleResolved
-				? `Checking your access to ${ws}.`
-				: roleUnknown
-					? `Could not read your access to ${ws}. Reopen this section to try again.`
-					: !isAdmin
-						? 'Only workspace admins can edit the workspace instructions.'
-						: 'This workspace uses instance AI defaults, so a workspace prompt would have no effect. Configure workspace AI providers in AI settings first.'
+			: workspaceLoadFailed
+				? `Could not load the instructions saved in ${ws}. Reopen this section to try again.`
+				: !roleResolved
+					? `Checking your access to ${ws}.`
+					: roleUnknown
+						? `Could not read your access to ${ws}. Reopen this section to try again.`
+						: 'Only workspace admins can edit the workspace instructions.'
 	)
 
 	let workspaceChanged = $derived(!workspaceReadOnly && workspaceDraft !== workspaceSaved)
@@ -228,6 +227,8 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	// Parked folder drafts do not count: they are kept by workspace and a reload leaves them.
 	let loadSeq = 0
 	let loadedWorkspace: string | undefined = undefined
+	// The workspace the workspace draft belongs to, which outlives a park.
+	let workspaceDraftOf: string | undefined = undefined
 	$effect(() => {
 		const target = ws
 		const shown = active
@@ -248,6 +249,12 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 
 	async function load(target: string) {
 		const seq = ++loadSeq
+		// Another workspace's draft goes now, so whatever is typed from here on is this one's.
+		if (workspaceDraftOf !== target) {
+			workspaceDraft = ''
+			workspaceSaved = ''
+			workspaceDraftOf = target
+		}
 		loading = true
 		try {
 			const resolved = await getUserExt(target).catch(() => undefined)
@@ -255,28 +262,29 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			targetRole = { workspace: target, user: resolved }
 			const user = getUserCustomPrompts()[mode] ?? ''
 			// Seeded from the same source `saveWorkspace` writes to (the raw workspace
-			// ai_config), which also says whether the workspace has providers of its own.
-			// Non-admins cannot read raw settings, so they get the effective prompt.
+			// ai_config). Non-admins cannot read raw settings, so they get the effective prompt.
 			let workspace = aiChatManager.aiInfo?.customPrompts?.[mode] ?? ''
-			let missingProviders = false
+			let loadFailed = false
 			if (isAdmin) {
 				try {
 					const settings = await WorkspaceService.getSettings({ workspace: target })
-					missingProviders = Object.keys(settings?.ai_config?.providers ?? {}).length === 0
 					workspace = settings?.ai_config?.custom_prompts?.[mode] ?? ''
 				} catch (err) {
+					loadFailed = true
 					sendUserToast(`Failed to load workspace AI prompt: ${err}`, true)
 				}
 			}
 			await loadFolders(target, resolved)
 			if (seq !== loadSeq) return
-			workspaceMissingProviders = missingProviders
+			workspaceLoadFailed = loadFailed
 			// Read before the assignments below move the baseline they compare against.
 			// Each half is then seeded only while it still holds what it was loaded with:
 			// the effect that starts this checks `dirty` before the request, not after it,
 			// so an admin who opens the block and types straight away would otherwise have
-			// the settings response land on top of the text they are in the middle of.
-			const keepWorkspaceDraft = workspaceChanged
+			// the settings response land on top of the text they are in the middle of. The
+			// workspace half compares the text itself, not `workspaceChanged`: a failed load
+			// makes it read-only, and the draft must outlast that until a load succeeds.
+			const keepWorkspaceDraft = workspaceDraft !== workspaceSaved
 			const keepUserDraft = userChanged
 			workspaceSaved = workspace
 			if (!keepWorkspaceDraft) workspaceDraft = workspace

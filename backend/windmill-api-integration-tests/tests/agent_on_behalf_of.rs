@@ -149,7 +149,8 @@ async fn test_agent_run_identity_and_needs_read(db: Pool<Postgres>) -> anyhow::R
         ("u/test-user-3".into(), "test-user-2".into())
     );
 
-    // The worker would resolve it with the identity's token, however the JSON spells the `$`.
+    // The worker would resolve it with the identity's token, however the JSON spells the `$`,
+    // so the run goes ahead without it.
     for raw in [
         r#"{"user_message":"$var:u/test-user-3/secret"}"#,
         r#"{"user_message":"\u0024var:u/test-user-3/secret"}"#,
@@ -165,7 +166,18 @@ async fn test_agent_run_identity_and_needs_read(db: Pool<Postgres>) -> anyhow::R
             .body(raw)
             .send()
             .await?;
-        assert_eq!(resp.status().as_u16(), 400, "a reference in {raw}");
+        let status = resp.status().as_u16();
+        let id = resp.text().await?;
+        assert_eq!(status, 201, "a reference in {raw}: {id}");
+        let args: String =
+            sqlx::query_scalar("SELECT args::text FROM v2_job WHERE id = $1::uuid")
+                .bind(id.trim().trim_matches('"'))
+                .fetch_one(&db)
+                .await?;
+        assert!(
+            !args.contains("var:") && !args.contains("\"$WM_TOKEN\""),
+            "a reference in {raw} reaches the job: {args}"
+        );
     }
     let (status, body) = post(
         &base_url,

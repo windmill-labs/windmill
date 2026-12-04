@@ -126,8 +126,11 @@
 <SettingCard
 	label={scope === 'self' ? `Your AI usage in ${workspace}` : 'AI usage'}
 	description={scope === 'self'
-		? "Token spend from your own AI chats in this workspace. Costs are estimated from the workspace's model rates unless the provider reported one."
-		: "Token spend across this workspace's AI chats, grouped by day, user or model. Costs are estimated from the workspace's effective model rates unless the provider reported one."}
+		? 'Token spend from your own AI chats in this workspace.'
+		: "Token spend across this workspace's AI chats."}
+	tooltip={scope === 'self'
+		? "Costs are estimated from the workspace's model rates unless the provider reported one."
+		: "Grouped by day, user or model. Costs are estimated from the workspace's effective model rates unless the provider reported one."}
 >
 	<div class="flex flex-col gap-3">
 		<div class="flex flex-row items-center justify-between gap-3 flex-wrap">
@@ -175,8 +178,8 @@
 		{:else}
 			{#if usage.current?.truncated}
 				<p class="text-xs text-tertiary">
-					More rows matched than are shown; the highest-volume ones are listed. Narrow the range
-					or group differently to see the rest.
+					More rows matched than are shown; the highest-volume ones are listed. Narrow the range or
+					group differently to see the rest.
 				</p>
 			{/if}
 			<DataTable size="sm" noBorder={false} rounded={true}>
@@ -191,10 +194,9 @@
 								Cost
 								<Tooltip small placement="left">
 									{#snippet text()}
-										A cost marked ~ is estimated from this workspace's model rates. A cost
-										without one was returned by the provider's API for those requests, and is used
-										as is. "no rate" means the model has no price set, so its spend stays out of
-										the total.
+										A cost marked ~ is estimated from this workspace's model rates. A cost without
+										one was returned by the provider's API for those requests, and is used as is.
+										"no rate" means the model has no price set, so its spend stays out of the total.
 									{/snippet}
 								</Tooltip>
 							</span>

@@ -216,8 +216,8 @@ async fn provision_core_1x(
     // cache resolve a newer adapter than the deploy did, which changes runtime
     // behavior under a lockfile that claims to prevent exactly that.
     let adapter_spec = match pinned_adapter_version {
-        Some(v) => format!("{}=={v}", adapter.pip_package()),
-        None => adapter.pip_package().to_string(),
+        Some(v) => format!("{}=={v}", adapter.pip_requirement()),
+        None => adapter.pip_requirement(),
     };
     let dir = PathBuf::from(&*DBT_CACHE_DIR).join(format!(
         "core1x-{}-{}",

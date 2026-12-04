@@ -24,7 +24,7 @@ use crate::server::tools::create_tool_from_item;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
+    DiscoverResult, Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ServerCapabilities, ServerInfo, SubscriptionFilter,
 };
@@ -527,6 +527,30 @@ fn find_matching_path<T: ToolableItem>(candidates: Vec<T>, request_name: &str) -
         .map(|item| item.get_full_path().to_string())
 }
 
+impl<B: McpBackend> Runner<B> {
+    /// The server info, with the instructions of a role limited to chosen scripts and flows
+    /// appended: those connections are the only ones it serves under a role's limit.
+    async fn info_for(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<ServerInfo, ErrorData> {
+        let mut info = self.get_info();
+        let McpContext { auth, mode, .. } = Self::extract_context(context)?;
+        if let McpMode::Single(workspace_id) = &mode {
+            if let Some(McpLimit::Runnables { instructions: Some(text), .. }) =
+                self.backend.mcp_limit(&auth, workspace_id).await?
+            {
+                let text = text.trim();
+                if !text.is_empty() {
+                    let own = info.instructions.take().unwrap_or_default();
+                    info.instructions = Some(format!("{own}\n\n{text}"));
+                }
+            }
+        }
+        Ok(info)
+    }
+}
+
 impl<B: McpBackend> ServerHandler for Runner<B> {
     fn get_info(&self) -> ServerInfo {
         // Not `Implementation::from_build_env()`: its `env!` expands inside rmcp, so it
@@ -567,7 +591,7 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
-        let mut info = self.get_info();
+        let mut info = self.info_for(&context).await?;
         if let Some(tools) = info.capabilities.tools.as_mut() {
             tools.list_changed = None;
         }
@@ -575,6 +599,16 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
             info.protocol_version = request.protocol_version;
         }
         Ok(info)
+    }
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        Ok(DiscoverResult::from_server_info(
+            SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
+            self.info_for(&context).await?,
+        ))
     }
 
     /// `None` for a request that asks for nothing this server sends, so the client is

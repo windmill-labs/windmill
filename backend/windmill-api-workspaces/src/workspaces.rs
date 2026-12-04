@@ -434,6 +434,8 @@ pub struct InstanceAISummary {
     pub metadata_model: Option<InstanceAIModelSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_completion_model: Option<InstanceAIModelSummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_models_in_flows_disabled: bool,
 }
 
 /// #[derive(sqlx::Type, Serialize, Deserialize, Debug)]
@@ -1640,6 +1642,7 @@ pub fn build_instance_ai_summary(config: Option<&serde_json::Value>) -> Option<I
         default_model: extract_instance_ai_model_summary(config, "default_model"),
         metadata_model: extract_instance_ai_model_summary(config, "metadata_model"),
         code_completion_model: extract_instance_ai_model_summary(config, "code_completion_model"),
+        workspace_models_in_flows_disabled: config["workspace_models_in_flows_disabled"] == true,
     })
 }
 
@@ -13365,12 +13368,10 @@ async fn list_password_login_members(
     let members = sqlx::query_as!(
         PasswordLoginMember,
         r#"SELECT u.username, u.email,
-                  COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
+                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS "groups!"
            FROM usr u
            JOIN password p ON p.email = u.email AND p.login_type = 'password'
-           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.workspace_id = $1 AND NOT u.is_service_account
-           GROUP BY u.username, u.email
            ORDER BY u.username"#,
         &w_id,
     )
