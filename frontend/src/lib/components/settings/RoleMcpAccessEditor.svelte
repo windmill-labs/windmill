@@ -226,9 +226,8 @@
 						size="sm"
 					/>
 					<span class="text-2xs text-secondary">
-						Sent when a client connects. Keep it short and about what spans several tools: what one
-						script or flow does belongs in its description. A request to the model, not a
-						permission.
+						Guidance for the AI client across these tools. Describe what each script or flow does in
+						its own description, and keep only global instructions here.
 					</span>
 				</div>
 			</div>
