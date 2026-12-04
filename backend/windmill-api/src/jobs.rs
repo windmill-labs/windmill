@@ -5229,6 +5229,14 @@ async fn resume_suspended(
         ));
     }
 
+    // `job_id` is the suspended flow `get_suspended_flow_info` resolves below.
+    let reads_run = match opt_authed.as_ref() {
+        Some(authed) if !has_token && !authed.is_admin => {
+            caller_reads_run(&db, &user_db, view_token.as_deref(), authed, &w_id, &job_id).await?
+        }
+        _ => false,
+    };
+
     let mut tx = db.begin().await?;
 
     // Resolve the suspended flow (works for both WAC and classic flows)
@@ -5282,25 +5290,13 @@ async fn resume_suspended(
                 trigger_email,
             )?;
             if !has_token {
-                let created_by: String =
-                    sqlx::query_scalar("SELECT created_by FROM v2_job WHERE id = $1")
-                        .bind(flow.id)
-                        .fetch_one(&mut *tx)
-                        .await?;
                 if !approval_open_without_link(
-                    &db,
-                    &user_db,
-                    view_token.as_deref(),
+                    reads_run,
                     authed,
-                    &w_id,
-                    &flow.id,
-                    &created_by,
                     &approval_conditions,
                     flow.script_path.as_deref(),
                     trigger_email,
-                )
-                .await
-                {
+                ) {
                     return Err(Error::NotFound(format!("Job {job_id} not found")));
                 }
             }
@@ -5421,14 +5417,9 @@ struct ApprovalInfo {
 /// that names its approvers (`user_auth_required`) is open to them; one that doesn't is open to
 /// whoever holds its link, and without the link only to those who can read the run (a run share
 /// link included, as the approval page hands one out), as on Home's waiting approvals list.
-async fn approval_open_without_link(
-    db: &DB,
-    user_db: &UserDB,
-    view_token: Option<&str>,
+fn approval_open_without_link(
+    reads_run: bool,
     authed: &ApiAuthed,
-    w_id: &str,
-    job_id: &Uuid,
-    created_by: &str,
     approval_conditions: &Option<ApprovalConditions>,
     script_path: Option<&str>,
     trigger_email: &str,
@@ -5444,9 +5435,33 @@ async fn approval_open_without_link(
             trigger_email,
         );
     }
-    require_job_read_access(db, user_db, authed, w_id, job_id, created_by, view_token)
-        .await
-        .is_ok()
+    reads_run
+}
+
+/// The `reads_run` of `approval_open_without_link`. It takes pooled connections of its own, so
+/// `resume_suspended` asks before locking the queue row.
+async fn caller_reads_run(
+    db: &DB,
+    user_db: &UserDB,
+    view_token: Option<&str>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    job_id: &Uuid,
+) -> error::Result<bool> {
+    let created_by: Option<String> =
+        sqlx::query_scalar("SELECT created_by FROM v2_job WHERE id = $1 AND workspace_id = $2")
+            .bind(job_id)
+            .bind(w_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(created_by) = created_by else {
+        return Ok(false);
+    };
+    Ok(
+        require_job_read_access(db, user_db, authed, w_id, job_id, &created_by, view_token)
+            .await
+            .is_ok(),
+    )
 }
 
 /// Whether `opt_authed` is allowed to approve — and therefore view — this approval step.
@@ -5772,21 +5787,17 @@ async fn get_approval_info(
     } else {
         has_token
             || match opt_authed.as_ref() {
-                Some(authed) => {
-                    approval_open_without_link(
-                        &db,
-                        &user_db,
-                        view_token.as_deref(),
-                        authed,
-                        &w_id,
-                        &row.id,
-                        &row.created_by,
-                        &approval_conditions,
-                        row.script_path.as_deref(),
-                        &row.email,
-                    )
-                    .await
-                }
+                Some(authed) => require_job_read_access(
+                    &db,
+                    &user_db,
+                    authed,
+                    &w_id,
+                    &row.id,
+                    &row.created_by,
+                    view_token.as_deref(),
+                )
+                .await
+                .is_ok(),
                 None => false,
             }
     };
@@ -5832,8 +5843,9 @@ async fn get_approval_info(
     .collect();
 
     // Possession of view rights over this approval is sufficient to mint a
-    // share-read-link token for the flow: it only grants read (no resume), and only to
-    // an authenticated workspace member, so it never widens what the approver can do.
+    // share-read-link token for the flow: it grants an authenticated workspace member read
+    // of the run, and with it the answer to an approval without conditions, which the
+    // holder of this approval could give already.
     // Not for a token whose reads are confined: the link would outlive it and serve any
     // member, which is why `job_view_token` is refused to it too.
     let confined = opt_authed.as_ref().is_some_and(|authed| {
@@ -7131,8 +7143,9 @@ pub async fn get_suspended_job_flow(
     .await?;
 
     // Possession of a valid approval secret is sufficient to mint a share-read-link
-    // token for the parent flow: it only grants read (no resume), and only to an
-    // authenticated workspace member, so it never widens what the approver can do.
+    // token for the parent flow: it grants an authenticated workspace member read of the
+    // run, and with it the answer to an approval without conditions, which the secret's
+    // holder could give already.
     let hmac = generate_view_token(&w_id, flow_id, VIEW_TOKEN_DOMAIN, &db).await?;
     let view_token = Some(format!("{flow_id}.{hmac}"));
 
