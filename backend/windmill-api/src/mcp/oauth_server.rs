@@ -927,7 +927,8 @@ async fn oauth_approve_inner(
     // A token carrying its owner's admin rights would lift the approver's own cap.
     if form.admin && authed.admin_withheld {
         return Err(Error::NotAuthorized(
-            "A token without its owner's admin rights cannot approve an MCP client".to_string(),
+            "A token without its owner's admin rights cannot approve an MCP client with them"
+                .to_string(),
         ));
     }
 

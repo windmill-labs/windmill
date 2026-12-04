@@ -39,6 +39,7 @@
 				expiration: string | undefined
 				allowedIps: string[] | undefined
 				admin: boolean
+				superAdmin: boolean
 		  }
 		| undefined
 	>(undefined)
@@ -134,7 +135,8 @@
 		tokenWorkspaceId: string | undefined,
 		tokenExpiration: string | undefined,
 		tokenAllowedIps: string[] | undefined,
-		tokenAdmin: boolean
+		tokenAdmin: boolean,
+		tokenSuperAdmin: boolean
 	) {
 		editingToken = {
 			prefix: tokenPrefix,
@@ -143,7 +145,8 @@
 			workspaceId: tokenWorkspaceId,
 			expiration: tokenExpiration,
 			allowedIps: tokenAllowedIps,
-			admin: tokenAdmin
+			admin: tokenAdmin,
+			superAdmin: tokenSuperAdmin
 		}
 		editModalOpen = true
 	}
@@ -290,7 +293,8 @@
 													workspace_id ?? undefined,
 													expiration ?? undefined,
 													allowed_ips ?? undefined,
-													!!admin || !!super_admin
+													!!admin,
+													!!super_admin
 												)}
 											size="xs"
 											startIcon={{ icon: Pen }}
@@ -349,5 +353,6 @@
 	initialExpiration={editingToken?.expiration}
 	initialAllowedIps={editingToken?.allowedIps}
 	tokenAdmin={editingToken?.admin}
+	tokenSuperAdmin={editingToken?.superAdmin}
 	onSaved={listTokens}
 />
