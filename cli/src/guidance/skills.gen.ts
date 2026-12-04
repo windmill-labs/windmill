@@ -106,7 +106,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -274,7 +273,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -402,7 +400,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -523,7 +520,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -1401,7 +1397,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -2291,7 +2286,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -2411,7 +2405,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -3291,7 +3284,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -3445,7 +3437,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -3582,7 +3573,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -3706,7 +3696,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -3823,7 +3812,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -3943,7 +3931,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -4064,7 +4051,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -4200,7 +4186,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -4319,7 +4304,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -4453,7 +4437,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -5512,7 +5495,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -5676,7 +5658,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values
@@ -5830,7 +5811,6 @@ Use \`wmill resource-type list --schema\` to discover available resource types.
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it \`main\` (\`Main\` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no \`main\`: their language section shows how they take arguments
 - Where the language has a Windmill client (\`wmill\`), use it to interact with the platform
-- A Python, Bun or Deno script that runs on dedicated workers (its \`dedicated_worker\` setting on) keeps one process across runs: code outside \`main\` runs once, at its start, with workspace admin rights, and each run calls \`main\` as its caller. Only workspace admins can deploy such a script, but the scripts it imports run in that process too, so when it imports workspace scripts, point out that they should live where only workspace admins can edit them
 - A script's input schema may carry a top-level \`prompt_for_ai\` string: its author's instructions to an AI choosing the inputs. Follow it when you pick arguments to run that script, and keep it when you rewrite the schema
 
 ## Return Values

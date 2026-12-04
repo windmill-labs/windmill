@@ -40,7 +40,7 @@
 {/snippet}
 
 {#snippet adminOnly()}
-	Only workspace admins can change this setting, or deploy a {kind} that has it on.
+	Only workspace admins can deploy a {kind} that runs on dedicated workers.
 {/snippet}
 
 <!-- Not available on the cloud, where the toggle could only ever be disabled. -->
@@ -48,15 +48,20 @@
 	<SettingToggle
 		setting="dedicated-worker"
 		label="Dedicated workers"
-		tooltip={kind === 'flow'
+		tooltip={(kind === 'flow'
 			? 'The steps of the flow run on workers dedicated to it, which keep them warm so there is no cold start.'
-			: 'The script runs on workers dedicated to it, which keep it warm so there is no cold start. A dedicated worker can reach more than 1500 runs per second.'}
+			: 'The script runs on workers dedicated to it, which keep it warm so there is no cold start. A dedicated worker can reach more than 1500 runs per second.') +
+			' Only workspace admins can enable it.'}
 		documentationLink="https://www.windmill.dev/docs/core_concepts/dedicated_workers"
-		eeOnly
+		eeOnly={!$enterpriseLicense}
 		disabled={!$enterpriseLicense || !isAdmin || (!!unsupportedReason && !dedicatedWorker)}
 		checked={!!dedicatedWorker}
 		onchange={(on) => (dedicatedWorker = on || undefined)}
-		hint={unsupportedReason ? reason : !isAdmin ? adminOnly : undefined}
+		hint={unsupportedReason
+			? reason
+			: $enterpriseLicense && !isAdmin && dedicatedWorker
+				? adminOnly
+				: undefined}
 	>
 		<Alert type="info" title="Requires a dedicated worker group" size="xs">
 			A worker group must listen to this {kind}. Select it in the dedicated workers section of the
