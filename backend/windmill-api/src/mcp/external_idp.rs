@@ -311,8 +311,9 @@ async fn resolve(
         .map_err(|e| refuse(Some(w_id), e))?
     {
         let err = |e: sqlx::Error| refuse(Some(w_id), e.to_string());
-        // Workspace groups and unmanaged instance groups as stored, by source rather than by
-        // name: a workspace group may share its name with a managed instance group.
+        // Workspace groups and unmanaged instance groups as stored. A workspace group sharing
+        // its name with any instance group, managed or not, is taken over by it, so it grants
+        // nothing here either: a managed one's name comes only from the token.
         let mut groups: Vec<String> = sqlx::query_scalar(
             "SELECT group_ FROM effective_usr_to_group WHERE usr = $1 AND workspace_id = $2 \
              UNION ALL SELECT igroup FROM email_to_igroup JOIN instance_group ON name = igroup \

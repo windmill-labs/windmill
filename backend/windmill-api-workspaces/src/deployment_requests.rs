@@ -125,6 +125,10 @@ async fn list_eligible_deployers(
                         AND g.group_ = $2
                         AND g.usr = u.username
                   )
+                  OR EXISTS (
+                      SELECT 1 FROM email_to_igroup ig
+                      WHERE ig.igroup = $2 AND ig.email = u.email
+                  )
               )
             ORDER BY u.username
         "#,
@@ -266,6 +270,10 @@ async fn create_deployment_request(
                       WHERE g.workspace_id = $1
                         AND g.group_ = $3
                         AND g.usr = u.username
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM email_to_igroup ig
+                      WHERE ig.igroup = $3 AND ig.email = u.email
                   )
               )
         "#,
@@ -481,6 +489,10 @@ async fn close_deployment_request_merged(
                           WHERE g.workspace_id = $1
                             AND g.group_ = $3
                             AND g.usr = u.username
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM email_to_igroup ig
+                          WHERE ig.igroup = $3 AND ig.email = u.email
                       )
                   )
             ) as "exists!"

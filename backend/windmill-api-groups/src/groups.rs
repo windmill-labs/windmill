@@ -700,7 +700,11 @@ pub async fn rename_instance_group_in_workspace_settings(
     .await?;
 
     // Grants follow the rename too: left on `g/<old>`, they would fall back to a workspace
-    // group of the old name, which the instance group no longer takes over.
+    // group of the old name, which the instance group no longer takes over. `g/all` is
+    // everyone in the workspace and never taken over, so grants never move into or out of it.
+    if old_name == "all" || new_name == "all" {
+        return Ok(());
+    }
     // SAFETY: `table` comes from the hardcoded allowlist below, not user input.
     for table in [
         "script",
