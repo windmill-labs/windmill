@@ -8,7 +8,13 @@
 	import AppIconBadge from '$lib/components/apps/AppIconBadge.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { appIconFromFile, defaultIconColor, type AppIcon } from '$lib/components/apps/appIcon'
+	import AppIconCropModal from './AppIconCropModal.svelte'
+	import {
+		defaultIconColor,
+		loadIconSource,
+		type AppIcon,
+		type IconSource
+	} from '$lib/components/apps/appIcon'
 
 	let {
 		icon = $bindable(),
@@ -58,17 +64,30 @@
 		icon = { kind: 'lucide', ...next }
 	}
 
+	/** The uploaded image while the crop dialog is open. */
+	let cropping = $state.raw<IconSource | undefined>()
+
 	async function upload(input: HTMLInputElement) {
 		const file = input.files?.[0]
 		input.value = ''
 		if (!file) return
 		try {
-			icon = await appIconFromFile(file)
-			awaitingUpload = false
-			logFeatureUsage('app_icon', 'set', { key: 'image' })
+			cropping = await loadIconSource(file)
 		} catch (e) {
 			sendUserToast(`Could not read this image: ${(e as Error).message}`, true)
 		}
+	}
+
+	function closeCrop() {
+		if (cropping) URL.revokeObjectURL(cropping.src)
+		cropping = undefined
+	}
+
+	function applyCrop(next: AppIcon) {
+		icon = next
+		awaitingUpload = false
+		logFeatureUsage('app_icon', 'set', { key: 'image' })
+		closeCrop()
 	}
 </script>
 
@@ -110,7 +129,7 @@
 						onclick={() => fileInput?.click()}
 						>{icon?.kind === 'image' ? 'Replace image' : 'Upload image'}</Button
 					>
-					<span class="text-2xs text-secondary">PNG, JPG, WebP or SVG, cropped to a square</span>
+					<span class="text-2xs text-secondary">PNG, JPG, WebP or SVG</span>
 				</div>
 				<input
 					bind:this={fileInput}
@@ -123,3 +142,7 @@
 		</div>
 	</div>
 </Label>
+
+{#if cropping}
+	<AppIconCropModal source={cropping} onApply={applyCrop} onCancel={closeCrop} />
+{/if}

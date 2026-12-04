@@ -85,8 +85,9 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 	// it (see pageHeaderStages): measured here and in NavBreadcrumb, never guessed per page.
 	/** `gap-1` between the bar's boxes. */
 	const GAP = 4
-	/** The item's own icon before its summary, the breadcrumb's glyph size. */
-	const ITEM_ICON = 14
+	/** The item's own icon before its summary. Larger than the breadcrumb's 14px glyphs: it is a
+	 *  filled square with its glyph inside, which reads as a dot at their size. */
+	const ITEM_ICON = 18
 	/** Actions that shrink or fill the bar have no width of their own to plan around: the trail
 	 *  leaves them this much and they take whatever is left. */
 	const FLEXIBLE_ACTIONS_RESERVE = 240

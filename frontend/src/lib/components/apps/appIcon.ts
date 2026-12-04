@@ -25,6 +25,14 @@ export function asAppIcon(icon: unknown): AppIcon | undefined {
 	return undefined
 }
 
+/** An icon without its image data, for a list kept in browser storage: an image is drawn from
+ * the icon endpoint at its hash, and one without a hash (never deployed) is left out. */
+export function storedAppIcon(icon: unknown): AppIcon | undefined {
+	const parsed = asAppIcon(icon)
+	if (parsed?.kind !== 'image') return parsed
+	return parsed.hash ? { kind: 'image', hash: parsed.hash } : undefined
+}
+
 export function sameAppIcon(a: AppIcon | undefined, b: AppIcon | undefined): boolean {
 	if (!a || !b) return a === b
 	if (a.kind === 'lucide' && b.kind === 'lucide') return a.name === b.name && a.color === b.color
@@ -50,10 +58,30 @@ export async function appIconFaviconHref(
 	workspace: string,
 	path: string
 ): Promise<string | undefined> {
-	if (icon.kind === 'image') return appIconImageSrc(icon, workspace, path)
+	if (icon.kind === 'image') {
+		const src = appIconImageSrc(icon, workspace, path)
+		return src && (await roundedFaviconHref(src).catch(() => undefined))
+	}
 	const { lucideIconSvg } = await import('./lucideByName')
 	const svg = await lucideIconSvg(icon.name, icon.color)
 	return svg ? `data:image/svg+xml,${encodeURIComponent(svg)}` : undefined
+}
+
+/** The image on the badge's rounded square, as `lucideIconSvg` draws a Lucide icon (`rx` 14 of
+ *  64): the stored image is square, and only the page's CSS rounds it elsewhere. */
+async function roundedFaviconHref(src: string): Promise<string> {
+	const side = 64
+	const img = await loadImage(src)
+	const canvas = document.createElement('canvas')
+	canvas.width = canvas.height = side
+	const ctx = canvas.getContext('2d')
+	if (!ctx) return src
+	ctx.beginPath()
+	ctx.roundRect(0, 0, side, side, 14)
+	ctx.clip()
+	ctx.imageSmoothingQuality = 'high'
+	ctx.drawImage(img, 0, 0, side, side)
+	return canvas.toDataURL('image/png')
 }
 
 const DEFAULT_ICON_COLORS = [
@@ -82,31 +110,50 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 	})
 }
 
-/** An uploaded image as the icon the app stores: center-cropped to 512 px, in WebP where the
- * browser encodes it, so it stays a few dozen KB in every whole read of the app. */
-export async function appIconFromFile(file: File): Promise<AppIcon> {
-	const url = URL.createObjectURL(file)
+const ICON_SIDE = 512
+
+/** An uploaded image, loaded for cropping. `src` is an object URL its owner revokes. */
+export type IconSource = { img: HTMLImageElement; src: string; width: number; height: number }
+
+export async function loadIconSource(file: File): Promise<IconSource> {
+	const src = URL.createObjectURL(file)
 	try {
-		const img = await loadImage(url)
-		// An SVG without width and height reports no size; draw it at the target size.
-		const w = img.naturalWidth || 512
-		const h = img.naturalHeight || 512
-		const crop = Math.min(w, h)
-		const canvas = document.createElement('canvas')
-		canvas.width = canvas.height = 512
-		const ctx = canvas.getContext('2d')
-		if (!ctx) throw new Error('Could not read the image')
-		ctx.drawImage(img, (w - crop) / 2, (h - crop) / 2, crop, crop, 0, 0, 512, 512)
-		const webp = canvas.toDataURL('image/webp', 0.9)
-		// A browser that cannot encode WebP returns a PNG, which runs to hundreds of KB for a photo.
-		if (webp.startsWith('data:image/webp') || webp.length < 200_000) {
-			return { kind: 'image', src: webp }
-		}
-		ctx.globalCompositeOperation = 'destination-over'
-		ctx.fillStyle = '#ffffff'
-		ctx.fillRect(0, 0, 512, 512)
-		return { kind: 'image', src: canvas.toDataURL('image/jpeg', 0.9) }
-	} finally {
-		URL.revokeObjectURL(url)
+		const img = await loadImage(src)
+		// An SVG without width and height reports no size; it is drawn as a square.
+		const width = img.naturalWidth || ICON_SIDE
+		const height = img.naturalHeight || ICON_SIDE
+		return { img, src, width, height }
+	} catch (e) {
+		URL.revokeObjectURL(src)
+		throw e
 	}
+}
+
+/** Where the image lies in the icon's square, in fractions of its side. It may overflow the
+ *  square, which crops it, or leave margins, which stay transparent. */
+export type IconPlacement = { x: number; y: number; width: number; height: number }
+
+/** The icon the app stores: the image placed in a 512 px square, in WebP where the browser
+ * encodes it, so it stays a few dozen KB in every whole read of the app. */
+export function appIconFromImage(img: HTMLImageElement, at: IconPlacement): AppIcon {
+	const canvas = document.createElement('canvas')
+	canvas.width = canvas.height = ICON_SIDE
+	const ctx = canvas.getContext('2d')
+	if (!ctx) throw new Error('Could not read the image')
+	ctx.drawImage(
+		img,
+		at.x * ICON_SIDE,
+		at.y * ICON_SIDE,
+		at.width * ICON_SIDE,
+		at.height * ICON_SIDE
+	)
+	const webp = canvas.toDataURL('image/webp', 0.9)
+	// A browser that cannot encode WebP returns a PNG, which runs to hundreds of KB for a photo.
+	if (webp.startsWith('data:image/webp') || webp.length < 200_000) {
+		return { kind: 'image', src: webp }
+	}
+	ctx.globalCompositeOperation = 'destination-over'
+	ctx.fillStyle = '#ffffff'
+	ctx.fillRect(0, 0, ICON_SIDE, ICON_SIDE)
+	return { kind: 'image', src: canvas.toDataURL('image/jpeg', 0.9) }
 }

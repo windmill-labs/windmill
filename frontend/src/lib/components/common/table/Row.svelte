@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
 	import Star from '$lib/components/Star.svelte'
-	import RowIcon from './RowIcon.svelte'
+	import ItemIcon from './ItemIcon.svelte'
 	import { BellOff } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { goto } from '$lib/navigation'
@@ -63,8 +63,9 @@
 			| 'data_pipeline'
 			| 'datatable_migration'
 		triggerKind?: string | undefined
-		/** Drawn in place of the kind icon, for an item with an icon of its own (an app's). */
-		icon?: import('svelte').Snippet
+		/** The item's own icon (an app's), drawn in place of the kind icon; an image one is
+		 *  served from `workspaceId`. */
+		icon?: unknown
 		summary?: string | undefined
 		path: string
 		href?: string
@@ -280,11 +281,7 @@
 </div>
 
 {#snippet kindIcon()}
-	{#if icon}
-		{@render icon()}
-	{:else}
-		<RowIcon {kind} {triggerKind} />
-	{/if}
+	<ItemIcon {kind} {triggerKind} {path} {icon} workspace={workspaceId} />
 {/snippet}
 
 {#snippet rowContent(withIcon: boolean)}
@@ -320,6 +317,7 @@
 					{path}
 					{workspaceId}
 					{summary}
+					{icon}
 					size={13}
 					class="inline-flex shrink-0 p-px text-yellow-500 opacity-0 data-[starred]:opacity-100 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100"
 				/>

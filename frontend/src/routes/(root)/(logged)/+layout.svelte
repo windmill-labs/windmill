@@ -81,6 +81,7 @@
 		getFavoriteHref,
 		getFavoriteLabel
 	} from '$lib/components/sidebar/FavoriteMenu.svelte'
+	import { storedAppIcon } from '$lib/components/apps/appIcon'
 	import {
 		parseAccountSettingsHash,
 		parseSuperadminSettingsHash
@@ -817,7 +818,8 @@
 
 	// Home holds its Favorites and Recent shortcuts back until the favorites are in, so they are
 	// painted from the last answer as soon as the user is known: Home's first frame then has them,
-	// as the snapshot of it painted before boot (homeSnapshot.ts) does. Paths and summaries only.
+	// as the snapshot of it painted before boot (homeSnapshot.ts) does. Paths, summaries and app
+	// icons without their image data only.
 	const favoritesCache = persistedValue<typeof favoriteManager.current>('favorites', 1)
 	$effect(() => {
 		const workspace = $workspaceStore
@@ -881,7 +883,8 @@
 				label: f.summary || getFavoriteLabel(f.path, 'app'),
 				path: f.path,
 				href: getFavoriteHref(f.path, 'app'),
-				kind: 'app' as const
+				kind: 'app' as const,
+				icon: storedAppIcon(f.icon)
 			})),
 			...agents.map((a) => ({
 				label: a.description || getFavoriteLabel(a.path, 'agent'),

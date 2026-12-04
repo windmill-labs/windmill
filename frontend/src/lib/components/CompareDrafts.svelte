@@ -212,6 +212,11 @@
 	const visibleItems = $derived(
 		isFork && hideUnchanged ? items.filter((i) => i.unchanged_from_parent !== true) : items
 	)
+	const layoutItems = $derived(
+		visibleItems.map((i) =>
+			summaryCache[i.key]?.icon ? { ...i, icon: summaryCache[i.key].icon } : i
+		)
+	)
 
 	// Selection gate: a row is actionable when it isn't already deployed this
 	// session AND it's the user's own draft (someone else's shows view-only in the
@@ -269,6 +274,8 @@
 				deployed?: string
 				draft?: string
 				stale?: boolean
+				/** An app's icon as its draft leaves it. */
+				icon?: unknown
 				loading?: boolean
 			}
 		>
@@ -317,6 +324,11 @@
 				deployed: r.summary,
 				draft: draftBlob?.summary,
 				stale: draftBaseIsStale(item.draftKind, r),
+				// A draft without the key predates the icon and keeps the deployed one.
+				icon:
+					draftBlob && typeof draftBlob === 'object' && 'icon' in draftBlob
+						? draftBlob.icon
+						: r.icon,
 				loading: false
 			}
 		} catch (error) {
@@ -716,7 +728,8 @@
 <div class="flex flex-col gap-4">
 	<div class="bg-surface-tertiary p-4 rounded-md border">
 		<WorkspaceDeployLayout
-			items={visibleItems}
+			items={layoutItems}
+			iconWorkspace={currentWorkspaceId}
 			{selectedItems}
 			{deploymentStatus}
 			{allSelected}

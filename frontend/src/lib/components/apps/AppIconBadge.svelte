@@ -30,6 +30,9 @@ when the icon cannot be drawn, so a caller passes the kind glyph it would show w
 		icon.kind === 'image' ? appIconImageSrc(icon, workspace, path) : undefined
 	)
 	let failedSrc: string | undefined = $state()
+	// About two thirds of the badge, with an even gap: an odd one puts the glyph on a half pixel,
+	// which the browser snaps to a whole one, a visible pixel off-centre in a 14px badge.
+	const glyphSize = $derived(size - 2 * Math.round(size * 0.17))
 </script>
 
 {#if icon.kind === 'lucide'}
@@ -44,7 +47,7 @@ when the icon cannot be drawn, so a caller passes the kind glyph it would show w
 				class="flex shrink-0 items-center justify-center rounded-[22%]"
 				style="width: {size}px; height: {size}px; background: {icon.color}"
 			>
-				<Glyph size={Math.round(size * 0.66)} color="#ffffff" strokeWidth={2.25} />
+				<Glyph size={glyphSize} color="#ffffff" strokeWidth={2.25} />
 			</span>
 		{:else}
 			{@render fallback?.()}
@@ -54,7 +57,7 @@ when the icon cannot be drawn, so a caller passes the kind glyph it would show w
 	<img
 		src={imageSrc}
 		alt=""
-		class="block shrink-0 rounded-[22%] object-cover"
+		class="block max-w-none shrink-0 rounded-[22%] object-cover"
 		style="width: {size}px; height: {size}px"
 		onerror={() => (failedSrc = imageSrc)}
 	/>

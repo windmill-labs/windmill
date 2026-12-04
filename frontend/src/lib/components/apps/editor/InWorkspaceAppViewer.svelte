@@ -30,7 +30,7 @@
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 	import { onDestroy } from 'svelte'
-	import AppIconBadge from '$lib/components/apps/AppIconBadge.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import { appIconFaviconHref, asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import { resetFavicon, setFavicon } from '$lib/favicon'
 
@@ -224,6 +224,7 @@
 					kind: isRawApp ? 'raw_app' : 'app',
 					path: appPerms.path,
 					summary,
+					icon,
 					via: 'view'
 				})
 			}
@@ -328,7 +329,7 @@
      no item, and the breadcrumb would fall back to the section name "Apps". -->
 {#snippet headerIcon(size: number)}
 	{#if icon}
-		<AppIconBadge {icon} {workspace} {path} {size} />
+		<ItemIcon kind="app" {icon} {workspace} {path} {size} badgeSize={size} />
 	{/if}
 {/snippet}
 
