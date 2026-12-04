@@ -433,6 +433,27 @@ pub async fn handle_r_job<'a>(
     {
         Some(lock) => {
             match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
+                Ok(missing)
+                    if missing.is_empty()
+                        && requested_r_version(args.inner_content).is_some()
+                        && lock_r_minor(lock).is_some_and(|v| v != runtime.minor()) =>
+                {
+                    // A dependency job on a worker without the requested R resolved under its
+                    // default R, whose package versions may not install on this one.
+                    append_logs(
+                        &args.job.id,
+                        &args.job.workspace_id,
+                        format!(
+                            "\nthe script's lock was resolved under R {} and the script asks for R {}: resolving again under R {}\n",
+                            lock_r_minor(lock).unwrap_or_default(),
+                            requested_r_version(args.inner_content).unwrap_or_default(),
+                            runtime.minor()
+                        ),
+                        args.conn,
+                    )
+                    .await;
+                    None
+                }
                 Ok(missing) if missing.is_empty() => {
                     if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
                         append_logs(
@@ -1321,7 +1342,10 @@ mod tests {
             requested_r_version("# r: 3.5.3\n").as_deref(),
             Some("3.5.3")
         );
-        assert_eq!(requested_r_version("#r: 3.6  # old models\n").as_deref(), Some("3.6"));
+        assert_eq!(
+            requested_r_version("#r: 3.6  # old models\n").as_deref(),
+            Some("3.6")
+        );
         assert_eq!(requested_r_version("#r: 3.6x\n"), None);
         assert_eq!(requested_r_version("x <- 1 #r: 3.6\n"), None);
         assert_eq!(requested_r_version("#renv_verbose = true\n"), None);
