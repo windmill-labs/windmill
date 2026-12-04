@@ -181,4 +181,4 @@ Control execution behavior with comment annotations:
 #r: 3.6                      # Run with R 3.6.x instead of the worker's default R
 ```
 
-`#r:` takes a version prefix (`3`, `3.6` or `3.6.2`) and picks the highest matching R installed on the worker under `R_INSTALLS_DIR` (default `/opt/R/<version>/bin/Rscript`, the layout of rig and of Posit's R builds), the default R included. A worker without a matching R fails the job, so route such scripts with a worker tag. Packages are cached per R version.
+`#r:` takes a version prefix (`3`, `3.6` or `3.6.2`) and picks the highest matching R installed on the worker under `R_INSTALLS_DIR` (default `/opt/R/<version>/bin/Rscript`, the layout of rig and of Posit's R builds), the default R included. A worker without a matching R fails the job, so route such scripts with a worker tag. Packages are cached per R version. On an old R, the repository's latest version of a package may no longer support it: pin the versions the script needs with `# pin:`.

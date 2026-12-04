@@ -490,6 +490,27 @@ pub async fn handle_r_job<'a>(
         }
         (None, Some(lock)) => {
             match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
+                Ok(missing)
+                    if missing.is_empty()
+                        && requested_r_version(args.inner_content).is_some()
+                        && lock_r_minor(lock).is_some_and(|v| v != runtime.minor()) =>
+                {
+                    // A dependency job on a worker without the requested R resolved under its
+                    // default R, whose package versions may not install on this one.
+                    append_logs(
+                        &args.job.id,
+                        &args.job.workspace_id,
+                        format!(
+                            "\nthe script's lock was resolved under R {} and the script asks for R {}: resolving again under R {}\n",
+                            lock_r_minor(lock).unwrap_or_default(),
+                            requested_r_version(args.inner_content).unwrap_or_default(),
+                            runtime.minor()
+                        ),
+                        args.conn,
+                    )
+                    .await;
+                    None
+                }
                 Ok(missing) if missing.is_empty() => {
                     if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
                         append_logs(
