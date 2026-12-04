@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.898.1](https://github.com/windmill-labs/windmill/compare/v1.898.0...v1.898.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* look up flow nodes and versions by workspace ([#12870](https://github.com/windmill-labs/windmill/issues/12870)) ([64c470e](https://github.com/windmill-labs/windmill/commit/64c470ec942b7b6493c2d3b91dc1a4bc201ebfe9))
+
 ## [1.898.0](https://github.com/windmill-labs/windmill/compare/v1.897.0...v1.898.0) (2026-12-04)
 
 
