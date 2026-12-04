@@ -270,8 +270,8 @@
 						unifiedSize="xs"
 						iconOnly
 						startIcon={{ icon: RotateCcw }}
-						title={inherits ? 'Reset to the instance value' : 'Reset to the default'}
-						aria-label={inherits ? 'Reset to the instance value' : 'Reset to the default'}
+						title={inherits ? 'Reset to the instance value' : 'Reset to the default value'}
+						aria-label={inherits ? 'Reset to the instance value' : 'Reset to the default value'}
 						{disabled}
 						onclick={() => onchange(undefined)}
 					/>
