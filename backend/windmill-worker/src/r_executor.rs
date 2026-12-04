@@ -184,7 +184,6 @@ struct RDeps {
     pins: BTreeMap<String, String>,
 }
 
-/// The `major.minor` of the R a lock was resolved under.
 /// A lock the dependency job took from the workspace dependencies, marked by its header.
 fn is_workspace_lock(lock: &str) -> bool {
     let header = format!(
@@ -221,6 +220,7 @@ pub async fn check_workspace_lock(
     Ok(())
 }
 
+/// The `major.minor` of the R a lock was resolved under.
 fn lock_r_minor(lockfile: &str) -> Option<String> {
     let lock: serde_json::Value = serde_json::from_str(lockfile).ok()?;
     let version = lock.get("R")?.get("Version")?.as_str()?;
