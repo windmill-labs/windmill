@@ -270,8 +270,8 @@ impl RunSchema {
 /// as an `on_behalf_of` identity other than the caller's, or the caller is
 /// [`restricted_caller`]. The references the caller can read are resolved here instead, as the
 /// caller and within its scopes, and passed encrypted. A restricted caller also gets a plain
-/// `$res:` in an input the schema declares as a resource of the type it names. An argument that
-/// cannot be resolved this way is omitted.
+/// `$res:` in an input the schema declares as a resource of the type it names. An argument the
+/// caller may not resolve this way is omitted.
 pub async fn caller_run_args(
     db: &DB,
     user_db: &UserDB,
@@ -344,7 +344,14 @@ pub async fn caller_run_args(
                     args.remove(&k);
                     resolved.push((k, value));
                 }
-                Err(e) => tracing::debug!("argument {k} is omitted, it does not resolve: {e}"),
+                Err(
+                    Error::NotFound(_)
+                    | Error::NotAuthorized(_)
+                    | Error::PermissionDenied(_)
+                    | Error::RequireAdmin(_)
+                    | Error::BadRequest(_),
+                ) => (),
+                Err(e) => return Err(e),
             }
         }
         if !resolved.is_empty() {
