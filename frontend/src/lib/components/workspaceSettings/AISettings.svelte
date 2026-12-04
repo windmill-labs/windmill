@@ -333,8 +333,8 @@
 			.filter(([_, prompt]) => prompt.trim().length > 0)
 			.reduce((acc, [mode, prompt]) => ({ ...acc, [mode]: prompt }), {})
 
-		// The flags, the retention and the search API are what a workspace on instance
-		// defaults still stores of its own.
+		// The flags, the retention, the search API and the prompts are what a workspace on
+		// instance defaults still stores of its own.
 		const flags = {
 			copilot_disabled: copilotDisabled ? true : undefined,
 			workspace_models_in_flows_disabled: workspaceModelsDisabled ? true : undefined,
@@ -356,7 +356,10 @@
 					model_pricing: Object.keys(modelPricing).length > 0 ? modelPricing : undefined,
 					...flags
 				}
-			: flags
+			: {
+					custom_prompts: Object.keys(custom_prompts).length > 0 ? custom_prompts : undefined,
+					...flags
+				}
 	}
 
 	// The server refuses anything outside this range; the input holds the same bounds.
@@ -480,8 +483,8 @@
 		<div
 			class="p-3 border border-surface-hover bg-surface-secondary rounded-md text-xs text-secondary"
 		>
-			Workspace AI settings override instance defaults. Remove workspace settings to use instance
-			defaults.
+			This workspace uses its own AI providers and models instead of the instance's. Remove them to
+			use the instance's again.
 		</div>
 	{/if}
 	{#if showWorkspaceOverrideEditor}
@@ -701,13 +704,16 @@
 				assumed: getKnownModelContextWindow(model) === undefined
 			})}
 		/>
+	{/if}
 
+	<!-- A workspace's prompts apply on whichever providers serve it, instance defaults included. -->
+	{#if showWorkspaceOverrideEditor || promptScope === 'workspace'}
 		<SettingCard
 			label="Custom system prompts"
 			description="Customize AI behavior with your own system prompts."
 			tooltip={promptScope === 'instance'
-				? 'These apply when a workspace uses the instance AI settings.'
-				: 'These apply to all workspace members.'}
+				? 'These apply in every workspace, before its own prompts.'
+				: 'These apply to all workspace members, after any instance-level prompts.'}
 		>
 			<div class="flex items-center gap-2 pt-1">
 				<Button
@@ -715,7 +721,7 @@
 					variant="default"
 					unifiedSize="sm"
 					startIcon={{ icon: Settings }}
-					disabled={Object.keys(aiProviders ?? {}).length === 0}
+					disabled={promptScope === 'instance' && Object.keys(aiProviders ?? {}).length === 0}
 				>
 					Configure AI prompts
 				</Button>
