@@ -186,11 +186,8 @@
 	{#if sec.loading}
 		<!-- As many lines as the list it replaces, so the menu, anchored at the composer and
 		     growing upward, does not jump under the pointer twice for one load. -->
-		<div
-			class={twMerge('overflow-hidden', sec.maxHeight ?? 'max-h-48')}
-			aria-busy="true"
-			aria-label="Loading"
-		>
+		<div class={twMerge('overflow-hidden', sec.maxHeight ?? 'max-h-48')} role="status">
+			<span class="sr-only">Loading models</span>
 			{#each { length: placeholderRows(sec.label) }, i (i)}
 				<div class="px-3 py-1.5">
 					<div class="h-4 w-3/4 rounded bg-surface-secondary animate-pulse"></div>

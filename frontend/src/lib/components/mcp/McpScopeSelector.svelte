@@ -17,9 +17,12 @@
 		workspaceId: string
 		scope: string
 		initialScope?: string
+		/** Paths every member of a role shares: no favorites, which are each member's own, and no
+		 *  hub scripts, which are no path. */
+		pathsOnly?: boolean
 	}
 
-	let { workspaceId, scope = $bindable(), initialScope }: Props = $props()
+	let { workspaceId, scope = $bindable(), initialScope, pathsOnly = false }: Props = $props()
 
 	// Mirrors ITEMS_FETCH_MAX_LIMIT in backend/windmill-api/src/mcp/utils.rs: the
 	// server exposes at most this many scripts and this many flows (per type) as
@@ -29,7 +32,9 @@
 
 	const parsedInitial = parseInitialScope(initialScope)
 
-	let selectedMode = $state<'favorites' | 'all' | 'folder' | 'custom'>(parsedInitial.mode)
+	let selectedMode = $state<'favorites' | 'all' | 'folder' | 'custom'>(
+		pathsOnly && parsedInitial.mode === 'favorites' ? 'folder' : parsedInitial.mode
+	)
 	let selectedFolders = $state<string[]>(parsedInitial.folders)
 	let allFolders = $state<string[]>([])
 	let loadingFolders = $state(false)
@@ -474,12 +479,14 @@
 		<span class="block mb-1 text-emphasis text-xs font-semibold">Scope</span>
 		<ToggleButtonGroup bind:selected={selectedMode} allowEmpty={false}>
 			{#snippet children({ item })}
-				<ToggleButton
-					{item}
-					value="favorites"
-					label="Favorites only"
-					tooltip="Make only your favorite scripts and flows available as tools"
-				/>
+				{#if !pathsOnly}
+					<ToggleButton
+						{item}
+						value="favorites"
+						label="Favorites only"
+						tooltip="Make only your favorite scripts and flows available as tools"
+					/>
+				{/if}
 				<ToggleButton
 					{item}
 					value="all"
@@ -523,7 +530,7 @@
 		</div>
 	{/if}
 
-	<div>
+	<div class:hidden={pathsOnly}>
 		<span class="block mb-1 text-emphasis text-xs font-semibold">Hub scripts (optional)</span>
 		{#if loadingApps}
 			<div>Loading...</div>

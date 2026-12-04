@@ -60,9 +60,6 @@ ENV GOBIN=/usr/local/go/bin
 # Install gopls for Go LSP
 RUN /usr/local/go/bin/go install -v golang.org/x/tools/gopls@latest
 
-# Copy Deno for Deno LSP
-COPY --from=denoland/deno:2.2.1 --chmod=755 /usr/bin/deno /usr/bin/deno
-
 # ============================================================================
 # LSP Setup
 # ============================================================================
@@ -140,7 +137,7 @@ RUN addgroup --gid 1000 windmill && \
 # The root-run installs above write into the base image's UV_CACHE_DIR
 # (/tmp/windmill/cache/uv) after the base already made it world-writable, leaving
 # root-owned 0755 dirs that make uv fail EACCES for a non-root UID. /pyls/.cache
-# (XDG_CACHE_HOME, incl. DENO_DIR) and /tmp/monaco are written at runtime too.
+# (XDG_CACHE_HOME) and /tmp/monaco are written at runtime too.
 # Each find touches only paths missing the bits (same result as chmod -R): a
 # chmod on a file from an earlier layer copies it into this layer, so a blanket
 # chmod -R costs 15 min and 330 MB per arch here.
