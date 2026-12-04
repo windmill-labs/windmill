@@ -1417,7 +1417,6 @@
 			{#if job}
 				<JobDetailHeader
 					{job}
-					{scheduleEditor}
 					displayPersistentScriptDefinition={!!persistentScriptDefinition}
 					openPersistentScriptDrawer={() => {
 						persistentScriptDrawer?.open?.(persistentScriptDefinition)

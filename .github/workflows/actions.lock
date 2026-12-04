@@ -196,9 +196,12 @@ workflows:
         - 'docker/build-push-action@v7.4.0'
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
+        - 'docker/scout-action@v1.28.0'
         - 'docker/setup-buildx-action@v3.12.0'
+        - 'github/codeql-action@v4.39.3'
         - 'oven-sh/setup-bun@v2.2.0'
         - 'sigstore/cosign-installer@v4.1.2'
+        - 'softprops/action-gh-release@v2.6.2'
     '.github/workflows/publish_windows_worker.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'

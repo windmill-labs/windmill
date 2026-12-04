@@ -28,6 +28,7 @@
 	let operation: string = $state(page.url.searchParams.get('operation') ?? 'all')
 	let resource: string | undefined = $state(page.url.searchParams.get('resource') ?? undefined)
 	let jobId: string | undefined = $state(page.url.searchParams.get('job_id') ?? undefined)
+	let tokenPrefix: string | undefined = $state(page.url.searchParams.get('token') ?? undefined)
 	let scope: undefined | 'all_workspaces' | 'instance' = $state(
 		(page.url.searchParams.get('scope') ?? undefined) as undefined | 'all_workspaces' | 'instance'
 	)
@@ -43,6 +44,7 @@
 		operation,
 		resource,
 		jobId: isUuid(jobId) ? jobId.trim() : undefined,
+		tokenPrefix: tokenPrefix?.trim() || undefined,
 		actionKind,
 		before,
 		after,
@@ -169,6 +171,7 @@
 						bind:operation
 						bind:resource
 						bind:jobId
+						bind:tokenPrefix
 						bind:perPage
 						bind:scope
 						loading={auditLogsLoader.loading}
@@ -187,6 +190,7 @@
 								bind:operation
 								bind:resource
 								bind:jobId
+								bind:tokenPrefix
 								bind:scope
 								loading={auditLogsLoader.loading}
 								onRefresh={() => auditLogsLoader.reload()}
@@ -241,6 +245,7 @@
 									bind:operation
 									bind:usernameFilter={username}
 									bind:resourceFilter={resource}
+									bind:tokenFilter={tokenPrefix}
 									hasMore={auditLogsLoader.hasMore}
 									loadingExtra={auditLogsLoader.loadingExtra}
 									onLoadMore={() => auditLogsLoader.loadMore()}
@@ -273,6 +278,7 @@
 									onClose={() => {
 										selectedId = undefined
 									}}
+									onFilterToken={(prefix) => (tokenPrefix = prefix)}
 								/>
 							{/if}
 						</div>
@@ -294,6 +300,7 @@
 					bind:operation
 					bind:usernameFilter={username}
 					bind:resourceFilter={resource}
+					bind:tokenFilter={tokenPrefix}
 					{batchProgress}
 					batchSize={auditLogsLoader.currentBatchSize}
 					onBatchSizeChange={(size) => auditLogsLoader.restreamWithBatchSize(size)}
@@ -312,7 +319,14 @@
 <Drawer bind:this={auditLogDrawer}>
 	<DrawerContent title="Log details" on:close={auditLogDrawer.closeDrawer}>
 		{#if logs}
-			<AuditLogDetails {logs} {selectedId} />
+			<AuditLogDetails
+				{logs}
+				{selectedId}
+				onFilterToken={(prefix) => {
+					tokenPrefix = prefix
+					auditLogDrawer?.closeDrawer()
+				}}
+			/>
 		{/if}
 	</DrawerContent>
 </Drawer>
