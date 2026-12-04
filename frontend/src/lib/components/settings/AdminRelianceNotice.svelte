@@ -122,7 +122,7 @@
 						{/if}
 						{#if r.assets.length > 0}
 							<div class="flex flex-col gap-0.5">
-								<span>What the token's scripts and flows use, outside your own access:</span>
+								<span>What the {noun}'s scripts and flows use, outside your own access:</span>
 								<ul class="list-disc pl-4">
 									{#each r.assets as a (`${a.runnable_kind}:${a.runnable_path}:${a.kind}:${a.path}`)}
 										<li>
