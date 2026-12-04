@@ -227,6 +227,8 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	// Parked folder drafts do not count: they are kept by workspace and a reload leaves them.
 	let loadSeq = 0
 	let loadedWorkspace: string | undefined = undefined
+	// The workspace the workspace draft was loaded for, which outlives a park.
+	let workspaceDraftOf: string | undefined = undefined
 	$effect(() => {
 		const target = ws
 		const shown = active
@@ -268,15 +270,18 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			}
 			await loadFolders(target, resolved)
 			if (seq !== loadSeq) return
-			// Read before the assignments below move the baseline they compare against, and
-			// before a failed load turns the workspace half read-only, which clears its change.
+			workspaceLoadFailed = loadFailed
+			// Read before the assignments below move the baseline they compare against.
 			// Each half is then seeded only while it still holds what it was loaded with:
 			// the effect that starts this checks `dirty` before the request, not after it,
 			// so an admin who opens the block and types straight away would otherwise have
-			// the settings response land on top of the text they are in the middle of.
-			const keepWorkspaceDraft = workspaceChanged
+			// the settings response land on top of the text they are in the middle of. The
+			// workspace half compares the text itself, not `workspaceChanged`: a failed load
+			// makes it read-only, and the draft must outlast that until a load of the same
+			// workspace succeeds, but never be carried into another one.
+			const keepWorkspaceDraft = workspaceDraftOf === target && workspaceDraft !== workspaceSaved
+			workspaceDraftOf = target
 			const keepUserDraft = userChanged
-			workspaceLoadFailed = loadFailed
 			workspaceSaved = workspace
 			if (!keepWorkspaceDraft) workspaceDraft = workspace
 			userSaved = user
