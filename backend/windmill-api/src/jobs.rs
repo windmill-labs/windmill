@@ -1858,6 +1858,8 @@ async fn require_job_access(
     view_token: Option<&str>,
     read_confined: bool,
 ) -> error::Result<()> {
+    // `readable_jobs` grants the same read for many jobs at once: keep the two in step.
+
     // Tag scope (`if_jobs:filter_tags:`) is an orthogonal hard restriction on a
     // scoped token: it must never read a job outside its allowed tags, regardless of
     // how authorization is otherwise satisfied (created_by / view token / RLS). Most
@@ -2192,6 +2194,104 @@ async fn require_job_within_cancel_scope(
         return Err(Error::NotFound(format!("Job {job_id} not found")));
     }
     Ok(())
+}
+
+/// A job `readable_jobs` decides on: its id, `created_by` and `permissioned_as_email`.
+struct ReadCandidate<'a> {
+    id: Uuid,
+    created_by: &'a str,
+    permissioned_as_email: &'a str,
+}
+
+/// `require_job_read_access` without a view token, for many jobs in a fixed number of queries:
+/// the ids of `jobs` the caller may read. Its grants are `require_job_access`'s, in the same
+/// order, so a change to one goes to the other. A token's tag scope is left to the caller's
+/// query, which must select only jobs of those tags.
+async fn readable_jobs(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    jobs: &[ReadCandidate<'_>],
+) -> error::Result<HashSet<Uuid>> {
+    // Path-confined tokens are rare here and their check is per job.
+    if windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref()).is_some() {
+        let mut readable = HashSet::new();
+        for job in jobs {
+            if require_job_read_access(db, user_db, authed, w_id, &job.id, job.created_by, None)
+                .await
+                .is_ok()
+            {
+                readable.insert(job.id);
+            }
+        }
+        return Ok(readable);
+    }
+
+    let mut readable: HashSet<Uuid> = jobs
+        .iter()
+        .filter(|j| j.created_by == authed.username)
+        .map(|j| j.id)
+        .collect();
+    if windmill_api_auth::scopes::has_app_embed_sentinel(authed.scopes.as_deref())
+        || windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
+    {
+        return Ok(readable);
+    }
+    readable.extend(
+        jobs.iter()
+            .filter(|j| {
+                authed.username_override.as_deref() == Some(j.created_by)
+                    && j.permissioned_as_email == authed.email
+            })
+            .map(|j| j.id),
+    );
+
+    let rest: Vec<Uuid> = jobs
+        .iter()
+        .map(|j| j.id)
+        .filter(|id| !readable.contains(id))
+        .collect();
+    if rest.is_empty() {
+        return Ok(readable);
+    }
+    // Each job with its `parent_job` ancestors, as `job_ancestor_chain_ids` walks them.
+    let chains: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "WITH RECURSIVE chain(job, id, parent_job) AS (
+             SELECT id, id, parent_job FROM v2_job WHERE id = ANY($1) AND workspace_id = $2
+             UNION ALL
+             SELECT c.job, j.id, j.parent_job FROM v2_job j
+                 JOIN chain c ON j.id = c.parent_job AND j.workspace_id = $2
+         )
+         SELECT job, id FROM chain",
+    )
+    .bind(&rest)
+    .bind(w_id)
+    .fetch_all(db)
+    .await?;
+    let chain_ids: Vec<Uuid> = chains
+        .iter()
+        .map(|(_, id)| *id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut tx = user_db.clone().begin(authed).await?;
+    let visible: HashSet<Uuid> =
+        sqlx::query_scalar("SELECT id FROM v2_job WHERE id = ANY($1) AND workspace_id = $2")
+            .bind(&chain_ids)
+            .bind(w_id)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    tx.commit().await?;
+    readable.extend(
+        chains
+            .into_iter()
+            .filter(|(_, id)| visible.contains(id))
+            .map(|(job, _)| job),
+    );
+    Ok(readable)
 }
 
 /// Self + every `parent_job` ancestor (intermediate sub-flows up to the top-level
@@ -6231,25 +6331,30 @@ async fn list_waiting_approvals(
 
     // The same read check as the approval page and its resume, so Home lists exactly the
     // approvals they would let the caller answer.
-    let mut listed: Vec<WaitingApproval> = Vec::new();
-    for (r, names_groups) in candidates {
-        let reads = names_groups
-            || require_job_read_access(&db, &user_db, &authed, &w_id, &r.id, &r.created_by, None)
-                .await
-                .is_ok();
-        if reads {
-            listed.push(WaitingApproval {
-                job_id: r.id,
-                flow_path: r.flow_path,
-                flow_summary: r.flow_summary,
-                step_summary: r.step_summary,
-                started_by: r.created_by,
-                created_at: r.created_at,
-                approvals: r.approvals,
-                required_approvals: r.required_approvals,
-            });
-        }
-    }
+    let to_check: Vec<ReadCandidate> = candidates
+        .iter()
+        .filter(|(_, names_groups)| !names_groups)
+        .map(|(r, _)| ReadCandidate {
+            id: r.id,
+            created_by: &r.created_by,
+            permissioned_as_email: &r.email,
+        })
+        .collect();
+    let readable = readable_jobs(&db, &user_db, &authed, &w_id, &to_check).await?;
+    let listed: Vec<WaitingApproval> = candidates
+        .into_iter()
+        .filter(|(r, names_groups)| *names_groups || readable.contains(&r.id))
+        .map(|(r, _)| WaitingApproval {
+            job_id: r.id,
+            flow_path: r.flow_path,
+            flow_summary: r.flow_summary,
+            step_summary: r.step_summary,
+            started_by: r.created_by,
+            created_at: r.created_at,
+            approvals: r.approvals,
+            required_approvals: r.required_approvals,
+        })
+        .collect();
     let total = listed.len();
     let approvals = listed
         .into_iter()
