@@ -103,7 +103,12 @@
 						{/if}
 					</span>
 					{#if collapsible}
-						<button class="cursor-pointer" onclick={toggleCollapse}>
+						<button
+							class="cursor-pointer"
+							aria-label={isCollapsed ? 'Show details' : 'Hide details'}
+							aria-expanded={!isCollapsed}
+							onclick={toggleCollapse}
+						>
 							{#if isCollapsed}
 								<ChevronDown size={16} />
 							{:else}

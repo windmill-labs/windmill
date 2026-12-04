@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE mcp_oauth_refresh_token\n         SET used_at = now()\n         WHERE refresh_token = $1\n           AND client_id = $2\n           AND used_at IS NULL\n           AND NOT revoked\n           AND expires_at > now()\n         RETURNING id, refresh_token, access_token_hash, client_id, user_email, workspace_id,\n                   scopes, token_family, created_at, expires_at, used_at, revoked, super_admin",
+  "query": "UPDATE mcp_oauth_refresh_token\n         SET used_at = now()\n         WHERE refresh_token = $1\n           AND client_id = $2\n           AND used_at IS NULL\n           AND NOT revoked\n           AND expires_at > now()\n         RETURNING id, refresh_token, access_token_hash, client_id, user_email, workspace_id,\n                   scopes, token_family, created_at, expires_at, used_at, revoked, super_admin, admin",
   "describe": {
     "columns": [
       {
@@ -67,6 +67,11 @@
         "ordinal": 12,
         "name": "super_admin",
         "type_info": "Bool"
+      },
+      {
+        "ordinal": 13,
+        "name": "admin",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
@@ -88,8 +93,9 @@
       false,
       true,
       false,
+      false,
       false
     ]
   },
-  "hash": "5505878870e3991ef0d3cf0249e9776432991d9c4420e61f321cb1d28b17d490"
+  "hash": "9f0d42255b21c652df0b62ded5c8d63eff71320c034c340dd771fbc34c3f73fb"
 }
