@@ -172,7 +172,8 @@
 
 	function setInstructions(text: string) {
 		if (setting?.access !== 'runnables' || text === (setting.instructions ?? '')) return
-		onchange({ ...setting, instructions: text.trim() ? text : undefined })
+		// Not trimmed here, or typing a leading space would clear the field; the server trims.
+		onchange({ ...setting, instructions: text || undefined })
 	}
 
 	function parsePaths(text: string): string[] {
@@ -352,7 +353,10 @@
 				<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
 			{/if}
 			{#if (frozen || disabled) && setting.instructions}
-				<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
+				<div class="flex flex-col gap-1">
+					<span class="text-xs font-semibold">Instructions for the AI client</span>
+					<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
+				</div>
 			{/if}
 		{/if}
 	</div>
