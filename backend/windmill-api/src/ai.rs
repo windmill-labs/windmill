@@ -2081,6 +2081,30 @@ async fn workspace_models_in_flows_disabled(db: &DB, w_id: &str) -> Result<bool>
         .is_some_and(|c| c.workspace_models_in_flows_disabled))
 }
 
+/// A call made with a job's token names that job, so the audit logs' job filter lists the AI
+/// requests of a run's steps.
+async fn audit_ai_request(db: &DB, authed: &ApiAuthed, w_id: &str, ai_path: &str) -> Result<()> {
+    let ai_config_path = format!("{ai_path:?}");
+    let job_id = authed.job_id.map(|id| id.to_string());
+    let mut params = HashMap::from([("ai_config_path", ai_config_path.as_str())]);
+    if let Some(job_id) = &job_id {
+        params.insert("job_id", job_id);
+    }
+    let mut tx = db.begin().await?;
+    audit_log(
+        &mut *tx,
+        authed,
+        "ai.request",
+        ActionKind::Execute,
+        w_id,
+        Some(&authed.email),
+        Some(params),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn proxy(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -2263,18 +2287,7 @@ async fn proxy(
 
     // Handle GoogleAI (Gemini) using the native Gemini API
     if matches!(proxy_mode, ProxyExecutionMode::NativeGoogleAi) {
-        let mut tx = db.begin().await?;
-        audit_log(
-            &mut *tx,
-            &authed,
-            "ai.request",
-            ActionKind::Execute,
-            &w_id,
-            Some(&authed.email),
-            Some([("ai_config_path", &format!("{:?}", ai_path)[..])].into()),
-        )
-        .await?;
-        tx.commit().await?;
+        audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
 
         let proxy_args = ProxyBuildArgs {
             method: &method,
@@ -2301,18 +2314,7 @@ async fn proxy(
     // Handle Bedrock-specific logic when the feature is enabled
     #[cfg(feature = "bedrock")]
     if matches!(proxy_mode, ProxyExecutionMode::NativeAwsBedrock) {
-        let mut tx = db.begin().await?;
-        audit_log(
-            &mut *tx,
-            &authed,
-            "ai.request",
-            ActionKind::Execute,
-            &w_id,
-            Some(&authed.email),
-            Some([("ai_config_path", &format!("{:?}", ai_path)[..])].into()),
-        )
-        .await?;
-        tx.commit().await?;
+        audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
 
         let response = handle_bedrock_proxy(&ProxyBuildArgs {
             method: &method,
@@ -2373,19 +2375,7 @@ async fn proxy(
         send_with_retries(request).await
     };
 
-    let mut tx = db.begin().await?;
-
-    audit_log(
-        &mut *tx,
-        &authed,
-        "ai.request",
-        ActionKind::Execute,
-        &w_id,
-        Some(&authed.email),
-        Some([("ai_config_path", &format!("{:?}", ai_path)[..])].into()),
-    )
-    .await?;
-    tx.commit().await?;
+    audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
 
     let response = response?;
     let status_code = response.status();
