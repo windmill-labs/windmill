@@ -501,7 +501,7 @@ jobs:
           done
 
       - name: Docker Scout report
-        uses: docker/scout-action@v1.28.0
+        uses: docker/scout-action@v1.30.0
         with:
           command: cves
           only-severities: critical,high
