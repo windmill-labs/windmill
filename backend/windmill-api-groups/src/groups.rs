@@ -246,6 +246,7 @@ async fn create_group(
             ng.name
         )));
     }
+    crate::refuse_name_with_leftovers(&authed, &_db, &w_id, &format!("g/{}", ng.name)).await?;
     let mut tx = user_db.begin(&authed).await?;
 
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
