@@ -653,9 +653,8 @@ export function parseRunRoute(
 	}
 }
 
-// A file in the workspace's object storage. A scheme for the same reason as artifacts: the tab
-// mounts a viewer, there is no page to frame. `_default_` stands for the primary storage, as
-// the storage endpoints name it.
+// A file in the workspace's object storage, under a scheme as images are. `_default_` stands
+// for the primary storage, as the storage endpoints name it.
 export function parseS3FileRoute(url: string): S3FileRef | null {
 	const m = url.match(/^s3file:([^/?#]+)\/([^?#]+)$/)
 	if (!m) return null

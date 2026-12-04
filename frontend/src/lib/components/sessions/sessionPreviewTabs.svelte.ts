@@ -856,10 +856,10 @@ export function describePreview(
 		const artifact = parseArtifactRoute(where)
 		const image = parseImageRoute(where)
 		const pageItem = parsePageItemRoute(where)
-		const s3File = parseS3FileRoute(where)
 		const page = matchPreviewPage(where)
 		const pipelineFolder = parsePipelineRoute(where)
 		const route = parsePreviewItemRoute(where)
+		const s3File = parseS3FileRoute(where)
 		const label = artifact
 			? // A pinned tab is not showing what the assistant last wrote, and nothing else in this
 				// summary would tell it so.
@@ -872,16 +872,16 @@ export function describePreview(
 						: image.source.kind === 'result'
 							? `image result of job ${image.source.jobId}${image.source.nodeId ? ` (step ${image.source.nodeId})` : ''}`
 							: `image "${image.label || 'Image'}"`
-				: s3File
-					? `object storage file "${s3File.s3}"${s3File.storage ? ` in storage "${s3File.storage}"` : ''}`
-					: pageItem
-						? `${pageItemKindLabel(pageItem).toLowerCase()} "${pageItem.path}"`
-						: page
-							? `page "${page.label}"${previewLocationDetail(where)}`
-							: pipelineFolder
-								? `pipeline "${pipelineFolder}"`
-								: route
-									? `${route.raw_app ? 'raw_app' : route.kind} "${route.itemPath}"`
+				: pageItem
+					? `${pageItemKindLabel(pageItem).toLowerCase()} "${pageItem.path}"`
+					: page
+						? `page "${page.label}"${previewLocationDetail(where)}`
+						: pipelineFolder
+							? `pipeline "${pipelineFolder}"`
+							: route
+								? `${route.raw_app ? 'raw_app' : route.kind} "${route.itemPath}"`
+								: s3File
+									? `object storage file "${s3File.s3}"${s3File.storage ? ` in storage "${s3File.storage}"` : ''}`
 									: // Trigger list pages land here (they're outside PREVIEW_PAGES), and
 										// their `#<path>` is the trigger the drawer has open.
 										`${barePath(where)}${previewLocationDetail(where)}`

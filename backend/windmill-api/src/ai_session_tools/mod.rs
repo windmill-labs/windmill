@@ -702,6 +702,19 @@ pub(super) fn enc(value: &str) -> String {
     urlencoding::encode(value).into_owned()
 }
 
+/// `path?k=v&...` over the parameters that are set.
+pub(super) fn with_query(path: String, params: &[(&str, Option<&str>)]) -> String {
+    let query: Vec<String> = params
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| format!("{k}={}", enc(v))))
+        .collect();
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", query.join("&"))
+    }
+}
+
 pub(super) fn bool_arg(args: &Value, name: &str) -> bool {
     args.get(name).and_then(Value::as_bool).unwrap_or(false)
 }

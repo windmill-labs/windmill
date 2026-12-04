@@ -4,11 +4,12 @@
 
 use serde_json::{json, Map, Value};
 
-use super::data::with_query;
-use super::images::{Attachment, Unattached, MODEL_FIT};
-use super::runs::read_s3_image;
-use super::workspace::path_enc;
-use super::{array, opt_str_arg, pretty, str_arg, Ctx, ToolResult};
+use super::images::{
+    image_from_bytes, read_slot, too_large, unreadable, Attachment, Fit, Unattached,
+    MAX_SOURCE_BYTES, MODEL_FIT,
+};
+use super::workspace::{api_message, path_enc};
+use super::{array, js_head, opt_str_arg, pretty, str_arg, with_query, Ctx, ToolResult};
 
 pub(super) const TOOLS: &[&str] = &[
     "list_s3_files",
@@ -18,36 +19,34 @@ pub(super) const TOOLS: &[&str] = &[
 ];
 
 pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
-    let result = match name {
+    if !ROUTES_MOUNTED {
+        return Err(NO_OBJECT_STORAGE.to_string());
+    }
+    match name {
         "list_s3_files" => list_s3_files(ctx, args).await,
         "read_s3_file" => read_s3_file(ctx, args).await,
         "delete_s3_file" => delete_s3_file(ctx, args).await,
         "move_s3_file" => move_s3_file(ctx, args).await,
         _ => unreachable!("{name} is not a storage tool"),
-    };
-    // The object storage routes are mounted only on an Enterprise Edition server.
-    result.map_err(|e| {
-        if e == "404: Not Found" {
-            "Object storage browsing needs a Windmill Enterprise Edition instance.".to_string()
-        } else {
-            e
-        }
-    })
+    }
 }
 
+/// The object storage routes (`job_helpers`) are mounted only with these features.
+const ROUTES_MOUNTED: bool = cfg!(all(feature = "private", feature = "parquet"));
+const NO_OBJECT_STORAGE: &str = "object storage needs Windmill Enterprise Edition";
 const DEFAULT_MAX_KEYS: u64 = 100;
 const MAX_KEYS: u64 = 500;
 /// Bytes of a text file the preview endpoint is asked for.
 const PREVIEW_BYTES: u64 = 32 * 1024;
-/// A `read_s3_file` result as the model reads it, under the MCP runner's cap
-/// (`MAX_TOOL_RESULT_BYTES`), which cuts a longer one mid-JSON.
+/// A listing or a read as the model reads it, under the MCP runner's cap
+/// (`MAX_TOOL_RESULT_BYTES`), which cuts a longer result mid-JSON.
 const RESULT_BUDGET: usize = 48 * 1024;
 /// Kept free for the note a preview adds once it is cut.
 const NOTE_ROOM: usize = 2048;
 const TABLE_PREVIEW_ROWS: usize = 50;
 const MAX_CELL_CHARS: usize = 1000;
-/// What the S3 file browser shows as an image.
-const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+/// The object storage files the frontend draws as an image (its `isS3ImageKey`).
+const IMAGE_EXTENSIONS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
 
 /// `None` for the primary storage, however it was named.
 fn storage_arg(args: &Value) -> Option<&str> {
@@ -168,144 +167,197 @@ fn listing(
 async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     let key = str_arg(args, "s3")?;
     let storage = storage_arg(args);
+    let file = [("file_key", Some(key)), ("storage", storage)];
     let meta = ctx
-        .get(&with_query(
-            ctx.ws("job_helpers/load_file_metadata"),
-            &[("file_key", Some(key)), ("storage", storage)],
-        ))
+        .get(&with_query(ctx.ws("job_helpers/load_file_metadata"), &file))
         .await?;
     let size = meta["size_in_bytes"].as_u64().unwrap_or(0);
     let mut out = s3_object(&key.into(), storage);
     out.insert("size".into(), meta["size_in_bytes"].clone());
     out.insert("last_modified".into(), meta["last_modified"].clone());
-    let download = with_query(
-        ctx.ws("job_helpers/download_s3_file"),
-        &[("file_key", Some(key)), ("storage", storage)],
-    );
+    let download = with_query(ctx.ws("job_helpers/download_s3_file"), &file);
     if let Some(link) = ctx.link(&format!("/api{download}")) {
         out.insert("link".into(), link.into());
     }
-
-    // A table file reads as the result card and the S3 file browser show it: rows parsed by
-    // the server, with typed columns.
     if let Some(endpoint) = table_endpoint(key) {
-        let preview = ctx
-            .get(&with_query(
-                ctx.ws(&format!("job_helpers/{endpoint}/{}", path_enc(key))),
-                &[
-                    ("limit", Some(&TABLE_PREVIEW_ROWS.to_string())),
-                    ("storage", storage),
-                ],
-            ))
-            .await;
-        match preview {
-            Ok(preview) => {
-                if let Some(separator) = preview.get("csv_separator").filter(|s| s.is_string()) {
-                    out.insert("csv_separator".into(), separator.clone());
-                }
-                fit_table(
-                    &mut out,
-                    array(preview.get("columns")),
-                    array(preview.get("column_types")),
-                    array(preview.get("rows")),
-                );
-                return Ok(pretty(&Value::Object(out)));
-            }
-            // A CSV the table reader refuses, with ragged rows or a stray quote, still has
-            // text to show.
-            Err(e) if endpoint == "load_csv_preview" => {
-                out.insert("table".into(), format!("not read as a table: {e}").into());
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    if is_image_key(key) {
-        // As `get_run` hands a run's images: one past the model's limits goes as a JPEG copy.
-        let note = if !ctx.reads_images() {
-            "not attached: the model cannot read images".to_string()
-        } else {
-            match read_s3_image(ctx, key, storage, MODEL_FIT).await {
-                Ok(Attachment { image, copy }) => {
-                    ctx.images.lock().unwrap().push(image);
-                    copy.map_or("attached".to_string(), |copy| format!("attached as {copy}"))
-                }
-                Err(Unattached { why, .. }) => format!("not attached: {why}"),
-            }
-        };
+        read_table(ctx, &mut out, key, storage, size, endpoint).await?;
+    } else if has_image_extension(key) {
+        let note = attach_image(ctx, key, storage).await;
         out.insert("image".into(), note.into());
     } else {
-        let mut length = size.min(PREVIEW_BYTES);
-        let mut preview = text_preview(ctx, key, storage, size, length).await?;
-        // The endpoint decodes text strictly, so a cut inside a multi-byte character fails
-        // the whole preview; a UTF-8 character ends within the 3 bytes before it.
-        while preview["msg"]
-            .as_str()
-            .is_some_and(|m| m.ends_with("File encoding is not supported"))
-            && length < size
-            && length + 3 > size.min(PREVIEW_BYTES)
-        {
-            length -= 1;
-            preview = text_preview(ctx, key, storage, size, length).await?;
-        }
-        match preview["content"].as_str() {
-            Some(content) => {
-                out.insert("content_type".into(), preview["content_type"].clone());
-                fit_text(&mut out, content, length < size);
-            }
-            None => {
-                // The endpoint's "Preview is not available" reads to a model as if the user
-                // could not see the file either, even while it is open in the side panel.
-                let reason = match preview["msg"].as_str() {
-                    Some(m) if m.starts_with("Preview is not available") => {
-                        "it does not read files with this extension"
-                    }
-                    Some(m) => m,
-                    None => "the server returned no content",
-                };
-                out.insert(
-                    "content".into(),
-                    format!("Not read by this tool: {reason}.").into(),
-                );
-            }
-        }
+        read_text(ctx, &mut out, key, storage, size).await?;
     }
     Ok(pretty(&Value::Object(out)))
 }
 
+/// A table file as the result card and the S3 file browser show it: rows parsed by the
+/// server, with typed columns.
+async fn read_table(
+    ctx: &Ctx<'_>,
+    out: &mut Map<String, Value>,
+    key: &str,
+    storage: Option<&str>,
+    size: u64,
+    endpoint: &str,
+) -> Result<(), String> {
+    let preview = ctx
+        .get(&with_query(
+            ctx.ws(&format!("job_helpers/{endpoint}/{}", path_enc(key))),
+            &[
+                ("limit", Some(&TABLE_PREVIEW_ROWS.to_string())),
+                ("storage", storage),
+            ],
+        ))
+        .await;
+    match preview {
+        Ok(preview) => {
+            if let Some(separator) = preview.get("csv_separator").filter(|s| s.is_string()) {
+                out.insert("csv_separator".into(), separator.clone());
+            }
+            fit_table(
+                out,
+                array(preview.get("columns")),
+                array(preview.get("column_types")),
+                array(preview.get("rows")),
+            );
+            Ok(())
+        }
+        // A CSV the table reader refuses, with ragged rows or a stray quote, still has text
+        // to show.
+        Err(e) if endpoint == "load_csv_preview" => {
+            out.insert("table".into(), format!("not read as a table: {e}").into());
+            read_text(ctx, out, key, storage, size).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Attaches the image for the model as `get_run` attaches a run's, one past the model's
+/// limits as a JPEG copy, and returns the result's note on it.
+async fn attach_image(ctx: &Ctx<'_>, key: &str, storage: Option<&str>) -> String {
+    if !ctx.reads_images() {
+        return "not attached: the model cannot read images".to_string();
+    }
+    match read_s3_image(ctx, key, storage, MODEL_FIT).await {
+        Ok(Attachment { image, copy }) => {
+            ctx.images.lock().unwrap().push(image);
+            copy.map_or("attached".to_string(), |copy| format!("attached as {copy}"))
+        }
+        Err(Unattached { why, .. }) => format!("not attached: {why}"),
+    }
+}
+
+/// A file of the workspace's object storage, read as the caller through the route the run
+/// page previews it with, so the same storage permission rules apply.
+pub(super) async fn read_s3_image(
+    ctx: &Ctx<'_>,
+    key: &str,
+    storage: Option<&str>,
+    fit: Fit,
+) -> Result<Attachment, Unattached> {
+    if !ROUTES_MOUNTED {
+        return Err(unreadable(NO_OBJECT_STORAGE.to_string()));
+    }
+    let route = with_query(
+        ctx.ws("job_helpers/load_image_preview"),
+        &[("file_key", Some(key)), ("storage", storage)],
+    );
+    let slot = read_slot().await?;
+    match ctx.get_bytes(&route, MAX_SOURCE_BYTES).await {
+        Ok(Some(bytes)) => image_from_bytes(bytes.into(), Some(slot), fit).await,
+        Ok(None) => Err(too_large()),
+        Err(error) => Err(unreadable(format!(
+            "object storage answered: {}",
+            js_head(api_message(&error), 300)
+        ))),
+    }
+}
+
+/// The start of a text file, or why the tool shows none.
+async fn read_text(
+    ctx: &Ctx<'_>,
+    out: &mut Map<String, Value>,
+    key: &str,
+    storage: Option<&str>,
+    size: u64,
+) -> Result<(), String> {
+    let (preview, length) = text_preview(ctx, key, storage, size).await?;
+    match preview["content"].as_str() {
+        Some(content) => {
+            out.insert("content_type".into(), preview["content_type"].clone());
+            fit_text(out, content, length < size);
+        }
+        None => {
+            // The endpoint's "Preview is not available" reads to a model as if the user could
+            // not see the file either, even while it is open in the side panel.
+            let reason = match preview["msg"].as_str() {
+                Some(m) if m.starts_with("Preview is not available") => {
+                    "it does not read files with this extension"
+                }
+                Some(m) => m,
+                None => "the server returned no content",
+            };
+            out.insert(
+                "content".into(),
+                format!("Not read by this tool: {reason}.").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The preview endpoint's answer for the start of a file, and the bytes it covers. The
+/// endpoint decodes text strictly, so a cut inside a multi-byte character fails the whole
+/// preview; a UTF-8 character ends within the 3 bytes before the cut.
 async fn text_preview(
     ctx: &Ctx<'_>,
     key: &str,
     storage: Option<&str>,
     size: u64,
-    length: u64,
-) -> Result<Value, String> {
-    ctx.get(&with_query(
-        ctx.ws("job_helpers/load_file_preview"),
-        &[
-            ("file_key", Some(key)),
-            ("storage", storage),
-            ("file_size_in_bytes", Some(&size.to_string())),
-            ("read_bytes_from", Some("0")),
-            ("read_bytes_length", Some(&length.to_string())),
-        ],
-    ))
-    .await
+) -> Result<(Value, u64), String> {
+    let first = size.min(PREVIEW_BYTES);
+    let mut length = first;
+    loop {
+        let preview = ctx
+            .get(&with_query(
+                ctx.ws("job_helpers/load_file_preview"),
+                &[
+                    ("file_key", Some(key)),
+                    ("storage", storage),
+                    ("file_size_in_bytes", Some(&size.to_string())),
+                    ("read_bytes_from", Some("0")),
+                    ("read_bytes_length", Some(&length.to_string())),
+                ],
+            ))
+            .await?;
+        let retry = preview["msg"]
+            .as_str()
+            .is_some_and(|m| m.ends_with("File encoding is not supported"))
+            && length < size
+            && first - length < 3;
+        if !retry {
+            return Ok((preview, length));
+        }
+        length -= 1;
+    }
 }
 
-/// The endpoint that reads a table file, by its extension. Both run DataFusion, which
-/// filters, sorts and pages on the server; the CSV one sniffs the delimiter and reads
-/// newline-delimited JSON by extension.
+/// The endpoint that reads a table file, by its extension, as the frontend's
+/// `serverTableFormat` picks it: the parquet reader requires the lower-case extension, the CSV
+/// one takes any case, sniffs the delimiter and reads newline-delimited JSON by extension.
 fn table_endpoint(key: &str) -> Option<&'static str> {
-    match key.rsplit_once('.')?.1.to_lowercase().as_str() {
+    match key.rsplit_once('.')?.1 {
         "parquet" => Some("load_parquet_preview"),
-        "csv" | "tsv" | "jsonl" | "ndjson" => Some("load_csv_preview"),
+        ext if ["csv", "tsv", "jsonl", "ndjson"].contains(&ext.to_lowercase().as_str()) => {
+            Some("load_csv_preview")
+        }
         _ => None,
     }
 }
 
-fn is_image_key(key: &str) -> bool {
-    key.rsplit_once('.')
-        .is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+pub(super) fn has_image_extension(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// Bytes of `value` once pretty-printed `depth` levels deep in the result.
@@ -397,7 +449,7 @@ fn fit_rows(
     for row in returned {
         let mut row = row.clone();
         cut_cells |= cut_strings(&mut row);
-        // An array element sits two levels deep, behind its indent and separator.
+        // A row sits two levels deep: 4 bytes of indent, then `,\n`.
         let cost = pretty_len(&row, 2) + 6;
         if cost <= room {
             room -= cost;
@@ -408,6 +460,8 @@ fn fit_rows(
             if let Value::Object(cells) = row {
                 let mut kept = Map::new();
                 for (column, cell) in cells {
+                    // A field sits three levels deep: 6 bytes of indent, `": "` and `,\n`,
+                    // with 2 more toward the row's own braces.
                     let cost = pretty_len(&json!(column), 0) + pretty_len(&cell, 3) + 12;
                     if cost > room {
                         break;
@@ -521,6 +575,12 @@ mod tests {
                 "next_page_token": "sealed"
             })
         );
+    }
+
+    /// The listing endpoint refuses a prefix without the trailing `/`, and no key starts
+    /// with one.
+    #[test]
+    fn folder_prefix_is_relative_and_slash_terminated() {
         assert_eq!(folder_prefix(Some("/charts")), "charts/");
         assert_eq!(folder_prefix(Some("/")), "");
     }

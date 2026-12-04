@@ -228,6 +228,7 @@ function tabUsageKey(slot: PreviewSlot): string {
 	if (slot.kind === 'viewer') return `view_${slot.viewerKind}`
 	if (slot.kind === 'artifact') return 'artifact'
 	if (slot.kind === 'image') return 'image'
+	if (slot.kind === 's3file') return 's3file'
 	return slot.kind === 'runform' ? 'run_form' : 'page'
 }
 

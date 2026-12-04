@@ -144,7 +144,7 @@
 	let failed: Promise<unknown> | undefined = $state(undefined)
 	/** Fits the whole file's rows, kept while a search narrows them, so the table keeps its height. */
 	let height = $derived(
-		failed !== undefined && failed === table
+		fill || (failed !== undefined && failed === table)
 			? undefined
 			: view.totalRows === undefined
 				? 240
@@ -223,7 +223,7 @@
 
 <div
 	class="overflow-hidden {fill ? 'h-full' : ''}"
-	style={fill || height === undefined ? undefined : `height: ${height}px`}
+	style={height === undefined ? undefined : `height: ${height}px`}
 	bind:clientWidth={width}
 	data-interactive
 >
