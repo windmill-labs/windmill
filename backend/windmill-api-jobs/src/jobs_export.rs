@@ -94,7 +94,6 @@ pub struct ExportableQueuedJob {
     pub permissioned_as: String,
     pub permissioned_as_email: String,
     pub kind: JobKind,
-    #[serde(skip_deserializing)]
     pub runnable_id: Option<i64>,
     pub runnable_path: Option<String>,
     pub parent_job: Option<Uuid>,
