@@ -227,7 +227,7 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	// Parked folder drafts do not count: they are kept by workspace and a reload leaves them.
 	let loadSeq = 0
 	let loadedWorkspace: string | undefined = undefined
-	// The workspace the workspace draft was loaded for, which outlives a park.
+	// The workspace the workspace draft belongs to, which outlives a park.
 	let workspaceDraftOf: string | undefined = undefined
 	$effect(() => {
 		const target = ws
@@ -249,6 +249,12 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 
 	async function load(target: string) {
 		const seq = ++loadSeq
+		// Another workspace's draft goes now, so whatever is typed from here on is this one's.
+		if (workspaceDraftOf !== target) {
+			workspaceDraft = ''
+			workspaceSaved = ''
+			workspaceDraftOf = target
+		}
 		loading = true
 		try {
 			const resolved = await getUserExt(target).catch(() => undefined)
@@ -277,10 +283,8 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			// so an admin who opens the block and types straight away would otherwise have
 			// the settings response land on top of the text they are in the middle of. The
 			// workspace half compares the text itself, not `workspaceChanged`: a failed load
-			// makes it read-only, and the draft must outlast that until a load of the same
-			// workspace succeeds, but never be carried into another one.
-			const keepWorkspaceDraft = workspaceDraftOf === target && workspaceDraft !== workspaceSaved
-			workspaceDraftOf = target
+			// makes it read-only, and the draft must outlast that until a load succeeds.
+			const keepWorkspaceDraft = workspaceDraft !== workspaceSaved
 			const keepUserDraft = userChanged
 			workspaceSaved = workspace
 			if (!keepWorkspaceDraft) workspaceDraft = workspace
