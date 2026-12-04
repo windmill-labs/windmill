@@ -117,6 +117,83 @@ fn find_library_calls(node: Node, code: &str, packages: &mut Vec<String>) {
     }
 }
 
+/// A `source()` of another Windmill script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RSourceImport {
+    /// The byte range of the path's string literal, quotes included.
+    pub range: std::ops::Range<usize>,
+    /// The script it names, such as `f/lib/utils`.
+    pub path: String,
+}
+
+/// The `source("...")` calls of R code that name a Windmill script: `/f/...` or `/u/...`, or
+/// `./...` and `../...` relative to `script_path`, with an optional `.r` or `.R` extension.
+/// Other files, and paths built at run time, are left to R.
+pub fn parse_r_source_imports(code: &str, script_path: &str) -> anyhow::Result<Vec<RSourceImport>> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_r::LANGUAGE.into())
+        .map_err(|e| anyhow!("Error setting R as language: {e}"))?;
+    let tree = parser
+        .parse(code, None)
+        .ok_or(anyhow!("Failed to parse code"))?;
+    let mut imports = vec![];
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call" {
+            let is_source = node
+                .child_by_field_name("function")
+                .is_some_and(|f| f.utf8_text(code.as_bytes()).unwrap_or("") == "source");
+            let literal = node
+                .child_by_field_name("arguments")
+                .and_then(|args| argument(args, code, "file"))
+                .filter(|v| v.kind() == "string");
+            if let (true, Some(literal)) = (is_source, literal) {
+                let text = literal.utf8_text(code.as_bytes()).unwrap_or("");
+                if let Some(path) = windmill_source_path(text, script_path) {
+                    imports.push(RSourceImport { range: literal.byte_range(), path });
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    imports.sort_by_key(|i| i.range.start);
+    Ok(imports)
+}
+
+fn windmill_source_path(literal: &str, script_path: &str) -> Option<String> {
+    let quote = literal.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let raw = literal.strip_prefix(quote)?.strip_suffix(quote)?;
+    if raw.contains('\\') {
+        return None;
+    }
+    let raw = raw
+        .strip_suffix(".r")
+        .or_else(|| raw.strip_suffix(".R"))
+        .unwrap_or(raw);
+    let joined = if raw.starts_with("/f/") || raw.starts_with("/u/") {
+        raw[1..].to_string()
+    } else if raw.starts_with("./") || raw.starts_with("../") {
+        let dir = script_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        format!("{dir}/{raw}")
+    } else {
+        return None;
+    };
+    let mut parts: Vec<&str> = vec![];
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    let valid = matches!(parts.first(), Some(&"f") | Some(&"u")) && parts.len() >= 3;
+    valid.then(|| parts.join("/"))
+}
+
 /// The text of every comment in R code, each starting with `#`.
 pub fn parse_r_comments(code: &str) -> anyhow::Result<Vec<String>> {
     let mut parser = tree_sitter::Parser::new();
@@ -141,6 +218,11 @@ pub fn parse_r_comments(code: &str) -> anyhow::Result<Vec<String>> {
 
 /// The first positional argument, or the one named `package`.
 fn package_argument<'a>(args_node: Node<'a>, code: &str) -> Option<Node<'a>> {
+    argument(args_node, code, "package")
+}
+
+/// The first positional argument, or the one named `name_wanted`.
+fn argument<'a>(args_node: Node<'a>, code: &str, name_wanted: &str) -> Option<Node<'a>> {
     let mut cursor = args_node.walk();
     let mut first_positional = None;
     for arg in args_node.children(&mut cursor) {
@@ -148,7 +230,7 @@ fn package_argument<'a>(args_node: Node<'a>, code: &str) -> Option<Node<'a>> {
             continue;
         }
         match arg.child_by_field_name("name") {
-            Some(name) if name.utf8_text(code.as_bytes()).unwrap_or("") == "package" => {
+            Some(name) if name.utf8_text(code.as_bytes()).unwrap_or("") == name_wanted => {
                 return arg.child_by_field_name("value");
             }
             Some(_) => {}
@@ -306,6 +388,29 @@ mod test {
     use windmill_parser::Typ;
 
     use super::parse_r_sig_meta as parse;
+
+    #[test]
+    fn test_parse_r_source_imports() {
+        let code = r#"source("/f/lib/utils.r")
+source('./helpers')
+source(file = "../shared/io.R", local = TRUE)
+source("data/local_file.R")
+source(paste0("/f/lib/", name))
+x <- "source('/f/lib/not_a_call')"
+source("../../../escape")
+"#;
+        let imports = super::parse_r_source_imports(code, "f/scoring/models/main").unwrap();
+        let paths: Vec<&str> = imports.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "f/lib/utils",
+                "f/scoring/models/helpers",
+                "f/scoring/shared/io"
+            ]
+        );
+        assert_eq!(&code[imports[1].range.clone()], "'./helpers'");
+    }
 
     #[test]
     fn test_parse_r_no_main() {
