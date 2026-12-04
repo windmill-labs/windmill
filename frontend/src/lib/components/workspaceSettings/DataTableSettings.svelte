@@ -116,6 +116,7 @@
 	import MissingWorkerTagAlert from '../jobs/MissingWorkerTagAlert.svelte'
 	import { isCloudHosted } from '$lib/cloud'
 	import AddDataTableWizard from './AddDataTableWizard.svelte'
+	import PostForkScriptSetting from './PostForkScriptSetting.svelte'
 	import DataTableConnectionReport from './DataTableConnectionReport.svelte'
 	import { takeParkedWizard, type WizardResume } from './wizardParking'
 	import { onMount } from 'svelte'
@@ -681,6 +682,8 @@
 	{onDiscard}
 	saveLabel="Save data table settings"
 />
+
+<PostForkScriptSetting />
 
 <ConfirmationModal {...confirmationModal.props} />
 
