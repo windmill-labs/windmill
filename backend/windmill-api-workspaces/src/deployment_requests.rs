@@ -120,7 +120,7 @@ async fn list_eligible_deployers(
               AND (
                   u.is_admin = true
                   OR EXISTS (
-                      SELECT 1 FROM usr_to_group g
+                      SELECT 1 FROM effective_usr_to_group g
                       WHERE g.workspace_id = $1
                         AND g.group_ = $2
                         AND g.usr = u.username
@@ -262,7 +262,7 @@ async fn create_deployment_request(
               AND (
                   u.is_admin = true
                   OR EXISTS (
-                      SELECT 1 FROM usr_to_group g
+                      SELECT 1 FROM effective_usr_to_group g
                       WHERE g.workspace_id = $1
                         AND g.group_ = $3
                         AND g.usr = u.username
@@ -477,7 +477,7 @@ async fn close_deployment_request_merged(
                   AND (
                       u.is_admin = true
                       OR EXISTS (
-                          SELECT 1 FROM usr_to_group g
+                          SELECT 1 FROM effective_usr_to_group g
                           WHERE g.workspace_id = $1
                             AND g.group_ = $3
                             AND g.usr = u.username

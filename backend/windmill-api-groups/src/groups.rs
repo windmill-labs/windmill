@@ -169,6 +169,19 @@ async fn check_name_conflict<'c>(
             name
         )));
     }
+    let igroup_exists = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM instance_group WHERE name = $1)",
+        name
+    )
+    .fetch_one(&mut **tx)
+    .await?
+    .unwrap_or(false);
+    if igroup_exists {
+        return Err(windmill_common::error::Error::BadRequest(format!(
+            "An instance group named {} already exists, and it would take over this group",
+            name
+        )));
+    }
     return Ok(());
 }
 
@@ -645,7 +658,7 @@ pub async fn remove_instance_groups_from_workspace_settings(
     Ok(())
 }
 
-/// Follow an instance-group rename through every workspace's auto-assignment config.
+/// Follow an instance-group rename through every workspace's auto-assignment config and grants.
 ///
 /// Workspaces reference instance groups by name, so a rename that leaves the old name behind
 /// strands those references: the reconciler resolves membership from the groups a workspace
@@ -680,6 +693,51 @@ pub async fn rename_instance_group_in_workspace_settings(
                  END
              )
            WHERE auto_invite->'instance_groups' ? $1"#,
+        old_name,
+        new_name
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    // Grants follow the rename too: left on `g/<old>`, they would fall back to a workspace
+    // group of the old name, which the instance group no longer takes over.
+    // SAFETY: `table` comes from the hardcoded allowlist below, not user input.
+    for table in [
+        "script",
+        "flow",
+        "app",
+        "raw_app",
+        "resource",
+        "variable",
+        "schedule",
+        "group_",
+        "folder",
+        "eval_dataset",
+        "volume",
+        "http_trigger",
+        "websocket_trigger",
+        "kafka_trigger",
+        "postgres_trigger",
+        "mqtt_trigger",
+        "amqp_trigger",
+        "nats_trigger",
+        "sqs_trigger",
+        "gcp_trigger",
+        "azure_trigger",
+        "email_trigger",
+    ] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET extra_perms = extra_perms - ('g/' || $1) \
+             || jsonb_build_object('g/' || $2, extra_perms->('g/' || $1)) \
+             WHERE extra_perms ? ('g/' || $1)"
+        ))
+        .bind(old_name)
+        .bind(new_name)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query!(
+        "UPDATE folder SET owners = ARRAY_REPLACE(owners, 'g/' || $1, 'g/' || $2) WHERE ('g/' || $1) = ANY(owners)",
         old_name,
         new_name
     )

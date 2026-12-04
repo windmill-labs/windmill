@@ -314,7 +314,7 @@ async fn resolve(
         // Workspace groups and unmanaged instance groups as stored, by source rather than by
         // name: a workspace group may share its name with a managed instance group.
         let mut groups: Vec<String> = sqlx::query_scalar(
-            "SELECT group_ FROM usr_to_group WHERE usr = $1 AND workspace_id = $2 \
+            "SELECT group_ FROM effective_usr_to_group WHERE usr = $1 AND workspace_id = $2 \
              UNION ALL SELECT igroup FROM email_to_igroup JOIN instance_group ON name = igroup \
              WHERE email = $3 AND external_id IS NULL",
         )

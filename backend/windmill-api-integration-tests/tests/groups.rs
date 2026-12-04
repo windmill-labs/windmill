@@ -1151,3 +1151,53 @@ async fn test_reserved_group_names_admin_only(db: Pool<Postgres>) -> anyhow::Res
     }
     Ok(())
 }
+
+/// A workspace group and an instance group of the same name are one principal, `g/<name>`: the
+/// instance group takes over, and no workspace group can be created under its name.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_instance_group_takes_over_workspace_group(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/groups",
+        server.addr.port()
+    );
+    let create_as_member = |name: &'static str| {
+        client()
+            .post(format!("{base}/create"))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .json(&json!({ "name": name }))
+            .send()
+    };
+    let groups_of_member = || {
+        windmill_common::auth::get_groups_for_user(
+            "test-workspace",
+            "test-user-2",
+            "test2@windmill.dev",
+            &db,
+        )
+    };
+
+    sqlx::query("INSERT INTO instance_group (name) VALUES ('finance')")
+        .execute(&db)
+        .await?;
+    let resp = create_as_member("finance").await?;
+    assert_eq!(resp.status(), 400, "{}", resp.text().await?);
+
+    let resp = create_as_member("picnic").await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    sqlx::query(
+        "INSERT INTO usr_to_group (workspace_id, usr, group_) VALUES ('test-workspace', 'test-user-2', 'all')",
+    )
+    .execute(&db)
+    .await?;
+    assert!(groups_of_member().await?.contains(&"picnic".to_string()));
+
+    sqlx::query("INSERT INTO instance_group (name) VALUES ('picnic'), ('all')")
+        .execute(&db)
+        .await?;
+    let groups = groups_of_member().await?;
+    assert!(!groups.contains(&"picnic".to_string()), "{groups:?}");
+    assert!(groups.contains(&"all".to_string()), "{groups:?}");
+    Ok(())
+}

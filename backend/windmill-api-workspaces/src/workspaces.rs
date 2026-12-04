@@ -13368,7 +13368,7 @@ async fn list_password_login_members(
                   COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
            FROM usr u
            JOIN password p ON p.email = u.email AND p.login_type = 'password'
-           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
+           LEFT JOIN effective_usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.workspace_id = $1 AND NOT u.is_service_account
            GROUP BY u.username, u.email
            ORDER BY u.username"#,

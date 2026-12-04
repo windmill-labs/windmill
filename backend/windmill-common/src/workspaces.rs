@@ -1659,7 +1659,7 @@ pub async fn check_password_login_allowed(
         r#"SELECT u.workspace_id, u.username,
                   COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
            FROM usr u
-           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
+           LEFT JOIN effective_usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.email = $1 AND NOT u.is_service_account
              AND EXISTS (SELECT 1 FROM workspace_protection_rule r
                          WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)
