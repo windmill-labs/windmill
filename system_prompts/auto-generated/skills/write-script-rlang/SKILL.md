@@ -176,4 +176,7 @@ Control execution behavior with comment annotations:
 #renv_verbose = true        # Show verbose renv output during resolution
 #renv_install_verbose = true # Show verbose output during package installation
 #sandbox = true              # Run in nsjail sandbox (requires nsjail)
+#r: 3.6                      # Fail unless the worker runs R 3.6.x
 ```
+
+`#r:` takes a version prefix (`3`, `3.6` or `3.6.2`) and only checks: a run on a worker whose R does not match fails at once. Each worker runs one R, the one at `RSCRIPT_PATH`, so a script needing another R is routed with a worker tag to a worker group whose `RSCRIPT_PATH` points to it. Its dependency jobs should run there too (the worker tag, or the instance's dependency job tag): a lock resolved under another R can hold versions the requested R cannot install. On an old R, the repository's latest version of a package may no longer support it: pin the versions the script needs with `# pin:`.

@@ -111,6 +111,17 @@ lazy_static::lazy_static! {
 }
 
 impl RRuntime {
+    /// Why this R cannot run code whose `#r: <version>` asks for another one.
+    pub fn mismatch(&self, code: &str) -> Option<String> {
+        let requested = requested_r_version(code)?;
+        (!version_matches(&self.version, &requested)).then(|| {
+            format!(
+                "the script asks for R {requested} and this worker runs R {} ({}). Run it on a worker group whose RSCRIPT_PATH points to R {requested}, with a worker tag",
+                self.version, self.rscript
+            )
+        })
+    }
+
     pub async fn detect() -> Result<RRuntime, Error> {
         let rscript = if cfg!(windows) {
             "Rscript.exe".to_string()
@@ -257,6 +268,28 @@ fn parse_pins(code: &str) -> Result<BTreeMap<String, String>, Error> {
     Ok(pins)
 }
 
+lazy_static::lazy_static! {
+    static ref R_VERSION_ANNOTATION: regex::Regex =
+        regex::Regex::new(r"(?m)^#\s*r:\s*(\d+(?:\.\d+){0,2})\s*(?:#.*)?$").unwrap();
+}
+
+/// The version a `#r: 3.6` / `#r: 3.6.2` line asks for.
+fn requested_r_version(code: &str) -> Option<String> {
+    R_VERSION_ANNOTATION
+        .captures(code)
+        .map(|c| c[1].to_string())
+}
+
+fn version_components(version: &str) -> Vec<u32> {
+    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+fn version_matches(version: &str, requested: &str) -> bool {
+    let version = version_components(version);
+    let requested = version_components(requested);
+    version.len() >= requested.len() && version[..requested.len()] == requested[..]
+}
+
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
 const NSJAIL_CONFIG_INSTALL_R_CONTENT: &str = include_str!("../nsjail/install.r.config.proto");
 
@@ -301,6 +334,9 @@ pub async fn handle_r_job<'a>(
     check_no_network_jailed(annotation.no_network, jailed)?;
 
     let runtime = RRuntime::detect().await?;
+    if let Some(mismatch) = runtime.mismatch(args.inner_content) {
+        return Err(Error::ExecutionErr(mismatch));
+    }
 
     // --- Prepare ---
     {
@@ -432,9 +468,29 @@ pub async fn prepare<'a>(
 
 .wm_fetch_raw <- function(url) {
     token <- Sys.getenv("WM_TOKEN")
-    con <- url(url, headers = c(Authorization = paste("Bearer", token)))
-    on.exit(close(con))
-    paste(readLines(con, warn = FALSE), collapse = "\n")
+    if (getRversion() >= "3.6.0") {
+        con <- url(url, headers = c(Authorization = paste("Bearer", token)))
+        on.exit(close(con))
+        return(paste(readLines(con, warn = FALSE), collapse = "\n"))
+    }
+    # url() takes headers from R 3.6.0. Before that, curl reads the request from a config
+    # on stdin, which keeps the token out of the process arguments (R stages that input in
+    # its private temp dir). Each value is one quoted config line: a newline would start a
+    # directive of its own, such as a second url the token is sent to.
+    quote_config <- function(s) {
+        if (grepl("[[:cntrl:]]", s)) stop("invalid character in a request to Windmill")
+        paste0('"', gsub('"', '\\\\"', gsub("\\\\", "\\\\\\\\", s)), '"')
+    }
+    config <- c(
+        paste0("url = ", quote_config(url)),
+        paste0("header = ", quote_config(paste("Authorization: Bearer", token)))
+    )
+    out <- suppressWarnings(system2("curl", c("-sS", "--fail", "-K", "-"), stdout = TRUE, input = config))
+    status <- attr(out, "status")
+    if (!is.null(status) && status != 0) {
+        stop(paste("request to", url, "failed with curl exit code", status))
+    }
+    paste(out, collapse = "\n")
 }
 
 get_variable <- function(path) {
@@ -778,7 +834,7 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
     Ok(result)
 }
 
-/// Installs the lock's packages and returns the directories to put on `R_LIBS_USER`: one per
+/// Installs the lock's packages and returns the directories to put on the library path: one per
 /// package, keyed by its version and the R `major.minor`, so that versions and R installs
 /// sharing a worker cache never see each other's builds.
 async fn install<'a>(
@@ -1020,7 +1076,7 @@ async fn run<'a>(
                 .await?,
             );
         if let Some(lp) = r_libs_user {
-            cmd.env("R_LIBS_USER", lp);
+            cmd.env("WM_R_LIBS", lp).env("R_LIBS_USER", lp);
         }
         cmd.args(vec![
             "--config",
@@ -1092,7 +1148,7 @@ async fn run<'a>(
             )
             .envs(envs);
         if let Some(lp) = r_libs_user {
-            cmd.env("R_LIBS_USER", lp);
+            cmd.env("WM_R_LIBS", lp).env("R_LIBS_USER", lp);
         }
 
         cmd.stdin(Stdio::null())
@@ -1133,7 +1189,11 @@ fn wrap(inner_content: &str) -> Result<String, Error> {
         .join(", ");
     let wm_lib_path = format!("{}/r_libs/windmill.r", *R_CACHE_DIR);
     Ok(format!(
-        r#"source("{wm_lib_path}")
+        r#"# An R's site Renviron may overwrite R_LIBS_USER (rocker images do), so the lock's
+# libraries also come in through a variable of Windmill's own. R_LIBS_USER is still set for
+# the R processes the script starts.
+.libPaths(c(strsplit(Sys.getenv("WM_R_LIBS"), .Platform$path.sep, fixed = TRUE)[[1]], .libPaths()))
+source("{wm_lib_path}")
 
 suppressPackageStartupMessages({{
 {inner_content}
@@ -1164,9 +1224,34 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, parse_renv_lock, strip_repo_credentials, validate_renv_package,
-        RDeps,
+        escape_r_double_quoted, parse_renv_lock, requested_r_version, strip_repo_credentials,
+        validate_renv_package, version_matches, RDeps,
     };
+
+    #[test]
+    fn test_r_version_annotation() {
+        assert_eq!(
+            requested_r_version("#r: 3.6\nmain <- function() 1").as_deref(),
+            Some("3.6")
+        );
+        assert_eq!(
+            requested_r_version("# r: 3.5.3\n").as_deref(),
+            Some("3.5.3")
+        );
+        assert_eq!(
+            requested_r_version("#r: 3.6  # old models\n").as_deref(),
+            Some("3.6")
+        );
+        assert_eq!(requested_r_version("#r: 3.6x\n"), None);
+        assert_eq!(requested_r_version("x <- 1 #r: 3.6\n"), None);
+        assert_eq!(requested_r_version("#renv_verbose = true\n"), None);
+
+        assert!(version_matches("3.6.2", "3.6"));
+        assert!(version_matches("3.6.2", "3"));
+        assert!(!version_matches("3.6.2", "3.6.3"));
+        assert!(!version_matches("13.6.2", "3.6"));
+        assert!(!version_matches("3.6", "3.6.2"));
+    }
 
     #[test]
     fn test_a_lock_holding_only_renv_covers_nothing() {

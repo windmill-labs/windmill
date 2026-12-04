@@ -3797,6 +3797,18 @@ async fn capture_dependency_job(
         }
         #[cfg(feature = "rlang")]
         ScriptLang::Rlang => {
+            let runtime = r_executor::RRuntime::detect().await?;
+            if let Some(mismatch) = runtime.mismatch(job_raw_code) {
+                // The lock is still resolved here, where the deploy runs: its versions may not
+                // install on the requested R unless dependency jobs run on that worker group.
+                append_logs(
+                    job_id,
+                    w_id,
+                    format!("\n{mismatch}: locking under this worker's R\n"),
+                    &Connection::Sql(db.clone()),
+                )
+                .await;
+            }
             r_executor::resolve(
                 job_id,
                 job_raw_code,
@@ -3807,7 +3819,7 @@ async fn capture_dependency_job(
                 worker_name,
                 w_id,
                 false,
-                &r_executor::RRuntime::detect().await?,
+                &runtime,
             )
             .await?
         }
