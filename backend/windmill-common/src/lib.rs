@@ -2179,6 +2179,10 @@ pub struct DatabaseExtension {
     pub schema: String,
     /// The schema's comment, which the copy's own replay may not be allowed to set.
     pub schema_comment: Option<String>,
+    /// The extension's foreign-data wrappers that the source's foreign servers use and its role may
+    /// use. The copy replays those servers as `custom_instance_user`, which needs `USAGE` on them,
+    /// and only the administrator can grant it.
+    pub wrappers: Vec<String>,
 }
 
 /// Create `extensions` in database `dbname`, just created, on `client`, the cluster
@@ -2269,6 +2273,12 @@ pub(crate) async fn provision_extensions(
             datatable_roles::quote_ident(&extension.name),
             datatable_roles::quote_ident(&extension.schema)
         ));
+        for wrapper in &extension.wrappers {
+            setup.push_str(&format!(
+                "GRANT USAGE ON FOREIGN DATA WRAPPER {} TO custom_instance_user;\n",
+                datatable_roles::quote_ident(wrapper)
+            ));
+        }
     }
     client
         .batch_execute(&format!("BEGIN;\n{setup}COMMIT;"))
