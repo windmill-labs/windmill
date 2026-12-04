@@ -479,8 +479,8 @@
 		<div
 			class="p-3 border border-surface-hover bg-surface-secondary rounded-md text-xs text-secondary"
 		>
-			Workspace AI settings override instance defaults. Remove workspace settings to use instance
-			defaults.
+			This workspace uses its own AI providers and models instead of the instance's. Remove them to
+			use the instance's again.
 		</div>
 	{/if}
 	{#if showWorkspaceOverrideEditor}
