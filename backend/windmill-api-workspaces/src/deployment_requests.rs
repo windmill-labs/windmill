@@ -119,12 +119,7 @@ async fn list_eligible_deployers(
               AND u.disabled = false
               AND (
                   u.is_admin = true
-                  OR EXISTS (
-                      SELECT 1 FROM usr_to_group g
-                      WHERE g.workspace_id = $1
-                        AND g.group_ = $2
-                        AND g.usr = u.username
-                  )
+                  OR $2 IN (SELECT g FROM user_groups($1, u.username, u.email) g)
               )
             ORDER BY u.username
         "#,
@@ -261,12 +256,7 @@ async fn create_deployment_request(
               AND u.username = ANY($2::text[])
               AND (
                   u.is_admin = true
-                  OR EXISTS (
-                      SELECT 1 FROM usr_to_group g
-                      WHERE g.workspace_id = $1
-                        AND g.group_ = $3
-                        AND g.usr = u.username
-                  )
+                  OR $3 IN (SELECT g FROM user_groups($1, u.username, u.email) g)
               )
         "#,
         &parent,
@@ -476,12 +466,7 @@ async fn close_deployment_request_merged(
                   AND u.disabled = false
                   AND (
                       u.is_admin = true
-                      OR EXISTS (
-                          SELECT 1 FROM usr_to_group g
-                          WHERE g.workspace_id = $1
-                            AND g.group_ = $3
-                            AND g.usr = u.username
-                      )
+                      OR $3 IN (SELECT g FROM user_groups($1, u.username, u.email) g)
                   )
             ) as "exists!"
         "#,

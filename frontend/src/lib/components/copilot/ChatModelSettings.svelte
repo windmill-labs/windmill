@@ -5,8 +5,10 @@
 	 * both. Driven entirely by ChatModelSettingsConfig, so the session chat and the flow
 	 * chat render the same control from different data — see chatModelSettings.ts.
 	 */
-	import { ChevronDown, Check } from 'lucide-svelte'
+	import { untrack } from 'svelte'
+	import { ChevronDown, Check, TriangleAlert } from 'lucide-svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
+	import AISourceSwitch from './AISourceSwitch.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import DropdownSubmenuItem from '$lib/components/DropdownSubmenuItem.svelte'
 	import MenuItem from '$lib/components/meltComponents/MenuItem.svelte'
@@ -72,6 +74,7 @@
 			}
 		} else {
 			lockedWidth = undefined
+			untrack(() => config.onClose?.())
 		}
 	})
 
@@ -197,6 +200,9 @@
 		<div class={twMerge('overflow-y-auto', sec.maxHeight ?? 'max-h-48')}>
 			{#each sec.options as option (option.key)}
 				<MenuItem {item} class={ROW_CLASS} onClick={() => option.onSelect()}>
+					{#if option.icon}
+						<option.icon size={14} width="14px" height="14px" class="shrink-0 text-secondary" />
+					{/if}
 					<span class="truncate grow min-w-0">{option.label}</span>
 					{#if option.hint}
 						<span class="shrink-0 text-tertiary truncate max-w-[70px]">{option.hint}</span>
@@ -228,7 +234,24 @@
 		{#if row.separatorTop}
 			<div class="my-1 border-t border-border-light"></div>
 		{/if}
-		{#if row.submenuItems}
+		{#if row.disabled}
+			<!-- A value the chat cannot change: shown so the menu keeps its shape, with why on hover. -->
+			<Tooltip class="w-full" disablePopup={!row.tooltip}>
+				<div
+					role="menuitem"
+					aria-disabled="true"
+					class={twMerge(ROW_CLASS, 'cursor-not-allowed opacity-50 hover:bg-transparent')}
+				>
+					{#if row.icon}
+						<row.icon size={14} {...row.iconProps} class="shrink-0" />
+					{/if}
+					<span class="truncate grow min-w-0 text-2xs text-secondary">{row.displayName}</span>
+				</div>
+				{#snippet text()}
+					{row.tooltip}
+				{/snippet}
+			</Tooltip>
+		{:else if row.submenuItems}
 			<!-- Melt submenu: hover-opens and is floating-positioned (flips on screen edges). -->
 			<DropdownSubmenuItem item={row} {builders} meltItem={item} />
 		{:else}
@@ -268,6 +291,24 @@
 			<div
 				class="bg-surface-tertiary dark:border w-64 origin-top-right rounded-lg shadow-lg focus:outline-none py-1 text-xs"
 			>
+				{#if config.source || config.warning}
+					<div class="px-2 pt-1 pb-1">
+						{#if config.source}
+							<AISourceSwitch {...config.source} fullWidth />
+						{/if}
+						{#if config.warning}
+							<div
+								class={twMerge(
+									'flex gap-1.5 px-1 text-2xs text-yellow-700 dark:text-yellow-400',
+									config.source && 'pt-1.5'
+								)}
+							>
+								<TriangleAlert size={12} class="shrink-0 mt-px" />
+								<span>{config.warning}</span>
+							</div>
+						{/if}
+					</div>
+				{/if}
 				{#if config.topItems}
 					<div class={BLOCK_CLASS}>
 						{@render rows(config.topItems(close), item, builders)}

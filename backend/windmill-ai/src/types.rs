@@ -16,13 +16,16 @@ pub struct McpToolSource {
     pub resource_path: String,
 }
 
+use crate::proxy::AI_SETTINGS_ONLY_HEADER;
 use crate::vertex_workload_identity::VertexWorkloadIdentity;
 use crate::{
     ai_google::sanitize_schema_for_google,
     ai_providers::{empty_string_as_none, AIProvider},
     credentials::{AnthropicFederation, ProviderCredentials},
 };
-use windmill_common::{db::DB, error::Error, flow_status::AgentAction, flows::FlowModule};
+use windmill_common::{
+    client::AuthedClient, db::DB, error::Error, flow_status::AgentAction, flows::FlowModule,
+};
 use windmill_parser::Typ;
 use windmill_types::s3::S3Object;
 
@@ -233,7 +236,7 @@ impl From<AIAgentArgsRaw> for AIAgentArgs {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 pub struct ProviderResource {
     #[serde(alias = "apiKey", default, deserialize_with = "empty_string_as_none")]
     pub api_key: Option<String>,
@@ -303,11 +306,35 @@ pub struct ProviderResource {
     /// The account of a `cloudflare` resource, which its Workers AI URL is built from.
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub account_id: Option<String>,
+    /// Set when the step names [`AI_SETTINGS_MARKER`] instead of a resource: every other
+    /// field is then empty, and the calls go through the API's AI proxy.
+    #[serde(skip)]
+    pub ai_settings: bool,
+}
+
+/// The `resource` of a provider that uses the workspace AI settings through the AI proxy,
+/// so the worker never holds a provider key.
+pub const AI_SETTINGS_MARKER: &str = "$ai_settings";
+
+fn deserialize_provider_resource<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ProviderResource, D::Error> {
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) if s == AI_SETTINGS_MARKER => {
+            Ok(ProviderResource { ai_settings: true, ..Default::default() })
+        }
+        serde_json::Value::String(s) => Err(D::Error::custom(format!(
+            "invalid AI provider resource {s:?}: expected an AI resource or \"{AI_SETTINGS_MARKER}\""
+        ))),
+        value => serde_json::from_value(value).map_err(D::Error::custom),
+    }
 }
 
 #[derive(Deserialize, Debug)]
 pub struct ProviderWithResource {
     pub kind: AIProvider,
+    #[serde(deserialize_with = "deserialize_provider_resource")]
     pub resource: ProviderResource,
     pub model: String,
     /// Provider-native reasoning effort token (e.g. `low`, `high`, `none`).
@@ -349,7 +376,14 @@ impl ProviderWithResource {
     ///
     /// Callers must only pass resources that were already authorized for the
     /// current job/workspace; this helper does not perform access checks.
-    pub async fn to_provider_credentials(&self, db: &DB) -> Result<ProviderCredentials, Error> {
+    pub async fn to_provider_credentials(
+        &self,
+        db: &DB,
+        client: &AuthedClient,
+    ) -> Result<ProviderCredentials, Error> {
+        if self.resource.ai_settings {
+            return self.ai_settings_credentials(client);
+        }
         let anthropic_federation = self.anthropic_federation()?;
         let vertex_workload_identity = VertexWorkloadIdentity::from_resource(
             &self.kind,
@@ -395,6 +429,55 @@ impl ProviderWithResource {
             vertex_workload_identity,
             platform,
             custom_headers: self.resource.headers.clone(),
+            windmill_ai_proxy: false,
+        })
+    }
+
+    /// Credentials for the API's AI proxy, which adds the workspace's configured key and holds
+    /// the call to its enabled models and output limits. The job token authenticates the call
+    /// and the proxy never forwards it to the provider.
+    fn ai_settings_credentials(&self, client: &AuthedClient) -> Result<ProviderCredentials, Error> {
+        // The proxy takes Gemini only in OpenAI's format and Bedrock only through its SDK,
+        // while the worker sends each provider's own format.
+        if matches!(self.kind, AIProvider::GoogleAI | AIProvider::AWSBedrock) {
+            return Err(Error::BadRequest(format!(
+                "{:?} can't be used through the AI settings yet: pick an AI resource for this step",
+                self.kind
+            )));
+        }
+        let base_url = format!(
+            "{}/api/w/{}/ai/proxy",
+            client.base_internal_url.trim_end_matches('/'),
+            client.workspace
+        );
+        let provider = serde_json::to_string(&self.kind).unwrap_or_default();
+        Ok(ProviderCredentials {
+            provider: self.kind.clone(),
+            base_url,
+            api_key: None,
+            access_token: None,
+            organization_id: None,
+            user: None,
+            region: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            oidc_role_arn: None,
+            anthropic_federation: None,
+            vertex_workload_identity: None,
+            platform: AIPlatform::Standard,
+            custom_headers: HashMap::from([
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", client.token),
+                ),
+                (
+                    "X-Provider".to_string(),
+                    provider.trim_matches('"').to_string(),
+                ),
+                (AI_SETTINGS_ONLY_HEADER.to_string(), "true".to_string()),
+            ]),
+            windmill_ai_proxy: true,
         })
     }
 
@@ -1058,6 +1141,109 @@ pub struct S3ObjectWithType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The API is usually at a private address, which every other AI base URL is refused for.
+    #[tokio::test]
+    async fn only_the_ai_proxy_skips_the_private_address_check() {
+        let client = AuthedClient::new(
+            "http://10.0.0.5:8000".to_string(),
+            "ws".to_string(),
+            "job-token".to_string(),
+            None,
+        );
+        let proxy = serde_json::from_str::<ProviderWithResource>(
+            r#"{"kind":"anthropic","model":"m","resource":"$ai_settings"}"#,
+        )
+        .unwrap()
+        .ai_settings_credentials(&client)
+        .unwrap();
+        assert!(crate::utils::ai_client_for(&proxy).await.is_ok());
+        let other = ProviderCredentials { windmill_ai_proxy: false, ..proxy };
+        assert!(crate::utils::ai_client_for(&other).await.is_err());
+    }
+
+    /// A step on the workspace AI settings calls the API's proxy with the job token, and holds
+    /// no provider key the request could carry.
+    #[test]
+    fn ai_settings_credentials_point_at_the_proxy_without_a_provider_key() {
+        use crate::proxy::{common_outbound_headers, retain_effective_credentials};
+        let provider = |kind: &str, resource: &str| {
+            serde_json::from_str::<ProviderWithResource>(&format!(
+                r#"{{"kind":"{kind}","model":"m","resource":{resource}}}"#
+            ))
+        };
+        let client = AuthedClient::new(
+            "http://windmill:8000/".to_string(),
+            "ws".to_string(),
+            "job-token".to_string(),
+            None,
+        );
+        let proxy = "http://windmill:8000/api/w/ws/ai/proxy";
+        // The proxy applies a provider's own address rules (Foundry's `/anthropic/v1/`), so
+        // the worker's path must not apply them first.
+        for (kind, model, endpoint) in [
+            ("anthropic", "m", format!("{proxy}/v1/messages")),
+            ("azure_foundry", "claude-x", format!("{proxy}/v1/messages")),
+            (
+                "azure_foundry",
+                "gpt-x",
+                format!("{proxy}/chat/completions"),
+            ),
+            ("azure_openai", "m", format!("{proxy}/responses")),
+            ("openai", "m", format!("{proxy}/responses")),
+            ("customai", "m", format!("{proxy}/chat/completions")),
+        ] {
+            let credentials = provider(kind, r#""$ai_settings""#)
+                .unwrap()
+                .ai_settings_credentials(&client)
+                .unwrap();
+            assert_eq!(credentials.base_url, proxy);
+            assert!(credentials.windmill_ai_proxy);
+            assert!(credentials.api_key.is_none() && credentials.access_token.is_none());
+            let builder = crate::providers::create_query_builder(&credentials, model);
+            assert_eq!(
+                builder.get_endpoint(&credentials.base_url, model, &OutputType::Text),
+                endpoint,
+                "{kind}"
+            );
+            let built = retain_effective_credentials(
+                &credentials,
+                builder.get_auth_headers("", &credentials.base_url, &OutputType::Text),
+            );
+            let headers: HashMap<String, String> = built
+                .into_iter()
+                .map(|(k, v)| (k.to_lowercase(), v))
+                .chain(common_outbound_headers(&credentials).map(|(k, v)| (k.to_lowercase(), v)))
+                .collect();
+            assert_eq!(headers["authorization"], "Bearer job-token", "{kind}");
+            assert_eq!(headers["x-provider"], kind);
+            assert_eq!(headers[AI_SETTINGS_ONLY_HEADER], "true");
+            assert!(!headers.contains_key("x-api-key"), "{kind}: {headers:?}");
+            assert!(!headers.contains_key("api-key"), "{kind}: {headers:?}");
+        }
+        // A worker's own AI headers are for the provider: an `Authorization` among them would
+        // reach the API ahead of the job token.
+        let gateway = [("Authorization".to_string(), "Bearer gateway".to_string())];
+        let credentials = provider("anthropic", r#""$ai_settings""#)
+            .unwrap()
+            .ai_settings_credentials(&client)
+            .unwrap();
+        let authorization: Vec<String> = crate::proxy::outbound_headers(&gateway, &credentials)
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(authorization, ["Bearer job-token"]);
+        for kind in ["googleai", "aws_bedrock"] {
+            let err = provider(kind, r#""$ai_settings""#)
+                .unwrap()
+                .ai_settings_credentials(&client)
+                .unwrap_err();
+            assert!(err.to_string().contains("pick an AI resource"), "{err}");
+        }
+        for resource in [r#""""#, r#""$res:u/x/y""#] {
+            assert!(provider("openai", resource).is_err(), "{resource}");
+        }
+    }
 
     #[test]
     fn a_federated_resource_resolves_its_federation_and_names_a_missing_field() {

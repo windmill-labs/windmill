@@ -158,6 +158,8 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
 pub fn invalidate_workspace_from_cache(w_id: &str) {
     AUTH_CACHE.retain(|(workspace_id, _), _| workspace_id != w_id);
     crate::API_AUTHED_CACHE.retain(|(workspace_id, _, _), _| workspace_id != w_id);
+    // Keyed by job id alone, so all of it goes: no job of the freed workspace may stay live.
+    JOB_LIVE_CACHE.clear();
 }
 
 #[derive(Clone)]

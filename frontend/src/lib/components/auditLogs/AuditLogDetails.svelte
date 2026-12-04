@@ -34,6 +34,7 @@
 	{#if selectedId}
 		{@const log = logs.find((e) => e.id === selectedId)}
 		{#if log}
+			{@const runId = log.parameters?.uuid ?? log.parameters?.job_id}
 			<div class="flex flex-row items-center justify-between gap-2 w-full px-4 py-2 border-b">
 				<div class="flex flex-col min-w-0">
 					<span class="text-xs font-semibold text-emphasis truncate">{log.operation}</span>
@@ -119,9 +120,9 @@
 					</div>
 				</div>
 
-				{#if log?.parameters?.uuid}
+				{#if runId}
 					<Button
-						href={`run/${log.parameters.uuid}`}
+						href={`run/${runId}?workspace=${log.workspace_id}`}
 						variant="default"
 						unifiedSize="md"
 						target="_blank"

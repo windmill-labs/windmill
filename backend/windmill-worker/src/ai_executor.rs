@@ -57,7 +57,7 @@ use windmill_ai::{
     query_builder::{BuildRequestArgs, ParsedResponse, StreamEventSink},
     retry::{as_transient, into_final_error, response_error, send_error, Backoff, MAX_RETRIES},
     types::*,
-    utils::{pinned_ai_client_for, should_use_structured_output_tool},
+    utils::{ai_client_for, should_use_structured_output_tool},
 };
 use windmill_common::{
     cache,
@@ -817,6 +817,7 @@ pub async fn handle_ai_agent_job(
             mem_peak,
             occupancy_metrics,
             worker_name,
+            client,
         )
         .await;
     }
@@ -1680,14 +1681,14 @@ pub async fn run_agent(
             args.provider.kind
         )));
     }
-    let credentials = args.provider.to_provider_credentials(db).await?;
+    let credentials = args.provider.to_provider_credentials(db, client).await?;
     let base_url = &credentials.base_url;
     let api_key = credentials.api_key.as_deref().unwrap_or("");
 
     // Create the query builder for the provider
     let mut query_builder = create_query_builder(&credentials, args.provider.get_model());
     if query_builder.supports_chat_completions_fallback(base_url)
-        && is_chat_completions_only(base_url, args.provider.get_model())
+        && is_chat_completions_only(&credentials.provider, base_url, args.provider.get_model())
     {
         query_builder = create_chat_completions_query_builder(&credentials);
     }
@@ -2469,15 +2470,12 @@ pub async fn run_agent(
 
                     let trailing_headers = common_outbound_headers(&credentials).collect::<Vec<_>>();
 
-                    // `endpoint` derives from the user-controlled provider base_url, so pin
-                    // DNS to the SSRF-validated address: the connect must not rebind to an
-                    // internal IP between the check and the request (TOCTOU).
-                    let pinned_ai_client = pinned_ai_client_for(base_url).await?;
+                    let ai_client = ai_client_for(credentials).await?;
 
                     // Helper to build HTTP request with headers
                     let build_http_request =
                         |endpoint: &str, auth_headers: &[(&'static str, String)], body: String| {
-                            let mut req = pinned_ai_client
+                            let mut req = ai_client
                                 .post(endpoint)
                                 .timeout(timeout)
                                 .header("Content-Type", "application/json");
@@ -2532,7 +2530,11 @@ pub async fn run_agent(
                         match resp.error_for_status_ref() {
                             Ok(_) => {
                                 if rerouted_by_a_route_rejection {
-                                    remember_chat_completions_only(base_url, args.provider.get_model());
+                                    remember_chat_completions_only(
+                                        &credentials.provider,
+                                        base_url,
+                                        args.provider.get_model(),
+                                    );
                                 }
                                 break resp;
                             }
@@ -3251,6 +3253,7 @@ async fn handle_ai_decision(
     mem_peak: &mut i32,
     occupancy_metrics: &mut OccupancyMetrics,
     worker_name: &str,
+    client: &AuthedClient,
 ) -> error::Result<Box<RawValue>> {
     let args = serde_json::from_str::<AIDecisionArgs>(&serde_json::to_string(local_args)?)?;
     if !args.provider.kind.runs_decisions() {
@@ -3260,7 +3263,7 @@ async fn handle_ai_decision(
         )));
     }
     let (state, questions) = decision_inputs(args.state.as_ref(), args.questions.as_ref())?;
-    let credentials = args.provider.to_provider_credentials(db).await?;
+    let credentials = args.provider.to_provider_credentials(db, client).await?;
     let timeout = resolve_job_timeout(conn, &job.workspace_id, job.id, job.timeout)
         .await
         .0;

@@ -156,6 +156,7 @@ pub(crate) async fn edit_copilot_config(
     let sessions_storage_disabled = ai_config.sessions_storage_disabled;
     let sessions_retention_days = ai_config.sessions_retention_days;
     let web_search = ai_config.web_search.clone();
+    let workspace_models_in_flows_disabled = ai_config.workspace_models_in_flows_disabled;
     let instance_ai_config =
         sqlx::query_scalar!("SELECT value FROM global_settings WHERE name = 'ai_config'")
             .fetch_optional(&db)
@@ -186,6 +187,7 @@ pub(crate) async fn edit_copilot_config(
     effective_ai_config.sessions_storage_disabled = sessions_storage_disabled;
     effective_ai_config.sessions_retention_days = sessions_retention_days;
     effective_ai_config.web_search = web_search;
+    effective_ai_config.workspace_models_in_flows_disabled |= workspace_models_in_flows_disabled;
 
     Ok(Json(EditCopilotConfigResponse {
         effective_ai_config,
@@ -233,6 +235,9 @@ async fn get_copilot_info(
     let web_search = workspace_ai_config
         .as_ref()
         .and_then(|c| c.0.web_search.clone());
+    let workspace_models_in_flows_disabled = workspace_ai_config
+        .as_ref()
+        .is_some_and(|c| c.0.workspace_models_in_flows_disabled);
     let instance_config =
         sqlx::query_scalar!("SELECT value FROM global_settings WHERE name = 'ai_config'")
             .fetch_optional(&db)
@@ -260,6 +265,7 @@ async fn get_copilot_info(
     effective.sessions_storage_disabled = sessions_storage_disabled;
     effective.sessions_retention_days = sessions_retention_days;
     effective.web_search = web_search;
+    effective.workspace_models_in_flows_disabled |= workspace_models_in_flows_disabled;
     Ok(Json(effective))
 }
 

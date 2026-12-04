@@ -61,8 +61,10 @@ change seats: a role is a full seat by what it authors, not by whether it runs.
 
 A role may carry an MCP setting beside its capabilities (`McpRoleSetting`), with the same edition
 rules: Community sets it on a workspace's override of a default role, Enterprise on instance and
-workspace-only roles too, and a lapsed license freezes it where it freezes capabilities. `follow_role`,
-`read_run`, `read_only`, `runnables` (listed scripts and flows as tools, nothing else) or `off`.
+workspace-only roles too. A lapsed license freezes it where it freezes capabilities: on the
+instance's role definitions and on workspace-only roles, while a workspace's override of an
+instance role stays editable. The setting is one of `follow_role`, `read_run`, `read_only`, `runnables` (listed
+scripts and flows as tools, nothing else) or `off`.
 `runnables` is refused on an instance role, since the paths are a workspace's. The setting
 is a maximum for every MCP connection of the role's members, whatever the token and whenever it was
 made, and never widens one; the in-app chat does not read it. Layers fall through as capabilities
@@ -81,11 +83,11 @@ it must not restrict a role, cost a seat or reach an authoring gate.
   as `list_workspaces`, so a user is shown what they get rather than what they ask for.
 - A selection intersects with the token's own (`McpScopeConfig::limited_by`).
 - `runnables` may carry `instructions`, which the tools server appends to its own on `initialize`
-  and `discover` for a connection to that one workspace. They are a request to the model, never a
-  permission: what a member may call is the listed paths and their own rights. Capped at 2000
-  characters because clients truncate server instructions (Claude Code at 4096). Other limits take
-  none, since a session connection already reads the workspace's AI instructions, and the tools
-  server does not.
+  and `discover` for a connection bound to that workspace, whichever MCP URL it uses: only a
+  connection spanning several workspaces gets none. Capped at 2000
+  characters because clients truncate server instructions (Claude Code at 4096). Other access
+  settings refuse `instructions`, since a session connection already reads the workspace's AI
+  instructions, and the tools server does not.
 - A lapsed license freezes it where it freezes capabilities, on workspace-only roles: it keeps
   applying and can be removed, not changed. An instance role's override stays editable.
 

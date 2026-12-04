@@ -249,6 +249,7 @@
 						/>
 						<RoleMcpAccessEditor
 							setting={row.mcp}
+							baseName={row.name === DEVELOPER_ROLE ? 'developer default' : 'operator default'}
 							{caps}
 							frozen={unlicensed}
 							disabled={loading}
