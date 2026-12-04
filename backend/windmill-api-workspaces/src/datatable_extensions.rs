@@ -109,7 +109,12 @@ async fn read_plan(
                         WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid
                           AND d.deptype = 'e'
                           AND has_foreign_data_wrapper_privilege(w.oid, 'USAGE')
-                          AND EXISTS (SELECT 1 FROM pg_foreign_server s WHERE s.srvfdw = w.oid)
+                          AND EXISTS (
+                              SELECT 1 FROM pg_foreign_server s
+                              WHERE s.srvfdw = w.oid AND NOT EXISTS (
+                                  SELECT 1 FROM pg_depend sd
+                                  WHERE sd.classid = 'pg_foreign_server'::regclass
+                                    AND sd.objid = s.oid AND sd.deptype = 'e'))
                         ORDER BY 1)
              FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
              WHERE e.extname <> 'plpgsql'
