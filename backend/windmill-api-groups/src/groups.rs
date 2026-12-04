@@ -169,6 +169,19 @@ async fn check_name_conflict<'c>(
             name
         )));
     }
+    let igroup_exists = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM instance_group WHERE name = $1)",
+        name
+    )
+    .fetch_one(&mut **tx)
+    .await?
+    .unwrap_or(false);
+    if igroup_exists {
+        return Err(windmill_common::error::Error::BadRequest(format!(
+            "An instance group named {} already exists, and it would take over this group",
+            name
+        )));
+    }
     return Ok(());
 }
 
@@ -646,7 +659,7 @@ pub async fn remove_instance_groups_from_workspace_settings(
     Ok(())
 }
 
-/// Follow an instance-group rename through every workspace's auto-assignment config.
+/// Follow an instance-group rename through every workspace's auto-assignment config and grants.
 ///
 /// Workspaces reference instance groups by name, so a rename that leaves the old name behind
 /// strands those references: the reconciler resolves membership from the groups a workspace
@@ -681,6 +694,35 @@ pub async fn rename_instance_group_in_workspace_settings(
                  END
              )
            WHERE auto_invite->'instance_groups' ? $1"#,
+        old_name,
+        new_name
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    // Grants follow the rename too: left on `g/<old>`, they would fall back to a workspace
+    // group of the old name, which the instance group no longer takes over. `g/all` is
+    // everyone in the workspace and never taken over, so grants never move into or out of it.
+    if old_name == "all" || new_name == "all" {
+        return Ok(());
+    }
+    // An existing `g/<new>` grant belongs to a workspace group the rename now takes over, so the
+    // instance group's own grant replaces it rather than merging: a merge would hand the
+    // instance group's members that workspace group's write access.
+    // SAFETY: `table` comes from a hardcoded allowlist, not user input.
+    for table in crate::NAME_LEFTOVER_EXTRA_PERMS_TABLES {
+        sqlx::query(&format!(
+            "UPDATE {table} SET extra_perms = extra_perms - ('g/' || $1) \
+             || jsonb_build_object('g/' || $2, extra_perms->('g/' || $1)) \
+             WHERE extra_perms ? ('g/' || $1)"
+        ))
+        .bind(old_name)
+        .bind(new_name)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query!(
+        "UPDATE folder SET owners = ARRAY_REPLACE(owners, 'g/' || $1, 'g/' || $2) WHERE ('g/' || $1) = ANY(owners)",
         old_name,
         new_name
     )
