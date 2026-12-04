@@ -145,9 +145,9 @@ fn get_workspace_context_tool() -> Tool {
         Tool::new(
             Cow::Borrowed(GET_WORKSPACE_CONTEXT),
             "Your username in a workspace, the folders you can write to there, and the \
-             workspace's skills and instructions, in full. Call it before your first action in a \
-             workspace your instructions do not already describe, or when they point here for \
-             the rest.",
+             workspace's skills and instructions, in full; on a connection to one workspace, all \
+             of your instructions, uncut. Call it before your first action in a workspace your \
+             instructions do not already describe, or when they seem cut short.",
             Arc::new(schema.as_object().unwrap().clone()),
         )
         .with_title("Get workspace context")
@@ -261,10 +261,15 @@ impl<B: McpBackend> SessionRunner<B> {
                         // Connecting succeeds so the client shows why no tool works there.
                         Some(limit @ (McpLimit::Off | McpLimit::Runnables { .. })) =>
                             limit_refusal(&only.id, &limit).message.into_owned(),
-                        _ => self
-                            .backend
-                            .session_instructions(&auth, &only.id, access(&auth, &caller.scope),)
-                            .await?,
+                        _ =>
+                            self.backend
+                                .session_instructions(
+                                    &auth,
+                                    &only.id,
+                                    access(&auth, &caller.scope),
+                                    true,
+                                )
+                                .await?,
                     }
                 )
             }
@@ -475,10 +480,20 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
             };
         let auth = self.auth_in(&caller, &workspace_id).await?;
         if request.name == GET_WORKSPACE_CONTEXT {
-            let text = self
-                .backend
-                .workspace_context(&auth, &workspace_id, access(&auth, &caller.scope))
-                .await?;
+            let access = access(&auth, &caller.scope);
+            // A bound token's instructions are its one workspace's, which a client may have cut.
+            let text = match caller.mode {
+                McpMode::Single(_) => {
+                    self.backend
+                        .session_instructions(&auth, &workspace_id, access, false)
+                        .await?
+                }
+                McpMode::Multi(_) => {
+                    self.backend
+                        .workspace_context(&auth, &workspace_id, access)
+                        .await?
+                }
+            };
             return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
         }
         let result = self

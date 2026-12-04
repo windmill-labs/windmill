@@ -305,12 +305,14 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
     ) -> BackendResult<SessionAccess>;
 
     /// The instructions a client reaching one workspace receives on connecting, built for
-    /// this user and what the token lets them do.
+    /// this user and what the token lets them do; `cut` for `initialize`, whole for
+    /// `get_workspace_context`.
     async fn session_instructions(
         &self,
         auth: &Self::Auth,
         workspace_id: &str,
         access: SessionAccess,
+        cut: bool,
     ) -> BackendResult<String>;
 
     /// The instructions for a client reaching several workspaces: what holds in all of them.

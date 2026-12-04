@@ -296,10 +296,16 @@ async fn appendix(ctx: &Ctx<'_>) -> String {
     text
 }
 
-/// The whole prompt, for a connection that reaches one workspace.
-pub(crate) async fn session_instructions(ctx: &Ctx<'_>, profile: &str) -> String {
+/// The whole prompt, for a connection that reaches one workspace. `initialize` sends it
+/// `cut` for clients that keep only its start; `get_workspace_context` returns it whole.
+pub(crate) async fn session_instructions(ctx: &Ctx<'_>, profile: &str, cut: bool) -> String {
     let profile = profile_for(profile);
-    let mut text = leading(&appendix(ctx).await);
+    let appendix = appendix(ctx).await;
+    let mut text = if cut {
+        format!("{CUT_NOTE}{}", leading(&appendix))
+    } else {
+        whole(&appendix)
+    };
     text.push_str(&render(
         profile,
         ctx.auth.username(),
@@ -309,22 +315,30 @@ pub(crate) async fn session_instructions(ctx: &Ctx<'_>, profile: &str) -> String
 }
 
 /// Some clients keep only the first 4096 characters of the instructions (Claude Code does),
-/// and the rendered prompt alone can fill them, so the workspace's own part goes first, cut
-/// short enough to leave room for the rules; `get_workspace_context` returns it whole.
+/// and the rendered prompt alone can exceed that. So the instructions say up front where to
+/// read them whole, and the workspace's own part goes next, cut short enough to leave room
+/// for the rules.
+const CUT_NOTE: &str = "Some clients cut these instructions short. If they seem to stop \
+                        mid-way, call get_workspace_context: it returns them in full.\n\n";
 const MAX_LEADING_APPENDIX_CHARS: usize = 1500;
 
 fn leading(appendix: &str) -> String {
     let appendix = appendix.trim();
-    if appendix.is_empty() {
-        return String::new();
-    }
     match appendix.char_indices().nth(MAX_LEADING_APPENDIX_CHARS) {
         Some((cut, _)) => format!(
-            "{}\n… [cut short: call get_workspace_context for the rest of the workspace \
-             instructions and skills]\n\n",
+            "{}\n… [cut short: get_workspace_context returns the rest]\n\n",
             &appendix[..cut]
         ),
-        None => format!("{appendix}\n\n"),
+        None => whole(appendix),
+    }
+}
+
+fn whole(appendix: &str) -> String {
+    let appendix = appendix.trim();
+    if appendix.is_empty() {
+        String::new()
+    } else {
+        format!("{appendix}\n\n")
     }
 }
 
