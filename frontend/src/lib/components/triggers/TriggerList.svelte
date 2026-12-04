@@ -100,7 +100,8 @@
 	// The row's buttons show from md up; their menu entries are there for narrower screens.
 	const wide = new MediaQuery('min-width: 768px')
 	// The runnable's path is what lets the runs query use an index: `trigger` has none, so a
-	// trigger with no runs would otherwise scan every job of the workspace.
+	// trigger with no runs would otherwise scan every job of the workspace. The cost: runs made
+	// before the trigger was pointed at its current script or flow are not listed.
 	const runsHref = (path: string, runnablePath: string) =>
 		`/runs?trigger_path=${encodeURIComponent(path)}&job_trigger_kind=${triggerKind}&path=${encodeURIComponent(runnablePath)}`
 	const isAdmin = $derived(
