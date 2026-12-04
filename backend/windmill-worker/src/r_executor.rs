@@ -16,6 +16,7 @@ use windmill_common::{
     sensitive_log_masks,
     utils::calculate_hash,
     worker::{write_file, Connection, RlangAnnotations},
+    workspace_dependencies::clean_lock_from_annotations,
 };
 use windmill_parser::Arg;
 use windmill_parser_r::{parse_r_comments, parse_r_requirements, parse_r_signature};
@@ -252,6 +253,42 @@ struct RDeps {
 }
 
 /// The `major.minor` of the R a lock was resolved under.
+/// A lock the dependency job took from the workspace dependencies, marked by its header.
+fn is_workspace_lock(lock: &str) -> bool {
+    let header = format!(
+        "{} workspace-dependencies",
+        ScriptLang::Rlang.as_comment_lit()
+    );
+    lock.lines().any(|l| l.starts_with(&header))
+}
+
+/// A workspace renv.lock is run as written, never resolved again, so the versions stay the ones
+/// the workspace chose: the packages the code uses that it does not hold are only reported.
+/// Those may still load, from the R installation itself.
+pub async fn check_workspace_lock(
+    job_id: &Uuid,
+    w_id: &str,
+    code: &str,
+    lock: &str,
+    conn: &Connection,
+) -> Result<(), Error> {
+    let gaps = RDeps::parse(code)?.lock_gaps(lock).map_err(|e| {
+        Error::ExecutionErr(format!(
+            "the workspace dependencies are not a valid renv.lock: {e}"
+        ))
+    })?;
+    let message = if gaps.is_empty() {
+        "\nusing the workspace renv.lock\n".to_string()
+    } else {
+        format!(
+            "\nusing the workspace renv.lock, which does not cover {}: add them to the workspace dependencies\n",
+            gaps.join(", ")
+        )
+    };
+    append_logs(job_id, w_id, message, conn).await;
+    Ok(())
+}
+
 fn lock_r_minor(lockfile: &str) -> Option<String> {
     let lock: serde_json::Value = serde_json::from_str(lockfile).ok()?;
     let version = lock.get("R")?.get("Version")?.as_str()?;
@@ -353,6 +390,8 @@ pub(crate) struct JobHandlerInput<'a> {
     pub mem_peak: &'a mut i32,
     pub occupancy_metrics: &'a mut OccupancyMetrics,
     pub requirements_o: Option<&'a String>,
+    /// The workspace renv.lock that applies to a script run without a deployed lock.
+    pub workspace_lock: Option<String>,
     pub shared_mount: &'a str,
     pub worker_name: &'a str,
 }
@@ -382,11 +421,30 @@ pub async fn handle_r_job<'a>(
     // A lock that misses a package the code needs is resolved again rather than trusted: a lock
     // stored by a dependency job that scanned no code holds only renv, and a preview can carry
     // the lock of code since edited.
-    let deployed_lock = match args
+    let requirements = args
         .requirements_o
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-    {
+        .filter(|l| !l.is_empty());
+    let workspace_lock = match requirements {
+        Some(lock) if is_workspace_lock(lock) => {
+            Some(clean_lock_from_annotations(lock, ScriptLang::Rlang))
+        }
+        Some(_) => None,
+        None => args.workspace_lock.take(),
+    };
+    let deployed_lock = match requirements.filter(|_| workspace_lock.is_none()) {
+        _ if workspace_lock.is_some() => {
+            let lock = workspace_lock.unwrap();
+            check_workspace_lock(
+                &args.job.id,
+                &args.job.workspace_id,
+                args.inner_content,
+                &lock,
+                args.conn,
+            )
+            .await?;
+            Some(lock)
+        }
         Some(lock) => {
             match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
                 Ok(missing) if missing.is_empty() => {

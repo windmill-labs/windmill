@@ -7616,7 +7616,21 @@ mount {{
                         "Inline execution is not yet supported for this language".to_string(),
                     ));
                 }
+                let workspace_lock = match lock {
+                    Some(_) => None,
+                    None => WorkspaceDependenciesPrefetched::extract(
+                        &code,
+                        language,
+                        &job.workspace_id,
+                        &None,
+                        job.runnable_path(),
+                        conn.clone(),
+                    )
+                    .await?
+                    .get_r()?,
+                };
                 Box::pin(handle_r_job(JobHandlerInputRlang {
+                    workspace_lock,
                     mem_peak,
                     canceled_by,
                     job,

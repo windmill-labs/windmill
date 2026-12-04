@@ -3796,8 +3796,19 @@ async fn capture_dependency_job(
             .await?
         }
         #[cfg(feature = "rlang")]
-        ScriptLang::Rlang => {
-            r_executor::resolve(
+        ScriptLang::Rlang => match workspace_dependencies.get_r()? {
+            Some(lock) => {
+                r_executor::check_workspace_lock(
+                    job_id,
+                    w_id,
+                    job_raw_code,
+                    &lock,
+                    &Connection::Sql(db.clone()),
+                )
+                .await?;
+                lock
+            }
+            None => r_executor::resolve(
                 job_id,
                 job_raw_code,
                 mem_peak,
@@ -3809,8 +3820,8 @@ async fn capture_dependency_job(
                 false,
                 &r_executor::RRuntime::for_code(job_raw_code).await?,
             )
-            .await?
-        }
+            .await?,
+        },
         ScriptLang::Powershell => workspace_dependencies.get_powershell()?.unwrap_or_default(),
         // for related places search: ADD_NEW_LANG
         _ => "".to_owned(),
