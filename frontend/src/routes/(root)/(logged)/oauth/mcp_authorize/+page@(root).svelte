@@ -625,12 +625,14 @@
 						/>
 					{/if}
 					{#if adminSomewhere && !admin && !superAdmin}
-						<AdminRelianceNotice
-							noun="connection"
-							workspaceIds={coversAll ? undefined : coveredIds}
-							{scopes}
-							readOnly={access === 'read'}
-						/>
+						<div class="mt-2">
+							<AdminRelianceNotice
+								noun="connection"
+								workspaceIds={coversAll ? undefined : coveredIds}
+								{scopes}
+								readOnly={access === 'read'}
+							/>
+						</div>
 					{/if}
 				</div>
 			{/if}
