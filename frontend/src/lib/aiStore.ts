@@ -223,7 +223,8 @@ function buildCopilotInfo(aiConfig: AIConfig, userDisabled: boolean): CopilotInf
 			modelPricing: {},
 			// An exhausted free grant lands here — no providers, but the reason AI is off
 			// is "you used it up", not "you never set it up".
-			freeTier: aiConfig.free_tier
+			freeTier: aiConfig.free_tier,
+			workspaceModelsDisabled: aiConfig.workspace_models_in_flows_disabled === true
 		}
 	}
 }

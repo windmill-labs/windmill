@@ -122,7 +122,7 @@
 
 				{#if runId}
 					<Button
-						href={`run/${runId}`}
+						href={`run/${runId}?workspace=${log.workspace_id}`}
 						variant="default"
 						unifiedSize="md"
 						target="_blank"

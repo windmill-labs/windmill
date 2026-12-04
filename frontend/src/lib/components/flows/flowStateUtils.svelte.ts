@@ -213,7 +213,7 @@ export async function createAiAgent(
 	chatInputEnabled = false,
 	workspace?: string
 ): Promise<[FlowModule, FlowModuleState]> {
-	const providerValue = await newWorkspaceAgentProvider(workspace)
+	const providerValue = agentPath ? undefined : await newWorkspaceAgentProvider(workspace)
 
 	// A step linked to a saved agent reads its brain and tools from the resource, so it carries only
 	// the flow-local inputs: seeding `provider` would leave a transform it never reads.
@@ -224,7 +224,7 @@ export async function createAiAgent(
 			...(agentPath ? { agent: agentPath } : {}),
 			tools: [],
 			input_transforms: {
-				...(agentPath
+				...(!providerValue
 					? {}
 					: {
 							provider: { type: 'static', value: providerValue },

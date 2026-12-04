@@ -368,7 +368,8 @@
 					: undefined,
 		sections: viewWorkspace
 			? workspaceSections
-			: !modelEditable
+			: // A model picked here would still run on the workspace models the flow fixes.
+				!modelEditable || (workspaceOff && onWorkspace && !resourceEditable)
 				? undefined
 				: [
 						{

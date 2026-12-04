@@ -237,7 +237,11 @@
 		{#if row.disabled}
 			<!-- A value the chat cannot change: shown so the menu keeps its shape, with why on hover. -->
 			<Tooltip class="w-full" disablePopup={!row.tooltip}>
-				<div class={twMerge(ROW_CLASS, 'cursor-not-allowed opacity-50 hover:bg-transparent')}>
+				<div
+					role="menuitem"
+					aria-disabled="true"
+					class={twMerge(ROW_CLASS, 'cursor-not-allowed opacity-50 hover:bg-transparent')}
+				>
 					{#if row.icon}
 						<row.icon size={14} {...row.iconProps} class="shrink-0" />
 					{/if}

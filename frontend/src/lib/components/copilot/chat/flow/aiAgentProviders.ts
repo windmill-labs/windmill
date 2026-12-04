@@ -150,7 +150,10 @@ function offers(catalog: AiAgentProviderCatalog, provider: ProviderConfig): bool
 		)
 	}
 	return catalog.options.some(
-		(o) => o.resourceRef === provider.resource && o.kind === provider.kind
+		(o) =>
+			o.resourceRef === provider.resource &&
+			o.kind === provider.kind &&
+			(!rulesOutOtherModels(o) || o.models.ids.includes(provider.model))
 	)
 }
 

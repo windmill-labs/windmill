@@ -210,7 +210,8 @@ waits that long for the result, then the call continues in the background.
   enabled in the workspace AI settings, with no resource of its own: the model must be one enabled
   there for that kind, and the kind cannot be `googleai` or `aws_bedrock`. Such a step needs no AI
   resource, the workspace's output limits apply to it, and anyone who can run the flow can use it,
-  but a flow whose `job_token_scopes` restrict its token must include `ai:write`.
+  but a flow whose `job_token_scopes` restrict its token must include `ai:write`. It is refused
+  while the AI settings turn workspace models off for flows.
   Static is right for a flow run from a form; a chat flow wires its
   fields to flow inputs instead — see below
 
