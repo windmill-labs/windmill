@@ -22,9 +22,17 @@
 		tagPlaceholder?: string
 		/** Seeded when the custom timeout is turned on. */
 		defaultTimeout?: number
+		/** Whether the script imports other workspace scripts. */
+		usesWorkspaceScripts?: Promise<boolean>
 	}
 
-	let { script = $bindable(), workspaceId, tagPlaceholder, defaultTimeout = 300 }: Props = $props()
+	let {
+		script = $bindable(),
+		workspaceId,
+		tagPlaceholder,
+		defaultTimeout = 300,
+		usesWorkspaceScripts
+	}: Props = $props()
 
 	const DEDICATED_WORKER_LANGUAGES = ['bun', 'bunnative', 'python3', 'deno']
 
@@ -88,6 +96,7 @@
 		<DedicatedWorkersSetting
 			kind="script"
 			bind:dedicatedWorker={script.dedicated_worker}
+			{usesWorkspaceScripts}
 			unsupportedReason={script.language && !DEDICATED_WORKER_LANGUAGES.includes(script.language)
 				? 'Only for Python, Bun and Deno scripts. Other languages start no full runtime, so they already run about as fast.'
 				: undefined}

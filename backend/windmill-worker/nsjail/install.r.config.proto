@@ -96,6 +96,13 @@ mount {
 }
 
 mount {
+    src: "{LIB_ROOT}"
+    dst: "{LIB_ROOT}"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
     src: "{PKG_DIR}"
     dst: "/install"
     is_bind: true

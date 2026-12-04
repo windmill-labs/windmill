@@ -27,12 +27,10 @@
 	import {
 		ClipboardCopy,
 		Download,
-		PanelRightOpen,
 		Table2,
 		Braces,
 		Brackets,
 		Highlighter,
-		ArrowDownFromLine,
 		Database,
 		Eye,
 		FileImage,
@@ -58,10 +56,14 @@
 	} from '$lib/utils/approvalResultUrls'
 	import { markdownProse } from './markdownProse'
 	import Toggle from './Toggle.svelte'
-	import FileDownload from './common/fileDownload/FileDownload.svelte'
+	import S3ObjectHeader from './common/fileDownload/S3ObjectHeader.svelte'
+	import S3TextPreview from './common/fileDownload/S3TextPreview.svelte'
+	import AuthedFileUrl from './common/fileDownload/AuthedFileUrl.svelte'
 
 	import S3ObjectTable from './common/fileDownload/S3ObjectTable.svelte'
+	import { S3TableView } from './common/fileDownload/s3TableView.svelte'
 	import { serverTableFormat } from './s3TableOps'
+	import { isMarkdownFile } from './common/fileDownload/FileTextPreview.svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import MapResult from './MapResult.svelte'
@@ -199,7 +201,6 @@
 		loading = false,
 		growVertical = false
 	}: Props = $props()
-	let s3FileDisplayRawMode = $state(false)
 	/** What a max-iterations failure got through before it gave up, if this is one.
 	 *  Empty for a run that failed before the worker tagged anything, and for one
 	 *  that predates the tags reaching this payload at all — in which case the
@@ -225,6 +226,21 @@
 			url += `&${s3object.presigned}`
 		}
 		return url
+	}
+
+	function s3PreviewKind(
+		key: unknown
+	): 'table' | 'image' | 'pdf' | 'text' | 'markdown' | undefined {
+		if (typeof key !== 'string') return undefined
+		// Previews read the file with the viewer's rights: a logged-out viewer outside an app (a
+		// public run page) has none, and gets the download only.
+		if (!$userStore && !appPath) return undefined
+		if (serverTableFormat(key)) return 'table'
+		if (isS3ImageKey(key)) return 'image'
+		if (key.endsWith('.pdf')) return 'pdf'
+		if (/\.(txt|log)$/i.test(key)) return 'text'
+		if (isMarkdownFile(key)) return 'markdown'
+		return undefined
 	}
 
 	function isTableRow(result: any): boolean {
@@ -524,8 +540,9 @@
 		// early returns below would keep a previous `render_all` or table's flags.
 		is_render_all = false
 		download_as_csv = false
-		if (typeof result === 'string' && result.match(/s3:\/\/[^/]*\/.+/)) {
-			largeObject = true
+		// The whole string, on one line: text that mentions an `s3://` URI is a plain string.
+		if (typeof result === 'string' && result.match(/^s3:\/\/[^/]*\/.+$/)) {
+			largeObject = false
 			return 's3object'
 		}
 		try {
@@ -709,6 +726,8 @@
 
 	let jsonViewer: Drawer | undefined = $state()
 	let s3FileViewer: S3FilePicker | undefined = $state()
+	// The file browser is only mounted with the result's controls.
+	let canExplore = $derived(!!$userStore && !disableExpand && !noControls)
 
 	function checkIfHasBigInt(result: any) {
 		if (typeof result === 'number' && Number.isInteger(result) && !Number.isSafeInteger(result)) {
@@ -890,7 +909,58 @@
 
 	let globalForceJson: boolean = $state(false)
 
-	let seeS3PreviewFileFromList = $state('')
+	// Rows of an S3 list whose preview is open, and those opened once: a hidden preview stays
+	// mounted, so a table keeps its rows, scroll and search. By row index, since a list can
+	// repeat a key; tied to the result so another result starts closed.
+	let s3ListPreviews: { result: unknown; open: number[]; mounted: number[] } = $state.raw({
+		result: undefined,
+		open: [],
+		mounted: []
+	})
+	let s3ListOpen = $derived(s3ListPreviews.result === result ? s3ListPreviews.open : [])
+	let s3ListMounted = $derived(s3ListPreviews.result === result ? s3ListPreviews.mounted : [])
+	function toggleS3ListPreview(index: number) {
+		const open = s3ListOpen.includes(index)
+		s3ListPreviews = {
+			result,
+			open: open ? s3ListOpen.filter((i) => i !== index) : [...s3ListOpen, index],
+			mounted: s3ListMounted.includes(index) ? s3ListMounted : [...s3ListMounted, index]
+		}
+	}
+	// The two below are also tied to the result: a rerun that writes the same key is a new file,
+	// and must not open with the previous run's filters or separator.
+	// Keyed by storage too: the same key in two storages is two files.
+	function s3FileId(s3object: { s3: string; storage?: string }) {
+		return `${s3object.storage ?? ''}\u0000${s3object.s3}`
+	}
+	/** The markdown files shown as their source rather than rendered, by `s3FileId`. */
+	let markdownSource: { result: unknown; ids: string[] } = $state.raw({
+		result: undefined,
+		ids: []
+	})
+	let markdownSourceIds = $derived(markdownSource.result === result ? markdownSource.ids : [])
+	function showsMarkdownSource(s3object: { s3: string; storage?: string }) {
+		return markdownSourceIds.includes(s3FileId(s3object))
+	}
+	function setMarkdownSource(s3object: { s3: string; storage?: string }, source: boolean) {
+		const id = s3FileId(s3object)
+		markdownSource = {
+			result,
+			ids: source ? [...markdownSourceIds, id] : markdownSourceIds.filter((i) => i !== id)
+		}
+	}
+	// Not reactive: filled while rendering, each entry holding its own state.
+	let s3TableViews: { result: unknown; views: Map<string, S3TableView> } = {
+		result: undefined,
+		views: new Map()
+	}
+	function s3TableView(s3object: { s3: string; storage?: string }) {
+		if (s3TableViews.result !== result) s3TableViews = { result, views: new Map() }
+		const id = s3FileId(s3object)
+		let view = s3TableViews.views.get(id)
+		if (!view) s3TableViews.views.set(id, (view = new S3TableView()))
+		return view
+	}
 
 	const disableTooltips = hasContext('disableTooltips')
 		? getContext('disableTooltips') === true
@@ -1036,6 +1106,52 @@
 	let dbtRun = $derived(parseDbtRun(result))
 </script>
 
+{#snippet s3Preview(s3object: {
+	s3: string
+	storage?: string
+	presigned?: string
+	disable_download?: boolean
+})}
+	{@const kind = s3PreviewKind(s3object?.s3)}
+	{#if kind === 'table'}
+		<S3ObjectTable {s3object} {workspaceId} {appPath} view={s3TableView(s3object)} />
+	{:else if kind === 'image'}
+		<AuthedFileUrl url={s3DisplayUrl(s3object)}>
+			{#snippet children(src)}
+				<div class="h-full p-3">
+					<ExpandableImage
+						alt="Preview of {s3object?.s3}"
+						title={s3object?.s3}
+						class="w-auto h-full"
+						{src}
+						onOpen={openS3Image(s3object)}
+					/>
+				</div>
+			{/snippet}
+		</AuthedFileUrl>
+	{:else if kind === 'pdf'}
+		<AuthedFileUrl url={s3DisplayUrl(s3object)}>
+			{#snippet children(src)}
+				<div class="h-96 overflow-hidden" data-interactive>
+					{#await import('$lib/components/display/PdfViewer.svelte')}
+						<Loader2 class="animate-spin" />
+					{:then Module}
+						<Module.default allowFullscreen source={src} />
+					{/await}
+				</div>
+			{/snippet}
+		</AuthedFileUrl>
+	{:else if kind === 'text' || kind === 'markdown'}
+		<S3TextPreview
+			{s3object}
+			{workspaceId}
+			{appPath}
+			markdown={kind === 'markdown'}
+			markdownSource={showsMarkdownSource(s3object)}
+		/>
+	{/if}
+{/snippet}
+
 <HighlightTheme />
 
 {#if dataTests}
@@ -1153,7 +1269,7 @@
 					class="text-primary text-sm flex flex-row gap-2 items-center"
 					bind:clientHeight={resultHeaderHeight}
 				>
-					{#if !hideAsJson && !['json', 's3object'].includes(resultKind ?? '') && typeof result === 'object'}<ToggleButtonGroup
+					{#if !hideAsJson && resultKind !== 'json' && (typeof result === 'object' || resultKind === 's3object')}<ToggleButtonGroup
 							selected={forceJson ? 'json' : resultKind?.startsWith('table-') ? 'table' : 'pretty'}
 							on:selected={(ev) => {
 								forceJson = ev.detail === 'json'
@@ -1471,158 +1587,65 @@
 					{/if}
 				{:else if !forceJson && resultKind === 's3object'}
 					{@const s3object = parseS3Object(result) as typeof result}
-					<div
-						class="h-full w-full {typeof s3object?.s3 === 'string' &&
-						s3object?.s3?.endsWith('.parquet')
-							? 'h-min-[600px]'
-							: ''}"
-					>
-						<div class="flex flex-col gap-2">
-							<Toggle
-								class="flex"
-								bind:checked={s3FileDisplayRawMode}
-								size="xs"
-								options={{ right: 'Raw S3 object' }}
-							/>
-
-							{#if s3FileDisplayRawMode}
-								<Highlight
-									class=""
-									language={json}
-									code={toJsonStr(s3object).replace(/\\n/g, '\n')}
-								/>
-								{#if $userStore}
-									<button
-										class="text-secondary underline text-2xs whitespace-nowrap"
-										onclick={() => {
-											s3FileViewer?.open?.(s3object)
-										}}
-										><span class="flex items-center gap-1"
-											><PanelRightOpen size={12} />object store explorer<Tooltip
-												>Require admin privilege or "S3 resource details and content can be accessed
-												by all users of this workspace" of S3 Storage to be set in the workspace
-												settings</Tooltip
-											></span
-										>
-									</button>
-								{/if}
-							{:else if !s3object?.disable_download}
-								<FileDownload {workspaceId} {s3object} {appPath} />
-								{#if $userStore}
-									<button
-										class="text-secondary underline text-2xs whitespace-nowrap"
-										onclick={() => {
-											s3FileViewer?.open?.(s3object)
-										}}
-										><span class="flex items-center gap-1"
-											><PanelRightOpen size={12} />object store explorer<Tooltip
-												>Require admin privilege or "S3 resource details and content can be accessed
-												by all users of this workspace" of S3 Storage to be set in the workspace
-												settings</Tooltip
-											></span
-										>
-									</button>
-								{/if}
-							{/if}
-						</div>
+					<div class="h-full w-full pt-2">
 						{#if typeof s3object?.s3 === 'string'}
-							{#if serverTableFormat(s3object.s3)}
-								{#key s3object.s3}
-									<S3ObjectTable {s3object} {workspaceId} {appPath} />
-								{/key}
-							{:else if isS3ImageKey(s3object?.s3 ?? '')}
-								<div class="h-full mt-2">
-									<ExpandableImage
-										alt="preview rendered"
-										title={s3object?.s3}
-										class="w-auto h-full"
-										src={s3DisplayUrl(s3object)}
-										onOpen={openS3Image(s3object)}
+							<!-- One card: the header, then the preview flush below a separator, as in the S3
+							     file browser. -->
+							<div class="rounded-md border bg-surface overflow-hidden">
+								<div class="px-3 py-2">
+									<S3ObjectHeader
+										{s3object}
+										{workspaceId}
+										{appPath}
+										onExplore={canExplore ? () => s3FileViewer?.open?.(s3object) : undefined}
+										markdownSource={s3PreviewKind(s3object.s3) === 'markdown'
+											? showsMarkdownSource(s3object)
+											: undefined}
+										onMarkdownSource={(source) => setMarkdownSource(s3object, source)}
 									/>
 								</div>
-							{:else if s3object?.s3?.endsWith('.pdf')}
-								<div class="h-96 mt-2 border">
-									{#await import('$lib/components/display/PdfViewer.svelte')}
-										<Loader2 class="animate-spin" />
-									{:then Module}
-										<Module.default allowFullscreen source={s3DisplayUrl(s3object)} />
-									{/await}
-								</div>
-							{/if}
+								{#if s3PreviewKind(s3object.s3)}
+									<div class="border-t">
+										{#key s3object.s3}
+											{@render s3Preview(s3object)}
+										{/key}
+									</div>
+								{/if}
+							</div>
 						{/if}
 					</div>
 				{:else if !forceJson && resultKind === 's3object-list'}
-					<div class="h-full w-full">
+					<div class="h-full w-full pt-2">
 						<div class="flex flex-col gap-2">
-							<Toggle
-								class="flex mt-1"
-								bind:checked={s3FileDisplayRawMode}
-								size="xs"
-								options={{ right: 'Raw S3 object' }}
-							/>
-							{#each result as _s3object}
-								{@const s3object = parseS3Object(_s3object) as typeof _s3object}
-								{#if s3FileDisplayRawMode}
-									<Highlight
-										class=""
-										language={json}
-										code={toJsonStr(s3object).replace(/\\n/g, '\n')}
-									/>
-									<button
-										class="text-primary text-2xs whitespace-nowrap"
-										onclick={() => {
-											s3FileViewer?.open?.(s3object)
-										}}
-										><span class="flex items-center gap-1"
-											><PanelRightOpen size={12} />open preview</span
-										>
-									</button>
-								{:else if !s3object?.disable_download}
-									<FileDownload {workspaceId} {s3object} {appPath} />
-								{:else}
-									<div class="flex text-primary pt-2">{s3object?.s3} (download disabled)</div>
-								{/if}
-								{#if typeof s3object?.s3 === 'string' && serverTableFormat(s3object.s3)}
-									{#if seeS3PreviewFileFromList == s3object?.s3}
-										<S3ObjectTable {s3object} {workspaceId} {appPath} />{:else}
-										<button
-											class="text-primary whitespace-nowrap flex gap-2 items-center"
-											onclick={() => {
-												seeS3PreviewFileFromList = s3object?.s3
-											}}
-											>open table preview <ArrowDownFromLine />
-										</button>
-									{/if}
-								{:else if isS3ImageKey(s3object?.s3 ?? '')}
-									{#if seeS3PreviewFileFromList == s3object?.s3}
-										<div class="h-full mt-2">
-											<ExpandableImage
-												alt="preview rendered"
-												title={s3object?.s3}
-												class="w-auto h-full"
-												src={s3DisplayUrl(s3object)}
-												onOpen={openS3Image(s3object)}
+							<div class="rounded-md border bg-surface divide-y overflow-hidden">
+								{#each result as _s3object, index}
+									{@const s3object = parseS3Object(_s3object) as typeof _s3object}
+									{@const kind = s3PreviewKind(s3object?.s3)}
+									{@const collapsible = kind !== undefined && kind !== 'pdf'}
+									{@const previewOpen = s3ListOpen.includes(index)}
+									<div class="flex flex-col">
+										<div class="px-3 py-2">
+											<S3ObjectHeader
+												{s3object}
+												{workspaceId}
+												{appPath}
+												onExplore={canExplore ? () => s3FileViewer?.open?.(s3object) : undefined}
+												previewOpen={collapsible ? previewOpen : undefined}
+												onTogglePreview={() => toggleS3ListPreview(index)}
+												markdownSource={kind === 'markdown' && previewOpen
+													? showsMarkdownSource(s3object)
+													: undefined}
+												onMarkdownSource={(source) => setMarkdownSource(s3object, source)}
 											/>
 										</div>
-									{:else}
-										<button
-											class="text-primary whitespace-nowrap flex gap-2 items-center"
-											onclick={() => {
-												seeS3PreviewFileFromList = s3object?.s3
-											}}
-											>open image preview <ArrowDownFromLine />
-										</button>
-									{/if}
-								{:else if s3object?.s3?.endsWith('.pdf')}
-									<div class="h-96 mt-2 border" data-interactive>
-										{#await import('$lib/components/display/PdfViewer.svelte')}
-											<Loader2 class="animate-spin" />
-										{:then Module}
-											<Module.default allowFullscreen source={s3DisplayUrl(s3object)} />
-										{/await}
+										{#if kind !== undefined && (!collapsible || s3ListMounted.includes(index))}
+											<div class="border-t" class:hidden={collapsible && !previewOpen}>
+												{@render s3Preview(s3object)}
+											</div>
+										{/if}
 									</div>
-								{/if}
-							{/each}
+								{/each}
+							</div>
 						</div>
 					</div>
 				{:else if !forceJson && resultKind === 'aiagent'}

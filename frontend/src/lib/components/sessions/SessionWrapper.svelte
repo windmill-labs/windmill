@@ -33,7 +33,7 @@
 	import SessionMoveModal from './SessionMoveModal.svelte'
 	import { flushPendingSaves, moveSessionToFork, type MoveTarget } from './moveSessionToFork'
 	import { maskHasDraftRow } from './modifiedItemsMask'
-	import { localRunEnded, localRunStarted } from './sessionSync.svelte'
+	import { localRunEnded, localRunStarted, takeOver } from './sessionSync.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { truncate } from '$lib/utils'
 	import Toggle from '$lib/components/Toggle.svelte'
@@ -45,6 +45,7 @@
 		ArchiveRestore,
 		EllipsisVertical,
 		GitFork,
+		MonitorUp,
 		Pencil,
 		Trash2
 	} from 'lucide-svelte'
@@ -618,6 +619,10 @@
 		}
 	}
 
+	const heldElsewhere = $derived(runtime?.manager.runHeldElsewhere ?? false)
+	// Set by the click; any change of the hold resets it.
+	let takingOver: boolean = $derived(heldElsewhere && false)
+
 	// Chrome shared by the banners stacked above the composer, so restyling one
 	// can't leave the others behind. Each supplies its own background: two bg-*
 	// utilities on one element resolve by stylesheet order, not attribute order.
@@ -687,6 +692,28 @@
 						onclick={() => setSessionArchived(session.id, false)}
 					>
 						Unarchive
+					</Button>
+				</div>
+			{/if}
+			{#if heldElsewhere}
+				<div class="{bannerClass} bg-surface-tertiary" role="status">
+					<div class="flex flex-row items-center gap-2 min-w-0">
+						<MonitorUp class="w-4 h-4 shrink-0 text-tertiary" />
+						<span class="text-primary min-w-0 break-words">
+							This session is running in another browser tab.
+						</span>
+					</div>
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						loading={takingOver}
+						title="Stop the turn in the other tab and continue here"
+						onclick={() => {
+							takingOver = true
+							takeOver(session.id)
+						}}
+					>
+						Take over here
 					</Button>
 				</div>
 			{/if}

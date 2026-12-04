@@ -1773,6 +1773,26 @@ pub struct DataTable {
     /// makes repo write access a second door onto the access decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<DataTablePermissions>,
+    /// Tables a copy with data copies without their rows, as `[schema.]name` patterns where `*`
+    /// matches any characters and an unqualified name matches in every schema. Read from the entry
+    /// that owns the database, when a fork copies it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_only_tables: Vec<String>,
+}
+
+/// A `schema_only_tables` pattern as the `LIKE` patterns its schema and name match: `*` is any
+/// characters, and the rest is taken literally.
+pub fn schema_only_table_like(pattern: &str) -> (String, String) {
+    let like = |part: &str| {
+        part.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+            .replace('*', "%")
+    };
+    match pattern.split_once('.') {
+        Some((schema, name)) => (like(schema), like(name)),
+        None => ("%".to_string(), like(pattern)),
+    }
 }
 
 /// A pointer at another workspace's data table entry.
@@ -1820,6 +1840,15 @@ const DATATABLE_REFERENCE_MAX_DEPTH: usize = 20;
 /// `permissions` beside it. Called wherever an entry is persisted, so nothing downstream has to
 /// handle an entry that is both or neither, or a clone with a decision of its own.
 pub fn validate_datatable_shape(name: &str, dt: &DataTable) -> Result<()> {
+    for pattern in &dt.schema_only_tables {
+        let parts: Vec<&str> = pattern.split('.').collect();
+        if parts.len() > 2 || parts.iter().any(|p| p.is_empty() || p.trim() != *p) {
+            return Err(Error::BadRequest(format!(
+                "Data table '{name}': schema-only table pattern '{pattern}' must be a table name or \
+                 schema.table, where * matches any characters"
+            )));
+        }
+    }
     if dt.governed_by.is_some() && (dt.database.is_none() || dt.permissions.is_some()) {
         return Err(Error::BadRequest(format!(
             "Data table '{name}' is a clone, which owns a database and takes its roles from the \
@@ -4288,6 +4317,17 @@ mod tests {
     }
 
     #[test]
+    fn schema_only_table_patterns_take_only_star_as_a_wildcard() {
+        let like = |p: &str| {
+            let (schema, name) = schema_only_table_like(p);
+            format!("{schema}|{name}")
+        };
+        assert_eq!(like("history_*"), "%|history\\_%");
+        assert_eq!(like("archive.*"), "archive|%");
+        assert_eq!(like("a%b\\c"), "%|a\\%b\\\\c");
+    }
+
+    #[test]
     fn an_entry_owns_a_database_or_points_at_one_but_never_both() {
         let terminal = DataTable {
             database: Some(DataTableDatabase {
@@ -4299,6 +4339,7 @@ mod tests {
             forked_from: None,
             migrations_enabled: None,
             permissions: None,
+            schema_only_tables: vec![],
         };
         assert!(validate_datatable_shape("main", &terminal).is_ok());
 

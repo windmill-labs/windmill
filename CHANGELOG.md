@@ -1,5 +1,79 @@
 # Changelog
 
+## [1.897.0](https://github.com/windmill-labs/windmill/compare/v1.896.0...v1.897.0) (2026-12-04)
+
+
+### Features
+
+* approve-only mcp connect page ([#12785](https://github.com/windmill-labs/windmill/issues/12785)) ([5eff9aa](https://github.com/windmill-labs/windmill/commit/5eff9aa1ac82a036c2edc65810a763ded0ee3498))
+* cap mcp access per workspace role ([#12771](https://github.com/windmill-labs/windmill/issues/12771)) ([b936016](https://github.com/windmill-labs/windmill/commit/b936016dc22d3d9ed1753ef2769f5835f9192e98))
+* record the token that started a run and link runs to their trigger ([#12820](https://github.com/windmill-labs/windmill/issues/12820)) ([0d6d287](https://github.com/windmill-labs/windmill/commit/0d6d287df6d1178a585b9eef352e78b6e6dc9b53))
+* run a workspace's post-fork script in each new fork ([#12850](https://github.com/windmill-labs/windmill/issues/12850)) ([4ef4810](https://github.com/windmill-labs/windmill/commit/4ef48101efac8440b958b4b93fd21999ed124830))
+* show s3 object results as a card with text and markdown previews ([#12714](https://github.com/windmill-labs/windmill/issues/12714)) ([ccb00b6](https://github.com/windmill-labs/windmill/commit/ccb00b6daa5d637614644b31c38879fd9832dceb))
+
+
+### Bug Fixes
+
+* **apps:** require the app policy on value deploys ([#12829](https://github.com/windmill-labs/windmill/issues/12829)) ([708643b](https://github.com/windmill-labs/windmill/commit/708643b879144df7b88ecc3e92de858b67ad5db2))
+* chat model menu loading rows, hover and empty-resource text ([#12839](https://github.com/windmill-labs/windmill/issues/12839)) ([10c3bdc](https://github.com/windmill-labs/windmill/commit/10c3bdc2c7346c81052610b8306d5d4bfb0122e0))
+* clear cached identities of a deleted workspace on every server ([#12837](https://github.com/windmill-labs/windmill/issues/12837)) ([5ba9b49](https://github.com/windmill-labs/windmill/commit/5ba9b491d2eb9d923055e534d657feeec8d1d12a))
+* end job tokens with their job ([#12822](https://github.com/windmill-labs/windmill/issues/12822)) ([3289021](https://github.com/windmill-labs/windmill/commit/32890219e7153df4217f22c11485c642a4dc926c))
+* let data table forks copy foreign servers ([#12848](https://github.com/windmill-labs/windmill/issues/12848)) ([6877dd8](https://github.com/windmill-labs/windmill/commit/6877dd8ed680537422a7bc9d2ef376da694abfbe))
+* run dedicated worker jobs with their own token ([#12796](https://github.com/windmill-labs/windmill/issues/12796)) ([741f5c3](https://github.com/windmill-labs/windmill/commit/741f5c305ece4fcced4951d91903bf0a1676ea3c))
+* serve /api/ee_license with the public-app cors layer ([#12836](https://github.com/windmill-labs/windmill/issues/12836)) ([ca80005](https://github.com/windmill-labs/windmill/commit/ca80005596cca314a04ba224f9b683ca74eba698))
+
+
+### Performance Improvements
+
+* bound the trigger and token filters links open ([#12847](https://github.com/windmill-labs/windmill/issues/12847)) ([44a43e5](https://github.com/windmill-labs/windmill/commit/44a43e59868c8c103e410e946eb7fd66e63c02cd))
+* look the audit entry's token up once ([#12844](https://github.com/windmill-labs/windmill/issues/12844)) ([8d5bfca](https://github.com/windmill-labs/windmill/commit/8d5bfcad572805b63594ef0dc96bb003685b3a27))
+
+## [1.896.0](https://github.com/windmill-labs/windmill/compare/v1.895.1...v1.896.0) (2026-12-02)
+
+
+### Features
+
+* draw result images and files in the run card, with a Download button ([#12769](https://github.com/windmill-labs/windmill/issues/12769)) ([d303cb8](https://github.com/windmill-labs/windmill/commit/d303cb855a33b970fb69331d1caa86095b1bbe01))
+* grant and remove access from the access view ([#12143](https://github.com/windmill-labs/windmill/issues/12143)) ([9f7d00e](https://github.com/windmill-labs/windmill/commit/9f7d00ef4e1391eb697f37b4bdeae779eaeda30f))
+* let a data table name tables its forks copy without rows ([#12825](https://github.com/windmill-labs/windmill/issues/12825)) ([76bfdf3](https://github.com/windmill-labs/windmill/commit/76bfdf32a98b81cbde7871e936e4200c47d3ffec))
+* require typing the workspace ID to archive or delete a root workspace ([#12821](https://github.com/windmill-labs/windmill/issues/12821)) ([48d2b46](https://github.com/windmill-labs/windmill/commit/48d2b46a6534f524675bdacafed0e095f84ca11b))
+* show run image results to the in-app AI chat's model ([#12789](https://github.com/windmill-labs/windmill/issues/12789)) ([1dedda7](https://github.com/windmill-labs/windmill/commit/1dedda79ca3be13969c8fc6e58ed2a328907a9dd))
+
+
+### Bug Fixes
+
+* accept instance groups as g/ principals in deploy identity checks ([#12823](https://github.com/windmill-labs/windmill/issues/12823)) ([5cf82bc](https://github.com/windmill-labs/windmill/commit/5cf82bcbb8c6a507368be393907898c44bd187fd))
+* forward the browser's host from the dev proxy to the backend ([#12818](https://github.com/windmill-labs/windmill/issues/12818)) ([0dd0a78](https://github.com/windmill-labs/windmill/commit/0dd0a78384e24dc57bfc648762e79420877966c2))
+* load the sandboxed app viewer when a stylesheet is refused ([#12815](https://github.com/windmill-labs/windmill/issues/12815)) ([047e153](https://github.com/windmill-labs/windmill/commit/047e1530c0d9c00e65813ac82deacd1ebfa2a4fb))
+* show only the edition on /api/version to logged-out callers ([#12812](https://github.com/windmill-labs/windmill/issues/12812)) ([61c4ae6](https://github.com/windmill-labs/windmill/commit/61c4ae6d61c50771a4df8c878123a519f606fbd0))
+* stop hidden tabs locking AI sessions, add take over ([#12813](https://github.com/windmill-labs/windmill/issues/12813)) ([3706226](https://github.com/windmill-labs/windmill/commit/37062260a8aeaa267e07c40a65301e3ddd1c8710))
+
+## [1.895.1](https://github.com/windmill-labs/windmill/compare/v1.895.0...v1.895.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* reconnect GCP pull triggers whose streaming pull stops ([#12805](https://github.com/windmill-labs/windmill/issues/12805)) ([de40457](https://github.com/windmill-labs/windmill/commit/de40457c34de45037cfdd3eb89eac71d528156d4))
+
+## [1.895.0](https://github.com/windmill-labs/windmill/compare/v1.894.1...v1.895.0) (2026-12-02)
+
+
+### Features
+
+* count MCP token shapes and URLs, offer an upgrade ([#12782](https://github.com/windmill-labs/windmill/issues/12782)) ([f8e049d](https://github.com/windmill-labs/windmill/commit/f8e049d426de144c084f93cf334a229430a654d7))
+* let MCP clients see the images a run returns ([#12674](https://github.com/windmill-labs/windmill/issues/12674)) ([67e5de0](https://github.com/windmill-labs/windmill/commit/67e5de0892e10efcf1b384a80f9cd4935b5503df))
+
+
+### Bug Fixes
+
+* keep edited scopes of an MCP sign-in across token refreshes ([#12781](https://github.com/windmill-labs/windmill/issues/12781)) ([442ac5b](https://github.com/windmill-labs/windmill/commit/442ac5bfeb2c820d630c0b4a6f83d3717b2676df))
+* keep typographic quotes in powershell arguments ([#12780](https://github.com/windmill-labs/windmill/issues/12780)) ([9a3fd38](https://github.com/windmill-labs/windmill/commit/9a3fd388ec841f089449a33103d825804849228c))
+* let external jwt viewers render sandboxed apps ([#12807](https://github.com/windmill-labs/windmill/issues/12807)) ([e6dbc5d](https://github.com/windmill-labs/windmill/commit/e6dbc5dd7963dc9f41e53b477ead3ccaeb080b96))
+* load sandboxed raw apps behind a cookie-authenticated proxy ([#12787](https://github.com/windmill-labs/windmill/issues/12787)) ([9312b08](https://github.com/windmill-labs/windmill/commit/9312b08e9a2bb3a59d8235f0f60dafa47e4bb0c0))
+* read drafts in a folder just created through another token ([#12778](https://github.com/windmill-labs/windmill/issues/12778)) ([b0f7573](https://github.com/windmill-labs/windmill/commit/b0f7573a66876423e856ea96f606e4830a32d3c5))
+* render public apps unsandboxed for external jwt viewers ([#12806](https://github.com/windmill-labs/windmill/issues/12806)) ([f6c9f55](https://github.com/windmill-labs/windmill/commit/f6c9f55dfdcfe5d1d7557b3f3781fee87ab47089))
+* sign resume urls with a dedicated key ([#12797](https://github.com/windmill-labs/windmill/issues/12797)) ([994f9b8](https://github.com/windmill-labs/windmill/commit/994f9b8b27929538b0d3bc6f60bc2691b61dc089))
+
 ## [1.894.1](https://github.com/windmill-labs/windmill/compare/v1.894.0...v1.894.1) (2026-12-01)
 
 

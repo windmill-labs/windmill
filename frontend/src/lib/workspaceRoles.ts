@@ -2,6 +2,7 @@ import {
 	WorkspaceService,
 	type AuthorLevel,
 	type EffectiveRole,
+	type McpRoleSetting,
 	type RoleCapabilities,
 	type RoleCapabilitiesPatch,
 	type RoleDefinition,
@@ -174,9 +175,10 @@ export function workspaceRolesErrors(value: unknown): Record<string, string> {
 		if (nameError) errors[`${i}.name`] = nameError
 		else if (seen.has(r.name)) errors[`${i}.name`] = 'Another role has this name'
 		seen.add(r?.name)
-		const capsError = capabilitiesError(
-			applyCapabilitiesPatch(baseCapabilitiesFor(r?.name ?? ''), r?.capabilities)
-		)
+		const capsError =
+			capabilitiesError(
+				applyCapabilitiesPatch(baseCapabilitiesFor(r?.name ?? ''), r?.capabilities)
+			) ?? mcpSettingError(r?.mcp, true)
 		if (capsError) errors[`${i}.capabilities`] = capsError
 	})
 	return errors
@@ -190,9 +192,34 @@ export function isDefaultInstanceRoles(roles: RoleDefinition[]): boolean {
 			(r, i) =>
 				r.name === DEFAULT_INSTANCE_ROLES[i].name &&
 				(r.label ?? '') === DEFAULT_INSTANCE_ROLES[i].label &&
-				isEmptyPatch(r.capabilities)
+				isEmptyPatch(r.capabilities) &&
+				r.mcp == null
 		)
 	)
+}
+
+/** What the server would refuse in the MCP setting of a workspace's role, or of an instance role. */
+export function mcpSettingError(
+	setting: McpRoleSetting | undefined,
+	instance = false
+): string | undefined {
+	if (instance && setting?.access === 'runnables') {
+		return 'Specific scripts and flows are chosen per workspace, in its role overrides.'
+	}
+	return setting?.access === 'runnables' && !setting.scripts?.length && !setting.flows?.length
+		? 'Choose at least one script or flow to offer over MCP.'
+		: undefined
+}
+
+/** The settings that limit something. `follow_role` is the absence of a limit. */
+export const MCP_ROLE_LIMIT_LABELS: Record<
+	Exclude<McpRoleSetting['access'], 'follow_role'>,
+	string
+> = {
+	read_run: 'Read and run',
+	read_only: 'Read only',
+	runnables: 'Specific scripts and flows as tools',
+	off: 'No MCP access'
 }
 
 export function authorLevelLabel(level: AuthorLevel): string {
