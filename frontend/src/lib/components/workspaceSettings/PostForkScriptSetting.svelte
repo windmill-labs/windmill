@@ -10,8 +10,12 @@
 	// Stored as `script/<path>` or `flow/<path>`.
 	const stored = resource(
 		() => $workspaceStore,
-		async (workspace) =>
-			workspace ? ((await WorkspaceService.getSettings({ workspace })).post_fork_script ?? '') : ''
+		async (workspace, _prev, { signal }) => {
+			if (!workspace) return ''
+			const settings = await WorkspaceService.getSettings({ workspace })
+			if (signal.aborted) throw new DOMException('superseded', 'AbortError')
+			return settings.post_fork_script ?? ''
+		}
 	)
 
 	// Reset to the stored value whenever it reloads; the picker overrides them while editing.
@@ -44,7 +48,7 @@
 
 <SettingCard
 	label="Post-fork script"
-	description="Each new fork of this workspace runs this script or flow in itself, with no arguments, as the user who created the fork, once its data tables are copied. Use it to grant roles, set up foreign servers or seed data in the fork's data tables. If it fails, the fork is kept and the failure shows in its runs. Forks of a fork run it too."
+	description="Each new fork of this workspace runs this script or flow in itself, with no arguments, as the user who created the fork, once its data tables are copied. Use it to grant roles, set up foreign servers or seed data in the fork's data tables; a data table the forker keeps shared is this workspace's own, so it writes there. If it fails, the fork is kept and the failure shows in its runs. Forks of a fork run it too."
 	class="mb-6"
 >
 	<div class="flex flex-row gap-2 items-center">

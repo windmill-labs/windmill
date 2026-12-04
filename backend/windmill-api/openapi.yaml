@@ -7367,8 +7367,9 @@ paths:
       summary: set the script or flow every new fork of this workspace runs
       description: >-
         Every fork created from this workspace then runs it in itself, with no arguments, as the
-        user who created the fork, once its data tables are copied. It must exist in this
-        workspace, which forks copy. The fork is kept whatever the script does. The setting is
+        user who created the fork, once its data tables are copied. It is not checked to exist
+        when saved: a fork that lacks it reports a warning instead of running it. The fork is kept
+        whatever the script does. The setting is
         copied into each fork, so forks of a fork run it too. Workspace-admin gated.
       operationId: editPostForkScript
       tags:

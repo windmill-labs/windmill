@@ -6728,30 +6728,9 @@ async fn edit_post_fork_script(
     let mut tx = db.begin().await?;
     let path = match es.path.as_deref().filter(|p| !p.is_empty()) {
         Some(path) => {
+            // Not checked to exist: a sync push applies settings before the scripts it adds, and
+            // a fork that lacks it reports a warning instead of running it.
             let runnable = RunnableRef::from_prefixed(path)?;
-            let exists = if runnable.is_flow() {
-                sqlx::query_scalar!(
-                    "SELECT EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2 AND archived = false)",
-                    w_id,
-                    runnable.path()
-                )
-                .fetch_one(&mut *tx)
-                .await?
-            } else {
-                sqlx::query_scalar!(
-                    "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false)",
-                    w_id,
-                    runnable.path()
-                )
-                .fetch_one(&mut *tx)
-                .await?
-            };
-            if !exists.unwrap_or(false) {
-                return Err(Error::BadRequest(format!(
-                    "Post-fork script '{path}' not found: it must be an existing, non-archived \
-                     script or flow of this workspace, which its forks copy"
-                )));
-            }
             Some(runnable.prefixed())
         }
         None => None,
@@ -11474,7 +11453,7 @@ async fn write_workspace_fork(
             );
             tracing::warn!("Fork {forked_id}: {warning}");
             if let Some(creation_id) = progress.creation_id {
-                sqlx::query(
+                if let Err(e) = sqlx::query(
                     "UPDATE workspace_fork_creation
                      SET warnings = array_append(COALESCE(warnings, ARRAY[]::text[]), $2)
                      WHERE creation_id = $1",
@@ -11482,7 +11461,10 @@ async fn write_workspace_fork(
                 .bind(creation_id)
                 .bind(&warning)
                 .execute(&db)
-                .await?;
+                .await
+                {
+                    tracing::error!("Fork {forked_id}: could not record warning: {e:#}");
+                }
             }
             warnings.push(warning);
         }
@@ -11512,7 +11494,11 @@ async fn post_fork_runnable(
     .flatten() else {
         return Ok(Ok(None));
     };
-    let runnable = RunnableRef::from_prefixed(&path)?;
+    let Ok(runnable) = RunnableRef::from_prefixed(&path) else {
+        return Ok(Err(format!(
+            "The post-fork script {path} is not a script/ or flow/ path, so it was not run"
+        )));
+    };
     let exists = if runnable.is_flow() {
         sqlx::query_scalar!(
             "SELECT EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2 AND archived = false)",
@@ -11547,20 +11533,17 @@ async fn start_post_fork_script(
     w_id: &str,
     runnable: &RunnableRef,
 ) -> Result<Uuid> {
-    let (payload, tag, on_behalf_of) = windmill_common::jobs::runnable_ref_to_payload(
+    // A script deployed to run on behalf of someone still runs as the forker here: the setting
+    // promises the forker's identity, and that someone may not be a member of the fork.
+    let (payload, tag, _on_behalf_of) = windmill_common::jobs::runnable_ref_to_payload(
         runnable,
         windmill_common::jobs::RunOrigin::Deployed,
         db,
         w_id,
     )
     .await?;
-    let (email, permissioned_as) = match on_behalf_of {
-        Some(o) => (o.email, o.permissioned_as),
-        None => (
-            authed.email.clone(),
-            username_to_permissioned_as(&authed.username),
-        ),
-    };
+    let email = authed.email.clone();
+    let permissioned_as = username_to_permissioned_as(&authed.username);
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(db, authed).await?;
     let args = HashMap::new();
     let (uuid, mut tx) = windmill_queue::push(
