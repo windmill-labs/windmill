@@ -11,8 +11,15 @@ import {
 	type PageItemRef,
 	type TriggerKind
 } from '$lib/components/sessions/previewPaths'
+import { tokenWindow } from '$lib/components/auditLogs/tokenWindow'
 import { Calendar, Bot } from 'lucide-svelte'
 import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
+
+function tokenWindowParams(createdAt: string | undefined): string {
+	if (!createdAt) return ''
+	const { after, before } = tokenWindow(createdAt)
+	return `&after=${encodeURIComponent(after)}&before=${encodeURIComponent(before)}`
+}
 
 /**
  * Categories of job types for field configuration
@@ -247,7 +254,7 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 		},
 		getHref: (job, workspaceId) =>
 			job.token_prefix
-				? `${AUDIT_LOGS_PATH}?token=${encodeURIComponent(job.token_prefix)}&workspace=${encodeURIComponent(job.workspace_id || workspaceId)}`
+				? `${AUDIT_LOGS_PATH}?token=${encodeURIComponent(job.token_prefix)}&workspace=${encodeURIComponent(job.workspace_id || workspaceId)}${tokenWindowParams(job.created_at)}`
 				: null
 	},
 

@@ -362,10 +362,12 @@
 	const filterBySchedule = resetAndFilterBy((s) => (filters.val.schedule_path = s))
 	const filterByWorker = resetAndFilterBy((s) => (filters.val.worker = s))
 	const filterByTriggerKind = resetAndFilterBy((s) => (filters.val.job_trigger_kind = s))
-	// Two kinds can share a path, so the kind narrows it.
+	// Two kinds can share a path, so the kind narrows it. The runnable's path is what lets the
+	// query use an index: `trigger` has none, so a rarely fired trigger would scan every job.
 	const filterByTriggerPath = resetAndFilterBy((job: Job) => {
 		filters.val.trigger_path = job.trigger_path ?? undefined
 		filters.val.job_trigger_kind = job.trigger_kind ?? undefined
+		filters.val.path = job.script_path ?? undefined
 	})
 
 	function typeOfChart(s: string | null): 'RunChart' | 'ConcurrencyChart' {

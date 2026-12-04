@@ -19,6 +19,7 @@
 	import { Splitpanes, Pane } from 'svelte-splitpanes'
 	import AuditLogsTimeline from '$lib/components/auditLogs/AuditLogsTimeline.svelte'
 	import { useAuditLogsLoader } from '$lib/components/auditLogs/useAuditLogsLoader.svelte'
+	import { tokenWindow } from '$lib/components/auditLogs/tokenWindow'
 	import { isUuid } from '$lib/utils/uuid'
 
 	let username: string = $state(page.url.searchParams.get('username') ?? 'all')
@@ -29,6 +30,16 @@
 	let resource: string | undefined = $state(page.url.searchParams.get('resource') ?? undefined)
 	let jobId: string | undefined = $state(page.url.searchParams.get('job_id') ?? undefined)
 	let tokenPrefix: string | undefined = $state(page.url.searchParams.get('token') ?? undefined)
+
+	// A timeframe the user already picked is kept.
+	function filterByToken(prefix: string, at: string) {
+		tokenPrefix = prefix
+		if (!after && !before) {
+			const window = tokenWindow(at)
+			after = window.after
+			before = window.before
+		}
+	}
 	let scope: undefined | 'all_workspaces' | 'instance' = $state(
 		(page.url.searchParams.get('scope') ?? undefined) as undefined | 'all_workspaces' | 'instance'
 	)
@@ -246,6 +257,7 @@
 									bind:usernameFilter={username}
 									bind:resourceFilter={resource}
 									bind:tokenFilter={tokenPrefix}
+									onFilterToken={filterByToken}
 									hasMore={auditLogsLoader.hasMore}
 									loadingExtra={auditLogsLoader.loadingExtra}
 									onLoadMore={() => auditLogsLoader.loadMore()}
@@ -278,7 +290,7 @@
 									onClose={() => {
 										selectedId = undefined
 									}}
-									onFilterToken={(prefix) => (tokenPrefix = prefix)}
+									onFilterToken={filterByToken}
 								/>
 							{/if}
 						</div>
@@ -301,6 +313,7 @@
 					bind:usernameFilter={username}
 					bind:resourceFilter={resource}
 					bind:tokenFilter={tokenPrefix}
+					onFilterToken={filterByToken}
 					{batchProgress}
 					batchSize={auditLogsLoader.currentBatchSize}
 					onBatchSizeChange={(size) => auditLogsLoader.restreamWithBatchSize(size)}
@@ -322,8 +335,8 @@
 			<AuditLogDetails
 				{logs}
 				{selectedId}
-				onFilterToken={(prefix) => {
-					tokenPrefix = prefix
+				onFilterToken={(prefix, at) => {
+					filterByToken(prefix, at)
 					auditLogDrawer?.closeDrawer()
 				}}
 			/>

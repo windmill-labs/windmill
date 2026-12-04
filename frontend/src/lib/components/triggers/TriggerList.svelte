@@ -99,8 +99,10 @@
 	const config = $derived(TRIGGER_LIST_CONFIG[triggerKind])
 	// The row's buttons show from md up; their menu entries are there for narrower screens.
 	const wide = new MediaQuery('min-width: 768px')
-	const runsHref = (path: string) =>
-		`/runs?trigger_path=${encodeURIComponent(path)}&job_trigger_kind=${triggerKind}`
+	// The runnable's path is what lets the runs query use an index: `trigger` has none, so a
+	// trigger with no runs would otherwise scan every job of the workspace.
+	const runsHref = (path: string, runnablePath: string) =>
+		`/runs?trigger_path=${encodeURIComponent(path)}&job_trigger_kind=${triggerKind}&path=${encodeURIComponent(runnablePath)}`
 	const isAdmin = $derived(
 		!!(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
 	)
@@ -809,7 +811,7 @@
 
 			<div class="flex gap-2 items-center justify-end shrink-0">
 				<Button
-					href={runsHref(path)}
+					href={runsHref(path, script_path)}
 					disabled={draft_only}
 					unifiedSize="md"
 					startIcon={{ icon: List }}
@@ -877,7 +879,7 @@
 							icon: List,
 							disabled: draft_only,
 							hide: wide.current,
-							href: runsHref(path)
+							href: runsHref(path, script_path)
 						},
 						...(isDeployable('trigger', path, deployUiSettings)
 							? [
