@@ -99,4 +99,7 @@ Control execution behavior with comment annotations:
 #renv_verbose = true        # Show verbose renv output during resolution
 #renv_install_verbose = true # Show verbose output during package installation
 #sandbox = true              # Run in nsjail sandbox (requires nsjail)
+#r: 3.6                      # Run with R 3.6.x instead of the worker's default R
 ```
+
+`#r:` takes a version prefix (`3`, `3.6` or `3.6.2`) and picks the highest matching R installed on the worker under `R_INSTALLS_DIR` (default `/opt/R/<version>/bin/Rscript`, the layout of rig and of Posit's R builds), the default R included. A worker without a matching R fails the job, so route such scripts with a worker tag. Packages are cached per R version.

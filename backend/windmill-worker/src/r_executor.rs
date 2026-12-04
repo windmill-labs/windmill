@@ -111,13 +111,46 @@ lazy_static::lazy_static! {
 }
 
 impl RRuntime {
-    pub async fn detect() -> Result<RRuntime, Error> {
-        let rscript = if cfg!(windows) {
+    /// The worker's default R, or the one a `#r: <version>` annotation asks for.
+    pub async fn for_code(code: &str) -> Result<RRuntime, Error> {
+        let default_rscript = if cfg!(windows) {
             "Rscript.exe".to_string()
         } else {
             RSCRIPT_PATH.clone()
         };
-        Self::for_rscript(rscript).await
+        let Some(requested) = requested_r_version(code) else {
+            if !cfg!(windows) && !std::path::Path::new(&default_rscript).exists() {
+                return Err(Error::ExecutionErr(format!(
+                    "Rscript binary not found at '{default_rscript}'. R is only available in the windmill-full (CE) or windmill-ee-full (EE) Docker images.",
+                )));
+            }
+            return Self::for_rscript(default_rscript).await;
+        };
+
+        // The highest install whose version starts with the requested components, the
+        // default R included, so `#r: 4` on a worker with only its default R 4.x runs there.
+        let mut installs = installed_r_versions();
+        if std::path::Path::new(&default_rscript).exists() || cfg!(windows) {
+            if let Ok(default) = Self::for_rscript(default_rscript).await {
+                installs.push((default.version.clone(), default.rscript.clone()));
+            }
+        }
+        let best = installs
+            .iter()
+            .filter(|(version, _)| version_matches(version, &requested))
+            .max_by_key(|(version, _)| version_components(version));
+        match best {
+            Some((_, rscript)) => Self::for_rscript(rscript.clone()).await,
+            None => Err(Error::ExecutionErr(format!(
+                "R {requested} is not installed on this worker, which has {}. Install it under {}/<version> (the layout of rig and of Posit's R builds) and route the script to such a worker with a worker tag.",
+                if installs.is_empty() {
+                    "no R".to_string()
+                } else {
+                    installs.iter().map(|(v, path)| format!("R {v} ({path})")).join(", ")
+                },
+                *R_INSTALLS_DIR,
+            ))),
+        }
     }
 
     async fn for_rscript(rscript: String) -> Result<RRuntime, Error> {
@@ -160,6 +193,52 @@ impl RRuntime {
     pub fn minor(&self) -> String {
         self.version.split('.').take(2).join(".")
     }
+}
+
+lazy_static::lazy_static! {
+    /// Where R versions other than the default are installed, one directory per version with
+    /// `bin/Rscript` inside.
+    static ref R_INSTALLS_DIR: String =
+        std::env::var("R_INSTALLS_DIR").unwrap_or_else(|_| "/opt/R".to_string());
+    static ref R_VERSION_ANNOTATION: regex::Regex =
+        regex::Regex::new(r"(?m)^#\s*r:\s*(\d+(?:\.\d+){0,2})\s*$").unwrap();
+}
+
+/// The version a `#r: 3.6` / `#r: 3.6.2` line asks for.
+fn requested_r_version(code: &str) -> Option<String> {
+    R_VERSION_ANNOTATION
+        .captures(code)
+        .map(|c| c[1].to_string())
+}
+
+fn version_components(version: &str) -> Vec<u32> {
+    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+fn version_matches(version: &str, requested: &str) -> bool {
+    let version = version_components(version);
+    let requested = version_components(requested);
+    version.len() >= requested.len() && version[..requested.len()] == requested[..]
+}
+
+/// `(version, Rscript)` for each version-named directory of `R_INSTALLS_DIR`.
+fn installed_r_versions() -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(R_INSTALLS_DIR.as_str()) else {
+        return vec![];
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let version = e.file_name().to_string_lossy().to_string();
+            let well_formed = version.split('.').count() >= 2
+                && version
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            let rscript = e.path().join("bin").join("Rscript");
+            (well_formed && rscript.exists())
+                .then(|| (version, rscript.to_string_lossy().to_string()))
+        })
+        .collect()
 }
 
 /// What a script needs from its lock, as the resolution cache knows it.
@@ -283,13 +362,6 @@ pub async fn handle_r_job<'a>(
 ) -> Result<Box<sqlx::types::JsonRawValue>, Error> {
     let annotation = RlangAnnotations::parse(args.inner_content);
 
-    if !std::path::Path::new(RSCRIPT_PATH.as_str()).exists() {
-        return Err(Error::ExecutionErr(format!(
-            "Rscript binary not found at '{}'. R is only available in the windmill-full (CE) or windmill-ee-full (EE) Docker images.",
-            *RSCRIPT_PATH
-        )));
-    }
-
     if annotation.sandbox && NSJAIL_AVAILABLE.is_none() {
         return Err(Error::ExecutionErr(
             "Script has #sandbox annotation but nsjail is not available on this worker. \
@@ -300,7 +372,7 @@ pub async fn handle_r_job<'a>(
     let jailed = !cfg!(windows) && (is_sandboxing_enabled() || annotation.sandbox);
     check_no_network_jailed(annotation.no_network, jailed)?;
 
-    let runtime = RRuntime::detect().await?;
+    let runtime = RRuntime::for_code(args.inner_content).await?;
 
     // --- Prepare ---
     {
@@ -432,9 +504,23 @@ pub async fn prepare<'a>(
 
 .wm_fetch_raw <- function(url) {
     token <- Sys.getenv("WM_TOKEN")
-    con <- url(url, headers = c(Authorization = paste("Bearer", token)))
-    on.exit(close(con))
-    paste(readLines(con, warn = FALSE), collapse = "\n")
+    if (getRversion() >= "3.6.0") {
+        con <- url(url, headers = c(Authorization = paste("Bearer", token)))
+        on.exit(close(con))
+        return(paste(readLines(con, warn = FALSE), collapse = "\n"))
+    }
+    # url() takes headers from R 3.6.0. Before that, curl reads the request from a config
+    # on stdin, which keeps the token out of the process arguments.
+    config <- c(
+        paste0('url = "', url, '"'),
+        paste0('header = "Authorization: Bearer ', token, '"')
+    )
+    out <- suppressWarnings(system2("curl", c("-sS", "--fail", "-K", "-"), stdout = TRUE, input = config))
+    status <- attr(out, "status")
+    if (!is.null(status) && status != 0) {
+        stop(paste("request to", url, "failed with curl exit code", status))
+    }
+    paste(out, collapse = "\n")
 }
 
 get_variable <- function(path) {
@@ -778,7 +864,7 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
     Ok(result)
 }
 
-/// Installs the lock's packages and returns the directories to put on `R_LIBS_USER`: one per
+/// Installs the lock's packages and returns the directories to put on the library path: one per
 /// package, keyed by its version and the R `major.minor`, so that versions and R installs
 /// sharing a worker cache never see each other's builds.
 async fn install<'a>(
@@ -1020,7 +1106,7 @@ async fn run<'a>(
                 .await?,
             );
         if let Some(lp) = r_libs_user {
-            cmd.env("R_LIBS_USER", lp);
+            cmd.env("WM_R_LIBS", lp);
         }
         cmd.args(vec![
             "--config",
@@ -1092,7 +1178,7 @@ async fn run<'a>(
             )
             .envs(envs);
         if let Some(lp) = r_libs_user {
-            cmd.env("R_LIBS_USER", lp);
+            cmd.env("WM_R_LIBS", lp);
         }
 
         cmd.stdin(Stdio::null())
@@ -1133,7 +1219,10 @@ fn wrap(inner_content: &str) -> Result<String, Error> {
         .join(", ");
     let wm_lib_path = format!("{}/r_libs/windmill.r", *R_CACHE_DIR);
     Ok(format!(
-        r#"source("{wm_lib_path}")
+        r#"# An R's site Renviron may overwrite R_LIBS_USER (rocker images do), so the lock's
+# libraries come in through a variable of Windmill's own.
+.libPaths(c(strsplit(Sys.getenv("WM_R_LIBS"), .Platform$path.sep, fixed = TRUE)[[1]], .libPaths()))
+source("{wm_lib_path}")
 
 suppressPackageStartupMessages({{
 {inner_content}
@@ -1164,9 +1253,29 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, parse_renv_lock, strip_repo_credentials, validate_renv_package,
-        RDeps,
+        escape_r_double_quoted, parse_renv_lock, requested_r_version, strip_repo_credentials,
+        validate_renv_package, version_matches, RDeps,
     };
+
+    #[test]
+    fn test_r_version_annotation() {
+        assert_eq!(
+            requested_r_version("#r: 3.6\nmain <- function() 1").as_deref(),
+            Some("3.6")
+        );
+        assert_eq!(
+            requested_r_version("# r: 3.5.3\n").as_deref(),
+            Some("3.5.3")
+        );
+        assert_eq!(requested_r_version("x <- 1 #r: 3.6\n"), None);
+        assert_eq!(requested_r_version("#renv_verbose = true\n"), None);
+
+        assert!(version_matches("3.6.2", "3.6"));
+        assert!(version_matches("3.6.2", "3"));
+        assert!(!version_matches("3.6.2", "3.6.3"));
+        assert!(!version_matches("13.6.2", "3.6"));
+        assert!(!version_matches("3.6", "3.6.2"));
+    }
 
     #[test]
     fn test_a_lock_holding_only_renv_covers_nothing() {
