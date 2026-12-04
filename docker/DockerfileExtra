@@ -36,6 +36,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# The npm bundled with nodejs 22 ships cross-spawn 7.0.6 (critical CVE); npm 12 no longer bundles
+# it. Same pin as the main Dockerfile.
+RUN npm install -g npm@12.2.1 && npm cache clean --force
+
 # Install additional system dependencies
 # - shellcheck: for bash LSP
 RUN apt-get update && apt-get install -y --no-install-recommends \
