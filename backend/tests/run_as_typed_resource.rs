@@ -1,6 +1,5 @@
 //! A member running a runnable that executes as another identity hands it only what they can
-//! read themselves: a resource of the type an input declares, encrypted for that one job, and no
-//! other reference.
+//! read themselves: their references resolve as them, encrypted for that one job.
 
 use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
@@ -29,12 +28,20 @@ async fn seed(db: &Pool<Postgres>) -> anyhow::Result<()> {
         .execute(db)
         .await?;
     }
-    sqlx::query(
-        "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
-         VALUES ('test-workspace', 'u/test-user/secret', 'hunter2', false, '', '{}')",
-    )
-    .execute(db)
-    .await?;
+    for (path, value) in [
+        ("u/test-user/secret", "hunter2"),
+        ("u/test-user-2/mine", "mine-secret"),
+        ("u/test-user-2/sneaky", "$var:u/test-user/secret"),
+    ] {
+        sqlx::query(
+            "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
+             VALUES ('test-workspace', $1, $2, false, '', '{}')",
+        )
+        .bind(path)
+        .bind(value)
+        .execute(db)
+        .await?;
+    }
     sqlx::query(
         r#"INSERT INTO script (workspace_id, hash, path, content, language, kind, created_by, schema,
              summary, description, lock, on_behalf_of, extra_perms)
@@ -51,7 +58,7 @@ async fn seed(db: &Pool<Postgres>) -> anyhow::Result<()> {
 }
 
 #[sqlx::test(fixtures("base"))]
-async fn caller_resource_is_encrypted_for_the_job(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn caller_references_are_encrypted_for_the_job(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     seed(&db).await?;
     let server = ApiServer::start(db.clone()).await?;
@@ -66,8 +73,11 @@ async fn caller_resource_is_encrypted_for_the_job(db: Pool<Postgres>) -> anyhow:
             .send()
     };
 
-    let resp =
-        run(json!({ "db": "$res:u/test-user-2/db", "other": "$var:u/test-user/secret" })).await?;
+    let resp = run(json!({
+        "db": "$res:u/test-user-2/db",
+        "other": { "nested": "$var:u/test-user-2/mine", "sneaky": "$var:u/test-user-2/sneaky" },
+    }))
+    .await?;
     let status = resp.status();
     let body = resp.text().await?;
     assert_eq!(status, 201, "{body}");
@@ -76,21 +86,36 @@ async fn caller_resource_is_encrypted_for_the_job(db: Pool<Postgres>) -> anyhow:
         .bind(id)
         .fetch_one(&db)
         .await?;
-
-    let encrypted = args["db"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("$encrypted:"));
-    let encrypted = encrypted.unwrap_or_else(|| panic!("db must be encrypted: {args}"));
     // The worker decrypts with the id of the job's root, which this job is.
     let mc = build_crypt_with_key_suffix(&db, "test-workspace", &id.to_string()).await?;
-    let value: Value = serde_json::from_str(&decrypt(&mc, encrypted.to_string())?)?;
-    assert_eq!(value, json!({ "host": "mine" }));
+    let decrypted = |k: &str| -> anyhow::Result<Value> {
+        let encrypted = args[k]
+            .as_str()
+            .and_then(|s| s.strip_prefix("$encrypted:"))
+            .unwrap_or_else(|| panic!("{k} must be encrypted: {args}"));
+        Ok(serde_json::from_str(&decrypt(&mc, encrypted.to_string())?)?)
+    };
+    assert_eq!(decrypted("db")?, json!({ "host": "mine" }));
+    let other = decrypted("other")?;
+    assert_eq!(other["nested"], "mine-secret");
     assert!(
-        args["other"].as_str().is_some_and(|s| !s.contains("$var:")),
-        "an untyped reference must not resolve as the run-as identity: {args}"
+        !other["sneaky"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("$var:"),
+        "reference text in a value must not reach the job: {other}"
     );
 
-    let resp = run(json!({ "db": "$res:u/test-user/db" })).await?;
-    assert_eq!(resp.status(), 400, "{}", resp.text().await?);
+    for args in [
+        json!({ "db": "$res:u/test-user/db" }),
+        json!({ "other": "$var:u/test-user/secret" }),
+    ] {
+        let resp = run(args.clone()).await?;
+        assert!(
+            resp.status().is_client_error(),
+            "{args}: {}",
+            resp.text().await?
+        );
+    }
     Ok(())
 }

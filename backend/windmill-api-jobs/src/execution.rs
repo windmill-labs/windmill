@@ -42,7 +42,10 @@ use windmill_common::{
     runnable_ref::RunnableRef,
     triggers::TriggerMetadata,
     users::username_to_permissioned_as,
-    variables::{build_crypt_with_key_suffix, encrypt},
+    variables::{
+        build_crypt_with_key_suffix, encrypt, omit_untrusted_interpolation,
+        untrusted_arg_interpolates, UNRESOLVED_RESOURCE,
+    },
     worker::to_raw_value,
     FlowVersionInfo, DB,
 };
@@ -265,8 +268,9 @@ impl RunSchema {
 /// The args of a run started through a `/jobs/run*` route, with the references the worker would
 /// resolve omitted when it would resolve them with more than the caller holds: the run executes
 /// as an `on_behalf_of` identity other than the caller's, or the caller is
-/// [`restricted_caller`]. A plain `$res:` in an input the schema declares as a resource of the
-/// type it names is resolved here instead, with the caller's own access, and passed encrypted.
+/// [`restricted_caller`]. Such a caller's references are resolved here instead, with their own
+/// access, and passed encrypted: every one for a caller without scopes, and for a restricted
+/// caller a plain `$res:` in an input the schema declares as a resource of the type it names.
 pub async fn caller_run_args(
     db: &DB,
     user_db: &UserDB,
@@ -281,28 +285,54 @@ pub async fn caller_run_args(
         return Ok(args);
     }
     let PushArgsOwned { mut args, extra } = args;
+    let mut resolved = vec![];
     // The worker decrypts with the key of the job's root, which is this job's own id only when
     // it is pushed without a parent.
-    let picked: Vec<(String, String)> = match schema {
-        Some(_) if run_query.parent_job.is_none() && run_query.root_job.is_none() => args
+    let top_level = run_query.parent_job.is_none() && run_query.root_job.is_none();
+    if top_level && !restricted_caller(authed) {
+        let db_with_authed =
+            DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
+        let picked: Vec<String> = args
+            .iter()
+            .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in picked {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(args[&k].get()) else {
+                continue;
+            };
+            let value = windmill_store::resources::transform_json_value(
+                &db_with_authed,
+                w_id,
+                value,
+                &None,
+                None,
+                0,
+            )
+            .await?;
+            let job_id = *run_query.job_id.get_or_insert_with(|| ulid::Ulid::new().into());
+            args.remove(&k);
+            resolved.push((k, encrypted_for_job(db, w_id, job_id, &value).await?));
+        }
+    } else if let Some(schema) = schema.filter(|_| top_level) {
+        let picked: Vec<(String, String)> = args
             .iter()
             .filter_map(|(k, v)| {
                 let path = serde_json::from_str::<String>(v.get()).ok()?;
                 Some((k.clone(), path.strip_prefix("$res:")?.to_string()))
             })
-            .collect(),
-        _ => vec![],
-    };
-    let mut resolved = vec![];
-    if !picked.is_empty() {
-        let types = resource_inputs(db, w_id, schema.as_ref().unwrap()).await?;
-        for (k, path) in picked {
-            if let Some(rt) = types.get(&k) {
-                let job_id = *run_query.job_id.get_or_insert_with(|| ulid::Ulid::new().into());
-                let value =
-                    resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id).await?;
-                args.remove(&k);
-                resolved.push((k, value));
+            .collect();
+        if !picked.is_empty() {
+            let types = resource_inputs(db, w_id, &schema).await?;
+            for (k, path) in picked {
+                if let Some(rt) = types.get(&k) {
+                    let job_id = *run_query.job_id.get_or_insert_with(|| ulid::Ulid::new().into());
+                    let value =
+                        resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id)
+                            .await?;
+                    args.remove(&k);
+                    resolved.push((k, value));
+                }
             }
         }
     }
@@ -386,8 +416,25 @@ pub async fn resource_for_job(
     )
     .await?
     .ok_or_else(|| Error::BadRequest(format!("Resource {path} not found or not allowed")))?;
+    encrypted_for_job(db, w_id, job_id, &value).await
+}
+
+/// `value` as an `$encrypted:` arg only the job whose root is `job_id` can decrypt. Reference
+/// text inside it is omitted: a flow step could move it into an argument the worker resolves.
+async fn encrypted_for_job(
+    db: &DB,
+    w_id: &str,
+    job_id: Uuid,
+    value: &serde_json::Value,
+) -> error::Result<Box<RawValue>> {
+    let value = omit_untrusted_interpolation(
+        HashMap::from([(String::new(), to_raw_value(value))]),
+        UNRESOLVED_RESOURCE,
+    )
+    .remove("")
+    .ok_or_else(|| Error::internal_err("an encrypted argument was dropped"))?;
     let mc = build_crypt_with_key_suffix(db, w_id, &job_id.to_string()).await?;
-    let encrypted = encrypt(&mc, to_raw_value(&value).get());
+    let encrypted = encrypt(&mc, value.get());
     Ok(to_raw_value(&format!("$encrypted:{encrypted}")))
 }
 
