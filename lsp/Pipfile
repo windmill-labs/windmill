@@ -4,7 +4,7 @@ verify_ssl = true
 name = "pypi"
 
 [packages]
-wmill = ">=1.898.1"
+wmill = ">=1.899.0"
 sendgrid = "*"
 mysql-connector-python = "*"
 pymongo = "*"
