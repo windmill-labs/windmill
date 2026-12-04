@@ -210,31 +210,33 @@
 						(scope) => setPaths(pathsOf(scope, 'scripts'), pathsOf(scope, 'flows'))
 					}
 				/>
+				<!-- Here rather than in the picker: its other users, the sign-in and token forms, set
+				     no instructions. -->
+				<div class="flex flex-col gap-2 mt-4 pt-4 border-t border-surface-hover">
+					<span class="block text-xs font-semibold">Instructions for the AI client</span>
+					<TextInput
+						underlyingInputEl="textarea"
+						bind:value={() => setting?.instructions ?? '', (v) => setInstructions(String(v ?? ''))}
+						inputProps={{
+							rows: 2,
+							maxlength: MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
+							placeholder: 'Optional, e.g. Always confirm the customer ID before running a refund.'
+						}}
+						class="min-h-10 resize-y"
+						size="sm"
+					/>
+					<span class="text-2xs text-secondary">
+						Sent when a client connects. Keep it short and about what spans several tools: what one
+						script or flow does belongs in its description. A request to the model, not a
+						permission.
+					</span>
+				</div>
 			</div>
 		{/if}
 		{#if error}
 			<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
 		{/if}
-		{#if workspace && !(frozen || disabled)}
-			<div class="flex flex-col gap-1">
-				<span class="text-2xs font-semibold text-emphasis">Instructions for the AI client</span>
-				<TextInput
-					underlyingInputEl="textarea"
-					bind:value={() => setting?.instructions ?? '', (v) => setInstructions(String(v ?? ''))}
-					inputProps={{
-						rows: 2,
-						maxlength: MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
-						placeholder: 'Optional, e.g. Always confirm the customer ID before running a refund.'
-					}}
-					class="min-h-10 resize-y"
-					size="sm"
-				/>
-				<span class="text-2xs text-secondary">
-					Sent when a client connects. Keep it short and about what spans several tools: what one
-					script or flow does belongs in its description. A request to the model, not a permission.
-				</span>
-			</div>
-		{:else if setting.instructions}
+		{#if (frozen || disabled) && setting.instructions}
 			<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
 		{/if}
 	{/if}
