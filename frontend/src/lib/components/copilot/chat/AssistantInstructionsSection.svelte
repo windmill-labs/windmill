@@ -268,14 +268,15 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			}
 			await loadFolders(target, resolved)
 			if (seq !== loadSeq) return
-			workspaceLoadFailed = loadFailed
-			// Read before the assignments below move the baseline they compare against.
+			// Read before the assignments below move the baseline they compare against, and
+			// before a failed load turns the workspace half read-only, which clears its change.
 			// Each half is then seeded only while it still holds what it was loaded with:
 			// the effect that starts this checks `dirty` before the request, not after it,
 			// so an admin who opens the block and types straight away would otherwise have
 			// the settings response land on top of the text they are in the middle of.
 			const keepWorkspaceDraft = workspaceChanged
 			const keepUserDraft = userChanged
+			workspaceLoadFailed = loadFailed
 			workspaceSaved = workspace
 			if (!keepWorkspaceDraft) workspaceDraft = workspace
 			userSaved = user
