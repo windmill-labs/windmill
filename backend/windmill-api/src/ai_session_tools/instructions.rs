@@ -3,9 +3,8 @@
 //! template (`EXTERNAL_PROMPT` in the chat's `global/core.ts`) and, per access profile, the
 //! flags and variables the generator computed for it: what the caller may do is decided there,
 //! and only rendered here. The profile is the token's scope and, for a full token, the caller's
-//! role in the workspace. The folder guidance differs per workspace, so a connection spanning
-//! several workspaces gets the rest up front and each workspace's part from
-//! `get_workspace_context`.
+//! role in the workspace. A connection spanning several workspaces gets the rules for its token
+//! up front, and `get_workspace_context` gives each workspace's instructions in full.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -344,9 +343,12 @@ fn whole(appendix: &str) -> String {
 
 /// The prompt without anything specific to a workspace, for a connection that reaches
 /// several: usernames and roles are per workspace, so paths read `u/<username>/...` and a full
-/// token reads the unrestricted prompt until `workspace_context` narrows it.
+/// token reads the unrestricted prompt until `get_workspace_context` gives a workspace's own.
 pub(crate) fn generic_session_instructions(access: SessionAccess) -> String {
-    render(profile_for(generic_profile(access)), "<username>", "")
+    format!(
+        "{CUT_NOTE}{}",
+        render(profile_for(generic_profile(access)), "<username>", "")
+    )
 }
 
 fn generic_profile(access: SessionAccess) -> &'static str {
@@ -355,41 +357,6 @@ fn generic_profile(access: SessionAccess) -> &'static str {
         SessionAccess::ReadAndRun => "read_run",
         SessionAccess::Full => UNRESTRICTED,
     }
-}
-
-/// What `generic_session_instructions(token_access)` leaves out, for one workspace. A role or
-/// workspace that narrows the prompt gets its own in full, since its rules replace the general
-/// ones; `ctx.access` may be narrower than the token's.
-pub(crate) async fn workspace_context(
-    ctx: &Ctx<'_>,
-    profile: &str,
-    token_access: SessionAccess,
-) -> String {
-    let username = ctx.auth.username();
-    let header = format!(
-        "Workspace `{}`. Your username here is \"{username}\", so your personal paths are \
-         `u/{username}/<name>`.\n",
-        ctx.w_id
-    );
-    let profile = profile_for(profile);
-    let folders = folder_guidance(ctx.auth, profile);
-    // Roles that differ in name can read the same prompt, so the text decides.
-    let general =
-        render(profile, "", "") == render(profile_for(generic_profile(token_access)), "", "");
-    let body = if general {
-        folders.trim_end().to_string()
-    } else {
-        format!(
-            "Your access in this workspace is narrower than the general instructions assume. \
-             Here, these rules replace them:\n\n{}",
-            render(profile, username, &folders)
-        )
-    };
-    format!(
-        "{header}{}{}",
-        body.trim_start_matches('\n'),
-        appendix(ctx).await
-    )
 }
 
 #[cfg(test)]

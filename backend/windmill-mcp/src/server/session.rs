@@ -144,9 +144,9 @@ fn get_workspace_context_tool() -> Tool {
     with_workspace_id_arg(
         Tool::new(
             Cow::Borrowed(GET_WORKSPACE_CONTEXT),
-            "Your username in a workspace, the folders you can write to there, and the \
-             workspace's skills and instructions, in full; on a connection to one workspace, all \
-             of your instructions, uncut. Call it before your first action in a workspace your \
+            "Your instructions for a workspace in full, uncut: your username there, the folders \
+             you can write to, the workspace's own instructions and skills, and the rules as \
+             they apply to you there. Call it before your first action in a workspace your \
              instructions do not already describe, or when they seem cut short.",
             Arc::new(schema.as_object().unwrap().clone()),
         )
@@ -290,9 +290,10 @@ impl<B: McpBackend> SessionRunner<B> {
                     "This connection works across several Windmill workspaces: {listed}. Every \
                      tool takes a `workspace_id` naming the one it acts in; list_workspaces lists \
                      them. Before your first action in a workspace, call get_workspace_context \
-                     with its id: it gives your username there (the `<username>` in the paths \
-                     below), the folders you can write to, and the workspace's skills and \
-                     instructions. When the user has not said which workspace, ask rather than \
+                     with its id: it gives that workspace's instructions in full, with your \
+                     username there (the `<username>` in the paths below), the folders you can \
+                     write to, the workspace's own instructions and skills, and the rules below as \
+                     they apply to you there. When the user has not said which workspace, ask rather than \
                      guess, and name the workspace whenever you change something.\n\n{}",
                     self.backend
                         .generic_session_instructions(access(&caller.auth, &caller.scope))
@@ -480,20 +481,14 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
             };
         let auth = self.auth_in(&caller, &workspace_id).await?;
         if request.name == GET_WORKSPACE_CONTEXT {
-            let access = access(&auth, &caller.scope);
-            // A bound token's instructions are its one workspace's, which a client may have cut.
-            let text = match caller.mode {
-                McpMode::Single(_) => {
-                    self.backend
-                        .session_instructions(&auth, &workspace_id, access, false)
-                        .await?
-                }
-                McpMode::Multi(_) => {
-                    self.backend
-                        .workspace_context(&auth, &workspace_id, access)
-                        .await?
-                }
-            };
+            let text = self
+                .backend
+                .session_instructions(&auth, &workspace_id, access(&auth, &caller.scope), false)
+                .await?;
+            let text = format!(
+                "Your instructions in workspace `{workspace_id}`, in full. For work in this \
+                 workspace they replace any you were given before.\n\n{text}"
+            );
             return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
         }
         let result = self

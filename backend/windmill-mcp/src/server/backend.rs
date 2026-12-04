@@ -304,9 +304,8 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
         access: SessionAccess,
     ) -> BackendResult<SessionAccess>;
 
-    /// The instructions a client reaching one workspace receives on connecting, built for
-    /// this user and what the token lets them do; `cut` for `initialize`, whole for
-    /// `get_workspace_context`.
+    /// A workspace's instructions, built for this user and what the token lets them do: `cut`
+    /// for a single-workspace `initialize`, whole for `get_workspace_context`.
     async fn session_instructions(
         &self,
         auth: &Self::Auth,
@@ -317,14 +316,6 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
 
     /// The instructions for a client reaching several workspaces: what holds in all of them.
     fn generic_session_instructions(&self, access: SessionAccess) -> String;
-
-    /// What `generic_session_instructions` leaves out, for one workspace.
-    async fn workspace_context(
-        &self,
-        auth: &Self::Auth,
-        workspace_id: &str,
-        access: SessionAccess,
-    ) -> BackendResult<String>;
 
     /// The tools a token with this access is offered.
     fn session_tools(&self, access: SessionAccess) -> Vec<Tool>;
