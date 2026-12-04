@@ -210,8 +210,8 @@ Symbols, not line numbers, are cited: they drift less.
   trusted, so a restricted job token, even an admin's, can only place a job it starts in its own
   run (`unclaimable_run_lineage`); a route that
   authenticates a token itself instead of through the route layer must call
-  `check_job_token_scope`. A restricted job never runs on a dedicated worker, which uses its own
-  unscoped token for every job. `$var:`/`$res:` args are resolved through the API with the job's
+  `check_job_token_scope`. A restricted job never runs on a dedicated worker, which shares its
+  process between jobs. `$var:`/`$res:` args are resolved through the API with the job's
   own token, so they need read scopes. A deploy that omits the setting keeps the deployed value
   and `null` clears it, so an unaware client cannot drop a restriction; setting one is refused
   until every worker supports it, since an older worker mints without it. The OIDC
@@ -221,6 +221,13 @@ Symbols, not line numbers, are cited: they drift less.
   the deployed version: an older script hash run by hash runs with that version's setting (a
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
+- **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
+  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
+  flow's steps run there too, but anyone who can write them may still deploy them, as for any
+  script an admin runs: the editor warns that they should live where only admins write. A flow
+  without the flag gets no dedicated process even when a worker group names it. Squashed loops
+  start with the flow caller's own job token instead.
 - **A remote deploy token is a credential for another instance**, held per account and workspace
   (`remote_deploy_token`, encrypted under the workspace key, re-keyed by `set_encryption_key`).
   Its `email` references `password(email)` with `ON DELETE/UPDATE CASCADE`, so whatever deletes or
