@@ -33,6 +33,10 @@
 		tokenWorkspaceId?: string
 		initialExpiration?: string
 		initialAllowedIps?: string[]
+		/** The token carries its owner's admin rights, which the access it is shown depends on. */
+		tokenAdmin?: boolean
+		/** It carries its owner's superadmin rights: every workspace, admin in each. */
+		tokenSuperAdmin?: boolean
 		onSaved?: () => void
 	}
 
@@ -45,6 +49,8 @@
 		tokenWorkspaceId,
 		initialExpiration,
 		initialAllowedIps,
+		tokenAdmin = false,
+		tokenSuperAdmin = false,
 		onSaved
 	}: Props = $props()
 
@@ -107,8 +113,9 @@
 		mcpEdited || (initialScopes ?? []).some(describedByPicker) ? mcpReached : []
 	)
 	const mcpWorkspaceAccess = resource(
-		() => isMcp,
-		async (on) => (on ? await McpOauthService.listMcpWorkspaceAccess({}).catch(() => []) : [])
+		() => [isMcp, tokenAdmin, tokenSuperAdmin] as const,
+		async ([on, admin, superAdmin]) =>
+			on ? await McpOauthService.listMcpWorkspaceAccess({ admin, superAdmin }).catch(() => []) : []
 	)
 	const mcpAccess = $derived(mcpAccessOf(mcpScopes))
 	const mcpCovered = $derived(

@@ -1,5 +1,6 @@
 //! A superadmin's MCP token carries their superadmin rights (every workspace) only when asked,
-//! and the OAuth consent path and the token-create path agree on it.
+//! and the OAuth consent path and the token-create path agree on it. Its workspace admin rights
+//! too: the consent's choice is kept across refreshes.
 #![cfg(feature = "mcp")]
 
 use serde_json::json;
@@ -10,6 +11,15 @@ use windmill_test_utils::*;
 const VERIFIER: &str = "e2e-pkce-verifier-0123456789-0123456789-abcdef";
 const CHALLENGE: &str = "q9x8Sam6B6iSaQRwyLQdPrK3Ob2wfH1sNsUhYehHwh8";
 const REDIRECT: &str = "http://localhost:9/cb";
+
+async fn token_is_admin(db: &Pool<Postgres>, token: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT admin FROM token WHERE token_hash = encode(sha256($1::bytea), 'hex')",
+    )
+    .bind(token.as_bytes())
+    .fetch_one(db)
+    .await?)
+}
 
 async fn token_is_super_admin(db: &Pool<Postgres>, token: &str) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
@@ -38,19 +48,19 @@ async fn test_mcp_token_super_admin_is_opt_in(db: Pool<Postgres>) -> anyhow::Res
         .as_str()
         .unwrap()
         .to_string();
-    let approve = |bearer: &str, super_admin: bool| {
+    let approve = |bearer: &str, super_admin: bool, admin: bool| {
         http.post(format!("{base}/mcp/gateway/oauth/server/approve"))
             .bearer_auth(bearer)
             .json(&json!({
                 "client_id": client_id, "redirect_uri": REDIRECT, "scope": "mcp:all", "state": "",
                 "code_challenge": CHALLENGE, "code_challenge_method": "S256",
-                "all_workspaces": true, "super_admin": super_admin,
+                "all_workspaces": true, "super_admin": super_admin, "admin": admin,
             }))
             .send()
     };
 
-    for super_admin in [false, true] {
-        let code = approve("SECRET_TOKEN", super_admin)
+    for (super_admin, admin) in [(false, false), (false, true), (true, true)] {
+        let code = approve("SECRET_TOKEN", super_admin, admin)
             .await?
             .json::<serde_json::Value>()
             .await?["code"]
@@ -72,6 +82,7 @@ async fn test_mcp_token_super_admin_is_opt_in(db: Pool<Postgres>) -> anyhow::Res
             .await?;
         let oauth_token = issued["access_token"].as_str().expect(&issued.to_string());
         assert_eq!(token_is_super_admin(&db, oauth_token).await?, super_admin);
+        assert_eq!(token_is_admin(&db, oauth_token).await?, admin);
 
         let refreshed = http
             .post(format!("{base}/mcp/gateway/oauth/server/token"))
@@ -86,6 +97,7 @@ async fn test_mcp_token_super_admin_is_opt_in(db: Pool<Postgres>) -> anyhow::Res
             .await?;
         let refreshed = refreshed["access_token"].as_str().unwrap();
         assert_eq!(token_is_super_admin(&db, refreshed).await?, super_admin);
+        assert_eq!(token_is_admin(&db, refreshed).await?, admin);
 
         let user_token = http
             .post(format!("{base}/users/tokens/create"))
@@ -99,7 +111,7 @@ async fn test_mcp_token_super_admin_is_opt_in(db: Pool<Postgres>) -> anyhow::Res
     }
 
     assert_eq!(
-        approve("SECRET_TOKEN_2", true).await?.status(),
+        approve("SECRET_TOKEN_2", true, true).await?.status(),
         401,
         "only a superadmin may grant superadmin rights"
     );
@@ -113,7 +125,7 @@ async fn test_mcp_token_super_admin_is_opt_in(db: Pool<Postgres>) -> anyhow::Res
         .text()
         .await?;
     assert_eq!(
-        approve(&opted_out, true).await?.status(),
+        approve(&opted_out, true, true).await?.status(),
         401,
         "an MCP token without superadmin access cannot approve one that has it"
     );
@@ -127,9 +139,14 @@ async fn test_mcp_token_super_admin_is_opt_in(db: Pool<Postgres>) -> anyhow::Res
         .text()
         .await?;
     assert_eq!(
-        approve(&without_admin, false).await?.status(),
+        approve(&without_admin, false, true).await?.status(),
         401,
         "a token withholding its owner's admin rights cannot approve a token that carries them"
+    );
+    assert_eq!(
+        approve(&without_admin, false, false).await?.status(),
+        401,
+        "nor one that withholds them: an older server would mint it with them during an upgrade"
     );
 
     http.post(format!("{base}/users/update/test@windmill.dev"))

@@ -6304,6 +6304,21 @@ main <- function(
 }
 \`\`\`
 
+## Sharing code between scripts
+
+\`source()\` another R script of the workspace by its path, absolute (\`/f/folder/helpers\`) or relative to the script (\`./helpers\`, \`../shared/consts\`), with or without the \`.r\` extension:
+
+\`\`\`r
+source("./helpers")          # f/my_folder/helpers
+source("/f/shared/consts")
+
+main <- function(x) {
+    clean(x)                 # defined in f/my_folder/helpers
+}
+\`\`\`
+
+The sourced script is the latest deployed version, read with the permissions of the job, and the packages it loads are installed with the script's own. In a flow, an inline step resolves relative paths from the flow's own path, as if it were a folder: in flow \`f/team/pipeline\`, \`./helpers\` is \`f/team/pipeline/helpers\` and \`../helpers\` is \`f/team/helpers\`. A string path starting with \`/f/\` or \`/u/\` must name a script; one starting with \`./\` or \`../\` that names no script, such as a file a previous flow step wrote, is left to R. Keep \`main\` out of the scripts you source: the last definition of \`main\` is the one that runs.
+
 ## Resources and Variables
 
 Use the built-in Windmill helpers (no import needed):
