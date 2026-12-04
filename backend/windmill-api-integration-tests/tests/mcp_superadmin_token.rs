@@ -143,12 +143,10 @@ async fn test_mcp_token_super_admin_is_opt_in(db: Pool<Postgres>) -> anyhow::Res
         401,
         "a token withholding its owner's admin rights cannot approve a token that carries them"
     );
-    assert!(
-        approve(&without_admin, false, false)
-            .await?
-            .status()
-            .is_success(),
-        "it can approve one that withholds them too"
+    assert_eq!(
+        approve(&without_admin, false, false).await?.status(),
+        401,
+        "nor one that withholds them: an older server would mint it with them during an upgrade"
     );
 
     http.post(format!("{base}/users/update/test@windmill.dev"))

@@ -924,11 +924,11 @@ async fn oauth_approve_inner(
             "A token restricted to IP addresses cannot approve an MCP client".to_string(),
         ));
     }
-    // A token carrying its owner's admin rights would lift the approver's own cap.
-    if form.admin && authed.admin_withheld {
+    // A server that predates the `admin` column mints every sign-in with admin rights, so during an
+    // upgrade one approved here without them could still get them.
+    if authed.admin_withheld {
         return Err(Error::NotAuthorized(
-            "A token without its owner's admin rights cannot approve an MCP client with them"
-                .to_string(),
+            "A token without its owner's admin rights cannot approve an MCP client".to_string(),
         ));
     }
 
