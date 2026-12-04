@@ -19,7 +19,9 @@ use windmill_common::{
     workspace_dependencies::clean_lock_from_annotations,
 };
 use windmill_parser::Arg;
-use windmill_parser_r::{parse_r_comments, parse_r_requirements, parse_r_signature};
+use windmill_parser_r::{
+    parse_r_comments, parse_r_requirements, parse_r_signature, parse_r_source_imports,
+};
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -377,9 +379,26 @@ pub async fn handle_r_job<'a>(
         return Err(Error::ExecutionErr(mismatch));
     }
 
+    // --- Sourced scripts ---
+    let imports = source_imports(args.inner_content, args.job.runnable_path(), args.client).await?;
+    let local_root = if jailed {
+        "/tmp/wm_imports".to_string()
+    } else {
+        format!("{}/wm_imports", args.job_dir)
+    };
+    let main_code = write_source_imports(
+        args.job_dir,
+        args.inner_content,
+        args.job.runnable_path(),
+        &imports,
+        &local_root,
+    )
+    .await?;
+    let deps_code = with_source_imports(args.inner_content, &imports);
+
     // --- Prepare ---
     {
-        prepare(&args).await?;
+        prepare(&args, &main_code).await?;
     }
     // --- Lockfile: the deployed one, else resolve ---
     // A lock that misses a package the code needs is resolved again rather than trusted: a lock
@@ -401,7 +420,7 @@ pub async fn handle_r_job<'a>(
             check_workspace_lock(
                 &args.job.id,
                 &args.job.workspace_id,
-                args.inner_content,
+                &deps_code,
                 &lock,
                 args.conn,
             )
@@ -409,7 +428,7 @@ pub async fn handle_r_job<'a>(
             Some(lock)
         }
         (None, Some(lock)) => {
-            match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
+            match RDeps::parse(&deps_code)?.lock_gaps(lock) {
                 Ok(missing) if missing.is_empty() => {
                     if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
                         append_logs(
@@ -457,7 +476,7 @@ pub async fn handle_r_job<'a>(
         None => {
             resolve(
                 &args.job.id,
-                args.inner_content,
+                &deps_code,
                 args.mem_peak,
                 args.canceled_by,
                 args.job_dir,
@@ -503,13 +522,104 @@ pub async fn handle_r_job<'a>(
     }
 }
 
+/// The scripts that R code `source()`s, transitively, with their code, read through the API as
+/// the job so that its permissions apply.
+pub async fn source_imports(
+    code: &str,
+    script_path: &str,
+    client: &AuthedClient,
+) -> Result<Vec<(String, String)>, Error> {
+    let mut found: Vec<(String, String)> = vec![];
+    let mut queue: Vec<String> = parse_r_source_imports(code, script_path)?
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    while let Some(path) = queue.pop() {
+        if path == script_path || found.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        let url = format!(
+            "{}/api/w/{}/scripts/raw/p/{path}.r",
+            client.base_internal_url, client.workspace
+        );
+        let response = client
+            .get(&url, vec![])
+            .await
+            .map_err(|e| Error::ExecutionErr(format!("could not read the script {path}: {e}")))?;
+        if !response.status().is_success() {
+            return Err(Error::ExecutionErr(format!(
+                "source() of {path}: no script there that this job can read ({})",
+                response.status()
+            )));
+        }
+        let content = response
+            .text()
+            .await
+            .map_err(|e| Error::ExecutionErr(format!("could not read the script {path}: {e}")))?;
+        queue.extend(
+            parse_r_source_imports(&content, &path)?
+                .into_iter()
+                .map(|i| i.path),
+        );
+        found.push((path, content));
+    }
+    Ok(found)
+}
+
+/// The code package detection reads: the script's own and every script it sources.
+pub fn with_source_imports(code: &str, imports: &[(String, String)]) -> String {
+    let mut all = code.to_string();
+    for (_, content) in imports {
+        all.push('\n');
+        all.push_str(content);
+    }
+    all
+}
+
+/// Points each `source()` of a Windmill script at its file under `local_root`.
+fn rewrite_source_imports(
+    code: &str,
+    script_path: &str,
+    local_root: &str,
+) -> Result<String, Error> {
+    let mut code = code.to_string();
+    for import in parse_r_source_imports(&code, script_path)?
+        .into_iter()
+        .rev()
+    {
+        let local = escape_r_double_quoted(&format!("{local_root}/{}.r", import.path));
+        code.replace_range(import.range, &format!("\"{local}\""));
+    }
+    Ok(code)
+}
+
+/// Writes the sourced scripts under `{job_dir}/wm_imports` and returns the script's own code
+/// with its `source()` calls pointed at them.
+async fn write_source_imports(
+    job_dir: &str,
+    code: &str,
+    script_path: &str,
+    imports: &[(String, String)],
+    local_root: &str,
+) -> Result<String, Error> {
+    for (path, content) in imports {
+        let file = format!("{job_dir}/wm_imports/{path}.r");
+        if let Some(dir) = std::path::Path::new(&file).parent() {
+            fs::create_dir_all(dir).await?;
+        }
+        fs::write(&file, rewrite_source_imports(content, path, local_root)?).await?;
+    }
+    rewrite_source_imports(code, script_path, local_root)
+}
+
 pub async fn prepare<'a>(
-    JobHandlerInput { job, conn, job_dir, inner_content, client, .. }: &JobHandlerInput<'a>,
+    JobHandlerInput { job, conn, job_dir, client, .. }: &JobHandlerInput<'a>,
+    code: &str,
 ) -> Result<(), Error> {
     create_args_and_out_file(&client, job, job_dir, conn).await?;
     File::create(format!("{}/main.r", job_dir))
         .await?
-        .write_all(&wrap(inner_content)?.into_bytes())
+        .write_all(&wrap(code)?.into_bytes())
         .await?;
 
     // Create windmill client library for R
@@ -1281,9 +1391,18 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, parse_renv_lock, requested_r_version, strip_repo_credentials,
-        validate_renv_package, version_matches, RDeps,
+        escape_r_double_quoted, parse_renv_lock, requested_r_version, rewrite_source_imports,
+        strip_repo_credentials, validate_renv_package, version_matches, RDeps,
     };
+
+    #[test]
+    fn test_rewrite_source_imports() {
+        let code = "source(\"./lib/util\")\nsource(file = \"/f/shared/consts.r\", local = TRUE)\nsource(\"data.R\")\n";
+        assert_eq!(
+            rewrite_source_imports(code, "f/app/main", "/tmp/wm_imports").unwrap(),
+            "source(\"/tmp/wm_imports/f/app/lib/util.r\")\nsource(file = \"/tmp/wm_imports/f/shared/consts.r\", local = TRUE)\nsource(\"data.R\")\n"
+        );
+    }
 
     #[test]
     fn test_r_version_annotation() {
