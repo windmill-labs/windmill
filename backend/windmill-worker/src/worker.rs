@@ -6072,6 +6072,7 @@ async fn handle_code_execution_job(
         JobKind::FlowScript => {
             arc_data = Box::pin(cache::flow::fetch_script(
                 conn,
+                &job.workspace_id,
                 FlowNodeId(script_hash()?.0),
             ))
             .await?;

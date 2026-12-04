@@ -143,7 +143,7 @@ pub async fn resolve_module(
             let (lock, content) = if !with_code {
                 (Some("...".to_string()), "...".to_string())
             } else {
-                cache::flow::fetch_script(&Connection::Sql(db.clone()), id)
+                cache::flow::fetch_script(&Connection::Sql(db.clone()), workspace_id, id)
                     .await
                     .map(|data| (data.lock.clone(), data.code.clone()))?
             };
@@ -202,7 +202,7 @@ pub async fn resolve_modules(
 ) -> Result<(), Error> {
     // Replace the `modules_node` with the actual modules.
     if let Some(id) = modules_node {
-        *modules = cache::flow::fetch_flow(e, id)
+        *modules = cache::flow::fetch_flow(e, workspace_id, id)
             .await
             .map(|data| data.value().modules.clone())?;
     }
