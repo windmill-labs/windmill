@@ -16,6 +16,8 @@
 			 * owns no database of its own. Read-only here — only forking writes it, and the server
 			 * carries it across a save rather than taking it from this form. */
 			reference?: { workspace_id: string; datatable: string }
+			/** The `schema_only_tables` patterns as typed, comma-separated. */
+			schemaOnlyTables: string
 		}[]
 	}
 
@@ -24,11 +26,12 @@
 	): DataTableSettingsType {
 		const s: DataTableSettingsType = { dataTables: [] }
 		if (settings?.datatables) {
-			for (const [name, rest] of Object.entries(settings.datatables)) {
+			for (const [name, { schema_only_tables, ...rest }] of Object.entries(settings.datatables)) {
 				s.dataTables.push({
 					id: randomUUID(),
 					name,
 					...rest,
+					schemaOnlyTables: (schema_only_tables ?? []).join(', '),
 					// A pointer entry owns no database. The row renders read-only in that case, so this
 					// placeholder is never shown or sent.
 					database: rest.database ?? { resource_type: 'instance' }
@@ -55,8 +58,13 @@
 			if (database.resource_type === 'instance' && database.resource_path === 'windmill')
 				throw dataTable.name + ' database cannot be called "windmill"'
 
+			const schemaOnlyTables = dataTable.schemaOnlyTables
+				.split(',')
+				.map((pattern) => pattern.trim())
+				.filter((pattern) => pattern !== '')
 			s.datatables[dataTable.name] = {
-				database: dataTable.database
+				database: dataTable.database,
+				...(schemaOnlyTables.length > 0 ? { schema_only_tables: schemaOnlyTables } : {})
 			}
 		}
 		return s
@@ -104,6 +112,7 @@
 	import Alert from '../common/alert/Alert.svelte'
 	import EmptyState from '../common/emptyState/EmptyState.svelte'
 	import Label from '../Label.svelte'
+	import CollapseLink from '../CollapseLink.svelte'
 	import MissingWorkerTagAlert from '../jobs/MissingWorkerTagAlert.svelte'
 	import { isCloudHosted } from '$lib/cloud'
 	import AddDataTableWizard from './AddDataTableWizard.svelte'
@@ -116,6 +125,12 @@
 	}
 
 	let { dataTableSettings = $bindable() }: Props = $props()
+
+	// Starts open on a data table whose saved settings already list tables, so they stay visible.
+	let forkSettingsOpen = $state<Record<string, boolean>>({})
+	function savedSchemaOnlyTables(id: string): string {
+		return dataTableSettings.dataTables.find((d) => d.id === id)?.schemaOnlyTables ?? ''
+	}
 
 	// Result of the last "Test connection", shown in that data table's card: the grant
 	// statements have to stay selectable, which rules out a toast.
@@ -530,6 +545,27 @@
 							/>
 						{/if}
 					</div>
+					{#if !dataTable.reference}
+						<CollapseLink
+							text="Fork settings"
+							bind:open={
+								() =>
+									forkSettingsOpen[dataTable.id] ??
+									savedSchemaOnlyTables(dataTable.id).trim() !== '',
+								(open) => (forkSettingsOpen[dataTable.id] = open)
+							}
+						>
+							<Label
+								label="Tables forked without rows"
+								tooltip="When a fork copies this data table with its data, these tables are created empty. Separate patterns with commas: a table name, or schema.table, where * matches any characters, like history_* or archive.*. A name without a schema matches in every schema. TimescaleDB hypertables must be listed, and are created as plain tables."
+							>
+								<TextInput
+									bind:value={dataTable.schemaOnlyTables}
+									inputProps={{ placeholder: 'history_*, archive.*' }}
+								/>
+							</Label>
+						</CollapseLink>
+					{/if}
 					{#if connectionCheck?.name === dataTable.name && !connectionCheck.loading}
 						<DataTableConnectionReport
 							name={connectionCheck.name}

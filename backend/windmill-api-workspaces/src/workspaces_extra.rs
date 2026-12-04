@@ -1461,7 +1461,17 @@ pub(crate) async fn delete_workspace(
         None,
     )
     .await?;
+    // The id is free once this commits, and a workspace created under it next must not inherit
+    // what callers were resolved to here: every server drops those identities. A rename does not
+    // free the old id, which stays archived until deleted here.
+    sqlx::query!(
+        "INSERT INTO notify_event (channel, payload) VALUES ('notify_workspace_auth_reset', $1)",
+        &w_id
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+    windmill_api_auth::auth::invalidate_workspace_from_cache(&w_id);
 
     // Physical ducklake-namespace cleanup, post-commit, from the pre-read snapshot: fork
     // namespaces are deterministic from (id, lake), so an orphan would silently REATTACH to a
