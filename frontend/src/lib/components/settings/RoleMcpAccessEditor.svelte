@@ -7,7 +7,7 @@
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import { Badge, Button } from '$lib/components/common'
-	import { RotateCcw } from 'lucide-svelte'
+	import { Eye, Pen, RotateCcw } from 'lucide-svelte'
 	import {
 		MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
 		MCP_ROLE_LIMIT_LABELS,
@@ -131,24 +131,21 @@
 			.concat(builds.length ? '.' : '. No building.')
 	})
 
-	// The row's one line: the setting, then what it leaves members, or the paths it offers.
-	const summary = $derived.by(() => {
-		// Where it comes from is the status column's.
-		const head = limitLabel(effective)
+	// Under the row's description: the paths offered, or what the setting leaves members. The
+	// setting itself is the row's value, and where it comes from the status column's.
+	const details = $derived.by(() => {
 		const paths = [...(setting?.scripts ?? []), ...(setting?.flows ?? [])]
-		const body =
-			effective === 'runnables' && setting?.access === 'runnables' && canRun !== false
-				? [
-						paths.length > 3
-							? `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`
-							: joined(paths),
-						...(setting.instructions ? ['with instructions'] : [])
-					].join(', ')
-				: // Following the role, what members get is the capabilities listed above.
-					effective === ROLE && canRun !== false
-					? ''
-					: gets
-		return body ? `${head} · ${body}` : head
+		return effective === 'runnables' && setting?.access === 'runnables' && canRun !== false
+			? [
+					paths.length > 3
+						? `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`
+						: joined(paths),
+					...(setting.instructions ? ['with instructions'] : [])
+				].join(', ')
+			: // Following the role, what members get is the capabilities listed above.
+				effective === ROLE && canRun !== false
+				? ''
+				: gets
 	})
 
 	const showUrls = $derived(
@@ -241,14 +238,25 @@
 	<div class="flex items-center gap-4 py-1.5">
 		<div class="flex flex-col grow min-w-0">
 			<span class="text-xs font-semibold text-emphasis">Access</span>
-			<span class="text-2xs text-secondary">{summary}</span>
+			<span class="text-2xs text-secondary">
+				What an AI client may do for members of this role.
+			</span>
+			{#if details}
+				<span class="text-2xs text-secondary">{details}</span>
+			{/if}
 			{#if error}
 				<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
 			{/if}
 		</div>
-		<div class="flex justify-end w-60 shrink-0">
-			<Button variant="default" unifiedSize="sm" onclick={() => (open = true)}>
-				{frozen || disabled ? 'View' : 'Configure'}
+		<div class="flex justify-end w-60 shrink-0 min-w-0">
+			<Button
+				variant="default"
+				unifiedSize="sm"
+				endIcon={{ icon: frozen || disabled ? Eye : Pen }}
+				title={frozen || disabled ? 'View MCP access' : 'Edit MCP access'}
+				onclick={() => (open = true)}
+			>
+				<span class="truncate">{limitLabel(effective)}</span>
 			</Button>
 		</div>
 		<div class="flex items-center justify-end gap-1 w-32 shrink-0">
