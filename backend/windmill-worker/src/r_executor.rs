@@ -112,86 +112,24 @@ lazy_static::lazy_static! {
 }
 
 impl RRuntime {
-    /// The nsjail mount of an R installed under `R_INSTALLS_DIR`, which, unlike the default R,
-    /// lives outside the system directories the jail mounts.
-    fn nsjail_mount(&self) -> String {
-        let root = std::path::Path::new(&self.rscript)
-            .parent()
-            .and_then(|bin| bin.parent())
-            .filter(|root| root.starts_with(R_INSTALLS_DIR.as_str()));
-        match root {
-            Some(root) => format!(
-                "mount {{\n    src: \"{0}\"\n    dst: \"{0}\"\n    is_bind: true\n    mandatory: false\n}}\n",
-                root.display()
-            ),
-            None => String::new(),
-        }
+    /// Why this R cannot run code whose `#r: <version>` asks for another one.
+    pub fn mismatch(&self, code: &str) -> Option<String> {
+        let requested = requested_r_version(code)?;
+        (!version_matches(&self.version, &requested)).then(|| {
+            format!(
+                "the script asks for R {requested} and this worker runs R {} ({}). Run it on a worker group whose RSCRIPT_PATH points to R {requested}, with a worker tag",
+                self.version, self.rscript
+            )
+        })
     }
 
-    /// For a dependency job, which may run on a worker other than the script's: the requested R,
-    /// else the default one, with a note, since a run checks the lock against its own R.
-    pub async fn for_lock(
-        code: &str,
-        job_id: &Uuid,
-        w_id: &str,
-        conn: &Connection,
-    ) -> Result<RRuntime, Error> {
-        match Self::for_code(code).await {
-            Ok(runtime) => Ok(runtime),
-            Err(e) if requested_r_version(code).is_some() => {
-                append_logs(
-                    job_id,
-                    w_id,
-                    format!("\n{e}\nresolving under this worker's default R instead\n"),
-                    conn,
-                )
-                .await;
-                Self::for_code("").await
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// The worker's default R, or the one a `#r: <version>` annotation asks for.
-    pub async fn for_code(code: &str) -> Result<RRuntime, Error> {
-        let default_rscript = if cfg!(windows) {
+    pub async fn detect() -> Result<RRuntime, Error> {
+        let rscript = if cfg!(windows) {
             "Rscript.exe".to_string()
         } else {
             RSCRIPT_PATH.clone()
         };
-        let Some(requested) = requested_r_version(code) else {
-            if !cfg!(windows) && !std::path::Path::new(&default_rscript).exists() {
-                return Err(Error::ExecutionErr(format!(
-                    "Rscript binary not found at '{default_rscript}'. R is only available in the windmill-full (CE) or windmill-ee-full (EE) Docker images.",
-                )));
-            }
-            return Self::for_rscript(default_rscript).await;
-        };
-
-        // The highest install whose version starts with the requested components, the
-        // default R included, so `#r: 4` on a worker with only its default R 4.x runs there.
-        let mut installs = installed_r_versions();
-        if std::path::Path::new(&default_rscript).exists() || cfg!(windows) {
-            if let Ok(default) = Self::for_rscript(default_rscript).await {
-                installs.push((default.version.clone(), default.rscript.clone()));
-            }
-        }
-        let best = installs
-            .iter()
-            .filter(|(version, _)| version_matches(version, &requested))
-            .max_by_key(|(version, _)| version_components(version));
-        match best {
-            Some((_, rscript)) => Self::for_rscript(rscript.clone()).await,
-            None => Err(Error::ExecutionErr(format!(
-                "R {requested} is not installed on this worker, which has {}. Install it under {}/<version> (the layout of rig and of Posit's R builds) and route the script to such a worker with a worker tag.",
-                if installs.is_empty() {
-                    "no R".to_string()
-                } else {
-                    installs.iter().map(|(v, path)| format!("R {v} ({path})")).join(", ")
-                },
-                *R_INSTALLS_DIR,
-            ))),
-        }
+        Self::for_rscript(rscript).await
     }
 
     async fn for_rscript(rscript: String) -> Result<RRuntime, Error> {
@@ -234,56 +172,6 @@ impl RRuntime {
     pub fn minor(&self) -> String {
         self.version.split('.').take(2).join(".")
     }
-}
-
-lazy_static::lazy_static! {
-    /// Where R versions other than the default are installed, one directory per version with
-    /// `bin/Rscript` inside.
-    static ref R_INSTALLS_DIR: String =
-        std::env::var("R_INSTALLS_DIR").unwrap_or_else(|_| "/opt/R".to_string());
-    static ref R_VERSION_ANNOTATION: regex::Regex =
-        regex::Regex::new(r"(?m)^#\s*r:\s*(\d+(?:\.\d+){0,2})\s*(?:#.*)?$").unwrap();
-}
-
-/// The version a `#r: 3.6` / `#r: 3.6.2` line asks for.
-fn requested_r_version(code: &str) -> Option<String> {
-    R_VERSION_ANNOTATION
-        .captures(code)
-        .map(|c| c[1].to_string())
-}
-
-fn version_components(version: &str) -> Vec<u32> {
-    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
-}
-
-fn version_matches(version: &str, requested: &str) -> bool {
-    let version = version_components(version);
-    let requested = version_components(requested);
-    version.len() >= requested.len() && version[..requested.len()] == requested[..]
-}
-
-/// `(version, Rscript)` for each version-named directory of `R_INSTALLS_DIR`.
-fn installed_r_versions() -> Vec<(String, String)> {
-    let Ok(entries) = std::fs::read_dir(R_INSTALLS_DIR.as_str()) else {
-        return vec![];
-    };
-    entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let version = e.file_name().to_string_lossy().to_string();
-            let well_formed = version.split('.').count() >= 2
-                && version
-                    .split('.')
-                    .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-            let rscript = e.path().join("bin").join(if cfg!(windows) {
-                "Rscript.exe"
-            } else {
-                "Rscript"
-            });
-            (well_formed && rscript.exists())
-                .then(|| (version, rscript.to_string_lossy().to_string()))
-        })
-        .collect()
 }
 
 /// What a script needs from its lock, as the resolution cache knows it.
@@ -417,6 +305,28 @@ fn parse_pins(code: &str) -> Result<BTreeMap<String, String>, Error> {
     Ok(pins)
 }
 
+lazy_static::lazy_static! {
+    static ref R_VERSION_ANNOTATION: regex::Regex =
+        regex::Regex::new(r"(?m)^#\s*r:\s*(\d+(?:\.\d+){0,2})\s*(?:#.*)?$").unwrap();
+}
+
+/// The version a `#r: 3.6` / `#r: 3.6.2` line asks for.
+fn requested_r_version(code: &str) -> Option<String> {
+    R_VERSION_ANNOTATION
+        .captures(code)
+        .map(|c| c[1].to_string())
+}
+
+fn version_components(version: &str) -> Vec<u32> {
+    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+fn version_matches(version: &str, requested: &str) -> bool {
+    let version = version_components(version);
+    let requested = version_components(requested);
+    version.len() >= requested.len() && version[..requested.len()] == requested[..]
+}
+
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
 const NSJAIL_CONFIG_INSTALL_R_CONTENT: &str = include_str!("../nsjail/install.r.config.proto");
 
@@ -445,6 +355,13 @@ pub async fn handle_r_job<'a>(
 ) -> Result<Box<sqlx::types::JsonRawValue>, Error> {
     let annotation = RlangAnnotations::parse(args.inner_content);
 
+    if !std::path::Path::new(RSCRIPT_PATH.as_str()).exists() {
+        return Err(Error::ExecutionErr(format!(
+            "Rscript binary not found at '{}'. R is only available in the windmill-full (CE) or windmill-ee-full (EE) Docker images.",
+            *RSCRIPT_PATH
+        )));
+    }
+
     if annotation.sandbox && NSJAIL_AVAILABLE.is_none() {
         return Err(Error::ExecutionErr(
             "Script has #sandbox annotation but nsjail is not available on this worker. \
@@ -455,7 +372,10 @@ pub async fn handle_r_job<'a>(
     let jailed = !cfg!(windows) && (is_sandboxing_enabled() || annotation.sandbox);
     check_no_network_jailed(annotation.no_network, jailed)?;
 
-    let runtime = RRuntime::for_code(args.inner_content).await?;
+    let runtime = RRuntime::detect().await?;
+    if let Some(mismatch) = runtime.mismatch(args.inner_content) {
+        return Err(Error::ExecutionErr(mismatch));
+    }
 
     // --- Prepare ---
     {
@@ -490,27 +410,6 @@ pub async fn handle_r_job<'a>(
         }
         (None, Some(lock)) => {
             match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
-                Ok(missing)
-                    if missing.is_empty()
-                        && requested_r_version(args.inner_content).is_some()
-                        && lock_r_minor(lock).is_some_and(|v| v != runtime.minor()) =>
-                {
-                    // A dependency job on a worker without the requested R resolved under its
-                    // default R, whose package versions may not install on this one.
-                    append_logs(
-                        &args.job.id,
-                        &args.job.workspace_id,
-                        format!(
-                            "\nthe script's lock was resolved under R {} and the script asks for R {}: resolving again under R {}\n",
-                            lock_r_minor(lock).unwrap_or_default(),
-                            requested_r_version(args.inner_content).unwrap_or_default(),
-                            runtime.minor()
-                        ),
-                        args.conn,
-                    )
-                    .await;
-                    None
-                }
                 Ok(missing) if missing.is_empty() => {
                     if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
                         append_logs(
@@ -1077,7 +976,6 @@ async fn install<'a>(
     let jailed = !cfg!(windows) && is_sandboxing_enabled();
     let job_dir = args.job_dir.to_owned();
     let rscript = runtime.rscript.clone();
-    let r_install_mount = runtime.nsjail_mount();
     let lib_root_c = lib_root.clone();
 
     par_install_language_dependencies_seq(
@@ -1103,7 +1001,6 @@ async fn install<'a>(
                     .replace("{JOB_DIR}", &job_dir)
                     .replace("{PKG_DIR}", &pkg_outer)
                     .replace("{LIB_ROOT}", &lib_root_c)
-                    .replace("{R_INSTALL_MOUNT}", &r_install_mount)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                     .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                     .replace("#{DEV}", DEV_CONF_NSJAIL);
@@ -1254,7 +1151,6 @@ async fn run<'a>(
                 .replace("{JOB_DIR}", job_dir)
                 .replace("{SHARED_MOUNT}", &shared_mount)
                 .replace("{R_CACHE_DIR}", &*R_CACHE_DIR)
-                .replace("{R_INSTALL_MOUNT}", &runtime.nsjail_mount())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                 .replace("#{DEV}", DEV_CONF_NSJAIL)
                 .replace(

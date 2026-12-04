@@ -95,7 +95,6 @@ mount {
     rw: true
 }
 
-{R_INSTALL_MOUNT}
 mount {
     src: "{LIB_ROOT}"
     dst: "{LIB_ROOT}"
