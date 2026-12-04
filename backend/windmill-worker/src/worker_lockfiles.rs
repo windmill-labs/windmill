@@ -3796,33 +3796,47 @@ async fn capture_dependency_job(
             .await?
         }
         #[cfg(feature = "rlang")]
-        ScriptLang::Rlang => {
-            let runtime = r_executor::RRuntime::detect().await?;
-            if let Some(mismatch) = runtime.mismatch(job_raw_code) {
-                // The lock is still resolved here, where the deploy runs: its versions may not
-                // install on the requested R unless dependency jobs run on that worker group.
-                append_logs(
+        ScriptLang::Rlang => match workspace_dependencies.get_r()? {
+            Some(lock) => {
+                r_executor::check_workspace_lock(
                     job_id,
                     w_id,
-                    format!("\n{mismatch}: locking under this worker's R\n"),
+                    job_raw_code,
+                    &lock,
                     &Connection::Sql(db.clone()),
                 )
-                .await;
+                .await?;
+                lock
             }
-            r_executor::resolve(
-                job_id,
-                job_raw_code,
-                mem_peak,
-                canceled_by,
-                job_dir,
-                &Connection::Sql(db.clone()),
-                worker_name,
-                w_id,
-                false,
-                &runtime,
-            )
-            .await?
-        }
+            None => {
+                let runtime = r_executor::RRuntime::detect().await?;
+                if let Some(mismatch) = runtime.mismatch(job_raw_code) {
+                    // The lock is still resolved here, where the deploy runs: its versions may
+                    // not install on the requested R unless dependency jobs run on that worker
+                    // group.
+                    append_logs(
+                        job_id,
+                        w_id,
+                        format!("\n{mismatch}: locking under this worker's R\n"),
+                        &Connection::Sql(db.clone()),
+                    )
+                    .await;
+                }
+                r_executor::resolve(
+                    job_id,
+                    job_raw_code,
+                    mem_peak,
+                    canceled_by,
+                    job_dir,
+                    &Connection::Sql(db.clone()),
+                    worker_name,
+                    w_id,
+                    false,
+                    &runtime,
+                )
+                .await?
+            }
+        },
         ScriptLang::Powershell => workspace_dependencies.get_powershell()?.unwrap_or_default(),
         // for related places search: ADD_NEW_LANG
         _ => "".to_owned(),
