@@ -251,6 +251,7 @@
 	// Selected scripts and flows are listed per workspace, so a selection keeps one of them.
 	let beforeSelection: { all: boolean; picked: string[]; held: string | undefined } | undefined
 	function setAccess(next: McpAccess | undefined) {
+		if (!next) return
 		if (next === 'selected' && access !== 'selected') {
 			beforeSelection = access
 				? { all: allWorkspaces, picked: pickedWorkspaces, held: pickedWorkspaces[0] }
