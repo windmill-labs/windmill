@@ -30,6 +30,8 @@
 		/** Without a valid license a stored setting keeps applying and can only be removed. */
 		frozen?: boolean
 		disabled?: boolean
+		/** What the reset goes back to, as RoleCapabilitiesEditor's `baseName` names it. */
+		baseName?: string
 		onchange: (setting: McpRoleSetting | undefined) => void
 	}
 
@@ -37,6 +39,7 @@
 		setting,
 		instanceLimit,
 		inherits = false,
+		baseName = inherits ? 'instance' : 'default',
 		caps,
 		workspace,
 		frozen = false,
@@ -270,8 +273,8 @@
 						unifiedSize="xs"
 						iconOnly
 						startIcon={{ icon: RotateCcw }}
-						title={inherits ? 'Reset to the instance value' : 'Reset to the default value'}
-						aria-label={inherits ? 'Reset to the instance value' : 'Reset to the default value'}
+						title="Reset to the {baseName} value"
+						aria-label="Reset to the {baseName} value"
 						{disabled}
 						onclick={() => onchange(undefined)}
 					/>
