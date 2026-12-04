@@ -1752,6 +1752,7 @@ async fn list_selected_job_groups(
                     ) FROM normalized n2
                     LEFT JOIN script s ON s.hash = n2.effective_hash AND n2.norm_kind = 'script'
                     LEFT JOIN flow_version f ON f.id = n2.effective_hash AND n2.norm_kind = 'flow'
+                        AND f.workspace_id = $1
                     WHERE n2.id = ANY(ARRAY_AGG(n.id))
                     GROUP BY COALESCE(s.hash, f.id)
                 )
@@ -2741,6 +2742,7 @@ impl<'a> GetQuery<'a> {
     async fn resolve_raw_values<T: JobCommon>(
         &self,
         db: &DB,
+        workspace_id: &str,
         id: Uuid,
         hash: Option<ScriptHash>,
         job: &mut JobExtended<T>,
@@ -2751,10 +2753,17 @@ impl<'a> GetQuery<'a> {
             job.raw_flow.take(),
         );
         if self.with_flow {
-            cache::job::fetch_flow_or_preview(db, job.job_kind(), hash, &id, raw_flow)
-                .await
-                .ok()
-                .inspect(|data| job.raw_flow = Some(sqlx::types::Json(data.raw_flow.clone())));
+            cache::job::fetch_flow_or_preview(
+                db,
+                workspace_id,
+                job.job_kind(),
+                hash,
+                &id,
+                raw_flow,
+            )
+            .await
+            .ok()
+            .inspect(|data| job.raw_flow = Some(sqlx::types::Json(data.raw_flow.clone())));
         }
         if self.with_code
             && matches!(
@@ -2766,7 +2775,7 @@ impl<'a> GetQuery<'a> {
             // `fetch_script` resolves FlowScript / AppScript via their runnable_id; for
             // Preview jobs it returns early and we fall through to `fetch_preview_script`.
             let conn = Connection::from(db.clone());
-            cache::job::fetch_script(db.clone(), job.job_kind(), hash)
+            cache::job::fetch_script(db.clone(), workspace_id, job.job_kind(), hash)
                 .or_else(|_| cache::job::fetch_preview_script(&conn, &id, raw_lock, raw_code))
                 .await
                 .ok()
@@ -2796,7 +2805,7 @@ impl<'a> GetQuery<'a> {
 
         self.check_auth(job.as_ref().map(|job| job.created_by.as_str()))?;
         if let Some(job) = job.as_mut() {
-            self.resolve_raw_values(&db, job.id, job.script_hash, job)
+            self.resolve_raw_values(&db, workspace_id, job.id, job.script_hash, job)
                 .await;
         }
         if self.with_flow {
@@ -2830,7 +2839,7 @@ impl<'a> GetQuery<'a> {
 
         self.check_auth(cjob.as_ref().map(|job| job.created_by.as_str()))?;
         if let Some(job) = cjob.as_mut() {
-            self.resolve_raw_values(db, job.id, job.script_hash, job)
+            self.resolve_raw_values(db, workspace_id, job.id, job.script_hash, job)
                 .await;
         }
 
@@ -3601,9 +3610,11 @@ async fn collect_flow_log_entries(
                        FROM v2_job parent_j
                        LEFT JOIN flow_version fv ON fv.id = parent_j.runnable_id
                            AND parent_j.kind::text = 'flow'
+                           AND fv.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow f ON f.path = parent_j.runnable_path
                            AND f.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
+                           AND fn.workspace_id = parent_j.workspace_id
                        CROSS JOIN LATERAL jsonb_array_elements(
                            COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                        ) m
@@ -3980,9 +3991,11 @@ async fn resolve_flow_step_job(
                         FROM v2_job parent_j
                         LEFT JOIN flow_version fv ON fv.id = parent_j.runnable_id
                             AND parent_j.kind::text = 'flow'
+                            AND fv.workspace_id = parent_j.workspace_id
                         LEFT JOIN flow f ON f.path = parent_j.runnable_path
                             AND f.workspace_id = parent_j.workspace_id
                         LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
+                            AND fn.workspace_id = parent_j.workspace_id
                         CROSS JOIN LATERAL jsonb_array_elements(
                             COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                         ) m
@@ -4252,9 +4265,11 @@ async fn get_flow_all_results(
                        FROM v2_job parent_j
                        LEFT JOIN flow_version fv ON fv.id = parent_j.runnable_id
                            AND parent_j.kind::text = 'flow'
+                           AND fv.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow f ON f.path = parent_j.runnable_path
                            AND f.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
+                           AND fn.workspace_id = parent_j.workspace_id
                        CROSS JOIN LATERAL jsonb_array_elements(
                            COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                        ) m
@@ -5584,7 +5599,7 @@ async fn get_approval_info(
                     // Deployed flow: fetch from flow_version using runnable_id
                     let from_version: Option<serde_json::Value> = sqlx::query_scalar(
                         "SELECT fv.value FROM v2_job j JOIN flow_version fv ON fv.id = j.runnable_id \
-                         WHERE j.id = $1 AND j.workspace_id = $2",
+                         AND fv.workspace_id = j.workspace_id WHERE j.id = $1 AND j.workspace_id = $2",
                     )
                     .bind(&job_id)
                     .bind(&w_id)
@@ -5598,7 +5613,7 @@ async fn get_approval_info(
                         // in v2_job for newer versions, fetch from flow_node table
                         let from_node: Option<serde_json::Value> = sqlx::query_scalar(
                             "SELECT fn.flow FROM v2_job j \
-                             JOIN flow_node fn ON fn.id = j.runnable_id \
+                             JOIN flow_node fn ON fn.id = j.runnable_id AND fn.workspace_id = j.workspace_id \
                              WHERE j.id = $1 AND j.workspace_id = $2",
                         )
                         .bind(&job_id)
@@ -5933,8 +5948,10 @@ async fn list_nested_approvals(
                LEFT JOIN v2_job_completed c ON c.id = j.id
                LEFT JOIN flow_version fv
                    ON j.raw_flow IS NULL AND j.kind = 'flow' AND fv.id = j.runnable_id
+                   AND fv.workspace_id = j.workspace_id
                LEFT JOIN flow_node fn
                    ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
+                   AND fn.workspace_id = j.workspace_id
                WHERE j.id = ANY($1) AND j.workspace_id = $2"#,
             &ids,
             w_id
@@ -6298,8 +6315,10 @@ async fn get_approval_step_detail(
          LEFT JOIN v2_job_queue q ON q.id = j.id
          LEFT JOIN flow_version fv
              ON j.raw_flow IS NULL AND j.kind = 'flow' AND fv.id = j.runnable_id
+             AND fv.workspace_id = j.workspace_id
          LEFT JOIN flow_node fn
              ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
+             AND fn.workspace_id = j.workspace_id
          LEFT JOIN LATERAL (
              SELECT e.module,
                     COALESCE(s.flow_status, c.flow_status)->'modules'->(e.idx::int) AS next_module,
@@ -7754,6 +7773,7 @@ fn batch_rerun_jobs_inner(
                     FROM norm n
                     LEFT JOIN script s ON s.hash = n.runnable_id AND n.kind = 'script'
                     LEFT JOIN flow_version f ON f.id = n.runnable_id AND f.path = n.runnable_path AND n.kind = 'flow'
+                        AND f.workspace_id = $2
                     LEFT JOIN v2_job_completed jc ON jc.id = n.id
                     LEFT JOIN v2_job_queue jq ON jq.id = n.id
                     WHERE n.norm_kind IS NOT NULL
@@ -8230,6 +8250,7 @@ async fn resolve_nested_restart(
     } else {
         cache::job::fetch_flow_or_preview(
             db,
+            workspace_id,
             &row.job_kind,
             row.runnable_id,
             &parent_job_id,
@@ -11347,6 +11368,7 @@ pub(crate) async fn push_preview_flow_job(
     // jobs:run scope so a narrowly-scoped token cannot escape its scope. See run_preview_script.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
+    windmill_common::flows::check_no_flow_node_refs(&raw_flow.value)?;
     // Step restrictions apply to a preview as they do to a deployed run, so they are checked
     // the same way: an invalid entry or an older worker would leave a step unrestricted.
     if windmill_common::scopes::validate_flow_step_job_token_scopes(&raw_flow.value)? {

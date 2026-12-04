@@ -531,7 +531,8 @@ pub async fn update_flow_status_after_job_completion_internal(
          })?;
 
         let flow_data =
-            cache::job::fetch_flow_or_preview(db, &job_kind, script_hash, &flow, raw_flow).await?;
+            cache::job::fetch_flow_or_preview(db, w_id, &job_kind, script_hash, &flow, raw_flow)
+                .await?;
         let flow_value = flow_data.value();
 
         let module_step = Step::from_i32_and_len(old_status.step, old_status.modules.len());
@@ -1734,7 +1735,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         tx.commit().await?;
 
         if module_step.is_preprocessor_step() && success {
-            let tag_and_concurrency_key = get_tag_and_concurrency(&flow, db).await;
+            let tag_and_concurrency_key = get_tag_and_concurrency(&flow, w_id, db).await;
             let has_debouncing = flow_value
                 .debouncing_settings
                 .debounce_delay_s
@@ -3845,7 +3846,8 @@ pub(crate) async fn enclosing_flow_preserves_step_tags(
         }
         let flow_data = match ancestor.kind {
             JobKind::Flow | JobKind::FlowNode => {
-                cache::job::fetch_flow(db, &ancestor.kind, ancestor.runnable_id).await?
+                cache::job::fetch_flow(db, workspace_id, &ancestor.kind, ancestor.runnable_id)
+                    .await?
             }
             JobKind::FlowPreview => cache::job::fetch_preview_flow(db, &ancestor.id, None).await?,
             // Its `runnable_id` is the wrapped runnable's, and its own flow never preserves tags.

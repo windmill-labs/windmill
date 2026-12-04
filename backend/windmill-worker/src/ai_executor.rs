@@ -487,11 +487,7 @@ async fn find_ai_agent_tool_module_in_parent_agent(
         })?;
         match resource_value {
             serde_json::Value::Object(mut map) => match map.remove("tools") {
-                Some(t) => serde_json::from_value::<Vec<AgentTool>>(t).map_err(|e| {
-                    Error::internal_err(format!(
-                        "invalid tools in ai_agent resource {agent_path}: {e}"
-                    ))
-                })?,
+                Some(t) => resource_tools(t, agent_path)?,
                 None => Vec::new(),
             },
             _ => Vec::new(),
@@ -752,7 +748,8 @@ pub async fn handle_ai_agent_job(
 
     let flow_data = match flow_job.kind {
         JobKind::Flow | JobKind::FlowNode => {
-            cache::job::fetch_flow(db, &flow_job.kind, flow_job.runnable_id).await?
+            cache::job::fetch_flow(db, &job.workspace_id, &flow_job.kind, flow_job.runnable_id)
+                .await?
         }
         JobKind::FlowPreview => {
             cache::job::fetch_preview_flow(db, &flow_job_id, flow_job.raw_flow).await?
@@ -863,11 +860,7 @@ pub async fn handle_ai_agent_job(
             }
         };
         let mut tools = match config.remove("tools") {
-            Some(t) => serde_json::from_value::<Vec<AgentTool>>(t).map_err(|e| {
-                Error::internal_err(format!(
-                    "invalid tools in ai_agent resource {agent_path}: {e}"
-                ))
-            })?,
+            Some(t) => resource_tools(t, agent_path)?,
             None => Vec::new(),
         };
         overlay_tool_inputs(&mut tools, &tool_inputs);
@@ -4228,4 +4221,20 @@ async fn cleanup_orphaned_tool_jobs(
             }
         }
     }
+}
+
+/// A resource's tools are written by users, never by the dependency job, so they carry each
+/// step's code inline.
+fn resource_tools(tools: serde_json::Value, agent_path: &str) -> Result<Vec<AgentTool>, Error> {
+    let tools = serde_json::from_value::<Vec<AgentTool>>(tools).map_err(|e| {
+        Error::internal_err(format!(
+            "invalid tools in ai_agent resource {agent_path}: {e}"
+        ))
+    })?;
+    if windmill_common::item_digest::agent_tools_reference_flow_nodes(&tools) {
+        return Err(Error::BadRequest(format!(
+            "ai_agent resource {agent_path} references stored step code by id: send each tool's code inline"
+        )));
+    }
+    Ok(tools)
 }
