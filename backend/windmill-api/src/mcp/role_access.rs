@@ -83,17 +83,13 @@ struct MemberAccess {
     restricted: bool,
 }
 
-/// What a connection with `access` gets in each workspace, for `list_workspaces`. Community, where
-/// no role limits anything, queries nothing and lists none.
+/// What a connection with `access` gets in each workspace, for `list_workspaces`.
 pub(super) async fn workspace_accesses(
     db: &DB,
     email: &str,
     workspaces: &[WorkspaceInfo],
     access: SessionAccess,
 ) -> BackendResult<HashMap<String, String>> {
-    if !cfg!(feature = "enterprise") {
-        return Ok(HashMap::new());
-    }
     let ids = workspaces.iter().map(|w| w.id.clone()).collect();
     Ok(accesses(db, email, ids, access, false)
         .await
@@ -186,7 +182,7 @@ async fn accesses(
                     .iter()
                     .any(|r| r.mcp_limit().is_some())
                     .then_some(McpLimit::Off),
-                (None, _) => cfg!(feature = "enterprise").then_some(McpLimit::Off),
+                (None, _) => Some(McpLimit::Off),
             };
             if !m.is_admin && !super_admin {
                 let caps = role.map_or(RoleCapabilities::NONE, |r| r.capabilities);

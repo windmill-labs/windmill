@@ -360,7 +360,8 @@ pub enum McpRoleAccess {
 
 /// A role's MCP setting: a maximum for every connection of its members, workspace admins holding
 /// the role included. Apart from [`RoleCapabilities`], which it must not affect: seats and every
-/// authoring gate read those. EE only, see [`custom_roles_built`].
+/// authoring gate read those. Set where capabilities are overridden, so on Community too, on a
+/// workspace's override of a default role.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct McpRoleSetting {
     pub access: McpRoleAccess,
@@ -572,7 +573,6 @@ pub fn effective_roles(
             mcp: ovr
                 .and_then(|o| o.mcp.as_ref())
                 .or(def.mcp.as_ref())
-                .filter(|_| custom_roles_built())
                 .cloned(),
             source: RoleSource::Instance,
             overridden: ovr.is_some(),
@@ -621,8 +621,8 @@ pub fn validate_overrides(instance: &[RoleDefinition], overrides: &RoleOverrides
 }
 
 /// Refuses, while [`custom_roles_enabled`] is false, a `role_overrides` write that adds, edits or
-/// relabels a workspace-only role, or that sets an MCP setting. Removing either, and overriding
-/// the capabilities of instance roles, stay allowed.
+/// relabels a workspace-only role. Removing one, and overriding an instance role (its capabilities
+/// and its MCP setting), stay allowed, as on Community.
 pub fn check_frozen_overrides(
     instance: &[RoleDefinition],
     previous: &RoleOverrides,
@@ -642,11 +642,6 @@ pub fn check_frozen_overrides(
         {
             return Err(Error::BadRequest(format!(
                 "changing workspace role `{name}` requires a valid Windmill Enterprise Edition license"
-            )));
-        }
-        if o.mcp.is_some() && previous.get(name).map(|p| &p.mcp) != Some(&o.mcp) {
-            return Err(Error::BadRequest(format!(
-                "changing the MCP access of role `{name}` requires a valid Windmill Enterprise Edition license"
             )));
         }
     }
@@ -903,16 +898,13 @@ pub async fn caller_capabilities<A: Authable + ?Sized>(
 /// the limit is unknown: refuse, since an unread limit is one the admin still relies on.
 ///
 /// Reads the member's role only where some role carries a limit, so an unconfigured workspace
-/// costs the cached [`workspace_roles`] and Community nothing. Workspace admins are held to the
+/// costs only the cached [`workspace_roles`]. Workspace admins are held to the
 /// role they carry; a superadmin who is no member carries none.
 pub async fn caller_mcp_limit<A: Authable + ?Sized>(
     db: &DB,
     workspace_id: &str,
     authed: &A,
 ) -> Result<Option<McpRoleSetting>> {
-    if !custom_roles_built() {
-        return Ok(None);
-    }
     let roles = workspace_roles(db, workspace_id).await?;
     if !roles.iter().any(|r| r.mcp_limit().is_some()) {
         return Ok(None);

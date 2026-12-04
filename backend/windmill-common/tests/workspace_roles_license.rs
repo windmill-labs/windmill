@@ -89,10 +89,12 @@ async fn lapsed_license_freezes_roles(db: Pool<Postgres>) {
         )])
     };
     let capped = mcp(McpRoleAccess::ReadOnly);
+    // An instance role's override stays open, its MCP setting with its capabilities, as on
+    // Community.
     check_frozen_overrides(&instance, &capped, &mcp(McpRoleAccess::FollowRole))
-        .expect_err("changing an MCP setting needs a license");
+        .expect("changing an instance role's MCP setting stays open");
     check_frozen_overrides(&instance, &RoleOverrides::new(), &capped)
-        .expect_err("adding an MCP setting needs a license");
+        .expect("adding an instance role's MCP setting stays open");
     check_frozen_overrides(&instance, &capped, &capped).expect("an unchanged MCP setting passes");
     check_frozen_overrides(&instance, &capped, &RoleOverrides::new())
         .expect("removing an MCP setting stays open");
