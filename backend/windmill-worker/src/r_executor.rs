@@ -111,6 +111,46 @@ lazy_static::lazy_static! {
 }
 
 impl RRuntime {
+    /// The nsjail mount of an R installed under `R_INSTALLS_DIR`, which, unlike the default R,
+    /// lives outside the system directories the jail mounts.
+    fn nsjail_mount(&self) -> String {
+        let root = std::path::Path::new(&self.rscript)
+            .parent()
+            .and_then(|bin| bin.parent())
+            .filter(|root| root.starts_with(R_INSTALLS_DIR.as_str()));
+        match root {
+            Some(root) => format!(
+                "mount {{\n    src: \"{0}\"\n    dst: \"{0}\"\n    is_bind: true\n    mandatory: false\n}}\n",
+                root.display()
+            ),
+            None => String::new(),
+        }
+    }
+
+    /// For a dependency job, which may run on a worker other than the script's: the requested R,
+    /// else the default one, with a note, since a run checks the lock against its own R.
+    pub async fn for_lock(
+        code: &str,
+        job_id: &Uuid,
+        w_id: &str,
+        conn: &Connection,
+    ) -> Result<RRuntime, Error> {
+        match Self::for_code(code).await {
+            Ok(runtime) => Ok(runtime),
+            Err(e) if requested_r_version(code).is_some() => {
+                append_logs(
+                    job_id,
+                    w_id,
+                    format!("\n{e}\nresolving under this worker's default R instead\n"),
+                    conn,
+                )
+                .await;
+                Self::for_code("").await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The worker's default R, or the one a `#r: <version>` annotation asks for.
     pub async fn for_code(code: &str) -> Result<RRuntime, Error> {
         let default_rscript = if cfg!(windows) {
@@ -201,7 +241,7 @@ lazy_static::lazy_static! {
     static ref R_INSTALLS_DIR: String =
         std::env::var("R_INSTALLS_DIR").unwrap_or_else(|_| "/opt/R".to_string());
     static ref R_VERSION_ANNOTATION: regex::Regex =
-        regex::Regex::new(r"(?m)^#\s*r:\s*(\d+(?:\.\d+){0,2})\s*$").unwrap();
+        regex::Regex::new(r"(?m)^#\s*r:\s*(\d+(?:\.\d+){0,2})\s*(?:#.*)?$").unwrap();
 }
 
 /// The version a `#r: 3.6` / `#r: 3.6.2` line asks for.
@@ -234,7 +274,11 @@ fn installed_r_versions() -> Vec<(String, String)> {
                 && version
                     .split('.')
                     .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-            let rscript = e.path().join("bin").join("Rscript");
+            let rscript = e.path().join("bin").join(if cfg!(windows) {
+                "Rscript.exe"
+            } else {
+                "Rscript"
+            });
             (well_formed && rscript.exists())
                 .then(|| (version, rscript.to_string_lossy().to_string()))
         })
@@ -510,10 +554,16 @@ pub async fn prepare<'a>(
         return(paste(readLines(con, warn = FALSE), collapse = "\n"))
     }
     # url() takes headers from R 3.6.0. Before that, curl reads the request from a config
-    # on stdin, which keeps the token out of the process arguments.
+    # on stdin, which keeps the token out of the process arguments (R stages that input in
+    # its private temp dir). Each value is one quoted config line: a newline would start a
+    # directive of its own, such as a second url the token is sent to.
+    quote_config <- function(s) {
+        if (grepl("[[:cntrl:]]", s)) stop("invalid character in a request to Windmill")
+        paste0('"', gsub('"', '\\\\"', gsub("\\\\", "\\\\\\\\", s)), '"')
+    }
     config <- c(
-        paste0('url = "', url, '"'),
-        paste0('header = "Authorization: Bearer ', token, '"')
+        paste0("url = ", quote_config(url)),
+        paste0("header = ", quote_config(paste("Authorization: Bearer", token)))
     )
     out <- suppressWarnings(system2("curl", c("-sS", "--fail", "-K", "-"), stdout = TRUE, input = config))
     status <- attr(out, "status")
@@ -949,6 +999,7 @@ async fn install<'a>(
     let jailed = !cfg!(windows) && is_sandboxing_enabled();
     let job_dir = args.job_dir.to_owned();
     let rscript = runtime.rscript.clone();
+    let r_install_mount = runtime.nsjail_mount();
     let lib_root_c = lib_root.clone();
 
     par_install_language_dependencies_seq(
@@ -974,6 +1025,7 @@ async fn install<'a>(
                     .replace("{JOB_DIR}", &job_dir)
                     .replace("{PKG_DIR}", &pkg_outer)
                     .replace("{LIB_ROOT}", &lib_root_c)
+                    .replace("{R_INSTALL_MOUNT}", &r_install_mount)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                     .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                     .replace("#{DEV}", DEV_CONF_NSJAIL);
@@ -1106,7 +1158,7 @@ async fn run<'a>(
                 .await?,
             );
         if let Some(lp) = r_libs_user {
-            cmd.env("WM_R_LIBS", lp);
+            cmd.env("WM_R_LIBS", lp).env("R_LIBS_USER", lp);
         }
         cmd.args(vec![
             "--config",
@@ -1124,6 +1176,7 @@ async fn run<'a>(
                 .replace("{JOB_DIR}", job_dir)
                 .replace("{SHARED_MOUNT}", &shared_mount)
                 .replace("{R_CACHE_DIR}", &*R_CACHE_DIR)
+                .replace("{R_INSTALL_MOUNT}", &runtime.nsjail_mount())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                 .replace("#{DEV}", DEV_CONF_NSJAIL)
                 .replace(
@@ -1178,7 +1231,7 @@ async fn run<'a>(
             )
             .envs(envs);
         if let Some(lp) = r_libs_user {
-            cmd.env("WM_R_LIBS", lp);
+            cmd.env("WM_R_LIBS", lp).env("R_LIBS_USER", lp);
         }
 
         cmd.stdin(Stdio::null())
@@ -1220,7 +1273,8 @@ fn wrap(inner_content: &str) -> Result<String, Error> {
     let wm_lib_path = format!("{}/r_libs/windmill.r", *R_CACHE_DIR);
     Ok(format!(
         r#"# An R's site Renviron may overwrite R_LIBS_USER (rocker images do), so the lock's
-# libraries come in through a variable of Windmill's own.
+# libraries also come in through a variable of Windmill's own. R_LIBS_USER is still set for
+# the R processes the script starts.
 .libPaths(c(strsplit(Sys.getenv("WM_R_LIBS"), .Platform$path.sep, fixed = TRUE)[[1]], .libPaths()))
 source("{wm_lib_path}")
 
@@ -1267,6 +1321,8 @@ mod tests {
             requested_r_version("# r: 3.5.3\n").as_deref(),
             Some("3.5.3")
         );
+        assert_eq!(requested_r_version("#r: 3.6  # old models\n").as_deref(), Some("3.6"));
+        assert_eq!(requested_r_version("#r: 3.6x\n"), None);
         assert_eq!(requested_r_version("x <- 1 #r: 3.6\n"), None);
         assert_eq!(requested_r_version("#renv_verbose = true\n"), None);
 
