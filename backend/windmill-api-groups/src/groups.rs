@@ -259,6 +259,7 @@ async fn create_group(
             ng.name
         )));
     }
+    crate::refuse_name_with_leftovers(&authed, &_db, &w_id, &format!("g/{}", ng.name)).await?;
     let mut tx = user_db.begin(&authed).await?;
 
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
@@ -708,31 +709,8 @@ pub async fn rename_instance_group_in_workspace_settings(
     // An existing `g/<new>` grant belongs to a workspace group the rename now takes over, so the
     // instance group's own grant replaces it rather than merging: a merge would hand the
     // instance group's members that workspace group's write access.
-    // SAFETY: `table` comes from the hardcoded allowlist below, not user input.
-    for table in [
-        "script",
-        "flow",
-        "app",
-        "raw_app",
-        "resource",
-        "variable",
-        "schedule",
-        "group_",
-        "folder",
-        "eval_dataset",
-        "volume",
-        "http_trigger",
-        "websocket_trigger",
-        "kafka_trigger",
-        "postgres_trigger",
-        "mqtt_trigger",
-        "amqp_trigger",
-        "nats_trigger",
-        "sqs_trigger",
-        "gcp_trigger",
-        "azure_trigger",
-        "email_trigger",
-    ] {
+    // SAFETY: `table` comes from a hardcoded allowlist, not user input.
+    for table in crate::NAME_LEFTOVER_EXTRA_PERMS_TABLES {
         sqlx::query(&format!(
             "UPDATE {table} SET extra_perms = extra_perms - ('g/' || $1) \
              || jsonb_build_object('g/' || $2, extra_perms->('g/' || $1)) \

@@ -326,19 +326,19 @@
 					disabled={frozen}
 					onchange={(p) => setPatch(name, p)}
 				/>
-				{#if data?.custom_roles_enabled || role?.mcp || draft.get(name)?.mcp}
-					<RoleMcpAccessEditor
-						setting={draft.get(name)?.mcp}
-						instanceLimit={role && data && Object.hasOwn(data.instance_mcp, name)
-							? data.instance_mcp[name]
-							: undefined}
-						caps={runUnknown(name) ? undefined : caps}
-						inherits={!!role}
-						{workspace}
-						frozen={!data?.custom_roles_enabled}
-						onchange={(mcp) => setMcp(name, mcp)}
-					/>
-				{/if}
+				<!-- Frozen exactly where the capabilities above are: a workspace-only role without a
+					license. -->
+				<RoleMcpAccessEditor
+					setting={draft.get(name)?.mcp}
+					instanceLimit={role && data && Object.hasOwn(data.instance_mcp, name)
+						? data.instance_mcp[name]
+						: undefined}
+					caps={runUnknown(name) ? undefined : caps}
+					inherits={!!role}
+					{workspace}
+					{frozen}
+					onchange={(mcp) => setMcp(name, mcp)}
+				/>
 			</div>
 		{/if}
 	</div>

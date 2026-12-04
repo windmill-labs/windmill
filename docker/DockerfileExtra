@@ -36,6 +36,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# The npm bundled with nodejs 22 ships cross-spawn 7.0.6 (critical CVE); npm 12 no longer bundles
+# it. Same npm pin and undici swap as ../Dockerfile (see there); keep them in step.
+RUN npm install -g npm@12.2.1 && npm cache clean --force
+RUN d="$(npm root -g)/npm/node_modules/undici" \
+    && grep -q '"version": "6.29.0"' "$d/package.json" \
+    && rm -rf "$d" && mkdir "$d" \
+    && curl -fsSL https://registry.npmjs.org/undici/-/undici-6.29.1.tgz | tar -xz -C "$d" --strip-components=1
+
 # Install additional system dependencies
 # - shellcheck: for bash LSP
 RUN apt-get update && apt-get install -y --no-install-recommends \
