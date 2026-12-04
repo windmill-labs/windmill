@@ -111,6 +111,7 @@ impl ScriptLang {
                 // Go => "go.mod",
                 Php => "composer.json",
                 Powershell => "modules.json",
+                Rlang => "renv.lock",
                 _ => return None,
             }
             .to_owned(),

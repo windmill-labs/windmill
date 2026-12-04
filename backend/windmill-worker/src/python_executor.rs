@@ -1544,6 +1544,7 @@ pub struct PyScriptEntry<'a> {
 /// Protocol:
 ///   execd:<json_args>               -> execute the single registered script (non-runner-group)
 ///   exec:<path>:<json_args>         -> execute script by path (runner groups)
+///   env:<json_env>                  -> set the variables of the next job, or clear the last one's
 ///   end                             -> exit
 #[cfg(any(feature = "private", test))]
 pub fn generate_multi_script_wrapper(
@@ -1631,6 +1632,7 @@ def pre_transform_{i}(kwargs):
     format!(
         r#"
 import json
+import os
 import sys
 import traceback
 import re
@@ -1680,6 +1682,24 @@ def res_to_json(res, typ):
 {functions}
 {registrations}
 
+# `loader` leaves an empty module for a script the running job cannot read, which the next job may.
+def forget_unresolved_imports():
+    loader = sys.modules.get('loader')
+    if loader is None:
+        return
+    names = [n for n in sys.modules if n.startswith(('f.', 'u.'))]
+    for n in sorted(names, key=len, reverse=True):
+        spec = getattr(sys.modules[n], '__spec__', None)
+        if n.count('.') < 2 or not isinstance(getattr(spec, 'loader', None), loader.WindmillLoader):
+            continue
+        if any(m.startswith(n + '.') for m in sys.modules):
+            continue
+        mod = sys.modules.pop(n)
+        parent, _, name = n.rpartition('.')
+        parent = sys.modules.get(parent)
+        if getattr(parent, name, None) is mod:
+            delattr(parent, name)
+
 sys.stdout.write('start\n')
 sys.stdout.flush()
 
@@ -1687,6 +1707,15 @@ for line in sys.stdin:
     line = line.strip()
     if line == 'end':
         break
+
+    if line.startswith('env:'):
+        os.environ.update(json.loads(line[len('env:'):]))
+        # `wmill` keeps the first client it builds, along with the token it was built with.
+        wmill_client = sys.modules.get('wmill.client')
+        if wmill_client is not None:
+            wmill_client._client = None
+        forget_unresolved_imports()
+        continue
 
     if line.startswith('exec_preprocess:'):
         try:
@@ -3705,7 +3734,6 @@ pub async fn start_worker(
     job_completed_tx: JobCompletedSender,
     jobs_rx: &mut tokio::sync::mpsc::Receiver<DedicatedWorkerJob>,
     killpill_rx: tokio::sync::broadcast::Receiver<()>,
-    client: windmill_common::client::AuthedClient,
     concurrency_semaphore: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> error::Result<()> {
     use crate::PyV;
@@ -3848,13 +3876,12 @@ pub async fn start_worker(
         ["-u", "-m", "wrapper"].to_vec(),
         killpill_rx,
         job_completed_tx,
-        token,
+        base_internal_url,
         jobs_rx,
         worker_name,
         db,
         script_path,
         "python",
-        client,
         false,
         concurrency_semaphore,
     )

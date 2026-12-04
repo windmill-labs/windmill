@@ -221,6 +221,28 @@
 		port.postMessage(payload)
 	}
 
+	/** Fetches a bundle file for a sandboxed wrapper whose own request failed: from its
+	 * opaque origin it cannot send a proxy's cookie, this page can. Nonce-gated and sent
+	 * on the asker's port, as in `respondCtx`. The text enters the sandbox, so it must be
+	 * the bundle and not, say, the proxy's login page: no redirect, exact content type. */
+	async function respondAsset(ext: unknown, nonceEcho: unknown, port?: MessagePort) {
+		if (!port || nonceEcho !== handshakeNonce || (ext !== 'js' && ext !== 'css')) return
+		let text: string | undefined = undefined
+		try {
+			const res = await fetch(`/api/w/${workspace}/apps_u/get_data/v/${secret}.${ext}`, {
+				redirect: 'error'
+			})
+			const contentType = res.headers.get('content-type')?.split(';')[0].trim()
+			if (!res.ok || contentType !== (ext === 'js' ? 'text/javascript' : 'text/css')) {
+				throw new Error(`unexpected response: ${res.status} ${contentType}`)
+			}
+			text = await res.text()
+		} catch (e) {
+			console.error(`Could not load the raw app's ${ext} bundle`, e)
+		}
+		port.postMessage(text)
+	}
+
 	onMount(() => {
 		initialHash = pageHash()
 		if (framed) {
@@ -286,6 +308,8 @@
 					pendingNonce = nonceEcho
 					pendingPort = port
 				}
+			} else if (data?.type === 'windmill:asset') {
+				respondAsset(data.ext, data.nonce, event.ports?.[0])
 			} else if (data?.type === 'wm_ls_op') {
 				// The bundle mutated localStorage — apply it to the shared store.
 				if (!framed) {

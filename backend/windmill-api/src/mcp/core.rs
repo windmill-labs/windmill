@@ -14,8 +14,8 @@ use windmill_mcp::common::types::{
     FlowInfo, HubScriptInfo, ResourceInfo, ResourceType, SchemaType, ScriptInfo, WorkspaceInfo,
 };
 use windmill_mcp::server::{
-    BackendResult, CallToolResult, EndpointTool, ErrorData, McpBackend, McpRequest, PathFilter,
-    RunOutcome, SessionAccess, Tool,
+    admits, session_in, BackendResult, CallToolResult, EndpointTool, ErrorData, McpBackend,
+    McpLimit, McpRequest, PathFilter, RunOutcome, SessionAccess, Tool,
 };
 
 use crate::auth::{AuthCache, Tokened};
@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use windmill_mcp::common::SESSION_SCOPE;
+use windmill_mcp::common::{parse_mcp_scopes, SESSION_SCOPE};
 use windmill_mcp::server::{
     LocalSessionManager, McpToken, MultiWorkspaceMcp, NoEndpointTools, Runner, SessionRunner,
     StreamableHttpServerConfig, StreamableHttpService,
@@ -45,7 +45,7 @@ use windmill_mcp::server::{
 use windmill_mcp::WorkspaceId;
 
 use axum::{
-    extract::{Extension, Path},
+    extract::{Extension, Path, State},
     http::Request,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -74,16 +74,12 @@ pub struct WindmillBackend {
 /// chat applies the same rule (`protects` in `chat/global/sessionAccess.ts`): change both. The
 /// chat alone lets a bypasser opt one session into working there directly, behind a confirmation
 /// an MCP client has no equivalent of, so a token stays held.
-fn workspace_access(access: SessionAccess, rules: Option<&[ProtectionRuleset]>) -> SessionAccess {
-    let locked = rules.map_or(true, |rules| {
+fn locked(rules: Option<&[ProtectionRuleset]>) -> bool {
+    rules.map_or(true, |rules| {
         rules
             .iter()
             .any(|r| r.rules.contains(ProtectionRules::DISABLE_DIRECT_DEPLOYMENT))
-    });
-    match access {
-        SessionAccess::Full if locked => SessionAccess::ReadAndRun,
-        other => other,
-    }
+    })
 }
 
 impl WindmillBackend {
@@ -92,24 +88,14 @@ impl WindmillBackend {
         auth: &'a ApiAuthed,
         w_id: &'a str,
         access: SessionAccess,
-    ) -> session::Ctx<'a> {
-        let access = match access {
-            SessionAccess::Full => {
-                let rules = get_protection_rules(w_id, &self.db).await.ok();
-                workspace_access(access, rules.as_deref().map(Vec::as_slice))
-            }
-            other => other,
-        };
-        // A role without `run` reads only, whatever the token grants. The in-app chat applies the
-        // same rule (`resolveSessionAccess` in `chat/global/sessionAccess.ts`): change both.
-        let access = if access != SessionAccess::ReadOnly
-            && !self.can_run(auth, w_id).await.unwrap_or(true)
-        {
-            SessionAccess::ReadOnly
-        } else {
-            access
-        };
-        session::Ctx::new(auth, w_id, &self.base_internal_url, session::access(access))
+    ) -> BackendResult<session::Ctx<'a>> {
+        let access = self.session_access(auth, w_id, access).await?;
+        Ok(session::Ctx::new(
+            auth,
+            w_id,
+            &self.base_internal_url,
+            session::access(access),
+        ))
     }
 
     pub fn new(
@@ -405,6 +391,20 @@ impl McpBackend for WindmillBackend {
             "endpoint_tool_call",
             &endpoint_tool.name,
         );
+        if let Ok(scope) = parse_mcp_scopes(auth.scopes.as_deref().unwrap_or_default()) {
+            let shape = scope.endpoint_shape();
+            windmill_common::feature_usage::log_feature_usage("mcp", "endpoint_call_shape", shape);
+            if ["create", "update", "delete", "apply"]
+                .iter()
+                .any(|verb| endpoint_tool.name.starts_with(verb))
+            {
+                windmill_common::feature_usage::log_feature_usage(
+                    "mcp",
+                    "endpoint_write_shape",
+                    shape,
+                );
+            }
+        }
         let args_map = match &args {
             Value::Object(map) => map,
             _ => {
@@ -536,13 +536,57 @@ impl McpBackend for WindmillBackend {
         all_tools()
     }
 
+    async fn mcp_limit(
+        &self,
+        auth: &ApiAuthed,
+        workspace_id: &str,
+    ) -> BackendResult<Option<McpLimit>> {
+        super::role_access::mcp_limit(&self.db, auth, workspace_id).await
+    }
+
+    async fn workspace_accesses(
+        &self,
+        auth: &ApiAuthed,
+        workspaces: &[WorkspaceInfo],
+        access: SessionAccess,
+    ) -> BackendResult<HashMap<String, String>> {
+        super::role_access::workspace_accesses(
+            &self.db,
+            &auth.email,
+            workspaces,
+            access,
+            !auth.admin_withheld,
+        )
+        .await
+    }
+
+    async fn session_access(
+        &self,
+        auth: &ApiAuthed,
+        workspace_id: &str,
+        access: SessionAccess,
+    ) -> BackendResult<SessionAccess> {
+        // The in-app chat applies the same rules (`resolveSessionAccess` in
+        // `chat/global/sessionAccess.ts`): change both.
+        let limit = self.mcp_limit(auth, workspace_id).await?;
+        let rules = get_protection_rules(workspace_id, &self.db).await.ok();
+        let can_run = self.can_run(auth, workspace_id).await.unwrap_or(true);
+        session_in(
+            workspace_id,
+            access,
+            limit.as_ref(),
+            locked(rules.as_deref().map(Vec::as_slice)),
+            can_run,
+        )
+    }
+
     async fn session_instructions(
         &self,
         auth: &ApiAuthed,
         workspace_id: &str,
         access: SessionAccess,
     ) -> BackendResult<String> {
-        let ctx = self.session_ctx_with(auth, workspace_id, access).await;
+        let ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         let profile = session::prompt_profile(&self.db, auth, workspace_id, ctx.access).await;
         Ok(session::session_instructions(&ctx, &profile).await)
     }
@@ -556,10 +600,10 @@ impl McpBackend for WindmillBackend {
         auth: &ApiAuthed,
         workspace_id: &str,
         access: SessionAccess,
-    ) -> String {
-        let ctx = self.session_ctx_with(auth, workspace_id, access).await;
+    ) -> BackendResult<String> {
+        let ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         let profile = session::prompt_profile(&self.db, auth, workspace_id, ctx.access).await;
-        session::workspace_context(&ctx, &profile, session::access(access)).await
+        Ok(session::workspace_context(&ctx, &profile, session::access(access)).await)
     }
 
     fn session_tools(&self, access: SessionAccess) -> Vec<Tool> {
@@ -579,7 +623,7 @@ impl McpBackend for WindmillBackend {
         access: SessionAccess,
         origin: Option<&str>,
     ) -> BackendResult<CallToolResult> {
-        let mut ctx = self.session_ctx_with(auth, workspace_id, access).await;
+        let mut ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         ctx.origin = origin;
         session::call_session_tool(&ctx, name, args).await
     }
@@ -607,10 +651,57 @@ fn serves_session_toolset(scopes: &[String]) -> bool {
             .any(|scope| [SESSION_SCOPE, "mcp:read_only", "mcp:read_run"].contains(&scope.as_str()))
 }
 
+/// Whether the session server answers a request to one workspace, given what its URL and token
+/// say (`session`) and its member's role: a role limited to chosen scripts and flows is served
+/// them by the tools server whatever the token, and an `mcp:all` token under any other limit the
+/// session toolset, as endpoint tools are never served under one.
+async fn served_under_limit(
+    db: &DB,
+    extensions: &http::Extensions,
+    session: bool,
+) -> Result<bool, Response> {
+    let (Some(WorkspaceId(w_id)), Some(authed)) = (
+        extensions.get::<WorkspaceId>(),
+        extensions.get::<ApiAuthed>(),
+    ) else {
+        return Ok(session);
+    };
+    let limit = super::role_access::mcp_limit(db, authed, w_id)
+        .await
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                e.message.into_owned(),
+            )
+                .into_response()
+        })?;
+    Ok(match limit {
+        None => session,
+        Some(McpLimit::Runnables { .. }) => false,
+        Some(_) => {
+            let scopes = authed.scopes.as_deref().unwrap_or_default();
+            session || admits(scopes, scopes.iter().any(|s| s == "mcp:all"))
+        }
+    })
+}
+
 /// The path of a workspace-less MCP URL, when it is not the tools server's
 /// `/api/mcp/gateway`: each URL is its own OAuth protected resource.
 #[derive(Clone, Copy)]
 pub struct McpEndpoint(pub &'static str);
+
+/// Counts MCP messages by the URL that served them. Layered inside authentication, so a probe
+/// without a valid token is not counted; a client's `GET` stream attempt carries no message.
+pub async fn count_mcp_url(
+    State(url): State<&'static str>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if request.method() == axum::http::Method::POST {
+        windmill_common::feature_usage::log_feature_usage("mcp", "url_request", url);
+    }
+    next.run(request).await
+}
 
 /// Extract workspace ID from path and store it in request extensions
 pub async fn extract_and_store_workspace_id(
@@ -819,6 +910,16 @@ pub async fn add_www_authenticate_header_gateway(
     }
 }
 
+impl From<windmill_mcp::server::Tool> for ToolsetEntry {
+    fn from(tool: windmill_mcp::server::Tool) -> Self {
+        ToolsetEntry {
+            name: tool.name.to_string(),
+            description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
+            parameters: serde_json::Value::Object((*tool.input_schema).clone()),
+        }
+    }
+}
+
 /// Setup the MCP server with HTTP transport
 pub async fn setup_mcp_server(
     db: DB,
@@ -829,7 +930,7 @@ pub async fn setup_mcp_server(
     let cancellation_token = CancellationToken::new();
     let session_manager = Arc::new(LocalSessionManager::default());
 
-    let backend = WindmillBackend::new(db, user_db, base_internal_url, auth_cache);
+    let backend = WindmillBackend::new(db.clone(), user_db, base_internal_url, auth_cache);
     let session_runner = SessionRunner::new(backend.clone());
     let runner = Runner::new(backend);
 
@@ -864,13 +965,20 @@ pub async fn setup_mcp_server(
         "/",
         axum::routing::any({
             let (service, session_service) = (service.clone(), session_service.clone());
+            let db = db.clone();
             move |request: Request<axum::body::Body>| {
                 let (service, session_service) = (service.clone(), session_service.clone());
+                let db = db.clone();
                 async move {
                     use tower::ServiceExt;
                     let session = request.extensions().get::<ApiAuthed>().is_some_and(|a| {
                         serves_session_toolset(a.scopes.as_deref().unwrap_or_default())
                     });
+                    let session = match served_under_limit(&db, request.extensions(), session).await
+                    {
+                        Ok(session) => session,
+                        Err(refused) => return refused,
+                    };
                     let response = if session {
                         session_service.oneshot(request).await
                     } else {
@@ -891,9 +999,15 @@ pub async fn setup_mcp_server(
         "/mcp",
         axum::routing::any(move |mut request: Request<axum::body::Body>| {
             let (service, session_service) = (service.clone(), session_service.clone());
+            let db = db.clone();
             async move {
                 use tower::ServiceExt;
-                let response = if request.extensions().get::<McpSelection>().is_some() {
+                let session = request.extensions().get::<McpSelection>().is_none();
+                let session = match served_under_limit(&db, request.extensions(), session).await {
+                    Ok(session) => session,
+                    Err(refused) => return refused,
+                };
+                let response = if !session {
                     request.extensions_mut().insert(NoEndpointTools);
                     service.oneshot(request).await
                 } else {
@@ -926,9 +1040,11 @@ struct ToolsetQuery {
 }
 
 #[derive(serde::Serialize)]
-struct ToolsetEntry {
+pub(crate) struct ToolsetEntry {
     name: String,
     description: String,
+    /// The JSON Schema of its arguments.
+    parameters: serde_json::Value,
 }
 
 /// The tools `/api/mcp` offers an `mcp:all` token at each access level, for the token
@@ -944,10 +1060,7 @@ async fn list_toolset_handler(
     Ok(Json(
         session::session_tools(access)
             .into_iter()
-            .map(|tool| ToolsetEntry {
-                name: tool.name.to_string(),
-                description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
-            })
+            .map(ToolsetEntry::from)
             .collect(),
     ))
 }
@@ -959,8 +1072,7 @@ pub fn toolset_service() -> Router {
 #[cfg(test)]
 mod tests {
     use super::{
-        scoped_to_selection, serves_session_toolset, workspace_access, ProtectionRules,
-        ProtectionRuleset, SessionAccess,
+        locked, scoped_to_selection, serves_session_toolset, ProtectionRules, ProtectionRuleset,
     };
 
     #[test]
@@ -973,14 +1085,12 @@ mod tests {
             bypass_users: vec!["admin".to_string()],
             fork_role_mapping: Default::default(),
         };
-        let locked = [ruleset(ProtectionRules::DISABLE_DIRECT_DEPLOYMENT)];
+        let held = [ruleset(ProtectionRules::DISABLE_DIRECT_DEPLOYMENT)];
         let open = [ruleset(ProtectionRules::RESTRICT_DEPLOY_TO_DEPLOYERS)];
-        use SessionAccess::*;
-        assert_eq!(workspace_access(Full, Some(&locked)), ReadAndRun);
-        assert_eq!(workspace_access(Full, None), ReadAndRun);
-        assert_eq!(workspace_access(Full, Some(&open)), Full);
-        assert_eq!(workspace_access(Full, Some(&[])), Full);
-        assert_eq!(workspace_access(ReadOnly, Some(&locked)), ReadOnly);
+        assert!(locked(Some(&held)));
+        assert!(locked(None));
+        assert!(!locked(Some(&open)));
+        assert!(!locked(Some(&[])));
     }
 
     #[test]

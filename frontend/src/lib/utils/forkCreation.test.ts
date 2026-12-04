@@ -7,7 +7,10 @@ vi.mock('$lib/gen', () => ({
 	}
 }))
 
+vi.mock('$lib/toast', () => ({ sendUserToast: vi.fn() }))
+
 import { WorkspaceService } from '$lib/gen'
+import { sendUserToast } from '$lib/toast'
 import { createWorkspaceForkAndWait } from './forkCreation'
 
 const svc = vi.mocked(WorkspaceService)
@@ -59,5 +62,13 @@ describe('createWorkspaceForkAndWait', () => {
 	it('gives up once polls keep failing for a fork that never appears', async () => {
 		svc.getForkCreationStatus.mockRejectedValue(new Error('upstream request timeout'))
 		expect(await run()).toBe('failed: upstream request timeout')
+	})
+
+	it('tells the user what a completed fork goes without, either way it was created', async () => {
+		svc.getForkCreationStatus.mockResolvedValueOnce({ status: 'completed', warnings: ['a'] })
+		expect(await run()).toBe('completed')
+		svc.createWorkspaceFork.mockResolvedValue('Created forked workspace wm-fork-x\nb')
+		expect(await run()).toBe('completed')
+		expect(vi.mocked(sendUserToast).mock.calls.map((c) => c[0])).toEqual(['a', 'b'])
 	})
 })

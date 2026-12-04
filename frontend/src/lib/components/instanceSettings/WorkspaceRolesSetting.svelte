@@ -4,7 +4,13 @@
 	import { Alert, Badge, Button } from '../common'
 	import TextInput from '../text_input/TextInput.svelte'
 	import RoleCapabilitiesEditor from '../settings/RoleCapabilitiesEditor.svelte'
-	import type { RoleCapabilities, RoleCapabilitiesPatch, RoleDefinition } from '$lib/gen'
+	import RoleMcpAccessEditor from '../settings/RoleMcpAccessEditor.svelte'
+	import type {
+		McpRoleSetting,
+		RoleCapabilities,
+		RoleCapabilitiesPatch,
+		RoleDefinition
+	} from '$lib/gen'
 	import {
 		resolveCapabilities,
 		authorLevelLabel,
@@ -36,6 +42,7 @@
 		name: string
 		label: string
 		capabilities: RoleCapabilitiesPatch
+		mcp: McpRoleSetting | undefined
 		open: boolean
 	}
 
@@ -52,6 +59,7 @@
 			name: r.name ?? '',
 			label: r.label ?? '',
 			capabilities: structuredClone(r.capabilities ?? {}),
+			mcp: structuredClone(r.mcp ?? undefined),
 			open: false
 		}))
 	}
@@ -60,7 +68,8 @@
 		const list: RoleDefinition[] = rs.map((r) => ({
 			name: r.name.trim(),
 			...(r.label.trim() ? { label: r.label.trim() } : {}),
-			...(isEmptyPatch(r.capabilities) ? {} : { capabilities: r.capabilities })
+			...(isEmptyPatch(r.capabilities) ? {} : { capabilities: r.capabilities }),
+			...(r.mcp ? { mcp: r.mcp } : {})
 		}))
 		return isDefaultInstanceRoles(list) ? undefined : list
 	}
@@ -78,7 +87,8 @@
 
 	$effect(() => {
 		const next = serialize($state.snapshot(rows) as Row[])
-		if (lastSynced === undefined || disabled) return
+		// Not `disabled`: without a license, removing an MCP setting is still saved.
+		if (lastSynced === undefined || loading) return
 		const nextStr = JSON.stringify(next ?? null)
 		// Compared with the stored value in serialized form, so one spelled differently (the
 		// defaults written out, an empty `capabilities`, another key order) is not rewritten
@@ -94,7 +104,10 @@
 	const flipDurationMs = 200
 
 	function addRole() {
-		rows = [...rows, { id: nextId++, name: '', label: '', capabilities: {}, open: true }]
+		rows = [
+			...rows,
+			{ id: nextId++, name: '', label: '', capabilities: {}, mcp: undefined, open: true }
+		]
 	}
 
 	function summary(caps: RoleCapabilities): string {
@@ -115,7 +128,7 @@
 			title="Changing workspace roles requires a valid Windmill Enterprise Edition license"
 		>
 			The roles below keep applying as they are. A workspace admin can still override what they
-			allow in that workspace's settings.
+			allow in that workspace's settings, and an MCP limit set here can still be removed.
 			{#if serialize(rows) !== undefined}
 				<div class="mt-2">
 					<Button
@@ -233,6 +246,13 @@
 							inheritedText="Default"
 							{disabled}
 							onchange={(p) => (row.capabilities = p)}
+						/>
+						<RoleMcpAccessEditor
+							setting={row.mcp}
+							{caps}
+							frozen={unlicensed}
+							disabled={loading}
+							onchange={(mcp) => (row.mcp = mcp)}
 						/>
 					</div>
 				{:else if errors[`${i}.capabilities`]}
