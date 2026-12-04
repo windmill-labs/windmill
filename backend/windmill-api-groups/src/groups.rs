@@ -705,6 +705,9 @@ pub async fn rename_instance_group_in_workspace_settings(
     if old_name == "all" || new_name == "all" {
         return Ok(());
     }
+    // An existing `g/<new>` grant belongs to a workspace group the rename now takes over, so the
+    // instance group's own grant replaces it rather than merging: a merge would hand the
+    // instance group's members that workspace group's write access.
     // SAFETY: `table` comes from the hardcoded allowlist below, not user input.
     for table in [
         "script",
@@ -732,9 +735,7 @@ pub async fn rename_instance_group_in_workspace_settings(
     ] {
         sqlx::query(&format!(
             "UPDATE {table} SET extra_perms = extra_perms - ('g/' || $1) \
-             || jsonb_build_object('g/' || $2, \
-                  COALESCE((extra_perms->>('g/' || $2))::bool, false) \
-                  OR (extra_perms->>('g/' || $1))::bool) \
+             || jsonb_build_object('g/' || $2, extra_perms->('g/' || $1)) \
              WHERE extra_perms ? ('g/' || $1)"
         ))
         .bind(old_name)
