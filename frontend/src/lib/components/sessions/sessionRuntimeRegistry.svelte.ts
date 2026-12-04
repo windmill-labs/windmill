@@ -2,14 +2,12 @@
 // `./sessionRuntime.svelte`, which builds runtimes and reaches the whole chat engine: the
 // sidebar lists sessions on every page, and only opening one needs the engine.
 import { SvelteMap } from 'svelte/reactivity'
-import type {
-	ChatJob,
-	DisplayMessage,
-	PendingUserAction
-} from '$lib/components/copilot/chat/shared'
+import type { DisplayMessage, PendingUserAction } from '$lib/components/copilot/chat/shared'
 import { readStoredChat } from '$lib/components/copilot/chat/HistoryManager.svelte'
 import { getCurrentUserEmail } from '$lib/userScopedStorage'
-import { onRemoteTurnEnd } from './sessionSync.svelte'
+import { BROWSER } from 'esm-env'
+import { sendUserToast } from '$lib/toast'
+import { onRemoteTurnEnd, onTakeOverRequest } from './sessionSync.svelte'
 import {
 	adoptStoredSessionWorkspace,
 	deleteSession as deleteSessionState,
@@ -165,6 +163,47 @@ export function getSessionChatStatus(runtime: SessionRuntime): SessionChatStatus
 	return 'idle'
 }
 
+// Nothing here may start a turn and take the session straight back from the tab
+// that asked for it.
+onTakeOverRequest((sessionId) => {
+	const m = runtimes.get(sessionId)?.manager
+	if (!m?.loading) return
+	// A queued message flushes after a turn that committed, whatever stopped it, so it
+	// goes back to the composer unsent.
+	m.dequeueMessage()
+	// A background job finishing here would start a turn as soon as this one stops,
+	// so until the user comes back to this tab its result goes to whichever tab sends next.
+	window.addEventListener('focus', m.handOffAutoResume(), { once: true })
+	m.cancel('taken over by another tab')
+	sendUserToast('This session was taken over in another tab. Its turn here was stopped.')
+})
+
+// A turn parked on the user holds every other tab on the session, so the tab it
+// waits in says so in its title, where the user looking for it can spot it.
+// Runtimes outlive the page, and every navigation rewrites the title, so the
+// prefix is reapplied on each rewrite too, not only when the waiting state moves.
+const WAITING_TITLE_PREFIX = '● Waiting for you · '
+if (BROWSER) {
+	let waiting = false
+	const applyTitle = () => {
+		const prefixed = document.title.startsWith(WAITING_TITLE_PREFIX)
+		if (waiting && !prefixed) document.title = WAITING_TITLE_PREFIX + document.title
+		else if (!waiting && prefixed)
+			document.title = document.title.slice(WAITING_TITLE_PREFIX.length)
+	}
+	new MutationObserver(applyTitle).observe(document.head, {
+		subtree: true,
+		childList: true,
+		characterData: true
+	})
+	$effect.root(() => {
+		$effect(() => {
+			waiting = listRuntimes().some((r) => pendingActionOf(r.manager.displayMessages))
+			applyTitle()
+		})
+	})
+}
+
 // ---------------------------------------------------------------------------
 // Sessions without a runtime
 // ---------------------------------------------------------------------------
@@ -184,17 +223,6 @@ const peeks = new SvelteMap<string, SessionChatPeek>()
 const peeksInFlight = new Set<string>()
 const peeksPendingRefresh = new Set<string>()
 
-// Not gated on `detached`: a chat saved mid-wait stores its job undetached, and
-// loadPastChat resumes polling every unfinished job either way.
-function isLiveJob(j: ChatJob): boolean {
-	return (
-		j.status === 'queued' ||
-		j.status === 'running' ||
-		j.status === 'suspended' ||
-		j.status === 'scheduled'
-	)
-}
-
 function sessionById(sessionId: string): Session | undefined {
 	return sessionState.sessions.find((s) => s.id === sessionId)
 }
@@ -213,9 +241,11 @@ export function getSessionChatPeek(sessionId: string): SessionChatPeek | undefin
 	return peeks.get(sessionId)
 }
 
-/** Read the stored chat of a session that has no runtime. A chat with a detached
- *  job still running gets its runtime instead: only a runtime polls the job and
- *  resumes the conversation when it finishes. */
+/** Read the stored chat of a session that has no runtime. Never builds one, even for
+ *  a chat with a job still running: a runtime polls that job and resumes the turn when
+ *  it finishes, in a tab that may not show the session, locking the tab that does. The
+ *  job stays unfinished in the store, and the runtime of whichever tab opens the
+ *  session polls it and resumes then. */
 export async function ensureSessionChatPeek(session: Session): Promise<void> {
 	const id = session.id
 	const chatId = session.chatId
@@ -230,11 +260,6 @@ export async function ensureSessionChatPeek(session: Session): Promise<void> {
 			return
 		}
 		if (!chat || runtimes.has(id)) return
-		if (chat.backgroundJobs?.some(isLiveJob)) {
-			const { getOrCreateRuntime } = await import('./sessionRuntime.svelte')
-			getOrCreateRuntime(session)
-			return
-		}
 		const last = chat.displayMessages[chat.displayMessages.length - 1]
 		peeks.set(id, {
 			status: last?.role === 'user' && last.error ? 'error' : 'idle',

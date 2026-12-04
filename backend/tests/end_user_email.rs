@@ -340,7 +340,7 @@ async fn test_job_token_run_keeps_end_user_email(db: Pool<Postgres>) -> anyhow::
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
 
-    let calling_job = uuid::Uuid::new_v4();
+    let calling_job = queued_job_id(&db).await;
     sqlx::query(
         "INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email)
          VALUES ($1, 'test2@windmill.dev', 'test-user-2', false, false, '{}', '{}', 'test-workspace', $2)",

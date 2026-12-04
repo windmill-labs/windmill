@@ -288,6 +288,20 @@ pub async fn get_item_paths(
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
+/// How many tools `get_items` would list, its cap included, without fetching them.
+pub async fn count_items(
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+    item_type: &str,
+    path_filter: Option<PathFilter<'_>>,
+) -> Result<usize, ErrorData> {
+    let mut sqlb = items_query(authed, workspace_id, "all", item_type, path_filter);
+    sqlb.distinct().field("o.path").limit(ITEMS_FETCH_MAX_LIMIT);
+    let rows: Vec<(String,)> = fetch_items(user_db, authed, &sqlb, item_type).await?;
+    Ok(rows.len())
+}
+
 /// Get scripts from the Hub
 pub async fn get_scripts_from_hub(
     db: &DB,

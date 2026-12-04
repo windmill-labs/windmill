@@ -1,4 +1,7 @@
-use std::{collections::HashMap, process::Stdio};
+use std::{
+    collections::{BTreeMap, HashMap},
+    process::Stdio,
+};
 
 use itertools::Itertools;
 use tokio::{
@@ -13,9 +16,10 @@ use windmill_common::{
     sensitive_log_masks,
     utils::calculate_hash,
     worker::{write_file, Connection, RlangAnnotations},
+    workspace_dependencies::clean_lock_from_annotations,
 };
 use windmill_parser::Arg;
-use windmill_parser_r::{parse_r_requirements, parse_r_signature};
+use windmill_parser_r::{parse_r_comments, parse_r_requirements, parse_r_signature};
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -49,6 +53,21 @@ lazy_static::lazy_static! {
 }
 
 const DEFAULT_CRAN_REPO_URL: &str = "https://cloud.r-project.org";
+const R_LIBS_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
+/// A short key for the repository a package is installed from, without credentials, so a
+/// rotated mirror password does not invalidate the cache.
+fn repo_key(url: &str) -> String {
+    let url = match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        Err(_) => url.to_string(),
+    };
+    calculate_hash(url.trim_end_matches('/'))[..12].to_string()
+}
 
 /// The CRAN mirror configured for this workspace (or instance), if any.
 ///
@@ -80,6 +99,234 @@ async fn configured_cran_repo_url(job_id: &Uuid, w_id: &str, conn: &Connection) 
     Some(repo)
 }
 
+/// The R a job runs under. A package built by one R `major.minor` is not loadable by another,
+/// and renv picks the versions the running R supports, so this keys both the resolution cache
+/// and the installed-package directories.
+pub struct RRuntime {
+    pub rscript: String,
+    version: String,
+}
+
+lazy_static::lazy_static! {
+    static ref R_VERSIONS: std::sync::Mutex<HashMap<String, String>> = Default::default();
+}
+
+impl RRuntime {
+    /// Why this R cannot run code whose `#r: <version>` asks for another one.
+    pub fn mismatch(&self, code: &str) -> Option<String> {
+        let requested = requested_r_version(code)?;
+        (!version_matches(&self.version, &requested)).then(|| {
+            format!(
+                "the script asks for R {requested} and this worker runs R {} ({}). Run it on a worker group whose RSCRIPT_PATH points to R {requested}, with a worker tag",
+                self.version, self.rscript
+            )
+        })
+    }
+
+    pub async fn detect() -> Result<RRuntime, Error> {
+        let rscript = if cfg!(windows) {
+            "Rscript.exe".to_string()
+        } else {
+            RSCRIPT_PATH.clone()
+        };
+        Self::for_rscript(rscript).await
+    }
+
+    async fn for_rscript(rscript: String) -> Result<RRuntime, Error> {
+        if let Some(version) = R_VERSIONS.lock().unwrap().get(&rscript) {
+            return Ok(RRuntime { rscript, version: version.clone() });
+        }
+        let out = Command::new(&rscript)
+            .args([
+                "--vanilla",
+                "-e",
+                r#"cat("\n", R.version$major, ".", R.version$minor, "\n", sep = "")"#,
+            ])
+            .env_clear()
+            .env("PATH", PATH_ENV.as_str())
+            .envs(WIN_ENVS.to_vec())
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| Error::ExecutionErr(format!("could not run {rscript}: {e}")))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let version = stdout.trim().lines().last().unwrap_or_default().to_string();
+        let well_formed = version.split('.').count() >= 2
+            && version
+                .split('.')
+                .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if !out.status.success() || !well_formed {
+            return Err(Error::ExecutionErr(format!(
+                "could not read the R version of {rscript}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        R_VERSIONS
+            .lock()
+            .unwrap()
+            .insert(rscript.clone(), version.clone());
+        Ok(RRuntime { rscript, version })
+    }
+
+    /// `major.minor`, the granularity at which R requires packages to be reinstalled.
+    pub fn minor(&self) -> String {
+        self.version.split('.').take(2).join(".")
+    }
+}
+
+/// What a script needs from its lock, as the resolution cache knows it.
+struct RDeps {
+    /// What the parser finds plus jsonlite, which the wrapper uses to read arguments and write
+    /// the result. renv is left out: it ships with the image and locks never install it.
+    packages: Vec<String>,
+    /// `# pin: pkg@version` comments, which hold a package at that version whether the code
+    /// uses it directly or through another package.
+    pins: BTreeMap<String, String>,
+}
+
+/// A lock the dependency job took from the workspace dependencies, marked by its header.
+fn is_workspace_lock(lock: &str) -> bool {
+    let header = format!(
+        "{} workspace-dependencies",
+        ScriptLang::Rlang.as_comment_lit()
+    );
+    lock.lines().any(|l| l.starts_with(&header))
+}
+
+/// A workspace renv.lock is run as written, never resolved again, so the versions stay the ones
+/// the workspace chose: the packages the code uses that it does not hold are only reported.
+/// Those may still load, from the R installation itself.
+pub async fn check_workspace_lock(
+    job_id: &Uuid,
+    w_id: &str,
+    code: &str,
+    lock: &str,
+    conn: &Connection,
+) -> Result<(), Error> {
+    let gaps = RDeps::parse(code)?.lock_gaps(lock).map_err(|e| {
+        Error::ExecutionErr(format!(
+            "the workspace dependencies are not a valid renv.lock: {e}"
+        ))
+    })?;
+    let message = if gaps.is_empty() {
+        "\nusing the workspace renv.lock\n".to_string()
+    } else {
+        format!(
+            "\nusing the workspace renv.lock, which does not cover {}: add them to the workspace dependencies\n",
+            gaps.join(", ")
+        )
+    };
+    append_logs(job_id, w_id, message, conn).await;
+    Ok(())
+}
+
+/// The `major.minor` of the R a lock was resolved under.
+fn lock_r_minor(lockfile: &str) -> Option<String> {
+    let lock: serde_json::Value = serde_json::from_str(lockfile).ok()?;
+    let version = lock.get("R")?.get("Version")?.as_str()?;
+    Some(version.split('.').take(2).join("."))
+}
+
+impl RDeps {
+    fn parse(inner_content: &str) -> Result<RDeps, Error> {
+        let mut packages = parse_r_requirements(inner_content)?
+            .lines()
+            .filter(|p| *p != "renv")
+            .map(str::to_string)
+            .collect_vec();
+        if !packages.iter().any(|p| p == "jsonlite") {
+            packages.push("jsonlite".to_string());
+            packages.sort();
+        }
+        Ok(RDeps { packages, pins: parse_pins(inner_content)? })
+    }
+
+    /// The text the resolution cache is keyed on, apart from the R version and repository.
+    fn cache_key(&self) -> String {
+        let mut key = self.packages.join("\n");
+        for (name, version) in &self.pins {
+            key.push_str(&format!("\n#pin:{name}@{version}"));
+        }
+        key
+    }
+
+    /// How `lockfile` falls short of these needs: packages it does not list, and pinned
+    /// packages it locks at another version.
+    fn lock_gaps(&self, lockfile: &str) -> Result<Vec<String>, Error> {
+        let locked = parse_renv_lock(lockfile)?
+            .into_iter()
+            .map(|p| (p.name, p.version))
+            .collect::<HashMap<_, _>>();
+        let mut gaps = self
+            .packages
+            .iter()
+            .filter(|p| !locked.contains_key(*p))
+            .cloned()
+            .collect_vec();
+        gaps.extend(self.unmet_pins(&locked));
+        Ok(gaps)
+    }
+
+    fn unmet_pins(&self, locked: &HashMap<String, String>) -> Vec<String> {
+        self.pins
+            .iter()
+            .filter_map(|(name, version)| match locked.get(name) {
+                Some(v) if v == version => None,
+                Some(v) => Some(format!("{name}@{version} (locked {v})")),
+                None => Some(format!("{name}@{version} (not locked)")),
+            })
+            .collect()
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref PIN_RE: regex::Regex = regex::Regex::new(r"^#\s*pin:\s*(\S*)").unwrap();
+}
+
+fn parse_pins(code: &str) -> Result<BTreeMap<String, String>, Error> {
+    let mut pins = BTreeMap::new();
+    let comments = parse_r_comments(code)?;
+    for cap in comments.iter().filter_map(|c| PIN_RE.captures(c)) {
+        let pin = &cap[1];
+        let Some((name, version)) = pin.split_once('@') else {
+            return Err(Error::ExecutionErr(format!(
+                "invalid pin `{pin}`: expected `# pin: package@version`, e.g. `# pin: xgboost@1.0.0.2`"
+            )));
+        };
+        validate_renv_package(name, version)?;
+        if let Some(other) = pins.insert(name.to_string(), version.to_string()) {
+            if other != version {
+                return Err(Error::ExecutionErr(format!(
+                    "{name} is pinned to both {other} and {version}"
+                )));
+            }
+        }
+    }
+    Ok(pins)
+}
+
+lazy_static::lazy_static! {
+    static ref R_VERSION_ANNOTATION: regex::Regex =
+        regex::Regex::new(r"(?m)^#\s*r:\s*(\d+(?:\.\d+){0,2})\s*(?:#.*)?$").unwrap();
+}
+
+/// The version a `#r: 3.6` / `#r: 3.6.2` line asks for.
+fn requested_r_version(code: &str) -> Option<String> {
+    R_VERSION_ANNOTATION
+        .captures(code)
+        .map(|c| c[1].to_string())
+}
+
+fn version_components(version: &str) -> Vec<u32> {
+    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+fn version_matches(version: &str, requested: &str) -> bool {
+    let version = version_components(version);
+    let requested = version_components(requested);
+    version.len() >= requested.len() && version[..requested.len()] == requested[..]
+}
+
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
 const NSJAIL_CONFIG_INSTALL_R_CONTENT: &str = include_str!("../nsjail/install.r.config.proto");
 
@@ -97,6 +344,8 @@ pub(crate) struct JobHandlerInput<'a> {
     pub mem_peak: &'a mut i32,
     pub occupancy_metrics: &'a mut OccupancyMetrics,
     pub requirements_o: Option<&'a String>,
+    /// The workspace renv.lock that applies to a script run without a deployed lock.
+    pub workspace_lock: Option<String>,
     pub shared_mount: &'a str,
     pub worker_name: &'a str,
 }
@@ -123,33 +372,116 @@ pub async fn handle_r_job<'a>(
     let jailed = !cfg!(windows) && (is_sandboxing_enabled() || annotation.sandbox);
     check_no_network_jailed(annotation.no_network, jailed)?;
 
+    let runtime = RRuntime::detect().await?;
+    if let Some(mismatch) = runtime.mismatch(args.inner_content) {
+        return Err(Error::ExecutionErr(mismatch));
+    }
+
     // --- Prepare ---
     {
         prepare(&args).await?;
     }
-    // --- Resolve lockfile ---
-    let lockfile = resolve(
-        &args.job.id,
-        args.inner_content,
-        args.mem_peak,
-        args.canceled_by,
-        args.job_dir,
-        args.conn,
-        args.worker_name,
-        &args.job.workspace_id,
-        annotation.renv_verbose,
-    )
-    .await?;
+    // --- Lockfile: the deployed one, else resolve ---
+    // A lock that misses a package the code needs is resolved again rather than trusted: a lock
+    // stored by a dependency job that scanned no code holds only renv, and a preview can carry
+    // the lock of code since edited.
+    let requirements = args
+        .requirements_o
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    let workspace_lock = match requirements {
+        Some(lock) if is_workspace_lock(lock) => {
+            Some(clean_lock_from_annotations(lock, ScriptLang::Rlang))
+        }
+        Some(_) => None,
+        None => args.workspace_lock.take(),
+    };
+    let deployed_lock = match (workspace_lock, requirements) {
+        (Some(lock), _) => {
+            check_workspace_lock(
+                &args.job.id,
+                &args.job.workspace_id,
+                args.inner_content,
+                &lock,
+                args.conn,
+            )
+            .await?;
+            Some(lock)
+        }
+        (None, Some(lock)) => {
+            match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
+                Ok(missing) if missing.is_empty() => {
+                    if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
+                        append_logs(
+                            &args.job.id,
+                            &args.job.workspace_id,
+                            format!(
+                                "\nthe script's lock was resolved under R {locked_r} and runs under R {}: its versions are installed as locked\n",
+                                runtime.minor()
+                            ),
+                            args.conn,
+                        )
+                        .await;
+                    }
+                    Some(lock.to_string())
+                }
+                Ok(missing) => {
+                    append_logs(
+                        &args.job.id,
+                        &args.job.workspace_id,
+                        format!(
+                            "\nthe script's lock does not cover {}: resolving again. Redeploy the script to store a complete lock.\n",
+                            missing.join(", ")
+                        ),
+                        args.conn,
+                    )
+                    .await;
+                    None
+                }
+                Err(e) => {
+                    append_logs(
+                        &args.job.id,
+                        &args.job.workspace_id,
+                        format!("\nthe script's lock is not a valid renv.lock ({e}): resolving again.\n"),
+                        args.conn,
+                    )
+                    .await;
+                    None
+                }
+            }
+        }
+        (None, None) => None,
+    };
+    let lockfile = match deployed_lock {
+        Some(lock) => lock,
+        None => {
+            resolve(
+                &args.job.id,
+                args.inner_content,
+                args.mem_peak,
+                args.canceled_by,
+                args.job_dir,
+                args.conn,
+                args.worker_name,
+                &args.job.workspace_id,
+                annotation.renv_verbose,
+                &runtime,
+            )
+            .await?
+        }
+    };
     // --- Install ---
-    let lib_path = if !lockfile.is_empty() {
+    let r_libs_user = if !lockfile.is_empty() {
         Some(
             install(
                 &mut args,
                 &lockfile,
                 annotation.renv_verbose,
                 annotation.renv_install_verbose,
+                &runtime,
             )
-            .await?,
+            .await?
+            .join(R_LIBS_SEPARATOR),
         )
     } else {
         None
@@ -158,9 +490,10 @@ pub async fn handle_r_job<'a>(
     {
         run(
             &mut args,
-            lib_path.as_deref(),
+            r_libs_user.as_deref(),
             jailed,
             annotation.no_network,
+            &runtime,
         )
         .await?;
     }
@@ -192,9 +525,29 @@ pub async fn prepare<'a>(
 
 .wm_fetch_raw <- function(url) {
     token <- Sys.getenv("WM_TOKEN")
-    con <- url(url, headers = c(Authorization = paste("Bearer", token)))
-    on.exit(close(con))
-    paste(readLines(con, warn = FALSE), collapse = "\n")
+    if (getRversion() >= "3.6.0") {
+        con <- url(url, headers = c(Authorization = paste("Bearer", token)))
+        on.exit(close(con))
+        return(paste(readLines(con, warn = FALSE), collapse = "\n"))
+    }
+    # url() takes headers from R 3.6.0. Before that, curl reads the request from a config
+    # on stdin, which keeps the token out of the process arguments (R stages that input in
+    # its private temp dir). Each value is one quoted config line: a newline would start a
+    # directive of its own, such as a second url the token is sent to.
+    quote_config <- function(s) {
+        if (grepl("[[:cntrl:]]", s)) stop("invalid character in a request to Windmill")
+        paste0('"', gsub('"', '\\\\"', gsub("\\\\", "\\\\\\\\", s)), '"')
+    }
+    config <- c(
+        paste0("url = ", quote_config(url)),
+        paste0("header = ", quote_config(paste("Authorization: Bearer", token)))
+    )
+    out <- suppressWarnings(system2("curl", c("-sS", "--fail", "-K", "-"), stdout = TRUE, input = config))
+    status <- attr(out, "status")
+    if (!is.null(status) && status != 0) {
+        stop(paste("request to", url, "failed with curl exit code", status))
+    }
+    paste(out, collapse = "\n")
 }
 
 get_variable <- function(path) {
@@ -228,26 +581,19 @@ pub async fn resolve<'a>(
     worker_name: &str,
     w_id: &str,
     verbose: bool,
+    runtime: &RRuntime,
 ) -> Result<String, Error> {
-    let mut packages = parse_r_requirements(inner_content)?;
-
-    // jsonlite is always needed by the wrapper for JSON arg parsing and result serialization
-    let has_jsonlite = packages.lines().any(|l| l.trim() == "jsonlite");
-    if !has_jsonlite {
-        if packages.is_empty() {
-            packages = "jsonlite".to_string();
-        } else {
-            packages.push_str("\njsonlite");
-        }
-    }
+    let deps = RDeps::parse(inner_content)?;
 
     let custom_repo = configured_cran_repo_url(job_id, w_id, conn).await;
 
-    // A mirror resolves its own versions, so it must not share a cache entry with CRAN.
-    let req_hash = match &custom_repo {
-        Some(repo) => format!("r-{}", calculate_hash(&format!("{packages}\n#repo:{repo}"))),
-        None => format!("r-{}", calculate_hash(&packages)),
-    };
+    // A mirror resolves its own versions, and renv picks versions the running R supports, so
+    // neither may share a cache entry with another.
+    let mut key = format!("{}\n#r:{}", deps.cache_key(), runtime.minor());
+    if let Some(repo) = &custom_repo {
+        key.push_str(&format!("\n#repo:{repo}"));
+    }
+    let req_hash = format!("r-{}", calculate_hash(&key));
     let repo_url = custom_repo.as_deref().unwrap_or(DEFAULT_CRAN_REPO_URL);
     if let Some(db) = conn.as_sql() {
         if let Some(cached) = sqlx::query_scalar!(
@@ -269,9 +615,16 @@ pub async fn resolve<'a>(
     )
     .await;
 
-    // main.r is already written by prepare() and contains the library() calls.
-    // renv will scan it to detect dependencies.
+    // renv resolves what it finds scanning this directory, so it holds the script and the
+    // wrapper's own dependency, and nothing else that would depend on the caller.
     // Disable renv's own package cache — Windmill manages its own install cache.
+    let resolve_dir = format!("{job_dir}/r_resolve");
+    fs::create_dir_all(&resolve_dir).await?;
+    write_file(
+        &resolve_dir,
+        "main.r",
+        &format!("{inner_content}\n\nlibrary(jsonlite)\n"),
+    )?;
     let resolve_script = format!(
         r#"options(
     repos = c(CRAN = "{repo_url}"),
@@ -282,25 +635,33 @@ pub async fn resolve<'a>(
 )
 renv::consent(provided = TRUE)
 suppressMessages(renv::init(bare = TRUE, restart = FALSE))
-suppressMessages(renv::install(prompt = FALSE))
-suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
+pins <- c({pins})
+pinned <- sub("@.*$", "", pins)
+base <- rownames(installed.packages(priority = "base"))
+roots <- setdiff(unique(suppressMessages(renv::dependencies(progress = FALSE))$Package), c("renv", base))
+# One install, so renv resolves the pinned versions together with everything else: a separate
+# install would either upgrade a pinned package another one depends on, or first fail on a
+# latest version the running R cannot build.
+suppressMessages(renv::install(c(pins, setdiff(roots, pinned)), prompt = FALSE))
+suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE))
 "#,
         verbose_r = if verbose { "TRUE" } else { "FALSE" },
         repo_url = escape_r_double_quoted(repo_url),
+        // Names and versions passed validate_renv_package.
+        pins = deps
+            .pins
+            .iter()
+            .map(|(name, version)| format!("\"{name}@{version}\""))
+            .join(", "),
     );
 
-    let mut file = File::create(format!("{}/resolve.r", job_dir)).await?;
-    file.write_all(resolve_script.as_bytes()).await?;
+    write_file(&resolve_dir, "resolve.r", &resolve_script)?;
 
     let child = {
         let renv_root = format!("{}/renv", *R_CACHE_DIR);
-        let rscript_executable = if cfg!(windows) {
-            "Rscript.exe"
-        } else {
-            RSCRIPT_PATH.as_str()
-        };
+        let rscript_executable = runtime.rscript.as_str();
         let mut cmd = Command::new(rscript_executable);
-        cmd.current_dir(job_dir)
+        cmd.current_dir(&resolve_dir)
             .env("PATH", PATH_ENV.as_str())
             .env("RENV_PATHS_ROOT", &renv_root)
             .arg("resolve.r")
@@ -326,7 +687,7 @@ suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
     )
     .await?;
 
-    let lock_path = format!("{}/renv.lock", job_dir);
+    let lock_path = format!("{}/renv.lock", resolve_dir);
     let mut lock_file = File::open(&lock_path).await?;
     let mut lock = String::new();
     lock_file.read_to_string(&mut lock).await?;
@@ -334,8 +695,34 @@ suppressMessages(renv::snapshot(type = "implicit", prompt = FALSE))
         lock = strip_repo_credentials(lock);
     }
 
-    // Cache the lockfile
-    if let Some(db) = conn.as_sql() {
+    // A lock without a package the script needs must not be cached: every script with the same
+    // package list would be served it until the entry expires.
+    // renv reports a package it fails to build without failing, and goes on with the version
+    // it had: a pin it could not honour must fail the job instead.
+    let locked = parse_renv_lock(&lock)?
+        .into_iter()
+        .map(|p| (p.name, p.version))
+        .collect::<HashMap<_, _>>();
+    let unmet = deps.unmet_pins(&locked);
+    if !unmet.is_empty() {
+        return Err(Error::ExecutionErr(format!(
+            "could not install the pinned {}: see the renv output above",
+            unmet.join(", ")
+        )));
+    }
+    let gaps = deps.lock_gaps(&lock)?;
+    if !gaps.is_empty() {
+        append_logs(
+            job_id,
+            w_id,
+            format!(
+                "renv did not resolve {}: the lock is not cached\n",
+                gaps.join(", ")
+            ),
+            conn,
+        )
+        .await;
+    } else if let Some(db) = conn.as_sql() {
         sqlx::query!(
             "INSERT INTO pip_resolution_cache (hash, lockfile, expiration) VALUES ($1, $2, now() + ('3 days')::interval) ON CONFLICT (hash) DO UPDATE SET lockfile = EXCLUDED.lockfile",
             req_hash,
@@ -504,42 +891,71 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
     Ok(result)
 }
 
+/// Installs the lock's packages and returns the directories to put on the library path: one per
+/// package, keyed by its version and the R `major.minor`, so that versions and R installs
+/// sharing a worker cache never see each other's builds.
 async fn install<'a>(
     args: &mut JobHandlerInput<'a>,
     lockfile: &str,
     verbose: bool,
     install_verbose: bool,
-) -> Result<String, Error> {
-    let lib_path = format!("{}/r_site_library", *R_CACHE_DIR);
-    fs::create_dir_all(&lib_path).await?;
+    runtime: &RRuntime,
+) -> Result<Vec<String>, Error> {
+    let lib_root = format!("{}/r_site_library/{}", *R_CACHE_DIR, runtime.minor());
+    fs::create_dir_all(&lib_root).await?;
 
     let packages = parse_renv_lock(lockfile)?;
-    if packages.is_empty() {
-        return Ok(lib_path);
-    }
 
     // The configured mirror wins over the URL recorded in the lockfile, so a lockfile
     // resolved against CRAN still installs on an instance that can only reach the mirror.
     let custom_repo =
         configured_cran_repo_url(&args.job.id, &args.job.workspace_id, args.conn).await;
+    let repo_of = |p: &RenvPackage| custom_repo.clone().unwrap_or_else(|| p.repo_url.clone());
+    // Every workspace shares these directories, and a lock or a workspace setting names the
+    // repository, so a build is only ever reused for the repository it came from.
+    let outer_dir = |p: &RenvPackage| {
+        format!(
+            "{lib_root}/{}/{}_{}_outer",
+            repo_key(&repo_of(p)),
+            p.name,
+            p.version
+        )
+    };
+    let lib_dirs = packages.iter().map(|p| outer_dir(p)).collect_vec();
+    if packages.is_empty() {
+        return Ok(lib_dirs);
+    }
 
     #[derive(Clone, Debug)]
     struct RPackagePayload {
         pkg: String,
         version: String,
         repo_url: String,
+        /// The lock's other packages, which a source build loads while installing.
+        other_libs: Vec<String>,
     }
 
     // Build dependency graph for topological layering
     let mut graph = DependencyGraph::new();
     for renv_pkg in &packages {
-        let handle = format!("{}-{}", renv_pkg.name, renv_pkg.version);
+        let handle = format!(
+            "{}-{}-r{}-{}",
+            renv_pkg.name,
+            renv_pkg.version,
+            runtime.minor(),
+            repo_key(&repo_of(renv_pkg))
+        );
         // renv uses staged installation: it builds to a temp dir then rename()s onto
         // the target. If the target is a bind mount point, rename fails with
         // "target file already exists". We work around this by mounting the parent
         // (wrapper) dir at /install so renv can freely create /install/{pkg}/ via rename.
-        let pkg_outer = format!("{}/{}_outer", lib_path, renv_pkg.name);
+        let pkg_outer = outer_dir(renv_pkg);
         let path = format!("{}/{}", pkg_outer, renv_pkg.name);
+        let other_libs = lib_dirs
+            .iter()
+            .filter(|d| **d != pkg_outer)
+            .cloned()
+            .collect_vec();
         graph.insert(
             renv_pkg.name.clone(),
             RequiredDependency {
@@ -549,9 +965,8 @@ async fn install<'a>(
                 custom_payload: RPackagePayload {
                     pkg: renv_pkg.name.clone(),
                     version: renv_pkg.version.clone(),
-                    repo_url: custom_repo
-                        .clone()
-                        .unwrap_or_else(|| renv_pkg.repo_url.clone()),
+                    repo_url: repo_of(renv_pkg),
+                    other_libs,
                 },
             },
             renv_pkg.dependencies.clone(),
@@ -560,6 +975,8 @@ async fn install<'a>(
 
     let jailed = !cfg!(windows) && is_sandboxing_enabled();
     let job_dir = args.job_dir.to_owned();
+    let rscript = runtime.rscript.clone();
+    let lib_root_c = lib_root.clone();
 
     par_install_language_dependencies_seq(
         InstallDeps::Layered(graph),
@@ -568,12 +985,14 @@ async fn install<'a>(
         false,
         *R_CONCURRENT_DOWNLOADS,
         move |dependency| {
-            let lib_path_c = lib_path.clone();
             let job_dir = job_dir.clone();
-            let pkg_name = &dependency.custom_payload.pkg;
             // pkg_outer is the wrapper dir mounted rw at /install inside nsjail.
             // renv creates /install/{pkg}/ inside it via staged rename.
-            let pkg_outer = format!("{}/{}_outer", lib_path_c, pkg_name);
+            let pkg_outer = dependency
+                .path
+                .rsplit_once('/')
+                .map(|(outer, _)| outer.to_string())
+                .unwrap_or_default();
             std::fs::create_dir_all(&pkg_outer)?;
 
             let mut cmd = if jailed {
@@ -581,6 +1000,7 @@ async fn install<'a>(
                 let config_content = NSJAIL_CONFIG_INSTALL_R_CONTENT
                     .replace("{JOB_DIR}", &job_dir)
                     .replace("{PKG_DIR}", &pkg_outer)
+                    .replace("{LIB_ROOT}", &lib_root_c)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                     .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                     .replace("#{DEV}", DEV_CONF_NSJAIL);
@@ -590,19 +1010,10 @@ async fn install<'a>(
                     &config_content,
                 )?;
                 let mut cmd = Command::new(NSJAIL_PATH.as_str());
-                cmd.args(vec![
-                    "--config",
-                    &nsjail_proto,
-                    "--",
-                    RSCRIPT_PATH.as_str(),
-                ]);
+                cmd.args(vec!["--config", &nsjail_proto, "--", rscript.as_str()]);
                 cmd
             } else {
-                Command::new(if cfg!(windows) {
-                    "Rscript.exe"
-                } else {
-                    RSCRIPT_PATH.as_str()
-                })
+                Command::new(rscript.as_str())
             };
 
             let verbose_r = if verbose { "TRUE" } else { "FALSE" };
@@ -619,12 +1030,20 @@ async fn install<'a>(
                 .args(&[
                     "-e",
                     &format!(
-                        r#"options(repos = c(CRAN = "{repo}"), renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = "{lib}", dependencies = FALSE)"#,
+                        r#"options(repos = c(CRAN = "{repo}"), renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = c("{lib}"{other_libs}), dependencies = FALSE)"#,
                         verbose_r = verbose_r,
                         install_verbose_r = install_verbose_r,
                         pkg = escape_r_double_quoted(&dependency.custom_payload.pkg),
                         version = escape_r_double_quoted(&dependency.custom_payload.version),
                         lib = escape_r_double_quoted(&install_lib),
+                        // Installs into the first library; a source build loads the package's
+                        // dependencies from the others, which earlier layers installed.
+                        other_libs = dependency
+                            .custom_payload
+                            .other_libs
+                            .iter()
+                            .map(|d| format!(", \"{}\"", escape_r_double_quoted(d)))
+                            .join(""),
                         repo = escape_r_double_quoted(&dependency.custom_payload.repo_url),
                     ),
                     // install.packages fallback (no version pinning):
@@ -651,23 +1070,7 @@ async fn install<'a>(
     )
     .await?;
 
-    Ok(format!("{}/r_site_library", *R_CACHE_DIR))
-}
-
-/// Build R_LIBS_USER from lib_path by listing *_outer subdirs.
-/// Each package wrapper dir ({pkg}_outer) is added so R finds {pkg}_outer/{pkg}/DESCRIPTION.
-fn r_libs_user(lib_path: &str) -> String {
-    std::fs::read_dir(lib_path)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                && e.file_name().to_string_lossy().ends_with("_outer")
-        })
-        .map(|e| e.path().to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join(":")
+    Ok(lib_dirs)
 }
 
 async fn run<'a>(
@@ -686,9 +1089,10 @@ async fn run<'a>(
         parent_runnable_path,
         ..
     }: &mut JobHandlerInput<'a>,
-    lib_path: Option<&str>,
+    r_libs_user: Option<&str>,
     nsjail: bool,
     no_network: bool,
+    runtime: &RRuntime,
 ) -> Result<(), Error> {
     let mut reserved_variables =
         get_reserved_variables(job, &client.token, conn, parent_runnable_path.clone()).await?;
@@ -728,14 +1132,14 @@ async fn run<'a>(
                 )
                 .await?,
             );
-        if let Some(lp) = lib_path {
-            cmd.env("R_LIBS_USER", r_libs_user(lp));
+        if let Some(lp) = r_libs_user {
+            cmd.env("WM_R_LIBS", lp).env("R_LIBS_USER", lp);
         }
         cmd.args(vec![
             "--config",
             "run.config.proto",
             "--",
-            RSCRIPT_PATH.as_str(),
+            runtime.rscript.as_str(),
             "main.r",
         ]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -774,11 +1178,7 @@ async fn run<'a>(
         )
         .await;
 
-        let rscript_executable = if cfg!(windows) {
-            "Rscript.exe"
-        } else {
-            RSCRIPT_PATH.as_str()
-        };
+        let rscript_executable = runtime.rscript.as_str();
 
         let args = vec!["main.r"];
         let mut cmd = build_command_with_isolation(rscript_executable, &args);
@@ -804,8 +1204,8 @@ async fn run<'a>(
                 .await?,
             )
             .envs(envs);
-        if let Some(lp) = lib_path {
-            cmd.env("R_LIBS_USER", r_libs_user(lp));
+        if let Some(lp) = r_libs_user {
+            cmd.env("WM_R_LIBS", lp).env("R_LIBS_USER", lp);
         }
 
         cmd.stdin(Stdio::null())
@@ -846,7 +1246,11 @@ fn wrap(inner_content: &str) -> Result<String, Error> {
         .join(", ");
     let wm_lib_path = format!("{}/r_libs/windmill.r", *R_CACHE_DIR);
     Ok(format!(
-        r#"source("{wm_lib_path}")
+        r#"# An R's site Renviron may overwrite R_LIBS_USER (rocker images do), so the lock's
+# libraries also come in through a variable of Windmill's own. R_LIBS_USER is still set for
+# the R processes the script starts.
+.libPaths(c(strsplit(Sys.getenv("WM_R_LIBS"), .Platform$path.sep, fixed = TRUE)[[1]], .libPaths()))
+source("{wm_lib_path}")
 
 suppressPackageStartupMessages({{
 {inner_content}
@@ -877,8 +1281,72 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, parse_renv_lock, strip_repo_credentials, validate_renv_package,
+        escape_r_double_quoted, parse_renv_lock, requested_r_version, strip_repo_credentials,
+        validate_renv_package, version_matches, RDeps,
     };
+
+    #[test]
+    fn test_r_version_annotation() {
+        assert_eq!(
+            requested_r_version("#r: 3.6\nmain <- function() 1").as_deref(),
+            Some("3.6")
+        );
+        assert_eq!(
+            requested_r_version("# r: 3.5.3\n").as_deref(),
+            Some("3.5.3")
+        );
+        assert_eq!(
+            requested_r_version("#r: 3.6  # old models\n").as_deref(),
+            Some("3.6")
+        );
+        assert_eq!(requested_r_version("#r: 3.6x\n"), None);
+        assert_eq!(requested_r_version("x <- 1 #r: 3.6\n"), None);
+        assert_eq!(requested_r_version("#renv_verbose = true\n"), None);
+
+        assert!(version_matches("3.6.2", "3.6"));
+        assert!(version_matches("3.6.2", "3"));
+        assert!(!version_matches("3.6.2", "3.6.3"));
+        assert!(!version_matches("13.6.2", "3.6"));
+        assert!(!version_matches("3.6", "3.6.2"));
+    }
+
+    #[test]
+    fn test_a_lock_holding_only_renv_covers_nothing() {
+        let deps = RDeps::parse("library(R6)\nx <- renv::status\nmain <- function() 1").unwrap();
+        assert_eq!(deps.packages, vec!["R6", "jsonlite"]);
+        let renv_only = r#"{"Packages": {"renv": {"Package": "renv", "Version": "1.2.0"}}}"#;
+        assert_eq!(deps.lock_gaps(renv_only).unwrap(), vec!["R6", "jsonlite"]);
+    }
+
+    #[test]
+    fn test_pins_key_the_cache_and_check_the_lock() {
+        let code =
+            "library(xgboost) # pin: xgboost@1.0.0.2\n# pin: Matrix@1.2-18\nmain <- function() 1\n";
+        let deps = RDeps::parse(code).unwrap();
+        assert!(deps
+            .cache_key()
+            .contains("#pin:Matrix@1.2-18\n#pin:xgboost@1.0.0.2"));
+
+        let lock = r#"{"Packages": {
+            "xgboost": {"Package": "xgboost", "Version": "1.7.8.1"},
+            "Matrix": {"Package": "Matrix", "Version": "1.2-18"},
+            "jsonlite": {"Package": "jsonlite", "Version": "1.8.8"}}}"#;
+        assert_eq!(
+            deps.lock_gaps(lock).unwrap(),
+            vec!["xgboost@1.0.0.2 (locked 1.7.8.1)"]
+        );
+
+        let in_string = RDeps::parse("main <- function() \"# pin: R6@2.5.1\"\n").unwrap();
+        assert!(in_string.pins.is_empty());
+
+        for bad in [
+            "# pin: xgboost",
+            "# pin: x@1\n# pin: x@2",
+            "# pin: x@1\");system(\"id",
+        ] {
+            assert!(RDeps::parse(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
 
     #[test]
     fn test_validate_renv_package_accepts_real() {

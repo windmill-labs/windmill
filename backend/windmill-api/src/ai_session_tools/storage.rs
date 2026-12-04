@@ -5,7 +5,7 @@
 use serde_json::{json, Map, Value};
 
 use super::data::with_query;
-use super::images::{Attachment, Unattached};
+use super::images::{Attachment, Unattached, MODEL_FIT};
 use super::runs::read_s3_image;
 use super::workspace::path_enc;
 use super::{array, opt_str_arg, pretty, str_arg, Ctx, ToolResult};
@@ -221,12 +221,16 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     }
     if is_image_key(key) {
         // As `get_run` hands a run's images: one past the model's limits goes as a JPEG copy.
-        let note = match read_s3_image(ctx, key, storage).await {
-            Ok(Attachment { image, copy }) => {
-                ctx.images.lock().unwrap().push(image);
-                copy.map_or("attached".to_string(), |copy| format!("attached as {copy}"))
+        let note = if !ctx.reads_images() {
+            "not attached: the model cannot read images".to_string()
+        } else {
+            match read_s3_image(ctx, key, storage, MODEL_FIT).await {
+                Ok(Attachment { image, copy }) => {
+                    ctx.images.lock().unwrap().push(image);
+                    copy.map_or("attached".to_string(), |copy| format!("attached as {copy}"))
+                }
+                Err(Unattached { why, .. }) => format!("not attached: {why}"),
             }
-            Err(Unattached { why, .. }) => format!("not attached: {why}"),
         };
         out.insert("image".into(), note.into());
     } else {

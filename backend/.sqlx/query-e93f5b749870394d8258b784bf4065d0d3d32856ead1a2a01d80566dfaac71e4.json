@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, name FROM workspace\n         WHERE deleted = false AND ($2 OR EXISTS (\n             SELECT 1 FROM usr WHERE workspace_id = workspace.id AND email = $1 AND disabled = false\n         ))\n         ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e93f5b749870394d8258b784bf4065d0d3d32856ead1a2a01d80566dfaac71e4"
+}

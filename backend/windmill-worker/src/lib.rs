@@ -42,6 +42,7 @@ mod dbt_state;
 #[cfg(feature = "private")]
 mod dedicated_worker_ee;
 mod dedicated_worker_oss;
+pub use dedicated_worker_oss::delete_dedicated_worker_tokens;
 mod deno_executor;
 mod docker_v2;
 #[cfg(feature = "duckdb")]

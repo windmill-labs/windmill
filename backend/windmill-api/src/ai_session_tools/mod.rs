@@ -266,8 +266,9 @@ pub(crate) fn session_tools(access: SessionAccess) -> impl Iterator<Item = ToolI
 pub(super) type ToolResult = Result<String, String>;
 
 /// An image the model reads beside a tool's text: an MCP `image` content block, or for the
-/// chat, an image it attaches to the conversation.
-#[derive(Serialize)]
+/// chat, an image of the message that follows the tool results.
+#[derive(serde::Serialize)]
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(crate) struct ToolImage {
     /// Standard base64.
     pub data: String,
@@ -293,8 +294,7 @@ pub(crate) struct Ctx<'a> {
     /// What the card draws of this call, as `(key, value)`: returned in the result's
     /// `_meta`, which the model never reads.
     pub view: std::sync::Mutex<Option<(&'static str, Value)>>,
-    /// The images the model reads beside the text: MCP sends them as image content, the chat
-    /// attaches them to the conversation.
+    /// The images the model reads beside the text.
     pub images: std::sync::Mutex<Vec<ToolImage>>,
 }
 
@@ -320,11 +320,22 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Whether the model reads images beside the text. The chat's providers take a tool
-    /// result as text only (OpenAI's tool messages cannot carry an image), so only an MCP
-    /// client is handed any.
+    /// Whether the model reads images beside the text. The chat's tool results are text
+    /// only (OpenAI's tool messages cannot carry an image), so the chat hands them over in
+    /// a message of their own, and only when its model reads images.
     pub(super) fn reads_images(&self) -> bool {
-        self.surface == Surface::Mcp
+        match self.surface {
+            Surface::Mcp => true,
+            Surface::Chat => self.chat.is_some_and(|chat| chat.reads_images),
+        }
+    }
+
+    /// The `feature_usage` feature this surface's tool calls count under.
+    pub(super) fn usage_feature(&self) -> &'static str {
+        match self.surface {
+            Surface::Mcp => "mcp_workspace",
+            Surface::Chat => "ai_chat",
+        }
     }
 
     /// Hand the chat something to apply. A no-op for MCP, which has no editor.
@@ -852,29 +863,24 @@ pub(crate) enum CallRefused {
 pub(crate) struct ToolOutcome {
     pub text: String,
     pub is_error: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<ToolImage>,
 }
 
 /// The card tools only MCP Apps clients draw; the chat draws its own cards.
 #[cfg(feature = "mcp")]
-pub(crate) use views::{allowed as view_allowed, definitions as view_definitions, LOAD_CARD};
+pub(crate) use views::{
+    allowed as view_allowed, definitions as view_definitions, APP_ONLY, LOAD_FILE,
+};
 
 pub(crate) async fn call_session_tool(
     ctx: &Ctx<'_>,
     name: &str,
     args: Value,
 ) -> Result<ToolOutcome, CallRefused> {
-    let result = if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
-        views::call(ctx, name, &args).await
-    } else {
-        call_generated_tool(ctx, name, &args).await?
-    };
-    let mut outcome = outcome(result);
-    if !outcome.is_error {
-        outcome.images = std::mem::take(&mut *ctx.images.lock().unwrap());
+    if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
+        return Ok(outcome(views::call(ctx, name, &args).await));
     }
-    Ok(outcome)
+    let result = call_generated_tool(ctx, name, &args).await?;
+    Ok(outcome(result))
 }
 
 /// A generated session tool, refused when the caller's access does not cover it.
@@ -887,12 +893,14 @@ async fn call_generated_tool(
         return Err(CallRefused::UnknownTool(format!("Unknown tool '{name}'")));
     };
     if !allowed(def, ctx.access) {
-        let token = match ctx.access {
-            SessionAccess::ReadAndRun => "can only read and run deployed scripts and flows",
-            _ => "is read-only",
+        // Named per workspace: a session covering several gives each its own access.
+        let can = match ctx.access {
+            SessionAccess::ReadAndRun => "only read and run deployed scripts and flows",
+            _ => "only read",
         };
         return Err(CallRefused::NotAllowed(format!(
-            "Tool '{name}' changes or runs something, and this session {token}"
+            "Tool '{name}' changes or runs something, and in workspace {} this session can {can}",
+            ctx.w_id
         )));
     }
     dispatch(ctx, name, args).await.ok_or_else(|| {
@@ -902,12 +910,12 @@ async fn call_generated_tool(
 
 fn outcome(result: ToolResult) -> ToolOutcome {
     match result {
-        Ok(text) => ToolOutcome { text, is_error: false, images: vec![] },
+        Ok(text) => ToolOutcome { text, is_error: false },
         // Without the status code `Ctx` prefixes an API failure with, as the session reads it.
         Err(message) => {
             let body = workspace::api_message(&message);
             let text = if body.is_empty() { &message } else { body };
-            ToolOutcome { text: text.to_string(), is_error: true, images: vec![] }
+            ToolOutcome { text: text.to_string(), is_error: true }
         }
     }
 }
