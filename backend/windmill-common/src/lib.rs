@@ -2179,6 +2179,9 @@ pub struct DatabaseExtension {
     pub schema: String,
     /// The schema's comment, which the copy's own replay may not be allowed to set.
     pub schema_comment: Option<String>,
+    /// The extension's foreign-data wrappers that the source's foreign servers use and its role may
+    /// use. Replaying those servers takes `USAGE` on them, which a copy's role may not grant itself.
+    pub wrappers: Vec<String>,
 }
 
 /// Create `extensions` in database `dbname`, just created, on `client`, the cluster
@@ -2190,6 +2193,7 @@ pub struct DatabaseExtension {
 /// must hold nothing that a role other than a superuser or the administrator owns, and a schema
 /// made for an extension is the administrator's until the extension is in it, then
 /// `custom_instance_user`'s, or failing that open to it, as in the database it was copied from.
+/// `custom_instance_user` is also let use each extension's `wrappers`, as it could in the source.
 pub(crate) async fn provision_extensions(
     client: &tokio_postgres::Client,
     dbname: &str,
@@ -2274,6 +2278,32 @@ pub(crate) async fn provision_extensions(
         .batch_execute(&format!("BEGIN;\n{setup}COMMIT;"))
         .await
         .map_err(|e| err("Creating the extensions of", e))?;
+    // Only where the role lacks it: a wrapper `template1` already grants it on may be one the
+    // administrator holds no rights on, so its grant would fail.
+    let wrappers: Vec<&String> = extensions.iter().flat_map(|e| &e.wrappers).collect();
+    if !wrappers.is_empty() {
+        let lacking: Vec<String> = client
+            .query(
+                "SELECT fdwname::text FROM pg_foreign_data_wrapper
+                 WHERE fdwname = ANY($1)
+                   AND NOT has_foreign_data_wrapper_privilege('custom_instance_user', oid, 'USAGE')",
+                &[&wrappers],
+            )
+            .await
+            .map_err(|e| err("Checking", e))?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for wrapper in lacking {
+            client
+                .batch_execute(&format!(
+                    "GRANT USAGE ON FOREIGN DATA WRAPPER {} TO custom_instance_user",
+                    datatable_roles::quote_ident(&wrapper)
+                ))
+                .await
+                .map_err(|e| err("Granting the foreign-data wrappers of", e))?;
+        }
+    }
     // While the administrator still owns the schemas it made: the copy's role may own neither one
     // the database already had nor one the handover below falls back from, and only an owner may
     // comment on a schema. The server quotes the comment, the source's text, so no setting of
