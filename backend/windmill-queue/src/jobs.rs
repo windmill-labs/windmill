@@ -6814,6 +6814,7 @@ pub async fn push<'c, 'd>(
 async fn fetch_pushed_flow_version(
     tx: &mut PushIsolationLevel<'_>,
     db: &Pool<Postgres>,
+    workspace_id: &str,
     version: i64,
 ) -> error::Result<Arc<FlowData>> {
     // Do not use the lite version unless all workers are updated.
@@ -6825,14 +6826,14 @@ async fn fetch_pushed_flow_version(
     macro_rules! fetch {
         ($e:expr) => {
             if lite {
-                match cache::flow::fetch_version_lite($e, version).await {
+                match cache::flow::fetch_version_lite($e, workspace_id, version).await {
                     Ok(data) => Ok(data),
-                    Err(_) => cache::flow::fetch_version($e, version)
+                    Err(_) => cache::flow::fetch_version($e, workspace_id, version)
                         .await
                         .and_then(cache::flow::as_run_version),
                 }
             } else {
-                cache::flow::fetch_version($e, version)
+                cache::flow::fetch_version($e, workspace_id, version)
                     .await
                     .and_then(cache::flow::as_run_version)
             }
@@ -7293,7 +7294,7 @@ async fn push_inner<'c, 'd>(
             ..Default::default()
         },
         JobPayload::FlowNode { id, path, no_inherited_flow_env } => {
-            let data = cache::flow::fetch_flow(db, id).await?;
+            let data = cache::flow::fetch_flow(db, workspace_id, id).await?;
             let value = data.value();
             let status = Some(FlowStatus { no_inherited_flow_env, ..FlowStatus::new(value) });
             // Keep inserting `value` if not all workers are updated.
@@ -7460,7 +7461,7 @@ async fn push_inner<'c, 'd>(
             let value_o = if !MIN_VERSION_IS_AT_LEAST_1_440.met().await && !skip_compat {
                 let mut ntx = tx.into_tx().await?;
                 // The version has been inserted only within the transaction.
-                let data = cache::flow::fetch_version(&mut *ntx, version).await?;
+                let data = cache::flow::fetch_version(&mut *ntx, workspace_id, version).await?;
                 tx = PushIsolationLevel::Transaction(ntx);
                 Some(data.value().clone())
             } else {
@@ -7825,7 +7826,7 @@ async fn push_inner<'c, 'd>(
             labels,
             job_token_scopes,
         } => {
-            let data = fetch_pushed_flow_version(&mut tx, db, version).await?;
+            let data = fetch_pushed_flow_version(&mut tx, db, workspace_id, version).await?;
 
             let mut value = data.value().clone();
             refuse_step_scopes_on_outdated_workers(&value).await?;
@@ -9170,7 +9171,7 @@ pub async fn fetch_restart_flow_version(
             "flow version {version} is not a version of flow {flow_path} in workspace {workspace_id}"
         )));
     }
-    cache::flow::fetch_version(db, version)
+    cache::flow::fetch_version(db, workspace_id, version)
         .await
         .and_then(cache::flow::as_run_version)
 }
@@ -9270,6 +9271,7 @@ async fn restarted_flows_resolution(
     } else {
         cache::job::fetch_flow_or_preview(
             db,
+            workspace_id,
             &row.job_kind,
             row.script_hash,
             &completed_flow_id,

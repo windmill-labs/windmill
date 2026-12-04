@@ -1042,7 +1042,7 @@ pub async fn handle_flow_dependency_job(
     // - Preview raw flow in the `queue` or `job` table.
     let (mut flow, mut extras) = match job.runnable_id {
         Some(ScriptHash(id)) => {
-            let flow = cache::flow::fetch_version(db, id).await?;
+            let flow = cache::flow::fetch_version(db, &job.workspace_id, id).await?;
             (flow.value().clone(), flow.extras())
         }
         _ => match preview_data {

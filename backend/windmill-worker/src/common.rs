@@ -2714,6 +2714,7 @@ impl StreamNotifier {
             SELECT fv.value->>'early_return' as "early_return"
             FROM v2_job j
             INNER JOIN flow_version fv ON fv.id = j.runnable_id
+                AND fv.workspace_id = j.workspace_id
             WHERE j.id = $1
             "#,
             root_job

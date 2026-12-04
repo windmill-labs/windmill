@@ -5343,7 +5343,10 @@ pub async fn handle_queued_job(
             let flow_data = match preview_data {
                 Some(RawData::Flow(data)) => data,
                 // Not a preview: fetch from the cache or the database.
-                _ => cache::job::fetch_flow(db, &job.kind, job.runnable_id).await?,
+                _ => {
+                    cache::job::fetch_flow(db, &job.workspace_id, &job.kind, job.runnable_id)
+                        .await?
+                }
             };
             Box::pin(handle_flow(
                 job,
@@ -6069,6 +6072,7 @@ async fn handle_code_execution_job(
         JobKind::FlowScript => {
             arc_data = Box::pin(cache::flow::fetch_script(
                 conn,
+                &job.workspace_id,
                 FlowNodeId(script_hash()?.0),
             ))
             .await?;

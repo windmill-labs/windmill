@@ -600,9 +600,13 @@ async fn validate_flow(
 
     guard_flow_from_debounce_data(new_flow).await?;
 
+    let value = new_flow.parse_flow_value();
+    if let Ok(value) = &value {
+        windmill_common::flows::check_no_flow_node_refs(value)?;
+    }
     if flows_level == AuthorLevel::Compose {
         validate_operator_flow(
-            &new_flow.parse_flow_value()?,
+            &value?,
             &new_flow.tag,
             new_flow.schema.as_ref().map(|s| s.0.get()),
             authed,

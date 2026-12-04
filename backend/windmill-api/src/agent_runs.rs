@@ -336,7 +336,9 @@ pub(crate) fn agent_step_flow(
     if chat {
         flow["chat_input_enabled"] = serde_json::json!(true);
     }
-    Ok(serde_json::from_value(flow)?)
+    let flow = serde_json::from_value(flow)?;
+    windmill_common::flows::check_no_flow_node_refs(&flow)?;
+    Ok(flow)
 }
 
 #[cfg(test)]
