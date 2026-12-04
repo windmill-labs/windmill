@@ -3807,6 +3807,7 @@ async fn capture_dependency_job(
                 worker_name,
                 w_id,
                 false,
+                &r_executor::RRuntime::detect().await?,
             )
             .await?
         }

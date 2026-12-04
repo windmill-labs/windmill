@@ -5530,7 +5530,8 @@ main <- function(x, name = "default", flag = TRUE) {
 
 **Important:**
 - The \`main\` function is required
-- Use \`library()\` to load packages — they are resolved and installed automatically
+- Use \`library()\` to load packages — they are resolved and installed automatically, as are packages used through \`pkg::fun()\`, \`require()\` and \`requireNamespace()\`
+- A deployed script runs with the package versions locked when it was deployed
 - \`jsonlite\` is always available (used internally for argument parsing)
 - Return values must be JSON-serializable
 

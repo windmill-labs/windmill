@@ -40,8 +40,12 @@ pub fn parse_r_signature(code: &str) -> anyhow::Result<MainArgSignature> {
     Ok(parse_r_sig_meta(code)?)
 }
 
-/// Extract package names from `library(...)` and `require(...)` calls in R code.
-/// Returns a newline-separated list of package names.
+/// Extract the packages R code depends on: `library()`, `require()`, `requireNamespace()`,
+/// `loadNamespace()` and `pkg::fun` / `pkg:::fun`. Returns a newline-separated, sorted list.
+///
+/// The worker keys its resolution cache on this list while renv resolves from its own scan of
+/// the code, so a form renv detects and this misses lets two scripts share a lock that lacks
+/// one of their packages.
 pub fn parse_r_requirements(code: &str) -> anyhow::Result<String> {
     let mut parser = tree_sitter::Parser::new();
     let language = tree_sitter_r::LANGUAGE;
@@ -66,39 +70,87 @@ pub fn parse_r_requirements(code: &str) -> anyhow::Result<String> {
 }
 
 fn find_library_calls(node: Node, code: &str, packages: &mut Vec<String>) {
+    let text = |n: Node| n.utf8_text(code.as_bytes()).unwrap_or("");
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if child.kind() == "call" {
-            // call node: child 0 is the function name, child 1 is arguments
-            if let (Some(func_node), Some(args_node)) = (child.child(0), child.child(1)) {
-                let func_name = func_node.utf8_text(code.as_bytes()).unwrap_or("");
-                if func_name == "library" || func_name == "require" {
-                    // AST: arguments → ( + argument → identifier/string + )
-                    if args_node.kind() == "arguments" {
-                        let mut args_cursor = args_node.walk();
-                        for arg in args_node.children(&mut args_cursor) {
-                            if arg.kind() == "argument" {
-                                // The argument node wraps the actual value
-                                if let Some(value_node) = arg.child(0) {
-                                    let pkg = value_node
-                                        .utf8_text(code.as_bytes())
-                                        .unwrap_or("")
-                                        .trim_matches('"')
-                                        .trim_matches('\'');
-                                    if !pkg.is_empty() {
-                                        packages.push(pkg.to_string());
-                                    }
-                                }
-                                break; // only first arg
-                            }
+        match child.kind() {
+            "call" => {
+                if let (Some(func_node), Some(args_node)) = (
+                    child.child_by_field_name("function"),
+                    child.child_by_field_name("arguments"),
+                ) {
+                    // `library` and `require` take a bare name unless `character.only = TRUE`;
+                    // the namespace functions take a string.
+                    let bare_name_allowed = match text(func_node) {
+                        "library" | "require" => !has_character_only(args_node, code),
+                        "requireNamespace" | "loadNamespace" => false,
+                        _ => {
+                            find_library_calls(child, code, packages);
+                            continue;
+                        }
+                    };
+                    if let Some(value) = package_argument(args_node, code) {
+                        let pkg = match value.kind() {
+                            "identifier" if bare_name_allowed => Some(text(value)),
+                            "string" => Some(text(value).trim_matches(['"', '\''])),
+                            _ => None,
+                        };
+                        if let Some(pkg) = pkg.filter(|p| !p.is_empty()) {
+                            packages.push(pkg.to_string());
                         }
                     }
                 }
             }
+            "namespace_operator" => {
+                if let Some(lhs) = child.child_by_field_name("lhs") {
+                    if matches!(lhs.kind(), "identifier" | "string") {
+                        let pkg = text(lhs).trim_matches(['"', '\'']);
+                        if !pkg.is_empty() {
+                            packages.push(pkg.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        // Recurse into children to find nested library() calls
         find_library_calls(child, code, packages);
     }
+}
+
+/// The first positional argument, or the one named `package`.
+fn package_argument<'a>(args_node: Node<'a>, code: &str) -> Option<Node<'a>> {
+    let mut cursor = args_node.walk();
+    let mut first_positional = None;
+    for arg in args_node.children(&mut cursor) {
+        if arg.kind() != "argument" {
+            continue;
+        }
+        match arg.child_by_field_name("name") {
+            Some(name) if name.utf8_text(code.as_bytes()).unwrap_or("") == "package" => {
+                return arg.child_by_field_name("value");
+            }
+            Some(_) => {}
+            None if first_positional.is_none() => {
+                first_positional = arg.child_by_field_name("value");
+            }
+            None => {}
+        }
+    }
+    first_positional
+}
+
+fn has_character_only(args_node: Node, code: &str) -> bool {
+    let mut cursor = args_node.walk();
+    let found = args_node.children(&mut cursor).any(|arg| {
+        arg.kind() == "argument"
+            && arg
+                .child_by_field_name("name")
+                .is_some_and(|n| n.utf8_text(code.as_bytes()).unwrap_or("") == "character.only")
+            && arg
+                .child_by_field_name("value")
+                .is_some_and(|v| matches!(v.utf8_text(code.as_bytes()).unwrap_or(""), "TRUE" | "T"))
+    });
+    found
 }
 
 fn is_base_package(pkg: &str) -> bool {
@@ -351,6 +403,30 @@ main <- function() { }
         let pkgs: Vec<&str> = reqs.lines().collect();
         assert!(pkgs.contains(&"data.table"));
         assert!(pkgs.contains(&"jsonlite"));
+    }
+
+    #[test]
+    fn test_parse_r_requirements_namespace_forms() {
+        use super::parse_r_requirements;
+
+        let code = r#"
+suppressPackageStartupMessages(library("dplyr", quietly = TRUE))
+library(package = tidyr)
+x <- cli::rule()
+y <- R6:::encapsulate
+if (requireNamespace("crayon", quietly = TRUE)) {}
+loadNamespace('digest')
+z <- utils::head(1)
+p <- "ggplot2"
+library(p, character.only = TRUE)
+requireNamespace(p)
+"#;
+        let reqs = parse_r_requirements(code).unwrap();
+        let pkgs: Vec<&str> = reqs.lines().collect();
+        assert_eq!(
+            pkgs,
+            vec!["R6", "cli", "crayon", "digest", "dplyr", "tidyr"]
+        );
     }
 
     #[test]
