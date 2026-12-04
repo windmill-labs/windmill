@@ -251,8 +251,8 @@
 	)
 	let promptDescription = $derived(
 		promptScope === 'instance'
-			? 'Customize AI behavior with instance-level system prompts. These apply when a workspace uses instance AI defaults.'
-			: 'Customize AI behavior with workspace-level system prompts. These apply to all workspace members.'
+			? 'Customize AI behavior with instance-level system prompts. These apply in every workspace, before its own prompts.'
+			: 'Customize AI behavior with workspace-level system prompts. These apply to all workspace members, after any instance-level prompts.'
 	)
 	let showWorkspaceOverrideEditor = $derived(
 		!usesInstanceAiConfig || Object.keys(aiProviders).length > 0 || workspaceOverrideEditorOpened
