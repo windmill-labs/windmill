@@ -2775,7 +2775,7 @@ impl<'a> GetQuery<'a> {
             // `fetch_script` resolves FlowScript / AppScript via their runnable_id; for
             // Preview jobs it returns early and we fall through to `fetch_preview_script`.
             let conn = Connection::from(db.clone());
-            cache::job::fetch_script(db.clone(), workspace_id, job.job_kind(), hash)
+            cache::job::fetch_script(db.clone(), job.job_kind(), hash)
                 .or_else(|_| cache::job::fetch_preview_script(&conn, &id, raw_lock, raw_code))
                 .await
                 .ok()
@@ -3614,7 +3614,6 @@ async fn collect_flow_log_entries(
                        LEFT JOIN flow f ON f.path = parent_j.runnable_path
                            AND f.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
-                           AND fn.workspace_id = parent_j.workspace_id
                        CROSS JOIN LATERAL jsonb_array_elements(
                            COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                        ) m
@@ -3995,7 +3994,6 @@ async fn resolve_flow_step_job(
                         LEFT JOIN flow f ON f.path = parent_j.runnable_path
                             AND f.workspace_id = parent_j.workspace_id
                         LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
-                            AND fn.workspace_id = parent_j.workspace_id
                         CROSS JOIN LATERAL jsonb_array_elements(
                             COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                         ) m
@@ -4269,7 +4267,6 @@ async fn get_flow_all_results(
                        LEFT JOIN flow f ON f.path = parent_j.runnable_path
                            AND f.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
-                           AND fn.workspace_id = parent_j.workspace_id
                        CROSS JOIN LATERAL jsonb_array_elements(
                            COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                        ) m
@@ -5613,7 +5610,7 @@ async fn get_approval_info(
                         // in v2_job for newer versions, fetch from flow_node table
                         let from_node: Option<serde_json::Value> = sqlx::query_scalar(
                             "SELECT fn.flow FROM v2_job j \
-                             JOIN flow_node fn ON fn.id = j.runnable_id AND fn.workspace_id = j.workspace_id \
+                             JOIN flow_node fn ON fn.id = j.runnable_id \
                              WHERE j.id = $1 AND j.workspace_id = $2",
                         )
                         .bind(&job_id)
@@ -5951,7 +5948,6 @@ async fn list_nested_approvals(
                    AND fv.workspace_id = j.workspace_id
                LEFT JOIN flow_node fn
                    ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
-                   AND fn.workspace_id = j.workspace_id
                WHERE j.id = ANY($1) AND j.workspace_id = $2"#,
             &ids,
             w_id
@@ -6318,7 +6314,6 @@ async fn get_approval_step_detail(
              AND fv.workspace_id = j.workspace_id
          LEFT JOIN flow_node fn
              ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
-             AND fn.workspace_id = j.workspace_id
          LEFT JOIN LATERAL (
              SELECT e.module,
                     COALESCE(s.flow_status, c.flow_status)->'modules'->(e.idx::int) AS next_module,

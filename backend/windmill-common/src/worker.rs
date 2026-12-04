@@ -2373,7 +2373,6 @@ WHERE worker = $2",
 
 pub async fn fetch_flow_node_query(
     db: &DB,
-    w_id: &str,
     id: i64,
     loc: &'static Location<'_>,
 ) -> error::Result<RawNode> {
@@ -2382,9 +2381,8 @@ pub async fn fetch_flow_node_query(
             code AS \"raw_code: String\", \
             lock AS \"raw_lock: String\", \
             flow AS \"raw_flow: Json<Box<RawValue>>\" \
-        FROM flow_node WHERE id = $1 AND workspace_id = $2 LIMIT 1",
+        FROM flow_node WHERE id = $1 LIMIT 1",
         id,
-        w_id,
     )
     .fetch_optional(db)
     .await

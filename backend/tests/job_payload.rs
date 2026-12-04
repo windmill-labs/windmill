@@ -149,10 +149,7 @@ mod job_payload {
                     match value {
                         FlowModuleValue::FlowScript { id, .. } => res.push(id),
                         FlowModuleValue::ForloopFlow { modules_node: Some(flow_node), .. } => {
-                            let flow_data =
-                                cache::flow::fetch_flow(db, "test-workspace", flow_node)
-                                    .await
-                                    .unwrap();
+                            let flow_data = cache::flow::fetch_flow(db, flow_node).await.unwrap();
                             res.extend(Box::pin(load(db, &flow_data.value().modules)).await);
                         }
                         _ => {}
@@ -165,20 +162,9 @@ mod job_payload {
         };
         assert_eq!(flow_scripts.len(), 2);
 
-        // A version or node is only found in its own workspace, once cached too.
+        // A version is only found in its own workspace, once cached too.
         assert!(
             cache::flow::fetch_version_lite(&db, "other-workspace", 1443253234253454)
-                .await
-                .is_err()
-        );
-        let conn = windmill_common::worker::Connection::Sql(db.clone());
-        assert!(
-            cache::flow::fetch_script(&conn, "test-workspace", flow_scripts[0])
-                .await
-                .is_ok()
-        );
-        assert!(
-            cache::flow::fetch_script(&conn, "other-workspace", flow_scripts[0])
                 .await
                 .is_err()
         );
