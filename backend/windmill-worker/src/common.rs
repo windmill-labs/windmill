@@ -3037,6 +3037,23 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn test_transform_keeps_token_reference_literal() {
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or("postgres://postgres:changeme@localhost:5432/windmill".to_string());
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        let conn = Connection::Sql(pool);
+        let client = test_client();
+        let job = test_job();
+
+        let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
+        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
+    }
+
     // A profile that loses `{ENVARS}` silently drops the script's env, since a
     // `replace` on a missing token does nothing. It must also precede every fixed
     // `envar:`, which overrides it the way it overrode the launcher's env.

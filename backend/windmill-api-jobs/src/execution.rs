@@ -256,13 +256,17 @@ pub fn caller_run_args(
     run_as: Option<&OnBehalfOf>,
     args: PushArgsOwned,
 ) -> PushArgsOwned {
-    let as_other =
-        run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username));
-    if as_other || restricted_caller(authed) {
+    if omits_references(authed, run_as) {
         args.omit_untrusted_interpolation()
     } else {
         args
     }
+}
+
+/// Whether a run's args lose their references, by the rule of [`caller_run_args`].
+pub fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
+    run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username))
+        || restricted_caller(authed)
 }
 
 /// Whether `authed` is a token restricted by scopes the job it starts does not inherit, so the

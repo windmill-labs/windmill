@@ -21,7 +21,7 @@ use windmill_common::{
     jobs::JobPayload,
     users::username_to_permissioned_as,
     utils::{not_found_if_none, StripPath},
-    variables::untrusted_arg_interpolates,
+    variables::{omit_untrusted_interpolation, UNRESOLVED_RESOURCE},
 };
 use windmill_queue::{push, PushArgs, PushIsolationLevel};
 
@@ -94,17 +94,13 @@ pub(crate) async fn run_agent_as(
             PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into()),
         )
     };
-    // The worker would interpolate such an input with the job's token, which is the identity's,
-    // or carries none of a scoped caller's restrictions. Checked as a whole so an argument name
-    // serde_json unwraps is refused too.
-    if (on_behalf_of.is_some() || crate::jobs::restricted_caller(authed))
-        && untrusted_arg_interpolates(&serde_json::to_string(args)?)
-    {
-        return Err(Error::BadRequest(format!(
-            "Agent {path} runs on behalf of another identity or is run with a scoped token, so \
-             its inputs cannot reference variables or resources"
-        )));
-    }
+    let omitted;
+    let args = if crate::jobs::omits_references(authed, on_behalf_of.as_ref()) {
+        omitted = omit_untrusted_interpolation(args.clone(), UNRESOLVED_RESOURCE);
+        &omitted
+    } else {
+        args
+    };
     if on_behalf_of.is_some() {
         #[cfg(all(feature = "parquet", feature = "private"))]
         check_attachments_readable(db, authed, w_id, args).await?;
