@@ -145,8 +145,9 @@ fn get_workspace_context_tool() -> Tool {
         Tool::new(
             Cow::Borrowed(GET_WORKSPACE_CONTEXT),
             "Your username in a workspace, the folders you can write to there, and the \
-             workspace's skills and instructions. Call it before your first action in a \
-             workspace.",
+             workspace's skills and instructions, in full. Call it before your first action in a \
+             workspace your instructions do not already describe, or when they point here for \
+             the rest.",
             Arc::new(schema.as_object().unwrap().clone()),
         )
         .with_title("Get workspace context")
@@ -345,9 +346,7 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let caller = Self::caller(&context)?;
-        // A bound token's instructions describe its one workspace, but may cut the workspace's
-        // own instructions and skills short, and point here for the rest.
-        let mut tools = vec![list_workspaces_tool(), get_workspace_context_tool()];
+        let mut tools = vec![list_workspaces_tool()];
         // The highest access a covered workspace gives, as each call there is checked; one giving
         // less refuses per call what it does not allow.
         let granted = access(&caller.auth, &caller.scope);
@@ -364,6 +363,9 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
             }
         }
         if let Some(listed) = listed {
+            // Listed for a bound token too: its instructions describe its one workspace, but may
+            // cut the workspace's own instructions and skills short and point here for the rest.
+            tools.push(get_workspace_context_tool());
             tools.extend(
                 self.backend
                     .session_tools(listed)

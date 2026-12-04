@@ -254,7 +254,9 @@ async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()>
     for t in ["ROLESESS_TOKEN", "ROLEUNBOUND_TOKEN"] {
         let listed = tools(port, DEFAULT, t).await;
         assert!(
-            has(&listed, "run_script") && !has(&listed, "deploy_workspace_item"),
+            has(&listed, "run_script")
+                && !has(&listed, "deploy_workspace_item")
+                && has(&listed, "get_workspace_context"),
             "{t}: {listed:?}"
         );
     }
