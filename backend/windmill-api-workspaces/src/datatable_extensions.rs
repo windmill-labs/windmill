@@ -729,6 +729,9 @@ impl ExtensionPlan {
                 })?;
         }
         let wrappers: Vec<&String> = self.extensions.iter().flat_map(|e| &e.wrappers).collect();
+        if wrappers.is_empty() {
+            return Ok(());
+        }
         let denied: Vec<String> = client
             .query(
                 "SELECT fdwname::text FROM pg_foreign_data_wrapper
