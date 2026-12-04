@@ -393,9 +393,11 @@ pub async fn handle_r_job<'a>(
         } else {
             None
         };
+    // A step nested in a flow's branch or loop resolves `./` from the flow, as its lock did.
+    let script_path = crate::common::use_flow_root_path(args.job.runnable_path());
     let imports = source_imports(
         args.inner_content,
-        args.job.runnable_path(),
+        &script_path,
         args.client,
         temp_script_refs.as_ref(),
     )
@@ -412,7 +414,7 @@ pub async fn handle_r_job<'a>(
     let main_code = write_source_imports(
         args.job_dir,
         args.inner_content,
-        args.job.runnable_path(),
+        &script_path,
         &imports,
         &local_root,
     )
@@ -569,10 +571,11 @@ pub async fn source_imports(
         .map(|i| (i.path, i.relative))
         .collect();
     while let Some((path, relative)) = queue.pop() {
-        if path == script_path
-            || found.scripts.iter().any(|(p, _)| *p == path)
-            || found.missing.iter().any(|(p, _, _)| *p == path)
-        {
+        if path == script_path || found.scripts.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        if let Some(missing) = found.missing.iter_mut().find(|(p, _, _)| *p == path) {
+            missing.1 &= relative;
             continue;
         }
         let temp_hash = temp_script_refs

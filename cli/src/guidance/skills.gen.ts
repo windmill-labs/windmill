@@ -5587,7 +5587,7 @@ main <- function(x) {
 }
 \`\`\`
 
-The sourced script is the latest deployed version, read with the permissions of the job, and the packages it loads are installed with the script's own. A string path starting with \`/f/\` or \`/u/\` must name a script; one starting with \`./\` or \`../\` that names no script, such as a file a previous flow step wrote, is left to R. Keep \`main\` out of the scripts you source: the last definition of \`main\` is the one that runs.
+The sourced script is the latest deployed version, read with the permissions of the job, and the packages it loads are installed with the script's own. In a flow, an inline step resolves relative paths from the flow's own path, as if it were a folder: in flow \`f/team/pipeline\`, \`./helpers\` is \`f/team/pipeline/helpers\` and \`../helpers\` is \`f/team/helpers\`. A string path starting with \`/f/\` or \`/u/\` must name a script; one starting with \`./\` or \`../\` that names no script, such as a file a previous flow step wrote, is left to R. Keep \`main\` out of the scripts you source: the last definition of \`main\` is the one that runs.
 
 ## Resources and Variables
 
