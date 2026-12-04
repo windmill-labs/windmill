@@ -1382,6 +1382,46 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
+    if !authed.is_admin {
+        let mut paths = vec![ns.path.clone()];
+        paths.extend(supersede_head_at.clone());
+        if let Some(parent) = &ns.parent_hash {
+            paths.extend(
+                sqlx::query_scalar!(
+                    "SELECT path FROM script WHERE hash = $1 AND workspace_id = $2",
+                    parent.0,
+                    &w_id
+                )
+                .fetch_optional(&db)
+                .await?,
+            );
+        }
+        // The process of a dedicated script starts with a workspace admin token.
+        let runs_dedicated = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM (
+                SELECT DISTINCT ON (path) dedicated_worker FROM script
+                WHERE workspace_id = $1 AND path = ANY($2) AND archived = false
+                ORDER BY path, created_at DESC
+            ) s WHERE s.dedicated_worker IS TRUE) AS "e!""#,
+            &w_id,
+            &paths
+        )
+        .fetch_one(&db)
+        .await?;
+        let reason = if ns.dedicated_worker == Some(true) {
+            "it would run on dedicated workers"
+        } else if runs_dedicated {
+            "it runs on dedicated workers"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
+            return Err(Error::PermissionDenied(format!(
+                "only workspace admins can deploy {}: {reason}. Ask a workspace admin to deploy it.",
+                ns.path
+            )));
+        }
+    }
 
     // Normalize positive-only settings so a `<= 0` value (e.g. a CLI-pushed `0`) persists as
     // disabled rather than as a zero-slot concurrency cap or a 0-second timeout. Deserialization

@@ -981,6 +981,7 @@ async fn oauth_approve_inner(
     if scopes.iter().any(|s| s == "mcp:all") && !scopes.iter().any(|s| s == SESSION_SCOPE) {
         scopes.push(SESSION_SCOPE.to_string());
     }
+    windmill_api_auth::ensure_mcp_scopes_unmixed(Some(&scopes))?;
 
     // The approver's own token bounds what it may grant: a scope-restricted MCP
     // token must not approve a broader one (e.g. mcp:scripts:f/x -> mcp:all). An
@@ -1296,6 +1297,10 @@ pub fn gateway_authed_service() -> Router {
     Router::new()
         .route("/approve", post(gateway_oauth_approve))
         .route("/client/{client_id}", get(get_registered_client))
+        .route(
+            "/workspace_access",
+            get(super::role_access::list_workspace_access),
+        )
 }
 
 #[cfg(test)]
