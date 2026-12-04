@@ -12,8 +12,9 @@
 		logs: AuditLog[]
 		selectedId?: number | undefined
 		onClose?: () => void
-		/** Filter the list down to the entries made with this token prefix. */
-		onFilterToken?: (prefix: string) => void
+		/** Filter the list down to the entries made with this token prefix, around `at`, the
+		 *  entry's timestamp. */
+		onFilterToken?: (prefix: string, at: string) => void
 	}
 
 	let { logs, selectedId = undefined, onClose, onFilterToken }: Props = $props()
@@ -79,8 +80,8 @@
 										unifiedSize="sm"
 										iconOnly
 										startIcon={{ icon: ListFilterPlus }}
-										title="Show every entry made with this token"
-										onClick={() => onFilterToken(log.span!)}
+										title="Show the entries made with this token around this one"
+										onClick={() => onFilterToken(log.span!, log.timestamp)}
 									/>
 								{/if}
 							</div>

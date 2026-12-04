@@ -29,6 +29,8 @@
 		onBatchSizeChange?: (batchSize: number) => void
 		onStopLoading?: () => void
 		onselect?: (id: number) => void
+		/** `at` is the entry's timestamp, which the filter's time window is set around. */
+		onFilterToken?: (prefix: string, at: string) => void
 	}
 
 	let {
@@ -47,6 +49,7 @@
 		onBatchSizeChange,
 		onStopLoading,
 		onselect,
+		onFilterToken,
 		loading,
 		loadingExtra = false,
 		onLoadMore
@@ -261,7 +264,11 @@
 														iconOnly
 														startIcon={{ icon: ListFilterPlus }}
 														on:click={() => {
-															tokenFilter = token
+															if (onFilterToken) {
+																onFilterToken(token, logOrDate.log.timestamp)
+															} else {
+																tokenFilter = token
+															}
 														}}
 													/>
 												</div>

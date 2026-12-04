@@ -40,9 +40,10 @@
 	const serviceConfig = $derived(getServiceConfig(service))
 	// The row's buttons show from md up; their menu entries are there for narrower screens.
 	const wide = new MediaQuery('min-width: 768px')
-	// A native trigger's runs record its external id as their trigger.
-	const runsHref = (externalId: string) =>
-		`/runs?trigger_path=${encodeURIComponent(externalId)}&job_trigger_kind=${service}`
+	// A native trigger's runs record its external id as their trigger. The runnable's path is
+	// what lets the runs query use an index: `trigger` has none.
+	const runsHref = (externalId: string, runnablePath: string) =>
+		`/runs?trigger_path=${encodeURIComponent(externalId)}&job_trigger_kind=${service}&path=${encodeURIComponent(runnablePath)}`
 	let deleteConfirmationOpen = $state(false)
 	let triggerToDelete = $state<ExtendedNativeTrigger | null>(null)
 	let isDeleting = $state(false)
@@ -181,7 +182,7 @@
 								hideDropdown
 							/>
 							<Button
-								href={runsHref(trigger.external_id)}
+								href={runsHref(trigger.external_id, trigger.script_path)}
 								unifiedSize="md"
 								startIcon={{ icon: List }}
 								variant="subtle"
@@ -216,7 +217,7 @@
 										displayName: 'View runs',
 										icon: List,
 										hide: wide.current,
-										href: runsHref(trigger.external_id)
+										href: runsHref(trigger.external_id, trigger.script_path)
 									},
 									{
 										displayName: 'Delete',
