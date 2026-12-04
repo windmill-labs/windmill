@@ -1,85 +1,55 @@
 <script lang="ts">
-	import { Check, Link, X } from 'lucide-svelte'
+	import { X } from 'lucide-svelte'
+	import { Button } from '$lib/components/common'
 	import Alert from '../common/alert/Alert.svelte'
-	import { classes } from '../common/alert/model'
-	import { shell } from 'svelte-highlight/languages'
-	import CopyableCodeBlock from '../details/CopyableCodeBlock.svelte'
+	import ClipboardPanel from '../details/ClipboardPanel.svelte'
 
 	interface Props {
 		token: string
 		mcpUrl?: string
+		/** The same token on one workspace's own URL. */
+		workspaceMcpUrl?: string
+		workspace?: string
 		title?: string
 		onClose?: () => void
 	}
 
-	let { token, mcpUrl, title, onClose }: Props = $props()
+	let { token, mcpUrl, workspaceMcpUrl, workspace, title, onClose }: Props = $props()
 
-	const displayTitle = $derived(
-		title || (mcpUrl ? 'MCP URL generated successfully' : 'Token created successfully')
-	)
-
-	const info = $derived(
-		`Make sure to copy your ${mcpUrl ? 'MCP Server URL' : 'personal access token'} now. You won\'t be able to see it again!`
-	)
-
-	const tokenOrUrl = $derived(mcpUrl ? mcpUrl : token)
-
-	// Use alert model for consistent styling with design system
-	const alertStyles = classes.info
+	const displayTitle = $derived(title || (mcpUrl ? 'MCP URL generated' : 'Token created'))
 </script>
 
-<!-- Use surface-tertiary for elevated content according to brand guidelines -->
-<div class="border bg-surface-tertiary rounded-lg mb-6 p-4 shadow-md relative">
-	<!-- Close button in top-right corner -->
-	{#if onClose}
-		<button
-			onclick={onClose}
-			class="absolute top-2 right-2 p-1 text-secondary hover:text-primary surface-hover hover:surface-secondary rounded transition-colors"
-			title="Close"
-		>
-			<X size={16} />
-		</button>
-	{/if}
-
-	<div class="flex items-start gap-3">
-		<!-- Icon with info alert styling -->
-		<div
-			class="flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center mt-0.5 {alertStyles.iconClass}"
-		>
-			{#if mcpUrl}
-				<Link size={16} />
-			{:else}
-				<Check size={16} />
-			{/if}
-		</div>
-
-		<div class="flex-1 min-w-0 pr-6">
-			<!-- Page title typography according to brand guidelines -->
-			<h4 class="text-sm font-semibold text-emphasis mb-2">
-				{displayTitle}
-			</h4>
-
-			<div class="flex flex-col gap-y-1">
-				<!-- Token display with proper surface and border styling -->
-				<CopyableCodeBlock code={tokenOrUrl} language={shell} wrap />
-
-				<!-- Warning alert using existing Alert component -->
-				<div class="mt-1">
-					<Alert type="warning" title="Important" size="xs">
-						{info}
-					</Alert>
-				</div>
-
-				{#if mcpUrl}
-					<!-- Additional info using alert info styling -->
-					<div class="mt-1 {alertStyles.bgClass} rounded-md p-2">
-						<p class="text-xs {alertStyles.descriptionClass}">
-							<strong>Next steps:</strong> Add this URL to your MCP-compatible client (like Claude Desktop)
-							as a remote MCP server.
-						</p>
-					</div>
-				{/if}
-			</div>
-		</div>
+<div class="mb-6 flex flex-col gap-3 rounded-md border bg-surface-tertiary p-4">
+	<div class="flex items-center justify-between gap-2">
+		<span class="text-sm font-semibold text-emphasis">{displayTitle}</span>
+		{#if onClose}
+			<Button
+				variant="subtle"
+				unifiedSize="xs"
+				iconOnly
+				startIcon={{ icon: X }}
+				aria-label="Close"
+				title="Close"
+				onClick={onClose}
+			/>
+		{/if}
 	</div>
+	<div class="flex flex-col gap-1">
+		{#if workspaceMcpUrl}
+			<span class="text-xs font-semibold text-emphasis">Global MCP URL</span>
+		{/if}
+		<ClipboardPanel content={mcpUrl ?? token} size="sm" />
+		{#if mcpUrl}
+			<p class="text-2xs text-secondary">Add it to your AI client as a remote MCP server.</p>
+		{/if}
+	</div>
+	{#if workspaceMcpUrl}
+		<div class="flex flex-col gap-1">
+			<span class="text-xs font-semibold text-emphasis">{workspace} MCP URL</span>
+			<ClipboardPanel content={workspaceMcpUrl} size="sm" />
+		</div>
+	{/if}
+	<Alert type="warning" size="xs" title="Copy it now">
+		{mcpUrl ? 'The URL holds' : 'This is'} the token, and it is not shown again.
+	</Alert>
 </div>

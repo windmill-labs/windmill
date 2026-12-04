@@ -30019,6 +30019,67 @@ paths:
                 items:
                   $ref: "#/components/schemas/EndpointTool"
 
+  /mcp/gateway/oauth/server/workspace_access:
+    get:
+      summary: list what an MCP connection gets in each workspace
+      description: |
+        For each workspace the caller is a member of, what a connection asking for everything gets
+        there once their role and the workspace's rules have narrowed it.
+      operationId: listMcpWorkspaceAccess
+      tags:
+        - mcp_oauth
+      parameters:
+        - name: super_admin
+          in: query
+          description: As a connection carrying the caller's superadmin rights, in every workspace of the instance.
+          schema:
+            type: boolean
+        - name: with_counts
+          in: query
+          description: Count the scripts and flows offered as tools.
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: the workspaces and their access
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/McpWorkspaceAccess"
+
+  /w/{workspace}/mcp/runnable_tools:
+    get:
+      summary: list the scripts and flows a role offers as MCP tools in a workspace
+      description: |
+        What a sign-in bound to the workspace lists where the caller's role offers scripts and
+        flows as tools, with their arguments; empty under any other role. Listed with the rights
+        the caller's credential carries in the workspace.
+      operationId: listMcpRunnableTools
+      tags:
+        - mcp_oauth
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the tools
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    description:
+                      type: string
+                    parameters:
+                      type: object
+                      description: The JSON Schema of its arguments.
+                  required: [name, description, parameters]
+
   /mcp/gateway/oauth/server/client/{client_id}:
     get:
       summary: get an MCP client registered with Windmill's OAuth server
@@ -42268,6 +42329,44 @@ components:
           additionalProperties:
             type: boolean
 
+    McpWorkspaceAccess:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        access:
+          type: string
+          enum: [build_and_run, run_and_edit, read_and_run, read_only, runnables, "off"]
+        runnables:
+          type: integer
+          description: With `runnables`, how many scripts and flows are offered.
+        restricted:
+          type: boolean
+          description: With `build_and_run`, whether the caller's role still authors only some kinds, or the deploy rules block the caller.
+      required: [id, name, access, restricted]
+
+    McpRoleSetting:
+      type: object
+      description: The most a role's members may do through MCP, whatever their token grants (EE). Unset falls through to the layer below.
+      properties:
+        access:
+          type: string
+          enum: [follow_role, read_run, read_only, runnables, "off"]
+          description: "`follow_role` sets no limit, and lifts the instance's when a workspace states it. `runnables` offers the listed scripts and flows as tools and nothing else, and is only accepted in a workspace's overrides."
+        scripts:
+          type: array
+          description: With `runnables`, script paths, `*` or an exact path or a `<prefix>/*` subtree.
+          items:
+            type: string
+        flows:
+          type: array
+          description: With `runnables`, flow paths, as for scripts.
+          items:
+            type: string
+      required: [access]
+
     RoleDefinition:
       type: object
       description: One entry of the `workspace_roles` instance setting.
@@ -42278,6 +42377,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
       required: [name]
 
     RoleOverride:
@@ -42287,6 +42388,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
 
     RoleOverrides:
       type: object
@@ -42303,6 +42406,8 @@ components:
           type: string
         capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
+        mcp:
+          $ref: "#/components/schemas/McpRoleSetting"
         source:
           type: string
           enum: [instance, workspace]
@@ -42319,6 +42424,11 @@ components:
             $ref: "#/components/schemas/EffectiveRole"
         overrides:
           $ref: "#/components/schemas/RoleOverrides"
+        instance_mcp:
+          type: object
+          description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/McpRoleSetting"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42327,7 +42437,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_mcp, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object

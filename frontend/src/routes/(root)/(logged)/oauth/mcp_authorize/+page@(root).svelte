@@ -6,19 +6,37 @@
 	import { page } from '$app/state'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
 	import { Badge, Button } from '$lib/components/common'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import McpAccessPicker, { type McpAccess } from '$lib/components/mcp/McpAccessPicker.svelte'
+	import McpAccessPicker, {
+		ACCESS_SCOPES,
+		MCP_SESSION,
+		RUNNABLES_AS_TOOLS,
+		mcpAccessOf,
+		type McpAccess
+	} from '$lib/components/mcp/McpAccessPicker.svelte'
+	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
+	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
+	import McpAccessLine from '$lib/components/mcp/McpAccessLine.svelte'
+	import {
+		defaultConnection,
+		connectionLevel,
+		givesAnything,
+		RANK,
+		servedOn
+	} from '$lib/components/mcp/workspaceAccess'
 	import {
 		McpOauthService,
 		UserService,
-		WorkspaceService,
-		type GetMcpOauthServerClientResponse
+		type GetMcpOauthServerClientResponse,
+		type McpWorkspaceAccess
 	} from '$lib/gen'
-	import { listEveryWorkspace, parseScopeParam } from '$lib/mcpAuth'
+	import { parseScopeParam } from '$lib/mcpAuth'
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
+	import Pencil from 'lucide-svelte/icons/pencil'
 	import Copy from 'lucide-svelte/icons/copy'
 	import Check from 'lucide-svelte/icons/check'
 
@@ -50,8 +68,17 @@
 		askedScopes.includes('mcp:read_run')
 			? askedScopes.filter((s) => s !== 'mcp:read_only' && s !== 'mcp:read_run')
 			: askedScopes
-	let scopes = $state<string[]>([])
-	let access = $state<McpAccess>()
+	const requestedAccess = mcpAccessOf(requestedScopes)
+	// What the client asked for, until the user edits the access in the dialog.
+	let access = $state<McpAccess>(requestedAccess)
+	let scopes = $state<string[]>(
+		requestedAccess === 'selected'
+			? [
+					...requestedScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION),
+					RUNNABLES_AS_TOOLS
+				]
+			: ACCESS_SCOPES[requestedAccess]
+	)
 	let oauthState = page.url.searchParams.get('state') || ''
 	let codeChallenge = page.url.searchParams.get('code_challenge') || ''
 	let codeChallengeMethod = page.url.searchParams.get('code_challenge_method') || ''
@@ -114,64 +141,169 @@
 		copied = await copyToClipboard(successRedirectUrl, false)
 	}
 
+	// What the user's role leaves a connection in each of their workspaces.
+	let workspaceAccess = $state<McpWorkspaceAccess[]>([])
+	let accessLoadFailed = $state(false)
 	// Gateway mode: fetch user's workspaces for the picker. One picked workspace binds the
 	// token to it; several, or all of them, leave it unbound and its tools name their workspace.
-	let memberWorkspaces: Array<{ value: string; label: string }> = $state([])
+	const workspaces = $derived(workspaceAccess.map((w) => ({ value: w.id, label: w.name })))
 	// A superadmin's token reaches only their memberships unless it carries their rights.
 	let isSuperAdmin = $state(false)
 	let superAdmin = $state(false)
-	let everyWorkspace: Array<{ value: string; label: string }> = $state([])
-	const workspaces = $derived(superAdmin ? everyWorkspace : memberWorkspaces)
 	let pickedWorkspaces = $state<string[]>([])
 	let allWorkspaces = $state(false)
 	let loadingWorkspaces = $state(false)
-	const grantsWorkspace = $derived(!isGateway || allWorkspaces || pickedWorkspaces.length > 0)
+	const isTools = (w: McpWorkspaceAccess) => w.access === 'runnables'
+	// Every workspace gives scripts and flows as tools, so a connection serves one of them, whatever
+	// "All my workspaces" was left at.
+	const toolsOnly = $derived(
+		isGateway &&
+			workspaceAccess.some(isTools) &&
+			workspaceAccess.every((w) => isTools(w) || w.access === 'off')
+	)
+	const coversAll = $derived(isGateway && allWorkspaces && !toolsOnly)
+	const grantsWorkspace = $derived(!isGateway || coversAll || pickedWorkspaces.length > 0)
+	const coveredIds = $derived(isGateway ? pickedWorkspaces : [workspaceId])
+	const covered = $derived(workspaceAccess.filter((w) => coversAll || coveredIds.includes(w.id)))
+	const served = $derived(servedOn(covered, coversAll, access))
+	const bound = $derived(!coversAll && covered.length === 1 ? covered[0] : undefined)
+	const unavailable = $derived(
+		!coversAll && served.length > 0 && served.every((w) => !givesAnything(w, access))
+	)
+	// A workspace set to tools is picked only on its own, through "Connect it only".
+	const pickable = $derived(
+		workspaceAccess.filter((w) => !isTools(w)).map((w) => ({ value: w.id, label: w.name }))
+	)
+	// A selection covers one workspace, so a tools workspace can be picked for it too.
+	const selectable = $derived(
+		workspaceAccess
+			.filter((w) => givesAnything(w, 'selected'))
+			.map((w) => ({ value: w.id, label: w.name }))
+	)
+	const toolsAlone = $derived(
+		isGateway && !toolsOnly && !allWorkspaces && covered.length === 1 && isTools(covered[0])
+	)
+	const leftOut = $derived(
+		isGateway && access !== 'selected'
+			? workspaceAccess.filter((w) => isTools(w) && !served.includes(w))
+			: []
+	)
+	const shown = $derived(connectionLevel(served, access))
+	// Limiting offers the highest level the client asked for and the workspaces give, and those
+	// below it; nothing is left to lower under read only.
+	const ceiling = $derived(connectionLevel(served, requestedAccess).level)
+	// A tools workspace connected alone gives what its role offers; there is nothing to lower.
+	// A selection, asked for or made here, can always be changed.
+	const editable = $derived(
+		served.length === 0 ||
+			requestedAccess === 'selected' ||
+			access === 'selected' ||
+			(ceiling !== 'read' && !(bound && isTools(bound)))
+	)
+	// One tool list per connection: the level shown, a workspace's role refusing per call what it
+	// does not allow.
+	// A connection bound to a workspace whose role offers scripts and flows as tools lists those.
+	const runnablesHere = $derived(
+		bound && isTools(bound) && access !== 'selected' && givesAnything(bound, access)
+			? bound.id
+			: undefined
+	)
+	const connectionTools = $derived(shown.level)
+	function coverDefault() {
+		const initial = defaultConnection(workspaceAccess)
+		allWorkspaces = initial.all
+		pickedWorkspaces = initial.picked
+	}
+	function connectOnly(id: string) {
+		allWorkspaces = false
+		pickedWorkspaces = [id]
+	}
+
+	// The access dialog edits the page's own state; closing it any way but Done puts it back.
+	let editing = $state(false)
+	let beforeEdit:
+		| { access: McpAccess; scopes: string[]; all: boolean; picked: string[] }
+		| undefined
+	function openEdit() {
+		beforeEdit = { access, scopes, all: allWorkspaces, picked: pickedWorkspaces }
+		// The dialog offers the level shown and those below it, so it opens on the level shown.
+		// The picker starts from `scopes`, so they move down with it.
+		if (ceiling && access !== 'selected' && RANK[access] > RANK[ceiling]) {
+			setAccess(ceiling)
+			scopes = ACCESS_SCOPES[ceiling]
+		}
+		editing = true
+	}
+	function closeEdit(keep: boolean) {
+		if (!keep && beforeEdit) {
+			;({ access, scopes } = beforeEdit)
+			allWorkspaces = beforeEdit.all
+			pickedWorkspaces = beforeEdit.picked
+		}
+		beforeEdit = undefined
+		editing = false
+	}
+	const selectionMissing = $derived(
+		access === 'selected' &&
+			((isGateway && pickedWorkspaces.length === 0) ||
+				scopes.every((s) => s === RUNNABLES_AS_TOOLS))
+	)
 	// Selected scripts and flows are listed per workspace, so a selection keeps one of them.
+	let beforeSelection: { all: boolean; picked: string[]; held: string | undefined } | undefined
 	function setAccess(next: McpAccess | undefined) {
-		access = next
-		if (next === 'selected') {
+		if (next === 'selected' && access !== 'selected') {
+			beforeSelection = access
+				? { all: allWorkspaces, picked: pickedWorkspaces, held: pickedWorkspaces[0] }
+				: undefined
 			allWorkspaces = false
 			pickedWorkspaces = pickedWorkspaces.slice(0, 1)
+		} else if (access === 'selected' && next !== 'selected') {
+			// Back to what was covered, unless the user picked another workspace meanwhile: changing
+			// the access never widens the workspaces.
+			if (beforeSelection && pickedWorkspaces[0] === beforeSelection.held) {
+				allWorkspaces = beforeSelection.all
+				pickedWorkspaces = beforeSelection.picked
+			} else if (pickedWorkspaces.length === 0) {
+				coverDefault()
+			}
 		}
+		access = next
 	}
 	// The workspace the scope picker browses scripts and flows in.
 	const scopeWorkspaceId = $derived(
 		isGateway ? (pickedWorkspaces[0] ?? (allWorkspaces ? workspaces[0]?.value : '')) : workspaceId
 	)
 
-	if (isGateway) {
+	async function loadWorkspaceAccess() {
 		loadingWorkspaces = true
-		WorkspaceService.listUserWorkspaces()
-			.then((result) => {
-				memberWorkspaces = result.workspaces
-					.filter((w) => !w.disabled)
-					.map((w) => ({
-						value: w.id,
-						label: w.name
-					}))
-				// Auto-select if only one workspace
-				if (memberWorkspaces.length === 1) {
-					pickedWorkspaces = [memberWorkspaces[0].value]
-				}
+		try {
+			workspaceAccess = await McpOauthService.listMcpWorkspaceAccess({
+				superAdmin,
+				withCounts: true
 			})
-			.catch((e) => {
-				// Logged out: the root layout is already sending the browser to the login page.
-				if (e?.status === 401) return
-				sendUserToast('Failed to load workspaces', true)
-			})
-			.finally(() => {
-				loadingWorkspaces = false
-			})
+			accessLoadFailed = false
+		} catch (e) {
+			// Logged out: the root layout is already sending the browser to the login page.
+			if (e?.status !== 401) accessLoadFailed = true
+		} finally {
+			loadingWorkspaces = false
+		}
 	}
+	loadWorkspaceAccess().then(() => {
+		// A client asking for a selection of scripts and flows is held to one workspace.
+		if (requestedAccess === 'selected') {
+			pickedWorkspaces = workspaceAccess.length === 1 ? [workspaceAccess[0].id] : []
+		} else {
+			coverDefault()
+		}
+	})
 	UserService.globalWhoami()
 		.then((me) => (isSuperAdmin = me.super_admin))
 		.catch(() => {})
 
 	async function setSuperAdmin(on: boolean) {
 		superAdmin = on
-		if (on && isGateway) {
-			everyWorkspace = (await listEveryWorkspace()).map((w) => ({ value: w.id, label: w.name }))
-		}
+		await loadWorkspaceAccess()
 		const offered = new Set(workspaces.map((w) => w.value))
 		pickedWorkspaces = pickedWorkspaces.filter((w) => offered.has(w))
 	}
@@ -215,8 +347,8 @@
 
 			// Gateway mode sends the workspaces in the body
 			if (isGateway) {
-				body.workspace_ids = allWorkspaces ? [] : pickedWorkspaces
-				body.all_workspaces = allWorkspaces
+				body.workspace_ids = coversAll ? [] : pickedWorkspaces
+				body.all_workspaces = coversAll
 			}
 
 			const response = await fetch(approveUrl, {
@@ -254,9 +386,8 @@
 {#if !redirectUriValid}
 	<CenteredModal title="Authorization Request">
 		<p class="text-center text-sm text-primary break-all">
-			This client's redirect URI {redirectUri} cannot receive the authorization: it must be an
-			http(s) or app URL outside this instance's /api path. Register the client with its own
-			callback URL.
+			This client's redirect URI {redirectUri} cannot receive the authorization: it must be an http(s)
+			or app URL outside this instance's /api path. Register the client with its own callback URL.
 		</p>
 	</CenteredModal>
 {:else if clientLookupFailed || (client && !redirectRegistered)}
@@ -351,18 +482,49 @@
 			{#if isGateway}
 				<div class="mb-6 flex flex-col gap-2">
 					<p class="text-xs font-semibold text-emphasis">
-						{access === 'selected'
-							? 'Workspace of its scripts and flows:'
-							: 'Workspaces it may work in:'}
+						{access === 'selected' || toolsOnly || toolsAlone ? 'Workspace' : 'Workspaces'}
 					</p>
 					{#if loadingWorkspaces}
 						<p class="text-xs text-secondary">Loading workspaces...</p>
+					{:else if accessLoadFailed}
+						<p class="text-xs text-red-600 dark:text-red-400">
+							Your workspaces could not be loaded. Reload this page.
+						</p>
 					{:else if access === 'selected'}
+						<p class="text-xs text-primary">
+							{pickedWorkspaces[0] ?? 'None yet'}
+						</p>
+						<p class="text-2xs text-secondary">
+							The workspace of its scripts and flows. Change it with the access.
+						</p>
+					{:else if toolsOnly}
 						<Select
-							items={workspaces}
-							bind:value={() => pickedWorkspaces[0], (v) => (pickedWorkspaces = v ? [v] : [])}
+							items={workspaceAccess.filter(isTools).map((w) => ({ value: w.id, label: w.name }))}
+							bind:value={
+								() => pickedWorkspaces[0],
+								(v) => {
+									allWorkspaces = false
+									pickedWorkspaces = v ? [v] : []
+								}
+							}
 							placeholder="Choose a workspace"
 						/>
+						<p class="text-2xs text-secondary">
+							Your role lets you connect scripts and flows as tools, one workspace per connection.
+						</p>
+					{:else if toolsAlone}
+						<div class="flex items-center gap-1.5">
+							<p class="text-xs text-primary">{covered[0].name}</p>
+							<Button
+								variant="subtle"
+								unifiedSize="xs"
+								iconOnly
+								startIcon={{ icon: Pencil }}
+								aria-label="Change workspaces"
+								title="Change workspaces"
+								onClick={coverDefault}
+							/>
+						</div>
 					{:else}
 						<Toggle
 							bind:checked={allWorkspaces}
@@ -379,56 +541,142 @@
 							</p>
 						{:else if !allWorkspaces}
 							<MultiSelect
-								items={workspaces}
+								items={pickable}
 								bind:value={pickedWorkspaces}
 								placeholder="Choose workspaces"
 								reorderable={false}
 							/>
+							{#if pickedWorkspaces.length === 0}
+								<p class="text-2xs text-secondary">Choose at least one workspace.</p>
+							{/if}
 						{/if}
 					{/if}
-					{#if isSuperAdmin && !superAdmin && (access === 'selected' || !allWorkspaces)}
+					{#if isSuperAdmin && !superAdmin && !allWorkspaces}
 						<p class="text-xs text-tertiary">
-							Showing workspaces you are a member of. Superadmin rights, under Access, opens the
-							rest.
+							Showing workspaces you are a member of. Superadmin rights opens the rest.
 						</p>
+					{/if}
+					{#if leftOut.length > 0}
+						<McpNotIncludedCard
+							workspaces={leftOut}
+							onTheirOwn={toolsOnly}
+							readOnly={access === 'read'}
+							showUrl
+							onSelect={connectOnly}
+						/>
 					{/if}
 				</div>
 			{/if}
 
-			<div class="mb-6 flex flex-col gap-1">
+			{#if accessLoadFailed && !isGateway}
+				<p class="mb-6 text-xs text-red-600 dark:text-red-400">
+					Your access could not be loaded. Reload this page.
+				</p>
+			{/if}
+
+			{#if isSuperAdmin}
+				<div class="mb-6">
+					<Toggle
+						bind:checked={() => superAdmin, setSuperAdmin}
+						disabled={loadingWorkspaces}
+						options={{
+							right: 'Superadmin rights',
+							rightTooltip:
+								'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
+						}}
+						size="xs"
+					/>
+				</div>
+			{/if}
+
+			{#snippet pen()}
+				{#if editable}
+					<Button
+						variant="subtle"
+						unifiedSize="xs"
+						iconOnly
+						startIcon={{ icon: Pencil }}
+						aria-label="Limit access"
+						title="Limit access"
+						disabled={loadingWorkspaces}
+						onClick={openEdit}
+					/>
+				{/if}
+			{/snippet}
+			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
+				<div class="mb-6">
+					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }}>
+						{#if served.length > 0}
+							<McpAccessLine labelled workspaces={served} {access} edit={pen} />
+						{:else}
+							<div class="flex items-center gap-1.5">
+								<p class="text-xs text-primary">
+									Scripts and flows as tools. Choose the workspace and its scripts and flows.
+								</p>
+								{@render pen()}
+							</div>
+						{/if}
+					</McpAccessSection>
+				</div>
+			{/if}
+
+			<Modal
+				title="Limit access"
+				enterConfirms={false}
+				bind:open={() => editing, (v) => (v ? (editing = true) : closeEdit(false))}
+			>
 				<McpAccessPicker
 					workspaceId={scopeWorkspaceId ?? ''}
-					workspaces={isGateway
-						? allWorkspaces
-							? memberWorkspaces.map((w) => w.value)
-							: pickedWorkspaces
-						: [workspaceId]}
-					initialScopes={requestedScopes}
+					max={ceiling}
+					initialScopes={scopes}
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>
+					{#snippet belowAccess()}
+						{#if !bound && access === 'read_run'}
+							<p class="text-2xs text-secondary">
+								In each workspace, the client can do at most what your role allows there.
+							</p>
+						{/if}
+					{/snippet}
 					{#snippet afterAccess()}
-						{#if isSuperAdmin}
-							<Toggle
-								bind:checked={() => superAdmin, setSuperAdmin}
-								options={{
-									right: 'Superadmin rights',
-									rightTooltip:
-										'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
-								}}
-								size="xs"
-							/>
+						{#if access === 'selected' && isGateway}
+							<div class="flex flex-col gap-1">
+								<span class="text-xs font-semibold text-emphasis">Workspace</span>
+								<Select
+									items={selectable}
+									bind:value={() => pickedWorkspaces[0], (v) => (pickedWorkspaces = v ? [v] : [])}
+									placeholder="Choose a workspace"
+								/>
+							</div>
 						{/if}
 					{/snippet}
 				</McpAccessPicker>
-			</div>
+				{#snippet actions()}
+					<Button
+						variant="accent"
+						unifiedSize="sm"
+						disabled={selectionMissing}
+						onClick={() => closeEdit(true)}
+					>
+						Done
+					</Button>
+				{/snippet}
+			</Modal>
 
 			<div class="flex flex-row justify-around gap-x-4">
 				<Button variant="default" unifiedSize="lg" disabled={loading} onClick={onDeny}>Deny</Button>
 				<Button
 					variant="accent"
 					unifiedSize="lg"
-					disabled={loading || !grantsWorkspace || scopes.length === 0}
+					disabled={loading ||
+						loadingWorkspaces ||
+						accessLoadFailed ||
+						!grantsWorkspace ||
+						unavailable ||
+						(isGateway && !coversAll && served.length === 0) ||
+						selectionMissing ||
+						scopes.length === 0}
 					{loading}
 					onClick={onApprove}>Approve</Button
 				>
