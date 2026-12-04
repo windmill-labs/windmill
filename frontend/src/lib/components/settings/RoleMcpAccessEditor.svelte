@@ -227,7 +227,7 @@
 					/>
 					<span class="text-2xs text-secondary">
 						Guidance for the AI client across these tools. Describe what each script or flow does in
-						its own description, and keep only global instructions here.
+						its own description.
 					</span>
 				</div>
 			</div>
