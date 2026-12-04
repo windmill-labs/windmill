@@ -252,7 +252,8 @@
 	let appIcons: Map<string, AppIcon> = $derived(
 		new Map(
 			[...recentItems.list(workspace), ...favoriteManager.current].flatMap((x) => {
-				const icon = (x.kind === 'app' || x.kind === 'raw_app') && asAppIcon(x.icon)
+				if (x.kind !== 'app' && x.kind !== 'raw_app') return []
+				const icon = asAppIcon(x.icon)
 				return icon ? [[itemKey(x.kind, x.path), icon] as const] : []
 			})
 		)
