@@ -515,4 +515,13 @@ mod tests {
         assert_eq!(id("hub/../19862/x"), None);
         assert_eq!(id("hub/flows/76"), None);
     }
+
+    #[test]
+    fn r_workspace_lock_takes_no_inline_content() {
+        let code = "# renv_lock: legacy\n# pin: glue@1.6.0\n#r: 3.6\nlibrary(glue)\n";
+        let refs = extract_workspace_dependencies_annotated_refs(&ScriptLang::Rlang, code, "f/x/y")
+            .unwrap();
+        assert_eq!(refs.external, vec!["legacy".to_owned()]);
+        assert!(refs.inline.is_none());
+    }
 }

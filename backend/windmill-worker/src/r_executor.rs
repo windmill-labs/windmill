@@ -476,9 +476,8 @@ pub async fn handle_r_job<'a>(
         Some(_) => None,
         None => args.workspace_lock.take(),
     };
-    let deployed_lock = match requirements.filter(|_| workspace_lock.is_none()) {
-        _ if workspace_lock.is_some() => {
-            let lock = workspace_lock.unwrap();
+    let deployed_lock = match (workspace_lock, requirements) {
+        (Some(lock), _) => {
             check_workspace_lock(
                 &args.job.id,
                 &args.job.workspace_id,
@@ -489,7 +488,7 @@ pub async fn handle_r_job<'a>(
             .await?;
             Some(lock)
         }
-        Some(lock) => {
+        (None, Some(lock)) => {
             match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
                 Ok(missing) if missing.is_empty() => {
                     if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
@@ -531,7 +530,7 @@ pub async fn handle_r_job<'a>(
                 }
             }
         }
-        None => None,
+        (None, None) => None,
     };
     let lockfile = match deployed_lock {
         Some(lock) => lock,
@@ -1379,7 +1378,10 @@ mod tests {
             requested_r_version("# r: 3.5.3\n").as_deref(),
             Some("3.5.3")
         );
-        assert_eq!(requested_r_version("#r: 3.6  # old models\n").as_deref(), Some("3.6"));
+        assert_eq!(
+            requested_r_version("#r: 3.6  # old models\n").as_deref(),
+            Some("3.6")
+        );
         assert_eq!(requested_r_version("#r: 3.6x\n"), None);
         assert_eq!(requested_r_version("x <- 1 #r: 3.6\n"), None);
         assert_eq!(requested_r_version("#renv_verbose = true\n"), None);

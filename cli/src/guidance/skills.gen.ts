@@ -5551,6 +5551,8 @@ main <- function() {
 
 Packages without a pin resolve to the latest version the repository has for the worker's R version. A pinned version older than the repository's latest is built from source.
 
+A workspace can instead fix every version in a shared \`renv.lock\` (workspace dependencies, language R). A script uses a named one with \`# renv_lock: name\`, and the workspace's default one applies to R scripts that name none; \`# renv_lock:\` with no name opts out of the default. Such a script runs with exactly the lock's versions, never resolved again, so a package it uses must be in that lock.
+
 ## Parameters
 
 R types map to Windmill types:
