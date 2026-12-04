@@ -1649,6 +1649,7 @@ write a secret you were not given: keep the placeholder.
 | \`public_app_execution_limit_per_minute\` | Rate limit for public apps, \`null\` for none. |
 | \`guest_jwt_public_key\`, \`guest_jwt_jwks_url\` | The key that signs guest JWTs for apps set to Guests. |
 | \`add_admins_and_developers_to_forks\` | Add the workspace's admins and developers to each fork. |
+| \`post_fork_script\` | \`script/<path>\` or \`flow/<path>\` each new fork runs in itself, with no arguments, as the group \`g/post_fork_script\`, once its data tables are copied. |
 | \`color\` | Workspace color, \`#rrggbb\`. |
 `;
 

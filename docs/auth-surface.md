@@ -20,7 +20,10 @@ Symbols, not line numbers, are cited: they drift less.
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
   instance for `session` and `mcp-oauth-*` rows, within the notify poll (≤10 s), and
   `delete_token` also evicts at once on the instance serving it. Other labels deleted by other
-  paths stay cached until the TTL, which ignores the token's own expiration.
+  paths stay cached until the TTL, which ignores the token's own expiration. Deleting a workspace
+  drops every entry under its id (and `API_AUTHED_CACHE`'s), at once on the instance serving it
+  and elsewhere through `notify_workspace_auth_reset` within the poll, since the id can be created
+  again. A rename frees no id: the old one stays archived until deleted.
 - **Deleting a live MCP OAuth access token revokes its refresh grant**, by whatever path: the same
   trigger marks the `mcp_oauth_refresh_token` row issued with it (`access_token_hash`) revoked, so
   only that client's connection ends. A token past its expiration keeps its grant, since the
@@ -176,6 +179,13 @@ Symbols, not line numbers, are cited: they drift less.
   (`windmill-api-auth/src/lib.rs`) errors on `authed.job_id.is_some()`. A script that needs
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
   token stored as a secret, never `$WM_TOKEN`. Token scopes cannot narrow superadmin routes.
+- **A job token lasts as long as its job**: the `jwt_` arm (`job_token_job_live`) accepts one
+  only while its `job_id`, or a job up its `parent_job` chain, is in `v2_job_queue`, read through
+  a 30 s cache, so it stops working within about a minute of the job ending. The ancestors are
+  load-bearing: the worker keeps a finished step's token to fetch earlier results for the next
+  steps' inputs, up through every enclosing flow. Checking only the root is not enough: an error
+  or success handler flow is a child of the job it handles, which has already ended. A test
+  minting a job token needs a queued job (`queued_job_id`).
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts
@@ -192,7 +202,8 @@ Symbols, not line numbers, are cited: they drift less.
   `scopes: Some([])` reads as unscoped. Every `push` takes a `scope_ceiling`, and the job gets the
   ceiling ∩ the target's own setting: flow steps take their flow job's, agent tools their agent's,
   WAC children their parent's, retries the run they replace, and API pushes the calling job's
-  (`caller_scope_ceiling`) — a scoped user or webhook token caps nothing. The row is swept once a
+  (`caller_scope_ceiling`) — a scoped user or webhook token caps nothing; a fork's post-fork
+  script is such a push, under the forking request's ceiling. The row is swept once a
   job leaves the queue, so a restart of a completed flow takes the flow's current setting. Schedules,
   triggers and error/success handlers start from the target's own setting. A restricted token
   keeps only the runtime routes about its own job (`is_own_job_runtime_route`) and the reads of
@@ -201,8 +212,8 @@ Symbols, not line numbers, are cited: they drift less.
   trusted, so a restricted job token, even an admin's, can only place a job it starts in its own
   run (`unclaimable_run_lineage`); a route that
   authenticates a token itself instead of through the route layer must call
-  `check_job_token_scope`. A restricted job never runs on a dedicated worker, which uses its own
-  unscoped token for every job. `$var:`/`$res:` args are resolved through the API with the job's
+  `check_job_token_scope`. A restricted job never runs on a dedicated worker, which shares its
+  process between jobs. `$var:`/`$res:` args are resolved through the API with the job's
   own token, so they need read scopes. A deploy that omits the setting keeps the deployed value
   and `null` clears it, so an unaware client cannot drop a restriction; setting one is refused
   until every worker supports it, since an older worker mints without it. The OIDC
@@ -212,6 +223,13 @@ Symbols, not line numbers, are cited: they drift less.
   the deployed version: an older script hash run by hash runs with that version's setting (a
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
+- **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
+  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
+  flow's steps run there too, but anyone who can write them may still deploy them, as for any
+  script an admin runs: the editor warns that they should live where only admins write. A flow
+  without the flag gets no dedicated process even when a worker group names it. Squashed loops
+  start with the flow caller's own job token instead.
 - **A remote deploy token is a credential for another instance**, held per account and workspace
   (`remote_deploy_token`, encrypted under the workspace key, re-keyed by `set_encryption_key`).
   Its `email` references `password(email)` with `ON DELETE/UPDATE CASCADE`, so whatever deletes or
