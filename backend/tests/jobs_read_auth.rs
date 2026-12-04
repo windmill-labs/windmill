@@ -59,6 +59,8 @@ const QUEUED_VISIBLE_MID: &str = "55555555-5555-5555-5555-555555555555";
 const APPROVAL_FLOW: &str = "9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a";
 // Same, on a step requiring a login without naming groups of approvers.
 const LOGIN_APPROVAL_FLOW: &str = "9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c";
+// Same step, on a run the viewer launched through an app running test-user-2's flow.
+const LAUNCHED_APPROVAL_FLOW: &str = "9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e";
 
 // Secrets that must never leak to an unauthorized viewer.
 const RESULT_SECRET: &str = "RESULT_SECRET";
@@ -244,6 +246,16 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
     assert!(
         status.is_success(),
         "owner, login step (got {status}): {body}"
+    );
+    // Home lists the same: not the run the viewer can't read, but the one they launched.
+    let (status, body) = get(&authed_base, "approvals/waiting", Some("SECRET_TOKEN_3")).await;
+    assert!(
+        status.is_success(),
+        "approvals/waiting (got {status}): {body}"
+    );
+    assert!(
+        !body.contains(LOGIN_APPROVAL_FLOW) && body.contains(LAUNCHED_APPROVAL_FLOW),
+        "viewer's Home approvals: {body}"
     );
 
     let approval_info = |body: &str| -> serde_json::Value {

@@ -417,5 +417,22 @@ INSERT INTO public.v2_job_queue (id, workspace_id, scheduled_for, running, tag, 
     ('9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c', 'test-workspace', '2023-01-01 00:00:00', true, 'flow', 1);
 INSERT INTO public.v2_job_status (id, flow_status) VALUES (
     '9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c',
-    '{"step": 0, "modules": [{"type": "WaitingForEvents", "id": "a", "count": 1, "job": "9d9d9d9d-9d9d-9d9d-9d9d-9d9d9d9d9d9d"}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null, "approval_conditions": {"user_auth_required": true, "user_groups_required": [], "self_approval_disabled": false}}'
+    '{"step": 0, "modules": [{"type": "WaitingForEvents", "id": "a", "count": 1, "job": "9d9d9d9d-9d9d-9d9d-9d9d-9d9d9d9d9d9d", "home": {}}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null, "approval_conditions": {"user_auth_required": true, "user_groups_required": [], "self_approval_disabled": false}}'
+);
+
+-- Same step, on a run test-user-3 launched through an app that runs test-user-2's flow: the
+-- launcher is its `created_by`, while the flow and its identity stay test-user-2's.
+INSERT INTO public.v2_job (
+    id, workspace_id, created_by, created_at, permissioned_as, permissioned_as_email,
+    kind, runnable_path, tag, visible_to_owner
+) VALUES (
+    '9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e', 'test-workspace', 'test-user-3',
+    '2023-01-01 00:00:00', 'u/test-user-2', 'test2@windmill.dev',
+    'flow', 'u/test-user-2/approval_flow', 'flow', false
+);
+INSERT INTO public.v2_job_queue (id, workspace_id, scheduled_for, running, tag, suspend) VALUES
+    ('9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e', 'test-workspace', '2023-01-01 00:00:00', true, 'flow', 1);
+INSERT INTO public.v2_job_status (id, flow_status) VALUES (
+    '9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e',
+    '{"step": 0, "modules": [{"type": "WaitingForEvents", "id": "a", "count": 1, "job": "9f9f9f9f-9f9f-9f9f-9f9f-9f9f9f9f9f9f", "home": {}}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null, "approval_conditions": {"user_auth_required": true, "user_groups_required": [], "self_approval_disabled": false}}'
 );

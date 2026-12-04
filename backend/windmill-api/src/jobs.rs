@@ -6248,7 +6248,10 @@ async fn list_waiting_approvals(
     let listed: Vec<WaitingApproval> = candidates
         .into_iter()
         .filter_map(|(r, names_groups)| {
-            (names_groups || readable.contains(&r.root_job_id)).then(|| WaitingApproval {
+            // `created_by == username` is `require_job_read_access`'s grant to whoever launched
+            // the run (an app's viewer on its publisher's flow), which RLS alone doesn't give.
+            let reads = r.created_by == authed.username || readable.contains(&r.root_job_id);
+            (names_groups || reads).then(|| WaitingApproval {
                 job_id: r.id,
                 flow_path: r.flow_path,
                 flow_summary: r.flow_summary,
