@@ -1,22 +1,24 @@
 <script lang="ts">
-	import { workspaceStore } from '$lib/stores'
-	import { copilotInfo } from '$lib/aiStore'
-	import { ScriptService, type Script } from '$lib/gen'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
+	import { ScriptService, type ListableScript } from '$lib/gen'
 
 	import { Wand2, Loader2 } from 'lucide-svelte'
 	import SearchItems from '../SearchItems.svelte'
 	import { emptyString } from '$lib/utils'
 	import { createEventDispatcher, onMount, untrack } from 'svelte'
 	import TextInput from '../text_input/TextInput.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
-	let scripts: Script[] | undefined = $state(undefined)
+	const operatingWorkspace = useOperatingWorkspace()
+
+	let scripts: ListableScript[] | undefined = $state(undefined)
 	interface Props {
 		funcDesc: string
 		trigger?: boolean
 		loading?: boolean
 		preFilter: string
 		disableAi?: boolean
-		filteredItems?: (Script & { marked?: string })[] | (Item & { marked?: string })[]
+		filteredItems?: (ListableScript & { marked?: string })[] | (Item & { marked?: string })[]
 	}
 
 	let {
@@ -27,14 +29,17 @@
 		disableAi = false,
 		filteredItems = $bindable([])
 	}: Props = $props()
+
+	const aiChat = getAiChatManager()
+	const aiInfo = $derived(aiChat.aiInfo)
 	let prefilteredItems = $derived(scripts ?? [])
-	let aiHidden = $derived(disableAi || $copilotInfo.workspaceDisabled)
+	let aiHidden = $derived(disableAi || !aiInfo || aiInfo.workspaceDisabled)
 
 	const dispatch = createEventDispatcher()
 
 	async function loadScripts(): Promise<void> {
 		const loadedScripts = await ScriptService.listScripts({
-			workspace: $workspaceStore!,
+			workspace: $operatingWorkspace!,
 			perPage: 300,
 			kinds: trigger ? 'trigger' : 'script'
 		})

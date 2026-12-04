@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #[cfg(feature = "bigquery")]
 mod bigquery_executor;
 #[cfg(all(feature = "enterprise", feature = "mssql"))]
@@ -41,12 +42,13 @@ mod dbt_state;
 #[cfg(feature = "private")]
 mod dedicated_worker_ee;
 mod dedicated_worker_oss;
+pub use dedicated_worker_oss::delete_dedicated_worker_tokens;
 mod deno_executor;
 mod docker_v2;
 #[cfg(feature = "duckdb")]
 mod duckdb_executor;
-#[cfg(all(feature = "duckdb", feature = "private"))]
-mod duckdb_isolation_ee;
+#[cfg(feature = "duckdb")]
+mod duckdb_runner;
 mod global_cache;
 mod go_executor;
 mod graphql_executor;
@@ -62,6 +64,7 @@ pub mod memory_ee;
 pub mod memory_oss;
 #[cfg(feature = "mysql")]
 mod mysql_executor;
+mod nsjail_compat;
 #[cfg(feature = "nu")]
 mod nu_executor;
 #[cfg(feature = "oracledb")]
@@ -81,6 +84,7 @@ mod prepare_deps;
 mod python_executor;
 #[cfg(feature = "python")]
 mod python_versions;
+mod resource_metrics;
 pub mod result_processor;
 #[cfg(feature = "rust")]
 mod rust_executor;
@@ -97,6 +101,7 @@ mod volume_ee;
 mod volume_oss;
 pub mod wac_executor;
 mod worker;
+mod failed_only_restart;
 mod worker_flow;
 mod worker_lockfiles;
 mod worker_utils;

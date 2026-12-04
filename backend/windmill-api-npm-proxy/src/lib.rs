@@ -26,7 +26,7 @@ use windmill_common::{
     global_settings::{
         load_value_from_global_settings, NPMRC_SETTING, NPM_CONFIG_REGISTRY_SETTING,
     },
-    utils::{parse_npmrc_registry, StripPath},
+    utils::{parse_npmrc_registry, RegistryAuth, StripPath},
 };
 
 use windmill_api_auth::ApiAuthed;
@@ -149,7 +149,7 @@ pub fn workspaced_service() -> Router {
 
 fn build_registry_request(
     url: &str,
-    auth_token: &Option<String>,
+    auth: &Option<RegistryAuth>,
     registry_base_url: &str,
 ) -> Result<reqwest::RequestBuilder> {
     let parsed_url =
@@ -166,16 +166,27 @@ fn build_registry_request(
     }
 
     let mut req = HTTP_CLIENT.get(url);
-    if let Some(token) = auth_token {
-        req = req.bearer_auth(token);
+    // A packument may point a tarball at another port or plain http on the same host;
+    // credentials, often a real password, only go to the registry's own origin.
+    if parsed_url.origin() != parsed_base.origin() {
+        return Ok(req);
+    }
+    match auth {
+        Some(RegistryAuth::Bearer(token)) => req = req.bearer_auth(token),
+        Some(RegistryAuth::Basic(credentials)) => {
+            req = req.header(header::AUTHORIZATION, format!("Basic {credentials}"))
+        }
+        None => {}
     }
     Ok(req)
 }
 
-/// npm's abbreviated packument: same `dist-tags` and `versions` keys, same
-/// `versions[v].dist`, without the per-version prose that makes a full document run to
-/// tens of megabytes. Registries that do not implement it answer with the full document.
-const ABBREVIATED_PACKUMENT: &str = "application/vnd.npm.install-v1+json";
+/// npm's own Accept header: prefers the abbreviated packument (same `dist-tags`, `versions`
+/// and `versions[v].dist`, without the prose that makes a full one run to tens of MB) but
+/// accepts the full document. Artifactory answers the abbreviated type alone with 406 for
+/// scoped packages, so it must never be sent without the `application/json` fallback.
+const PACKUMENT_ACCEPT: &str =
+    "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
 
 /// An install resolves and then downloads every package, so without a cache each
 /// dependency of the app being edited costs several packument round trips.
@@ -308,12 +319,12 @@ lazy_static::lazy_static! {
 async fn fetch_package_json(
     db: &sqlx::Pool<sqlx::Postgres>,
     package: &str,
-) -> Result<(Arc<JsonValue>, String, Option<String>)> {
-    let (registry_url, auth_token) = get_npm_registry(db)
+) -> Result<(Arc<JsonValue>, String, Option<RegistryAuth>)> {
+    let (registry_url, auth) = get_npm_registry(db)
         .await?
         .ok_or_else(|| Error::BadRequest("No private npm registry configured".to_string()))?;
-    let document = fetch_package_json_from(&registry_url, &auth_token, package).await?;
-    Ok((document, registry_url, auth_token))
+    let document = fetch_package_json_from(&registry_url, &auth, package).await?;
+    Ok((document, registry_url, auth))
 }
 
 /// The same fetch against a registry the caller has already resolved.
@@ -325,7 +336,7 @@ async fn fetch_package_json(
 /// immutable, so that survives switching back.
 async fn fetch_package_json_from(
     registry_url: &str,
-    auth_token: &Option<String>,
+    auth: &Option<RegistryAuth>,
     package: &str,
 ) -> Result<Arc<JsonValue>> {
     let registry_url = registry_url.to_string();
@@ -340,18 +351,13 @@ async fn fetch_package_json_from(
 
     tracing::info!("Fetching package metadata from: {}", package_url);
 
-    let response = build_registry_request(&package_url, auth_token, &registry_url)?
-        .header(header::ACCEPT, ABBREVIATED_PACKUMENT)
+    let response = build_registry_request(&package_url, auth, &registry_url)?
+        .header(header::ACCEPT, PACKUMENT_ACCEPT)
         .send()
         .await
         .map_err(|e| Error::InternalErr(format!("Failed to fetch package metadata: {}", e)))?;
 
-    if !response.status().is_success() {
-        return Err(Error::NotFound(format!(
-            "Package {} not found in private registry",
-            package
-        )));
-    }
+    check_upstream_status(response.status(), package)?;
 
     let body = response
         .bytes()
@@ -374,13 +380,31 @@ async fn fetch_package_json_from(
     Ok(package_json)
 }
 
+/// Only a 404 means the package is missing: any other failure (a 406 on content
+/// negotiation, an auth error, a 5xx) is the registry's, and is reported as such.
+fn check_upstream_status(status: reqwest::StatusCode, what: &str) -> Result<()> {
+    if status.is_success() {
+        Ok(())
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        Err(Error::NotFound(format!(
+            "{what} not found in private registry"
+        )))
+    } else {
+        Err(Error::BadGateway(format!(
+            "registry answered {} for {}",
+            status.as_u16(),
+            what
+        )))
+    }
+}
+
 /// Open the tarball of a resolved package version on the private registry
 async fn tarball_response(
     package_json: &JsonValue,
     package: &str,
     version: &str,
     registry_url: &str,
-    auth_token: &Option<String>,
+    auth: &Option<RegistryAuth>,
 ) -> Result<reqwest::Response> {
     let tarball_url = package_json
         .get("versions")
@@ -390,17 +414,12 @@ async fn tarball_response(
         .and_then(|t| t.as_str())
         .ok_or_else(|| Error::NotFound(format!("Tarball not found for {}@{}", package, version)))?;
 
-    let response = build_registry_request(tarball_url, auth_token, registry_url)?
+    let response = build_registry_request(tarball_url, auth, registry_url)?
         .send()
         .await
         .map_err(|e| Error::InternalErr(format!("Failed to download tarball: {}", e)))?;
 
-    if !response.status().is_success() {
-        return Err(Error::NotFound(format!(
-            "Failed to download tarball for {}@{}",
-            package, version
-        )));
-    }
+    check_upstream_status(response.status(), &format!("{package}@{version}"))?;
 
     Ok(response)
 }
@@ -411,9 +430,9 @@ async fn fetch_tarball(
     package: &str,
     version: &str,
     registry_url: &str,
-    auth_token: &Option<String>,
+    auth: &Option<RegistryAuth>,
 ) -> Result<axum::body::Bytes> {
-    tarball_response(package_json, package, version, registry_url, auth_token)
+    tarball_response(package_json, package, version, registry_url, auth)
         .await?
         .bytes()
         .await
@@ -642,10 +661,10 @@ async fn get_package_file(
         Some(content) => content,
         // Not a file a type request asks for, so it was never kept: walk the archive for it
         None => {
-            let (package_json, registry_url, auth_token) =
+            let (package_json, registry_url, auth) =
                 fetch_package_json(&db, &package).await?;
             let archive =
-                fetch_tarball(&package_json, &package, &version, &registry_url, &auth_token)
+                fetch_tarball(&package_json, &package, &version, &registry_url, &auth)
                     .await?;
             let path = target.clone();
             blocking(move || read_one_entry(&archive, &path))
@@ -668,13 +687,13 @@ async fn get_package_tarball(
     Extension(db): Extension<sqlx::Pool<sqlx::Postgres>>,
 ) -> Result<Response> {
     let (package, version) = parse_package_and_version(package_version_path.to_path())?;
-    let (package_json, registry_url, auth_token) = fetch_package_json(&db, &package).await?;
+    let (package_json, registry_url, auth) = fetch_package_json(&db, &package).await?;
     let response = tarball_response(
         &package_json,
         &package,
         &version,
         &registry_url,
-        &auth_token,
+        &auth,
     )
     .await?;
 
@@ -693,11 +712,11 @@ async fn get_package_tarball(
         .into_response())
 }
 
-/// Get the npm registry URL and optional auth token from global settings.
+/// Get the npm registry URL and optional credentials from global settings.
 /// Checks the `npmrc` setting first, then falls back to `npm_config_registry`.
 async fn get_npm_registry(
     db: &sqlx::Pool<sqlx::Postgres>,
-) -> Result<Option<(String, Option<String>)>> {
+) -> Result<Option<(String, Option<RegistryAuth>)>> {
     let npmrc = load_value_from_global_settings(db, NPMRC_SETTING)
         .await?
         .and_then(|v| v.as_str().map(|s| s.to_string()));
@@ -716,7 +735,7 @@ async fn get_npm_registry(
         let (url, token) = if s.contains(":_authToken=") {
             let parts: Vec<&str> = s.split(":_authToken=").collect();
             let url = parts[0].to_string();
-            let token = parts.get(1).map(|t| t.to_string());
+            let token = parts.get(1).map(|t| RegistryAuth::Bearer(t.to_string()));
             (url, token)
         } else {
             (s.clone(), None)
@@ -941,7 +960,7 @@ async fn cached_package(
 ) -> Result<PackageFiles> {
     // Resolving the registry is a settings read; the packument behind it is a round trip,
     // and a version already on disk needs neither, so it is fetched only on a miss.
-    let (registry_url, auth_token) = get_npm_registry(db)
+    let (registry_url, auth) = get_npm_registry(db)
         .await?
         .ok_or_else(|| Error::BadRequest("No private npm registry configured".to_string()))?;
 
@@ -963,9 +982,9 @@ async fn cached_package(
     }
 
     // The same snapshot the cache key came from, not a second read of the setting.
-    let package_json = fetch_package_json_from(&registry_url, &auth_token, package).await?;
+    let package_json = fetch_package_json_from(&registry_url, &auth, package).await?;
     let archive =
-        fetch_tarball(&package_json, package, version, &registry_url, &auth_token).await?;
+        fetch_tarball(&package_json, package, version, &registry_url, &auth).await?;
 
     let target = dir.clone();
     let extracted = blocking(move || {
@@ -1257,5 +1276,100 @@ mod tests {
         );
 
         assert!(cache.get(&key).is_some());
+    }
+
+    /// A registry that, like Artifactory for scoped packages, answers 406 to a metadata
+    /// request whose Accept header lacks `application/json`.
+    async fn strict_registry() -> String {
+        use axum::http::{header, Request, StatusCode};
+        use axum::response::IntoResponse;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let tarball_base = base.clone();
+        let app = axum::Router::new().fallback(move |req: Request<axum::body::Body>| {
+            let base = tarball_base.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                if path.starts_with("/fail/") {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                if path.starts_with("/tarballs/") {
+                    return b"tarball".to_vec().into_response();
+                }
+                let accept = req
+                    .headers()
+                    .get(header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !accept.contains("application/json") {
+                    return StatusCode::NOT_ACCEPTABLE.into_response();
+                }
+                match path.as_str() {
+                    "/@scope%2Fpkg" | "/plain" => axum::Json(serde_json::json!({
+                        "dist-tags": { "latest": "1.0.0" },
+                        "versions": { "1.0.0": { "dist": {
+                            "tarball": format!("{base}/tarballs{path}-1.0.0.tgz")
+                        } } }
+                    }))
+                    .into_response(),
+                    "/broken" => serde_json::json!({
+                        "versions": { "1.0.0": { "dist": {
+                            "tarball": format!("{base}/fail/broken-1.0.0.tgz")
+                        } } }
+                    })
+                    .to_string()
+                    .into_response(),
+                    "/fail500" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn packages_resolve_through_a_registry_strict_on_accept() {
+        use super::{fetch_package_json_from, tarball_response};
+        use windmill_common::error::Error;
+
+        let registry = strict_registry().await;
+        for package in ["@scope/pkg", "plain"] {
+            let doc = fetch_package_json_from(&registry, &None, package)
+                .await
+                .unwrap_or_else(|e| panic!("{package}: {e}"));
+            assert_eq!(
+                resolve_version_spec(&doc, "latest").as_deref(),
+                Some("1.0.0")
+            );
+            let tarball = tarball_response(&doc, package, "1.0.0", &registry, &None)
+                .await
+                .unwrap();
+            assert_eq!(&tarball.bytes().await.unwrap()[..], b"tarball");
+        }
+
+        let err = fetch_package_json_from(&registry, &None, "fail500")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::BadGateway(m) if m.contains("500")),
+            "{err}"
+        );
+        let err = fetch_package_json_from(&registry, &None, "missing")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
+
+        let doc = fetch_package_json_from(&registry, &None, "broken")
+            .await
+            .unwrap();
+        let err = tarball_response(&doc, "broken", "1.0.0", &registry, &None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::BadGateway(m) if m.contains("500")),
+            "{err}"
+        );
     }
 }

@@ -5,10 +5,11 @@
 	// renderings without dragging in the whole picker UI.
 	//
 	// The component owns its own metadata + preview loads — callers only
-	// need to hand it a `fileKey`. CSV separator/header are local state so
-	// the user can re-preview the same file with different parsing flags.
+	// need to hand it a `fileKey`. CSV separator/header are local state (unless
+	// the caller passes `csvOptions`) so the user can re-preview the same file
+	// with different parsing flags.
+	import { untrack } from 'svelte'
 	import { FileX2, Loader2 } from 'lucide-svelte'
-	import { workspaceStore } from '$lib/stores'
 	import {
 		HelpersService,
 		type CancelablePromise,
@@ -20,6 +21,14 @@
 	import { displayDate, displaySize, emptyString } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import FileTextPreview, {
+		isMarkdownFile
+	} from '$lib/components/common/fileDownload/FileTextPreview.svelte'
+
+	const PREVIEW_BYTES = 128 * 1024
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		fileKey: string | undefined
@@ -44,6 +53,13 @@
 		// metadata out themselves (the picker already has its own).
 		showMetadata?: boolean
 		class?: string
+		/** CSV parsing options owned by the caller, which then renders its own controls:
+		 * the preview hides its own and reloads when these change. */
+		csvOptions?: { separator: string | undefined; hasHeader: boolean }
+		/** Markdown shown as its source, owned by the caller, which then renders its own switch. */
+		markdownSource?: boolean
+		/** Merged onto the preview body, below the metadata strip. */
+		bodyClass?: string
 		// Bump this to force a re-fetch (metadata + preview). Used by the
 		// asset detail pane after an upstream producer run completes —
 		// without it, the "Asset not yet materialized" empty state stays
@@ -60,6 +76,9 @@
 		loadFileMetadataRequest = HelpersService.loadFileMetadata,
 		showMetadata = false,
 		class: className = '',
+		bodyClass = '',
+		csvOptions = undefined,
+		markdownSource = undefined,
 		refreshKey
 	}: Props = $props()
 
@@ -115,7 +134,7 @@
 	// existence after an upstream run completes — moving from the
 	// "not yet materialized" empty state to the actual preview without
 	// requiring the user to re-click the asset.
-	let ws = $derived(workspace ?? $workspaceStore)
+	let ws = $derived(workspace ?? $operatingWorkspace)
 
 	$effect(() => {
 		const key = fileKey
@@ -177,19 +196,15 @@
 				fileKey: key,
 				fileSizeInBytes: size,
 				fileMimeType: mimeType,
-				csvSeparator: csvSeparatorChar,
-				csvHasHeader: csvHasHeader,
+				csvSeparator: csvOptions ? csvOptions.separator : csvSeparatorChar,
+				csvHasHeader: csvOptions?.hasHeader ?? csvHasHeader,
 				readBytesFrom: 0,
-				readBytesLength: 128 * 1024,
+				readBytesLength: PREVIEW_BYTES,
 				storage,
 				s3ResourcePath
 			})
-			let content = raw.content
-			if (content !== null && content !== undefined && content.length >= 128 * 1024) {
-				content = content.substring(0, 128 * 1024 - 35) + '\n\n ... FILE CONTENT TRUNCATED ...\n\n'
-			}
 			if (raw !== undefined) {
-				filePreview = { fileKey: key, contentPreview: content, contentType: raw.content_type }
+				filePreview = { fileKey: key, contentPreview: raw.content, contentType: raw.content_type }
 				if (fileMetadata) {
 					fileMetadata.mimeType =
 						((key.endsWith('.png') ||
@@ -214,11 +229,35 @@
 			(s3ResourcePath ? `&s3_resource_path=${encodeURIComponent(s3ResourcePath)}` : '')
 	)
 
+	/** The file's text is on screen, drawn on this body's background (see FileTextPreview). */
+	let showsText = $derived(
+		!!fileKey &&
+			!notFound &&
+			!loadError &&
+			!filePreviewLoading &&
+			!isImageOrPdf(fileMetadata?.fileKey) &&
+			filePreview?.contentType !== 'Unknown' &&
+			!emptyString(filePreview?.contentPreview)
+	)
+	function isImageOrPdf(key: string | undefined) {
+		return /\.(png|jpe?g|webp|pdf)$/.test(key ?? '')
+	}
+
 	function onCsvControlsChanged() {
 		if (fileMetadata?.fileKey) {
 			void reloadPreview(fileMetadata.fileKey, fileMetadata.size, fileMetadata.mimeType)
 		}
 	}
+
+	// Skips the first run: the file load already fetches the preview with these options.
+	let lastCsvOptionsKey: string | undefined
+	$effect(() => {
+		const key = csvOptions ? `${csvOptions.separator}|${csvOptions.hasHeader}` : undefined
+		if (lastCsvOptionsKey !== undefined && key !== lastCsvOptionsKey) {
+			untrack(onCsvControlsChanged)
+		}
+		lastCsvOptionsKey = key
+	})
 </script>
 
 <div class={twMerge('flex flex-col h-full w-full overflow-auto text-xs', className)}>
@@ -229,7 +268,13 @@
 			{#if fileMetadata.lastModified}<span>{fileMetadata.lastModified}</span>{/if}
 		</div>
 	{/if}
-	<div class="flex-1 min-h-0 overflow-auto p-4 bg-surface-secondary">
+	<div
+		class={twMerge(
+			'flex flex-col flex-1 min-h-0 overflow-auto p-4 bg-surface-secondary',
+			bodyClass,
+			showsText ? 'bg-surface-input' : ''
+		)}
+	>
 		{#if !fileKey}
 			<div class="text-tertiary text-xs">No file selected.</div>
 		{:else if fileInfoLoading && !fileMetadata && !notFound && !loadError}
@@ -289,35 +334,50 @@
 				<Loader2 size={12} class="animate-spin mr-1" /> File preview loading
 			</div>
 		{:else if fileMetadata !== undefined && filePreview !== undefined}
-			<div class="flex items-center text-primary mb-4">
-				{#if filePreview.contentType === 'Unknown'}
+			{#if filePreview.contentType === 'Unknown'}
+				<div class="flex items-center text-primary mb-4">
 					Type of file not supported for preview.
-				{:else if filePreview.contentType === 'Csv'}
-					Previewing a {filePreview.contentType?.toLowerCase()} file. Separator character:
-					<div class="inline-flex w-12 ml-2 mr-2">
-						<select class="h-8" bind:value={csvSeparatorChar} onchange={onCsvControlsChanged}>
-							<option value=",">,</option>
-							<option value=";">;</option>
-							<option value="\t">\t</option>
-							<option value="|">|</option>
-						</select>
-					</div>
-					Header row:
-					<div class="inline-flex item-center w-4 ml-2 mr-2">
-						<input
-							type="checkbox"
-							class="h-5"
-							bind:checked={csvHasHeader}
-							onchange={onCsvControlsChanged}
-						/>
-					</div>
-				{:else}
-					Previewing a {filePreview.contentType?.toLowerCase()} file.
-				{/if}
-			</div>
-			<pre class="grow whitespace-no-wrap break-words"
-				>{#if !emptyString(filePreview.contentPreview)}{filePreview.contentPreview}{:else if filePreview.contentType !== undefined}Preview impossible.{/if}</pre
-			>
+				</div>
+			{:else if !csvOptions}
+				<div class="flex items-center text-primary mb-4">
+					{#if filePreview.contentType === 'Csv'}
+						Previewing a {filePreview.contentType?.toLowerCase()} file. Separator character:
+						<div class="inline-flex w-12 ml-2 mr-2">
+							<select class="h-8" bind:value={csvSeparatorChar} onchange={onCsvControlsChanged}>
+								<option value=",">,</option>
+								<option value=";">;</option>
+								<option value={'\t'}>\t</option>
+								<option value="|">|</option>
+							</select>
+						</div>
+						Header row:
+						<div class="inline-flex item-center w-4 ml-2 mr-2">
+							<input
+								type="checkbox"
+								class="h-5"
+								bind:checked={csvHasHeader}
+								onchange={onCsvControlsChanged}
+							/>
+						</div>
+					{:else}
+						Previewing a {filePreview.contentType?.toLowerCase()} file.
+					{/if}
+				</div>
+			{/if}
+			{#if filePreview.contentPreview && !emptyString(filePreview.contentPreview)}
+				<!-- Takes the height left under the line above, so only the text scrolls. -->
+				<div class="flex-1 min-h-0">
+					<FileTextPreview
+						content={filePreview.contentPreview}
+						readLimit={PREVIEW_BYTES}
+						markdown={isMarkdownFile(filePreview.fileKey)}
+						fill
+						{markdownSource}
+					/>
+				</div>
+			{:else if filePreview.contentType !== undefined}
+				<div class="text-primary">Preview impossible.</div>
+			{/if}
 		{/if}
 	</div>
 </div>

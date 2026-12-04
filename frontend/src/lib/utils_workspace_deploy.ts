@@ -22,6 +22,11 @@ import {
 	type User
 } from '$lib/gen'
 import type { UserDraftItemKind } from '$lib/gen'
+import { get } from 'svelte/store'
+import { userWorkspaces } from '$lib/stores'
+import { capabilitiesIn } from '$lib/roleCapabilities'
+import { roleCanAuthor } from '$lib/editRights'
+import type { ProtectionRuleset, RoleCapabilities } from '$lib/gen'
 import {
 	fetchProtectionRulesForWorkspace,
 	canUserBypassRuleKindInRulesets
@@ -46,7 +51,7 @@ import {
 	type DeployKind,
 	type DeployResult,
 	type TriggerDeployKind
-} from 'windmill-utils-internal'
+} from 'windmill-utils-internal/deploy'
 
 export type { DeployResult, DeployKind, TriggerDeployKind }
 
@@ -181,17 +186,13 @@ export type AppIdentity = { email: string; permissionedAs: string }
 export type DeployConflict = { hit: boolean }
 
 /**
- * `deployItem` overrides only the email half of the identity, while the body it builds
- * spreads the *source* item — which carries the source workspace's permissioned_as, valid
- * nowhere else since usernames are per-workspace. The key is therefore always overwritten:
- * with the picked user's principal for a custom choice, and cleared otherwise so the
- * backend derives the target's own from the email it is given. The shared `deployItem`
- * clears it too, but this app consumes the published package, so the clear has to exist
- * on both sides until that version ships.
+ * `deployItem` takes the identity only as an email and clears the source workspace's
+ * principal, leaving the backend to derive the target's own from that email. When the user
+ * picked a specific user, their principal is known here, so it is stamped on the body: on a
+ * flow or script directly, and inside the `policy` for an app, which holds both halves.
  */
 function makeProvider(
 	onBehalfOfPrincipal?: string,
-	appIdentity?: AppIdentity,
 	/**
 	 * Refuse the writes the shared `deployItem` reaches for only when the item already exists in
 	 * the target, turning its silent switch to an update into a failure the caller can act on.
@@ -199,12 +200,17 @@ function makeProvider(
 	 * outright, and a script is given the target's head as `parent_hash`, which is what makes an
 	 * otherwise identical `createScript` an update.
 	 */
-	conflict?: DeployConflict
+	conflict?: DeployConflict,
+	/** See `DeployItemParams.skipCiTests`. */
+	skipCiTests?: boolean
 ): DeployProvider {
-	const withPermissionedAs = <T extends Record<string, any>>(requestBody: T): T => ({
-		...requestBody,
-		on_behalf_of: onBehalfOfPrincipal
-	})
+	const ci = skipCiTests ? { skipCiTests: true } : {}
+	const withPermissionedAs = <T extends Record<string, any>>(requestBody: T): T =>
+		onBehalfOfPrincipal ? { ...requestBody, on_behalf_of: onBehalfOfPrincipal } : requestBody
+	const withPolicyIdentity = <T extends Record<string, any>>(app: T): T =>
+		onBehalfOfPrincipal && app.policy
+			? { ...app, policy: { ...app.policy, on_behalf_of: onBehalfOfPrincipal } }
+			: app
 	const refuseUpdate = (): never => {
 		if (conflict) conflict.hit = true
 		throw new Error('item already exists in the target workspace')
@@ -219,38 +225,45 @@ function makeProvider(
 		existsFolder: (p) => FolderService.existsFolder(p),
 		getFlowByPath: (p) => FlowService.getFlowByPath(p),
 		createFlow: (p) =>
-			FlowService.createFlow({ ...p, requestBody: withPermissionedAs(p.requestBody) }),
+			FlowService.createFlow({ ...p, ...ci, requestBody: withPermissionedAs(p.requestBody) }),
 		updateFlow: (p) =>
 			conflict
 				? refuseUpdate()
-				: FlowService.updateFlow({ ...p, requestBody: withPermissionedAs(p.requestBody) }),
+				: FlowService.updateFlow({
+						...p,
+						...ci,
+						requestBody: withPermissionedAs(p.requestBody)
+					}),
 		archiveFlowByPath: (p) => FlowService.archiveFlowByPath(p),
 		getScriptByPath: (p) => ScriptService.getScriptByPath(p),
 		createScript: (p) =>
 			conflict && p.requestBody.parent_hash
 				? refuseUpdate()
-				: ScriptService.createScript({ ...p, requestBody: withPermissionedAs(p.requestBody) }),
+				: ScriptService.createScript({
+						...p,
+						...ci,
+						requestBody: withPermissionedAs(p.requestBody)
+					}),
 		archiveScriptByPath: (p) => ScriptService.archiveScriptByPath(p),
-		// An app's identity lives in its policy, and the shared deploy forwards the source policy
-		// untouched — it only turns `onBehalfOf` into `preserve_on_behalf_of: true`. Rewriting the
-		// policy on the way out is therefore the only way a chosen identity reaches the target; the
-		// backend honours it (`should_preserve` requires `policy.on_behalf_of.is_some()`).
-		getAppByPath: async (p) => {
-			const app = await AppService.getAppByPath(p)
-			if (!appIdentity) return app
-			return {
-				...app,
-				policy: {
-					...app.policy,
-					on_behalf_of: appIdentity.permissionedAs,
-					on_behalf_of_email: appIdentity.email
-				}
-			}
-		},
-		createApp: (p) => AppService.createApp(p),
-		updateApp: (p) => (conflict ? refuseUpdate() : AppService.updateApp(p)),
-		createAppRaw: (p) => AppService.createAppRaw(p),
-		updateAppRaw: (p) => (conflict ? refuseUpdate() : AppService.updateAppRaw(p)),
+		getAppByPath: (p) => AppService.getAppByPath(p),
+		createApp: (p) =>
+			AppService.createApp({ ...p, requestBody: withPolicyIdentity(p.requestBody) }),
+		updateApp: (p) =>
+			conflict
+				? refuseUpdate()
+				: AppService.updateApp({ ...p, requestBody: withPolicyIdentity(p.requestBody) }),
+		createAppRaw: (p) =>
+			AppService.createAppRaw({
+				...p,
+				formData: { ...p.formData, app: withPolicyIdentity(p.formData.app) }
+			}),
+		updateAppRaw: (p) =>
+			conflict
+				? refuseUpdate()
+				: AppService.updateAppRaw({
+						...p,
+						formData: { ...p.formData, app: withPolicyIdentity(p.formData.app) }
+					}),
 		getPublicSecretOfLatestVersionOfApp: (p) => AppService.getPublicSecretOfLatestVersionOfApp(p),
 		getRawAppData: (p) => AppService.getRawAppData(p),
 		deleteApp: (p) => AppService.deleteApp(p),
@@ -259,8 +272,8 @@ function makeProvider(
 		updateVariable: (p) => VariableService.updateVariable(p),
 		deleteVariable: (p) => VariableService.deleteVariable(p),
 		getResource: (p) => ResourceService.getResource(p),
-		createResource: (p) => ResourceService.createResource(p),
-		updateResource: (p) => ResourceService.updateResource(p),
+		createResource: (p) => ResourceService.createResource({ ...p, ...ci }),
+		updateResource: (p) => ResourceService.updateResource({ ...p, ...ci }),
 		deleteResource: (p) => ResourceService.deleteResource(p),
 		getResourceType: (p) => ResourceService.getResourceType(p),
 		createResourceType: (p) => ResourceService.createResourceType(p),
@@ -274,7 +287,7 @@ function makeProvider(
 		existsTriggerByKind: (kind, p) => triggerServiceFor(kind).exists(p),
 		getTriggerForDeploy: async (kind, p) => {
 			// Reuses the existing per-kind transform map (e.g. GCP wipes
-			// subscription_id and computes base_endpoint from window.location).
+			// subscription_id and computes base_endpoint for this instance).
 			// Operational-state strip is applied by the shared `deployItem`
 			// after this returns.
 			const { data } = await getTriggersDeployData(
@@ -344,6 +357,17 @@ export interface DeployItemParams {
 	 * between the two probes. The result then carries `conflict`.
 	 */
 	createOnly?: boolean
+	/**
+	 * Root URL of the instance `workspaceTo` lives on, when the deploy crosses instances. Only what
+	 * a payload must state about where it landed needs it — a GCP or Azure push trigger's endpoint.
+	 */
+	targetBaseUrl?: string
+	/**
+	 * Hold back the CI tests this deploy would queue. A caller deploying several items in a row
+	 * sets it and queues them once with `triggerCiTestsForBatch` after the last one; nothing else
+	 * queues them.
+	 */
+	skipCiTests?: boolean
 }
 
 /**
@@ -362,7 +386,9 @@ export async function deployItem(
 		additionalInformation,
 		onBehalfOf,
 		onBehalfOfPrincipal,
-		createOnly
+		createOnly,
+		targetBaseUrl,
+		skipCiTests
 	} = params
 
 	if (kind === 'trigger') {
@@ -381,7 +407,8 @@ export async function deployItem(
 				additionalInformation.triggers.kind,
 				path,
 				workspaceFrom,
-				onBehalfOf
+				onBehalfOf,
+				targetBaseUrl
 			)
 			if (alreadyExists) {
 				// Strip operational state so the update doesn't flip the target's
@@ -401,13 +428,9 @@ export async function deployItem(
 		}
 	}
 
-	const appIdentity =
-		(kind === 'app' || kind === 'raw_app') && onBehalfOf && onBehalfOfPrincipal
-			? { email: onBehalfOf, permissionedAs: onBehalfOfPrincipal }
-			: undefined
 	const conflict: DeployConflict | undefined = createOnly ? { hit: false } : undefined
 	const result = await sharedDeployItem(
-		makeProvider(onBehalfOfPrincipal, appIdentity, conflict),
+		makeProvider(onBehalfOfPrincipal, conflict, skipCiTests),
 		kind as DeployKind,
 		path,
 		workspaceFrom,
@@ -415,6 +438,31 @@ export async function deployItem(
 		onBehalfOf
 	)
 	return conflict?.hit ? { ...result, conflict: true } : result
+}
+
+const CI_TEST_BATCH_POLL_MS = 2000
+const CI_TEST_BATCH_MAX_WAIT_MS = 10 * 60 * 1000
+
+/**
+ * Queue the CI tests of items deployed with `skipCiTests`, once the server reports none of
+ * them is still being locked; after `CI_TEST_BATCH_MAX_WAIT_MS` they are queued regardless,
+ * so a stuck lock job cannot leave the batch untested.
+ */
+export async function triggerCiTestsForBatch(
+	workspace: string,
+	items: { kind: 'script' | 'flow' | 'resource'; path: string }[]
+): Promise<string[]> {
+	if (items.length === 0) return []
+	const deadline = Date.now() + CI_TEST_BATCH_MAX_WAIT_MS
+	while (true) {
+		const ignorePending = Date.now() >= deadline
+		const res = await ScriptService.triggerCiTestsBatch({
+			workspace,
+			requestBody: { items, ignore_pending: ignorePending }
+		})
+		if (res.pending.length === 0 || ignorePending) return res.job_ids
+		await new Promise((r) => setTimeout(r, CI_TEST_BATCH_POLL_MS))
+	}
 }
 
 /**
@@ -548,6 +596,17 @@ export async function getOnBehalfOf(
 			return undefined
 		}
 	}
+	if (kind === 'resource') {
+		// Only an agent runs as anyone, and like a trigger it records the principal.
+		try {
+			const resource = await ResourceService.getResource({ workspace, path })
+			return resource.resource_type === 'ai_agent'
+				? (resource.value as { on_behalf_of?: string } | undefined)?.on_behalf_of
+				: undefined
+		} catch {
+			return undefined
+		}
+	}
 	return sharedGetOnBehalfOf(makeProvider(), kind as DeployKind, path, workspace)
 }
 
@@ -649,7 +708,7 @@ export type CreateFolderResult = DeployResult & {
  *    principal's existence at item-create time, so the folder would be created and then reject
  *    every deploy into it, including the retry.
  *
- * `default_permissioned_as` and `labels` are carried at all, which the shared folder deploy drops.
+ * `default_permissioned_as` is carried at all, which the shared folder deploy drops.
  */
 export async function createFolderIfAbsent(
 	name: string,
@@ -678,6 +737,7 @@ export async function createFolderIfAbsent(
 			workspace: workspaceTo,
 			requestBody: {
 				name,
+				display_name: folder.display_name,
 				owners: owners.map(translate).filter((p): p is string => !!p),
 				extra_perms: Object.fromEntries(
 					acl.flatMap(([p, write]) => {
@@ -736,7 +796,8 @@ const KIND_GATED_BY_DEPLOY_RULES: Record<Kind, boolean> = {
 	email_trigger: false,
 	datatable_migration: false,
 	trigger: false,
-	data_pipeline: false
+	// Deploying a pipeline deploys its scripts.
+	data_pipeline: true
 }
 
 // Every gated kind is spelled identically in `Kind` and `UserDraftItemKind`, so one lookup serves
@@ -753,6 +814,27 @@ export function kindGatedByDeployRules(kind: Kind | UserDraftItemKind): boolean 
 	return GATED_KIND_NAMES.has(kind)
 }
 
+// The kinds whose item handlers refuse a role per kind (`check_role_can_code`,
+// `check_operator_can_build`, `require_full_apps`). `checkDeployPermission` only asks for `code`,
+// so a role that codes but cannot author flows or apps is caught here.
+const ROLE_GATED_KINDS = new Set<string>(['script', 'flow', 'app', 'raw_app', 'data_pipeline'])
+
+function roleRefusal(
+	kind: Kind | UserDraftItemKind,
+	caps: RoleCapabilities
+): DeployPermission | undefined {
+	if (
+		!ROLE_GATED_KINDS.has(kind) ||
+		roleCanAuthor(kind === 'data_pipeline' ? 'script' : kind, caps)
+	)
+		return undefined
+	return {
+		ok: false,
+		reason: `Your role in this workspace can't deploy ${kind.replace('_', ' ')}s`,
+		refusedBy: 'operator'
+	}
+}
+
 /**
  * Narrow a workspace-level refusal to one item kind. Only the direct-deployment term is scoped:
  * the deployers-only term over-reaches the same way, but it does so on `main` too, and loosening
@@ -760,8 +842,11 @@ export function kindGatedByDeployRules(kind: Kind | UserDraftItemKind): boolean 
  */
 export function deployPermissionForKind(
 	perm: DeployPermission,
-	kind: Kind | UserDraftItemKind
+	kind: Kind | UserDraftItemKind,
+	caps?: RoleCapabilities
 ): DeployPermission {
+	const refusal = caps && roleRefusal(kind, caps)
+	if (refusal) return refusal
 	if (perm.ok) return perm
 	if (perm.refusedBy === 'DisableDirectDeployment' && !kindGatedByDeployRules(kind)) {
 		return { ok: true }
@@ -772,8 +857,11 @@ export function deployPermissionForKind(
 /** The refusal a bulk action carries: it applies as soon as one selected kind is still refused. */
 export function deployPermissionForKinds(
 	perm: DeployPermission,
-	kinds: (Kind | UserDraftItemKind)[]
+	kinds: (Kind | UserDraftItemKind)[],
+	caps?: RoleCapabilities
 ): DeployPermission {
+	const refusal = caps && kinds.map((k) => roleRefusal(k, caps)).find((r) => r)
+	if (refusal) return refusal
 	if (perm.ok) return perm
 	// An empty selection keeps the workspace-level refusal, which is then the only thing left
 	// to say why the action is unavailable.
@@ -782,33 +870,27 @@ export function deployPermissionForKinds(
 }
 
 /**
- * Whether the current user may deploy into `workspace`. Mirrors `check_deploy_rules` in
+ * The workspace's deploy-protection rules alone. Mirrors `check_deploy_rules` in
  * windmill-common so the UI can disable the action with a reason instead of letting the
  * click 403: `DisableDirectDeployment` is evaluated before `RestrictDeployToDeployers`, so
  * the same message wins here as on the server when both block; admins and superadmins bypass
  * both rules, while `wm_deployers` members bypass only the latter.
  *
- * The operator refusal is not part of that mirror. The server refuses operators in the item
- * handlers instead, and for fewer kinds, so refusing them for everything here is deliberately
- * stricter than the server rather than a faithful copy of it.
+ * Separate from `checkDeployPermission`, which adds a blanket operator refusal: the server
+ * refuses operators per kind, in the item handlers, not in these rules.
  *
  * Fails open on any error — the server still enforces on the actual deploy.
- * Shared by the session dock and the compare page so both gate identically.
  */
-export async function checkDeployPermission(
+export async function checkDeployRules(
 	workspace: string,
-	/** Pre-fetched `whoami` for `workspace`, to save a round trip when the caller already has one. */
-	whoami?: User
+	/** Pre-fetched identity for `workspace`, to save a round trip. Narrowed to the fields
+	 * read so a caller holding a `UserExt` can pass it without a cast. */
+	whoami?: Pick<User, 'is_admin' | 'is_super_admin' | 'username' | 'groups'>,
+	/** Pre-fetched protection rules for `workspace`, to save another. */
+	knownRulesets?: ProtectionRuleset[]
 ): Promise<DeployPermission> {
 	try {
 		const me = whoami ?? (await UserService.whoami({ workspace }))
-		if (me.operator) {
-			return {
-				ok: false,
-				reason: "You're an operator in this workspace — operators can't deploy",
-				refusedBy: 'operator'
-			}
-		}
 		const userInfo = {
 			is_admin: !!me.is_admin,
 			is_super_admin: !!me.is_super_admin,
@@ -818,7 +900,7 @@ export async function checkDeployPermission(
 		// A superadmin who is only a plain member of the workspace still bypasses every rule,
 		// so dropping either term here refuses a deploy the server accepts.
 		if (!userInfo.is_admin && !userInfo.is_super_admin) {
-			const rulesets = await fetchProtectionRulesForWorkspace(workspace)
+			const rulesets = knownRulesets ?? (await fetchProtectionRulesForWorkspace(workspace))
 			if (!canUserBypassRuleKindInRulesets(rulesets, 'DisableDirectDeployment', userInfo)) {
 				// The reserved dev-workspace lock carries DisableWorkspaceForking alongside this rule,
 				// so suggesting a fork unconditionally would point at a second blocked action.
@@ -851,6 +933,41 @@ export async function checkDeployPermission(
 			}
 		}
 		return { ok: true }
+	} catch {
+		return { ok: true }
+	}
+}
+
+/**
+ * Whether the current user may deploy into `workspace` at all: the protection rules above,
+ * plus a refusal of every role without `code`.
+ *
+ * That refusal is not part of the `check_deploy_rules` mirror. The server refuses such roles
+ * in the item handlers instead, and for fewer kinds, so refusing them for everything here is
+ * deliberately stricter than the server rather than a faithful copy of it. A caller mirroring
+ * one handler wants `checkDeployRules`.
+ *
+ * Shared by the session dock and the compare page so both gate identically.
+ */
+export async function checkDeployPermission(
+	workspace: string,
+	whoami?: Pick<User, 'operator' | 'is_admin' | 'is_super_admin' | 'username' | 'groups'>
+): Promise<DeployPermission> {
+	try {
+		const me = whoami ?? (await UserService.whoami({ workspace }))
+		if (
+			!capabilitiesIn(
+				me,
+				get(userWorkspaces).find((w) => w.id === workspace)
+			).code
+		) {
+			return {
+				ok: false,
+				reason: "Your role in this workspace can't deploy",
+				refusedBy: 'operator'
+			}
+		}
+		return await checkDeployRules(workspace, me)
 	} catch {
 		return { ok: true }
 	}

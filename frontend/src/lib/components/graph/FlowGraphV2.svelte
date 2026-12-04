@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 	import GraphZoomControls from './GraphZoomControls.svelte'
 	import FlowPanelPlacementPicker from '$lib/components/flows/common/FlowPanelPlacementPicker.svelte'
 	import { overlayStack } from '$lib/components/common/overlayHost.svelte'
@@ -25,7 +26,10 @@
 		SelectionMode
 	} from '@xyflow/svelte'
 	import {
+		expandedSubflowOf,
+		expandedSubflowGroup,
 		graphBuilder,
+		type ExpandedSubflow,
 		type InlineScript,
 		type InsertKind,
 		type NodeLayout,
@@ -42,20 +46,24 @@
 	import ResultNode from './renderers/nodes/ResultNode.svelte'
 	import BaseEdge from './renderers/edges/BaseEdge.svelte'
 	import EmptyEdge from './renderers/edges/EmptyEdge.svelte'
-	import { Expand, MousePointer, Hand } from 'lucide-svelte'
+	import { Expand, MousePointer, Hand, Move, Copy, Trash2, Group, X } from 'lucide-svelte'
 	import Toggle from '../Toggle.svelte'
 	import DataflowEdge from './renderers/edges/DataflowEdge.svelte'
-	import { encodeState, readFieldsRecursively, getModifierKey, isMac } from '$lib/utils'
+	import {
+		encodeState,
+		readFieldsRecursively,
+		getModifierKey,
+		isMac,
+		type Item
+	} from '$lib/utils'
 	import BranchOneStart from './renderers/nodes/BranchOneStart.svelte'
 	import NoBranchNode from './renderers/nodes/NoBranchNode.svelte'
 	import HiddenBaseEdge from './renderers/edges/HiddenBaseEdge.svelte'
 	import TriggersNode from './renderers/nodes/TriggersNode.svelte'
 	import { Alert, Drawer } from '../common'
 	import Button from '../common/button/Button.svelte'
-	import FlowYamlEditor from '../flows/header/FlowYamlEditor.svelte'
 	import BranchOneEndNode from './renderers/nodes/branchOneEndNode.svelte'
 	import type { TriggerContext } from '../triggers'
-	import { workspaceStore } from '$lib/stores'
 	import SubflowBound from './renderers/nodes/SubflowBound.svelte'
 	import DiffDrawer from '../DiffDrawer.svelte'
 	import ViewportResizer from './ViewportResizer.svelte'
@@ -79,6 +87,7 @@
 	import NoteTool from './NoteTool.svelte'
 	import SelectionBoundingBox from './SelectionBoundingBox.svelte'
 	import GroupOverlay from './GroupOverlay.svelte'
+	import SubflowOverlay from './SubflowOverlay.svelte'
 	import {
 		GroupDisplayState,
 		getGroupEditorContext,
@@ -112,6 +121,9 @@
 		locateModules,
 		areContiguousSiblings
 	} from '../flows/multiSelectUtils'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	let useDataflow: Writable<boolean | undefined> = writable<boolean | undefined>(false)
 	let showAssets: Writable<boolean | undefined> = writable<boolean | undefined>(true)
@@ -160,11 +172,13 @@
 		workspace?: string
 		editMode?: boolean
 		allowSimplifiedPoll?: boolean
-		expandedSubflows?: Record<string, { modules: FlowModule[]; groups?: FlowGroup[] }>
+		expandedSubflows?: Record<string, ExpandedSubflow>
 		isOwner?: boolean
 		isRunning?: boolean
 		individualStepTests?: boolean
 		flowJob?: Job | undefined
+		/** The run the graph shows has finished, so a step without a state never ran. */
+		runDone?: boolean
 		showJobStatus?: boolean
 		suspendStatus?: Record<string, { job: Job; nb: number }>
 		noteMode?: boolean
@@ -224,6 +238,8 @@
 		markRemovedAsShadowed?: boolean
 		controlsPosition?: 'top' | 'bottom'
 		outerDivClass?: string
+		/** Frame the whole graph when it appears, for a canvas capped below the graph's height. */
+		fitOnLoad?: boolean
 		/** Fires when the computed graph height changes. Diff views can use
 		 * this to equalize heights of side-by-side graphs. */
 		onHeight?: (height: number) => void
@@ -266,7 +282,7 @@
 		fullSize = false,
 		disableAi = false,
 		triggerNode = false,
-		workspace = $workspaceStore ?? 'NO_WORKSPACE',
+		workspace = $operatingWorkspace ?? 'NO_WORKSPACE',
 		editMode = false,
 		allowSimplifiedPoll = true,
 		expandedSubflows = $bindable({}),
@@ -280,6 +296,7 @@
 		onHideJobStatus = undefined,
 		individualStepTests = false,
 		flowJob = undefined,
+		runDone = false,
 		showJobStatus = false,
 		suspendStatus = {},
 		flowHasChanged = false,
@@ -303,6 +320,7 @@
 		movingIds = undefined,
 		controlsPosition = 'top',
 		outerDivClass = '',
+		fitOnLoad = false,
 		onHeight = undefined
 	}: Props = $props()
 
@@ -333,7 +351,7 @@
 	let paneContextMenu: PaneContextMenu | undefined = $state(undefined)
 	let flowContainer: HTMLDivElement | undefined = $state(undefined)
 
-	// Hover tracking for group overlay
+	let hoveredNodeId: string | undefined = $state(undefined)
 
 	// Selection manager - create one if not provided
 	let selectionManager = untrack(() => selectionManagerProp) || new SelectionManager()
@@ -380,6 +398,10 @@
 	})
 	$effect(() => {
 		flowRunStatus.suspendStatus = suspendStatus
+	})
+	$effect(() => {
+		flowRunStatus.showsRun = flowModuleStates !== undefined
+		flowRunStatus.runDone = runDone
 	})
 	$effect(() => {
 		// Each step's state object is replaced rather than mutated, so reading the top level
@@ -436,6 +458,7 @@
 	type NodeDep = {
 		id: string
 		parentIds?: string[]
+		subflowHead?: boolean
 		data?: { assets?: AssetWithAltAccessType[]; module?: any }
 	}
 	type NodePos = { position: { x: number; y: number } }
@@ -570,7 +593,7 @@
 				)
 				return
 			}
-			expandedSubflows[id] = { modules: flow.value.modules, groups: flow.value.groups }
+			expandedSubflows[id] = expandedSubflowOf(flow)
 			expandedSubflows = expandedSubflows
 		},
 		minimizeSubflow: (id: string) => {
@@ -734,11 +757,9 @@
 		return false
 	}
 
-	// Clear SvelteFlow's internal selection by creating new nodes array
 	function clearFlowSelection() {
-		// xyflow owns `selected` on the objects it was handed, and drops it only when it sees a
-		// node it does not recognise. Serving the cached mapping back would hand it the very
-		// object it marked selected, so the clear has to go through fresh objects.
+		// Resetting the cache and reassigning `nodes` hands xyflow objects it has not seen, the
+		// only lever on its selection available from our own array.
 		offsetNodeCache = new WeakMap<Node, Node>()
 		nodes = nodes.map((node) => {
 			if (node.selected) {
@@ -798,6 +819,7 @@
 		const graphNodeDeps = Object.values(graph.nodes).map((n) => ({
 			id: n.id,
 			parentIds: n.parentIds,
+			subflowHead: n.type === 'subflowBound' && n.data.subflowId === n.id,
 			data: { assets: (n.data as any).assets, module: (n.data as any).module }
 		}))
 		currentGraphNodeDeps = graphNodeDeps
@@ -821,8 +843,12 @@
 		let layoutedNodes = layoutNodes(graphNodeDeps, nodeExtraSpace)
 		let newNodes: (Node & NodeLayout)[] = layoutedNodes.map((n) => {
 			const merged = { ...n, ...graph.nodes[n.id] }
-			// Augment group head nodes with wrapper dimensions from compound layout
-			if (graph.nodes[n.id]?.type === 'groupHead' && lastGroupDimensions?.has(n.id)) {
+			// Augment group heads and subflow start bounds with wrapper dimensions from compound layout
+			const nodeType = graph.nodes[n.id]?.type
+			if (
+				(nodeType === 'groupHead' || nodeType === 'subflowBound') &&
+				lastGroupDimensions?.has(n.id)
+			) {
 				const dims = lastGroupDimensions.get(n.id)!
 				merged.data = { ...merged.data, wrapperWidth: dims.width, wrapperHeight: dims.height }
 			}
@@ -855,7 +881,8 @@
 			...aiToolNodesResult.toolNodes
 		]
 
-		// Collect module IDs hidden inside collapsed groups so note cleanup preserves them
+		// Module IDs hidden inside collapsed groups: a note whose members are all in here has
+		// nothing on screen to wrap, so it is skipped.
 		const collapsedModuleIds = new Set<string>()
 		for (const n of finalNodes) {
 			if (n.type === 'collapsedGroup') {
@@ -990,6 +1017,9 @@
 		// FlowRunStatus instead.
 		flowJob
 		suspendStatus
+		// Dataflow edges hang off the selected step. Selection is otherwise xyflow's own state,
+		// so it only rebuilds the graph while those edges are shown.
+		if ($useDataflow) selectedId
 
 		const collapsedGroupIds = new Set(
 			allGroups
@@ -1073,7 +1103,9 @@
 	// All groups including those from expanded subflows (for overlay rendering)
 	let allGroups = $derived.by(() => {
 		const base = groups ?? []
-		const subflowGroups = Object.values(expandedSubflows).flatMap((sf) => sf.groups ?? [])
+		const subflowGroups = Object.entries(expandedSubflows).flatMap(([id, sf]) =>
+			(sf.groups ?? []).map((g) => expandedSubflowGroup(id, g))
+		)
 		return subflowGroups.length > 0 ? [...base, ...subflowGroups] : base
 	})
 
@@ -1120,8 +1152,10 @@
 	})
 
 	// Add global keyboard event listener for selection controls
+	const hostActive = overlayHostActive()
 	onMount(() => {
 		function globalKeyDownHandler(event: KeyboardEvent) {
+			if (!hostActive()) return
 			handleKeyDown(event)
 		}
 
@@ -1270,7 +1304,7 @@
 				// collapsed it and re-expanded onto another flow: only commit onto the very
 				// expansion this response was fetched for.
 				if (expandedSubflows[id] !== expansion) continue
-				expandedSubflows[id] = { modules: flow.value.modules, groups: flow.value.groups }
+				expandedSubflows[id] = expandedSubflowOf(flow)
 			} catch (err) {
 				sendUserToast(`Could not reload expanded subflow ${path}: ${err.body ?? err}`, true)
 			}
@@ -1288,18 +1322,73 @@
 		}
 	}
 
+	let visibleSelectedIds = $derived(
+		selectionManager.selectedIds.filter((id) => nodesWithOffset.some((n) => n.id === id))
+	)
+	let isMovingSelection = $derived(movingIds != null && movingIds.length > 0)
+
+	// One list for the selection's "..." dropdown and the pane's right-click menu.
+	let selectionMenuItems: Item[] = $derived(
+		!multiSelectEnabled || visibleSelectedIds.length < 2
+			? []
+			: isMovingSelection
+				? [
+						{
+							displayName: 'Cancel move',
+							icon: X,
+							type: 'delete',
+							action: () => onMoveMultiple?.(movingIds ?? [])
+						}
+					]
+				: resolvedModuleIds.length === 0
+					? []
+					: [
+							{
+								displayName: 'Move',
+								icon: Move,
+								action: () => onMoveMultiple?.(resolvedModuleIds),
+								disabled: !canMoveSelected
+							},
+							{
+								displayName: 'Duplicate',
+								icon: Copy,
+								action: () => onDuplicateMultiple?.(resolvedModuleIds)
+							},
+							{
+								displayName: `Delete (${resolvedModuleIds.length})`,
+								icon: Trash2,
+								type: 'delete',
+								shortcut: isMac() ? '⌫' : 'Del',
+								action: () => onDeleteMultiple?.(resolvedModuleIds)
+							},
+							...(groupEditorCtx?.groupEditor
+								? [
+										{
+											displayName: 'Create group',
+											icon: Group,
+											action: () => createGroupFromSelection(visibleSelectedIds),
+											disabled: !groupEditorCtx.canCreateGroup.val
+										}
+									]
+								: [])
+						]
+	)
+
 	const modifierKey = isMac() ? 'Meta' : 'Control'
 </script>
 
 {#if insertable}
-	<FlowYamlEditor bind:drawer={yamlEditorDrawer} />
+	<!-- Dynamic: the YAML editor is monaco, which read-only graphs (run previews) never need. -->
+	{#await import('../flows/header/FlowYamlEditor.svelte') then FlowYamlEditor}
+		<FlowYamlEditor.default bind:drawer={yamlEditorDrawer} />
+	{/await}
 {/if}
 {#if canUseDiffDrawer}
 	<DiffDrawer bind:this={diffDrawer} />
 {/if}
 <div
 	style={`height: ${height}px; max-height: ${maxHeight}px;`}
-	class="overflow-clip relative {outerDivClass}"
+	class="overflow-y-auto overflow-x-clip relative {outerDivClass}"
 	bind:clientWidth={debouncedWidth}
 	bind:this={flowContainer}
 >
@@ -1334,7 +1423,7 @@
 					bind:this={viewportSynchronizer}
 				/>
 			{/if}
-			<PaneContextMenu {editMode} bind:this={paneContextMenu} />
+			<PaneContextMenu {editMode} {selectionMenuItems} bind:this={paneContextMenu} />
 			<SvelteFlow
 				onpaneclick={() => {
 					document.dispatchEvent(new Event('focus'))
@@ -1379,6 +1468,8 @@
 				multiSelectionKey={'Shift'}
 				deleteKey={null}
 				nodesDraggable={false}
+				onnodepointerenter={({ node }) => (hoveredNodeId = node.id)}
+				onnodepointerleave={() => (hoveredNodeId = undefined)}
 				--background-color={false}
 			>
 				<div class="absolute inset-0 !bg-surface-secondary h-full" id="flow-graph-v2"></div>
@@ -1389,16 +1480,13 @@
 
 				{#if multiSelectEnabled}
 					<SelectionBoundingBox
-						selectedNodes={selectionManager.selectedIds.filter((id) =>
-							nodesWithOffset.some((n) => n.id === id)
-						)}
+						selectedNodes={visibleSelectedIds}
 						allNodes={nodesWithOffset as (Node & { type: string })[]}
-						onDeleteSelected={() => onDeleteMultiple?.(resolvedModuleIds)}
-						onDuplicateSelected={() => onDuplicateMultiple?.(resolvedModuleIds)}
+						menuItems={selectionMenuItems}
 						onMoveSelected={() => onMoveMultiple?.(resolvedModuleIds)}
 						onCancelMove={() => onMoveMultiple?.(movingIds ?? [])}
 						{canMoveSelected}
-						isMoving={movingIds != null && movingIds.length > 0}
+						isMoving={isMovingSelection}
 						{resolvedModuleIds}
 					/>
 				{/if}
@@ -1409,8 +1497,14 @@
 					groupDepths={currentGroupDepths}
 				/>
 
+				<SubflowOverlay
+					allNodes={nodesWithOffset as (Node & { type: string })[]}
+					{hoveredNodeId}
+					selectedIds={selectionManager.selectedIds}
+				/>
+
 				<!-- SelectionTool for handling selection changes and filtering -->
-				<SelectionTool {selectionManager} clearGraphSelection={clearFlowSelection} />
+				<SelectionTool {selectionManager} />
 
 				{#if leftHeader}
 					<div class="absolute top-2 left-2 z-10">
@@ -1427,7 +1521,12 @@
 						showFitView={false}
 						showLock={false}
 					>
-						<GraphZoomControls fitViewNodes={nodes.filter((n) => n.type !== 'note')} />
+						<GraphZoomControls
+							fitViewNodes={nodes.filter((n) => n.type !== 'note')}
+							{fitOnLoad}
+							canvasWidth={width}
+							canvasHeight={height}
+						/>
 						{#if multiSelectEnabled}
 							<div class="flex items-center gap-2">
 								<Tooltip>

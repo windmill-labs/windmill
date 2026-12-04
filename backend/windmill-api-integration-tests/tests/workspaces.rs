@@ -319,6 +319,14 @@ async fn test_workspace_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
+    let resp = authed(client().post(format!("{base}/edit_webhook")))
+        .json(&json!({"webhook": "http://127.0.0.1/hook"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await?.contains("ALLOW_PRIVATE_WEBHOOK_URLS"));
+
     // --- edit_auto_invite (EE-gated) ---
     let resp = authed(client().post(format!("{base}/edit_auto_invite")))
         .json(&json!({"operator": false, "invite_all": false, "auto_add": false}))
@@ -1164,5 +1172,247 @@ async fn test_create_service_account_drops_orphaned_group_memberships(
         "cleanup escaped the workspace it was scoped to"
     );
 
+    Ok(())
+}
+
+#[cfg(feature = "private")]
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_edit_auto_invite_preserves_instance_groups(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    sqlx::query(
+        r#"UPDATE workspace_settings
+           SET auto_invite = '{"instance_groups": ["eng"], "instance_groups_roles": {"eng": "developer"}}'
+           WHERE workspace_id = 'test-workspace'"#,
+    )
+    .execute(&db)
+    .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace/workspaces");
+
+    // enable, then disable
+    for body in [
+        json!({"operator": false, "invite_all": true, "auto_add": false}),
+        json!({}),
+    ] {
+        let resp = authed(client().post(format!("{base}/edit_auto_invite")))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200, "{body}: {}", resp.text().await?);
+
+        let auto_invite: serde_json::Value = sqlx::query_scalar(
+            "SELECT auto_invite FROM workspace_settings WHERE workspace_id = 'test-workspace'",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(auto_invite["instance_groups"], json!(["eng"]), "{body}");
+        assert_eq!(
+            auto_invite["instance_groups_roles"],
+            json!({"eng": "developer"}),
+            "{body}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Admin and operator are one role stored as two flags: granting one must clear the other, and a
+/// request asking for both is refused, on update and on add.
+#[sqlx::test(migrations = "../migrations", fixtures("base", "permissions_test"))]
+async fn test_admin_and_operator_are_exclusive(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let api = format!("http://localhost:{port}/api/w/test-workspace");
+    let flags = async || -> anyhow::Result<(bool, bool)> {
+        Ok(sqlx::query_as(
+            "SELECT is_admin, operator FROM usr WHERE workspace_id = 'test-workspace' AND username = 'operator'",
+        )
+        .fetch_one(&db)
+        .await?)
+    };
+
+    let resp = authed(client().post(format!("{api}/users/update/operator")))
+        .json(&json!({"is_admin": true}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    assert_eq!(flags().await?, (true, false));
+
+    let resp = authed(client().post(format!("{api}/users/update/operator")))
+        .json(&json!({"operator": true}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    assert_eq!(flags().await?, (false, true));
+
+    let resp = authed(client().post(format!("{api}/users/update/operator")))
+        .json(&json!({"is_admin": true, "operator": true}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 400, "{}", resp.text().await?);
+    assert_eq!(flags().await?, (false, true));
+
+    let resp = authed(client().post(format!("{api}/workspaces/add_user")))
+        .json(&json!({"email": "both@windmill.dev", "is_admin": true, "operator": true}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 400, "{}", resp.text().await?);
+
+    // Rows written before the rule can still carry both flags: the admin wins, and `whoami`
+    // says so, since the frontend hides every gated page from an operator.
+    sqlx::query(
+        "UPDATE usr SET is_admin = true, operator = true
+         WHERE workspace_id = 'test-workspace' AND username = 'operator'",
+    )
+    .execute(&db)
+    .await?;
+    let resp = client()
+        .get(format!("{api}/users/whoami"))
+        .header("Authorization", "Bearer OPERATOR_TOKEN_1")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    let me: serde_json::Value = resp.json().await?;
+    assert_eq!(
+        (me["is_admin"].as_bool(), me["operator"].as_bool()),
+        (Some(true), Some(false))
+    );
+    let resp = client()
+        .post(format!("{api}/scripts/create"))
+        .header("Authorization", "Bearer OPERATOR_TOKEN_1")
+        .json(&json!({
+            "path": "u/operator/legacy_admin", "summary": "", "description": "",
+            "content": "export function main() {}", "language": "deno", "schema": {}
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_create_workspace_validates_chosen_username(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::query(
+        "INSERT INTO global_settings (name, value) VALUES ('automate_username_creation', 'false') \
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let create = format!(
+        "http://localhost:{}/api/workspaces/create",
+        server.addr.port()
+    );
+
+    let resp = authed(client().post(&create))
+        .json(&json!({"id": "ws-hyphen", "name": "ws-hyphen", "username": "jean-luc"}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 400, "{}", resp.text().await?);
+
+    let resp = authed(client().post(&create))
+        .json(&json!({"id": "ws-ok", "name": "ws-ok", "username": "jean_luc"}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn archiving_a_workspace_makes_its_public_apps_private(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::query(
+        "INSERT INTO app (workspace_id, path, summary, policy, versions) VALUES
+             ('test-workspace', 'u/test-user/public', '', '{\"execution_mode\": \"anonymous\"}', '{}'),
+             ('test-workspace', 'u/test-user/members', '', '{\"execution_mode\": \"publisher\"}', '{}')",
+    )
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let resp = authed(client().post(format!(
+        "http://localhost:{port}/api/w/test-workspace/workspaces/archive"
+    )))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    let modes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT path, policy->>'execution_mode' FROM app
+         WHERE workspace_id = 'test-workspace' ORDER BY path",
+    )
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(
+        modes,
+        [
+            ("u/test-user/members".to_string(), "publisher".to_string()),
+            ("u/test-user/public".to_string(), "publisher".to_string()),
+        ]
+    );
+    Ok(())
+}
+
+/// A deleted workspace's id can be created again at once. What a token was resolved to in the
+/// deleted workspace must not apply to the new one.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn recreated_workspace_id_does_not_inherit_cached_identity(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::query("UPDATE password SET username = 'test-user-2' WHERE email = 'test2@windmill.dev'")
+        .execute(&db)
+        .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!("http://localhost:{}/api", server.addr.port());
+    let w_id = "reused-id-auth-cache";
+    let create_with_member = |is_admin: bool| {
+        let api = api.clone();
+        async move {
+            let resp = authed(client().post(format!("{api}/workspaces/create")))
+                .json(&json!({"id": w_id, "name": w_id}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+            let resp = authed(client().post(format!("{api}/w/{w_id}/workspaces/add_user")))
+                .json(&json!({"email": "test2@windmill.dev", "is_admin": is_admin, "operator": false}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+            anyhow::Ok(())
+        }
+    };
+    let member_is_admin = || async {
+        let whoami: serde_json::Value = client()
+            .get(format!("{api}/w/{w_id}/users/whoami"))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        anyhow::Ok(whoami["is_admin"].as_bool().unwrap())
+    };
+
+    create_with_member(true).await?;
+    assert!(member_is_admin().await?);
+
+    let resp = authed(client().delete(format!("{api}/workspaces/delete/{w_id}")))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    create_with_member(false).await?;
+
+    assert!(!member_is_admin().await?);
     Ok(())
 }

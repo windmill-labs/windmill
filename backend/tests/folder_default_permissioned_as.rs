@@ -630,7 +630,7 @@ async fn test_folder_default_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
     );
     assert_eq!(
         policy["on_behalf_of_email"], "group-wm_deployers@windmill.dev",
-        "app policy.on_behalf_of_email gets folder default email"
+        "the stored address is derived from that principal"
     );
 
     // 7b. Admin, non-matching path — acting user
@@ -681,6 +681,17 @@ async fn test_folder_default_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
     // ========================================================================
 
     let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&new_script("f/prodfolder/stale/existing"))
+    .send()
+    .await?;
+    let status = resp.status();
+    let existing_hash = resp.text().await?;
+    assert_eq!(status, 201, "script before the stale rule: {existing_hash}");
+
+    let resp = authed(
         client().post(format!("{base}/folders/update/prodfolder")),
         "SECRET_TOKEN",
     )
@@ -718,6 +729,33 @@ async fn test_folder_default_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
         body.contains("u/ghost") && body.contains("does not exist"),
         "error should identify the stale user: {body}"
     );
+
+    // The default applies only to a first deploy, so it cannot fail a redeploy...
+    let mut redeploy = new_script("f/prodfolder/stale/existing");
+    redeploy["content"] = json!("export async function main() { return 43; }");
+    redeploy["parent_hash"] = json!(existing_hash);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&redeploy)
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "stale rule must not block a redeploy: {}",
+        resp.text().await?
+    );
+    // ...while a first deploy it would apply to still reports it.
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&new_script("f/prodfolder/stale/new_script"))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 400, "stale rule should refuse a new script");
 
     // Non-matching paths in the same folder still work fine.
     let resp = authed(
@@ -768,6 +806,148 @@ async fn test_folder_default_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
     assert_eq!(
         sched.permissioned_as, "u/test-user",
         "after rules cleared, new schedule uses acting user again"
+    );
+
+    Ok(())
+}
+
+/// An instance group (e.g. SCIM-provisioned) has no `group_` row in the workspace, yet is a
+/// valid `g/` principal: a folder rule or an explicit on_behalf_of naming it must deploy, and a
+/// fork must keep it.
+#[sqlx::test(fixtures("folder_default_permissioned_as"))]
+async fn test_instance_group_permissioned_as(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace");
+
+    sqlx::query("INSERT INTO instance_group (name) VALUES ('scim-group')")
+        .execute(&db)
+        .await?;
+
+    let resp = authed(
+        client().post(format!("{base}/folders/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({
+        "name": "hub",
+        "default_permissioned_as": [{ "path_glob": "**", "permissioned_as": "g/scim-group" }]
+    }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "create folder: {}", resp.text().await?);
+
+    let stored_on_behalf_of_in = |w_id: &'static str, path: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query!(
+                "SELECT on_behalf_of FROM script WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
+                path,
+                w_id
+            )
+            .fetch_one(&db)
+            .await
+            .map(|r| r.on_behalf_of)
+        }
+    };
+    let stored_on_behalf_of = |path: &'static str| stored_on_behalf_of_in("test-workspace", path);
+
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&new_script("f/hub/from_rule"))
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "folder rule naming an instance group: {}",
+        resp.text().await?
+    );
+    assert_eq!(
+        stored_on_behalf_of("f/hub/from_rule").await?.as_deref(),
+        Some("g/scim-group")
+    );
+
+    let mut explicit = new_script("u/test-user/explicit");
+    explicit["on_behalf_of"] = json!("g/scim-group");
+    explicit["preserve_on_behalf_of"] = json!(true);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&explicit)
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "explicit on_behalf_of naming an instance group: {}",
+        resp.text().await?
+    );
+    assert_eq!(
+        stored_on_behalf_of("u/test-user/explicit")
+            .await?
+            .as_deref(),
+        Some("g/scim-group")
+    );
+
+    let mut by_email = new_script("u/test-user/by_email");
+    by_email["on_behalf_of_email"] = json!("group-scim-group@windmill.dev");
+    by_email["preserve_on_behalf_of"] = json!(true);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&by_email)
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "on_behalf_of_email naming an instance group: {}",
+        resp.text().await?
+    );
+    assert_eq!(
+        stored_on_behalf_of("u/test-user/by_email")
+            .await?
+            .as_deref(),
+        Some("g/scim-group")
+    );
+
+    let mut unknown = new_script("u/test-user/unknown");
+    unknown["on_behalf_of"] = json!("g/no-such-group");
+    unknown["preserve_on_behalf_of"] = json!(true);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&unknown)
+    .send()
+    .await?;
+    assert_eq!(
+        resp.status(),
+        400,
+        "a group in neither table is still refused: {}",
+        resp.text().await?
+    );
+
+    let resp = authed(
+        client().post(format!("{base}/workspaces/create_fork")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({ "id": "wm-fork-ig", "name": "ig" }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "create fork: {}", resp.text().await?);
+    assert_eq!(
+        stored_on_behalf_of_in("wm-fork-ig", "f/hub/from_rule")
+            .await?
+            .as_deref(),
+        Some("g/scim-group"),
+        "a fork keeps an instance-group identity"
     );
 
     Ok(())

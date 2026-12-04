@@ -167,7 +167,13 @@ pub fn jwk_algorithms(jwk: &Jwk) -> Option<Vec<Algorithm>> {
     {
         return None;
     }
-    match (&jwk.algorithm, jwk.common.algorithm) {
+    let alg = crate::jwt::jwk_algorithm(jwk);
+    // A key that names an `alg` we cannot verify with (RSA-OAEP, ...) is not an alg-less
+    // key to be tried against the whole family: it is published for something else.
+    if alg.is_none() && jwk.common.key_algorithm.is_some() {
+        return None;
+    }
+    match (&jwk.algorithm, alg) {
         (AlgorithmParameters::RSA(_), Some(alg)) if RSA_ALGORITHMS.contains(&alg) => {
             Some(vec![alg])
         }
@@ -197,6 +203,9 @@ pub fn verify(
     let mut validation = Validation::new(algorithms[0]);
     validation.algorithms = algorithms.to_vec();
     validation.validate_nbf = true;
+    // Audience is not part of the guest contract: issuers commonly stamp their own `aud`,
+    // and no accepted audience is configured, so an `aud` claim must not fail the token.
+    validation.validate_aud = false;
     let claims = jsonwebtoken::decode::<GuestJwtClaims>(token, key, &validation)
         .map_err(|e| Error::NotAuthorized(format!("guest JWT refused: {e}")))?
         .claims;
@@ -319,7 +328,6 @@ pub const MAX_GUEST_JWT_LEN: usize = 8 * 1024;
 /// self-hosted internal (http/private) issuer that works for `jwt_ext_` works for guests too.
 /// The body is read with a cap so a hostile endpoint cannot exhaust memory.
 pub async fn fetch_jwks(url: &str) -> Result<HashMap<String, Jwk>> {
-    use futures::StreamExt;
     if url.len() > MAX_JWKS_URL_LEN {
         return Err(Error::BadRequest(format!(
             "JWKS URL is longer than {MAX_JWKS_URL_LEN} bytes"
@@ -347,6 +355,13 @@ pub async fn fetch_jwks(url: &str) -> Result<HashMap<String, Jwk>> {
     }
     .and_then(|r| r.error_for_status())
     .map_err(|e| Error::BadRequest(format!("could not fetch JWKS: {e}")))?;
+    parse_jwks_keys(&read_capped_body(resp).await?)
+}
+
+/// A JWKS (or OIDC discovery) response body, refused past `JWKS_MAX_BYTES` rather than
+/// buffered: the server behind a configured URL may be hostile.
+pub(crate) async fn read_capped_body(resp: reqwest::Response) -> Result<Vec<u8>> {
+    use futures::StreamExt;
     let mut stream = resp.bytes_stream();
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -358,7 +373,7 @@ pub async fn fetch_jwks(url: &str) -> Result<HashMap<String, Jwk>> {
         }
         body.extend_from_slice(&chunk);
     }
-    parse_jwks_keys(&body)
+    Ok(body)
 }
 
 /// The usable signing keys in a JWKS body, by `kid`. Each key is parsed on its own and
@@ -369,7 +384,7 @@ pub async fn fetch_jwks(url: &str) -> Result<HashMap<String, Jwk>> {
 /// A key is kept only if its material actually decodes (`DecodingKey::from_jwk`): jsonwebtoken
 /// carries `n`/`e`/`x`/`y` as strings and defers decoding to auth time, so without this a JWKS
 /// whose only key is malformed would be accepted at save time and fail every token later.
-fn parse_jwks_keys(body: &[u8]) -> Result<HashMap<String, Jwk>> {
+pub(crate) fn parse_jwks_keys(body: &[u8]) -> Result<HashMap<String, Jwk>> {
     let set: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| Error::BadRequest(format!("JWKS is not JSON: {e}")))?;
     let entries = set
@@ -413,11 +428,73 @@ fn parse_jwks_keys(body: &[u8]) -> Result<HashMap<String, Jwk>> {
 fn servable(entry: Arc<JwksEntry>) -> Result<Arc<JwksEntry>> {
     if entry.keys.is_empty() {
         Err(Error::NotAuthorized(
-            "guest JWT refused: the JWKS issuer is unreachable".to_string(),
+            "the JWKS issuer is unreachable".to_string(),
         ))
     } else {
         Ok(entry)
     }
+}
+
+/// Where a cached JWKS comes from. Both kinds share the cache, its single-flight refresh and
+/// its staleness bounds; they differ only in how a fetch reaches the issuer.
+#[derive(Clone)]
+pub enum JwksSource {
+    /// A workspace guest key URL: SSRF-restricted unless it is the instance issuer
+    /// (`fetch_jwks`).
+    GuestUrl(String),
+    /// An issuer a superadmin trusts for agent workload identity. Trusted like
+    /// `JWT_EXT_JWKS_URL`, so fetched with the permissive client: an in-cluster or
+    /// self-signed issuer has to work. Without `jwks_uri`, OIDC discovery finds it.
+    TrustedIssuer { issuer: String, jwks_uri: Option<String> },
+}
+
+impl JwksSource {
+    fn cache_key(&self) -> String {
+        match self {
+            JwksSource::GuestUrl(url) => url.clone(),
+            JwksSource::TrustedIssuer { issuer, jwks_uri } => {
+                format!("issuer:{issuer}\n{}", jwks_uri.as_deref().unwrap_or(""))
+            }
+        }
+    }
+
+    async fn fetch(&self) -> Result<HashMap<String, Jwk>> {
+        match self {
+            JwksSource::GuestUrl(url) => fetch_jwks(url).await,
+            JwksSource::TrustedIssuer { issuer, jwks_uri } => {
+                let jwks_uri = match jwks_uri.as_deref().filter(|u| !u.trim().is_empty()) {
+                    Some(uri) => uri.to_string(),
+                    None => {
+                        let discovery = format!(
+                            "{}/.well-known/openid-configuration",
+                            issuer.trim_end_matches('/')
+                        );
+                        let doc: serde_json::Value =
+                            serde_json::from_slice(&get_trusted(&discovery).await?).map_err(
+                                |e| Error::BadRequest(format!("OIDC discovery is not JSON: {e}")),
+                            )?;
+                        doc.get("jwks_uri")
+                            .and_then(|u| u.as_str())
+                            .ok_or_else(|| {
+                                Error::BadRequest("OIDC discovery has no jwks_uri".to_string())
+                            })?
+                            .to_string()
+                    }
+                };
+                parse_jwks_keys(&get_trusted(&jwks_uri).await?)
+            }
+        }
+    }
+}
+
+async fn get_trusted(url: &str) -> Result<Vec<u8>> {
+    let resp = crate::utils::HTTP_CLIENT_PERMISSIVE
+        .get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| Error::BadRequest(format!("fetching {url}: {e}")))?;
+    read_capped_body(resp).await
 }
 
 /// A held single-flight lock for one JWKS URL. Dropping it removes the URL from
@@ -459,13 +536,14 @@ impl Drop for JwksFetchLock {
 /// Refresh a URL's JWKS off the request path, under the single-flight lock. A held
 /// lock means a refresh is already running, so this is a no-op. A failed refresh
 /// leaves the served stale keys in place rather than dropping them.
-fn spawn_jwks_refresh(url: String) {
+fn spawn_jwks_refresh(source: JwksSource) {
     tokio::spawn(async move {
+        let url = source.cache_key();
         let fetch_lock = JwksFetchLock::acquire(&url);
         let Ok(_guard) = fetch_lock.lock.try_lock() else {
             return;
         };
-        match fetch_jwks(&url).await {
+        match source.fetch().await {
             Ok(keys) => {
                 let now = Instant::now();
                 JWKS_CACHE.insert(
@@ -477,7 +555,7 @@ fn spawn_jwks_refresh(url: String) {
                     }),
                 );
             }
-            Err(e) => tracing::warn!("guest JWKS background refresh failed for {url}: {e:#}"),
+            Err(e) => tracing::warn!("JWKS background refresh failed for {url}: {e:#}"),
         }
     });
 }
@@ -489,7 +567,9 @@ fn spawn_jwks_refresh(url: String) {
 /// entry that reads as "issuer unreachable", so an unreachable issuer is hit at most
 /// once per `JWKS_NEGATIVE_TTL`. Fetches follow a schedule, never a per-request,
 /// attacker-chosen `kid`.
-async fn cached_jwks(url: &str) -> Result<Arc<JwksEntry>> {
+async fn cached_jwks(source: &JwksSource) -> Result<Arc<JwksEntry>> {
+    let key = source.cache_key();
+    let url = key.as_str();
     if let Some(entry) = JWKS_CACHE.get(url) {
         // Keys past JWKS_MAX_STALE are never served, even while revalidating: a stale re-serve
         // bumps expires_at but keeps fetched_at, so a persistently failing refresh would
@@ -510,7 +590,7 @@ async fn cached_jwks(url: &str) -> Result<Arc<JwksEntry>> {
                     fetched_at: entry.fetched_at,
                 });
                 JWKS_CACHE.insert(url.to_string(), served.clone());
-                spawn_jwks_refresh(url.to_string());
+                spawn_jwks_refresh(source.clone());
                 return Ok(served);
             }
         }
@@ -526,7 +606,7 @@ async fn cached_jwks(url: &str) -> Result<Arc<JwksEntry>> {
             return servable(entry);
         }
     }
-    match fetch_jwks(url).await {
+    match source.fetch().await {
         Ok(keys) => {
             let now = Instant::now();
             let entry = Arc::new(JwksEntry {
@@ -564,7 +644,12 @@ pub async fn jwks_key_for(url: &str, token: &str) -> Result<(DecodingKey, Vec<Al
     let kid = header.kid.ok_or_else(|| {
         Error::NotAuthorized("guest JWT refused: no kid in the header".to_string())
     })?;
-    let entry = cached_jwks(url).await?;
+    let entry = cached_jwks(&JwksSource::GuestUrl(url.to_string()))
+        .await
+        .map_err(|e| match e {
+            Error::NotAuthorized(m) => Error::NotAuthorized(format!("guest JWT refused: {m}")),
+            e => e,
+        })?;
     let jwk = entry.keys.get(&kid).ok_or_else(|| {
         Error::NotAuthorized(format!("guest JWT refused: kid {kid} is not in the JWKS"))
     })?;
@@ -576,9 +661,24 @@ pub async fn jwks_key_for(url: &str, token: &str) -> Result<(DecodingKey, Vec<Al
     Ok((key, algs))
 }
 
+/// The keys `source` currently serves, through the shared cache. An unknown `kid` is refused
+/// against them by the caller, never refetched, for the reason `jwks_key_for` gives.
+pub async fn cached_jwks_keys(source: &JwksSource) -> Result<Arc<HashMap<String, Jwk>>> {
+    Ok(cached_jwks(source).await?.keys.clone())
+}
+
 /// Verify `token` for `w_id` against whatever key the workspace configured. A PEM key
 /// ignores `kid`; a JWKS selects by it.
 pub async fn verify_for_workspace(db: &DB, w_id: &str, token: &str) -> Result<GuestJwtClaims> {
+    // The admit check downstream refuses these anyway; refusing here keeps a deployment
+    // with no guests from parsing attacker-supplied JWTs at all, and names the reason in
+    // the log the caller writes.
+    if !crate::workspaces::instance_supports_guests() {
+        return Err(Error::NotAuthorized(format!(
+            "guest JWT refused: {}",
+            crate::workspaces::GUESTS_UNAVAILABLE_MESSAGE
+        )));
+    }
     if token.len() > MAX_GUEST_JWT_LEN {
         return Err(Error::NotAuthorized(format!(
             "guest JWT refused: token is longer than {MAX_GUEST_JWT_LEN} bytes"
@@ -636,6 +736,12 @@ mod tests {
     #[test]
     fn symmetric_key_is_refused() {
         let k = jwk(serde_json::json!({"kty":"oct","k":"c2VjcmV0"}));
+        assert_eq!(jwk_algorithms(&k), None);
+    }
+
+    #[test]
+    fn a_key_naming_an_encryption_alg_is_refused() {
+        let k = jwk(serde_json::json!({"kty":"RSA","alg":"RSA-OAEP","n":"aa","e":"AQAB"}));
         assert_eq!(jwk_algorithms(&k), None);
     }
 
@@ -780,6 +886,50 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn a_token_carrying_an_audience_still_verifies() {
+        // jsonwebtoken validates `aud` by default when the token has one, which would refuse
+        // every issuer that stamps its own audience.
+        let key = jsonwebtoken::DecodingKey::from_jwk(&jwk(serde_json::json!({
+            "kty": "EC", "crv": "P-256", "kid": "k1", "x": PUB1_X, "y": PUB1_Y
+        })))
+        .unwrap();
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::ES256),
+            &serde_json::json!({
+                "email": "g@example.com",
+                "workspace_id": "ws",
+                "app_path": "u/a/app",
+                "aud": "https://issuer.example/api",
+                "exp": jsonwebtoken::get_current_timestamp() + 600,
+            }),
+            &jsonwebtoken::EncodingKey::from_ec_pem(PRIV1.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        verify(&token, &key, &[Algorithm::ES256], "ws").expect("aud is not validated");
+    }
+
+    #[test]
+    fn an_8192_bit_rsa_key_verifies() {
+        // The largest modulus real issuers use; a crypto backend capped at 4096 bits rejects
+        // every token signed with it while the key itself still loads.
+        const PRIVATE: &str = include_str!("../tests/fixtures/guest_jwt_rsa8192_private.pem");
+        const PUBLIC: &str = include_str!("../tests/fixtures/guest_jwt_rsa8192_public.pem");
+        let (key, algs) = decoding_key_from_pem(PUBLIC).expect("8192-bit SPKI loads");
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::RS256),
+            &serde_json::json!({
+                "email": "g@example.com",
+                "workspace_id": "ws",
+                "app_path": "u/a/app",
+                "exp": jsonwebtoken::get_current_timestamp() + 600,
+            }),
+            &jsonwebtoken::EncodingKey::from_rsa_pem(PRIVATE.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        verify(&token, &key, algs, "ws").expect("8192-bit RSA signature verifies");
+    }
+
     // A real RSA public key (SPKI). Its private counterpart is RSA_PKCS1_PRIVATE below.
     const RSA_PUBLIC: &str = "-----BEGIN PUBLIC KEY-----\n\
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx3J0fQcHp2ZlMI4rCVsY\n\
@@ -882,7 +1032,9 @@ y9rTR828ADcaZ63Ej1oL4GcqmGhODxCLy1YKKcy0FHzChqPMV6g=\n\
         for _ in 0..10 {
             let u = url.clone();
             handles.push(tokio::spawn(async move {
-                cached_jwks(&u).await.map(|e| e.keys.len())
+                cached_jwks(&JwksSource::GuestUrl(u))
+                    .await
+                    .map(|e| e.keys.len())
             }));
         }
         for h in handles {
@@ -945,7 +1097,7 @@ y9rTR828ADcaZ63Ej1oL4GcqmGhODxCLy1YKKcy0FHzChqPMV6g=\n\
             }),
         );
         assert!(
-            cached_jwks(&within).await.is_ok(),
+            cached_jwks(&JwksSource::GuestUrl(within)).await.is_ok(),
             "stale keys within the grace window are still served"
         );
 
@@ -962,7 +1114,7 @@ y9rTR828ADcaZ63Ej1oL4GcqmGhODxCLy1YKKcy0FHzChqPMV6g=\n\
             }),
         );
         assert!(
-            cached_jwks(&beyond).await.is_err(),
+            cached_jwks(&JwksSource::GuestUrl(beyond)).await.is_err(),
             "keys past the grace window fail closed once the refresh fails"
         );
         unsafe { std::env::remove_var("ALLOW_PRIVATE_GUEST_JWKS_URLS") };

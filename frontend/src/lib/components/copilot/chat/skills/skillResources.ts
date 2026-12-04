@@ -1,6 +1,8 @@
 import { ResourceService } from '$lib/gen'
-import { canWrite } from '$lib/utils'
-import type { UserExt } from '$lib/stores'
+import { canEditItem } from '$lib/editRights'
+import { capabilitiesIn } from '$lib/roleCapabilities'
+import { userWorkspaces, type UserExt } from '$lib/stores'
+import { get } from 'svelte/store'
 
 /**
  * Skills are resources of this type: a file resource (`format_extension = 'md'`)
@@ -38,14 +40,14 @@ export function ambiguousSkillNames(skills: readonly { name: string }[]): Set<st
 const SKILLS_PAGE_SIZE = 100
 /** Pages to walk before giving up. Ordinary resources and repeated imports can
  * make any number of skills, and a single page would drop the rest — including a
- * selected one, which would then vanish from the prompt with nothing to explain
+ * skill in play, which would then vanish from the prompt with nothing to explain
  * it. The bound is a guard against a paging bug looping forever, not a product
  * cap, so reaching it is reported rather than passed off as the whole set. */
 const MAX_SKILLS_PAGES = 100
 
 /** The rows read, and whether the walk stopped at the bound rather than the end.
  * Reported rather than thrown: a truncated read is still most of the skills, and
- * dropping them all would take every selected skill out of the prompt at once. */
+ * dropping them all would take every skill out of the prompt at once. */
 export type SkillListing = { skills: SkillResource[]; truncated: boolean }
 
 /** Every skill resource readable in the workspace.
@@ -53,12 +55,13 @@ export type SkillListing = { skills: SkillResource[]; truncated: boolean }
  * `user` decides which rows the drawer offers to edit rather than only view; pass
  * the account the workspace is being browsed as. Ownership is mostly implicit in
  * the path (`u/<me>/…`, a folder the user owns), which is why this goes through
- * the shared `canWrite` rather than reading `extra_perms` alone. */
-export async function listSkillResources(
-	workspace: string,
-	user?: UserExt
-): Promise<SkillListing> {
+ * the shared `canEditItem` rather than reading `extra_perms` alone. */
+export async function listSkillResources(workspace: string, user?: UserExt): Promise<SkillListing> {
 	if (!workspace) return { skills: [], truncated: false }
+	const caps = capabilitiesIn(
+		user,
+		get(userWorkspaces).find((w) => w.id === workspace)
+	)
 	const rows: SkillResource[] = []
 	for (let page = 1; page <= MAX_SKILLS_PAGES; page++) {
 		const resources = await ResourceService.listResource({
@@ -73,7 +76,7 @@ export async function listSkillResources(
 				name: skillNameFromPath(r.path),
 				description: r.description ?? '',
 				editedAt: r.edited_at,
-				canWrite: canWrite(r.path, r.extra_perms ?? {}, user)
+				canWrite: canEditItem('resource', r.path, r.extra_perms, user, caps)
 			}))
 		)
 		if (resources.length < SKILLS_PAGE_SIZE) return { skills: rows, truncated: false }
@@ -89,19 +92,7 @@ export function truncateChars(text: string, maxChars: number): string {
 	return points.length <= maxChars ? text : `${points.slice(0, maxChars).join('')}… [truncated]`
 }
 
-/** Cut `text` to `maxBytes` of UTF-8, marking the cut so a reader (the model
- * included) can tell truncation from a body that simply ends there.
- *
- * For the body, whose cap is a byte budget: 64k CJK characters are ~192 KiB, so a
- * code-unit cut would let three times the intended payload through. */
-export function truncateForPrompt(text: string, maxBytes: number): string {
-	const encoded = new TextEncoder().encode(text)
-	if (encoded.byteLength <= maxBytes) return text
-	// `fatal: false` replaces the partial code point a byte-aligned cut can leave
-	// with U+FFFD; dropping it keeps the tail clean.
-	const cut = new TextDecoder('utf-8').decode(encoded.slice(0, maxBytes)).replace(/�$/, '')
-	return `${cut}… [truncated]`
-}
+export { truncateForPrompt } from '../folderInstructionScopes'
 
 /** The SKILL.md body of one skill. Throws rather than returning `''` when the
  * resource holds no readable body: an empty string reaches the model as a

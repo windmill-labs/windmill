@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
-	import { overlayPortalTarget } from '$lib/components/common/overlayHost.svelte'
+	import { overlayPortalTarget, overlayShown } from '$lib/components/common/overlayHost.svelte'
 	import { createBubbler } from 'svelte/legacy'
 
 	const bubble = createBubbler()
@@ -16,6 +16,10 @@
 
 	interface Props {
 		placement?: Placement
+		/** Inline style on the panel. A margin here shifts it after floating-ui has placed it,
+		 *  which is the only way to anchor it to a box wider than the trigger: melt's menubar
+		 *  menu ignores `positioning.offset`. */
+		contentStyle?: string
 		justifyEnd?: boolean
 		lightMode?: boolean
 		maxHeight?: number
@@ -34,10 +38,20 @@
 		// Open on hover without pinning, so the menu closes again once the pointer leaves.
 		// A click then pins it open until a click outside or on the trigger.
 		openOnHover?: boolean
+		// A click inside the hover-opened content pins it too, for content that changes size
+		// under the pointer: a menu that grows near the window's edge moves, and the pointer
+		// it leaves behind would close it.
+		pinOnClick?: boolean
 		// Grace period before a hover-opened menu closes, so the pointer can travel from
 		// the trigger to the content.
 		debounceDelay?: number
 		classNames?: string
+		/** Element to focus when the menu closes; defaults to the trigger, `null` leaves focus alone. */
+		closeFocus?:
+			| string
+			| HTMLElement
+			| ((trigger?: HTMLElement | null) => HTMLElement | null)
+			| null
 		triggr?: import('svelte').Snippet<[any]>
 		children?: import('svelte').Snippet<[any]>
 		class?: string
@@ -45,6 +59,7 @@
 
 	let {
 		placement = 'right-start',
+		contentStyle = '',
 		justifyEnd = false,
 		lightMode = false,
 		maxHeight = 900,
@@ -57,14 +72,17 @@
 		renderContent = false,
 		submenuSafe = false,
 		openOnHover = false,
+		pinOnClick = false,
 		debounceDelay = 150,
 		class: classNames = '',
+		closeFocus = undefined,
 		triggr,
 		children
 	}: Props = $props()
 
 	// Overlays belong to the enclosing pane when there is one — see overlayHost.
 	const hostPortal = overlayPortalTarget('body')
+	const shown = overlayShown()
 
 	// Use the passed createMenu function
 	const menu = untrack(() => createMenu)({
@@ -75,6 +93,7 @@
 			strategy: 'fixed'
 		},
 		loop: true,
+		closeFocus: untrack(() => closeFocus),
 		// Hover tooltips (e.g. NameIdTooltip on menu rows) portal to body, so a
 		// click inside one — like its copy button — registers as an outside click.
 		// Veto the close so interacting with a tooltip doesn't tear the menu down.
@@ -176,6 +195,9 @@
 	}
 
 	async function getMenuElements(): Promise<HTMLElement[]> {
+		// Runs on every pointerdown anywhere, for every mounted menu. Skip the
+		// whole-document query when the outside handler below cannot act anyway.
+		if (!usePointerDownOutside || !open) return []
 		// Tooltip content counts as menu territory for the same reason as the
 		// onOutsideClick veto above.
 		return Array.from(
@@ -211,13 +233,20 @@
 	</button>
 
 	<!--svelte-ignore a11y_no_static_element_interactions-->
-	{#if open || renderContent}
+	{#if (open || renderContent) && shown()}
 		<div
 			use:melt={$menuElement}
 			data-menu
 			onmouseenter={cancelPendingClose}
 			onmouseleave={scheduleClose}
+			onclickcapture={() => {
+				if (openOnHover && pinOnClick && open) {
+					cancelPendingClose()
+					pinned = true
+				}
+			}}
 			transition:placementFly={{ duration: 100, placement }}
+			style={contentStyle}
 			class={twMerge(
 				'z-[6000] border w-56 origin-top-right rounded-md shadow-md focus:outline-none',
 				// Default: scroll on the melt element. submenuSafe moves it to the inner

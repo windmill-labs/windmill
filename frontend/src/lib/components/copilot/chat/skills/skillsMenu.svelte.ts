@@ -1,4 +1,4 @@
-import { BookOpen, List, Plus } from 'lucide-svelte'
+import { BookOpen, List, Loader2, Plus } from 'lucide-svelte'
 import { get } from 'svelte/store'
 import { userStore, workspaceStore } from '$lib/stores'
 import { sendUserToast } from '$lib/toast'
@@ -14,6 +14,14 @@ type Row = SkillResource & { enabled: boolean }
 // scannable, so the rest are reached through the settings modal rather than dropped.
 const MAX_MENU_SKILLS = 8
 
+// Not `disabled`: melt stamps that on a row at mount and never clears it, and the
+// unkeyed submenu reuses this row for the first skill once the load lands.
+const loadingItem: Item = {
+	displayName: 'Loading…',
+	icon: Loader2,
+	iconProps: { class: 'animate-spin shrink-0' }
+}
+
 /**
  * The chat "+" menu's Skills submenu: one row per skill, checked when it is on,
  * then the way to manage them. Everything a skill is beyond turning it on and off
@@ -25,7 +33,7 @@ export class SkillsMenu {
 	#seq = 0
 	/** Rows for the workspace named by `#rowsWorkspace`, and meaningless for any other. */
 	#rows = $state<Row[]>([])
-	#rowsWorkspace: string | undefined = undefined
+	#rowsWorkspace = $state<string | undefined>(undefined)
 
 	constructor(manager: AIChatManager, onManage: () => void) {
 		this.#manager = manager
@@ -65,48 +73,50 @@ export class SkillsMenu {
 
 	async #toggle(ws: string, path: string, enabled: boolean) {
 		// A session whose fork is still staged has no workspace of its own yet, so `ws`
-		// is the PARENT: the selection would be stored under it and quietly stop
+		// is the PARENT: the choice would be stored under it and quietly stop
 		// applying the moment the first send commits the fork.
 		const pendingForkOf = this.#manager.sessionContextResolver?.()?.pendingForkOf
 		if (pendingForkOf !== undefined) {
 			sendUserToast(
-				`This session has not created its workspace yet, so the selection would be stored under "${pendingForkOf}". Send a message first.`,
+				`This session has not created its workspace yet, so the choice would be stored under "${pendingForkOf}". Send a message first.`,
 				true
 			)
 			return
 		}
 		if (!setSkillEnabled(ws, path, enabled)) {
-			sendUserToast('Could not save the selection for this account.', true)
+			sendUserToast('Could not save this choice for this account.', true)
 			return
 		}
 		const row = this.#row(path)
 		if (row) row.enabled = enabled
-		// Whether people select skills at all. Never the skill itself: a path is
+		// Whether people turn skills off at all. Never the skill itself: a path is
 		// workspace-authored text.
 		logFeatureUsage('ai_session', 'skill_toggle', { key: enabled ? 'on' : 'off', workspace: ws })
-		// The prompt lists exactly the enabled skills, so it has to be rebuilt
+		// The prompt lists exactly the skills that are on, so it has to be rebuilt
 		// before the next message rather than on the next mode change.
 		await this.#manager.refreshGlobalSkills(ws)
 	}
 
-	/** Loaded on open so the checks are current. */
-	async items(closeMenu?: () => void): Promise<Item[]> {
+	/** Called on open so the checks are current; never awaited, see `items`. */
+	refresh() {
+		const ws = this.#ws
+		if (ws) void this.#load(ws)
+	}
+
+	/**
+	 * Built from the live rows, so call it from a getter: the submenu then fills in
+	 * when a load lands instead of the whole "+" menu waiting on the fetch. Rows for
+	 * another workspace are not shown — same path, different skill.
+	 */
+	items(closeMenu?: () => void): Item[] {
 		const ws = this.#ws
 		if (!ws) return []
-		// The menu opens on what is already known and refreshes behind it: awaited
-		// inline it would stall the whole "+" menu, attachments included. Rows for
-		// another workspace are not "already known" — same path, different skill.
-		if (this.#rowsWorkspace !== ws) {
-			this.#rows = []
-			await this.#load(ws)
-		} else {
-			void this.#load(ws)
-		}
+		if (this.#rowsWorkspace !== ws) return [loadingItem]
 		const ambiguous = ambiguousSkillNames(this.#rows)
-		// Enabled first: those are the ones a quick visit is most likely about.
-		const ordered = [...this.#rows].sort(
-			(a, b) => Number(b.enabled) - Number(a.enabled) || a.path.localeCompare(b.path)
-		)
+		// By path. Ordering the ones that are on first would put every row in the same
+		// bucket now that skills start that way, and drop the one row it did move — a
+		// skill just turned off here — out of the shortcut that turns it back on.
+		const ordered = [...this.#rows].sort((a, b) => a.path.localeCompare(b.path))
 		const shown = ordered.slice(0, MAX_MENU_SKILLS)
 		const manage = () => {
 			closeMenu?.()

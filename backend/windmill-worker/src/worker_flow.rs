@@ -12,17 +12,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{cached_result_path, get_root_job_id, save_in_cache, transform_json};
-use crate::js_eval::{eval_timeout, IdContext};
+use crate::failed_only_restart::FailedOnlySlots;
+use crate::js_eval::{eval_timeout, eval_within, IdContext};
 use crate::worker_utils::get_tag_and_concurrency;
 use crate::{
     JobCompletedSender, PreviousResult, SameWorkerSender, SendResultPayload, StepFailureKind,
     UpdateFlow, KEEP_JOB_DIR,
 };
+use windmill_common::variables::{build_crypt_with_key_suffix, encrypt, WorkspaceCrypt};
 
 use anyhow::Context;
 use async_once_cell::Lazy;
 use backon::{BackoffBuilder, ConstantBuilder, Retryable};
-use futures::TryFutureExt;
 use mappable_rc::Marc;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -39,18 +40,20 @@ use windmill_common::client::AuthedClient;
 use windmill_common::db::Authed;
 use windmill_common::flow_conversations::{add_message_to_conversation_tx, MessageType};
 use windmill_common::flow_status::{
-    ApprovalConditions, FlowJobDuration, FlowJobsDuration, FlowStatusModuleWParent,
-    Iterator as FlowIterator, JobResult,
+    ApprovalConditions, ContinuedOnError, FlowJobDuration, FlowJobsDuration,
+    FlowStatusModuleWParent, HomeListing, Iterator as FlowIterator, JobResult,
+    MAX_CONTINUED_ON_ERROR,
 };
 use windmill_common::flows::{add_virtual_items_if_necessary, Branch, FlowNodeId, StopAfterIf};
 use windmill_common::jobs::{
-    check_tag_available_for_workspace_internal, script_path_to_payload, JobKind, JobPayload,
-    OnBehalfOf, RawCode, ENTRYPOINT_OVERRIDE,
+    script_path_to_payload, JobKind, JobPayload, OnBehalfOf, RawCode, RunOrigin, TriggerKindLabel,
+    ENTRYPOINT_OVERRIDE,
 };
+use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::runnable_settings::{
     ConcurrencySettingsWithCustom, DebouncingSettings, RunnableSettingsTrait,
 };
-use windmill_common::scripts::{ScriptHash, ScriptRunnableSettingsInline};
+use windmill_common::scripts::{ScriptHash, ScriptLang, ScriptRunnableSettingsInline};
 use windmill_common::utils::WarnAfterExt;
 use windmill_common::worker::{error_to_value, to_raw_value, Connection};
 use windmill_common::{
@@ -68,11 +71,12 @@ use windmill_common::{
 };
 use windmill_queue::schedule::get_schedule_opt;
 use windmill_queue::{
-    add_completed_job, add_completed_job_error, append_logs, get_mini_pulled_job,
-    insert_concurrency_key_capped, interpolate_args,
-    report_error_to_workspace_handler_or_critical_side_channel, tag_reads_args,
-    try_schedule_next_job, CanceledBy, FlowRunners, MiniCompletedJob, MiniPulledJob, PushArgs,
-    PushIsolationLevel, SameWorkerPayload, WrappedError,
+    add_completed_job, add_completed_job_error, append_logs,
+    check_tag_written_as_available_for_push, get_mini_pulled_job, insert_concurrency_key_capped,
+    render_tag_path, report_error_to_workspace_handler_or_critical_side_channel, resolve_push_tag,
+    tag_reads_args, tag_reads_flow_expr, try_schedule_next_job, CanceledBy, FlowRunners,
+    MiniCompletedJob, MiniPulledJob, PushArgs, PushIsolationLevel, SameWorkerPayload, WrappedError,
+    RE_FLOW_EXPR_TAG,
 };
 
 use windmill_audit::audit_oss::audit_log;
@@ -109,8 +113,8 @@ lazy_static::lazy_static! {
 
 /// Helper function to write itered data to separate table
 /// Returns None if data was written to separate table, Some(itered) if it should be stored in JSONB
-async fn write_itered_to_db(
-    db: &DB,
+async fn write_itered_to_db<'c>(
+    db: impl sqlx::PgExecutor<'c>,
     job_id: Uuid,
     itered: &Vec<Box<RawValue>>,
 ) -> error::Result<Option<Vec<Box<RawValue>>>> {
@@ -191,6 +195,7 @@ pub async fn update_flow_status_after_job_completion(
         flow_job_duration,
         stop_early_override,
         has_triggered_error_handler: false,
+        recovered_by_child: false,
     };
     let mut step_failure = step_failure;
     loop {
@@ -210,6 +215,7 @@ pub async fn update_flow_status_after_job_completion(
             worker_dir,
             rec.stop_early_override,
             rec.has_triggered_error_handler,
+            rec.recovered_by_child,
             worker_name,
             job_completed_tx.clone(),
             flow_runners.clone(),
@@ -239,6 +245,7 @@ pub async fn update_flow_status_after_job_completion(
                     worker_dir,
                     rec.stop_early_override,
                     rec.has_triggered_error_handler,
+                    false,
                     worker_name,
                     job_completed_tx.clone(),
                     flow_runners.clone(),
@@ -292,6 +299,10 @@ pub struct RecUpdateFlowStatusAfterJobCompletion {
     flow_job_duration: Option<FlowJobDuration>,
     stop_early_override: Option<bool>,
     has_triggered_error_handler: bool,
+    /// The failed child's error handler returned `recover: true`. The parent still handles the
+    /// failure as it would any other, so the same steps run; only a root flow that this failure
+    /// ends turns green.
+    recovered_by_child: bool,
 }
 
 #[derive(Deserialize)]
@@ -318,6 +329,25 @@ fn get_stop_after_if_data(stop_after_if: Option<&StopAfterIf>) -> (bool, Option<
         return (false, err_msg, stop_after_if.error_include_result);
     }
     return (false, None, false);
+}
+
+/// Takes the caller's executor: under the status-update tx a pool read would wait on a second
+/// connection, which a burst of completions holding every one never frees.
+async fn fetch_flow_args<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    flow: Uuid,
+) -> Result<HashMap<String, Box<RawValue>>, sqlx::Error> {
+    let args = sqlx::query_scalar!(
+        r#"
+            SELECT args AS "args: Json<HashMap<String, Box<RawValue>>>"
+            FROM v2_job
+            WHERE id = $1
+            "#,
+        flow
+    )
+    .fetch_one(db)
+    .await;
+    args.map(|flow_args| flow_args.map(|flow_args| flow_args.0).unwrap_or_default())
 }
 
 async fn get_id_ctx_for_expr<'c>(
@@ -405,6 +435,20 @@ async fn evaluate_stop_after_all_iters_if(
     Ok(())
 }
 
+const FAILURE_THRESHOLD_ERROR: &str = "FailureThresholdReached";
+const FAILURE_THRESHOLD_CANCELER: &str = "failure threshold";
+
+fn failure_threshold_message(threshold: u32, parallel: bool) -> String {
+    let s = if threshold == 1 { "" } else { "s" };
+    let mut message =
+        format!("Loop stopped after {threshold} failed iteration{s}, its failure threshold");
+    if parallel {
+        message
+            .push_str(". Iterations already running finished; those not yet started were canceled");
+    }
+    message
+}
+
 fn result_has_recover_true(nresult: Arc<Box<RawValue>>) -> bool {
     let recover = serde_json::from_str::<RecoveryObject>(nresult.get());
     return recover.map(|r| r.recover.unwrap_or(false)).unwrap_or(false);
@@ -421,11 +465,12 @@ pub async fn update_flow_status_after_job_completion_internal(
     canceled_by: Option<CanceledBy>,
     mut flow_job_duration: Option<FlowJobDuration>,
     result: Arc<Box<RawValue>>,
-    step_failure: StepFailureKind,
+    mut step_failure: StepFailureKind,
     same_worker_tx: &SameWorkerSender,
     worker_dir: &str,
     stop_early_override: Option<bool>,
     has_triggered_error_handler: bool,
+    mut recovered_by_child: bool,
     worker_name: &str,
     job_completed_tx: JobCompletedSender,
     flow_runners: Option<Arc<FlowRunners>>,
@@ -448,8 +493,10 @@ pub async fn update_flow_status_after_job_completion_internal(
         skip_if_stop_early,
         nresult,
         is_failure_step,
+        failure_step_recovers,
         _cleanup_module,
         chat_ai_info,
+        own_timeout,
     ) = {
         // tracing::debug!("UPDATE FLOW STATUS: {flow:?} {success} {result:?} {w_id} {depth}");
 
@@ -483,9 +530,8 @@ pub async fn update_flow_status_after_job_completion_internal(
              ))
          })?;
 
-        let flow_data = cache::job::fetch_flow(db, &job_kind, script_hash)
-            .or_else(|_| cache::job::fetch_preview_flow(db, &flow, raw_flow))
-            .await?;
+        let flow_data =
+            cache::job::fetch_flow_or_preview(db, &job_kind, script_hash, &flow, raw_flow).await?;
         let flow_value = flow_data.value();
 
         let module_step = Step::from_i32_and_len(old_status.step, old_status.modules.len());
@@ -537,15 +583,22 @@ pub async fn update_flow_status_after_job_completion_internal(
             if let Some(cached) = RESOLVED_FLOW_ENV_CACHE.get(&flow) {
                 Some(cached)
             } else {
-                resolve_flow_env_for_status_update(db, client, flow, w_id, flow_value)
-                    .await
-                    .map(|(env, is_cacheable)| {
-                        let arc = Arc::new(env);
-                        if is_cacheable {
-                            RESOLVED_FLOW_ENV_CACHE.insert(flow, arc.clone());
-                        }
-                        arc
-                    })
+                resolve_flow_env_for_status_update(
+                    db,
+                    client,
+                    flow,
+                    w_id,
+                    flow_value,
+                    old_status.no_inherited_flow_env,
+                )
+                .await
+                .map(|(env, is_cacheable)| {
+                    let arc = Arc::new(env);
+                    if is_cacheable {
+                        RESOLVED_FLOW_ENV_CACHE.insert(flow, arc.clone());
+                    }
+                    arc
+                })
             }
         } else {
             None
@@ -567,28 +620,53 @@ pub async fn update_flow_status_after_job_completion_internal(
         //     "UPDATE FLOW STATUS 2: {module_step:#?} {module_status:#?} {old_status:#?} "
         // );
 
-        let (is_loop, skip_loop_failures, parallelism, parallel_loop) =
-            if let FlowStatusModule::InProgress { iterator: Some(_), parallel, .. } = module_status
-            {
-                let value = current_module
-                    .as_ref()
-                    .and_then(|x| x.get_value_with_skip_failures().ok());
-                (
-                    true,
-                    value
-                        .as_ref()
-                        .and_then(|x| x.skip_failures)
-                        .unwrap_or(false),
-                    value.and_then(|x| x.parallelism),
-                    *parallel,
-                )
-            } else {
-                (false, false, None, false)
-            };
+        let (
+            is_loop,
+            skip_loop_failures,
+            failure_threshold,
+            parallelism,
+            parallel_loop,
+            loop_bounds,
+        ) = if let FlowStatusModule::InProgress { iterator: Some(iterator), parallel, .. } =
+            module_status
+        {
+            let value = current_module
+                .as_ref()
+                .and_then(|x| x.get_value_with_skip_failures().ok());
+            let skip_failures = value
+                .as_ref()
+                .and_then(|x| x.skip_failures)
+                .unwrap_or(false);
+            (
+                true,
+                skip_failures,
+                iterator
+                    .failure_threshold
+                    .filter(|t| skip_failures && *t > 0),
+                value.as_ref().and_then(|x| x.parallelism.clone()),
+                *parallel,
+                value.map(|x| {
+                    (
+                        x.max_iterations.filter(|m| *m > 0),
+                        x.max_duration_secs.filter(|m| *m > 0),
+                    )
+                }),
+            )
+        } else {
+            (false, false, None, None, false, None)
+        };
 
         let (is_branch_all, parallel_branchall) = match module_status {
             FlowStatusModule::InProgress { branchall: Some(_), parallel, .. } => (true, *parallel),
             _ => (false, false),
+        };
+        let parallelism = if parallel_branchall {
+            current_module
+                .as_ref()
+                .and_then(|x| x.get_value_with_skip_failures().ok())
+                .and_then(|x| x.parallelism)
+        } else {
+            parallelism
         };
 
         // 0 length flows are not failure steps
@@ -616,22 +694,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             }
         };
 
-        let args = Arc::pin(Lazy::new(async move {
-            let args = sqlx::query_scalar!(
-                r#"
-            SELECT args AS "args: Json<HashMap<String, Box<RawValue>>>"
-            FROM v2_job
-            WHERE id = $1
-            "#,
-                flow
-            )
-            .fetch_one(db)
-            .await;
-            let args =
-                args.map(|flow_args| flow_args.map(|flow_args| flow_args.0).unwrap_or_default());
-
-            args
-        }));
+        let args = Arc::pin(Lazy::new(fetch_flow_args(db, flow)));
 
         let from_result_to_args = |args: &Result<HashMap<String, Box<RawValue>>, sqlx::Error>| {
             let args = args
@@ -744,6 +807,79 @@ pub async fn update_flow_status_after_job_completion_internal(
             (false, None, false, false, false)
         };
 
+        // A while loop that reached its iteration or duration bound without its stop condition
+        // being met fails. The loop's start is the first iteration's start, which the module
+        // status persists, so the duration bound holds across worker restarts.
+        let loop_exhausted_msg = || match (module_status, loop_bounds) {
+            (
+                FlowStatusModule::InProgress {
+                    iterator: Some(FlowIterator { index, .. }),
+                    while_loop: true,
+                    parallel: false,
+                    flow_jobs_duration,
+                    ..
+                },
+                Some((max_iterations, max_duration_secs)),
+            ) if (success || skip_loop_failures) && !stop_early => {
+                let iterations = index + 1;
+                let started_at = flow_jobs_duration
+                    .as_ref()
+                    .and_then(|d| d.started_at.first().copied().flatten())
+                    .or_else(|| flow_job_duration.as_ref().map(|d| d.started_at));
+                let elapsed_secs =
+                    started_at.map(|s| (chrono::Utc::now() - s).num_milliseconds() as f64 / 1000.0);
+                let message = if max_iterations.is_some_and(|m| iterations >= m as usize) {
+                    Some(format!(
+                        "While loop reached its maximum of {iterations} iterations without its stop condition being met"
+                    ))
+                } else {
+                    match (max_duration_secs, elapsed_secs) {
+                        (Some(m), Some(e)) if e >= m as f64 => Some(format!(
+                            "While loop reached its maximum duration of {m}s ({e:.1}s elapsed, {iterations} iterations) without its stop condition being met"
+                        )),
+                        _ => None,
+                    }
+                };
+                message.map(|m| ("LoopExhausted", m))
+            }
+            _ => None,
+        };
+        // A sequential loop stops at the iteration that reaches its failure threshold.
+        let threshold_msg = match module_status {
+            FlowStatusModule::InProgress {
+                flow_jobs: Some(jobs),
+                flow_jobs_success: Some(jobs_success),
+                parallel: false,
+                ..
+            } if !success => failure_threshold.and_then(|threshold| {
+                let failed = jobs
+                    .iter()
+                    .zip(jobs_success)
+                    .filter(|(j, s)| *j != job_id_for_status && **s == Some(false))
+                    .count()
+                    + 1;
+                (failed >= threshold as usize).then(|| {
+                    (
+                        FAILURE_THRESHOLD_ERROR,
+                        failure_threshold_message(threshold, false),
+                    )
+                })
+            }),
+            _ => None,
+        };
+        let mut loop_err_msg = threshold_msg.or_else(loop_exhausted_msg);
+        let loop_error_value = |(name, message): &(&str, String)| {
+            Arc::new(to_raw_value(&serde_json::json!({
+                "error": { "name": name, "message": message }
+            })))
+        };
+        let mut loop_err = loop_err_msg.as_ref().map(loop_error_value);
+        // skip_failures tolerates failed iterations, not the loop failing as a whole.
+        let mut skip_loop_failures = skip_loop_failures && loop_err.is_none();
+        if loop_err.is_some() {
+            has_triggered_error_handler = false;
+        }
+
         let skip_seq_branch_failure = match module_status {
             FlowStatusModule::InProgress {
                 branchall: Some(BranchAllStatus { branch, .. }),
@@ -761,6 +897,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         add_time!(bench, "process module status START");
 
         let mut nresult = None;
+        let mut continued_on_error = None;
         let (inc_step_counter, new_status) = match module_status {
             FlowStatusModule::InProgress {
                 iterator,
@@ -818,6 +955,34 @@ pub async fn update_flow_status_after_job_completion_internal(
                                  "error while fetching iterator index: {e:#}"
                              ))
                          })?.ok_or_else(|| Error::internal_err(format!("requiring an index in InProgress for flow {flow} at step {}", old_status.step)))?;
+
+                        // Past the failure threshold, the iterations not started yet are cancelled:
+                        // those no worker has picked up, or that `parallelism` holds back. A
+                        // `suspend` is also an approval, whose iteration already ran a step: the
+                        // child job check keeps it, and any started iteration, out. An iteration a
+                        // worker picked up runs to its end, and the loop fails once all are in.
+                        // The count reads the row this transaction just updated.
+                        if let Some(threshold) = failure_threshold.filter(|_| !success) {
+                            sqlx::query!(
+                                "UPDATE v2_job_queue
+                                 SET canceled_by = $3, canceled_reason = $4, scheduled_for = now(), suspend = 0
+                                 WHERE id = ANY($2) AND workspace_id = $5 AND canceled_by IS NULL
+                                     AND (suspend > 0 OR NOT running)
+                                     AND NOT EXISTS (SELECT 1 FROM v2_job c WHERE c.parent_job = v2_job_queue.id)
+                                     AND (SELECT count(*) FROM v2_job_status s,
+                                             jsonb_array_elements(s.flow_status->'modules'->$6::int->'flow_jobs_success') e
+                                          WHERE s.id = $1 AND e = 'false'::jsonb) >= $7",
+                                flow,
+                                jobs.as_slice(),
+                                FAILURE_THRESHOLD_CANCELER,
+                                format!("the for loop reached its failure threshold of {threshold} failed iterations"),
+                                w_id,
+                                old_status.step,
+                                threshold as i64,
+                            )
+                            .execute(&mut *tx)
+                            .await?;
+                        }
 
                         // let status_for_debug = sqlx::query!(
                         //     "SELECT flow_status FROM v2_job_status WHERE id = $1",
@@ -939,6 +1104,20 @@ pub async fn update_flow_status_after_job_completion_internal(
                         }
                     }
                     let mut flow_jobs_duration = success_and_durations.1;
+
+                    let threshold_reached = failure_threshold.filter(|t| {
+                        flow_jobs_success.as_ref().is_some_and(|s| {
+                            s.iter().filter(|x| **x == Some(false)).count() >= *t as usize
+                        })
+                    });
+                    if let Some(threshold) = threshold_reached {
+                        loop_err_msg = Some((
+                            FAILURE_THRESHOLD_ERROR,
+                            failure_threshold_message(threshold, true),
+                        ));
+                        loop_err = loop_err_msg.as_ref().map(loop_error_value);
+                        skip_loop_failures = false;
+                    }
                     if let Some(flow_jobs_duration) = flow_jobs_duration.as_mut() {
                         let position = jobs.iter().position(|x| x == job_id_for_status);
                         flow_jobs_duration.set(position, &flow_job_duration);
@@ -975,7 +1154,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                         .as_ref()
                         .and_then(|x| x.stop_after_all_iters_if.as_ref())
                     {
-                        let args = from_result_to_args(args.as_ref().await.get_ref())?;
+                        let args = from_result_to_args(&fetch_flow_args(&mut *tx, flow).await)?;
                         // Isolate the reads in a savepoint on the same connection: the
                         // caller below swallows our error and keeps using `tx`, so a DB
                         // read failure must not leave the outer transaction aborted (that
@@ -1017,6 +1196,7 @@ pub async fn update_flow_status_after_job_completion_internal(
 
                     let new_status = if
                         !(stop_early && stop_early_err_msg.is_some() && !skip_if_stop_early) // if stop_early with error and NOT skip_if_stopped, mark as failure
+                        && loop_err.is_none()
                         && (
                                 skip_loop_failures
                                 || sqlx::query_scalar!(
@@ -1040,6 +1220,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                              job: job_id_for_status.clone(),
                              flow_jobs: Some(jobs.clone()),
                              flow_jobs_success: flow_jobs_success.clone(),
+                             flow_jobs_labels: module_status.flow_jobs_labels(),
                              flow_jobs_duration: flow_jobs_duration.clone(),
                              branch_chosen: None,
                              approvers: vec![],
@@ -1055,6 +1236,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                              job: job_id_for_status.clone(),
                              flow_jobs: Some(jobs.clone()),
                              flow_jobs_success: flow_jobs_success.clone(),
+                             flow_jobs_labels: module_status.flow_jobs_labels(),
                              flow_jobs_duration: flow_jobs_duration.clone(),
                              branch_chosen: None,
                              failed_retries: vec![],
@@ -1083,23 +1265,30 @@ pub async fn update_flow_status_after_job_completion_internal(
 
                     // for parallel branchall and forloop, we do not want to trigger the error handler again at the forloop/branchall node since it was already triggered at the leaf level
                     // so we want to ignore the has_triggered_error_handler flag at the forloop/branchall node and reset it based on if the node is a success or failure
-                    if !success && flow_value.failure_module.is_some() {
+                    if !success && flow_value.failure_module.is_some() && loop_err.is_none() {
                         has_triggered_error_handler = true;
                     } else {
                         has_triggered_error_handler = false;
                     }
+                    // Recovered iterations are stored as successes, so a failed parallel
+                    // node failed on an iteration that did not recover.
+                    recovered_by_child = false;
                     (success, Some(new_status))
                 } else {
                     add_time!(bench, "handle parallel flow start");
                     tx.commit().await?;
 
                     if parallelism.is_some() {
+                        // Only a child that has not started yet: one at its first step, or a
+                        // failed-only restart's iteration still at the step it resumes from.
                         sqlx::query!(
                             "UPDATE v2_job_queue q SET suspend = 0
                              FROM v2_job j, v2_job_status f
                              WHERE q.workspace_id = $1 AND q.suspend = $3 AND j.parent_job = $2
                                  AND f.id = j.id AND q.id = j.id
-                                 AND (f.flow_status->'step')::int = 0",
+                                 AND ((f.flow_status->'step')::int = 0
+                                     OR f.flow_status->'modules'->((f.flow_status->'step')::int)->>'id'
+                                         = f.flow_status->'restarted_from'->>'step_id')",
                             w_id,
                             flow,
                             nindex
@@ -1131,7 +1320,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                 }
             }
             FlowStatusModule::InProgress {
-                iterator: Some(FlowIterator { index, itered_len, itered }),
+                iterator: Some(FlowIterator { index, itered_len, itered, .. }),
                 flow_jobs_success,
                 flow_jobs,
                 while_loop,
@@ -1146,6 +1335,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                 (*while_loop || *index + 1 < itered_len)
                     && (success || skip_loop_failures)
                     && !stop_early
+                    && loop_err.is_none()
             } =>
             {
                 if let Some(jobs) = flow_jobs {
@@ -1207,7 +1397,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                         .as_ref()
                         .and_then(|x| x.stop_after_all_iters_if.as_ref())
                     {
-                        let args = from_result_to_args(args.as_ref().await.get_ref())?;
+                        let args = from_result_to_args(&fetch_flow_args(&mut *tx, flow).await)?;
 
                         // See the matching savepoint comment above: isolate the reads so a
                         // DB read failure (whose error the caller swallows) cannot abort
@@ -1273,6 +1463,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                 if (success
                     || (flow_jobs.is_some() && (skip_loop_failures || skip_seq_branch_failure)))
                     && !(stop_early && stop_early_err_msg.is_some() && !skip_if_stop_early)
+                    && loop_err.is_none()
                 {
                     let is_skipped = (stop_early && skip_if_stop_early)
                         || if current_module.as_ref().is_some_and(|m| m.skip_if.is_some()) {
@@ -1288,6 +1479,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                             job: job_id_for_status.clone(),
                             flow_jobs,
                             flow_jobs_success,
+                            flow_jobs_labels: module_status.flow_jobs_labels(),
                             flow_jobs_duration,
                             branch_chosen,
                             approvers: vec![],
@@ -1309,12 +1501,12 @@ pub async fn update_flow_status_after_job_completion_internal(
                             .unwrap_or_default();
 
                         tracing::info!("update flow status on retry: {retry:#?} ");
-                        let args = from_result_to_args(args.as_ref().await.get_ref())?;
+                        let args = from_result_to_args(&fetch_flow_args(&mut *tx, flow).await)?;
 
                         evaluate_retry(
                             &retry,
                             &old_status.retry,
-                            result.clone(),
+                            loop_err.clone().unwrap_or_else(|| result.clone()),
                             Marc::new(args),
                             resolved_flow_env.as_deref(),
                             Some(client),
@@ -1324,7 +1516,13 @@ pub async fn update_flow_status_after_job_completion_internal(
                     } else {
                         false
                     };
-                    if stop_early && stop_early_err_msg.is_some() {
+                    if inc {
+                        continued_on_error = Some(ContinuedOnError {
+                            id: module_status.id(),
+                            job: *job_id_for_status,
+                        });
+                    }
+                    if (stop_early && stop_early_err_msg.is_some()) || loop_err.is_some() {
                         // if stop_early with error message, we need to set explictely success to false as this function was called with success = true as the job succeeded
                         success = false;
                     }
@@ -1335,6 +1533,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                             job: job_id_for_status.clone(),
                             flow_jobs,
                             flow_jobs_success,
+                            flow_jobs_labels: module_status.flow_jobs_labels(),
                             flow_jobs_duration,
                             branch_chosen,
                             failed_retries: old_status.retry.failed_jobs.clone(),
@@ -1365,37 +1564,57 @@ pub async fn update_flow_status_after_job_completion_internal(
             )));
         }
 
+        if loop_err.is_some() {
+            nresult = loop_err.clone();
+        }
+
         let step_counter = if inc_step_counter {
-            sqlx::query!(
-                "UPDATE v2_job_status
-                 SET flow_status = JSONB_SET(flow_status, ARRAY['step'], $1)
-                 WHERE id = $2",
-                json!(old_status.step + 1),
-                flow
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                Error::internal_err(format!("error while setting flow index for {flow}: {e:#}"))
-            })?;
             old_status.step + 1
         } else {
             old_status.step
         };
-
-        // tracing::error!(
-        //     "step_counter: {:?} {} {inc_step_counter} {flow}",
-        //     step_counter,
-        //     old_status.step,
-        // );
-        // panic!("stop");
 
         /* is_last_step is true when the step_counter (the next step index) is an invalid index */
         let is_last_step = usize::try_from(step_counter)
             .map(|i| !(..old_status.modules.len()).contains(&i))
             .unwrap_or(true);
 
-        if let Some(new_status) = new_status.as_ref() {
+        let nresult = if let Some(nresult) = nresult {
+            // can be some either with early stop error or with the flow jobs results (was fetched to evaluate stop_early_after_all_iters but evaluated to false)
+            nresult
+        } else {
+            match &new_status {
+                Some(FlowStatusModule::Success { flow_jobs: Some(jobs), .. })
+                | Some(FlowStatusModule::Failure { flow_jobs: Some(jobs), .. }) => {
+                    Arc::new(retrieve_flow_jobs_results(&mut *tx, w_id, jobs).await?)
+                }
+                _ => result.clone(),
+            }
+        };
+
+        let remove_retry = old_status.retry.fail_count > 0
+            && matches!(&new_status, Some(FlowStatusModule::Success { .. }));
+
+        let special_step_status = new_status
+            .as_ref()
+            .filter(|_| is_failure_step || module_step.is_preprocessor_step());
+
+        let flow_job = if let Some(new_status) = special_step_status {
+            if inc_step_counter {
+                sqlx::query!(
+                    "UPDATE v2_job_status
+                     SET flow_status = JSONB_SET(flow_status, ARRAY['step'], $1)
+                     WHERE id = $2",
+                    json!(step_counter),
+                    flow
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    Error::internal_err(format!("error while setting flow index for {flow}: {e:#}"))
+                })?;
+            }
+
             if is_failure_step {
                 let parent_module = sqlx::query_scalar!(
                      "SELECT flow_status->'failure_module'->>'parent_module' FROM v2_job_status WHERE id = $1",
@@ -1425,7 +1644,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                         "error while setting flow status in failure step: {e:#}"
                     ))
                 })?;
-            } else if module_step.is_preprocessor_step() {
+            } else {
                 sqlx::query!(
                     "UPDATE v2_job_status
                      SET flow_status = JSONB_SET(flow_status, ARRAY['preprocessor_module'], $1)
@@ -1440,69 +1659,77 @@ pub async fn update_flow_status_after_job_completion_internal(
                         "error while setting flow status in preprocessing step: {e:#}"
                     ))
                 })?;
-            } else {
+            }
+
+            if remove_retry {
                 sqlx::query!(
                     "UPDATE v2_job_status
-                     SET flow_status = JSONB_SET(flow_status, ARRAY['modules', $1::TEXT], $2)
-                     WHERE id = $3",
-                    old_status.step.to_string(),
-                    json!(new_status),
+                     SET flow_status = flow_status - 'retry'
+                     WHERE id = $1",
                     flow
                 )
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| {
-                    Error::internal_err(format!("error while setting new flow status: {e:#}"))
-                })?;
-
-                if let Some(job_result) = new_status.job_result() {
-                    sqlx::query!(
-                         "UPDATE v2_job_status
-                         SET flow_leaf_jobs = JSONB_SET(coalesce(flow_leaf_jobs, '{}'::jsonb), ARRAY[$1::TEXT], $2)
-                         WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $3), $3) = id",
-                         new_status.id(),
-                         json!(job_result),
-                         flow
-                     )
-                     .execute(&mut *tx)
-                     .await.map_err(|e| {
-                         Error::internal_err(format!(
-                             "error while setting leaf jobs: {e:#}"
-                         ))
-                     })?;
-                }
+                .context("remove flow status retry")?;
             }
-        }
 
-        let nresult = if let Some(nresult) = nresult {
-            // can be some either with early stop error or with the flow jobs results (was fetched to evaluate stop_early_after_all_iters but evaluated to false)
-            nresult
+            get_mini_pulled_job(&mut *tx, &flow).await?
         } else {
-            match &new_status {
-                Some(FlowStatusModule::Success { flow_jobs: Some(jobs), .. })
-                | Some(FlowStatusModule::Failure { flow_jobs: Some(jobs), .. }) => {
-                    Arc::new(retrieve_flow_jobs_results(&mut *tx, w_id, jobs).await?)
+            let module_status = new_status
+                .as_ref()
+                .map(|s| (old_status.step.to_string(), json!(s)));
+            let leaf_job = new_status
+                .as_ref()
+                .and_then(|s| s.job_result().map(|r| (s.id(), json!(r))));
+
+            let flow_job = if inc_step_counter || module_status.is_some() || remove_retry {
+                match advance_flow_status(
+                    &mut tx,
+                    flow,
+                    inc_step_counter.then_some(step_counter),
+                    module_status,
+                    leaf_job.as_ref(),
+                    remove_retry,
+                )
+                .await?
+                {
+                    Some(flow_job) => Some(flow_job),
+                    None => get_mini_pulled_job(&mut *tx, &flow).await?,
                 }
-                _ => result.clone(),
+            } else {
+                get_mini_pulled_job(&mut *tx, &flow).await?
+            };
+
+            // The leaf jobs of a subflow are kept on its innermost root's row, which the
+            // statement above does not touch.
+            let innermost_root = flow_job
+                .as_ref()
+                .and_then(|j| j.flow_innermost_root_job)
+                .filter(|root| *root != flow);
+            if let (Some((leaf_id, leaf_result)), Some(root)) = (leaf_job, innermost_root) {
+                sqlx::query!(
+                    "UPDATE v2_job_status
+                     SET flow_leaf_jobs = JSONB_SET(coalesce(flow_leaf_jobs, '{}'::jsonb), ARRAY[$1::TEXT], $2)
+                     WHERE id = $3",
+                    leaf_id,
+                    leaf_result,
+                    root
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::internal_err(format!("error while setting leaf jobs: {e:#}")))?;
             }
+
+            // Written after the flow's own row, keeping the child-to-ancestor lock order of
+            // every flow completion.
+            if let (Some(entry), Some(flow_job)) = (continued_on_error, flow_job.as_ref()) {
+                record_continued_on_error(&mut tx, get_root_job_id(flow_job), entry).await?;
+            }
+
+            flow_job
         };
 
-        if old_status.retry.fail_count > 0
-            && matches!(&new_status, Some(FlowStatusModule::Success { .. }))
-        {
-            sqlx::query!(
-                "UPDATE v2_job_status
-                 SET flow_status = flow_status - 'retry'
-                 WHERE id = $1",
-                flow
-            )
-            .execute(&mut *tx)
-            .await
-            .context("remove flow status retry")?;
-        }
-
-        let flow_job = get_mini_pulled_job(&mut *tx, &flow)
-            .await?
+        let flow_job = flow_job
             .ok_or_else(|| Error::internal_err(format!("requiring flow to be in the queue")))?;
         tx.commit().await?;
 
@@ -1520,15 +1747,6 @@ pub async fn update_flow_status_after_job_completion_internal(
                         .is_some_and(|ck| ck.contains("$args"))
             });
             let require_args = concurrency_requires_args || has_debouncing;
-            let mut tag = tag_and_concurrency_key.as_ref().and_then(|x| x.tag.clone());
-            // `$workspace` does not depend on the preprocessor's output, so it has to resolve even
-            // when nothing forced us to fetch args. Leaving it to the `$args` branch below writes a
-            // `$workspace`-only tag back verbatim, naming a queue no worker serves.
-            if let Some(t) = tag.as_ref().filter(|t| t.contains("$workspace")) {
-                let tag_ws =
-                    windmill_queue::tags::tag_workspace_id(&flow_job.workspace_id, db).await;
-                tag = Some(t.replace("$workspace", &tag_ws));
-            }
             let concurrency_key = tag_and_concurrency_key
                 .as_ref()
                 .and_then(|x| x.concurrency_key.clone());
@@ -1576,10 +1794,6 @@ pub async fn update_flow_status_after_job_completion_internal(
                     )
                     .await?;
                 }
-                if let Some(t) = tag {
-                    // `$workspace` is already resolved above; this fills in `$args`.
-                    tag = Some(interpolate_args(t, &args, &flow_job.workspace_id));
-                }
             } else if concurrent_limit.is_some() {
                 insert_concurrency_key_capped(
                     &flow_job.workspace_id,
@@ -1593,6 +1807,33 @@ pub async fn update_flow_status_after_job_completion_internal(
                 )
                 .await?;
             }
+
+            // Resolved as `push` resolves a tag, so a `$flow_expr[...]` or empty one comes out as
+            // `None` and the job keeps its current tag instead of queueing on the literal text.
+            let tag = match tag_and_concurrency_key
+                .as_ref()
+                .and_then(|x| x.tag.as_deref())
+            {
+                // `run_flow` checked this tag for whoever ran the flow, an `$args[...]` in it as
+                // written since only this point knows its values: an entry admitting it as
+                // written admits every value here.
+                Some(t) => {
+                    let no_args = HashMap::new();
+                    let args = PushArgs::from(fetched_args.as_ref().unwrap_or(&no_args));
+                    match resolve_push_tag(t, &args, &flow_job.workspace_id, db).await {
+                        Some(t) => Some(
+                            windmill_queue::tags::apply_dev_workspace_suffix(
+                                t,
+                                &flow_job.workspace_id,
+                                db,
+                            )
+                            .await?,
+                        ),
+                        None => None,
+                    }
+                }
+                None => None,
+            };
 
             let scheduled_for: Option<chrono::DateTime<chrono::Utc>> = {
                 #[cfg(feature = "private")]
@@ -1635,10 +1876,24 @@ pub async fn update_flow_status_after_job_completion_internal(
                         );
                         None
                     });
+                // The limit itself is re-applied through the job's columns below; only the
+                // behaviour on reaching it has no column and must ride in the handle.
+                let concurrency_hash = windmill_common::runnable_settings::ConcurrencySettings {
+                    on_concurrency_limit: flow_value.concurrency_settings.on_concurrency_limit,
+                    ..Default::default()
+                }
+                .insert_cached(db)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!(
+                        "Failed to insert concurrency settings for post-preprocessing: {e:#}"
+                    );
+                    None
+                });
                 windmill_common::runnable_settings::insert_rs(
                     windmill_common::runnable_settings::RunnableSettings {
                         debouncing_settings: debouncing_hash,
-                        concurrency_settings: None,
+                        concurrency_settings: concurrency_hash,
                         retry_settings: None,
                     },
                     db,
@@ -1723,7 +1978,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             let should_retry = evaluate_retry(
                 retry_config,
                 &old_status.retry,
-                result.clone(),
+                loop_err.clone().unwrap_or_else(|| result.clone()),
                 Marc::new(args),
                 resolved_flow_env.as_deref(),
                 Some(client),
@@ -1744,7 +1999,16 @@ pub async fn update_flow_status_after_job_completion_internal(
             && step_failure.honors_step_error_policy()
             && (skip_seq_branch_failure || skip_loop_failures || continue_on_error);
 
+        // A flow cancelled by its own timeout still runs its failure module, once, before it
+        // ends, whatever its loops' stop conditions say. The subflows and loop iterations
+        // cancelled with it just stop, so `has_triggered_error_handler` (set on a parallel node,
+        // whose iterations normally run the handler) must not hold it back.
+        let own_timeout = cancelled_by_own_timeout(db, &flow_job).await?;
+        let timeout_to_failure_module =
+            own_timeout && !is_failure_step && flow_value.failure_module.is_some();
+
         let should_continue_flow = match success {
+            _ if timeout_to_failure_module => true,
             _ if stop_early => stop_early_err_msg.is_some() && flow_value.failure_module.is_some(), // if stop_early_err_msg some, we want to trigger the error handler before stopping the flow, if any
             _ if flow_job.is_canceled() => false,
             true => !is_last_step,
@@ -1777,6 +2041,26 @@ pub async fn update_flow_status_after_job_completion_internal(
             success = true;
         }
 
+        // The timeout error is what the failure module and a calling step see, with or without a
+        // failure module, as a script's timeout is an `ExecutionErr` to its caller.
+        let nresult = if own_timeout && !is_failure_step {
+            if timeout_to_failure_module {
+                step_failure = StepFailureKind::FlowTimeout;
+            }
+            let message = format!(
+                "flow terminated due to timeout: {}",
+                flow_job
+                    .canceled_reason
+                    .as_deref()
+                    .unwrap_or("the flow exceeded its timeout")
+            );
+            Arc::new(to_raw_value(
+                &json!({ "error": { "name": "ExecutionErr", "message": message } }),
+            ))
+        } else {
+            nresult
+        };
+
         tracing::info!(id = %flow_job.id, root_id = %job_root, success = %success, stop_early = %stop_early, is_last_step = %is_last_step, step_failure = ?step_failure,
              skip_seq_branch_failure = %skip_seq_branch_failure, skip_loop_failures = %skip_loop_failures,
              current_module_id = %current_module.map(|x| x.id.clone()).unwrap_or_default(),
@@ -1793,6 +2077,14 @@ pub async fn update_flow_status_after_job_completion_internal(
             _ => false,
         };
 
+        let failure_step_recovers = is_failure_step && result_has_recover_true(nresult.clone());
+        // An error this flow raises on its own (a stop predicate's error message, a while loop
+        // reaching its bound, a for loop reaching its failure threshold) is a new failure that
+        // no error handler recovered or saw yet.
+        if stop_early_err_msg.is_some() || loop_err_msg.is_some() {
+            recovered_by_child = false;
+        }
+
         let chat_ai_info = ChatAiInfo {
             chat_input_enabled: old_status.chat_input_enabled.unwrap_or(false),
             conversation_id: old_status.memory_id,
@@ -1807,13 +2099,19 @@ pub async fn update_flow_status_after_job_completion_internal(
             skip_if_stop_early,
             nresult,
             is_failure_step,
+            failure_step_recovers,
             old_status.cleanup_module,
             chat_ai_info,
+            own_timeout,
         )
     };
 
     let flow_job = Arc::new(flow_job);
 
+    // An inner flow that ends on a recovered failure stays failed, as parents read their
+    // children's stored status (a parallel node counts its iterations' statuses), so only the
+    // root flow turns green.
+    let ends_root = !(flow_job.is_flow_step() && flow_job.parent_job.is_some());
     let done = if !should_continue_flow {
         {
             let logs = if flow_job.is_canceled() {
@@ -1821,7 +2119,9 @@ pub async fn update_flow_status_after_job_completion_internal(
             } else if stop_early {
                 format!("Flow job stopped early because of a stop early predicate returning true\n")
             } else if is_failure_step {
-                format!("Flow job completed with error, and error handler was triggered.\nIt completed with {}, and with recover: {}\n", if success { "success" } else { "error" }, result_has_recover_true(nresult.clone()))
+                format!("Flow job completed with error, and error handler was triggered.\nIt completed with {}, and with recover: {}\n", if success { "success" } else { "error" }, failure_step_recovers)
+            } else if !success && recovered_by_child && ends_root {
+                format!("Flow job completed with success: the step that failed had its error recovered by the error handler (recover: true)\n")
             } else {
                 format!(
                     "Flow job completed with {}\n",
@@ -2005,7 +2305,8 @@ pub async fn update_flow_status_after_job_completion_internal(
 
             if flow_job.cache_ttl.is_some() && success {
                 let flow = RawData::Flow(flow_data.clone());
-                let cached_res_path = cached_result_path(db, client, &flow_job, Some(&flow)).await;
+                let cached_res_path =
+                    cached_result_path(db, client, &flow_job, Some(&flow)).await?;
 
                 save_in_cache(
                     db,
@@ -2017,7 +2318,11 @@ pub async fn update_flow_status_after_job_completion_internal(
                 .await;
             }
 
-            let success = success && (!is_failure_step || result_has_recover_true(nresult.clone()));
+            let success = if is_failure_step {
+                success && failure_step_recovers
+            } else {
+                success || (recovered_by_child && ends_root)
+            };
 
             add_time!(bench, "flow status update 1");
 
@@ -2025,6 +2330,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             add_tool_message_to_conversation(
                 db,
                 &job_id_for_status,
+                flow,
                 success,
                 skipped,
                 chat_ai_info.is_ai_agent_step,
@@ -2034,8 +2340,8 @@ pub async fn update_flow_status_after_job_completion_internal(
                 chat_ai_info.conversation_id,
             )
             .await?;
-            let (duration, wac_job_ids) = if success {
-                let (_, duration, wac_job_ids) = add_completed_job(
+            let duration = if success {
+                let (_, span) = add_completed_job(
                     db,
                     &cflow_job,
                     true,
@@ -2049,9 +2355,9 @@ pub async fn update_flow_status_after_job_completion_internal(
                     false,
                 )
                 .await?;
-                (duration, wac_job_ids)
+                span.duration_ms
             } else {
-                let (_, duration, wac_job_ids) = add_completed_job(
+                let (_, span) = add_completed_job(
                     db,
                     &cflow_job,
                     false,
@@ -2069,30 +2375,11 @@ pub async fn update_flow_status_after_job_completion_internal(
                     false,
                 )
                 .await?;
-                (duration, wac_job_ids)
+                span.duration_ms
             };
             flow_job_duration = flow_job
                 .started_at
                 .map(|x| FlowJobDuration { started_at: x, duration_ms: duration });
-
-            // If this flow is a WAC child (not a flow step, has parent),
-            // notify the WAC parent of completion.
-            if !flow_job.is_flow_step() {
-                if let Some(parent_job) = flow_job.parent_job {
-                    if let Some(job_ids) = wac_job_ids {
-                        let _ = crate::result_processor::handle_wac_child_completion(
-                            db,
-                            &flow_job.id,
-                            parent_job,
-                            &flow_job.workspace_id,
-                            nresult.clone(),
-                            success,
-                            job_ids,
-                        )
-                        .await;
-                    }
-                }
-            }
         }
         true
     } else {
@@ -2136,6 +2423,8 @@ pub async fn update_flow_status_after_job_completion_internal(
                 .await;
                 // override prior child's success so the parent learns this flow failed
                 success = false;
+                // a new failure, which no error handler recovered
+                recovered_by_child = false;
                 true
             }
             Ok(_) => false,
@@ -2155,8 +2444,15 @@ pub async fn update_flow_status_after_job_completion_internal(
                     RecUpdateFlowStatusAfterJobCompletion {
                         flow: parent_job,
                         job_id_for_status: flow,
-                        success: success && !is_failure_step,
-                        canceled_by: if !success { canceled_by.clone() } else { None },
+                        // A subflow that timed out is a failed step to its parent, as a script
+                        // that timed out is, whatever its last step's error policy, and not a
+                        // cancellation of the parent.
+                        success: success && !is_failure_step && !own_timeout,
+                        canceled_by: if !success && !own_timeout {
+                            canceled_by.clone()
+                        } else {
+                            None
+                        },
                         flow_job_duration: flow_job_duration.clone(),
                         result: nresult.clone(),
                         stop_early_override: if stop_early {
@@ -2165,6 +2461,8 @@ pub async fn update_flow_status_after_job_completion_internal(
                             None
                         },
                         has_triggered_error_handler: has_triggered_error_handler || is_failure_step,
+                        recovered_by_child: failure_step_recovers
+                            || (recovered_by_child && !success),
                     },
                 ));
             }
@@ -2221,6 +2519,7 @@ fn extract_chat_message_from_flow_result(result: &RawValue) -> error::Result<Opt
 async fn add_tool_message_to_conversation(
     db: &DB,
     job_id: &Uuid,
+    flow: Uuid,
     success: bool,
     skipped: bool,
     is_ai_agent_step: bool,
@@ -2249,11 +2548,13 @@ async fn add_tool_message_to_conversation(
                 add_message_to_conversation_tx(
                     &mut tx,
                     conversation_id,
-                    Some(job_id.clone()),
+                    Some(*job_id),
+                    flow,
                     &content,
                     MessageType::Assistant,
                     None,
                     success,
+                    None,
                 )
                 .await?;
                 tx.commit().await?;
@@ -2308,6 +2609,136 @@ async fn set_success_and_duration_in_flow_job_success<'c>(
         }
     }
     Ok(())
+}
+
+/// Records on the root flow a step that failed and that its flow went past because of
+/// `continue_on_error`, so that the failure shows on the root run without expanding the
+/// subflow it happened in.
+async fn record_continued_on_error(
+    tx: &mut Transaction<'_, Postgres>,
+    root: Uuid,
+    entry: ContinuedOnError,
+) -> error::Result<()> {
+    sqlx::query!(
+        "UPDATE v2_job_status
+         SET flow_status = JSONB_SET(
+             flow_status,
+             ARRAY['continued_on_error'],
+             COALESCE(flow_status->'continued_on_error', '[]'::jsonb) || JSONB_BUILD_ARRAY($2::jsonb)
+         )
+         WHERE id = $1
+           AND flow_status IS NOT NULL
+           AND JSONB_ARRAY_LENGTH(COALESCE(flow_status->'continued_on_error', '[]'::jsonb)) < $3",
+        root,
+        json!(entry),
+        MAX_CONTINUED_ON_ERROR,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| {
+        Error::internal_err(format!(
+            "error while recording continued_on_error on root flow {root}: {e:#}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Applies a step's edits to the flow's `v2_job_status` row and reads the flow back, in one
+/// statement: every UPDATE of that row writes a new row version carrying the whole
+/// `flow_status`, so the edits must not be split. `leaf_job` is only written here when the flow
+/// is its own innermost root; otherwise it belongs on the root's row and the caller writes it
+/// there. `Ok(None)` means nothing was written because the flow has no queued `v2_job_status`
+/// row; the caller then reads the flow with `get_mini_pulled_job`, whose LEFT JOIN still returns
+/// a queued flow that lacks a status row.
+async fn advance_flow_status(
+    tx: &mut Transaction<'_, Postgres>,
+    flow: Uuid,
+    step: Option<i32>,
+    module_status: Option<(String, Value)>,
+    leaf_job: Option<&(String, Value)>,
+    remove_retry: bool,
+) -> error::Result<Option<MiniPulledJob>> {
+    // An edit that does not apply gets an empty path, which JSONB_SET treats as a no-op. Its
+    // value must stay JSON `null`, never SQL NULL: JSONB_SET is strict and would null the whole
+    // `flow_status`. Each edit stays a JSONB_SET on its own path so that a malformed
+    // `flow_status` fails exactly as the equivalent separate UPDATEs would.
+    let (step_path, step) = match step {
+        Some(step) => (vec!["step"], json!(step)),
+        None => (vec![], Value::Null),
+    };
+    let (module_path, module_status) = match &module_status {
+        Some((index, status)) => (vec!["modules", index.as_str()], status),
+        None => (vec![], &Value::Null),
+    };
+    let (leaf_id, leaf_result) = leaf_job.map(|(id, r)| (id.as_str(), r)).unzip();
+    let removed_keys: &[&str] = if remove_retry { &["retry"] } else { &[] };
+
+    sqlx::query_as!(
+        MiniPulledJob,
+        "UPDATE v2_job_status SET
+            flow_status = JSONB_SET(
+                JSONB_SET(v2_job_status.flow_status, $2::TEXT[], $3),
+                $4::TEXT[], $5
+            ) - $6::TEXT[],
+            flow_leaf_jobs = CASE
+                WHEN $7::TEXT IS NULL
+                    OR COALESCE(v2_job.flow_innermost_root_job, v2_job_status.id) <> v2_job_status.id
+                THEN v2_job_status.flow_leaf_jobs
+                ELSE JSONB_SET(COALESCE(v2_job_status.flow_leaf_jobs, '{}'::JSONB), ARRAY[$7::TEXT], $8) END
+        FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id
+            LEFT JOIN job_perms ON job_perms.job_id = v2_job_queue.id
+        WHERE v2_job_status.id = $1 AND v2_job_queue.id = $1
+        RETURNING
+            v2_job_queue.workspace_id,
+            v2_job_queue.id,
+            v2_job.args as \"args: sqlx::types::Json<HashMap<String, Box<RawValue>>>\",
+            v2_job.parent_job,
+            v2_job.created_by,
+            v2_job_queue.started_at,
+            v2_job_queue.runnable_settings_handle,
+            v2_job_queue.scheduled_for,
+            v2_job.runnable_path,
+            v2_job.kind as \"kind: JobKind\",
+            v2_job.runnable_id as \"runnable_id: ScriptHash\",
+            v2_job_queue.canceled_reason,
+            v2_job_queue.canceled_by,
+            v2_job.permissioned_as,
+            v2_job.permissioned_as_email,
+            v2_job_status.flow_status as \"flow_status: sqlx::types::Json<Box<RawValue>>\",
+            v2_job.tag,
+            v2_job.script_lang as \"script_lang: ScriptLang\",
+            v2_job.same_worker,
+            v2_job.pre_run_error,
+            v2_job.concurrent_limit,
+            v2_job.concurrency_time_window_s,
+            v2_job.flow_innermost_root_job,
+            v2_job.root_job,
+            v2_job.timeout,
+            v2_job.flow_step_id,
+            v2_job.cache_ttl,
+            v2_job_queue.cache_ignore_s3_path,
+            v2_job_queue.priority,
+            v2_job.preprocessed,
+            v2_job.script_entrypoint_override,
+            v2_job.trigger,
+            v2_job.trigger_kind as \"trigger_kind: TriggerKindLabel\",
+            v2_job.visible_to_owner,
+            NULL as permissioned_as_end_user_email,
+            NULL::boolean as viewer_data_access,
+            job_perms.job_token_scopes,
+            NULL::varchar as mcp_client",
+        flow,
+        &step_path as &[&str],
+        step,
+        &module_path as &[&str],
+        module_status,
+        removed_keys as &[&str],
+        leaf_id,
+        leaf_result,
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| Error::internal_err(format!("error while setting new flow status: {e:#}")))
 }
 
 async fn retrieve_flow_jobs_results<'c>(
@@ -2505,6 +2936,37 @@ fn root_flow_id_for(flow_job: &MiniPulledJob) -> Uuid {
     flow_job.flow_innermost_root_job.unwrap_or(flow_job.id)
 }
 
+/// The step's mock, if this run uses it. A `preview_only` mock applies when the run was started
+/// as a flow preview, so to every job under a preview root, deployed subflows included: the
+/// innermost root cannot be used, since an inline loop body is pushed as a raw flow, which is a
+/// `FlowPreview` job even inside a deployed run.
+async fn applied_mock<'a>(
+    module: &'a FlowModule,
+    flow_job: &MiniPulledJob,
+    db: &DB,
+) -> error::Result<Option<&'a windmill_common::flows::Mock>> {
+    let Some(mock) = module.mock.as_ref().filter(|m| m.enabled) else {
+        return Ok(None);
+    };
+    if !mock.preview_only {
+        return Ok(Some(mock));
+    }
+    let root = get_root_job_id(flow_job);
+    let in_preview = if root == flow_job.id {
+        matches!(flow_job.kind, JobKind::FlowPreview)
+    } else {
+        sqlx::query_scalar!(
+            "SELECT kind = 'flowpreview' AS \"in_preview!\" FROM v2_job WHERE id = $1",
+            root
+        )
+        .fetch_optional(db)
+        .warn_after_seconds(3)
+        .await?
+        .unwrap_or(false)
+    };
+    Ok(in_preview.then_some(mock))
+}
+
 async fn fetch_root_flow_id(db: &DB, flow_id: Uuid) -> Uuid {
     sqlx::query_scalar!(
         "SELECT flow_innermost_root_job FROM v2_job WHERE id = $1",
@@ -2534,6 +2996,7 @@ async fn resolve_flow_env_for_status_update(
     flow_job_id: Uuid,
     workspace_id: &str,
     flow_value: &FlowValue,
+    no_inherited_flow_env: bool,
 ) -> Option<(HashMap<String, Box<RawValue>>, bool)> {
     // Fetch the env source. For the inherited path, we first need to know whether the
     // flow even has a parent — `fetch_root_flow_env` runs a recursive CTE on `v2_job`
@@ -2542,6 +3005,8 @@ async fn resolve_flow_env_for_status_update(
     let (env, mini): (HashMap<String, Box<RawValue>>, Option<MiniPulledJob>) =
         if let Some(ref e) = flow_value.flow_env {
             (e.clone(), None)
+        } else if no_inherited_flow_env {
+            return None;
         } else {
             let mini = match get_mini_pulled_job(db, &flow_job_id).await {
                 Ok(Some(j)) => j,
@@ -2555,7 +3020,13 @@ async fn resolve_flow_env_for_status_update(
                 // No own flow_env and no parent to inherit from — nothing to resolve.
                 return None;
             }
-            let env = fetch_root_flow_env(db, flow_job_id, workspace_id).await?;
+            let env = match fetch_root_flow_env(db, flow_job_id, workspace_id).await {
+                Ok(env) => env?,
+                Err(e) => {
+                    tracing::warn!("Failed to look up the inherited flow_env: {e:#}");
+                    return None;
+                }
+            };
             (env, Some(mini))
         };
     if env.is_empty() {
@@ -2621,14 +3092,16 @@ async fn fetch_root_flow_env(
     db: &DB,
     flow_job_id: Uuid,
     workspace_id: &str,
-) -> Option<HashMap<String, Box<RawValue>>> {
+) -> Result<Option<HashMap<String, Box<RawValue>>>, sqlx::Error> {
+    // Versions are matched by id alone (a deleted flow's are set aside off its path); only
+    // these kinds hold a flow version in `runnable_id`.
     sqlx::query_scalar!(
-        r#"WITH RECURSIVE chain(id, parent_job, flow_innermost_root_job, runnable_id, runnable_path, raw_flow, depth) AS (
-            SELECT id, parent_job, flow_innermost_root_job, runnable_id, runnable_path, raw_flow, 0
+        r#"WITH RECURSIVE chain(id, parent_job, flow_innermost_root_job, runnable_id, kind, raw_flow, depth) AS (
+            SELECT id, parent_job, flow_innermost_root_job, runnable_id, kind, raw_flow, 0
             FROM v2_job
             WHERE id = $1 AND workspace_id = $2
             UNION ALL
-            SELECT j.id, j.parent_job, j.flow_innermost_root_job, j.runnable_id, j.runnable_path, j.raw_flow, c.depth + 1
+            SELECT j.id, j.parent_job, j.flow_innermost_root_job, j.runnable_id, j.kind, j.raw_flow, c.depth + 1
             FROM v2_job j
             JOIN chain c
                 ON j.id = COALESCE(c.flow_innermost_root_job, c.parent_job)
@@ -2644,7 +3117,7 @@ async fn fetch_root_flow_env(
          FROM chain
          LEFT JOIN flow_version
              ON flow_version.id = chain.runnable_id
-            AND flow_version.path = chain.runnable_path
+            AND chain.kind IN ('flow', 'unassigned_flow')
             AND flow_version.workspace_id = $2
          WHERE (CASE
                 WHEN flow_version.id IS NOT NULL THEN flow_version.value -> 'flow_env'
@@ -2658,10 +3131,7 @@ async fn fetch_root_flow_env(
     )
     .fetch_optional(db)
     .await
-    .ok()
-    .flatten()
-    .flatten()
-    .map(|json| json.0)
+    .map(|row| row.flatten().map(|json| json.0))
 }
 
 struct FailureContext {
@@ -2721,11 +3191,132 @@ where
     }
 }
 
+/// The unresolved `flow_env` and its secret entries, so that the args stored on a step job
+/// never hold a resolved secret: an exact `flow_env.X` read stores the entry's reference,
+/// resolved (audited and masked) when the step runs like a static input, and any other
+/// expression reading a secret entry stores its result encrypted.
+///
+/// A subflow step resolves nothing in its args, so it gets the resolved value of a
+/// non-secret entry, while a secret one reaches it as a reference or encrypted, which its own
+/// steps resolve or decrypt (they share its root job id).
+pub(crate) struct FlowEnvRefs<'a> {
+    raw: &'a HashMap<String, Box<RawValue>>,
+    db: &'a DB,
+    workspace_id: String,
+    root_job_id: Uuid,
+    // Loaded by the first input whose expression mentions `flow_env`, so that the steps
+    // reading none of it cost no query.
+    secrets: tokio::sync::OnceCell<FlowEnvSecrets>,
+}
+
+struct FlowEnvSecrets {
+    entries: HashMap<String, Box<RawValue>>,
+    // Keyed on the root job id, which is what the step's worker decrypts `$encrypted:`
+    // args with. Present only when `entries` is non-empty.
+    crypt: Option<WorkspaceCrypt>,
+}
+
+impl<'a> FlowEnvRefs<'a> {
+    fn new(db: &'a DB, flow_job: &MiniPulledJob, raw: &'a HashMap<String, Box<RawValue>>) -> Self {
+        Self {
+            raw,
+            db,
+            workspace_id: flow_job.workspace_id.clone(),
+            root_job_id: get_root_job_id(flow_job),
+            secrets: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn secrets(&self) -> error::Result<&FlowEnvSecrets> {
+        self.secrets.get_or_try_init(|| self.load_secrets()).await
+    }
+
+    async fn load_secrets(&self) -> error::Result<FlowEnvSecrets> {
+        let raw = self.raw;
+        let mut secret_keys = vec![];
+        let mut var_keys: Vec<(String, String)> = vec![];
+        for (k, v) in raw {
+            if !v.get().starts_with("\"$") {
+                continue;
+            }
+            let Ok(s) = serde_json::from_str::<String>(v.get()) else {
+                continue;
+            };
+            if s.starts_with("$encrypted:") {
+                secret_keys.push(k.clone());
+            } else if let Some(path) = s
+                .strip_prefix("$var:")
+                .or_else(|| s.strip_prefix("$jsonvar:"))
+            {
+                var_keys.push((k.clone(), path.to_string()));
+            }
+        }
+        if !var_keys.is_empty() {
+            let paths: Vec<String> = var_keys.iter().map(|(_, p)| p.clone()).collect();
+            let secret_paths = sqlx::query_scalar!(
+                "SELECT path FROM variable WHERE workspace_id = $1 AND path = ANY($2) AND is_secret",
+                &self.workspace_id,
+                &paths
+            )
+            .fetch_all(self.db)
+            .await?;
+            secret_keys.extend(
+                var_keys
+                    .into_iter()
+                    .filter(|(_, p)| secret_paths.contains(p))
+                    .map(|(k, _)| k),
+            );
+        }
+        let entries: HashMap<String, Box<RawValue>> = secret_keys
+            .into_iter()
+            .map(|k| (k.clone(), raw[&k].clone()))
+            .collect();
+        let crypt = if entries.is_empty() {
+            None
+        } else {
+            Some(
+                build_crypt_with_key_suffix(
+                    self.db,
+                    &self.workspace_id,
+                    &self.root_job_id.to_string(),
+                )
+                .await?,
+            )
+        };
+        Ok(FlowEnvSecrets { entries, crypt })
+    }
+}
+
+impl FlowEnvSecrets {
+    // Decided from the expression's text, by a literal `flow_env.KEY` / `flow_env["KEY"]`
+    // access: a dynamic key (`flow_env[k]`) or a destructured `flow_env` is not detected.
+    fn reads_secret(&self, expr: &str) -> bool {
+        let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        self.entries.keys().any(|k| {
+            let dotted = [format!("flow_env.{k}"), format!("flow_env?.{k}")];
+            let bracketed = ["\"", "'", "`"].map(|q| format!("[{q}{k}{q}]"));
+            dotted.iter().any(|p| {
+                expr.match_indices(p.as_str()).any(|(i, _)| {
+                    !expr[..i].chars().next_back().is_some_and(ident)
+                        && !expr[i + p.len()..].chars().next().is_some_and(ident)
+                })
+            }) || bracketed.iter().any(|b| {
+                ["flow_env", "flow_env?."].iter().any(|o| {
+                    expr.match_indices(&format!("{o}{b}"))
+                        .any(|(i, _)| !expr[..i].chars().next_back().is_some_and(ident))
+                })
+            })
+        })
+    }
+}
+
 /// resumes should be in order of timestamp ascending, so that more recent are at the end
 #[instrument(level = "trace", skip_all)]
 async fn transform_input(
     flow_args: Marc<HashMap<String, Box<RawValue>>>,
     flow_env: Option<&HashMap<String, Box<RawValue>>>,
+    env_refs: Option<&FlowEnvRefs<'_>>,
+    into_subflow: bool,
     last_result: Arc<Box<RawValue>>,
     input_transforms: &HashMap<String, InputTransform>,
     resumes: Arc<Box<RawValue>>,
@@ -2763,6 +3354,22 @@ async fn transform_input(
                 mapped.insert(key.to_string(), to_raw_value(&value));
             }
             InputTransform::Javascript { expr } => {
+                let env_refs = env_refs.filter(|_| expr.contains("flow_env"));
+                if let Some(r) = env_refs {
+                    let exact_env = if into_subflow {
+                        &r.secrets().await?.entries
+                    } else {
+                        r.raw
+                    };
+                    if let Some(raw) = windmill_jseval::try_exact_property_access(
+                        expr.trim(),
+                        None,
+                        Some(exact_env),
+                    ) {
+                        mapped.insert(key.to_string(), raw);
+                        continue;
+                    }
+                }
                 let v = eval_timeout(
                     expr.to_string(),
                     env.clone(),
@@ -2778,6 +3385,16 @@ async fn transform_input(
                         "Error during isolated evaluation of expression `{expr}`:\n{e:#}"
                     ))
                 })?;
+                let secrets = match env_refs {
+                    Some(r) => Some(r.secrets().await?),
+                    None => None,
+                };
+                let v = match secrets {
+                    Some(s @ FlowEnvSecrets { crypt: Some(crypt), .. }) if s.reads_secret(expr) => {
+                        to_raw_value(&format!("$encrypted:{}", encrypt(crypt, v.get())))
+                    }
+                    _ => v,
+                };
                 mapped.insert(key.to_string(), v);
             }
             InputTransform::Ai => (),
@@ -2806,18 +3423,31 @@ pub async fn handle_flow(
 ) -> anyhow::Result<()> {
     let flow = flow_data.value();
 
+    let status = flow_job
+        .parse_flow_status()
+        .with_context(|| "Unable to parse flow status")?;
+
     // Sub-flows spawned by `payload_from_modules` for branches/loops don't
     // carry the parent's `flow_env` in their own FlowValue. Fall back to the
     // nearest enclosing scope's `flow_env` so predicates like `skip_if`,
     // `stop_after_if`, and branch conditions see the same env as input
     // transforms.
-    let inherited_env: Option<HashMap<String, Box<RawValue>>> =
-        if flow.flow_env.is_none() && flow_job.parent_job.is_some() {
-            fetch_root_flow_env(db, flow_job.id, &flow_job.workspace_id).await
-        } else {
-            None
-        };
+    let (inherited_env, inherited_env_known) = if flow.flow_env.is_none()
+        && flow_job.parent_job.is_some()
+        && !status.no_inherited_flow_env
+    {
+        match fetch_root_flow_env(db, flow_job.id, &flow_job.workspace_id).await {
+            Ok(env) => (env, true),
+            Err(e) => {
+                tracing::warn!("Failed to look up the inherited flow_env: {e:#}");
+                (None, false)
+            }
+        }
+    } else {
+        (None, true)
+    };
     let env_source = flow.flow_env.as_ref().or(inherited_env.as_ref());
+    let no_flow_env = inherited_env_known && env_source.is_none_or(|e| e.is_empty());
 
     // Resolve $var: and $res: references in flow_env.
     // We resolve into a separate variable to avoid cloning the entire FlowValue
@@ -2863,9 +3493,7 @@ pub async fn handle_flow(
         }
     }
 
-    let status = flow_job
-        .parse_flow_status()
-        .with_context(|| "Unable to parse flow status")?;
+    let env_refs = env_source.map(|raw| FlowEnvRefs::new(db, &flow_job, raw));
 
     let schedule_path = flow_job.schedule_path();
     if !flow_job.is_flow_step()
@@ -3010,6 +3638,8 @@ pub async fn handle_flow(
             status,
             flow,
             flow_env,
+            env_refs.as_ref(),
+            no_flow_env,
             db,
             client,
             last_result.clone(),
@@ -3065,6 +3695,30 @@ pub struct ResumeRow {
     pub approver: Option<String>,
     pub approved: bool,
     pub resume_id: i32,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl ResumeRow {
+    /// The step's error for a denial, carrying the reason the approver put in the deny
+    /// payload's `reason`, if any.
+    fn disapproval_error(&self) -> Value {
+        let approver = self.approver.as_deref().unwrap_or("unknown");
+        let reason = serde_json::from_str::<Value>(self.value.get())
+            .ok()
+            .and_then(|v| Some(v.get("reason")?.as_str()?.trim().to_string()))
+            .filter(|r| !r.is_empty());
+        match reason {
+            Some(reason) => json!({"error": {
+                "message": format!("Disapproved by {approver}: {reason}"),
+                "name": "SuspendedDisapproved",
+                "reason": reason,
+            }}),
+            None => json!({"error": {
+                "message": format!("Disapproved by {approver}"),
+                "name": "SuspendedDisapproved",
+            }}),
+        }
+    }
 }
 
 lazy_static::lazy_static! {
@@ -3116,20 +3770,157 @@ struct PushNextFlowJobRec {
 /// - when the flow opts into `preserve_step_tags` and the child declares its own non-empty tag,
 ///   that tag is honored instead of being overridden by the flow tag;
 /// - otherwise the child inherits the parent flow job's tag.
-fn resolve_flow_step_tag(
+pub(crate) fn resolve_flow_step_tag(
     is_preprocessor_step: bool,
     flow_tag: &str,
     workspace_id: &str,
     preserve_step_tags: bool,
     step_tag: Option<&str>,
+    // The suffix of a dev workspace's flow tag, if any: its flows run on the generic tag suffixed,
+    // and their steps are suffixed when pushed.
+    dev_suffix: Option<&str>,
 ) -> Option<String> {
-    if is_preprocessor_step || flow_tag == "flow" || flow_tag == format!("flow-{}", workspace_id) {
+    if is_preprocessor_step || is_default_flow_tag(flow_tag, workspace_id, dev_suffix) {
         step_tag.map(str::to_string)
     } else if preserve_step_tags && step_tag.is_some_and(|t| !t.is_empty()) {
         step_tag.map(str::to_string)
     } else {
         Some(flow_tag.to_string())
     }
+}
+
+/// Whether a flow on `flow_tag` runs on the default flow tag, under which every child keeps its
+/// own tag whatever `preserve_step_tags` says.
+pub(crate) fn is_default_flow_tag(
+    flow_tag: &str,
+    workspace_id: &str,
+    dev_suffix: Option<&str>,
+) -> bool {
+    let generic_flow_tag = dev_suffix
+        .and_then(|s| flow_tag.strip_suffix(s))
+        .unwrap_or(flow_tag);
+    generic_flow_tag == "flow" || generic_flow_tag == format!("flow-{}", workspace_id)
+}
+
+/// Whether the flow job `flow_job_id` runs on its tag only because a caller passed it down, and
+/// that caller preserves step tags. A subflow without a tag of its own runs on its caller's tag,
+/// so the caller's `preserve_step_tags` must reach the subflow's steps: otherwise the subflow's
+/// own setting, off by default and irrelevant until it runs under a custom tag, pins them to the
+/// caller's tag. A subflow that declares its own tag keeps its own setting, whatever the tag.
+pub(crate) async fn enclosing_flow_preserves_step_tags(
+    db: &DB,
+    workspace_id: &str,
+    flow_job_id: Uuid,
+) -> error::Result<bool> {
+    let ancestors = sqlx::query!(
+        r#"WITH RECURSIVE chain AS (
+            SELECT id, parent_job, kind, runnable_id, runnable_path, tag, 1 AS depth
+            FROM v2_job WHERE id = $1 AND workspace_id = $2
+          UNION ALL
+            SELECT j.id, j.parent_job, j.kind, j.runnable_id, j.runnable_path, j.tag,
+                chain.depth + 1
+            FROM v2_job j JOIN chain ON j.id = chain.parent_job
+            WHERE j.workspace_id = $2 AND j.tag = chain.tag AND chain.depth < 64
+        )
+        SELECT id AS "id!", kind AS "kind!: JobKind", runnable_id AS "runnable_id: ScriptHash",
+            (kind = 'flow' AND EXISTS (
+                SELECT 1 FROM flow
+                WHERE flow.workspace_id = $2 AND flow.path = chain.runnable_path
+                    AND COALESCE(flow.tag, '') <> ''
+            )) AS "declares_tag!"
+        FROM chain ORDER BY depth"#,
+        flow_job_id,
+        workspace_id,
+    )
+    .fetch_all(db)
+    .await?;
+    for (depth, ancestor) in ancestors.into_iter().enumerate() {
+        // The flow job itself was already checked by the caller; past it, a flow declaring its own
+        // tag is a boundary, though its own setting still counts.
+        if depth == 0 {
+            if ancestor.declares_tag {
+                return Ok(false);
+            }
+            continue;
+        }
+        let flow_data = match ancestor.kind {
+            JobKind::Flow | JobKind::FlowNode => {
+                cache::job::fetch_flow(db, &ancestor.kind, ancestor.runnable_id).await?
+            }
+            JobKind::FlowPreview => cache::job::fetch_preview_flow(db, &ancestor.id, None).await?,
+            // Its `runnable_id` is the wrapped runnable's, and its own flow never preserves tags.
+            JobKind::SingleStepFlow => continue,
+            // Only a flow job can enclose a flow, so the chain has left the flow tree.
+            _ => return Ok(false),
+        };
+        if flow_data.value().preserve_step_tags {
+            return Ok(true);
+        }
+        if ancestor.declares_tag {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolves each `$flow_expr[root.key.path]` of a step tag by reading `key.path` from `results`
+/// (where `key` is a step id), `flow_input` or `flow_env`, rendered as `$args[key.path]` would be.
+async fn interpolate_flow_expr_tag(
+    tag: &str,
+    db: &DB,
+    flow_job: &MiniPulledJob,
+    flow_input: &HashMap<String, Box<RawValue>>,
+    flow_env: Option<&HashMap<String, Box<RawValue>>>,
+) -> error::Result<String> {
+    if RE_FLOW_EXPR_TAG
+        .replace_all(tag, "")
+        .contains("$flow_expr[")
+    {
+        return Err(Error::ExecutionErr(format!(
+            "Could not resolve the step tag `{tag}`: each `$flow_expr[...]` must hold a dotted \
+             path such as `results.a.b.c`"
+        )));
+    }
+    let mut rendered: HashMap<&str, String> = HashMap::new();
+    for cap in RE_FLOW_EXPR_TAG.captures_iter(tag) {
+        let path = cap.get(1).unwrap().as_str();
+        if rendered.contains_key(path) {
+            continue;
+        }
+        let (root, key_path) = path.split_once('.').unwrap_or((path, ""));
+        let (key, rest) = key_path.split_once('.').unwrap_or((key_path, ""));
+        if key.is_empty() || !matches!(root, "results" | "flow_input" | "flow_env") {
+            return Err(Error::ExecutionErr(format!(
+                "Could not resolve the step tag `{tag}`: `{path}` must start with \
+                 `results.<step_id>`, `flow_input.<key>` or `flow_env.<key>`"
+            )));
+        }
+        let value = match root {
+            "flow_input" => render_tag_path(flow_input.get(key).map(|x| &**x), rest),
+            "flow_env" => render_tag_path(flow_env.and_then(|e| e.get(key)).map(|x| &**x), rest),
+            _ => match windmill_queue::get_result_by_id(
+                db.clone(),
+                flow_job.workspace_id.clone(),
+                flow_job.id,
+                key.to_string(),
+                None,
+            )
+            .await
+            {
+                Ok(result) => render_tag_path(Some(&*result), rest),
+                Err(Error::NotFound(_)) => String::new(),
+                Err(e) => {
+                    return Err(Error::ExecutionErr(format!(
+                        "Could not resolve the step tag `{tag}`: {e}"
+                    )))
+                }
+            },
+        };
+        rendered.insert(path, value);
+    }
+    Ok(RE_FLOW_EXPR_TAG
+        .replace_all(tag, |cap: &regex::Captures| rendered[&cap[1]].clone())
+        .into_owned())
 }
 
 #[cfg(test)]
@@ -3141,7 +3932,14 @@ mod tag_resolution_tests {
         // Parent flow on a custom tag, step declares its own tag, preserve disabled:
         // the step inherits the flow tag (historical behavior).
         assert_eq!(
-            resolve_flow_step_tag(false, "worker-group-A", "w1", false, Some("worker-group-B")),
+            resolve_flow_step_tag(
+                false,
+                "worker-group-A",
+                "w1",
+                false,
+                Some("worker-group-B"),
+                None
+            ),
             Some("worker-group-A".to_string())
         );
     }
@@ -3151,7 +3949,14 @@ mod tag_resolution_tests {
         // The exact customer scenario: a sub-flow tagged worker-group-B run as a step of a
         // flow tagged worker-group-A now runs on worker-group-B when preserve_step_tags is on.
         assert_eq!(
-            resolve_flow_step_tag(false, "worker-group-A", "w1", true, Some("worker-group-B")),
+            resolve_flow_step_tag(
+                false,
+                "worker-group-A",
+                "w1",
+                true,
+                Some("worker-group-B"),
+                None
+            ),
             Some("worker-group-B".to_string())
         );
     }
@@ -3159,12 +3964,12 @@ mod tag_resolution_tests {
     #[test]
     fn untagged_step_inherits_flow_tag_even_when_preserve_enabled() {
         assert_eq!(
-            resolve_flow_step_tag(false, "worker-group-A", "w1", true, None),
+            resolve_flow_step_tag(false, "worker-group-A", "w1", true, None, None),
             Some("worker-group-A".to_string())
         );
         // An empty tag counts as "no tag" and still inherits.
         assert_eq!(
-            resolve_flow_step_tag(false, "worker-group-A", "w1", true, Some("")),
+            resolve_flow_step_tag(false, "worker-group-A", "w1", true, Some(""), None),
             Some("worker-group-A".to_string())
         );
     }
@@ -3173,16 +3978,38 @@ mod tag_resolution_tests {
     fn generic_flow_tag_always_uses_step_tag() {
         for flow_tag in ["flow", "flow-w1"] {
             assert_eq!(
-                resolve_flow_step_tag(false, flow_tag, "w1", false, Some("worker-group-B")),
+                resolve_flow_step_tag(false, flow_tag, "w1", false, Some("worker-group-B"), None),
                 Some("worker-group-B".to_string())
             );
         }
     }
 
     #[test]
+    fn dev_workspace_flow_on_suffixed_generic_tag_uses_step_tag() {
+        for flow_tag in ["flow-dev", "flow-w1-dev"] {
+            assert_eq!(
+                resolve_flow_step_tag(false, flow_tag, "w1", false, Some("gpu"), Some("-dev")),
+                Some("gpu".to_string())
+            );
+        }
+        // In a root workspace `flow-dev` is a custom tag the steps inherit.
+        assert_eq!(
+            resolve_flow_step_tag(false, "flow-dev", "w1", false, Some("gpu"), None),
+            Some("flow-dev".to_string())
+        );
+    }
+
+    #[test]
     fn preprocessor_step_uses_step_tag() {
         assert_eq!(
-            resolve_flow_step_tag(true, "worker-group-A", "w1", false, Some("worker-group-B")),
+            resolve_flow_step_tag(
+                true,
+                "worker-group-A",
+                "w1",
+                false,
+                Some("worker-group-B"),
+                None
+            ),
             Some("worker-group-B".to_string())
         );
     }
@@ -3193,6 +4020,9 @@ async fn push_next_flow_job(
     mut status: FlowStatus,
     flow: &FlowValue,
     flow_env: Option<&HashMap<String, Box<RawValue>>>,
+    env_refs: Option<&FlowEnvRefs<'_>>,
+    // Neither this flow nor any ancestor defines `flow_env`.
+    no_flow_env: bool,
     db: &sqlx::Pool<sqlx::Postgres>,
     client: &AuthedClient,
     last_job_result: Option<Arc<Box<RawValue>>>,
@@ -3229,6 +4059,42 @@ async fn push_next_flow_job(
     };
 
     // tracing::error!("status_module: {status_module:#?}");
+
+    // A flow cancelled by its timeout goes to its failure module from whatever step it was at,
+    // a loop or an approval included, never to a next step, iteration or retry.
+    if step_failure == StepFailureKind::FlowTimeout && !matches!(step, Step::FailureStep) {
+        status_module = FlowStatusModule::Failure {
+            id: status_module.id(),
+            job: Uuid::nil(),
+            flow_jobs: None,
+            flow_jobs_success: None,
+            flow_jobs_labels: None,
+            flow_jobs_duration: None,
+            branch_chosen: None,
+            failed_retries: vec![],
+            agent_actions: None,
+            agent_actions_success: None,
+        };
+    }
+
+    // A failed-only restart's step re-enters as a first entry, its kept slots held here only:
+    // an error before its reruns are queued then fails the step like any other, rather than
+    // reading as a parallel iteration completing.
+    let mut failed_only = FailedOnlySlots::from_status(&status_module);
+    if let Some(slots) = failed_only.as_mut() {
+        slots
+            .load_resumes(db, &flow_job.workspace_id, &status, &status_module.id())
+            .await?;
+        status_module = FlowStatusModule::WaitingForPriorSteps { id: status_module.id() };
+        sqlx::query!(
+            "UPDATE v2_job_status SET flow_status = JSONB_SET(flow_status, ARRAY['modules', $1::TEXT], $2) WHERE id = $3",
+            status.step.to_string(),
+            json!(status_module),
+            flow_job.id,
+        )
+        .execute(db)
+        .await?;
+    }
 
     let fj: mappable_rc::Marc<MiniPulledJob> = flow_job.clone().into();
     let arc_flow_job_args: Marc<HashMap<String, Box<RawValue>>> =
@@ -3425,7 +4291,7 @@ async fn push_next_flow_job(
             // Query for both step-level resumes (job = step_id) and flow-level resumes (job = flow_id)
             // Flow-level resumes allow pre-approvals that can be consumed by any suspend step
             let resumes = sqlx::query_as::<_, ResumeRow>(
-                 "SELECT value, approver, resume_id, approved FROM resume_job WHERE job = $1 OR job = $2 ORDER BY created_at ASC",
+                 "SELECT value, approver, resume_id, approved, created_at FROM resume_job WHERE job = $1 OR job = $2 ORDER BY created_at ASC",
              )
              .bind(last)
              .bind(flow_job.id)
@@ -3547,23 +4413,32 @@ async fn push_next_flow_job(
             if can_be_resumed || disapproved_or_timeout_but_continue {
                 if disapproved_or_timeout_but_continue {
                     let js = if let Some(disapproved) = is_disapproved.as_ref() {
-                        json!({"error": {"message": format!("Disapproved by {}", disapproved.approver.clone().unwrap_or_else( || "unknown".to_string())), "name": "SuspendedDisapproved"}})
+                        disapproved.disapproval_error()
                     } else {
                         json!({"error": {"message": "Timed out waiting to be resumed", "name": "SuspendedTimedOut"}})
                     };
 
                     resume_messages.push(to_raw_value(&js));
-                    audit_log(
-                         &mut *tx,
-                         &audit_author,
-                         "jobs.suspend_resume",
-                         ActionKind::Update,
-                         &flow_job.workspace_id,
-                         Some(&serde_json::json!({"approved": false, "job_id": flow_job.id, "details": "Suspend timed out without approval but can continue".to_string()}).to_string()),
-                         None,
-                     )
-                     .warn_after_seconds(3)
-                     .await?;
+                    if is_disapproved.is_none() {
+                        audit_log(
+                            &mut *tx,
+                            &audit_author,
+                            "jobs.suspend_resume",
+                            ActionKind::Update,
+                            &flow_job.workspace_id,
+                            flow_job.runnable_path.as_deref(),
+                            Some(HashMap::from([
+                                ("approved", "false"),
+                                ("job_id", flow_job.id.to_string().as_str()),
+                                (
+                                    "details",
+                                    "Suspend timed out without approval but can continue",
+                                ),
+                            ])),
+                        )
+                        .warn_after_seconds(3)
+                        .await?;
+                    }
                 }
 
                 sqlx::query!(
@@ -3577,7 +4452,9 @@ async fn push_next_flow_job(
                              resume_id: r.resume_id as u16,
                              approver: r
                                  .approver.clone()
-                                 .unwrap_or_else(|| "unknown".to_string())
+                                 .unwrap_or_else(|| "unknown".to_string()),
+                             approved_at: Some(r.created_at),
+                             approved: Some(r.approved),
                          })
                          .collect::<Vec<_>>()
                      ),
@@ -3620,7 +4497,14 @@ async fn push_next_flow_job(
                     json!(FlowStatusModule::WaitingForEvents {
                         id: status_module.id(),
                         count: required_events,
-                        job: last
+                        job: last,
+                        home: (suspend.show_on_home == Some(true)).then(|| HomeListing {
+                            step_summary: usize::try_from(status.step - 1)
+                                .ok()
+                                .and_then(|i| flow.modules.get(i))
+                                .and_then(|m| m.summary.clone())
+                                .filter(|s| !s.is_empty()),
+                        }),
                     }),
                     (required_events.saturating_sub(resume_messages.len() as u16)) as i32,
                     Duration::from_secs(
@@ -3648,38 +4532,35 @@ async fn push_next_flow_job(
             } else {
                 if is_disapproved.is_none() {
                     audit_log(
-                         &mut *tx,
-                         &audit_author,
-                         "jobs.suspend_resume",
-                         ActionKind::Update,
-                         &flow_job.workspace_id,
-                         Some(&serde_json::json!({"approved": false, "job_id": flow_job.id, "details": "Suspend timed out without approval and is cancelled".to_string()}).to_string()),
-                         None,
-                     )
-                     .warn_after_seconds(3)
-                     .await?;
+                        &mut *tx,
+                        &audit_author,
+                        "jobs.suspend_resume",
+                        ActionKind::Update,
+                        &flow_job.workspace_id,
+                        flow_job.runnable_path.as_deref(),
+                        Some(HashMap::from([
+                            ("approved", "false"),
+                            ("job_id", flow_job.id.to_string().as_str()),
+                            (
+                                "details",
+                                "Suspend timed out without approval and is cancelled",
+                            ),
+                        ])),
+                    )
+                    .warn_after_seconds(3)
+                    .await?;
                 }
                 tx.commit().warn_after_seconds(3).await?;
 
-                let (logs, error_name) = if let Some(disapprover) = is_disapproved {
-                    (
-                        format!(
-                            "Disapproved by {}",
-                            disapprover
-                                .approver
-                                .clone()
-                                .unwrap_or_else(|| "unknown".to_string())
-                        ),
-                        "SuspendedDisapproved",
-                    )
+                let result: Value = if let Some(disapprover) = is_disapproved {
+                    disapprover.disapproval_error()
                 } else {
-                    (
-                        "Timed out waiting to be resumed".to_string(),
-                        "SuspendedTimedOut",
-                    )
+                    json!({ "error": {"message": "Timed out waiting to be resumed", "name": "SuspendedTimedOut"}})
                 };
-
-                let result: Value = json!({ "error": {"message": logs, "name": error_name}});
+                let logs = result["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
 
                 append_logs(
                     &flow_job.id,
@@ -3891,7 +4772,18 @@ async fn push_next_flow_job(
 
     drop(resume_messages);
 
-    let is_skipped = if let Some(skip_if) = &module.skip_if {
+    // `skip_if` is a one-time entry gate, so only first-entry statuses evaluate it.
+    // Once the module is looping, the last completed job is an inner iteration, not
+    // `previous_id`'s, and re-evaluating would alias `results.<previous_id>` to it.
+    // A restart-at-iteration also enters as `InProgress`: it resumes without re-gating.
+    let is_skipped = if let Some(skip_if) = module.skip_if.as_ref().filter(|_| {
+        matches!(
+            status_module,
+            FlowStatusModule::WaitingForPriorSteps { .. }
+                | FlowStatusModule::WaitingForEvents { .. }
+                | FlowStatusModule::WaitingForExecutor { .. }
+        )
+    }) {
         let idcontext = get_transform_context(&flow_job, previous_id.as_str(), &status);
         let skip_if_res = compute_bool_from_expr(
             &skip_if.expr,
@@ -3923,17 +4815,13 @@ async fn push_next_flow_job(
         false
     };
 
-    let args: windmill_common::error::Result<_> = if module.mock.is_some()
-        && module.mock.as_ref().unwrap().enabled
-    {
+    let applied_mock = applied_mock(&module, &flow_job, db).await?;
+    let args: windmill_common::error::Result<_> = if let Some(mock) = applied_mock {
         let mut hm = HashMap::new();
         hm.insert(
             "previous_result".to_string(),
             to_raw_value(
-                &module
-                    .mock
-                    .as_ref()
-                    .unwrap()
+                &mock
                     .return_value
                     .clone()
                     .unwrap_or_else(|| serde_json::from_str("null").unwrap()),
@@ -3983,7 +4871,8 @@ async fn push_next_flow_job(
                 | FlowModuleValue::RawScript { input_transforms, .. }
                 | FlowModuleValue::FlowScript { input_transforms, .. }
                 | FlowModuleValue::Flow { input_transforms, .. }
-                | FlowModuleValue::AIAgent { input_transforms, .. },
+                | FlowModuleValue::AIAgent { input_transforms, .. }
+                | FlowModuleValue::AIDecision { input_transforms, .. },
             ) => {
                 let ctx = get_transform_context(&flow_job, &previous_id, &status);
                 transform_context = Some(ctx);
@@ -4000,6 +4889,8 @@ async fn push_next_flow_job(
                 transform_input(
                     arc_flow_job_args.clone(),
                     flow_env,
+                    env_refs,
+                    module.is_flow(),
                     arc_last_job_result.clone(),
                     input_transforms,
                     resumes.clone(),
@@ -4040,6 +4931,8 @@ async fn push_next_flow_job(
         resume.clone(),
         approvers.clone(),
         is_skipped,
+        applied_mock.is_some(),
+        failed_only,
     )
     .warn_after_seconds(3)
     .await?;
@@ -4067,6 +4960,7 @@ async fn push_next_flow_job(
                     } else {
                         Some(vec![])
                     },
+                    flow_jobs_labels: None,
                     flow_jobs_duration: if branch_chosen.is_some() {
                         None
                     } else {
@@ -4131,11 +5025,33 @@ async fn push_next_flow_job(
     };
 
     // only start runners if we're not already in a squash for loop
-    let start_runners = flow_runners.is_none()
+    // A restricted flow, or a loop that restricts itself or any step in it, runs its steps as
+    // regular jobs rather than in a shared process.
+    let start_runners = cfg!(feature = "private")
+        && flow_runners.is_none()
+        && flow_job.job_token_scopes.is_none()
         && matches!(
             next_status,
             NextStatus::NextLoopIteration { start_runners: true, .. }
+        )
+        && !restricts_any_step(module);
+    // A runner's process starts outside nsjail.
+    let start_runners = if start_runners && crate::is_sandboxing_enabled() {
+        let log = format!(
+            "Squash is ignored for step {}: this worker runs jobs in nsjail, so each iteration runs as a regular job\n",
+            module.id
         );
+        append_logs(
+            &root_flow_id_for(&flow_job),
+            &flow_job.workspace_id,
+            log,
+            &db.into(),
+        )
+        .await;
+        false
+    } else {
+        start_runners
+    };
 
     let do_not_pass_runners = matches!(next_status, NextStatus::NextStep { .. })
         && flow_runners
@@ -4169,9 +5085,110 @@ async fn push_next_flow_job(
     };
     let len = job_payloads.len();
 
+    let dev_suffix =
+        windmill_queue::tags::dev_flow_tag_suffix(&flow_job.workspace_id, &flow_job.tag, db)
+            .await?;
+    let enclosing_flow_preserves = !flow.preserve_step_tags
+        && flow_job.parent_job.is_some()
+        && !is_default_flow_tag(&flow_job.tag, &flow_job.workspace_id, dev_suffix.as_deref())
+        && job_payloads.iter().any(|p| {
+            p.tag
+                .as_deref()
+                .is_some_and(|t| !t.is_empty() && t != flow_job.tag)
+        })
+        && enclosing_flow_preserves_step_tags(db, &flow_job.workspace_id, flow_job.id)
+            .warn_after_seconds(3)
+            .await?;
+
+    // Pushed job `i` fills slot `slots[i]`; the kept slots count as already completed.
+    let failed_only = match &next_status {
+        NextStatus::AllFlowJobs { failed_only: Some(f), .. } => Some(f),
+        _ => None,
+    };
+    let slots = failed_only.map(FailedOnlySlots::rerun_slots);
+    let kept = failed_only.map_or(0, FailedOnlySlots::kept);
+    let n_slots = failed_only.map_or(len, |f| f.flow_jobs.len());
+
+    // Evaluated before the push transaction opens, so a slow label never holds it.
+    let (has_iteration_label, mut iteration_labels) = match (&next_status, args.as_ref()) {
+        (NextStatus::NextLoopIteration { next, .. }, Ok(flow_args)) => {
+            match &next.iteration_label {
+                Some(label) => {
+                    let iters = vec![to_raw_value(&next.new_args)];
+                    let ctx = get_transform_context(&flow_job, "", &status);
+                    let labels =
+                        eval_iteration_labels(label, iters, flow_args, flow_env, client, &ctx)
+                            .await;
+                    (true, labels)
+                }
+                None => (false, vec![]),
+            }
+        }
+        (
+            NextStatus::AllFlowJobs {
+                iteration_label: Some(label),
+                iterator: Some(FlowIterator { itered: Some(itered), .. }),
+                ..
+            },
+            Ok(flow_args),
+        ) => {
+            // A failed-only restart stores a label for every slot, the kept ones included.
+            let iters = itered
+                .iter()
+                .take(n_slots)
+                .enumerate()
+                .map(|(i, v)| to_raw_value(&json!({ "index": i as i32, "value": v })))
+                .collect();
+            let ctx = get_transform_context(&flow_job, "", &status);
+            let labels =
+                eval_iteration_labels(label, iters, flow_args, flow_env, client, &ctx).await;
+            (true, labels)
+        }
+        _ => (false, vec![]),
+    };
+
     let mut tx = db.begin().warn_after_seconds(3).await?;
     let nargs = args.as_ref();
-    for (i, payload_tag) in job_payloads.into_iter().enumerate() {
+    for (i, mut payload_tag) in job_payloads.into_iter().enumerate() {
+        let slot = slots.as_ref().map_or(i, |s| s[i]);
+        // A `FlowNode` here is a branch/loop sub-flow from `payload_from_modules`: it never defines
+        // its own `flow_env`, so it inherits exactly this flow's. The mark lives in the child's
+        // status, not its definition: a `RawFlow` child's stored definition is replayed by nested
+        // restarts, whose root may have gained a `flow_env` since.
+        if let JobPayload::FlowNode { no_inherited_flow_env, .. } = &mut payload_tag.payload {
+            *no_inherited_flow_env = no_flow_env;
+        }
+        // In a flow test, a subflow with overridden steps runs as a preview of its overridden
+        // value, as the test's caller rather than as the subflow's on-behalf-of identity: the
+        // value can hold the test's own code. Only flows of the test run itself inherit the map,
+        // never a deployed subflow left as is, which may run as someone else.
+        let test_subflows = status
+            .test_subflows
+            .as_ref()
+            .filter(|_| !matches!(flow_job.kind, JobKind::Flow));
+        let mut child_inherits_test_subflows = false;
+        if let Some(subflows) = test_subflows {
+            match &payload_tag.payload {
+                JobPayload::Flow { path, .. } => {
+                    if let Some(v) = subflows.get(path) {
+                        let value: FlowValue = serde_json::from_value(v.clone()).map_err(|e| {
+                            Error::internal_err(format!("test subflow {path}: {e}"))
+                        })?;
+                        payload_tag.payload = JobPayload::RawFlow {
+                            value,
+                            path: Some(path.clone()),
+                            restarted_from: None,
+                        };
+                        payload_tag.on_behalf_of = None;
+                        child_inherits_test_subflows = true;
+                    }
+                }
+                JobPayload::RawFlow { .. } | JobPayload::FlowNode { .. } => {
+                    child_inherits_test_subflows = true;
+                }
+                _ => {}
+            }
+        }
         if i % 100 == 0 && i != 0 {
             tracing::info!(id = %flow_job.id, root_id = %job_root, "pushed (non-commited yet) first {i} subflows of {len}");
             // Ping on the pool, outside `tx`, so the zombie flow monitor sees it before the
@@ -4190,14 +5207,18 @@ async fn push_next_flow_job(
         // compute job-to-be-pushed priority
         // The job definition itself might have its own priority, but as we're running
         // it from a flow here, it inherits first the flow step priority and second the
-        // flow priority.
-        let new_job_priority_override = if module.priority.is_some() {
-            module.priority
-        } else if flow_job.priority.is_some() {
-            flow_job.priority
+        // flow priority. A low (negative) flow priority wins over the step's own: a background
+        // flow must not get ahead of other work through one of its steps.
+        let flow_priority = windmill_common::queue::passed_on_priority(flow_job.priority);
+        let new_job_priority_override = if flow_priority.is_some_and(|p| p < 0) {
+            flow_priority
         } else {
-            None
+            module.priority.or(flow_priority)
         };
+
+        // The `flow_input` the step's input transforms read, which a `$flow_expr[flow_input...]`
+        // tag must read too: the body of a simple for-loop also sees `iter` there.
+        let mut step_flow_input = arc_flow_job_args.clone();
 
         let marc;
         let me;
@@ -4220,12 +5241,17 @@ async fn push_next_flow_job(
                 insert_iter_arg(&mut args, "iter".to_string(), to_raw_value(new_args));
 
                 args.insert("iter".to_string(), to_raw_value(new_args));
+                let args = Marc::new(args);
                 if let Some(input_transforms) = simple_input_transforms {
                     //previous id is none because we do not want to use previous id if we are in a for loop
                     let ctx = get_transform_context(&flow_job, "", &status);
+                    step_flow_input = args.clone();
                     let ti = transform_input(
-                        Marc::new(args),
+                        args,
                         flow_env,
+                        env_refs,
+                        // A `flow` module is never a simple loop body.
+                        false,
                         arc_last_job_result.clone(),
                         input_transforms,
                         resumes.clone(),
@@ -4251,7 +5277,7 @@ async fn push_next_flow_job(
                         Err(&me)
                     }
                 } else {
-                    marc = Marc::new(args);
+                    marc = args;
                     Ok(&marc)
                 }
             }
@@ -4259,6 +5285,7 @@ async fn push_next_flow_job(
                 branchall: None,
                 iterator: Some(FlowIterator { itered, .. }),
                 simple_input_transforms,
+                ..
             } => {
                 if let Ok(args) = args.as_ref() {
                     let Some(itered) = itered else {
@@ -4274,13 +5301,16 @@ async fn push_next_flow_job(
                     insert_iter_arg(
                         &mut hm,
                         "iter".to_string(),
-                        to_raw_value(&json!({ "index": i as i32, "value": itered[i]})),
+                        to_raw_value(&json!({ "index": slot as i32, "value": itered[slot]})),
                     );
+                    let hm = Marc::new(hm);
                     if let Some(input_transforms) = simple_input_transforms {
                         let ctx = get_transform_context(&flow_job, &previous_id, &status);
                         let ti = transform_input(
-                            Marc::new(hm),
+                            hm,
                             flow_env,
+                            env_refs,
+                            false,
                             arc_last_job_result.clone(),
                             input_transforms,
                             resumes.clone(),
@@ -4306,7 +5336,7 @@ async fn push_next_flow_job(
                             Err(&me)
                         }
                     } else {
-                        marc = Marc::new(hm);
+                        marc = hm;
                         Ok(&marc)
                     }
                 } else {
@@ -4399,21 +5429,26 @@ async fn push_next_flow_job(
             step.is_preprocessor_step(),
             &flow_job.tag,
             &flow_job.workspace_id,
-            flow.preserve_step_tags,
+            flow.preserve_step_tags || enclosing_flow_preserves,
             payload_tag.tag.as_deref(),
+            dev_suffix.as_deref(),
         );
 
-        // `push_args` is empty once the input transforms failed, so a tag reading `$args[...]`
-        // interpolates to a queue nobody serves and the step sits there instead of reporting
-        // the error. Send it to the flow's tag, which a worker is provably serving right now.
+        // A step whose inputs failed to evaluate, or whose `$flow_expr[...]` tag failed to resolve,
+        // is pushed only to report the error, and a computed tag can then name a queue nobody
+        // serves (`push_args` is empty, so `$args[...]` reads nothing), leaving the step stuck
+        // instead. Send it to the flow's tag, which a worker is provably serving right now.
         //
         // A step handed over by id, or one whose tag `push` replaces, never reaches a worker
         // through its tag, so rewriting theirs would be noise.
         let step_is_pulled_by_tag = !continue_on_same_worker
             && !continue_with_runners
             && !payload_tag.payload.is_dedicated_worker();
-        let reroute_to_flow_tag =
-            err.is_some() && step_is_pulled_by_tag && tag.as_deref().is_some_and(tag_reads_args);
+        let reroute_to_flow_tag = err.is_some()
+            && step_is_pulled_by_tag
+            && tag
+                .as_deref()
+                .is_some_and(|t| tag_reads_args(t) || tag_reads_flow_expr(t));
         let tag = if reroute_to_flow_tag {
             Some(flow_job.tag.clone())
         } else {
@@ -4430,26 +5465,52 @@ async fn push_next_flow_job(
             )
         };
 
-        // Check tag availability for flow substeps to prevent abuse.
-        // Skip when the substep inherits the parent flow's tag: that tag was already
+        let written_tag = tag.clone();
+        let mut tag_err = None;
+        let tag = match tag {
+            Some(t) if err.is_none() && tag_reads_flow_expr(&t) => {
+                match interpolate_flow_expr_tag(&t, db, &flow_job, &step_flow_input, flow_env)
+                    .warn_after_seconds(3)
+                    .await
+                {
+                    Ok(resolved) => Some(resolved),
+                    Err(e) => {
+                        tag_err = Some(e);
+                        Some(if step_is_pulled_by_tag {
+                            flow_job.tag.clone()
+                        } else {
+                            t
+                        })
+                    }
+                }
+            }
+            t => t,
+        };
+        let err = err.or(tag_err.as_ref());
+
+        // Check tag availability for flow substeps to prevent abuse. It runs on the tag with its
+        // `$flow_expr[...]` filled in, as `push` fills in the rest, since that is what picks the
+        // queue. Skip when the substep inherits the parent flow's tag: that tag was already
         // validated at flow push time, and for dedicated flows it is the auto-generated
         // `{workspace_id}:flow/{path}` tag which is never in CUSTOM_TAGS.
         if let Some(tag_str) = tag
             .as_deref()
             .filter(|t| !t.is_empty() && *t != flow_job.tag.as_str())
         {
-            let is_super_admin = windmill_common::auth::is_super_admin_email(db, email).await?;
-            check_tag_available_for_workspace_internal(
+            // A step with its own on-behalf-of carries a cached dispatch address, up to one
+            // notify poll stale; accepted, see `get_email_from_permissioned_as`.
+            let is_super_admin =
+                windmill_common::auth::is_super_admin_email(&mut *tx, email).await?;
+            check_tag_written_as_available_for_push(
                 db,
                 &flow_job.workspace_id,
+                written_tag.as_deref().unwrap_or(tag_str),
                 tag_str,
+                &push_args,
                 is_super_admin,
                 None, // no token for flow substeps so no scopes so no scope_tags
             )
-            .warn_after_seconds_with_sql(
-                1,
-                "check_tag_available_for_workspace_internal".to_string(),
-            )
+            .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
             .await?;
         }
 
@@ -4508,9 +5569,29 @@ async fn push_next_flow_job(
             end_user_email,
             None,
             None,
+            // A step never holds a wider token than the flow running it, and its own setting
+            // narrows that further.
+            windmill_common::scopes::intersect_job_token_scopes(
+                flow_job.job_token_scopes.as_deref(),
+                windmill_common::scopes::step_job_token_scopes(module.job_token_scopes.as_deref())
+                    .as_deref(),
+            )
+            .as_deref(),
         )
         .warn_after_seconds(2)
         .await?;
+
+        if let Some(subflows) = test_subflows.filter(|_| child_inherits_test_subflows) {
+            sqlx::query!(
+                "UPDATE v2_job_status SET flow_status = jsonb_set(flow_status, '{test_subflows}', $2)
+                 WHERE id = $1",
+                uuid,
+                Json(subflows) as Json<&HashMap<String, serde_json::Value>>
+            )
+            .execute(&mut *inner_tx)
+            .warn_after_seconds(3)
+            .await?;
+        }
 
         if continue_on_same_worker || continue_with_runners {
             let _ = sqlx::query!(
@@ -4524,6 +5605,27 @@ async fn push_next_flow_job(
         }
 
         tracing::debug!(id = %flow_job.id, root_id = %job_root, "pushed next flow job: {uuid}");
+
+        // Both run as an identity job that passes a value through, which reads as a real run
+        // unless the step's own logs say otherwise.
+        let not_executed_log = if applied_mock.is_some() {
+            Some("Step mocked: returned the pinned value, nothing was executed\n")
+        } else if is_skipped {
+            Some("Step skipped: its skip condition was true, nothing was executed\n")
+        } else {
+            None
+        };
+        if let Some(log) = not_executed_log {
+            sqlx::query!(
+                "INSERT INTO job_logs (logs, job_id, workspace_id) VALUES ($1, $2, $3) ON CONFLICT (job_id) DO UPDATE SET logs = concat(job_logs.logs, EXCLUDED.logs)",
+                log,
+                uuid,
+                flow_job.workspace_id,
+            )
+            .execute(&mut *inner_tx)
+            .warn_after_seconds(3)
+            .await?;
+        }
 
         // Apply flow node debouncing if configured. Skip parallel steps (for-loops, branchall)
         // where len > 1 — debouncing those would cancel sibling sub-jobs within the same run.
@@ -4553,11 +5655,15 @@ async fn push_next_flow_job(
             }
         }
 
-        if value_with_parallel.type_ == "forloopflow"
-            && value_with_parallel.parallel.unwrap_or(false)
-        {
+        // A branch-all is parallel unless `parallel: false`, a for-loop only with `parallel: true`.
+        let is_parallel_step = match value_with_parallel.type_.as_str() {
+            "forloopflow" => value_with_parallel.parallel.unwrap_or(false),
+            "branchall" => value_with_parallel.parallel.unwrap_or(true),
+            _ => false,
+        };
+        if is_parallel_step {
             if let Some(parallelism_transform) = &value_with_parallel.parallelism {
-                tracing::debug!(id = %flow_job.id, root_id = %job_root, "evaluating parallelism expression for forloopflow job {uuid}");
+                tracing::debug!(id = %flow_job.id, root_id = %job_root, "evaluating parallelism expression for {} job {uuid}", value_with_parallel.type_);
 
                 let ctx = get_transform_context(&flow_job, &previous_id, &status);
 
@@ -4570,9 +5676,17 @@ async fn push_next_flow_job(
                     Some(&ctx),
                 )
                 .await?;
+                // A cap of 0 suspends every child, and only a finishing child releases one.
+                if evaluated_parallelism == 0 {
+                    return Err(Error::BadRequest(format!(
+                        "parallelism of step {} must be at least 1",
+                        module.id
+                    )));
+                }
 
-                tracing::debug!(id = %flow_job.id, root_id = %job_root, "updating suspend for forloopflow job {uuid} with parallelism {evaluated_parallelism}");
+                tracing::debug!(id = %flow_job.id, root_id = %job_root, "updating suspend for parallel job {uuid} with parallelism {evaluated_parallelism}");
 
+                // A child suspended at `s` is released when the step's completed count reaches `s`.
                 if i as u16 >= evaluated_parallelism {
                     sqlx::query!(
                         "UPDATE v2_job_queue SET
@@ -4580,7 +5694,7 @@ async fn push_next_flow_job(
                              suspend_until = now() + interval '14 day',
                              running = true
                          WHERE id = $2",
-                        (i as u16 - evaluated_parallelism + 1) as i32,
+                        (kept + i + 1 - evaluated_parallelism as usize) as i32,
                         uuid,
                     )
                     .execute(&mut *inner_tx)
@@ -4680,11 +5794,22 @@ async fn push_next_flow_job(
                     while_loop,
                     mut flow_jobs_success,
                     mut flow_jobs_duration,
+                    flow_jobs_labels,
+                    failure_threshold,
                     ..
                 },
             ..
         } => {
             let uuid = one_uuid?;
+
+            let flow_jobs_labels = if has_iteration_label {
+                let mut labels = flow_jobs_labels.unwrap_or_default();
+                labels.resize(flow_jobs.len(), None);
+                labels.push(iteration_labels.pop().flatten());
+                Some(labels)
+            } else {
+                flow_jobs_labels
+            };
 
             flow_jobs.push(uuid);
 
@@ -4697,7 +5822,7 @@ async fn push_next_flow_job(
 
             // Conditionally write itered to separate table if all workers support it
             // Returns None if written to table, Some(itered) if should be in JSONB
-            let itered_for_status = write_itered_to_db(db, flow_job.id, &itered).await?;
+            let itered_for_status = write_itered_to_db(&mut *tx, flow_job.id, &itered).await?;
 
             FlowStatusModule::InProgress {
                 job: uuid,
@@ -4705,10 +5830,12 @@ async fn push_next_flow_job(
                     index,
                     itered: itered_for_status,
                     itered_len: Some(itered_len),
+                    failure_threshold,
                 }),
                 flow_jobs: Some(flow_jobs),
                 flow_jobs_success,
                 flow_jobs_duration,
+                flow_jobs_labels,
                 branch_chosen: None,
                 branchall: None,
                 id: status_module.id(),
@@ -4719,7 +5846,7 @@ async fn push_next_flow_job(
                 agent_actions_success: None,
             }
         }
-        NextStatus::AllFlowJobs { iterator, branchall, .. } => {
+        NextStatus::AllFlowJobs { iterator, branchall, failed_only, .. } => {
             let iterator_for_status = if let Some(mut iter) = iterator {
                 iter.itered = None; // in parallel for loops, itered is only useful when starting the jobs, no need to store it in status/or the dedicated table
                 Some(iter)
@@ -4727,12 +5854,22 @@ async fn push_next_flow_job(
                 None
             };
 
+            let (flow_jobs, flow_jobs_success, flow_jobs_duration) = match failed_only {
+                Some(f) => f.with_reruns(&uuids),
+                None => (
+                    uuids.clone(),
+                    vec![None; uuids.len()],
+                    FlowJobsDuration::new(uuids.len()),
+                ),
+            };
+
             FlowStatusModule::InProgress {
                 job: flow_job.id,
                 iterator: iterator_for_status,
-                flow_jobs_success: Some(vec![None; uuids.len()]),
-                flow_jobs: Some(uuids.clone()),
-                flow_jobs_duration: Some(FlowJobsDuration::new(uuids.len())),
+                flow_jobs_success: Some(flow_jobs_success),
+                flow_jobs: Some(flow_jobs),
+                flow_jobs_duration: Some(flow_jobs_duration),
+                flow_jobs_labels: has_iteration_label.then_some(iteration_labels),
                 branch_chosen: None,
                 branchall,
                 id: status_module.id(),
@@ -4763,6 +5900,7 @@ async fn push_next_flow_job(
                 iterator: None,
                 flow_jobs: Some(flow_jobs),
                 flow_jobs_success,
+                flow_jobs_labels: None,
                 flow_jobs_duration,
                 branch_chosen: None,
                 branchall: Some(status),
@@ -4780,6 +5918,7 @@ async fn push_next_flow_job(
             iterator: None,
             flow_jobs: None,
             flow_jobs_success: None,
+            flow_jobs_labels: None,
             flow_jobs_duration: None,
             branch_chosen: Some(branch),
             branchall: None,
@@ -4902,6 +6041,8 @@ async fn push_next_flow_job(
                 runners: new_flow_runners,
                 handles: new_flow_runner_handles,
                 job_id: flow_job.id,
+                root_job: root_flow_id_for(&flow_job),
+                permissioned_as: flow_job.permissioned_as.clone(),
             };
             Some(Arc::new(flow_runners))
         } else if !do_not_pass_runners {
@@ -4993,6 +6134,9 @@ struct ForloopNextIteration {
     flow_jobs: Vec<Uuid>,
     flow_jobs_success: Option<Vec<Option<bool>>>,
     flow_jobs_duration: Option<FlowJobsDuration>,
+    flow_jobs_labels: Option<Vec<Option<String>>>,
+    iteration_label: Option<InputTransform>,
+    failure_threshold: Option<u32>,
     new_args: Iter,
     while_loop: bool,
 }
@@ -5025,6 +6169,8 @@ enum NextStatus {
         branchall: Option<BranchAllStatus>,
         iterator: Option<FlowIterator>,
         simple_input_transforms: Option<HashMap<String, InputTransform>>,
+        failed_only: Option<FailedOnlySlots>,
+        iteration_label: Option<InputTransform>,
     },
 }
 
@@ -5107,6 +6253,8 @@ fn nested_restart_payload(
         flow_version: nested.flow_version,
         branch_chosen: nested.branch_chosen,
         nested: nested.nested,
+        failed_only: nested.failed_only,
+        from_failed_step: nested.from_failed_step,
     })
 }
 
@@ -5125,7 +6273,7 @@ fn payload_from_modules<'a>(
     }
 
     if let Some(id) = modules_node {
-        return Some(JobPayload::FlowNode { id, path: path() });
+        return Some(JobPayload::FlowNode { id, path: path(), no_inherited_flow_env: false });
     }
 
     add_virtual_items_if_necessary(&mut modules);
@@ -5160,6 +6308,50 @@ pub fn get_path(flow_job: &MiniPulledJob, status: &FlowStatus, module: &FlowModu
     }
 }
 
+/// A loop's `failure_threshold`, evaluated when the loop starts and kept on its iterator, which
+/// later iterations and each iteration's completion read instead of evaluating it again.
+async fn loop_failure_threshold(
+    skip_failures: bool,
+    transform: Option<&InputTransform>,
+    status_module: &FlowStatusModule,
+    module: &FlowModule,
+    flow_job: &MiniPulledJob,
+    status: &FlowStatus,
+    previous_id: &str,
+    last_result: Arc<Box<RawValue>>,
+    flow_args: Marc<HashMap<String, Box<RawValue>>>,
+    flow_env: Option<&HashMap<String, Box<RawValue>>>,
+    client: &AuthedClient,
+) -> error::Result<Option<u32>> {
+    let Some(transform) = transform.filter(|_| skip_failures) else {
+        return Ok(None);
+    };
+    if let FlowStatusModule::InProgress {
+        iterator: Some(FlowIterator { failure_threshold: Some(t), .. }),
+        ..
+    } = status_module
+    {
+        return Ok(Some(*t));
+    }
+    let ctx = get_transform_context(flow_job, previous_id, status);
+    let threshold = evaluate_input_transform::<u32>(
+        transform,
+        last_result,
+        Some(flow_args),
+        flow_env,
+        Some(client),
+        Some(&ctx),
+    )
+    .await?;
+    if threshold == 0 {
+        return Err(Error::BadRequest(format!(
+            "failure threshold of step {} must be at least 1",
+            module.id
+        )));
+    }
+    Ok(Some(threshold))
+}
+
 async fn compute_next_flow_transform(
     arc_flow_job_args: Marc<HashMap<String, Box<RawValue>>>,
     arc_last_job_result: Arc<Box<RawValue>>,
@@ -5177,11 +6369,13 @@ async fn compute_next_flow_transform(
     resume: Arc<Box<RawValue>>,
     approvers: Arc<Box<RawValue>>,
     is_skipped: bool,
+    mocked: bool,
+    failed_only: Option<FailedOnlySlots>,
 ) -> error::Result<NextFlowTransform> {
-    if module.mock.is_some() && module.mock.as_ref().unwrap().enabled {
+    if mocked {
         return Ok(NextFlowTransform::Continue(
             ContinuePayload::SingleJob(JobPayloadWithTag {
-                payload: JobPayload::Identity,
+                payload: JobPayload::Identity { mocked: true, skipped: false },
                 tag: None,
                 delete_after_use: false,
                 delete_after_secs: None,
@@ -5209,14 +6403,17 @@ async fn compute_next_flow_transform(
 
     tracing::debug!(id = %flow_job.id, "computing next flow transform for {:?}", &module.value);
     if is_skipped {
-        return trivial_next_job(JobPayload::Identity);
+        return trivial_next_job(JobPayload::Identity { mocked: false, skipped: true });
     }
 
     match module.get_value()? {
-        FlowModuleValue::Identity => trivial_next_job(JobPayload::Identity),
-        FlowModuleValue::Flow { path, .. } => {
+        FlowModuleValue::Identity => {
+            trivial_next_job(JobPayload::Identity { mocked: false, skipped: false })
+        }
+        FlowModuleValue::Flow { path, tag_override, .. } => {
             let mut payload = flow_to_payload(
                 path,
+                tag_override,
                 delete_after_use,
                 delete_after_secs,
                 &flow_job.workspace_id,
@@ -5231,7 +6428,8 @@ async fn compute_next_flow_transform(
                 NextStatus::NextStep,
             ))
         }
-        FlowModuleValue::AIAgent { tag, .. } => {
+        // A decision runs as an AI agent job, whose handler answers it as a decision.
+        FlowModuleValue::AIAgent { tag, .. } | FlowModuleValue::AIDecision { tag, .. } => {
             let path = get_path(flow_job, status, module);
             let payload = JobPayload::AIAgent { path };
             Ok(NextFlowTransform::Continue(
@@ -5319,7 +6517,28 @@ async fn compute_next_flow_transform(
                 NextStatus::NextStep,
             ))
         }
-        FlowModuleValue::WhileloopFlow { modules, modules_node, squash, .. } => {
+        FlowModuleValue::WhileloopFlow {
+            modules,
+            modules_node,
+            squash,
+            skip_failures,
+            failure_threshold,
+            ..
+        } => {
+            let failure_threshold = loop_failure_threshold(
+                skip_failures,
+                failure_threshold.as_ref(),
+                status_module,
+                module,
+                flow_job,
+                status,
+                previous_id,
+                arc_last_job_result,
+                arc_flow_job_args,
+                flow_env,
+                client,
+            )
+            .await?;
             // if it's a simple single step flow, we will collapse it as an optimization and need to pass flow_input as an arg
             let is_simple = is_simple_modules(&modules, flow.failure_module.as_ref());
             let (flow_jobs, flow_jobs_success, flow_jobs_duration) = match status_module {
@@ -5348,6 +6567,9 @@ async fn compute_next_flow_transform(
                     flow_jobs: flow_jobs,
                     flow_jobs_success: flow_jobs_success,
                     flow_jobs_duration: flow_jobs_duration,
+                    flow_jobs_labels: None,
+                    iteration_label: None,
+                    failure_threshold,
                     new_args: Iter {
                         index: next_loop_idx as i32,
                         value: windmill_common::worker::to_raw_value(&next_loop_idx),
@@ -5367,8 +6589,22 @@ async fn compute_next_flow_transform(
         }
         /* forloop modules are expected set `iter: { value: Value, index: usize }` as job arguments */
         FlowModuleValue::ForloopFlow {
-            modules, modules_node, iterator, parallel, squash, ..
+            modules,
+            modules_node,
+            iterator,
+            parallel,
+            squash,
+            iteration_label,
+            skip_failures,
+            failure_threshold,
+            ..
         } => {
+            if failed_only.is_some() && !parallel {
+                return Err(Error::ExecutionErr(format!(
+                    "The for-loop {} is no longer parallel, its failed iterations cannot be rerun on their own",
+                    module.id
+                )));
+            }
             // if it's a simple single step flow, we will collapse it as an optimization and need to pass flow_input as an arg
             let is_simple = !matches!(flow_job.kind, JobKind::FlowPreview)
                 && !parallel
@@ -5384,30 +6620,65 @@ async fn compute_next_flow_transform(
             //         }
             //         _ => None,
             //     }
-            let next_loop_status = next_forloop_status(
-                status_module,
-                by_id,
-                flow_job,
-                previous_id,
-                status,
-                &iterator,
-                arc_last_job_result,
-                resumes,
-                resume,
-                approvers,
-                arc_flow_job_args,
-                flow_env,
-                client,
-                &parallel,
-                db,
-            )
-            .await?;
+            let (last_result, flow_args) = (arc_last_job_result.clone(), arc_flow_job_args.clone());
+            // A failed-only restart reruns on the restarted run's items, never re-evaluating
+            // the iterator, so each kept result stays paired with its item.
+            let next_loop_status = if let Some(slots) = &failed_only {
+                let itered = slots.itered.clone().ok_or_else(|| {
+                    Error::ExecutionErr(format!(
+                        "The items for-loop {} iterated over in the restarted run are missing",
+                        module.id
+                    ))
+                })?;
+                ForLoopStatus::ParallelIteration { itered_len: itered.len(), itered }
+            } else {
+                next_forloop_status(
+                    status_module,
+                    by_id,
+                    flow_job,
+                    previous_id,
+                    status,
+                    &iterator,
+                    arc_last_job_result,
+                    resumes,
+                    resume,
+                    approvers,
+                    arc_flow_job_args,
+                    flow_env,
+                    client,
+                    &parallel,
+                    db,
+                )
+                .await?
+            };
+
+            // Only once the loop has items: a percentage threshold of an empty list is 0.
+            let failure_threshold = if matches!(next_loop_status, ForLoopStatus::EmptyIterator) {
+                None
+            } else {
+                loop_failure_threshold(
+                    skip_failures,
+                    failure_threshold.as_ref(),
+                    status_module,
+                    module,
+                    flow_job,
+                    status,
+                    previous_id,
+                    last_result,
+                    flow_args,
+                    flow_env,
+                    client,
+                )
+                .await?
+            };
 
             match next_loop_status {
                 ForLoopStatus::EmptyIterator => {
                     Ok(NextFlowTransform::EmptyInnerFlows { branch_chosen: None })
                 }
-                ForLoopStatus::NextIteration(ns) => {
+                ForLoopStatus::NextIteration(mut ns) => {
+                    ns.iteration_label = iteration_label;
+                    ns.failure_threshold = failure_threshold;
                     let start_runners = ns.index == 0 && squash.unwrap_or(false);
                     next_loop_iteration(
                         flow,
@@ -5437,7 +6708,7 @@ async fn compute_next_flow_transform(
                     // } else {
 
                     let payloads = (0..itered_len)
-                        .into_iter()
+                        .filter(|&i| failed_only.as_ref().is_none_or(|s| s.reruns(i)))
                         .filter_map(|i| {
                             let Some(payload) = payload_from_modules(
                                 modules.clone(),
@@ -5450,6 +6721,10 @@ async fn compute_next_flow_transform(
                                 true,
                             ) else {
                                 return None;
+                            };
+                            let payload = match &failed_only {
+                                Some(slots) => slots.resume_payload(i, payload),
+                                None => payload,
                             };
                             Some(JobPayloadWithTag {
                                 payload,
@@ -5469,10 +6744,12 @@ async fn compute_next_flow_transform(
                         NextStatus::AllFlowJobs {
                             branchall: None,
                             iterator: Some(FlowIterator {
-                                index: 0,
+                                index: failed_only.as_ref().map_or(0, FailedOnlySlots::kept),
                                 itered_len: Some(itered_len),
                                 itered: Some(itered),
+                                failure_threshold,
                             }),
+                            iteration_label,
                             // we removed the is_simple_case for simple_input_transforms
                             // if is_simple {
                             //     match value {
@@ -5485,6 +6762,7 @@ async fn compute_next_flow_transform(
                             //         _ => None,
                             //     }
                             simple_input_transforms: None,
+                            failed_only,
                         },
                     ))
                 }
@@ -5528,7 +6806,7 @@ async fn compute_next_flow_transform(
                             if let Err(e) = &pred_res {
                                 append_predicate_error_to_root_logs(
                                     db,
-                                    root_flow_id_for(flow_job),
+                                    root_flow_id_for(&flow_job),
                                     &flow_job.workspace_id,
                                     Some(&module.id),
                                     &format!("branchone branch {i}"),
@@ -5605,6 +6883,22 @@ async fn compute_next_flow_transform(
             ))
         }
         FlowModuleValue::BranchAll { branches, parallel, .. } => {
+            if failed_only.is_some() && !parallel {
+                return Err(Error::ExecutionErr(format!(
+                    "The branch-all {} is no longer parallel, its failed branches cannot be rerun on their own",
+                    module.id
+                )));
+            }
+            if let Some(slots) = failed_only
+                .as_ref()
+                .filter(|s| s.flow_jobs.len() != branches.len())
+            {
+                return Err(Error::ExecutionErr(format!(
+                    "The branch-all now has {} branches but the restarted run had {}, its failed branches cannot be matched",
+                    branches.len(),
+                    slots.flow_jobs.len()
+                )));
+            }
             let (branch_status, flow_jobs, flow_jobs_success, flow_jobs_duration) =
                 match status_module {
                     FlowStatusModule::WaitingForPriorSteps { .. }
@@ -5617,6 +6911,7 @@ async fn compute_next_flow_transform(
                             let payloads: Vec<JobPayloadWithTag> = branches
                                 .into_iter()
                                 .enumerate()
+                                .filter(|(i, _)| failed_only.as_ref().is_none_or(|s| s.reruns(*i)))
                                 .filter_map(|(i, Branch { modules, modules_node, .. })| {
                                     let Some(payload) = payload_from_modules(
                                         modules,
@@ -5629,6 +6924,10 @@ async fn compute_next_flow_transform(
                                         false,
                                     ) else {
                                         return None;
+                                    };
+                                    let payload = match &failed_only {
+                                        Some(slots) => slots.resume_payload(i, payload),
+                                        None => payload,
                                     };
                                     Some(JobPayloadWithTag {
                                         payload,
@@ -5648,9 +6947,16 @@ async fn compute_next_flow_transform(
                             return Ok(NextFlowTransform::Continue(
                                 ContinuePayload::ParallelJobs(payloads),
                                 NextStatus::AllFlowJobs {
-                                    branchall: Some(BranchAllStatus { branch: 0, len }),
+                                    branchall: Some(BranchAllStatus {
+                                        branch: failed_only
+                                            .as_ref()
+                                            .map_or(0, FailedOnlySlots::kept),
+                                        len,
+                                    }),
                                     iterator: None,
                                     simple_input_transforms: None,
+                                    failed_only,
+                                    iteration_label: None,
                                 },
                             ));
                         } else {
@@ -5801,6 +7107,95 @@ async fn next_loop_iteration(
     ))
 }
 
+const ITERATION_LABEL_MAX_CHARS: usize = 100;
+const ITERATION_LABEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const ITERATION_LABELS_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One label per entry of `iters` (each an `iter` value). Labels are display-only: one that
+/// throws or yields nothing is `None`. Labelling one push is bounded as a whole, and the first
+/// label that runs out of time leaves the rest `None`, so a slow or hanging expression delays a
+/// parallel loop by at most one budget rather than once per item.
+async fn eval_iteration_labels(
+    label: &InputTransform,
+    iters: Vec<Box<RawValue>>,
+    flow_args: &HashMap<String, Box<RawValue>>,
+    flow_env: Option<&HashMap<String, Box<RawValue>>>,
+    client: &AuthedClient,
+    by_id: &IdContext,
+) -> Vec<Option<String>> {
+    let n = iters.len();
+    let deadline = std::time::Instant::now() + ITERATION_LABELS_BUDGET;
+    let mut labels = Vec::with_capacity(n);
+    for iter in iters {
+        let timeout = ITERATION_LABEL_TIMEOUT
+            .min(deadline.saturating_duration_since(std::time::Instant::now()));
+        if timeout.is_zero() {
+            tracing::warn!(
+                "iteration labels ran out of time, leaving the remaining iterations unlabelled"
+            );
+            break;
+        }
+        let mut flow_input = flow_args.clone();
+        insert_iter_arg(&mut flow_input, "iter".to_string(), iter);
+        let started = std::time::Instant::now();
+        labels.push(
+            eval_iteration_label(
+                label,
+                timeout,
+                Marc::new(flow_input),
+                flow_env,
+                client,
+                by_id,
+            )
+            .await,
+        );
+        if started.elapsed() >= timeout {
+            tracing::warn!(
+                "iteration label timed out, leaving the remaining iterations unlabelled"
+            );
+            break;
+        }
+    }
+    labels.resize(n, None);
+    labels
+}
+
+async fn eval_iteration_label(
+    label: &InputTransform,
+    timeout: std::time::Duration,
+    flow_input: Marc<HashMap<String, Box<RawValue>>>,
+    flow_env: Option<&HashMap<String, Box<RawValue>>>,
+    client: &AuthedClient,
+    by_id: &IdContext,
+) -> Option<String> {
+    let raw = match label {
+        InputTransform::Static { value } => value.clone(),
+        InputTransform::Javascript { expr } if !expr.trim().is_empty() => {
+            match eval_within(timeout, expr, flow_input, flow_env, client, by_id).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("could not evaluate iteration label `{expr}`: {e:#}");
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    };
+    let text = match serde_json::from_str::<serde_json::Value>(raw.get()).ok()? {
+        serde_json::Value::Null => return None,
+        serde_json::Value::String(s) => s,
+        v => v.to_string(),
+    };
+    // jsonb rejects NUL, and the label lands in the flow status.
+    let text: String = text
+        .trim()
+        .chars()
+        .filter(|c| *c != '\0')
+        .take(ITERATION_LABEL_MAX_CHARS)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
 pub(super) fn is_simple_modules(
     modules: &Vec<FlowModule>,
     failure_module: Option<&Box<FlowModule>>,
@@ -5811,6 +7206,7 @@ pub(super) fn is_simple_modules(
         && modules[0].suspend.is_none()
         && modules[0].cache_ttl.is_none()
         && modules[0].retry.is_none()
+        && modules[0].timeout.is_none()
         && modules[0].stop_after_if.is_none()
         && modules[0].stop_after_all_iters_if.is_none()
         && modules[0].skip_if.is_none()
@@ -5894,6 +7290,9 @@ async fn next_forloop_status(
                     flow_jobs: vec![],
                     flow_jobs_success: Some(vec![]),
                     flow_jobs_duration: Some(FlowJobsDuration::new(0)),
+                    flow_jobs_labels: None,
+                    iteration_label: None,
+                    failure_threshold: None,
                     new_args: iter,
                     while_loop: false,
                 })
@@ -5907,6 +7306,7 @@ async fn next_forloop_status(
             flow_jobs: Some(flow_jobs),
             flow_jobs_success,
             flow_jobs_duration,
+            flow_jobs_labels,
             ..
         } if !*parallel => {
             // Read itered from separate table or fallback to JSONB
@@ -5968,6 +7368,9 @@ async fn next_forloop_status(
                 flow_jobs: flow_jobs.clone(),
                 flow_jobs_success: flow_jobs_success.clone(),
                 flow_jobs_duration: flow_jobs_duration.clone(),
+                flow_jobs_labels: flow_jobs_labels.clone(),
+                iteration_label: None,
+                failure_threshold: None,
                 new_args: Iter { index: index as i32, value: next.to_owned() },
                 while_loop: false,
             })
@@ -5990,9 +7393,10 @@ async fn payload_from_simple_module(
     let delete_after_use = module.delete_after_use.unwrap_or(false);
     let delete_after_secs = module.delete_after_secs;
     Ok(match value {
-        FlowModuleValue::Flow { path, .. } => {
+        FlowModuleValue::Flow { path, tag_override, .. } => {
             flow_to_payload(
                 path,
+                tag_override,
                 delete_after_use,
                 delete_after_secs,
                 &flow_job.workspace_id,
@@ -6060,7 +7464,7 @@ async fn payload_from_simple_module(
 pub fn raw_script_to_payload(
     path: String,
     content: String,
-    language: windmill_common::scripts::ScriptLang,
+    language: ScriptLang,
     lock: Option<String>,
     concurrency_settings: ConcurrencySettingsWithCustom,
     module: &FlowModule,
@@ -6092,31 +7496,62 @@ pub fn raw_script_to_payload(
     }
 }
 
+/// Whether `module`, or any step or agent tool under it, sets `job_token_scopes`.
+fn restricts_any_step(module: &FlowModule) -> bool {
+    let mut any = false;
+    let _ = FlowModule::traverse_modules(&vec![module.clone()], &mut |m: &FlowModule| {
+        any |= m.job_token_scopes.is_some();
+        Ok(())
+    });
+    any
+}
+
 async fn flow_to_payload(
     path: String,
+    tag_override: Option<String>,
     delete_after_use: bool,
     delete_after_secs: Option<i32>,
     w_id: &str,
     db: &DB,
 ) -> Result<JobPayloadWithTag, Error> {
-    let flow_info = get_latest_flow_version_info_for_path(None, &db, w_id, &path, true).await?;
+    let flow = RunnableRef::from_path(&path, true)?;
+    let flow_info =
+        get_latest_flow_version_info_for_path(None, &db, w_id, flow.path(), true).await?;
     let on_behalf_of = flow_info.on_behalf_of(w_id, &db).await?;
-    let FlowVersionInfo { version, tag, .. } = flow_info;
+    let FlowVersionInfo { version, tag, job_token_scopes, .. } = flow_info;
     let payload = JobPayload::Flow {
-        path,
+        path: flow.path().to_string(),
         dedicated_worker: None,
         apply_preprocessor: false,
         version,
         labels: None,
+        job_token_scopes,
     };
     Ok(JobPayloadWithTag {
         payload,
-        tag,
+        tag: tag_override.filter(|t| !t.trim().is_empty()).or(tag),
         delete_after_use,
         delete_after_secs,
         timeout: None,
         on_behalf_of,
     })
+}
+
+/// Whether the timeout sweep cancelled this flow itself, rather than an ancestor whose cancel
+/// reached it: the ancestor's parent-to-child cancel leaves the parent cancelled too.
+async fn cancelled_by_own_timeout(db: &DB, flow_job: &MiniPulledJob) -> error::Result<bool> {
+    if flow_job.canceled_by.as_deref() != Some(windmill_common::jobs::FLOW_TIMEOUT_CANCELER) {
+        return Ok(false);
+    }
+    let Some(parent) = flow_job.parent_job else {
+        return Ok(true);
+    };
+    let parent_canceled_by =
+        sqlx::query_scalar!("SELECT canceled_by FROM v2_job_queue WHERE id = $1", parent)
+            .fetch_optional(db)
+            .await?
+            .flatten();
+    Ok(parent_canceled_by.as_deref() != Some(windmill_common::jobs::FLOW_TIMEOUT_CANCELER))
 }
 
 /// Effective timeout for a flow step given the module's (already-evaluated) timeout override and
@@ -6147,13 +7582,15 @@ pub async fn script_to_payload(
     };
     let (payload, tag, delete_after_use, delete_after_secs, script_timeout, on_behalf_of) =
         if script_hash.is_none() {
+            let script = RunnableRef::from_path(&script_path, false)?;
             let (jp, tag, delete_after_use, delete_after_secs, script_timeout, on_behalf_of) =
                 script_path_to_payload(
-                    &script_path,
+                    &script,
+                    RunOrigin::Deployed,
                     None,
                     db.clone(),
                     &flow_job.workspace_id,
-                    Some(true),
+                    Some(!apply_preprocessor.unwrap_or(false)),
                 )
                 .await?;
             (
@@ -6181,6 +7618,7 @@ pub async fn script_to_payload(
                 delete_after_use,
                 delete_after_secs,
                 timeout,
+                job_token_scopes,
                 runnable_settings:
                     ScriptRunnableSettingsInline { concurrency_settings, debouncing_settings },
                 ..
@@ -6188,6 +7626,8 @@ pub async fn script_to_payload(
             (
                 JobPayload::ScriptHash {
                     hash,
+                    // Not parsed: the hash alone decides what runs, and flows pinned with a path
+                    // the parser refuses (deploy accepts an empty one) must keep running.
                     path: script_path,
                     concurrency_settings,
                     debouncing_settings,
@@ -6198,6 +7638,7 @@ pub async fn script_to_payload(
                     priority,
                     apply_preprocessor: apply_preprocessor.unwrap_or(false),
                     labels: None,
+                    job_token_scopes,
                 },
                 tag_override.to_owned().or(tag),
                 delete_after_use,
@@ -6342,8 +7783,92 @@ pub async fn get_previous_job_result(
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_flow_step_timeout, extract_chat_message_from_flow_result};
+    use super::{
+        effective_flow_step_timeout, extract_chat_message_from_flow_result, is_simple_modules,
+        FlowEnvSecrets, ResumeRow,
+    };
+
+    #[test]
+    fn disapproval_error_carries_the_deny_reason() {
+        let denial = |value: serde_json::Value| ResumeRow {
+            value: sqlx::types::Json(to_raw_value(&value).unwrap()),
+            approver: Some("ann".to_string()),
+            approved: false,
+            resume_id: 0,
+            created_at: chrono::Utc::now(),
+        };
+        assert_eq!(
+            denial(json!({"reason": " too risky "})).disapproval_error(),
+            json!({"error": {"name": "SuspendedDisapproved", "message": "Disapproved by ann: too risky", "reason": "too risky"}})
+        );
+        // A form payload without a string reason denies as before.
+        for value in [
+            json!(null),
+            json!({"reason": "  "}),
+            json!({"reason": 3}),
+            json!({"a": 1}),
+        ] {
+            assert_eq!(
+                denial(value).disapproval_error(),
+                json!({"error": {"name": "SuspendedDisapproved", "message": "Disapproved by ann"}})
+            );
+        }
+    }
+
+    // An input computed from a secret is stored encrypted, which an agent worker cannot
+    // decrypt, so a key that merely shares a secret entry's name must not count as reading it.
+    #[test]
+    fn reads_secret_only_through_a_flow_env_access() {
+        let refs = FlowEnvSecrets {
+            entries: [(
+                "token".to_string(),
+                to_raw_value(&json!("$var:u/x/t")).unwrap(),
+            )]
+            .into(),
+            crypt: None,
+        };
+        for expr in [
+            "flow_env.token",
+            "\"Bearer \" + flow_env.token",
+            "`${flow_env?.token}`",
+            "flow_env[\"token\"] + 'x'",
+            "flow_env['token']",
+        ] {
+            assert!(refs.reads_secret(expr), "{expr}");
+        }
+        for expr in [
+            "flow_env.BASE + results.login.token",
+            "flow_env.tokens",
+            "flow_input.token",
+            "my_flow_env.token",
+            "flow_env[\"tokens\"]",
+        ] {
+            assert!(!refs.reads_secret(expr), "{expr}");
+        }
+    }
     use serde_json::{json, value::to_raw_value};
+    use windmill_common::flows::FlowModule;
+
+    // The simple-loop fast path reads step settings off the loop module, so a loop body whose
+    // step has its own timeout must take the full path or that timeout is dropped.
+    #[test]
+    fn loop_body_with_step_timeout_is_not_simple() {
+        let step = |extra: serde_json::Value| -> FlowModule {
+            let mut m = json!({
+                "id": "b",
+                "value": {"type": "rawscript", "language": "python3", "content": "", "input_transforms": {}}
+            });
+            m.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(m).unwrap()
+        };
+        assert!(is_simple_modules(&vec![step(json!({}))], None));
+        assert!(!is_simple_modules(
+            &vec![step(json!({"timeout": {"type": "static", "value": 300}}))],
+            None
+        ));
+    }
 
     // A `<= 0` step timeout override must behave as "no override" and inherit the referenced
     // script's timeout, not collapse to a 0-second (instant-kill) timeout. A positive override

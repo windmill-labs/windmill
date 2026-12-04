@@ -1,12 +1,13 @@
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import {
+		ApiError,
 		type Job,
 		JobService,
 		type RestartedFrom,
 		type OpenFlow,
 		type ScriptLang
 	} from '$lib/gen'
-	import { workspaceStore } from '$lib/stores'
 	import { Badge, Button } from './common'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from './flows/types'
@@ -28,7 +29,7 @@
 		RefreshCw,
 		X
 	} from 'lucide-svelte'
-	import { sendUserToast, type StateStore } from '$lib/utils'
+	import { apiErrorMessage, DynamicInput, sendUserToast, type StateStore } from '$lib/utils'
 	import { dfs } from './flows/dfs'
 	import { sliceModules } from './flows/flowStateUtils.svelte'
 	import InputSelectedBadge from './schema/InputSelectedBadge.svelte'
@@ -44,7 +45,16 @@
 	import FlowRestartButton from './FlowRestartButton.svelte'
 	import { useNestedRestartState } from './useNestedRestartState.svelte'
 	import { buildFlowRecording, downloadRecordingJson } from './recording/runRecording'
-	import { agentStreamingEnabled } from './flows/agentFormFields'
+	import {
+		useOperatingUser,
+		useOperatingWorkspace
+	} from '$lib/components/operatingWorkspace.svelte'
+	import { previewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+
+	const operatingWorkspace = useOperatingWorkspace()
+	const operatingUser = useOperatingUser()
+	const roleCaps = useRoleCapabilities()
 
 	interface Props {
 		previewMode: 'upTo' | 'whole'
@@ -55,7 +65,7 @@
 		initial?: boolean
 		selectedJobStep?: string | undefined
 		selectedJobStepIsTopLevel?: boolean | undefined
-		selectedJobStepType?: 'single' | 'forloop' | 'branchall'
+		selectedJobStepType?: 'single' | 'forloop' | 'branchall' | 'parallel'
 		rightColumnSelect?: 'timeline' | 'node_status' | 'node_definition' | 'user_states'
 		branchOrIterationN?: number
 		scrollTop?: number
@@ -139,7 +149,7 @@
 		opWorkspace
 	} = $state(getContext<FlowEditorContext>('FlowEditorContext'))
 	// Acting workspace when previewing inside an AI session; else the nav workspace.
-	let opWs = $derived(opWorkspace?.() ?? $workspaceStore)
+	let opWs = $derived(opWorkspace?.() ?? $operatingWorkspace)
 	const dispatch = createEventDispatcher()
 
 	let renderCount: number = $state(0)
@@ -160,13 +170,6 @@
 	}
 
 	let loadingHistory = $state(false)
-
-	let shouldUseStreaming = $derived.by(() => {
-		const modules = flowStore.val.value?.modules
-		const lastModule = modules && modules.length > 0 ? modules[modules.length - 1] : undefined
-		if (lastModule?.value?.type !== 'aiagent') return false
-		return agentStreamingEnabled(lastModule.value)
-	})
 
 	function extractFlow(previewMode: 'upTo' | 'whole'): OpenFlow {
 		if (previewMode === 'whole') {
@@ -212,7 +215,12 @@
 				restartedFrom,
 				conversationId,
 				devTempScriptRefs?.(),
-				opWorkspace?.()
+				opWorkspace?.(),
+				previewOnBehalfOf(
+					operatingUser.current,
+					flowStore.val.on_behalf_of,
+					flowStore.val.on_behalf_of_email
+				)
 			)
 			jobId = newJobId
 			isRunning = true
@@ -222,9 +230,12 @@
 			}
 			onRunPreview?.(newJobId)
 		} catch (e) {
-			sendUserToast('Could not run preview', true, undefined, e.toString())
 			isRunning = false
 			jobId = undefined
+			// The chat follows the turn its conversation is still answering rather than
+			// reporting a failed run, so the refusal goes back to it.
+			if (conversationId && e instanceof ApiError && e.status === 409) throw e
+			sendUserToast('Could not run preview', true, undefined, apiErrorMessage(e))
 		}
 		schemaFormWithArgPicker?.refreshHistory()
 		return newJobId
@@ -359,7 +370,7 @@
 	}
 </script>
 
-<svelte:window onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} />
 
 <div class="flex flex-col space-y-2 h-screen bg-surface py-2 w-full" id="flow-preview-content">
 	{#if render}
@@ -408,16 +419,20 @@
 						-->
 						<FlowRestartButton
 							{jobId}
-							{selectedJobStep}
+							selectedJobStep={restart.restartStepId ?? selectedJobStep}
 							selectedJobStepType={restart.selectedJobStepType}
+							parallelFailedCount={restart.parallelFailedCount}
+							parallelUnit={restart.parallelUnit}
 							restartBranchNames={restart.restartBranchNames}
 							presetIterationN={restart.topLevelLoopIteration}
 							iterationCounts={restart.iterationCounts}
-							onRestart={(stepId, branchOrIterationN) => {
+							onRestart={(stepId, branchOrIterationN, _flowVersion, failedOnly, fromFailedStep) => {
 								runPreview(previewArgs.val, {
 									flow_job_id: jobId,
 									step_id: stepId,
-									branch_or_iteration_n: branchOrIterationN
+									branch_or_iteration_n: branchOrIterationN,
+									failed_only: failedOnly || undefined,
+									from_failed_step: fromFailedStep || undefined
 								})
 							}}
 						/>
@@ -470,18 +485,22 @@
 			{#if flowStore.val.value?.chat_input_enabled}
 				<div class="flex flex-row justify-center w-full mb-6">
 					<FlowChat
-						useStreaming={shouldUseStreaming}
 						onRunFlow={async (userMessage, conversationId, additionalInputs) => {
-							await runPreview(
+							// Its own run's id, not `jobId`: several test chats can start a run at
+							// once, and `jobId` is whichever started last.
+							const started = await runPreview(
 								{ user_message: userMessage, ...(additionalInputs ?? {}) },
 								undefined,
 								conversationId
 							)
-							return jobId ?? ''
+							return started ?? ''
 						}}
-						hideSidebar={true}
+						conversationKind="test"
+						frame="boxed"
 						path={$pathStore}
+						identity={$initialPathStore || fakeInitialPath}
 						inputSchema={flowStore.val.schema}
+						flowModules={flowStore.val.value?.modules}
 					/>
 				</div>
 			{:else}
@@ -550,14 +569,14 @@
 											savedArgs = $state.snapshot(previewArgs.val)
 										}}
 										bind:isValid
-										helperScript={flowStore.val.schema?.['x-windmill-dyn-select-code'] &&
-										flowStore.val.schema?.['x-windmill-dyn-select-lang']
-											? {
-													source: 'inline',
-													code: flowStore.val.schema['x-windmill-dyn-select-code'] as string,
-													lang: flowStore.val.schema['x-windmill-dyn-select-lang'] as ScriptLang
-												}
-											: undefined}
+										helperScript={DynamicInput.flowHelperScript(
+											flowStore.val.schema?.['x-windmill-dyn-select-code'] as string | undefined,
+											flowStore.val.schema?.['x-windmill-dyn-select-lang'] as
+												| ScriptLang
+												| undefined,
+											$initialPathStore,
+											!$roleCaps.code
+										)}
 									/>
 								</div>
 							{/key}
@@ -566,7 +585,13 @@
 				</div>
 			{/if}
 		{/if}
-		<div class="pt-4 flex flex-col border-t relative">
+		<!-- The rule divides the inputs form from its results. Chat mode has no form: the
+		     chat is its own panel, and a second line right under it reads as a stray edge. -->
+		<div
+			class="pt-4 flex flex-col relative {flowStore.val.value?.chat_input_enabled
+				? ''
+				: 'border-t'}"
+		>
 			{#if flowHasChanged()}
 				<div class="pb-2">
 					<div
@@ -607,7 +632,15 @@
 			</div>
 
 			{#if jobId}
-				<FlowProgressBar {job} bind:this={flowProgressBar} slim textPosition="bottom" showStepId />
+				<FlowProgressBar
+					{job}
+					bind:this={flowProgressBar}
+					slim
+					textPosition="bottom"
+					showStepId
+					stepStates={localModuleStates}
+					waitingNested={Object.keys(suspendStatus?.val ?? {}).length > 0}
+				/>
 			{/if}
 
 			{#if job}

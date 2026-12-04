@@ -35,6 +35,9 @@
 		name: string
 		/** Workspace the helper script runs in; defaults to the nav workspace. */
 		workspace?: string
+		/** Reaches the fallback editor too, which is what renders when there is no
+		 * `helperScript` — a caller disabling this argument means all of it. */
+		disabled?: boolean
 	}
 
 	let {
@@ -42,7 +45,8 @@
 		helperScript,
 		format,
 		otherArgs: otherArgs,
-		workspace = undefined
+		workspace = undefined,
+		disabled = false
 	}: Props = $props()
 
 	let [inputType, entrypoint] = $derived(format.includes('-') ? format.split('-', 2) : [format, ''])
@@ -108,6 +112,15 @@
 
 	let neverLoaded = $state(true)
 
+	// Inline helper code comes from the editor, whose content can be seeded from a link: running it
+	// as soon as the form mounts would execute code the viewer never chose to run. Wait for the
+	// dropdown to be opened before loading; deployed helpers keep loading eagerly.
+	let openedOnce = $state(false)
+	$effect(() => {
+		if (open) openedOnce = true
+	})
+	let canLoad = $derived(helperScript?.source !== 'inline' || open || openedOnce)
+
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
 			if (isMultiple && Array.isArray(value) && Array.isArray(_items.value)) {
@@ -171,6 +184,7 @@
 		;[filterText, entrypoint, helperScript]
 		if (
 			resultJobLoader &&
+			canLoad &&
 			(open || neverLoaded || !deepEqual(filterArgs(lastArgs), filterArgs(nargs)))
 		) {
 			neverLoaded = false
@@ -189,8 +203,9 @@
 				bind:value
 				items={safeSelectItems(items || [])}
 				placeholder="Select items"
+				onOpen={() => (openedOnce = true)}
 				noItemsMsg={_items.status === 'loading' ? 'Loading...' : 'No items found'}
-				disabled={_items.status === 'loading'}
+				disabled={disabled || _items.status === 'loading'}
 			/>
 		{:else if inputType === 'dynselect'}
 			<Select
@@ -199,6 +214,7 @@
 				{items}
 				bind:filterText
 				loading={!open && _items.status === 'loading'}
+				{disabled}
 				clearable
 				noItemsMsg={_items.status === 'loading' ? 'Loading...' : 'No items found'}
 			/>
@@ -222,7 +238,7 @@
 		{#await import('$lib/components/JsonEditor.svelte')}
 			<Loader2 class="animate-spin" />
 		{:then Module}
-			<Module.default code={JSON.stringify(value, null, 2)} bind:value />
+			<Module.default code={JSON.stringify(value, null, 2)} {disabled} bind:value />
 		{/await}
 	</div>
 {/if}

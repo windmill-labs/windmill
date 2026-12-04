@@ -13,6 +13,7 @@ import {
   renameCurrentGitBranch,
 } from "../../utils/git.ts";
 import process from "node:process";
+import { apiErrorMessage } from "../../utils/utils.ts";
 import { WM_FORK_PREFIX } from "../../core/constants.ts";
 import { tryResolveBranchWorkspace } from "../../core/context.ts";
 import {
@@ -21,6 +22,44 @@ import {
   getWorkspaceNames,
   readConfigFile,
 } from "../../core/conf.ts";
+
+/**
+ * Wait for a fork creation started in the background, by the id its request answered with.
+ * Resolves to what the created fork goes without.
+ */
+async function waitForForkCreation(
+  parentWorkspace: string,
+  creationId: string,
+): Promise<string[]> {
+  let failingSince: number | undefined;
+  let lastStep: string | undefined;
+  while (true) {
+    let result:
+      | Awaited<ReturnType<typeof wmill.getForkCreationStatus>>
+      | undefined;
+    try {
+      result = await wmill.getForkCreationStatus({
+        workspace: parentWorkspace,
+        creationId,
+      });
+      failingSince = undefined;
+    } catch (e) {
+      // A failed poll says nothing about the fork: it can be lost to a proxy, or reach a replica
+      // that has no status route yet during a rolling deploy.
+      failingSince ??= Date.now();
+      if (Date.now() - failingSince >= 3 * 60 * 1000) throw e;
+    }
+    if (result?.status === "running" && result.step && result.step !== lastStep) {
+      lastStep = result.step;
+      log.info(colors.gray(`${lastStep}...`));
+    }
+    if (result?.status === "completed") return result.warnings ?? [];
+    if (result?.status === "failed") {
+      throw new Error(result.error ?? "Unknown error");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+}
 
 async function createWorkspaceFork(
   opts: GlobalOptions & {
@@ -239,6 +278,7 @@ async function createWorkspaceFork(
   interface ForkedDatatableInfo {
     name: string;
     new_dbname: string;
+    fork_behavior?: "schema_only" | "schema_and_data";
   }
   const forkedDatatables: ForkedDatatableInfo[] = [];
 
@@ -285,6 +325,23 @@ async function createWorkspaceFork(
 
         const newDbName = `${trueWorkspaceId.replace(/-/g, "_")}__${dt.name}`;
 
+        const forkBehavior = dtBehavior as "schema_only" | "schema_and_data";
+        // A server that reports `permissioned` copies each data table in the fork request itself,
+        // and refuses a database copied beforehand. An older one only takes a database copied here.
+        if (typeof dt.permissioned === "boolean") {
+          log.info(
+            colors.blue(
+              `  Datatable "${dt.name}" will be cloned (${forkBehavior === "schema_only" ? "schema" : "schema + data"}) into "${newDbName}" when the fork is created.`
+            )
+          );
+          forkedDatatables.push({
+            name: dt.name,
+            new_dbname: newDbName,
+            fork_behavior: forkBehavior,
+          });
+          continue;
+        }
+
         try {
           log.info(
             colors.blue(`  Creating database "${newDbName}" for datatable "${dt.name}"...`)
@@ -300,20 +357,23 @@ async function createWorkspaceFork(
 
           log.info(
             colors.blue(
-              `  Importing ${dtBehavior === "schema_only" ? "schema" : "schema + data"}...`
+              `  Importing ${forkBehavior === "schema_only" ? "schema" : "schema + data"}...`
             )
           );
 
-          await wmill.importPgDatabase({
+          const imported = await wmill.importPgDatabase({
             workspace: workspace.workspaceId,
             requestBody: {
               source: `datatable://${dt.name}`,
               target: `datatable://${dt.name}`,
               target_dbname_override: newDbName,
-              fork_behavior: dtBehavior as "schema_only" | "schema_and_data",
+              fork_behavior: forkBehavior,
             },
           });
 
+          for (const warning of imported.split("\n").slice(1)) {
+            log.warn(colors.yellow(`  ${warning}`));
+          }
           log.info(colors.green(`  ✓ Datatable "${dt.name}" cloned.`));
           forkedDatatables.push({ name: dt.name, new_dbname: newDbName });
         } catch (e) {
@@ -336,6 +396,8 @@ async function createWorkspaceFork(
         id: trueWorkspaceId,
         name: opts.createWorkspaceName ?? workspaceName ?? trueWorkspaceId,
         color: forkColor,
+        // So a clone the fork would refuse is refused before any branch is created.
+        forked_datatables: forkedDatatables,
       },
     });
     if (gitSyncJobIds && gitSyncJobIds.length > 0) {
@@ -356,8 +418,9 @@ async function createWorkspaceFork(
 
   // --- Create the fork workspace ---
   try {
-    const result = await wmill.createWorkspaceFork({
+    const response = await wmill.createWorkspaceFork({
       workspace: workspace.workspaceId,
+      background: true,
       requestBody: {
         id: trueWorkspaceId,
         name: opts.createWorkspaceName ?? workspaceName ?? trueWorkspaceId,
@@ -365,11 +428,20 @@ async function createWorkspaceFork(
         forked_datatables: forkedDatatables,
       },
     });
+    // A server without background forks ignores the flag and answers once the fork is created.
+    const warnings = response.startsWith("Created forked workspace")
+      ? response.split("\n").slice(1)
+      : await waitForForkCreation(workspace.workspaceId, response);
+    for (const warning of warnings) {
+      log.warn(colors.yellow(warning));
+    }
 
-    log.info(colors.green(`✅ ${result}`));
+    log.info(colors.green(`✅ Created forked workspace ${trueWorkspaceId}`));
   } catch (error) {
     log.error(
-      colors.red(`Failed to create forked workspace: ${(error as Error).message}`),
+      colors.red(
+        `Failed to create forked workspace: ${apiErrorMessage(error) ?? (error as Error).message}`,
+      ),
     );
     throw error;
   }

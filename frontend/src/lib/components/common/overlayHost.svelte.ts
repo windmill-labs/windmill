@@ -25,6 +25,12 @@ export function setOverlayHost(host: OverlayHostContext) {
 	setContext<OverlayHostContext>(OVERLAY_HOST_KEY, host)
 }
 
+/** Hand this subtree's overlays back to the viewport, for one that speaks for the whole
+ *  page rather than the pane it happens to be opened from. */
+export function clearOverlayHost() {
+	setContext<OverlayHostContext | undefined>(OVERLAY_HOST_KEY, undefined)
+}
+
 export function getOverlayHost(): OverlayHostContext | undefined {
 	return getContext<OverlayHostContext | undefined>(OVERLAY_HOST_KEY)
 }
@@ -72,6 +78,21 @@ export function overlayPortalTarget(fallback: string | (() => string)): () => HT
 export function overlayHostActive(): () => boolean {
 	const host = getOverlayHost()
 	return () => host?.active() ?? true
+}
+
+/**
+ * Whether this component's overlay is drawn. An overlay anchored to its host's element hides
+ * with it; a host without one leaves its overlays on the viewport, where one left open while
+ * the host is hidden would cover whatever the user went to. That overlay is not rendered
+ * until the host is back, rather than hidden: an open drawer stays on its stack, an open
+ * popover keeps its focus trap, and other pages stop handling keys while any
+ * `[role="dialog"]` is in the document.
+ *
+ * Reads context, so call it during component initialisation.
+ */
+export function overlayShown(): () => boolean {
+	const host = getOverlayHost()
+	return () => !host || host.active() || !!host.el()
 }
 
 const TOPMOST_SURFACE_KEY = 'topmostSurface'

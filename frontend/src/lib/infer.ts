@@ -1,11 +1,14 @@
 import {
 	ScriptService,
+	ResourceService,
 	type MainArgSignature,
 	FlowService,
 	type Script,
 	type AssetUsageAccessType
 } from '$lib/gen'
 import { get, writable } from 'svelte/store'
+import type { PathRunType } from './components/apps/inputType.js'
+import { agentRunnableSchema } from './components/raw_apps/agentRunnable.js'
 import type { Schema, SupportedLanguage } from './common.js'
 import {
 	type DynamicInput,
@@ -74,7 +77,7 @@ import wasmUrlAsset from 'windmill-parser-wasm-asset/windmill_parser_wasm_bg.was
 import initWacParser, { parse_workflow_as_code } from 'windmill-parser-wasm-wac'
 import wasmUrlWac from 'windmill-parser-wasm-wac/windmill_parser_wasm_bg.wasm?url'
 import { workspaceStore } from './stores.js'
-import { argSigToJsonSchemaType } from 'windmill-utils-internal'
+import { argSigToJsonSchemaType } from 'windmill-utils-internal/parse/parse-schema'
 import { type AssetWithAccessType } from './components/assets/lib.js'
 import { type ColumnLineage } from './components/assets/AssetGraph/parsePipelineAnnotations'
 
@@ -216,9 +219,10 @@ function parseVolumeAnnotations(code: string, commentPrefix: string): AssetWithA
 		if (!trimmed || trimmed.slice(0, 5).toLowerCase() === '<?php') continue
 		if (!trimmed.startsWith(commentPrefix)) break
 		const after = trimmed.slice(commentPrefix.length).trim()
-		const match = after.match(/^volume:\s*(\S+)/)
+		// `volume:ro <name>`; with a space after the colon, `ro` is the volume's name
+		const match = after.match(/^volume:(ro(?=\s))?\s*(\S+)/)
 		if (match) {
-			volumes.push({ kind: 'volume', path: match[1], access_type: 'rw' })
+			volumes.push({ kind: 'volume', path: match[2], access_type: match[1] ? 'r' : 'rw' })
 		}
 	}
 	return volumes
@@ -301,7 +305,7 @@ export async function inferAnsibleExecutionMode(code: string): Promise<any> {
 	}
 }
 
-const SQL_LANGUAGES = [
+export const SQL_LANGUAGES = [
 	'postgresql',
 	'mysql',
 	'bigquery',
@@ -567,11 +571,39 @@ export async function inferArgs(
 		argSigToJsonSchemaType(arg.typ, schema.properties[arg.name])
 
 		// For T | T[] detection for debouncing arg accumulation
-		if ((arg as any).otyp && (arg as any).otyp.includes('[') && (arg as any).otyp.includes('|')) {
-			schema.properties[arg.name].originalType = (arg as any).otyp
+		const otyp: string | undefined = (arg as any).otyp
+		if (otyp && otyp.includes('[') && otyp.includes('|')) {
+			schema.properties[arg.name].originalType = otyp
+		} else if (
+			otyp &&
+			['python3', 'deno', 'bun', 'bunnative', 'nativets'].includes(language ?? '')
+		) {
+			// Python docstring `Args:` and TS JSDoc `@param` text: the parsers pass it as `otyp`.
+			// It only fills an empty description, never replaces one typed in the schema. This
+			// runs on every edit of the live schema, so a description the previous run filled
+			// from the doc still follows it: otherwise it would freeze at the first keystroke.
+			const current = schema.properties[arg.name].description
+			const previousDoc = (lastRun?.[1]?.args.find((a) => a.name == arg.name) as any)?.otyp
+			if (!current || current === previousDoc) {
+				schema.properties[arg.name].description = otyp
+			}
 		}
 
-		schema.properties[arg.name].default = arg.default
+		// Most languages cannot write a resource default in code, so one picked in the
+		// schema (`$res:` path) is kept while the code sets none and the arg is still that
+		// resource type; any code default wins.
+		const old = oldProperties[arg.name]
+		const format = schema.properties[arg.name].format
+		const keepResourceDefault =
+			arg.default == null &&
+			typeof old?.default == 'string' &&
+			old.default.startsWith('$res:') &&
+			schema.properties[arg.name].type == 'object' &&
+			format?.startsWith('resource-') &&
+			format == old.format
+		if (!keepResourceDefault) {
+			schema.properties[arg.name].default = arg.default
+		}
 
 		if (!arg.has_default && !schema.required.includes(arg.name)) {
 			schema.required.push(arg.name)
@@ -644,9 +676,15 @@ async function inferSchemaIfNecessary(script: Script) {
 export async function loadSchema(
 	workspace: string,
 	path: string,
-	runType: 'script' | 'flow' | 'hubscript'
+	runType: PathRunType
 ): Promise<{ schema: Schema; summary: string | undefined }> {
-	if (runType === 'script') {
+	if (runType === 'agent') {
+		const agent = await ResourceService.getResource({ workspace, path })
+		return {
+			schema: agentRunnableSchema((agent.value as any)?.memory),
+			summary: agent.description || undefined
+		}
+	} else if (runType === 'script') {
 		const script = await ScriptService.getScriptByPath({
 			workspace,
 			path

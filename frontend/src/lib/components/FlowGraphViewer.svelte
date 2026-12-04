@@ -10,10 +10,14 @@
 	import FlowGraphViewerStep from './FlowGraphViewerStep.svelte'
 	import FlowGraphV2 from './graph/FlowGraphV2.svelte'
 	import { dfs } from './flows/dfs'
-	import { workspaceStore } from '$lib/stores'
 	import { untrack } from 'svelte'
 	import { publishLinkedAgentTools } from './flows/flowState'
 	import { linkedToolsScope } from './flows/linkedAgentToolsStore.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import type { ExpandedSubflow } from './graph/graphBuilder.svelte'
+	import { resolveLoadedExpandedSubflowStep } from './flows/expandedSubflowStep'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		flow: {
@@ -29,12 +33,17 @@
 		noGraph?: boolean
 		triggerNode?: boolean
 		stepDetail?: FlowModule | string | undefined
+		/** Subflows crossed to reach `stepDetail`, set when it is inside an expanded subflow. */
+		subflowPathChain?: string[]
 		workspace?: string | undefined
 		minHeight?: number
 		noBorder?: boolean
 		hideDefaultInputs?: boolean
 		provideTriggerContext?: boolean
 		fillAvailableHeight?: boolean
+		/** Cap the canvas at the available height, so a tall flow pans inside it rather than
+		 * adding a scrollbar next to the page's. Only applies with `fillAvailableHeight`. */
+		capToAvailableHeight?: boolean
 	}
 
 	let {
@@ -45,15 +54,18 @@
 		noGraph = false,
 		triggerNode = false,
 		stepDetail = $bindable(undefined),
-		workspace = $workspaceStore,
+		subflowPathChain = $bindable(),
+		workspace = $operatingWorkspace,
 		minHeight = 400,
 		noBorder = false,
 		hideDefaultInputs = false,
 		provideTriggerContext = false,
-		fillAvailableHeight = false
+		fillAvailableHeight = false,
+		capToAvailableHeight = false
 	}: Props = $props()
 
 	let availableHeight = $state(0)
+	let expandedSubflows: Record<string, ExpandedSubflow> = $state({})
 
 	if (provideTriggerContext && !hasContext('TriggerContext')) {
 		const triggersCount = writable<TriggersCount | undefined>(undefined)
@@ -120,13 +132,19 @@
 				{linkedToolsPath}
 				{download}
 				minHeight={fillAvailableHeight ? Math.max(minHeight, availableHeight) : minHeight}
+				maxHeight={fillAvailableHeight && capToAvailableHeight
+					? Math.max(minHeight, availableHeight)
+					: undefined}
+				fitOnLoad={fillAvailableHeight && capToAvailableHeight}
 				{workspace}
 				modules={flow?.value?.modules}
 				failureModule={flow?.value?.failure_module}
 				preprocessorModule={flow?.value?.preprocessor_module}
 				notes={flow?.value?.notes}
 				groups={flow?.value?.groups}
+				bind:expandedSubflows
 				onSelect={(nodeId) => {
+					subflowPathChain = undefined
 					if (nodeId === 'Trigger') {
 						dispatch('triggerDetail')
 						return
@@ -134,6 +152,14 @@
 						stepDetail = flow?.value?.failure_module
 					} else if (nodeId === 'preprocessor') {
 						stepDetail = flow?.value?.preprocessor_module
+					} else if (typeof nodeId === 'string' && nodeId.startsWith('subflow:')) {
+						const resolved = resolveLoadedExpandedSubflowStep(
+							nodeId,
+							flow?.value?.modules ?? [],
+							expandedSubflows
+						)
+						stepDetail = resolved?.module
+						subflowPathChain = resolved?.pathChain
 					} else {
 						stepDetail = dfs(flow?.value?.modules ?? [], (m) => m).find((m) => m?.id === nodeId)
 					}
@@ -152,7 +178,13 @@
 				noGraph ? 'border-0 w-max' : ''
 			)}
 		>
-			<FlowGraphViewerStep schema={flow?.schema} {stepDetail} {hideDefaultInputs} {workspace} />
+			<FlowGraphViewerStep
+				schema={flow?.schema}
+				{stepDetail}
+				{subflowPathChain}
+				{hideDefaultInputs}
+				{workspace}
+			/>
 		</div>
 	{/if}
 </div>

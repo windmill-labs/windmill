@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import functools
 from io import BufferedReader, BytesIO
 import logging
@@ -29,6 +30,27 @@ _client: "Windmill | None" = None
 logger = logging.getLogger("windmill_client")
 
 JobStatus = Literal["RUNNING", "WAITING", "COMPLETED"]
+
+_TRANSIENT_GET_STATUSES = (429, 502, 503, 504)
+_GET_RETRIES = 3
+# Total sleep one GET may spend retrying; a Retry-After beyond it ends the retries.
+_GET_RETRY_BUDGET_SECONDS = 15.0
+
+
+def _retry_after_seconds(retry_after: str, default: float) -> float:
+    """Seconds a Retry-After header (delay-seconds or an HTTP-date) asks to wait."""
+    retry_after = retry_after.strip()
+    if not retry_after:
+        return default
+    if retry_after.isdecimal():
+        return float(retry_after)
+    try:
+        when = parsedate_to_datetime(retry_after)
+    except (TypeError, ValueError):
+        return default
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return max((when - dt.datetime.now(dt.timezone.utc)).total_seconds(), 0.0)
 
 
 def _sign_s3_objects_body(s3_objects: list, expiry_secs: int | None) -> dict:
@@ -111,19 +133,49 @@ class Windmill:
             timeout=httpx.Timeout(900.0),
         )
 
-    def get(self, endpoint, raise_for_status=True, **kwargs) -> httpx.Response:
+    def get(
+        self,
+        endpoint,
+        raise_for_status=True,
+        *,
+        retry_transient: bool = True,
+        retry_budget: float | None = None,
+        **kwargs,
+    ) -> httpx.Response:
         """Make an HTTP GET request to the Windmill API.
 
         Args:
             endpoint: API endpoint path
             raise_for_status: Whether to raise an exception on HTTP errors
+            retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
+                Retry-After. Pass False for an endpoint with a side effect.
+            retry_budget: Most seconds to spend sleeping between retries (at most 15)
             **kwargs: Additional arguments passed to httpx.get
 
         Returns:
             HTTP response object
         """
         endpoint = endpoint.lstrip("/")
-        resp = self.client.get(f"/{endpoint}", **kwargs)
+        # A 502/504 can come from a proxy after the server handled the request, so only
+        # a GET without side effects may be repeated: one with them passes retry_transient=False.
+        budget = _GET_RETRY_BUDGET_SECONDS
+        if retry_budget is not None:
+            budget = min(budget, max(retry_budget, 0.0))
+        attempt = 0
+        while True:
+            resp = self.client.get(f"/{endpoint}", **kwargs)
+            if (
+                not retry_transient
+                or resp.status_code not in _TRANSIENT_GET_STATUSES
+                or attempt == _GET_RETRIES
+            ):
+                break
+            delay = _retry_after_seconds(resp.headers.get("Retry-After", ""), 2**attempt)
+            if delay > budget:
+                break
+            time.sleep(delay)
+            budget -= delay
+            attempt += 1
         if raise_for_status:
             try:
                 resp.raise_for_status()
@@ -196,12 +248,15 @@ class Windmill:
         args: dict = None,
         scheduled_in_secs: int = None,
         tag: str = None,
+        retry: dict = None,
     ) -> str:
         """Internal helper for running scripts asynchronously."""
         args = args or {}
         params = {"scheduled_in_secs": scheduled_in_secs} if scheduled_in_secs else {}
         if tag:
             params["tag"] = tag
+        if retry:
+            params["retry"] = json.dumps(retry)
         if os.environ.get("WM_JOB_ID"):
             params["parent_job"] = os.environ.get("WM_JOB_ID")
         if os.environ.get("WM_ROOT_FLOW_JOB_ID"):
@@ -222,9 +277,15 @@ class Windmill:
         args: dict = None,
         scheduled_in_secs: int = None,
         tag: str = None,
+        retry: dict = None,
     ) -> str:
-        """Create a script job by path and return its job id."""
-        return self._run_script_async_internal(path=path, args=args, scheduled_in_secs=scheduled_in_secs, tag=tag)
+        """Create a script job by path and return its job id.
+
+        ``retry`` re-runs the job when it fails, with the policy a schedule takes,
+        e.g. ``{"constant": {"attempts": 3, "seconds": 10}}``. The returned id is
+        the first attempt's; each retry is a job of its own, recorded as a child of it.
+        """
+        return self._run_script_async_internal(path=path, args=args, scheduled_in_secs=scheduled_in_secs, tag=tag, retry=retry)
 
     def run_script_by_hash_async(
         self,
@@ -232,9 +293,10 @@ class Windmill:
         args: dict = None,
         scheduled_in_secs: int = None,
         tag: str = None,
+        retry: dict = None,
     ) -> str:
-        """Create a script job by hash and return its job id."""
-        return self._run_script_async_internal(hash_=hash_, args=args, scheduled_in_secs=scheduled_in_secs, tag=tag)
+        """Create a script job by hash and return its job id. See ``run_script_by_path_async`` for ``retry``."""
+        return self._run_script_async_internal(hash_=hash_, args=args, scheduled_in_secs=scheduled_in_secs, tag=tag, retry=retry)
 
     def run_flow_async(
         self,
@@ -262,6 +324,67 @@ class Windmill:
         else:
             raise Exception("path must be provided")
         return self.post(endpoint, json=args, params=params).text
+
+    def test_flow_async(
+        self,
+        path: str,
+        args: dict = None,
+        steps: dict = None,
+    ) -> str:
+        """Start the deployed flow at ``path`` with some steps overridden and return its job id.
+
+        See ``test_flow`` for ``steps``.
+        """
+        overrides = {}
+        uses_function = False
+        for step_id, o in (steps or {}).items():
+            if callable(o):
+                name = getattr(o, "__name__", None)
+                if not name or name == "<lambda>":
+                    raise Exception(
+                        f"step `{step_id}`: the replacing function must be a named, "
+                        "top-level function of this file"
+                    )
+                overrides[step_id] = {"function": name}
+                uses_function = True
+            else:
+                overrides[step_id] = {"return_value": o}
+        body = {"args": args or {}, "steps": overrides}
+        if uses_function:
+            caller_job_id = os.environ.get("WM_JOB_ID")
+            if not caller_job_id:
+                raise Exception(
+                    "replacing a step with a function only works from a script running in Windmill"
+                )
+            body["caller_job_id"] = caller_job_id
+        return self.post(
+            f"/w/{self.workspace}/jobs/run/flow_test/{path}", json=body
+        ).text
+
+    def test_flow(
+        self,
+        path: str,
+        args: dict = None,
+        steps: dict = None,
+        timeout: dt.timedelta | int | float | None = None,
+        verbose: bool = False,
+        assert_result_is_not_none: bool = False,
+    ) -> Any:
+        """Run the deployed flow at ``path`` with some steps overridden and return its result.
+
+        See the module-level ``test_flow``.
+        """
+        job_id = self.test_flow_async(path, args, steps)
+        return self.wait_job(
+            job_id,
+            timeout=timeout,
+            verbose=verbose,
+            assert_result_is_not_none=assert_result_is_not_none,
+        )
+
+    # Not pytest tests, despite the name.
+    test_flow.__test__ = False
+    test_flow_async.__test__ = False
 
     def run_script(
         self,
@@ -410,7 +533,12 @@ class Windmill:
 
         while True:
             result_res = self.get(
-                f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}", True
+                f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
+                True,
+                # this job is blocked on `job_id`: a child that can never start (every worker of
+                # its tag held by such a waiting job) fails the wait instead of hanging
+                params={"wait_for_child": "true"},
+                retry_budget=(timeout - (time.time() - start_time)) if timeout else None,
             ).json()
 
             started = result_res["started"]
@@ -813,6 +941,22 @@ class Windmill:
         else:
             return r.json()
 
+    def worker_is_draining(self, job_id: Optional[str] = None) -> bool:
+        """Whether the worker running the job has received its shutdown signal.
+
+        A draining worker waits for its current job to finish before exiting. A long-running
+        script can poll this and return early so the worker can be replaced.
+
+        Args:
+            job_id: Job ID (defaults to current WM_JOB_ID)
+
+        Returns:
+            True if the worker running the job is draining
+        """
+        job_id = job_id or os.environ.get("WM_JOB_ID")
+
+        return self.get(f"/w/{self.workspace}/jobs/worker_is_draining/{job_id}").json()
+
     def set_flow_user_state(self, key: str, value: Any) -> None:
         """Set the user state of a flow at a given key"""
         flow_id = self.get_root_job_id()
@@ -846,15 +990,75 @@ class Windmill:
         """
         return self.get("version").text
 
+    def _s3_proxy_connection(self) -> dict | None:
+        """Where an S3 client reaches the workspace storage through Windmill's S3 proxy, so the
+        storage's permission rules apply and its credentials stay on the server.
+
+        None when the workspace storage is not S3, when the token is not one the server signs
+        itself (the proxy re-derives the SigV4 secret from a ``jwt_`` token's header and payload,
+        which an external ``jwt_ext_`` token's signature does not match), or when the server
+        predates the proxy's bucket-addressed routes: the caller then connects with the
+        storage's own credentials.
+        """
+        if (
+            not self.token
+            or not self.token.startswith("jwt_")
+            or self.token.startswith(("jwt_ext_", "jwt_agent_"))
+        ):
+            return None
+        resp = self.get(
+            f"/w/{self.workspace}/job_helpers/v2/s3_proxy_bucket",
+            raise_for_status=False,
+        )
+        if resp.status_code != 200:
+            return None
+        bucket = resp.json().get("bucket")
+        if bucket is None:
+            return None
+        access_key, secret_key = self.token.rsplit(".", 1)
+        return {
+            "endpoint_url": f"{self.base_url}/w/{self.workspace}/s3_proxy/_wm_bucket_/_default_",
+            "use_ssl": self.base_url.startswith("https://"),
+            "access_key": access_key,
+            "secret_key": secret_key,
+            # The proxy checks the signature with whatever region the client signed for.
+            "region": "us-east-1",
+            "bucket": bucket,
+        }
+
     def get_duckdb_connection_settings(
         self,
         s3_resource_path: str = "",
     ) -> DuckDbConnectionSettings | None:
         """
         Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-        initiate an S3 connection from DuckDB
+        initiate an S3 connection from DuckDB.
+
+        Without a resource path, the connection goes to the workspace storage through Windmill's
+        S3 proxy when that storage is S3: address it as ``s3://<bucket>/<key>`` with the
+        storage's own bucket, returned as ``s3_bucket``. Pass the resource path to connect with
+        the storage's own credentials instead.
         """
         s3_resource_path = parse_resource_syntax(s3_resource_path) or s3_resource_path
+        proxy = self._s3_proxy_connection() if s3_resource_path == "" else None
+        if proxy is not None:
+            endpoint = proxy["endpoint_url"].split("://", 1)[1]
+            settings = (
+                "SET home_directory='./';\n"
+                "INSTALL 'httpfs';\n"
+                "SET s3_url_style='path';\n"
+                f"SET s3_region='{proxy['region']}';\n"
+                f"SET s3_endpoint='{endpoint}';\n"
+                f"SET s3_access_key_id='{proxy['access_key']}';\n"
+                f"SET s3_secret_access_key='{proxy['secret_key']}';\n"
+            )
+            if not proxy["use_ssl"]:
+                settings += "SET s3_use_ssl=0;\n"
+            if self.verify is False:
+                settings += "SET enable_server_cert_verification=false;\n"
+            return DuckDbConnectionSettings(
+                {"connection_settings_str": settings, "s3_bucket": proxy["bucket"]}
+            )
         try:
             raw_obj = self.post(
                 f"/w/{self.workspace}/job_helpers/v2/duckdb_connection_settings",
@@ -862,6 +1066,7 @@ class Windmill:
                 if s3_resource_path == ""
                 else {"s3_resource_path": s3_resource_path},
             ).json()
+            raw_obj.setdefault("s3_bucket", None)
             return DuckDbConnectionSettings(raw_obj)
         except JSONDecodeError as e:
             raise Exception(
@@ -874,9 +1079,44 @@ class Windmill:
     ) -> PolarsConnectionSettings:
         """
         Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-        initiate an S3 connection from Polars
+        initiate an S3 connection from Polars.
+
+        Without a resource path, the connection goes to the workspace storage through Windmill's
+        S3 proxy when that storage is S3: address it as ``s3://<bucket>/<key>`` with the
+        storage's own bucket, returned as ``s3_bucket``. Pass the resource path to connect with
+        the storage's own credentials instead.
         """
         s3_resource_path = parse_resource_syntax(s3_resource_path) or s3_resource_path
+        proxy = self._s3_proxy_connection() if s3_resource_path == "" else None
+        if proxy is not None:
+            client_kwargs = {"region_name": proxy["region"]}
+            storage_options = {
+                "aws_endpoint_url": proxy["endpoint_url"],
+                "aws_access_key_id": proxy["access_key"],
+                "aws_secret_access_key": proxy["secret_key"],
+                "aws_region": proxy["region"],
+                "aws_allow_http": str(not proxy["use_ssl"]).lower(),
+                "aws_virtual_hosted_style_request": "false",
+            }
+            if self.verify is not True:
+                client_kwargs["verify"] = self.verify
+            if self.verify is False:
+                storage_options["allow_invalid_certificates"] = "true"
+            return PolarsConnectionSettings(
+                {
+                    "s3fs_args": {
+                        "endpoint_url": proxy["endpoint_url"],
+                        "key": proxy["access_key"],
+                        "secret": proxy["secret_key"],
+                        "use_ssl": proxy["use_ssl"],
+                        "cache_regions": False,
+                        "client_kwargs": client_kwargs,
+                        "config_kwargs": {"s3": {"addressing_style": "path"}},
+                    },
+                    "storage_options": storage_options,
+                    "s3_bucket": proxy["bucket"],
+                }
+            )
         try:
             raw_obj = self.post(
                 f"/w/{self.workspace}/job_helpers/v2/polars_connection_settings",
@@ -884,6 +1124,7 @@ class Windmill:
                 if s3_resource_path == ""
                 else {"s3_resource_path": s3_resource_path},
             ).json()
+            raw_obj.setdefault("s3_bucket", None)
             return PolarsConnectionSettings(raw_obj)
         except JSONDecodeError as e:
             raise Exception(
@@ -896,9 +1137,30 @@ class Windmill:
     ) -> Boto3ConnectionSettings:
         """
         Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-        initiate an S3 connection using boto3
+        initiate an S3 connection using boto3.
+
+        Without a resource path, the connection goes to the workspace storage through Windmill's
+        S3 proxy when that storage is S3: pass the storage's own bucket as ``Bucket``. The proxy
+        serves object reads, writes, deletes, listing and multipart uploads of that bucket only;
+        presigned URLs, other buckets and bucket-level APIs need the storage's own credentials,
+        which passing the resource path returns.
         """
         s3_resource_path = parse_resource_syntax(s3_resource_path) or s3_resource_path
+        proxy = self._s3_proxy_connection() if s3_resource_path == "" else None
+        if proxy is not None:
+            # botocore addresses a custom endpoint path-style, which the proxy's routes need.
+            settings = Boto3ConnectionSettings(
+                {
+                    "endpoint_url": proxy["endpoint_url"],
+                    "region_name": proxy["region"],
+                    "use_ssl": proxy["use_ssl"],
+                    "aws_access_key_id": proxy["access_key"],
+                    "aws_secret_access_key": proxy["secret_key"],
+                }
+            )
+            if self.verify is not True:
+                settings["verify"] = self.verify
+            return settings
         try:
             s3_resource = self.post(
                 f"/w/{self.workspace}/job_helpers/v2/s3_resource_info",
@@ -1288,7 +1550,8 @@ class Windmill:
         """
         nonce = random.randint(0, 1000000000)
         job_id = os.environ.get("WM_JOB_ID") or "NO_ID"
-        params = {"approver": approver}
+        # See get_approval_urls for why an absent approver is omitted.
+        params = {"approver": approver} if approver is not None else {}
         if flow_level is not None:
             params["flow_level"] = flow_level
         return self.get(
@@ -1394,6 +1657,7 @@ class Windmill:
         self.get(
             f"/w/{workspace}/jobs/slack_approval/{os.environ.get('WM_JOB_ID', 'NO_JOB_ID')}",
             params=params,
+            retry_transient=False,
         )
 
     def username_to_email(self, username: str) -> str:
@@ -1430,16 +1694,19 @@ class Windmill:
             },
         )
 
-    def datatable(self, name: str = "main"):
+    def datatable(self, name: str = "main", *, role: Optional[str] = None):
         """Get a DataTable client for SQL queries.
 
         Args:
             name: Database name (default: "main")
+            role: Connect as this data table role instead of the data table's default one.
+                Only meaningful on a data table under roles, and only for a role you are a
+                tenant of.
 
         Returns:
             DataTableClient instance
         """
-        return DataTableClient(self, name)
+        return DataTableClient(self, name, role=role)
 
     def ducklake(self, name: str = "main"):
         """Get a DuckLake client for DuckDB queries.
@@ -1575,6 +1842,81 @@ def run_flow_async(
 
 
 @init_global_client
+def test_flow(
+    path: str,
+    args: Dict[str, Any] = None,
+    steps: Dict[str, Any] = None,
+    timeout: dt.timedelta | int | float | None = None,
+    verbose: bool = False,
+    assert_result_is_not_none: bool = False,
+) -> Any:
+    """Run the deployed flow at ``path`` with some steps overridden, wait for it and return its
+    result. Meant for test scripts.
+
+    Each entry of ``steps`` maps a step id to either:
+
+    - a value: the step is skipped and returns that value, or
+    - a top-level function of the calling script's own file: the step runs that function instead
+      of its own code, with the step's inputs as keyword arguments.
+
+    A step inside a subflow is named by the path of step ids to it, ``"sub:inner"`` for step
+    ``inner`` of the subflow that step ``sub`` calls. It applies to every call of that subflow
+    made by the tested flow and by the subflows it overrides; a subflow left as is still calls
+    the deployed one. Those subflows, and each one on the way to an override, run as you rather
+    than as their on-behalf-of identity. Result caching is off for the whole test run.
+
+    The flow's preprocessor does not run: ``args`` are what the flow receives after it. A subflow
+    never runs its own preprocessor, in a test or not. AI agent
+    tools cannot be overridden; override the agent step instead.
+
+    Example::
+
+        def fake_fetch(url: str):
+            return {"status": 200}
+
+        def main():
+            result = wmill.test_flow("f/flows/sync", {"user": "a"}, steps={
+                "fetch_users": fake_fetch,  # replaced logic
+                "send_email": "sent",       # mocked result
+            })
+
+    Args:
+        path: Flow path
+        args: Flow arguments
+        steps: Step id to mocked result, or to the function replacing the step
+        timeout: Maximum time to wait
+        verbose: Enable verbose logging
+        assert_result_is_not_none: Raise exception if result is None
+
+    Returns:
+        Flow result
+    """
+    return _client.test_flow(
+        path,
+        args=args,
+        steps=steps,
+        timeout=timeout,
+        verbose=verbose,
+        assert_result_is_not_none=assert_result_is_not_none,
+    )
+
+
+@init_global_client
+def test_flow_async(
+    path: str,
+    args: Dict[str, Any] = None,
+    steps: Dict[str, Any] = None,
+) -> str:
+    """Like ``test_flow``, but returns the job id without waiting for the flow."""
+    return _client.test_flow_async(path, args=args, steps=steps)
+
+
+# Not pytest tests, despite the name.
+test_flow.__test__ = False
+test_flow_async.__test__ = False
+
+
+@init_global_client
 def run_script_sync(
     hash: str,
     args: Dict[str, Any] = None,
@@ -1615,6 +1957,7 @@ def run_script_by_path_async(
     args: Dict[str, Any] = None,
     scheduled_in_secs: Union[None, int] = None,
     tag: str = None,
+    retry: Dict[str, Any] = None,
 ) -> str:
     """Create a script job by path and return its job ID.
 
@@ -1623,6 +1966,8 @@ def run_script_by_path_async(
         args: Script arguments
         scheduled_in_secs: Delay before execution in seconds
         tag: Override the worker tag the job runs on
+        retry: Re-run the job when it fails, with the policy a schedule takes,
+            e.g. ``{"constant": {"attempts": 3, "seconds": 10}}``
 
     Returns:
         Job ID string
@@ -1632,6 +1977,7 @@ def run_script_by_path_async(
         args=args,
         scheduled_in_secs=scheduled_in_secs,
         tag=tag,
+        retry=retry,
     )
 
 
@@ -1641,6 +1987,7 @@ def run_script_by_hash_async(
     args: Dict[str, Any] = None,
     scheduled_in_secs: Union[None, int] = None,
     tag: str = None,
+    retry: Dict[str, Any] = None,
 ) -> str:
     """Create a script job by hash and return its job ID.
 
@@ -1649,6 +1996,7 @@ def run_script_by_hash_async(
         args: Script arguments
         scheduled_in_secs: Delay before execution in seconds
         tag: Override the worker tag the job runs on
+        retry: Re-run the job when it fails, see ``run_script_by_path_async``
 
     Returns:
         Job ID string
@@ -1658,6 +2006,7 @@ def run_script_by_hash_async(
         args=args,
         scheduled_in_secs=scheduled_in_secs,
         tag=tag,
+        retry=retry,
     )
 
 
@@ -2007,6 +2356,17 @@ def get_progress(job_id: Optional[str] = None) -> Any:
     return _client.get_progress(job_id)
 
 
+@init_global_client
+def worker_is_draining(job_id: Optional[str] = None) -> bool:
+    """
+    Whether the worker running this job has received its shutdown signal.
+
+    A draining worker waits for its current job to finish before exiting. A long-running
+    script can poll this and return early so the worker can be replaced.
+    """
+    return _client.worker_is_draining(job_id)
+
+
 def set_shared_state_pickle(value: Any, path="state.pickle") -> None:
     """
     Set the state in the shared folder using pickle
@@ -2278,16 +2638,17 @@ def username_to_email(username: str) -> str:
 
 
 @init_global_client
-def datatable(name: str = "main") -> DataTableClient:
+def datatable(name: str = "main", *, role: Optional[str] = None) -> DataTableClient:
     """Get a DataTable client for SQL queries.
 
     Args:
         name: Database name (default: "main")
+        role: Connect as this data table role instead of the data table's default one.
 
     Returns:
         DataTableClient instance
     """
-    return _client.datatable(name)
+    return _client.datatable(name, role=role)
 
 @init_global_client
 def ducklake(name: str = "main") -> DucklakeClient:
@@ -2319,7 +2680,7 @@ def parse_s3_object(s3_object: S3Object | str) -> S3Object:
     the upload on any typo.
     """
     if isinstance(s3_object, str):
-        match = re.match(r'^s3://([^/]*)/(.+)$', s3_object)
+        match = re.fullmatch(r's3://([^/\n]*)/(.+)', s3_object)
         if match:
             return S3Object(s3=match.group(2), storage=match.group(1) or None)
         if s3_object.startswith("s3://"):
@@ -2362,17 +2723,33 @@ def stream_result(stream) -> None:
     for text in stream:
         append_to_result_stream(text)
 
+# Tells the executor that the args are bound values, to pass on as they are, so a value
+# that reads like `$var:u/alice/key` reaches the database as that text. A server that
+# predates the annotation ignores it.
+_LITERAL_ARGS_ANNOTATION = "-- literal_args\n"
+
+# Interpolated into a `-- role <name>` line, so a value carrying a newline could append
+# statements of its own. Mirrors the server's own role-name rule.
+_ROLE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
+
+
 class DataTableClient:
     """Client for executing SQL queries against Windmill DataTables."""
 
-    def __init__(self, client: Windmill, name: str):
+    def __init__(self, client: Windmill, name: str, role: Optional[str] = None):
         """Initialize DataTableClient.
 
         Args:
             client: Windmill client instance
             name: DataTable name
+            role: Data table role to connect as, or None for the data table's default
         """
+        if role is not None and not _ROLE_NAME_RE.match(role):
+            raise ValueError(
+                f"Invalid data table role '{role}': only letters, digits, '_' and '-' are allowed"
+            )
         self.client = client
+        self.role = role
         self.name, self.schema = parse_sql_client_name(name)
     def query(self, sql: str, *args) -> SqlQuery:
         """Execute a SQL query against the DataTable.
@@ -2393,6 +2770,10 @@ class DataTableClient:
             args_dict[f"arg{i+1}"] = arg
             args_def += f"-- ${i+1} arg{i+1} ({infer_sql_type(arg)})\n"
         sql = args_def + sql
+        # Must lead: the executor's annotation parser stops at the first non-comment line.
+        if self.role is not None:
+            sql = f"-- role {self.role}\n" + sql
+        sql = _LITERAL_ARGS_ANNOTATION + sql
         return SqlQuery(
             sql,
             lambda sql: self.client.run_inline_script_preview(
@@ -2431,7 +2812,7 @@ class DucklakeClient:
             args_dict[key] = value
             args_def += f"-- ${key} ({infer_sql_type(value)})\n"
         attach = f"ATTACH 'ducklake://{self.name}' AS dl;USE dl;\n"
-        sql = args_def + attach + sql
+        sql = _LITERAL_ARGS_ANNOTATION + args_def + attach + sql
         return SqlQuery(
             sql,
             lambda sql: self.client.run_inline_script_preview(
@@ -2704,6 +3085,7 @@ def parse_sql_client_name(name: str) -> tuple[str, Optional[str]]:
 
 import asyncio as _asyncio
 import contextvars as _contextvars
+import inspect as _inspect
 import sys as _sys
 import traceback as _traceback
 
@@ -2931,6 +3313,64 @@ _workflow_ctx: _contextvars.ContextVar["WorkflowCtx"] = _contextvars.ContextVar(
     "_workflow_ctx"
 )
 
+# Set while a task body runs in its child job: ``"async"`` or ``"sync"`` after
+# the kind of function the body is. A flag on the ctx cannot stand in: under
+# ``asyncio.gather`` the workflow body keeps replaying beside the task body, and
+# its calls must still park rather than run a sibling task's body in this job.
+_in_task_body: _contextvars.ContextVar[Optional[str]] = _contextvars.ContextVar(
+    "_in_task_body", default=None
+)
+
+
+def _dispatch_ctx() -> "WorkflowCtx | None":
+    """The ctx SDK calls dispatch through, or None where they run in place:
+    outside a workflow, and inside a task body, which is one job and has no
+    rounds of its own to dispatch or checkpoint a step in."""
+    if _in_task_body.get():
+        return None
+    return _workflow_ctx.get(None)
+
+
+async def _resolved(value):
+    return value
+
+
+def _call_in_task_body(func, caller: str, args, kwargs):
+    """Run a task called from inside a task body in place, round-tripping its
+    result as a dispatched one would be.
+
+    The workflow body awaits every task, sync ones included, so an async caller
+    gets an awaitable back either way; a sync caller gets the value. The scope
+    is re-marked for the nested body, which may be of the other kind."""
+
+    async def run_async(coro):
+        token = _in_task_body.set("async")
+        try:
+            return _json_round_trip(await coro)
+        finally:
+            _in_task_body.reset(token)
+
+    if _inspect.iscoroutinefunction(func):
+        return run_async(func(*args, **kwargs))
+    token = _in_task_body.set("sync")
+    try:
+        result = func(*args, **kwargs)
+    finally:
+        _in_task_body.reset(token)
+    if _asyncio.iscoroutine(result):
+        return run_async(result)
+    result = _json_round_trip(result)
+    return _resolved(result) if caller == "async" else result
+
+
+def _assert_not_inside_task_body(what: str) -> None:
+    if _in_task_body.get():
+        raise RuntimeError(
+            f"{what} cannot be called from inside a task: a task runs as a single "
+            "job and cannot suspend or dispatch steps. Call it from the @workflow "
+            "body instead."
+        )
+
 
 class WorkflowCtx:
     """Internal context for workflow replay/suspension.
@@ -3055,15 +3495,20 @@ class WorkflowCtx:
         raise _StepSuspend({"mode": "sleep", "key": key, "seconds": seconds, "steps": []})
 
     async def _resolved(self, value):
-        return value
+        return await _resolved(value)
 
     async def _execute_directly(self, func, **kwargs):
+        token = _in_task_body.set(
+            "async" if _inspect.iscoroutinefunction(func) else "sync"
+        )
         try:
             result = func(**kwargs)
             if _asyncio.iscoroutine(result):
                 result = await result
         except Exception as exc:
             raise _StepFailure(exc) from exc
+        finally:
+            _in_task_body.reset(token)
         raise _StepSuspend({"mode": "step_complete", "steps": [], "result": result})
 
     async def _never_resolve(self):
@@ -3085,6 +3530,8 @@ class WorkflowCtx:
         form: dict | None = None,
         self_approval: bool = True,
         key: str | None = None,
+        skin: str | None = None,
+        description: str | dict | None = None,
     ):
         if key is not None:
             _assert_usable_step_key(key, "wait_for_approval key")
@@ -3113,6 +3560,8 @@ class WorkflowCtx:
             "timeout": timeout,
             "form": form,
             "self_approval_disabled": not self_approval,
+            "skin": skin,
+            "description": description,
             "steps": [],
         })
 
@@ -3301,7 +3750,9 @@ def task(
 
     - **v2 (inside @workflow)**: dispatches as a checkpoint step.
     - **v1 (WM_JOB_ID set, no @workflow)**: dispatches via HTTP API.
-    - **Standalone**: executes the function body directly.
+    - **Standalone, or called from inside another v2 task**: executes the
+      function body directly. A task runs as a single job, so the tasks it
+      calls run in that same job, without their own options.
 
     A task runs as its own job, so its result is always encoded as JSON and
     decoded back before the caller sees it: a ``datetime`` comes back as a
@@ -3322,6 +3773,14 @@ def task(
     retries is the sum of every backoff pending in it, not the longest one, and
     it grows with both the width of the fan-out and ``attempts``. Retries with
     no ``delay`` all go out in a single round.
+
+    ``cache_ttl`` serves a previous result of the task for that many seconds
+    instead of running it again. A task is keyed on its step key (its name and
+    call order) and the workflow's input, not on the arguments it is called
+    with, so cache one only when whether it runs, and what it receives, follow
+    from the workflow's input alone. A ``task_script`` target is keyed on the
+    arguments it is called with. It has no effect on a ``task_flow`` target,
+    which keeps its flow's own cache policy.
 
     Usage::
 
@@ -3373,11 +3832,15 @@ def task(
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             # WAC v2: inside a @workflow context
-            ctx = _workflow_ctx.get(None)
+            ctx = _dispatch_ctx()
             if ctx is not None:
                 script = task_path if task_path else task_name
                 merged = _merge_args(args, kwargs)
                 return ctx._next_step(task_name, script, func, _task_options=_task_opts, **merged)
+
+            caller = _in_task_body.get()
+            if caller is not None:
+                return _call_in_task_body(func, caller, args, kwargs)
 
             # WAC v1: running inside a Windmill job but not in a @workflow
             if (
@@ -3457,6 +3920,7 @@ def task_script(
     _opts = {k: v for k, v in {"timeout": timeout, "tag": tag, "cache_ttl": cache_ttl, "priority": priority, "concurrent_limit": concurrency_limit, "concurrency_key": concurrency_key, "concurrency_time_window_s": concurrency_time_window_s, "retry": _checked_retry(retry)}.items() if v is not None} or None
 
     def wrapper(**kwargs):
+        _assert_not_inside_task_body(f'task_script("{path}")')
         ctx = _workflow_ctx.get(None)
         if ctx is not None:
             return ctx._next_step(name, path, dispatch_type="script", _task_options=_opts, **kwargs)
@@ -3496,6 +3960,7 @@ def task_flow(
     _opts = {k: v for k, v in {"timeout": timeout, "tag": tag, "cache_ttl": cache_ttl, "priority": priority, "concurrent_limit": concurrency_limit, "concurrency_key": concurrency_key, "concurrency_time_window_s": concurrency_time_window_s, "retry": _checked_retry(retry)}.items() if v is not None} or None
 
     def wrapper(**kwargs):
+        _assert_not_inside_task_body(f'task_flow("{path}")')
         ctx = _workflow_ctx.get(None)
         if ctx is not None:
             return ctx._next_step(name, path, dispatch_type="flow", _task_options=_opts, **kwargs)
@@ -3530,8 +3995,11 @@ async def step(name: str, fn):
     ``fn``'s result is encoded as JSON and decoded back before it is returned,
     so the round that runs the body sees the same types every replay sees:
     a ``datetime`` comes back as a string, a tuple as a list.
+
+    Called from inside a task body, ``fn`` runs in place and nothing is
+    checkpointed: a task is a single job and is never replayed.
     """
-    ctx: WorkflowCtx | None = _workflow_ctx.get(None)
+    ctx = _dispatch_ctx()
     if ctx is not None:
         return await ctx._run_inline_step(name, fn)
     result = fn()
@@ -3546,9 +4014,9 @@ async def sleep(seconds: int):
     """Server-side sleep — suspend the workflow for the given duration without holding a worker.
 
     Inside a @workflow, the parent job suspends and auto-resumes after ``seconds``.
-    Outside a workflow, falls back to ``asyncio.sleep``.
+    Outside a workflow, or inside a task body, falls back to ``asyncio.sleep``.
     """
-    ctx: WorkflowCtx | None = _workflow_ctx.get(None)
+    ctx = _dispatch_ctx()
     if ctx is not None:
         return await ctx._sleep(seconds)
     await _asyncio.sleep(seconds)
@@ -3559,6 +4027,8 @@ async def wait_for_approval(
     form: dict | None = None,
     self_approval: bool = True,
     key: str | None = None,
+    skin: Literal["detailed", "minimal"] | None = None,
+    description: str | dict | None = None,
 ) -> dict:
     """Suspend the workflow and wait for an external approval.
 
@@ -3573,6 +4043,10 @@ async def wait_for_approval(
         form: Optional form schema for the approval page.
         self_approval: Whether the user who triggered the flow can approve it (default True).
         key: Optional checkpoint key naming this approval step.
+        skin: ``"minimal"`` shows approvers only the request (form and approve/reject)
+            instead of the detailed page with the workflow's details.
+        description: Shown to approvers above the form: a string, or a rich value such as
+            ``{"markdown": "..."}``.
 
     Example::
 
@@ -3580,10 +4054,16 @@ async def wait_for_approval(
         await step("notify", lambda: send_email(urls["resume"], urls["cancel"]))
         result = await wait_for_approval(key="manager", timeout=3600)
     """
+    _assert_not_inside_task_body("wait_for_approval()")
     ctx: WorkflowCtx | None = _workflow_ctx.get(None)
     if ctx is not None:
         return await ctx._wait_for_approval(
-            timeout=timeout, form=form, self_approval=self_approval, key=key
+            timeout=timeout,
+            form=form,
+            self_approval=self_approval,
+            key=key,
+            skin=skin,
+            description=description,
         )
     raise RuntimeError("wait_for_approval can only be called inside a @workflow")
 
@@ -3653,6 +4133,8 @@ async def _run_workflow_async(func, checkpoint: dict, input_args: dict):
                 "key": info["key"],
                 "timeout": info.get("timeout"),
                 "form": info.get("form"),
+                "skin": info.get("skin"),
+                "description": info.get("description"),
             }
         if mode == "sleep":
             return {

@@ -14,9 +14,9 @@
 		workspaceId?: string | undefined
 		jobId?: string | undefined
 		nodeId?: string | undefined
-		base: string
 		result: any
 		disableTooltips?: boolean
+		disableExpand?: boolean
 	}
 
 	let {
@@ -25,9 +25,9 @@
 		workspaceId = undefined,
 		jobId = undefined,
 		nodeId = undefined,
-		base,
 		result,
-		disableTooltips = false
+		disableTooltips = false,
+		disableExpand = false
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
@@ -67,7 +67,7 @@
 				download={downloadName}
 				class="text-current"
 				href={resultApiPath
-					? `${base}/api${resultApiPath}`
+					? `/api${resultApiPath}`
 					: `data:text/json;charset=utf-8,${encodeURIComponent(toJsonStr(result))}`}
 			>
 				<Download size={14} />
@@ -88,7 +88,9 @@
 	<button onclick={() => copyToClipboard(toJsonStr(result))}>
 		<ClipboardCopy size={14} />
 	</button>
-	<button onclick={() => dispatch('open-drawer')}>
-		<Expand size={14} />
-	</button>
+	{#if !disableExpand}
+		<button onclick={() => dispatch('open-drawer')}>
+			<Expand size={14} />
+		</button>
+	{/if}
 </div>

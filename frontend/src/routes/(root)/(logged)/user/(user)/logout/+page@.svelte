@@ -1,8 +1,10 @@
 <script lang="ts">
+	// Resets to the root layout, which does not import it.
+	import '$lib/assets/app.css'
 	import { page } from '$app/state'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
 	import { clearUser } from '$lib/logout'
-	import { isValidLogoutRedirect } from '$lib/logoutRedirect'
+	import { toRedirectTarget } from '$lib/logoutRedirect'
 	import { userStore } from '$lib/stores'
 	import { onMount } from 'svelte'
 
@@ -30,8 +32,9 @@
 			return
 		}
 
-		if (rd && isValidLogoutRedirect(rd)) {
-			window.location.href = rd
+		const target = toRedirectTarget(rd)
+		if (target) {
+			window.location.href = target
 		} else {
 			window.location.href = '/user/login'
 		}

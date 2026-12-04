@@ -27,11 +27,20 @@ export interface ErrorHandlerConfig {
   extra_args?: any;
   muted_on_cancel?: boolean;
   muted_on_user_path?: boolean;
+  muted_on_ui_runs?: boolean;
 }
 
 export interface SuccessHandlerConfig {
   path?: string;
   extra_args?: any;
+}
+
+export interface VariableExpirationHandlerConfig {
+  path?: string;
+  extra_args?: any;
+  muted_on_user_path?: boolean;
+  notify_before_secs?: number;
+  remind_every_secs?: number;
 }
 
 export interface SimplifiedSettings {
@@ -40,6 +49,7 @@ export interface SimplifiedSettings {
   auto_invite?: AutoInviteConfig;
   error_handler?: ErrorHandlerConfig | null;
   success_handler?: SuccessHandlerConfig | null;
+  variable_expiration_handler?: VariableExpirationHandlerConfig | null;
 
   // Other fields
   webhook?: string;
@@ -52,12 +62,101 @@ export interface SimplifiedSettings {
   mute_critical_alerts?: boolean;
   color?: string;
   operator_settings?: any;
+  role_overrides?: any;
   datatable?: any;
   slack_team_id?: string;
   slack_name?: string;
   slack_command_script?: string;
   slack_oauth_client_id?: string;
   slack_oauth_client_secret?: string;
+  ducklake?: any;
+  dbt_warehouses?: any;
+  deploy_ui?: any;
+  teams_command_script?: string | null;
+  public_app_execution_limit_per_minute?: number | null;
+  guest_jwt_public_key?: string | null;
+  guest_jwt_jwks_url?: string | null;
+  error_handler_fallback_to_instance_alerts?: boolean;
+  add_admins_and_developers_to_forks?: boolean;
+  post_fork_script?: string | null;
+  datatable_permissions?: Record<string, unknown> | null;
+}
+
+/** Settings the server manages only when settings.yaml states them: a file written before
+ * they existed must neither clear them nor show as differing from the workspace. */
+export const SETTINGS_MANAGED_ONLY_WHEN_PRESENT = [
+  "datatable_permissions",
+  "ducklake",
+  "dbt_warehouses",
+  "deploy_ui",
+  "teams_command_script",
+  "public_app_execution_limit_per_minute",
+  "guest_jwt_public_key",
+  "guest_jwt_jwks_url",
+  "error_handler_fallback_to_instance_alerts",
+  "add_admins_and_developers_to_forks",
+  "post_fork_script",
+  "variable_expiration_handler",
+  "role_overrides",
+  "webhook_events",
+] as const;
+
+/** Keys earlier versions wrote that no longer configure anything; the server ignores them,
+ * so a file that still carries one must not show as differing from the workspace. */
+export const RETIRED_SETTINGS = ["guest_access_enabled"] as const;
+
+/** How the server's settings reads begin a secret they withheld (without `dangerouslyRevealSecrets`). */
+export const REDACTED_SECRET_PREFIX = "__REDACTED__";
+
+function keepUnchangedLocalSecrets(redacted: any, revealed: any, local: any): any {
+  if (typeof redacted === "string" && redacted.startsWith(REDACTED_SECRET_PREFIX)) {
+    return local !== undefined && deepEqual(local, revealed) ? local : redacted;
+  }
+  if (Array.isArray(redacted)) {
+    return redacted.map((v, i) =>
+      keepUnchangedLocalSecrets(v, revealed?.[i], local?.[i])
+    );
+  }
+  if (redacted && typeof redacted === "object") {
+    return Object.fromEntries(
+      Object.entries(redacted).map(([k, v]) => [
+        k,
+        keepUnchangedLocalSecrets(v, revealed?.[k], local?.[k]),
+      ])
+    );
+  }
+  return redacted;
+}
+
+/**
+ * The remote settings as pull and push compare them with the local file. Unless
+ * `showSecrets`, a remote secret stays redacted, except where the local file already holds
+ * that same value: comparing against the redacted value alone would flag every secret as
+ * changed on each sync, while the revealed one must not reach the printed diff or the file.
+ */
+async function remoteSettingsAgainstLocal(
+  opts: InstanceSyncOptions,
+  readLocal: () => Promise<GlobalSetting[]>
+): Promise<GlobalSetting[]> {
+  if (opts.showSecrets) {
+    return await wmill.listGlobalSettings({ dangerouslyRevealSecrets: true });
+  }
+  const redacted = await wmill.listGlobalSettings();
+  if (!JSON.stringify(redacted).includes(REDACTED_SECRET_PREFIX)) {
+    return redacted;
+  }
+  const revealed = await wmill.listGlobalSettings({
+    dangerouslyRevealSecrets: true,
+  });
+  const local = await readLocal();
+  return redacted.map((s) => ({
+    ...s,
+    value: keepUnchangedLocalSecrets(
+      s.value,
+      revealed.find((r) => r.name === s.name)?.value,
+      local.find((l) => l.name === s.name)?.value
+    ),
+  }));
 }
 
 // Legacy settings interface for reading old settings.yaml files
@@ -108,6 +207,9 @@ export function migrateToGroupedFormat(settings: any): SimplifiedSettings {
   if (settings.slack_command_script !== undefined) result.slack_command_script = settings.slack_command_script;
   if (settings.slack_oauth_client_id !== undefined) result.slack_oauth_client_id = settings.slack_oauth_client_id;
   if (settings.slack_oauth_client_secret !== undefined) result.slack_oauth_client_secret = settings.slack_oauth_client_secret;
+  for (const key of SETTINGS_MANAGED_ONLY_WHEN_PRESENT) {
+    if (settings[key] !== undefined) (result as any)[key] = settings[key];
+  }
 
   // Handle auto_invite: check if already grouped or needs migration
   if (settings.auto_invite && typeof settings.auto_invite === "object") {
@@ -173,10 +275,57 @@ export async function pushWorkspaceSettings(
   workspace: string,
   _path: string,
   settings: SimplifiedSettings | undefined,
-  localSettings: SimplifiedSettings | any
+  localSettings: SimplifiedSettings | any,
+  opts: { includeDatatablePermissions?: boolean } = {},
 ) {
+  if (localSettings?.protection_rules !== undefined) {
+    log.warn(
+      "Ignoring protection_rules in settings.yaml: protection-rules.yaml syncs them (wmill protection-rules push)."
+    );
+  }
   // Migrate local settings from legacy format if needed
   localSettings = migrateToGroupedFormat(localSettings);
+  if (!opts.includeDatatablePermissions) {
+    delete localSettings.datatable_permissions;
+  }
+
+  if (
+    unreadableSecret(localSettings.webhook) &&
+    !(await documentKeepsRedactedWebhook(workspace))
+  ) {
+    log.warn(
+      "Leaving the webhook unchanged: this server stores the webhook URL in plain text and cannot read an encrypted or redacted one. Upgrade it, or write the URL in plain text."
+    );
+    const remote = await wmill.getWorkspaceSettingsDocument({ workspace });
+    if (typeof remote.webhook === "string") {
+      localSettings.webhook = remote.webhook;
+    } else {
+      delete localSettings.webhook;
+    }
+  }
+  if (await applySettingsDocument(workspace, localSettings)) {
+    return;
+  }
+  // The per-setting endpoints of a server without the settings document know nothing of
+  // these keys, nor of a secret it would have to decrypt or keep.
+  for (const key of SETTINGS_MANAGED_ONLY_WHEN_PRESENT) {
+    delete (localSettings as any)[key];
+  }
+  // Such a server reads an error handler body carrying this key as the legacy format, which
+  // clears the handler.
+  delete localSettings.error_handler?.muted_on_ui_runs;
+  const webhookUnreadable = unreadableSecret(localSettings.webhook);
+  if (webhookUnreadable) {
+    log.warn(
+      "Leaving the webhook unchanged: this server cannot read an encrypted or redacted webhook URL. Upgrade it, or write the URL in plain text."
+    );
+  }
+  const slackSecretUnreadable = unreadableSecret(localSettings.slack_oauth_client_secret);
+  if (slackSecretUnreadable) {
+    log.warn(
+      "Leaving the Slack OAuth client and secret unchanged: this server cannot read an encrypted or redacted secret. Upgrade it, or write the secret in plain text."
+    );
+  }
 
   try {
     const remoteSettings = await wmill.getSettings({
@@ -214,16 +363,22 @@ export async function pushWorkspaceSettings(
   }
 
   // Exclude fields that are never applied here: slack_team_id/slack_name are OAuth-only,
-  // and name is not applied on pull (see below), so a name-only diff stays a no-op.
+  // and name is never applied (see below), so a name-only diff stays a no-op. color is
+  // applied only when the file carries it, so an unset one leaves the comparison too.
   const { slack_team_id: _lst, slack_name: _lsn, name: _ln, ...comparableLocal } = localSettings;
   const { slack_team_id: _rst, slack_name: _rsn, name: _rn, ...comparableRemote } = settings;
+  const colorManaged = localSettings.color != null;
+  if (!colorManaged) {
+    delete comparableLocal.color;
+    delete comparableRemote.color;
+  }
   if (isSuperset(comparableLocal, comparableRemote)) {
     log.debug(`Workspace settings are up to date`);
     return;
   }
   log.debug(`Workspace settings are not up-to-date, updating...`);
 
-  if (localSettings.webhook !== settings.webhook) {
+  if (!webhookUnreadable && localSettings.webhook !== settings.webhook) {
     log.debug(`Updating webhook...`);
     await wmill.editWebhook({
       workspace,
@@ -233,8 +388,19 @@ export async function pushWorkspaceSettings(
     });
   }
 
-  // Handle auto_invite using grouped format
-  if (!deepEqual(localSettings.auto_invite, settings.auto_invite)) {
+  // Handle auto_invite using grouped format. The domain invite and the instance groups
+  // are applied by separate endpoints, each rewriting only its own keys.
+  const {
+    instance_groups: localGroups,
+    instance_groups_roles: localGroupRoles,
+    ...localDomainInvite
+  } = localSettings.auto_invite ?? {};
+  const {
+    instance_groups: remoteGroups,
+    instance_groups_roles: remoteGroupRoles,
+    ...remoteDomainInvite
+  } = settings.auto_invite ?? {};
+  if (!deepEqual(localDomainInvite, remoteDomainInvite)) {
     log.debug(`Updating auto invite...`);
 
     const localAutoInvite = localSettings.auto_invite;
@@ -270,6 +436,20 @@ export async function pushWorkspaceSettings(
           : {},
       });
     }
+  }
+
+  // Only when settings.yaml declares instance_groups: clearing a group removes the
+  // workspace members it granted, so an absent key must never clear it.
+  if (
+    localGroups != undefined &&
+    (!deepEqual(localGroups, remoteGroups) ||
+      !deepEqual(localGroupRoles ?? {}, remoteGroupRoles ?? {}))
+  ) {
+    log.debug(`Updating instance groups...`);
+    await wmill.editInstanceGroups({
+      workspace,
+      requestBody: { groups: localGroups, roles: localGroupRoles ?? {} },
+    });
   }
 
   if (!deepEqual(localSettings.ai_config, settings.ai_config)) {
@@ -351,10 +531,9 @@ export async function pushWorkspaceSettings(
     });
   }
 
-  // Workspace display name is intentionally not applied on pull: settings.yaml is shared
-  // across a repo's branches, so applying it would let one workspace's name overwrite
-  // another's when both sync the same repo. It stays in the file (written on push), but a
-  // live workspace is only renamed by its owner.
+  // Workspace display name is intentionally never applied by `sync push`: settings.yaml is
+  // shared across a repo's branches, so applying it would let one workspace's name overwrite
+  // another's when both sync the same repo. `sync pull` still records it.
 
   if (localSettings.mute_critical_alerts != settings.mute_critical_alerts) {
     log.debug(`Updating mute critical alerts...`);
@@ -366,7 +545,9 @@ export async function pushWorkspaceSettings(
     });
   }
 
-  if (localSettings.color != settings.color) {
+  // A color is applied only when the file carries one: `sync pull` omits the key for a
+  // workspace without a color, so an unset key means "not managed by git", never "clear".
+  if (colorManaged && localSettings.color != settings.color) {
     log.debug(`Updating workspace color...`);
     await wmill.changeWorkspaceColor({
       workspace,
@@ -376,7 +557,18 @@ export async function pushWorkspaceSettings(
     });
   }
 
-  if (!deepEqual(localSettings.operator_settings, settings.operator_settings)) {
+  // The endpoint keeps the stored value of a write right the file omits, so an older file must
+  // not count as differing on those keys, or every push would re-post it.
+  const localOperatorSettings = localSettings.operator_settings && {
+    ...localSettings.operator_settings,
+  };
+  for (const key of ["builder_flows", "builder_apps", "manage_schedules", "manage_triggers"] as const) {
+    const remote = settings.operator_settings?.[key];
+    if (localOperatorSettings && localOperatorSettings[key] === undefined && remote !== undefined) {
+      localOperatorSettings[key] = remote;
+    }
+  }
+  if (localOperatorSettings && !deepEqual(localOperatorSettings, settings.operator_settings)) {
     log.debug(`Updating operator settings...`);
     await wmill.updateOperatorSettings({
       workspace,
@@ -386,10 +578,17 @@ export async function pushWorkspaceSettings(
 
   if (!deepEqual(localSettings.datatable, settings.datatable)) {
     log.debug(`Updating datatable config...`);
-    await wmill.editDataTableConfig({
+    const { stranded_references } = await wmill.editDataTableConfig({
       workspace,
       requestBody: { settings: localSettings.datatable ?? { datatables: {} } },
     });
+    if (stranded_references?.length) {
+      log.warn(
+        `Removed data tables governed data tables in other workspaces, which no longer resolve: ${stranded_references
+          .map((r) => `${r.workspace_id}/${r.datatable}`)
+          .join(", ")}. A superadmin can point them somewhere else.`,
+      );
+    }
   }
 
   if (localSettings.slack_command_script != settings.slack_command_script) {
@@ -406,8 +605,9 @@ export async function pushWorkspaceSettings(
   // every other setting): both present → upsert; anything else → delete.
   // Pull always emits both fields as null when remote is NULL.
   if (
-    localSettings.slack_oauth_client_id != settings.slack_oauth_client_id ||
-    localSettings.slack_oauth_client_secret != settings.slack_oauth_client_secret
+    !slackSecretUnreadable &&
+    (localSettings.slack_oauth_client_id != settings.slack_oauth_client_id ||
+      localSettings.slack_oauth_client_secret != settings.slack_oauth_client_secret)
   ) {
     log.debug(`Updating slack oauth config...`);
     if (
@@ -425,6 +625,68 @@ export async function pushWorkspaceSettings(
       await wmill.deleteWorkspaceSlackOauthConfig({ workspace });
     }
   }
+}
+
+function unreadableSecret(secret: unknown): boolean {
+  return (
+    typeof secret === "string" &&
+    (secret.startsWith("$encrypted:") || secret === "__SENSITIVE_AND_UNCHANGED__")
+  );
+}
+
+/**
+ * Whether the settings document treats the webhook URL as a secret: a server whose document
+ * predates that plans the placeholder as a new URL, which its webhook endpoint then refuses.
+ * True for a server without the document, whose fallback path handles the secret itself.
+ */
+async function documentKeepsRedactedWebhook(workspace: string): Promise<boolean> {
+  try {
+    const result = await wmill.applyWorkspaceSettingsDocument({
+      workspace,
+      requestBody: {
+        document: { webhook: "__SENSITIVE_AND_UNCHANGED__" },
+        dry_run: true,
+      },
+    });
+    return !result.changes.some((c) => c.key === "webhook");
+  } catch (err: any) {
+    if (err?.status === 404 && !err?.body) {
+      return true;
+    }
+    throw new Error(`Failed to read workspace settings: ${err?.body ?? err}`);
+  }
+}
+
+/** Applies settings.yaml server-side, which owns the rules for what an omitted or null setting
+ * means. Returns false on a server that predates the settings document. */
+async function applySettingsDocument(
+  workspace: string,
+  document: SimplifiedSettings,
+): Promise<boolean> {
+  let result;
+  try {
+    result = await wmill.applyWorkspaceSettingsDocument({
+      workspace,
+      requestBody: { document: document as unknown as Record<string, unknown>, replace: true },
+    });
+  } catch (err: any) {
+    // A missing route answers 404 with no body; a handler's own 404 carries a message.
+    if (err?.status === 404 && !err?.body) {
+      return false;
+    }
+    throw new Error(`Failed to apply workspace settings: ${err?.body ?? err}`);
+  }
+  if (result.changes.length > 0) {
+    log.debug(
+      `Updated workspace settings: ${result.changes.map((c) => c.key).join(", ")}`,
+    );
+  } else {
+    log.debug(`Workspace settings are up to date`);
+  }
+  for (const warning of result.warnings ?? []) {
+    log.warn(warning);
+  }
+  return true;
 }
 
 export interface PushWorkspaceKeyOptions {
@@ -502,7 +764,10 @@ export async function pushWorkspaceKey(
   }
 }
 
-export async function readInstanceSettings(opts: InstanceSyncOptions) {
+export async function readInstanceSettings(
+  opts: InstanceSyncOptions,
+  silent = false
+) {
   let localSettings: GlobalSetting[] = [];
 
   await checkInstanceSettingsPath(opts);
@@ -512,7 +777,7 @@ export async function readInstanceSettings(opts: InstanceSyncOptions) {
       instanceSettingsPath
     )) as GlobalSetting[];
   } catch {
-    log.warn(`No ${instanceSettingsPath} found`);
+    if (!silent) log.warn(`No ${instanceSettingsPath} found`);
   }
   return localSettings;
 }
@@ -575,7 +840,22 @@ export async function pullInstanceSettings(
   opts: InstanceSyncOptions,
   preview = false
 ) {
-  const remoteSettings = await wmill.listGlobalSettings();
+  const remoteSettings = await remoteSettingsAgainstLocal(
+    opts,
+    async () =>
+      await processInstanceSettings(
+        await readInstanceSettings(opts, true),
+        "decode"
+      )
+  );
+  if (
+    !preview &&
+    JSON.stringify(remoteSettings).includes(REDACTED_SECRET_PREFIX)
+  ) {
+    log.info(
+      "Secrets are redacted in the pulled settings: pass --show-secrets to include them. Pushing them back keeps the stored secrets."
+    );
+  }
 
   await checkInstanceSettingsPath(opts);
 
@@ -612,9 +892,12 @@ export async function pushInstanceSettings(
   opts: InstanceSyncOptions,
   preview: boolean = false
 ) {
-  const remoteSettings = await wmill.listGlobalSettings();
   let localSettings: GlobalSetting[] = await readInstanceSettings(opts);
   localSettings = await processInstanceSettings(localSettings, "decode");
+  const remoteSettings = await remoteSettingsAgainstLocal(
+    opts,
+    async () => localSettings
+  );
 
   if (opts.baseUrl) {
     localSettings = localSettings.filter((s) => s.name !== "base_url");

@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { createEventDispatcher, getContext, onDestroy, onMount, untrack } from 'svelte'
 	import StepGenQuick from '$lib/components/copilot/StepGenQuick.svelte'
 	import FlowInputsQuick from '../content/FlowInputsQuick.svelte'
@@ -12,10 +13,15 @@
 	import RefreshButton from '$lib/components/common/button/RefreshButton.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import { ResourceService } from '$lib/gen'
-	import { workspaceStore } from '$lib/stores'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import type { FlowEditorContext } from '../types'
 	import { logReusableAgentUsage } from '../agentTelemetry'
 	import { BotIcon, Loader2, Plus } from 'lucide-svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+
+	const operatingWorkspace = useOperatingWorkspace()
+	const roleCaps = useRoleCapabilities()
+	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 
 	const dispatch = createEventDispatcher()
 	interface Props {
@@ -25,6 +31,9 @@
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
 		allowTrigger?: boolean
 		toolMode?: boolean
+		/** Picking a tool for an agent that is itself a tool, which cannot run agent or decision
+		 *  tools: the server drops them from its roster. */
+		nestedAgent?: boolean
 		/** Narrow layout (450px instead of 650px). Defaults on for the preprocessor
 		 *  and failure pickers; set it when the container cannot fit the wide one. */
 		small?: boolean
@@ -37,6 +46,7 @@
 		kind = 'script',
 		allowTrigger = true,
 		toolMode = false,
+		nestedAgent = false,
 		small: smallProp = undefined
 	}: Props = $props()
 
@@ -50,13 +60,16 @@
 		| 'failure'
 		| 'aisandbox'
 		| 'aiagent' = $state(untrack(() => kind))
-	let preFilter: 'all' | 'workspace' | 'hub' = $state('all')
+	// The server adds a hub path only for a role that has code, so without it never open on the hub.
+	let preFilter: 'all' | 'workspace' | 'hub' = $state(
+		untrack(() => $roleCaps.code) ? 'all' : 'workspace'
+	)
 	let loading = $state(false)
 	let small = $derived(smallProp ?? (kind === 'preprocessor' || kind === 'failure'))
 
 	// Optional: this picker also renders outside the flow editor's context (the triggers wrapper).
 	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
-	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $workspaceStore)
+	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 
 	// Flagged for the whole menu, whichever pane is showing: the flow builder walks node
 	// selection on ArrowUp/ArrowDown while it is unset, which tears the popover down.
@@ -71,18 +84,20 @@
 	let savedAgentsLoading = $state(false)
 	let savedAgentsWs: string | undefined = undefined
 	async function loadSavedAgents() {
-		if (!ws || savedAgentsWs === ws) {
+		const requested = ws
+		if (!requested || savedAgentsWs === requested) {
 			return
 		}
 		savedAgentsLoading = true
 		try {
 			const rs = await ResourceService.listResource({
-				workspace: ws,
+				workspace: requested,
 				resourceType: 'ai_agent',
 				perPage: 1000
 			})
+			if (requested !== ws) return
 			savedAgents = rs.map((r) => ({ path: r.path, description: r.description }))
-			savedAgentsWs = ws
+			savedAgentsWs = requested
 		} catch {
 			savedAgents = []
 		} finally {
@@ -104,17 +119,21 @@
 		logReusableAgentUsage('linked')
 		dispatch('new', { kind: 'aiagent', agentPath })
 	}
-	function newClaudeSandbox() {
+	function newAiSandbox(subkind: 'claudesandbox' | 'pisandbox') {
 		dispatch('close')
 		dispatch('new', {
 			kind: 'script',
 			inlineScript: {
 				language: 'bun',
 				kind: 'script',
-				subkind: 'claudesandbox'
+				subkind
 			}
 		})
 	}
+	const aiSandboxes = [
+		{ label: 'Claude Code', subkind: 'claudesandbox' },
+		{ label: 'Pi', subkind: 'pisandbox' }
+	] as const
 
 	// Rows of the AI panes in render order. FlowInputsQuick owns the keyboard index for the other
 	// panes and is unmounted while these render, so the two never fight over Enter or the arrows.
@@ -124,7 +143,7 @@
 			return [newBlankAgent, ...saved.map((a) => () => newLinkedAgent(a.path))]
 		}
 		if (selectedKind === 'aisandbox') {
-			return [newClaudeSandbox]
+			return aiSandboxes.map((s) => () => newAiSandbox(s.subkind))
 		}
 		return []
 	})
@@ -169,7 +188,7 @@
 	let displayPath = $derived(height > 480)
 </script>
 
-<svelte:window onkeydown={onAiKeyDown} />
+<HostWindow onkeydown={onAiKeyDown} />
 <div
 	id="flow-editor-insert-module"
 	class="flex flex-col h-full gap-2 max-w-full {small ? 'w-[450px]' : 'w-[650px]'}"
@@ -183,13 +202,13 @@
 		<StepGenQuick
 			bind:this={stepGen}
 			on:escape={() => dispatch('close')}
-			{disableAi}
+			disableAi={disableAi || composeOnlyFlows}
 			on:insert
 			bind:funcDesc
 			{preFilter}
 			{loading}
 		/>
-		{#if selectedKind != 'preprocessor' && selectedKind != 'flow'}
+		{#if selectedKind != 'preprocessor' && selectedKind != 'flow' && $roleCaps.code}
 			<ToggleHubWorkspaceQuick bind:selected={preFilter} />
 		{/if}
 		<RefreshButton
@@ -224,19 +243,40 @@
 						}}
 					/>
 					<TopLevelNode
-						label="Web Search"
+						label="Web search"
 						onSelect={() => {
 							dispatch('pickWebsearchTool')
 							dispatch('close')
 						}}
 					/>
+					<!-- A nested agent cannot park, so the worker drops it from its roster. -->
+					{#if !nestedAgent}
+						<TopLevelNode
+							label="Ask a question"
+							onSelect={() => {
+								dispatch('pickQuestionTool')
+								dispatch('close')
+							}}
+						/>
+					{/if}
 					<TopLevelNode
 						label="AI Agent"
+						chevron={false}
 						onSelect={() => {
 							dispatch('pickAiAgentTool')
 							dispatch('close')
 						}}
 					/>
+					{#if !nestedAgent}
+						<TopLevelNode
+							label="AI Decision"
+							chevron={false}
+							onSelect={() => {
+								dispatch('pickAiDecisionTool')
+								dispatch('close')
+							}}
+						/>
+					{/if}
 				{:else}
 					{#if customUi?.triggers != false && allowTrigger}
 						<TopLevelNode
@@ -313,8 +353,15 @@
 								stepGen?.focus()
 							}}
 						/>
+						<TopLevelNode
+							label="AI Decision"
+							onSelect={() => {
+								dispatch('close')
+								dispatch('new', { kind: 'aidecision' })
+							}}
+						/>
 					{/if}
-					{#if customUi?.aiSandbox != false}
+					{#if customUi?.aiSandbox != false && !composeOnlyFlows}
 						<TopLevelNode
 							label="AI Sandbox"
 							selected={selectedKind === 'aisandbox'}
@@ -385,14 +432,16 @@
 			</div>
 		{:else if selectedKind === 'aisandbox'}
 			<div class="h-full overflow-auto grow min-w-0 p-2 gap-1 flex flex-col">
-				<TopLevelNode
-					label="Claude Code"
-					neutral
-					returnIcon
-					selected={aiSelected === 0}
-					onSelect={newClaudeSandbox}
-					onHover={() => (selectedByKeyboard = 0)}
-				/>
+				{#each aiSandboxes as sandbox, i (sandbox.subkind)}
+					<TopLevelNode
+						label={sandbox.label}
+						neutral
+						returnIcon
+						selected={aiSelected === i}
+						onSelect={() => newAiSandbox(sandbox.subkind)}
+						onHover={() => (selectedByKeyboard = i)}
+					/>
+				{/each}
 			</div>
 		{:else}
 			<FlowInputsQuick

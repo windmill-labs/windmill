@@ -30,13 +30,18 @@ export const LABEL_COLOR_SWATCHES: Record<LabelColor, string> = {
 }
 
 /**
- * What an uncolored label looks like — the blue chip labels have always had, so
- * a workspace that never picks a color sees no change. Deliberately not gray:
- * gray is a color someone can choose, and the folder icon, not the color, is
- * what marks a label as inherited.
+ * What an uncolored label looks like where the caller names no style of its own: the blue
+ * chip labels have always had in the label editors.
  */
 export const DEFAULT_LABEL_BADGE_COLOR: BadgeColor = 'blue'
 
-export function labelBadgeColor(color: LabelColor | undefined): BadgeColor {
-	return color ?? DEFAULT_LABEL_BADGE_COLOR
+/**
+ * `fallback` is the call site's own uncolored style (item rows draw labels `subtle`), so a
+ * workspace that never picks a color sees each surface unchanged.
+ */
+export function labelBadgeColor(
+	color: LabelColor | undefined,
+	fallback: BadgeColor = DEFAULT_LABEL_BADGE_COLOR
+): BadgeColor {
+	return color ?? fallback
 }

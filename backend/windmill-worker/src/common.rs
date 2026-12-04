@@ -13,6 +13,7 @@ use sqlx::types::Json;
 use sqlx::{Pool, Postgres};
 use tokio::process::Command;
 use tokio::{fs::File, io::AsyncReadExt};
+use windmill_common::variables::arg_needs_interpolation;
 
 use windmill_common::flows::Step;
 use windmill_common::global_settings::NSJAIL_TMP_BACKING_DISK;
@@ -91,6 +92,16 @@ pub(crate) fn raw_to_string(x: &str) -> String {
     }
 }
 
+/// Narrow a JSON integer to the Rust type bound for a SQL argument, erroring the way the
+/// database would rather than letting an `as` cast wrap it into a different value.
+pub(crate) fn narrow_sql_int<T, N>(n: N, sql_type: &str) -> anyhow::Result<T>
+where
+    T: TryFrom<N>,
+    N: std::fmt::Display + Copy,
+{
+    T::try_from(n).map_err(|_| anyhow!("value \"{n}\" is out of range for type {sql_type}"))
+}
+
 pub async fn build_args_map<'a>(
     job: &'a MiniPulledJob,
     client: &AuthedClient,
@@ -129,6 +140,22 @@ pub async fn build_args_values(
     } else {
         Ok(HashMap::new())
     }
+}
+
+/// The job's args exactly as submitted, for a query annotated `-- literal_args`: unlike
+/// [`build_args_values`], no `$var:`/`$res:`/`$encrypted:` reference and no `$`-prefixed
+/// reserved variable in them is resolved.
+pub fn build_literal_args_values(job: &MiniPulledJob) -> HashMap<String, serde_json::Value> {
+    job.args
+        .iter()
+        .flat_map(|args| args.0.iter())
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                serde_json::from_str(v.get()).unwrap_or_else(|_| serde_json::Value::Null),
+            )
+        })
+        .collect()
 }
 
 #[tracing::instrument(level = "trace", skip_all)]
@@ -173,15 +200,11 @@ pub async fn write_file_binary(dir: &str, path: &str, content: &[u8]) -> error::
     Ok(file)
 }
 
-lazy_static::lazy_static! {
-    static ref RE_RES_VAR: Regex = Regex::new(r#"\$(?:var|jsonvar|res|encrypted)\:"#).unwrap();
-}
-
 /// Returns true if any value in `vs` contains a `$var:`/`$jsonvar:`/`$res:`/`$encrypted:`
 /// reference that would need interpolation by `transform_json`. Cheap pre-check that
 /// callers can use to skip the DB roundtrip + clone path when nothing requires resolution.
 pub(crate) fn map_needs_resolution(vs: &HashMap<String, Box<RawValue>>) -> bool {
-    vs.values().any(|v| (*RE_RES_VAR).is_match(v.get()))
+    vs.values().any(|v| arg_needs_interpolation(v.get()))
 }
 
 pub async fn transform_json<'a>(
@@ -194,7 +217,7 @@ pub async fn transform_json<'a>(
     let mut has_match = false;
     for (_, v) in vs {
         let inner_vs = v.get();
-        if (*RE_RES_VAR).is_match(inner_vs) {
+        if arg_needs_interpolation(inner_vs) {
             has_match = true;
             break;
         }
@@ -205,7 +228,7 @@ pub async fn transform_json<'a>(
     let mut r = HashMap::new();
     for (k, v) in vs {
         let inner_vs = v.get();
-        if (*RE_RES_VAR).is_match(inner_vs) {
+        if arg_needs_interpolation(inner_vs) {
             let value = serde_json::from_str(inner_vs).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -232,7 +255,7 @@ pub async fn transform_json_as_values<'a>(
     let mut r: HashMap<String, serde_json::Value> = HashMap::new();
     for (k, v) in vs {
         let inner_vs = v.get();
-        if (*RE_RES_VAR).is_match(inner_vs) {
+        if arg_needs_interpolation(inner_vs) {
             let value = serde_json::from_str(inner_vs).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -362,21 +385,26 @@ pub async fn transform_json_value(
                         })
                     })
                 }
-                Connection::Http(_) => {
-                    Err(Error::NotFound("Http connection not supported".to_string()))
-                }
+                Connection::Http(_) => Err(Error::ExecutionErr(format!(
+                    "`{name}` is an `$encrypted:` value, which an agent worker cannot decrypt: \
+                     pass the secret as a `$var:` reference (in a flow, a static input or an \
+                     exact `flow_env.<key>` read) and build the value inside the script"
+                ))),
             }
 
             // let path = y.strip_prefix("$res:").unwrap();
         }
         Value::String(y) if y.starts_with("$") => {
-            let variables = get_reserved_variables(job, &client.token, conn, None).await?;
+            let variables =
+                get_reserved_and_workspace_variables(job, &client.token, conn, None).await?;
 
             let name = y.strip_prefix("$").unwrap();
 
+            // The job's token never becomes an argument: an argument is caller-controlled and the
+            // result echoes it back to the caller, who would hold the run-as identity's token.
             let value = variables
                 .iter()
-                .find(|x| x.0 == name)
+                .find(|x| x.0 == name && name != "WM_TOKEN")
                 .map(|x| x.1.clone())
                 .unwrap_or_else(|| y);
             Ok(json!(value))
@@ -517,6 +545,29 @@ pub fn capitalize(s: &str) -> String {
     }
 }
 
+/// `WM_FLOW_PATH` of a job: the path of the flow it is a step of.
+pub async fn parent_flow_path(
+    parent_job: Option<uuid::Uuid>,
+    db: &Connection,
+) -> Result<Option<String>, Error> {
+    match (parent_job, db) {
+        (Some(uuid), Connection::Sql(db)) => Ok(sqlx::query_scalar!(
+            "SELECT runnable_path FROM v2_job WHERE id = $1",
+            uuid
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten()),
+        _ => Ok(None),
+    }
+}
+
+/// The variables an executor sets on the process it starts for a job.
+///
+/// With sandboxing on, that process (nsjail, or deno and javac, which are never jailed)
+/// starts outside the jail, so the workspace's env vars are left out:
+/// `run_language_executor` adds them to the script's env, which reaches the jailed child
+/// only, through [`script_envars`].
 #[tracing::instrument(level = "trace", skip_all)]
 pub async fn get_reserved_variables(
     job: &MiniPulledJob,
@@ -524,20 +575,32 @@ pub async fn get_reserved_variables(
     db: &Connection,
     parent_runnable_path: Option<String>,
 ) -> Result<HashMap<String, String>, Error> {
+    let workspace_envs = !crate::is_sandboxing_enabled();
+    get_job_variables(job, token, db, parent_runnable_path, workspace_envs).await
+}
+
+/// [`get_reserved_variables`] with the workspace's env vars whatever the isolation, for
+/// what the worker evaluates itself and never sets on a process it starts.
+pub async fn get_reserved_and_workspace_variables(
+    job: &MiniPulledJob,
+    token: &str,
+    db: &Connection,
+    parent_runnable_path: Option<String>,
+) -> Result<HashMap<String, String>, Error> {
+    get_job_variables(job, token, db, parent_runnable_path, true).await
+}
+
+async fn get_job_variables(
+    job: &MiniPulledJob,
+    token: &str,
+    db: &Connection,
+    parent_runnable_path: Option<String>,
+    workspace_envs: bool,
+) -> Result<HashMap<String, String>, Error> {
     let flow_path = if parent_runnable_path.is_some() {
         parent_runnable_path
-    } else if let Some(uuid) = job.parent_job {
-        match db {
-            Connection::Sql(db) => {
-                sqlx::query_scalar!("SELECT runnable_path FROM v2_job WHERE id = $1", uuid)
-                    .fetch_optional(db)
-                    .await?
-                    .flatten()
-            }
-            Connection::Http(_) => None,
-        }
     } else {
-        None
+        parent_flow_path(job.parent_job, db).await?
     };
 
     let tested_runnable = match (&job.trigger_kind, &job.trigger) {
@@ -569,9 +632,153 @@ pub async fn get_reserved_variables(
     )
     .await
     .to_vec();
+    let mut variables = variables;
+    if !workspace_envs {
+        variables.retain(|v| !v.is_custom);
+    }
+    if let Some(client) = &job.mcp_client {
+        variables.push(variables::ContextualVariable {
+            name: "WM_MCP_CLIENT".to_string(),
+            value: client.clone(),
+            description: "OAuth client of the external identity provider the run was started \
+                          through on the user's behalf, propagated to flow steps"
+                .to_string(),
+            is_custom: false,
+        });
+    }
 
     Ok(build_envs_map(variables).await)
 }
+
+#[cfg(feature = "private")]
+pub(crate) const DEDICATED_JOB_VARS: [&str; 11] = [
+    "WM_TOKEN",
+    "WM_EMAIL",
+    "WM_USERNAME",
+    "WM_PERMISSIONED_AS",
+    "WM_JOB_ID",
+    "WM_END_USER_EMAIL",
+    "WM_FLOW_JOB_ID",
+    "WM_ROOT_FLOW_JOB_ID",
+    "WM_ROOT_JOB_ID",
+    "WM_FLOW_STEP_ID",
+    "WM_FLOW_PATH",
+];
+
+/// The variables of one job that a dedicated process is given along with it: the
+/// [`DEDICATED_JOB_VARS`]. The flow's path takes a query, so only a flow runner's jobs have it.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_job_env(
+    job: &MiniPulledJob,
+    token: &str,
+    flow_runner: bool,
+    db: &DB,
+) -> HashMap<&'static str, String> {
+    let flow_path = if flow_runner {
+        parent_flow_path(job.parent_job, &db.into())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("Error reading the flow path of job {}: {e:#}", job.id);
+                None
+            })
+    } else {
+        None
+    };
+    let id = |x: Option<uuid::Uuid>| x.map(|x| x.to_string()).unwrap_or_default();
+    HashMap::from([
+        ("WM_FLOW_JOB_ID", id(job.parent_job)),
+        ("WM_ROOT_FLOW_JOB_ID", id(job.flow_innermost_root_job)),
+        ("WM_ROOT_JOB_ID", get_root_job_id(job).to_string()),
+        ("WM_FLOW_STEP_ID", job.flow_step_id.clone().unwrap_or_default()),
+        ("WM_FLOW_PATH", flow_path.unwrap_or_default()),
+        ("WM_TOKEN", token.to_string()),
+        ("WM_EMAIL", job.permissioned_as_email.clone()),
+        ("WM_USERNAME", job.created_by.clone()),
+        ("WM_PERMISSIONED_AS", job.permissioned_as.clone()),
+        ("WM_JOB_ID", job.id.to_string()),
+        (
+            "WM_END_USER_EMAIL",
+            job.permissioned_as_end_user_email
+                .clone()
+                .unwrap_or_default(),
+        ),
+    ])
+}
+
+/// A job's arguments as JSON, its references resolved with its own token.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_job_args(
+    job: &MiniPulledJob,
+    token: &str,
+    base_internal_url: &str,
+    db: &DB,
+) -> error::Result<String> {
+    let Some(args) = job.args.as_ref() else {
+        return Ok("{}".to_string());
+    };
+    let client = AuthedClient::new(
+        base_internal_url.to_string(),
+        job.workspace_id.clone(),
+        token.to_string(),
+        None,
+    );
+    let resolved = transform_json(&client, &job.workspace_id, &args.0, job, &db.into()).await?;
+    Ok(match resolved {
+        Some(x) => serde_json::to_string(&x),
+        None => serde_json::to_string(args),
+    }
+    .unwrap_or_else(|_| "{}".to_string()))
+}
+
+/// Sets a job's variables in a JS wrapper. `windmill-client`, possibly a copy bundled in the
+/// script, keeps the token it read at import or in `setClient`: a request to this instance
+/// carrying a token the process was given is sent with the job's. The token follows the job's
+/// async context, so a call it left running never goes out with the next job's.
+#[cfg(any(feature = "private", test))]
+pub(crate) const JOB_ENV_JS: &str = r#"
+import { AsyncLocalStorage as _WmAsyncLocalStorage } from "node:async_hooks";
+import _wmProcess from "node:process";
+
+const _wmJobToken = new _WmAsyncLocalStorage();
+const _wmSpawnAuth = "Bearer " + _wmProcess.env.WM_TOKEN;
+const _wmOrigins = new Set();
+for (const name of ["BASE_INTERNAL_URL", "BASE_URL", "WM_BASE_URL"]) {
+    try { _wmOrigins.add(new URL(_wmProcess.env[name]).origin); } catch {}
+}
+// Any job token, rather than the ones seen: a process runs too many jobs to remember them.
+const _wmStale = (auth, input) => auth === _wmSpawnAuth
+    || /^Bearer jwt_(?!ext_)/.test(auth ?? "")
+        && _wmOrigins.has(new URL(input instanceof Request ? input.url : input).origin);
+
+globalThis.fetch = new Proxy(globalThis.fetch, {
+    apply(target, thisArg, args) {
+        const token = _wmJobToken.getStore();
+        if (token) {
+            try {
+                const [input, init] = args;
+                const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+                if (_wmStale(headers.get("authorization"), input)) {
+                    headers.set("authorization", "Bearer " + token);
+                    args = [input, { ...init, headers }];
+                }
+            } catch {}
+        }
+        return Reflect.apply(target, thisArg, args);
+    },
+});
+
+function _wmSetJobEnv(json) {
+    const env = JSON.parse(json);
+    Object.assign(_wmProcess.env, env);
+    _wmJobToken.enterWith(env.WM_TOKEN);
+}
+"#;
+
+/// Takes the variables of [`start_execution_with_env`], set before the script is evaluated.
+///
+/// [`start_execution_with_env`]: windmill_runtime_nativets::PrewarmedIsolate::start_execution_with_env
+#[cfg(all(feature = "private", feature = "deno_core"))]
+pub(crate) const JOB_ENV_NATIVE_JS: &str = "\nObject.assign(process.env, globalThis.__wmJobEnv);\n";
 
 pub async fn build_envs_map(context: Vec<ContextualVariable>) -> HashMap<String, String> {
     let mut r: HashMap<String, String> =
@@ -643,7 +850,13 @@ pub async fn update_worker_ping_for_failed_init_script(
                         wm_memory_usage: None,
                         job_isolation: None,
                         native_mode: None,
+                        draining: None,
                         ping_type: PingType::InitScript,
+                        // The worker exits right after this ping, so it is its last chance to
+                        // report the init script's outcome.
+                        job_stats: windmill_common::worker_job_stats::job_stats_snapshot(
+                            worker_name,
+                        ),
                     },
                 )
                 .await
@@ -660,6 +873,119 @@ pub struct OccupancyMetrics {
     pub total_duration_of_running_jobs: f32,
     pub worker_occupancy_rate_history: Vec<(f32, f32)>,
     pub start_time: Instant,
+    /// Set when the worker runs dedicated subprocesses. Its busy time then replaces the main
+    /// loop's timers, which never see the jobs the loop only hands over.
+    pub dedicated: Option<Arc<DedicatedWorkerState>>,
+}
+
+/// Shared by a worker's main loop and its dedicated subprocesses, which find it by worker name.
+#[derive(Default)]
+pub struct DedicatedWorkerState {
+    busy: std::sync::Mutex<Busy>,
+    /// Jobs handed to a dedicated subprocess and not yet done with. Nothing else pings them
+    /// while they wait in its channel or run in it, or they are restarted as zombies and run
+    /// twice.
+    in_flight: std::sync::Mutex<HashSet<uuid::Uuid>>,
+}
+
+#[derive(Default)]
+struct Busy {
+    running: usize,
+    since: Option<Instant>,
+    total_secs: f32,
+}
+
+lazy_static! {
+    static ref DEDICATED_WORKER_STATES: std::sync::Mutex<HashMap<String, std::sync::Weak<DedicatedWorkerState>>> =
+        std::sync::Mutex::new(HashMap::new());
+}
+
+impl DedicatedWorkerState {
+    /// Keyed by worker name, which keeps the native mode's several workers per process apart.
+    pub fn for_worker(worker_name: &str) -> Arc<Self> {
+        let mut states = DEDICATED_WORKER_STATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = states.get(worker_name).and_then(|s| s.upgrade()) {
+            return state;
+        }
+        let state = Arc::new(Self::default());
+        states.insert(worker_name.to_string(), Arc::downgrade(&state));
+        state
+    }
+
+    /// Taken by a dedicated subprocess on receiving a job. Dropping it ends the job's in-flight
+    /// pings, so a job dropped unfinished is left to the zombie recovery.
+    pub fn received(self: &Arc<Self>, job_id: uuid::Uuid) -> HandedOver {
+        HandedOver { state: self.clone(), job_id }
+    }
+
+    /// Counts the worker as busy until the guard drops, overlapping jobs once.
+    pub fn start_busy(self: &Arc<Self>, job: Option<HandedOver>) -> BusyGuard {
+        let mut s = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if s.running == 0 {
+            s.since = Some(Instant::now());
+        }
+        s.running += 1;
+        BusyGuard { state: self.clone(), _job: job }
+    }
+
+    fn busy_secs(&self) -> f32 {
+        let s = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        s.total_secs + s.since.map(|x| x.elapsed().as_secs_f32()).unwrap_or(0.0)
+    }
+
+    pub fn hand_over(&self, job_id: uuid::Uuid) {
+        self.in_flight_set().insert(job_id);
+    }
+
+    pub fn take_back(&self, job_id: &uuid::Uuid) {
+        self.in_flight_set().remove(job_id);
+    }
+
+    pub(crate) fn in_flight(&self) -> Vec<uuid::Uuid> {
+        self.in_flight_set().iter().copied().collect()
+    }
+
+    /// Drops the jobs of `pinged` that `still_running` lacks; those handed over meanwhile stay.
+    pub(crate) fn prune_in_flight(&self, pinged: &[uuid::Uuid], still_running: &[uuid::Uuid]) {
+        let pinged: HashSet<_> = pinged.iter().collect();
+        let still_running: HashSet<_> = still_running.iter().collect();
+        self.in_flight_set()
+            .retain(|id| still_running.contains(id) || !pinged.contains(id));
+    }
+
+    fn in_flight_set(&self) -> std::sync::MutexGuard<'_, HashSet<uuid::Uuid>> {
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub struct HandedOver {
+    state: Arc<DedicatedWorkerState>,
+    job_id: uuid::Uuid,
+}
+
+impl Drop for HandedOver {
+    fn drop(&mut self) {
+        self.state.take_back(&self.job_id);
+    }
+}
+
+pub struct BusyGuard {
+    state: Arc<DedicatedWorkerState>,
+    _job: Option<HandedOver>,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        let mut s = self.state.busy.lock().unwrap_or_else(|e| e.into_inner());
+        s.running = s.running.saturating_sub(1);
+        if s.running == 0 {
+            if let Some(since) = s.since.take() {
+                s.total_secs += since.elapsed().as_secs_f32();
+            }
+        }
+    }
 }
 
 pub struct OccupancyResult {
@@ -676,6 +1002,7 @@ impl OccupancyMetrics {
             total_duration_of_running_jobs: 0.0,
             worker_occupancy_rate_history: Vec::new(),
             start_time,
+            dedicated: None,
         }
     }
 
@@ -685,7 +1012,12 @@ impl OccupancyMetrics {
             .running_job_started_at
             .map(|started_at| started_at.elapsed().as_secs_f32())
             .unwrap_or(0.0);
-        let total_occupation = metrics.total_duration_of_running_jobs + current_occupied_duration;
+        // A worker with dedicated subprocesses also counts the jobs its main loop runs in the
+        // busy time, so that one overlapping the other is counted once.
+        let total_occupation = match metrics.dedicated.as_ref() {
+            Some(dedicated) => dedicated.busy_secs(),
+            None => metrics.total_duration_of_running_jobs + current_occupied_duration,
+        };
 
         let elapsed = metrics.start_time.elapsed().as_secs_f32();
 
@@ -978,12 +1310,26 @@ pub fn build_command_with_isolation(program: &str, args: &[&str]) -> Command {
     }
 }
 
+/// Under `NSJAIL_GVISOR_COMPAT`, rewrites the config of an nsjail `cmd` for gVisor. A spawn of
+/// nsjail that bypasses `start_child_process` must call this itself.
+pub fn apply_nsjail_gvisor_compat(cmd: &Command) -> Result<(), Error> {
+    if *crate::NSJAIL_GVISOR_COMPAT && cmd.as_std().get_program() == crate::NSJAIL_PATH.as_str() {
+        crate::nsjail_compat::apply(cmd.as_std()).map_err(|e| {
+            Error::ExecutionErr(format!(
+                "NSJAIL_GVISOR_COMPAT could not prepare nsjail: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 pub async fn start_child_process(
     cmd: Command,
     executable: &str,
     disable_process_group: bool,
 ) -> Result<Box<dyn TokioChildWrapper>, Error> {
     use process_wrap::tokio::*;
+    apply_nsjail_gvisor_compat(&cmd)?;
     let mut cmd = TokioCommandWrap::from(cmd);
 
     // On Windows, put the child in its own console process group so a CTRL_BREAK_EVENT
@@ -1068,12 +1414,87 @@ pub async fn start_child_process(
     Ok(child)
 }
 
+/// Which limit a resolved job timeout comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeoutSource {
+    /// The timeout set on the script or the flow step.
+    Custom,
+    /// What is left of a wall clock that the phases of one job spend down together.
+    RemainingBudget,
+    /// The instance `job_default_timeout` setting.
+    InstanceDefault,
+    /// The instance ceiling (`TIMEOUT`), which no other timeout can exceed.
+    InstanceMax,
+}
+
+impl TimeoutSource {
+    /// How to name a limit of `secs` seconds in a message shown to the job's author.
+    pub fn describe(&self, secs: u64) -> String {
+        match self {
+            TimeoutSource::Custom => {
+                format!("the {secs}s custom timeout set on the script or flow step")
+            }
+            TimeoutSource::RemainingBudget => format!(
+                "the {secs}s left of the job's timeout, which its phases share"
+            ),
+            TimeoutSource::InstanceDefault => format!(
+                "the {secs}s instance default timeout (instance setting 'Default timeout'); set a longer custom timeout on the script or flow step to raise it"
+            ),
+            TimeoutSource::InstanceMax => format!(
+                "the {secs}s instance maximum job duration (TIMEOUT env variable of the worker), which no custom or default timeout can exceed"
+            ),
+        }
+    }
+}
+
+lazy_static! {
+    static ref RUNNING_JOB_CUSTOM_TIMEOUTS: std::sync::Mutex<HashMap<Uuid, Option<i32>>> =
+        std::sync::Mutex::new(HashMap::new());
+}
+
+/// Makes a running job's custom timeout visible to the phases that are not handed it (dependency
+/// resolution, install, build), for as long as the guard lives.
+pub struct RunningJobCustomTimeout(Uuid);
+
+impl RunningJobCustomTimeout {
+    pub fn register(job_id: Uuid, custom_timeout_secs: Option<i32>) -> Self {
+        if let Ok(mut m) = RUNNING_JOB_CUSTOM_TIMEOUTS.lock() {
+            m.insert(
+                job_id,
+                windmill_common::runnable_settings::none_if_non_positive(custom_timeout_secs),
+            );
+        }
+        Self(job_id)
+    }
+}
+
+impl Drop for RunningJobCustomTimeout {
+    fn drop(&mut self) {
+        if let Ok(mut m) = RUNNING_JOB_CUSTOM_TIMEOUTS.lock() {
+            m.remove(&self.0);
+        }
+    }
+}
+
+/// `None` when the job is not registered, `Some(None)` when it runs without a custom timeout.
+fn registered_custom_timeout(job_id: Uuid) -> Option<Option<i32>> {
+    RUNNING_JOB_CUSTOM_TIMEOUTS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&job_id).copied())
+}
+
+/// Resolves the time limit of one phase of a job and where that limit comes from.
+///
+/// A phase called without a custom timeout runs under the instance default. A job's custom
+/// timeout may only lengthen such a phase, never shorten it: a short run timeout must not kill
+/// a dependency install that the instance default allows.
 pub async fn resolve_job_timeout(
     _conn: &Connection,
     _w_id: &str,
-    _job_id: Uuid,
+    job_id: Uuid,
     custom_timeout_secs: Option<i32>,
-) -> (Duration, Option<String>, bool) {
+) -> (Duration, Option<String>, TimeoutSource) {
     let mut warn_msg: Option<String> = None;
     #[cfg(feature = "cloud")]
     let cloud_premium_workspace =
@@ -1091,6 +1512,7 @@ pub async fn resolve_job_timeout(
 
     let global_max_timeout_duration =
         Duration::from_secs(max_job_duration_secs(cloud_premium_workspace));
+    let max_secs = global_max_timeout_duration.as_secs();
 
     // A `custom_timeout_secs <= 0` is not a 0-second limit but "unset": fall through to the
     // default/global-max timeout instead of killing the job immediately.
@@ -1098,31 +1520,92 @@ pub async fn resolve_job_timeout(
         Some(timeout_secs)
             if Duration::from_secs(timeout_secs as u64) < global_max_timeout_duration =>
         {
-            (Duration::from_secs(timeout_secs as u64), warn_msg, true)
+            // A phase handed anything but the job's own custom timeout was handed the rest of a
+            // shared wall clock, whatever limit that clock was started from.
+            let source =
+                if registered_custom_timeout(job_id).is_none_or(|t| t == Some(timeout_secs)) {
+                    TimeoutSource::Custom
+                } else {
+                    TimeoutSource::RemainingBudget
+                };
+            (Duration::from_secs(timeout_secs as u64), warn_msg, source)
         }
         Some(timeout_secs) => {
-            warn_msg = Some(format!("WARNING: Custom job timeout of {timeout_secs} seconds was greater than the maximum timeout. It will be ignored and the max timeout will be used instead"));
+            warn_msg = Some(format!("WARNING: Custom job timeout of {timeout_secs} seconds was greater than the instance maximum job duration of {max_secs} seconds (TIMEOUT env variable of the worker). It will be ignored and the max timeout will be used instead"));
             tracing::warn!(warn_msg);
-            (global_max_timeout_duration, warn_msg, false)
+            (
+                global_max_timeout_duration,
+                warn_msg,
+                TimeoutSource::InstanceMax,
+            )
         }
         None => {
             // fallback to default timeout or max if not set
-            let default_timeout = match JOB_DEFAULT_TIMEOUT.read().await.clone() {
-                None => global_max_timeout_duration,
+            let (default_timeout, source) = match JOB_DEFAULT_TIMEOUT.read().await.clone() {
+                None => (global_max_timeout_duration, TimeoutSource::InstanceMax),
                 Some(default_timeout_secs)
                     if Duration::from_secs(default_timeout_secs as u64)
                         < global_max_timeout_duration =>
                 {
-                    Duration::from_secs(default_timeout_secs as u64)
+                    (
+                        Duration::from_secs(default_timeout_secs as u64),
+                        TimeoutSource::InstanceDefault,
+                    )
                 }
                 Some(default_timeout_secs) => {
-                    warn_msg = Some(format!("WARNING: Default job timeout of {default_timeout_secs} seconds was greater than the maximum timeout. It will be ignored and the global max timeout will be used instead"));
+                    warn_msg = Some(format!("WARNING: Default job timeout of {default_timeout_secs} seconds was greater than the instance maximum job duration of {max_secs} seconds (TIMEOUT env variable of the worker). It will be ignored and the max timeout will be used instead"));
                     tracing::warn!(warn_msg);
-                    global_max_timeout_duration
+                    (global_max_timeout_duration, TimeoutSource::InstanceMax)
                 }
             };
-            (default_timeout, warn_msg, false)
+            let job_custom_timeout = registered_custom_timeout(job_id)
+                .flatten()
+                .map(|secs| Duration::from_secs(secs as u64));
+            let (timeout, source) = lengthen_with_job_custom_timeout(
+                default_timeout,
+                source,
+                job_custom_timeout,
+                global_max_timeout_duration,
+            );
+            (timeout, warn_msg, source)
         }
+    }
+}
+
+fn lengthen_with_job_custom_timeout(
+    phase_timeout: Duration,
+    phase_source: TimeoutSource,
+    job_custom_timeout: Option<Duration>,
+    max_timeout: Duration,
+) -> (Duration, TimeoutSource) {
+    match job_custom_timeout {
+        Some(custom) if custom > phase_timeout && custom < max_timeout => {
+            (custom, TimeoutSource::Custom)
+        }
+        Some(custom) if custom > phase_timeout => (max_timeout, TimeoutSource::InstanceMax),
+        _ => (phase_timeout, phase_source),
+    }
+}
+
+#[cfg(test)]
+mod job_timeout_tests {
+    use super::{lengthen_with_job_custom_timeout, TimeoutSource};
+    use std::time::Duration;
+
+    // A phase that is not handed the job's custom timeout (dependency install, build) runs under
+    // the instance default. The custom timeout may extend it up to the instance max, but a
+    // shorter one must leave it alone.
+    #[test]
+    fn job_custom_timeout_only_lengthens_a_setup_phase() {
+        let s = Duration::from_secs;
+        let default = (s(120), TimeoutSource::InstanceDefault);
+        let resolve = |custom: Option<u64>| {
+            lengthen_with_job_custom_timeout(default.0, default.1, custom.map(s), s(600))
+        };
+        assert_eq!(resolve(None), default);
+        assert_eq!(resolve(Some(240)), (s(240), TimeoutSource::Custom));
+        assert_eq!(resolve(Some(30)), default);
+        assert_eq!(resolve(Some(900)), (s(600), TimeoutSource::InstanceMax));
     }
 }
 
@@ -1154,26 +1637,118 @@ pub async fn resolve_nsjail_timeout(
 /// - `unlimited`/`none`/`inf`/`0` -> `rlimit_as_type: INF` (address space uncapped)
 /// - a positive integer (MiB) -> `rlimit_as: {n}`
 pub fn render_nsjail_rlimit_as(env_override: Option<&str>, default_mb: u32) -> String {
+    render_nsjail_rlimit("rlimit_as", env_override, default_mb)
+}
+
+/// Render the `rlimit_fsize` line (largest single file a jailed job may write, in
+/// MiB) for the nsjail run configs that set one (python3, ansible, dbt), honoring
+/// the `NSJAIL_RLIMIT_FSIZE_MB` env var. Same value grammar as
+/// [`render_nsjail_rlimit_as`]. The total space a job can fill is bounded
+/// separately by its `/tmp` (tmpfs size or, when disk-backed, the worker's disk),
+/// so operators who move `/tmp` to disk usually want to raise or lift this too.
+pub fn render_nsjail_rlimit_fsize(env_override: Option<&str>, default_mb: u32) -> String {
+    render_nsjail_rlimit("rlimit_fsize", env_override, default_mb)
+}
+
+fn render_nsjail_rlimit(field: &str, env_override: Option<&str>, default_mb: u32) -> String {
     match env_override.map(str::trim) {
-        None | Some("") => format!("rlimit_as: {default_mb}"),
+        None | Some("") => format!("{field}: {default_mb}"),
         Some(v)
             if v.eq_ignore_ascii_case("unlimited")
                 || v.eq_ignore_ascii_case("none")
                 || v.eq_ignore_ascii_case("inf")
                 || v == "0" =>
         {
-            "rlimit_as_type: INF".to_string()
+            format!("{field}_type: INF")
         }
         Some(v) => match v.parse::<u32>() {
-            Ok(mb) => format!("rlimit_as: {mb}"),
+            Ok(mb) => format!("{field}: {mb}"),
             Err(_) => {
                 tracing::warn!(
-                    "Invalid nsjail rlimit_as override {v:?}, using default {default_mb}MiB"
+                    "Invalid nsjail {field} override {v:?}, using default {default_mb}MiB"
                 );
-                format!("rlimit_as: {default_mb}")
+                format!("{field}: {default_mb}")
             }
         },
     }
+}
+
+/// Quote a string as a protobuf-text-format string literal for safe inclusion in
+/// an nsjail config. Every byte is emitted as a printable ASCII char or a valid
+/// protobuf escape (`\"`, `\\`, `\n`/`\r`/`\t`, or 3-digit octal `\NNN` for
+/// control/non-ASCII bytes), so a hostile value can neither break the literal nor
+/// inject further directives.
+///
+/// `{` and `}` are escaped too: profiles are rendered by substituting `{PLACEHOLDER}`
+/// tokens one after another, so a value that still contained braces could smuggle in a
+/// later placeholder's expansion — and `{ENVARS}` expands to unquoted directives.
+pub(crate) fn proto_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for &b in s.as_bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b'{' | b'}' => out.push_str(&format!("\\{b:03o}")),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Render env vars as nsjail `envar:` directives (one per line), the only way
+/// caller-controlled env may reach a jailed child. Set on the process that execs
+/// nsjail instead, `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT` would be honoured by
+/// the loader for nsjail itself, before any namespace or chroot exists.
+pub(crate) fn render_envars<'a>(env: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    env.into_iter()
+        .map(|(k, v)| format!("envar: {}", proto_str(&format!("{k}={v}"))))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The script's env vars as `envar:` directives for its nsjail run profile.
+///
+/// The profile sets `keep_env`, so the child also inherits the launcher's env, and
+/// an `envar:` overrides an inherited key. A key the launcher sets therefore keeps
+/// the launcher's value, as it did when both were set on the launcher with the
+/// script's env first, unless it is listed in `script_overrides` (see
+/// [`script_overrides`]).
+pub(crate) fn script_envars(
+    envs: &HashMap<String, String>,
+    launcher: &Command,
+    script_overrides: &[&str],
+) -> String {
+    let launcher_keys: HashSet<&std::ffi::OsStr> =
+        launcher.as_std().get_envs().map(|(k, _)| k).collect();
+    render_envars(
+        envs.iter()
+            .filter(|(k, _)| {
+                script_overrides.contains(&k.as_str())
+                    || !launcher_keys.contains(std::ffi::OsStr::new(k.as_str()))
+            })
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+}
+
+/// The keys an executor sets on its nsjail launcher before the script's env, so the
+/// script's value wins, less those `reserved_variables` (applied after the script's env,
+/// and carrying worker-group env vars) sets again, so the worker's value wins.
+#[cfg(any(feature = "nu", feature = "java", feature = "ruby", feature = "rlang"))]
+pub(crate) fn script_overrides<'a>(
+    set_before: &[&'a str],
+    reserved_variables: &HashMap<String, String>,
+) -> Vec<&'a str> {
+    set_before
+        .iter()
+        .copied()
+        .filter(|k| !reserved_variables.contains_key(*k))
+        .collect()
 }
 
 /// Default size (in bytes) of the `/tmp` tmpfs mount inside nsjail sandboxes,
@@ -1287,7 +1862,7 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
 
 #[cfg(test)]
 mod nsjail_rlimit_as_tests {
-    use super::render_nsjail_rlimit_as;
+    use super::{render_nsjail_rlimit_as, render_nsjail_rlimit_fsize};
 
     #[test]
     fn unset_uses_default() {
@@ -1325,6 +1900,23 @@ mod nsjail_rlimit_as_tests {
             "rlimit_as: 4096"
         );
         assert_eq!(render_nsjail_rlimit_as(Some("-1"), 4096), "rlimit_as: 4096");
+    }
+
+    #[test]
+    fn fsize_uses_its_own_field() {
+        assert_eq!(render_nsjail_rlimit_fsize(None, 1000), "rlimit_fsize: 1000");
+        assert_eq!(
+            render_nsjail_rlimit_fsize(Some("20000"), 1000),
+            "rlimit_fsize: 20000"
+        );
+        assert_eq!(
+            render_nsjail_rlimit_fsize(Some("unlimited"), 1000),
+            "rlimit_fsize_type: INF"
+        );
+        assert_eq!(
+            render_nsjail_rlimit_fsize(Some("abc"), 1000),
+            "rlimit_fsize: 1000"
+        );
     }
 }
 
@@ -1517,6 +2109,10 @@ async fn hash_args(
     #[allow(unused)] ignore_s3_path: bool,
 ) {
     if let Some(Json(hm)) = v {
+        // Resolving an AWS OIDC storage mints a token for the job, so each storage is
+        // resolved once however many arguments point into it.
+        #[cfg(feature = "parquet")]
+        let mut storages: HashMap<Option<String>, Option<ObjectStoreResource>> = HashMap::new();
         for k in hm.keys().sorted() {
             hasher.update(k.as_bytes());
             let arg_value = hm.get(k).unwrap();
@@ -1524,18 +2120,21 @@ async fn hash_args(
             #[cfg(feature = "parquet")]
             let etag = match serde_json::from_str::<S3Object>(arg_value.get()).ok() {
                 Some(s3_object) => {
-                    let s3_resource = get_workspace_s3_resource_path(
-                        db,
-                        client,
-                        workspace_id,
-                        s3_object.storage.as_ref(),
-                        job_id,
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                    match s3_resource {
-                        Some(s3_resource) => get_etag_or_empty(&s3_resource, s3_object).await,
+                    if !storages.contains_key(&s3_object.storage) {
+                        let s3_resource = get_workspace_s3_resource_path(
+                            db,
+                            client,
+                            workspace_id,
+                            s3_object.storage.as_ref(),
+                            job_id,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                        storages.insert(s3_object.storage.clone(), s3_resource);
+                    }
+                    match storages.get(&s3_object.storage).and_then(Option::as_ref) {
+                        Some(s3_resource) => get_etag_or_empty(s3_resource, s3_object).await,
                         None => None,
                     }
                 }
@@ -1559,7 +2158,7 @@ pub async fn cached_result_path(
     client: &AuthedClient,
     job: &MiniPulledJob,
     raw_data: Option<&RawData>,
-) -> String {
+) -> windmill_common::error::Result<String> {
     let mut hasher = sha2::Sha256::new();
     hasher.update(&[job.kind as u8]);
     if let Some(ScriptHash(hash)) = job.runnable_id {
@@ -1574,6 +2173,36 @@ pub async fn cached_result_path(
             _ => {}
         }
     }
+    // A workflow-as-code task child runs its parent's code with the parent's
+    // arguments; the step it executes is what tells its result from the parent's
+    // and from its siblings'.
+    if let Some(step_key) = wac_executing_key(db, job).await? {
+        hasher.update(b"wac_step:");
+        hasher.update(step_key.as_bytes());
+    }
+    // What a run returns depends on whose roles its data table connections hold, its own
+    // identity's or its viewer's, and `WM_END_USER_EMAIL` names the viewer: a result cached for
+    // one of either, or in one of the two modes, is never served to another. The arguments follow
+    // undelimited, so every field here is fixed-width or length-prefixed and always present: an
+    // optional marker would read the same as an argument whose name starts with it.
+    hasher.update(b"permissioned_as:");
+    hasher.update((job.permissioned_as.len() as u64).to_le_bytes());
+    hasher.update(job.permissioned_as.as_bytes());
+    // Read from `job_perms`: a flow job re-fetched between steps does not carry them.
+    let perms: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT end_user_email, viewer_data_access FROM job_perms
+         WHERE job_id = $1 AND workspace_id = $2",
+    )
+    .bind(job.id)
+    .bind(&job.workspace_id)
+    .fetch_optional(db)
+    .await?;
+    let (end_user, as_viewer) = perms.unwrap_or_default();
+    hasher.update([as_viewer as u8, end_user.is_some() as u8]);
+    if let Some(end_user) = end_user {
+        hasher.update((end_user.len() as u64).to_le_bytes());
+        hasher.update(end_user.as_bytes());
+    }
     hash_args(
         db,
         client,
@@ -1584,7 +2213,26 @@ pub async fn cached_result_path(
         job.cache_ignore_s3_path.unwrap_or(false),
     )
     .await;
-    format!("g/results/{:064x}", hasher.finalize())
+    Ok(format!("g/results/{:064x}", hasher.finalize()))
+}
+
+/// The checkpoint step key a workflow-as-code parent seeded for this child at push
+/// time; `None` for any job that is not such a child.
+async fn wac_executing_key(
+    db: &DB,
+    job: &MiniPulledJob,
+) -> windmill_common::error::Result<Option<String>> {
+    if job.parent_job.is_none() || job.flow_step_id.is_some() {
+        return Ok(None);
+    }
+    let key: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT workflow_as_code_status->'_checkpoint'->>'_executing_key' \
+         FROM v2_job_status WHERE id = $1",
+    )
+    .bind(job.id)
+    .fetch_optional(db)
+    .await?;
+    Ok(key.flatten())
 }
 
 #[cfg(feature = "parquet")]
@@ -1791,6 +2439,18 @@ pub async fn save_in_cache(
     CACHED_RESULTS.insert(cached_path, Arc::new(store_cache_resource));
 }
 
+pub(crate) fn deno_not_installed_error() -> Error {
+    Error::ExecutionErr(format!(
+        "Deno is not installed on this worker (looked for it at {}). The standard Windmill images \
+         no longer ship Deno: official support for it on those images was discontinued after Deno \
+         announced the end of development of the Deno runtime (https://deno.com/blog/cloudflare). \
+         We recommend migrating this script to Bun. To keep running Deno scripts, use the \
+         windmill-full or windmill-ee-full image on every worker that accepts the deno tag, or \
+         install Deno on them and point DENO_PATH at it.",
+        crate::DENO_PATH.as_str()
+    ))
+}
+
 fn tentatively_improve_error(err: Error, executable: &str) -> Error {
     #[cfg(unix)]
     let err_msgs = vec!["os error 2", "os error 3", "No such file or directory"];
@@ -1799,6 +2459,11 @@ fn tentatively_improve_error(err: Error, executable: &str) -> Error {
     let err_msgs = vec!["program not found", "os error 2", "os error 3"];
 
     if err_msgs.iter().any(|msg| err.to_string().contains(msg)) {
+        // An absolute DENO_PATH is checked before spawning, where a missing job dir
+        // cannot be mistaken for a missing binary.
+        if executable == crate::DENO_PATH.as_str() && !Path::new(executable).is_absolute() {
+            return deno_not_installed_error();
+        }
         return Error::internal_err(format!(
             "Executable {executable} not found on worker. PATH: {}",
             *PATH_ENV
@@ -1838,6 +2503,17 @@ pub fn extract_flow_root(runnable_path: &str) -> Option<&str> {
         .and_then(|c| c.get(1).map(|m| m.as_str()))
 }
 
+/// Dedicated runner key of a dedicated flow's `type: script` step. Its job runs at the
+/// script's own path, so it is found by the flow's dedicated tag and its step id instead, and
+/// by the version it runs: a runner never reloads, so after a redeploy it must not serve it.
+pub fn flow_script_step_runner_key(
+    flow_tag: &str,
+    step_id: &str,
+    hash: windmill_common::scripts::ScriptHash,
+) -> String {
+    format!("{flow_tag}/{step_id}@{hash}")
+}
+
 pub fn build_http_client(timeout_duration: std::time::Duration) -> error::Result<Client> {
     configure_client(
         reqwest::ClientBuilder::new()
@@ -1863,15 +2539,18 @@ pub struct StreamNotifier {
     parent_job: uuid::Uuid,
     root_job: uuid::Uuid,
     flow_step_id: Option<String>,
+    flow_scope: Option<uuid::Uuid>,
 }
 
 // Helper struct to hold parent job information
 #[derive(Debug)]
 struct JobInfo {
     flow_step_id: Option<String>,
+    flow_scope: Option<Uuid>,
     step: Option<i32>,
     len: Option<i32>,
     is_branch_one: Option<bool>,
+    is_branch: Option<bool>,
     next_parent: Option<Uuid>,
 }
 
@@ -1881,9 +2560,11 @@ async fn get_job_info(db: &DB, job_id: Uuid) -> error::Result<JobInfo> {
         JobInfo,
         r#"SELECT
             flow_step_id,
+            flow_innermost_root_job as flow_scope,
             (flow_status->'step')::integer as step,
             jsonb_array_length(flow_status->'modules') as len,
             runnable_path ~ '/branchone-\d+$' as is_branch_one,
+            runnable_path ~ '/branch(one|all)-\d+$' as is_branch,
             parent_job as next_parent
         FROM v2_job
             LEFT JOIN v2_job_status USING (id)
@@ -1931,21 +2612,20 @@ async fn check_if_last_step(
 }
 
 // Iterative implementation to avoid stack overflow from async_recursion
-// Checks if we're at last step in nested branches AND if any parent's flow_step_id matches early_return_id
+// True when the job is the early-return step, or the last step of branches to one that end in it.
+// Step ids are only unique within one flow, so an id match counts when the job's innermost root
+// is the root flow: a step of a subflow reusing the id has the subflow as its innermost root.
 async fn check_if_early_return_or_last_in_early_return_parent(
     db: &DB,
     mut next_parent: Option<Uuid>,
     mut step_id: Option<String>,
+    mut flow_scope: Option<Uuid>,
     early_return_id: &str,
     root_job: Uuid,
 ) -> error::Result<bool> {
     let mut visited = HashSet::new();
     loop {
-        if step_id.is_none() {
-            return Ok(false);
-        }
-
-        let Some(parent_job) = next_parent else {
+        let (Some(step), Some(parent_job)) = (step_id.as_deref(), next_parent) else {
             return Ok(false);
         };
 
@@ -1954,23 +2634,47 @@ async fn check_if_early_return_or_last_in_early_return_parent(
             return Ok(false);
         }
 
-        // If the parent's flow_step_id matches early_return_id, we found it!
-        if step_id.as_deref() == Some(early_return_id) && parent_job == root_job {
-            return Ok(true);
-        } else {
-            let parent_info = get_job_info(db, parent_job).await?;
-            if let Some(step) = parent_info.step {
-                let step = Step::from_i32_and_len(step, parent_info.len.unwrap_or(0) as usize);
-                // we only continue if we are at the last step and the parent is a branch one
-                if step.is_last_step() && parent_info.is_branch_one.unwrap_or(false) {
-                    next_parent = parent_info.next_parent;
-                    step_id = parent_info.flow_step_id;
-                    continue;
-                }
-            }
+        if step == early_return_id && flow_scope == Some(root_job) {
+            return only_branches_up_to_root(db, parent_job, root_job).await;
+        }
+        if parent_job == root_job {
             return Ok(false);
         }
+
+        let parent_info = get_job_info(db, parent_job).await?;
+        if let Some(parent_step) = parent_info.step {
+            let parent_step =
+                Step::from_i32_and_len(parent_step, parent_info.len.unwrap_or(0) as usize);
+            // we only continue if we are at the last step and the parent is a branch one
+            if parent_step.is_last_step() && parent_info.is_branch_one.unwrap_or(false) {
+                next_parent = parent_info.next_parent;
+                step_id = parent_info.flow_step_id;
+                flow_scope = parent_info.flow_scope;
+                continue;
+            }
+        }
+        return Ok(false);
     }
+}
+
+// A step in a loop shares the root flow's scope but runs once per iteration, so no single run
+// holds the flow's early-return result: every container between it and the root must be a branch.
+async fn only_branches_up_to_root(db: &DB, mut job: Uuid, root_job: Uuid) -> error::Result<bool> {
+    let mut visited = HashSet::new();
+    while job != root_job {
+        if !visited.insert(job) {
+            return Ok(false);
+        }
+        let info = get_job_info(db, job).await?;
+        if !info.is_branch.unwrap_or(false) {
+            return Ok(false);
+        }
+        let Some(parent) = info.next_parent else {
+            return Ok(false);
+        };
+        job = parent;
+    }
+    Ok(true)
 }
 
 impl StreamNotifier {
@@ -1984,6 +2688,7 @@ impl StreamNotifier {
                     job_id: job.id,
                     root_job,
                     flow_step_id: job.flow_step_id.clone(),
+                    flow_scope: job.flow_innermost_root_job,
                 }),
                 Connection::Http(_) => {
                     tracing::warn!(
@@ -2003,6 +2708,7 @@ impl StreamNotifier {
         job_id: Uuid,
         root_job: Uuid,
         flow_step_id: Option<String>,
+        flow_scope: Option<Uuid>,
     ) -> Result<(), Error> {
         // Check if early_return is set at the flow level
         let early_return_node_id = sqlx::query_scalar!(
@@ -2018,26 +2724,33 @@ impl StreamNotifier {
         .await?
         .flatten();
 
-        let should_set_stream_job = if let Some(ref early_return_id) = early_return_node_id {
+        let is_early_return = if let Some(ref early_return_id) = early_return_node_id {
             check_if_early_return_or_last_in_early_return_parent(
                 &db,
                 Some(parent_job),
                 flow_step_id,
+                flow_scope,
                 early_return_id,
                 root_job,
             )
             .await?
         } else {
-            check_if_last_step(&db, Some(parent_job), root_job).await?
+            false
         };
 
-        if should_set_stream_job {
+        // An early-return step inside a branch that is not taken never runs, so the flow's last
+        // step streams in its place. One that did run has a leaf job on the root, streamed or not,
+        // and the last step must not take the stream from it.
+        let unless_ran = early_return_node_id.filter(|_| !is_early_return);
+
+        if is_early_return || check_if_last_step(&db, Some(parent_job), root_job).await? {
             sqlx::query!(r#"
                     UPDATE v2_job_status
                     SET flow_status = jsonb_set(flow_status, array['stream_job'], to_jsonb($1::UUID::TEXT))
-                    WHERE id = $2"#,
+                    WHERE id = $2 AND NOT COALESCE(flow_leaf_jobs ? $3, false)"#,
                     job_id,
-                    root_job
+                    root_job,
+                    unless_ran
                 )
                 .execute(&db)
                 .await?;
@@ -2052,6 +2765,7 @@ impl StreamNotifier {
         let job_id = self.job_id;
         let root_job = self.root_job;
         let flow_step_id = self.flow_step_id.clone();
+        let flow_scope = self.flow_scope;
         tokio::spawn(async move {
             if let Err(err) = Self::update_flow_status_with_stream_job_inner(
                 db,
@@ -2059,6 +2773,7 @@ impl StreamNotifier {
                 job_id,
                 root_job,
                 flow_step_id,
+                flow_scope,
             )
             .await
             {
@@ -2237,6 +2952,31 @@ mod tests {
     use serde_json::json;
     use windmill_common::client::AuthedClient;
 
+    #[test]
+    fn dedicated_worker_counts_overlapping_jobs_once() {
+        let step = std::time::Duration::from_millis(50);
+        let state = Arc::new(DedicatedWorkerState::default());
+        let handed_over = uuid::Uuid::new_v4();
+        state.hand_over(handed_over);
+        let started = Instant::now();
+        let dedicated = state.start_busy(Some(state.received(handed_over)));
+        std::thread::sleep(step);
+        let inline = state.start_busy(None);
+        std::thread::sleep(step);
+        drop(dedicated);
+        assert!(state.in_flight().is_empty());
+        std::thread::sleep(step);
+        drop(inline);
+        let busy_for = started.elapsed().as_secs_f32();
+        let busy = state.busy_secs();
+        assert!(
+            (busy - busy_for).abs() < 0.01,
+            "busy {busy}s over {busy_for}s"
+        );
+        std::thread::sleep(step);
+        assert_eq!(state.busy_secs(), busy);
+    }
+
     fn test_client() -> AuthedClient {
         AuthedClient::new(
             "http://localhost:0".to_string(),
@@ -2282,8 +3022,80 @@ mod tests {
             trigger_kind: None,
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
+            viewer_data_access: None,
             runnable_settings_handle: None,
+            job_token_scopes: None,
+            mcp_client: None,
         }
+    }
+
+    // A cache hit returns before the job runs, so the key is all that keeps a result computed
+    // for one identity or viewer (whose data table roles it read with, `WM_END_USER_EMAIL`)
+    // from another.
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_cached_result_is_keyed_by_the_identity_and_the_recorded_viewer(pool: sqlx::PgPool) {
+        let client = test_client();
+
+        // The last two differ only in where the viewer's address ends and the first argument
+        // name starts.
+        let mut paths = vec![];
+        for (owner, viewer, as_viewer, arg) in [
+            ("u/publisher", Some("a@windmill.dev"), false, "mode"),
+            ("u/publisher", Some("a@windmill.dev"), false, "mode"),
+            ("u/publisher", Some("b@windmill.dev"), false, "mode"),
+            ("u/publisher", None, false, "mode"),
+            ("u/publisher", Some("a@windmill.co"), false, "mode"),
+            ("u/publisher", Some("a@windmill.com"), false, "ode"),
+            ("u/other", None, false, "mode"),
+            ("u/publisher", Some("a@windmill.dev"), true, "mode"),
+            ("u/publisher", None, false, "viewer_data_access;mode"),
+            ("u/publisher", None, true, "mode"),
+        ] {
+            let args = HashMap::from([(arg.to_string(), to_raw_value(&"all"))]);
+            let job = MiniPulledJob {
+                id: uuid::Uuid::new_v4(),
+                args: Some(sqlx::types::Json(args)),
+                permissioned_as: owner.to_string(),
+                ..test_job()
+            };
+            sqlx::query(
+                "INSERT INTO job_perms (job_id, email, username, is_admin, is_operator,
+                     workspace_id, groups, folders, end_user_email, viewer_data_access)
+                 VALUES ($1, 'publisher@windmill.dev', 'publisher', false, false, 'test', '{}',
+                     '{}', $2, $3)",
+            )
+            .bind(job.id)
+            .bind(viewer)
+            .bind(as_viewer)
+            .execute(&pool)
+            .await
+            .unwrap();
+            paths.push(
+                cached_result_path(&pool, &client, &job, None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            paths[0], paths[1],
+            "one viewer shares their own cached result"
+        );
+        assert_ne!(paths[0], paths[2], "two viewers share a cached result");
+        assert_ne!(paths[0], paths[3]);
+        assert_ne!(paths[2], paths[3]);
+        assert_ne!(
+            paths[4], paths[5],
+            "an address runs into the argument names"
+        );
+        assert_ne!(paths[3], paths[6], "two owners share a cached result");
+        assert_ne!(
+            paths[0], paths[7],
+            "a result read with the app's roles is served once the runnable connects as its viewer"
+        );
+        assert_ne!(
+            paths[8], paths[9],
+            "an argument name reads as the mode of another run"
+        );
     }
 
     #[tokio::test]
@@ -2353,6 +3165,108 @@ mod tests {
         let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_transform_keeps_token_reference_literal() {
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or("postgres://postgres:changeme@localhost:5432/windmill".to_string());
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        let conn = Connection::Sql(pool);
+        let client = test_client();
+        let job = test_job();
+
+        let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
+        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
+    }
+
+    // A profile that loses `{ENVARS}` silently drops the script's env, since a
+    // `replace` on a missing token does nothing. It must also precede every fixed
+    // `envar:`, which overrides it the way it overrode the launcher's env.
+    #[test]
+    fn script_profiles_take_envars_before_their_fixed_ones() {
+        for (name, profile) in [
+            ("go", include_str!("../nsjail/run.go.config.proto")),
+            ("rust", include_str!("../nsjail/run.rust.config.proto")),
+            ("bun", include_str!("../nsjail/run.bun.config.proto")),
+            ("nu", include_str!("../nsjail/run.nu.config.proto")),
+            ("php", include_str!("../nsjail/run.php.config.proto")),
+            ("csharp", include_str!("../nsjail/run.csharp.config.proto")),
+            ("java", include_str!("../nsjail/run.java.config.proto")),
+            ("ruby", include_str!("../nsjail/run.ruby.config.proto")),
+            ("r", include_str!("../nsjail/run.r.config.proto")),
+            ("bash", include_str!("../nsjail/run.bash.config.proto")),
+            ("python", include_str!("../nsjail/run.python3.config.proto")),
+            (
+                "powershell",
+                include_str!("../nsjail/run.powershell.config.proto"),
+            ),
+            (
+                "ansible",
+                include_str!("../nsjail/run.ansible.config.proto"),
+            ),
+            (
+                "gem install",
+                include_str!("../nsjail/download.ruby.config.proto"),
+            ),
+        ] {
+            // Line by line: a Windows checkout gives the profiles CRLF endings.
+            let lines = profile.lines().collect::<Vec<_>>();
+            let at = lines
+                .iter()
+                .position(|l| *l == "{ENVARS}")
+                .unwrap_or_else(|| panic!("{name}: no {{ENVARS}}"));
+            assert!(
+                !lines[..at].iter().any(|l| l.starts_with("envar:")),
+                "{name}: a fixed envar precedes {{ENVARS}}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_envars_reach_the_jail_not_the_launcher() {
+        let envs = HashMap::from([
+            ("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string()),
+            ("WM_TOKEN".to_string(), "forged".to_string()),
+            ("PATH".to_string(), "/custom/bin".to_string()),
+        ]);
+        let mut launcher = Command::new("nsjail");
+        launcher
+            .env_clear()
+            .env("PATH", "/usr/bin")
+            .env("WM_TOKEN", "real");
+
+        let out = script_envars(&envs, &launcher, &["PATH"]);
+        let mut lines = out.lines().collect::<Vec<_>>();
+        lines.sort();
+        // A launcher key keeps the launcher's value unless the executor lets the
+        // script override it.
+        assert_eq!(
+            lines,
+            vec![
+                "envar: \"LD_PRELOAD=/tmp/evil.so\"",
+                "envar: \"PATH=/custom/bin\"",
+            ]
+        );
+        assert!(launcher
+            .as_std()
+            .get_envs()
+            .all(|(k, _)| k != std::ffi::OsStr::new("LD_PRELOAD")));
+
+        let hostile = HashMap::from([(
+            "X".to_string(),
+            "v\"\nclone_newuser: false {JOB_DIR}".to_string(),
+        )]);
+        let line = script_envars(&hostile, &launcher, &[]);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(
+            !line.contains('{') && !line.contains("\nclone_newuser"),
+            "{line}"
+        );
     }
 }
 

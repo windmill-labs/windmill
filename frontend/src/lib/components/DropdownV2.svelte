@@ -13,7 +13,7 @@
 	import DropdownV2Inner from './DropdownV2Inner.svelte'
 	import { pointerDownOutside } from '$lib/utils'
 	import { createDropdownMenu, melt, createSync } from '@melt-ui/svelte'
-	import { overlayPortalTarget } from '$lib/components/common/overlayHost.svelte'
+	import { overlayPortalTarget, overlayShown } from '$lib/components/common/overlayHost.svelte'
 	import type { MenubarMenuElements } from '@melt-ui/svelte'
 	import ResolveOpen from '$lib/components/common/menu/ResolveOpen.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
@@ -46,6 +46,10 @@
 		size?: ButtonType.UnifiedSize
 		btnText?: string
 		buttonReplacement?: import('svelte').Snippet
+		/** The trigger's accessible name and tooltip, for a `buttonReplacement` without text
+		 * that names it. The replacement renders inside the trigger button, so it must not be a
+		 * button itself. */
+		triggerLabel?: string
 		// In customMenu mode the snippet receives the melt-ui `item` action store
 		// (so consumers can wrap rows in <MenuItem> for arrow-key navigation + aria)
 		// and `builders` (so they can compose melt submenus, e.g. via DropdownSubmenuItem).
@@ -81,6 +85,7 @@
 		btnText = '',
 		btnId = undefined,
 		buttonReplacement,
+		triggerLabel = undefined,
 		menu,
 		maxHeight = undefined
 	}: Props = $props()
@@ -89,6 +94,7 @@
 
 	// Overlays belong to the enclosing pane when there is one — see overlayHost.
 	const hostPortal = overlayPortalTarget('body')
+	const shown = overlayShown()
 
 	const {
 		elements: { menu: menuEl, item, trigger },
@@ -99,7 +105,10 @@
 	} = createDropdownMenu({
 		portal: untrack(() => hostPortal()),
 		positioning: {
-			placement: untrack(() => placement)
+			placement: untrack(() => placement),
+			// Caps the menu at the room the viewport has left, so a list taller than that scrolls
+			// instead of flipping past the screen edge. A custom menu sizes itself.
+			fitViewport: untrack(() => !customMenu)
 		},
 		closeOnItemClick: untrack(() => closeOnItemClick),
 		loop: true,
@@ -132,19 +141,22 @@
 		})
 	})
 
-	export function close() {
+	export function close(afterClose?: () => void) {
 		open = false
+		if (afterClose) setTimeout(afterClose, 10)
 	}
 
-	async function computeItems(): Promise<Item[]> {
-		if (typeof items === 'function') {
-			const result = await items()
-			return Array.isArray(result) ? result.filter((item) => !item.hide) : []
-		} else {
-			return items.filter((item) => !item.hide)
-		}
+	function visible(result: Item[] | undefined): Item[] {
+		return Array.isArray(result) ? result.filter((item) => !item.hide) : []
+	}
+	function computeItems(): Item[] | Promise<Item[]> {
+		const result = typeof items === 'function' ? items() : items
+		return result instanceof Promise ? result.then(visible) : visible(result)
 	}
 	async function getMenuElements(): Promise<HTMLElement[]> {
+		// Runs on every pointerdown anywhere, for every mounted dropdown. Skip the
+		// whole-document query when the outside handler below cannot act anyway.
+		if (!usePointerDownOutside || !open) return []
 		return Array.from(document.querySelectorAll('[data-menu]')) as HTMLElement[]
 	}
 </script>
@@ -174,6 +186,8 @@
 		}
 	}}
 	id={btnId}
+	aria-label={triggerLabel}
+	title={triggerLabel}
 	data-menu
 >
 	{#if buttonReplacement}
@@ -192,21 +206,21 @@
 	{/if}
 </button>
 
-{#if open && !hidePopup}
+{#if open && !hidePopup && shown()}
 	<div
 		use:melt={$menuEl}
 		data-menu
-		class="z-[6000] transition-all duration-100"
+		class="z-[6000] transition-all duration-100 flex flex-col outline-none"
 		transition:placementFly={{ duration: enableFlyTransition ? 100 : 0, placement }}
 	>
 		{#if customMenu}
 			{@render menu?.({ item, close, builders })}
 		{:else}
 			<div
-				class="bg-surface-tertiary dark:border w-56 origin-top-right rounded-lg shadow-lg focus:outline-none overflow-y-auto py-1"
-				style={`${customWidth ? `width: ${customWidth}px;` : ''} max-height: ${maxHeight || '50vh'};`}
+				class="bg-surface-tertiary dark:border w-56 min-h-0 origin-top-right rounded-lg shadow-lg focus:outline-none overflow-y-auto py-1"
+				style={`${customWidth ? `width: ${customWidth}px;` : ''} max-height: ${maxHeight || '80vh'};`}
 			>
-				<DropdownV2Inner {aiId} items={computeItems} meltItem={item} {builders} />
+				<DropdownV2Inner {aiId} items={computeItems} meltItem={item} {builders} {close} />
 			</div>
 		{/if}
 	</div>

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, tick } from 'svelte'
+	import { getContext, tick, untrack } from 'svelte'
 	import FlowCard from '../common/FlowCard.svelte'
 	import type { FlowEditorContext } from '../types'
 	import Toggle from '$lib/components/Toggle.svelte'
@@ -10,14 +10,16 @@
 	import { getStepPropPicker } from '../previousResults'
 
 	import { Play } from 'lucide-svelte'
-	import type { FlowModule, ForloopFlow, Job } from '$lib/gen'
+	import type { FlowModule, ForloopFlow, InputTransform, Job } from '$lib/gen'
 	import FlowLoopIterationPreview from '$lib/components/FlowLoopIterationPreview.svelte'
 	import IteratorGen from '$lib/components/copilot/IteratorGen.svelte'
 	import FlowRunSettings from './FlowRunSettings.svelte'
 	import StepSettingsBadges from './StepSettingsBadges.svelte'
 	import FlowModuleEarlyStop from './FlowModuleEarlyStop.svelte'
+	import { logIterationLabel } from '../iterationLabelTelemetry'
 
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
+	import FailureThresholdSetting from './FailureThresholdSetting.svelte'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
 	import type { PropPickerContext } from '$lib/components/prop_picker'
 	import { useUiIntent } from '$lib/components/copilot/chat/flow/useUiIntent'
@@ -45,6 +47,7 @@
 
 	let editor: SimpleEditor | undefined = $state(undefined)
 	let parallelismEditor: SimpleEditor | undefined = $state(undefined)
+	let iterationLabelEditor: SimpleEditor | undefined = $state(undefined)
 	let runSettings: FlowRunSettings | undefined = $state(undefined)
 
 	let parallelismSchema = $state(emptySchema())
@@ -59,6 +62,40 @@
 		type: 'array'
 	}
 	iteratorSchema.required = ['iterator']
+
+	let iterationLabelSchema = $state(emptySchema())
+	iterationLabelSchema.properties['iteration_label'] = {
+		type: 'string'
+	}
+
+	// The form edits its `arg` in place, so an unset label is backed by this object and moved
+	// onto the step once it holds an expression; an emptied label is removed from the step
+	// rather than stored as an empty expression.
+	let iterationLabelPlaceholder: InputTransform = $state({ type: 'javascript', expr: '' })
+	let showIterationLabel = $state(
+		mod.value.type === 'forloopflow' && mod.value.iteration_label != undefined
+	)
+	$effect(() => {
+		if (mod.value.type !== 'forloopflow') return
+		const label = mod.value.iteration_label
+		if (label == undefined) {
+			// The editor outlives the toggle by its exit transition and writes into the placeholder.
+			if (!showIterationLabel) return
+			const expr =
+				iterationLabelPlaceholder.type === 'javascript' ? iterationLabelPlaceholder.expr : ''
+			if (!emptyString(expr)) {
+				untrack(() => {
+					;(mod.value as ForloopFlow).iteration_label = { type: 'javascript', expr }
+					iterationLabelPlaceholder = { type: 'javascript', expr: '' }
+					logIterationLabel('set')
+				})
+			}
+		} else if (label.type === 'javascript' && emptyString(label.expr)) {
+			untrack(() => {
+				;(mod.value as ForloopFlow).iteration_label = undefined
+			})
+		}
+	})
 
 	if (mod.value.type === 'forloopflow') {
 		const forloopValue = mod.value as ForloopFlow
@@ -140,6 +177,10 @@
 	const ITERATOR_MISSING = 'An iterator expression is required for the loop to run.'
 	const ITERATOR_TOOLTIP =
 		'The JavaScript expression that will be evaluated to get the list of items to iterate over. Example: ["banana", "apple", flow_input.my_fruit].'
+	const ITERATION_LABEL_TOOLTIP =
+		'Evaluated for each iteration to name it in the run viewer and the iteration picker, e.g. flow_input.iter.value.name. A failing expression only leaves the iteration unnamed.'
+	const FAILURE_THRESHOLD_TOOLTIP =
+		'Fail the loop, and the flow with it, once this many iterations have failed. A number, or an expression evaluated when the loop starts, e.g. Math.ceil(flow_input.targets.length * 0.1). A parallel loop cancels the iterations not started yet, including those held back by the concurrency limit, and lets the running ones finish: limit concurrent iterations to bound how many are running at that point.'
 	const DEFAULT_PARALLELISM = 4
 	const PARALLELISM_LABEL = 'Limit concurrent iterations'
 	const SQUASH_PARALLEL_CONFLICT =
@@ -150,6 +191,17 @@
 	const parallelismCapped = $derived(
 		mod.value.type === 'forloopflow' && mod.value.parallelism != undefined
 	)
+	// Changes only when the cap appears (toggle, undo, AI edit): the form seeds its
+	// static/expression mode once, so a new value needs a fresh form. Removing the cap must not
+	// remount it, or the old form slides its input out next to the new collapsed one and the
+	// header shows twice.
+	let capAppearances = 0
+	let wasCapped = false
+	const parallelismFormKey = $derived.by(() => {
+		if (parallelismCapped && !wasCapped) capAppearances++
+		wasCapped = parallelismCapped
+		return capAppearances
+	})
 </script>
 
 {#snippet parallelismToggle()}
@@ -272,17 +324,33 @@
 						</PropPickerWrapper>
 					</section>
 					<section class="flex flex-col gap-6">
-						<Toggle
-							size="xs"
-							textClass="text-xs font-normal text-primary"
-							bind:checked={mod.value.skip_failures}
-							options={{
-								right: 'Skip failures',
-								rightTooltip:
-									'If disabled, the flow will fail as soon as one of the iteration fail. Otherwise, the error will be collected as the result of the iteration. Regardless of this setting, if a flow level error handler is defined, it will process the error. (Workspace error handlers will NOT be used to process errors if enabled.)',
-								rightDocumentationLink: 'https://www.windmill.dev/docs/flows/flow_loops'
-							}}
-						/>
+						<div class="flex flex-col gap-2">
+							<Toggle
+								size="xs"
+								textClass="text-xs font-normal text-primary"
+								bind:checked={mod.value.skip_failures}
+								on:change={({ detail }) => {
+									if (!detail) (mod.value as ForloopFlow).failure_threshold = undefined
+								}}
+								options={{
+									right: 'Skip failures',
+									rightTooltip:
+										'If disabled, the flow will fail as soon as one of the iteration fail. Otherwise, the error will be collected as the result of the iteration. Regardless of this setting, if a flow level error handler is defined, it will process the error. (Workspace error handlers will NOT be used to process errors if enabled.)',
+									rightDocumentationLink: 'https://www.windmill.dev/docs/flows/flow_loops'
+								}}
+							/>
+							{#if mod.value.skip_failures}
+								<div class="pl-9" transition:slideDynamic>
+									<FailureThresholdSetting
+										bind:mod
+										{parentModule}
+										{previousModule}
+										tooltip={FAILURE_THRESHOLD_TOOLTIP}
+										documentationLink="https://www.windmill.dev/docs/flows/flow_loops"
+									/>
+								</div>
+							{/if}
+						</div>
 						<Toggle
 							size="xs"
 							textClass="text-xs font-normal text-primary"
@@ -295,7 +363,7 @@
 								title: mod.value.parallel ? SQUASH_PARALLEL_CONFLICT : undefined,
 								right: 'Squash',
 								rightTooltip:
-									'Squashing a for loop runs all iterations on the same worker, using a single runner per step for the entire loop. This eliminates cold starts between iterations for supported languages (Bun, Deno, and Python).',
+									'Squashing a for loop runs all iterations on the same worker, using a single runner per step for the entire loop. This eliminates cold starts between iterations for supported languages (Bun, Deno, and Python). It is ignored on workers that run jobs in nsjail, and when the flow, the loop or one of its steps restricts its job token: each iteration then runs as a regular job.',
 								rightDocumentationLink: 'https://www.windmill.dev/docs/flows/flow_loops'
 							}}
 						/>
@@ -331,9 +399,7 @@
 											parallelismEditor?.focus()
 										}}
 									>
-										<!-- Keyed on the toggle: the form seeds its static/expression mode once, so re-enabling
-										     the cap would hand a fresh static value to a form still in expression mode. -->
-										{#key parallelismCapped}
+										{#key parallelismFormKey}
 											<InputTransformForm
 												bind:arg={
 													() => (mod.value as ForloopFlow).parallelism,
@@ -351,6 +417,56 @@
 												bind:editor={parallelismEditor}
 											/>
 										{/key}
+									</PropPickerWrapper>
+								</div>
+							{/if}
+						</div>
+
+						<div class="flex flex-col gap-2">
+							<Toggle
+								size="xs"
+								textClass="text-xs font-normal text-primary"
+								bind:checked={showIterationLabel}
+								on:change={({ detail }) => {
+									if (detail) {
+										iterationLabelPlaceholder = { type: 'javascript', expr: '' }
+									} else {
+										;(mod.value as ForloopFlow).iteration_label = undefined
+									}
+								}}
+								options={{
+									right: 'Custom iteration labels',
+									rightTooltip: ITERATION_LABEL_TOOLTIP
+								}}
+							/>
+							{#if showIterationLabel}
+								<div class="pl-9" transition:slideDynamic>
+									<PropPickerWrapper
+										sidePane
+										flow_input={stepPropPicker.pickableProperties.flow_input}
+										notSelectable
+										pickableProperties={stepPropPicker.pickableProperties}
+										on:select={({ detail }) => {
+											iterationLabelEditor?.insertAtCursor(detail)
+											iterationLabelEditor?.focus()
+										}}
+									>
+										<InputTransformForm
+											bind:arg={
+												() => (mod.value as ForloopFlow).iteration_label ?? iterationLabelPlaceholder,
+												(v) => {
+													;(mod.value as ForloopFlow).iteration_label = v
+												}
+											}
+											argName="iteration_label"
+											label="Label expression"
+											schema={iterationLabelSchema}
+											noDynamicToggle
+											extraLib={stepPropPicker.extraLib}
+											pickableProperties={stepPropPicker.pickableProperties}
+											previousModuleId={previousModule?.id}
+											bind:editor={iterationLabelEditor}
+										/>
 									</PropPickerWrapper>
 								</div>
 							{/if}

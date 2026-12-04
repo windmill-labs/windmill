@@ -78,8 +78,6 @@ pub async fn resolve_folder_default_on_behalf_of(
     else {
         return Ok(None);
     };
-    // Uncached: this pair is written straight onto the runnable, where a stale address would
-    // contradict the principal it is stored beside.
     let email =
         crate::users::get_email_from_permissioned_as_uncached(&permissioned_as, w_id, db).await?;
     Ok(Some((email, permissioned_as)))
@@ -107,15 +105,7 @@ async fn ensure_permissioned_as_exists(
             )));
         }
     } else if let Some(group) = rule.permissioned_as.strip_prefix("g/") {
-        let exists = sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND name = $2)",
-            w_id,
-            group
-        )
-        .fetch_one(db)
-        .await?
-        .unwrap_or(false);
-        if !exists {
+        if !crate::users::group_exists(w_id, group, db).await? {
             return Err(Error::BadRequest(format!(
                 "Folder '{folder_name}' default_permissioned_as rule '{}' resolves to group '{}' which does not exist in this workspace. Fix the folder rule and try again.",
                 rule.path_glob, rule.permissioned_as

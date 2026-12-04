@@ -4,8 +4,11 @@
 	import { setContext, untrack } from 'svelte'
 	import type { DurationStatus, FlowStatusViewerContext, GraphModuleState } from './graph'
 	import { isOwner as loadIsOwner, type StateStore } from '$lib/utils'
-	import { userStore, workspaceStore } from '$lib/stores'
+	import { userStore } from '$lib/stores'
 	import type { CompletedJob, FlowModule, FlowNote, FlowValue, Job } from '$lib/gen'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		jobId: string
@@ -41,6 +44,14 @@
 		showLogsWithResult?: boolean
 		notes?: FlowNote[]
 		groups?: FlowValue['groups']
+		/** Size the graph and its details panel to the parent's height instead of their fixed
+		 * 1200px. The parent must be a flex column with a definite height. */
+		fillHeight?: boolean
+		/** Drop the Graph / Logs / Details / Assets strip, leaving only the graph. */
+		hideRunTabs?: boolean
+		/** Let the details panel be closed, leaving the graph the full width until a step is
+		 * selected again. */
+		closableDetails?: boolean
 	}
 
 	let {
@@ -78,18 +89,19 @@
 		onDone,
 		showLogsWithResult = false,
 		notes: notesProp = undefined,
-		groups: groupsProp = undefined
+		groups: groupsProp = undefined,
+		fillHeight = false,
+		hideRunTabs = false,
+		closableDetails = false
 	}: Props = $props()
 
 	let lastJobId: string = untrack(() => jobId)
 
-	let retryStatus = $state({ val: {} })
 	let globalRefreshes: Record<string, ((clear, root) => Promise<void>)[]> = $state({})
 
 	setContext<FlowStatusViewerContext>('FlowStatusViewer', {
 		flowState,
 		suspendStatus,
-		retryStatus,
 		hideDownloadInGraph: untrack(() => hideDownloadInGraph),
 		hideNodeDefinition: untrack(() => hideNodeDefinition),
 		hideTimeline: untrack(() => hideTimeline),
@@ -98,14 +110,13 @@
 	})
 
 	function loadOwner(path: string) {
-		isOwner = loadIsOwner(path, $userStore!, workspaceId ?? $workspaceStore!)
+		isOwner = loadIsOwner(path, $userStore!, workspaceId ?? $operatingWorkspace!)
 	}
 
 	async function updateJobId() {
 		if (jobId !== lastJobId) {
 			console.log('updateJobId 3', jobId)
 			lastJobId = jobId
-			retryStatus.val = {}
 			suspendStatus.val = {}
 			globalRefreshes = {}
 			for (let key in localModuleStates) delete flowState[key]
@@ -138,10 +149,17 @@
 
 	let storedToolCallJobs: Record<string, Job> = $state({})
 	let toolCallIndicesToLoad: string[] = $state([])
+
+	let inner: FlowStatusViewerInner | undefined = $state(undefined)
+	/** Selects a step in the graph, as a click on its node does. */
+	export function selectStep(id: string) {
+		inner?.selectStep(id)
+	}
 </script>
 
 {#key jobId}
 	<FlowStatusViewerInner
+		bind:this={inner}
 		onJobsLoaded={({ job, force }) => {
 			if (job.script_path != lastScriptPath && job.script_path) {
 				lastScriptPath = job.script_path
@@ -198,5 +216,8 @@
 		{hideFlowResult}
 		notes={notesProp}
 		groups={groupsProp}
+		{fillHeight}
+		{hideRunTabs}
+		{closableDetails}
 	/>
 {/key}

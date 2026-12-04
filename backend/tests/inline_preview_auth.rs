@@ -18,7 +18,7 @@
 //!
 //! This test pins down:
 //!   - an Operator's own token is rejected by the operator guard (the core fix;
-//!     pre-fix this reached the inline executor instead of returning 401),
+//!     pre-fix this reached the inline executor instead of returning 403),
 //!   - a regular non-operator passes the guard (the fix must not over-block the
 //!     legitimate inline preview flow): in the test harness the worker inline
 //!     utils are not registered, so a caller past the guard gets the distinct
@@ -77,6 +77,8 @@ async fn operator_job_token(job_id: uuid::Uuid) -> String {
         folders: vec![],
         scopes: None,
         token_prefix: None,
+        mcp_client: None,
+        capabilities: Some(windmill_common::roles::RoleCapabilities::NONE),
     };
     create_jwt_token(
         authed,
@@ -91,7 +93,7 @@ async fn operator_job_token(job_id: uuid::Uuid) -> String {
     .expect("mint operator job token")
 }
 
-const OPERATOR_GUARD_MSG: &str = "Operators cannot run preview jobs";
+const OPERATOR_GUARD_MSG: &str = "Your role cannot run preview jobs";
 
 /// The fixture's deployed-script jobs of the operator: one running, one queued.
 const RUNNING_JOB_ID: &str = "2aa0c0de-0000-4000-8000-000000000001";
@@ -121,10 +123,10 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
 
     // 1. CORE REGRESSION: an Operator must be rejected by the operator guard.
     //    Pre-fix this fell through to the inline executor (arbitrary code
-    //    execution); post-fix it returns 401 with the operator guard message.
+    //    execution); post-fix it returns 403 with the operator guard message.
     let (status, body) = post(&url, "OPERATOR_TOKEN", &inline_preview_body()).await;
     assert_eq!(
-        status, 401,
+        status, 403,
         "Operator must be rejected from inline preview (got {status}): {body}"
     );
     assert!(
@@ -139,7 +141,7 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
     //    the operator guard did not reject it.
     let (status, body) = post(&url, "SECRET_TOKEN_2", &inline_preview_body()).await;
     assert_ne!(
-        status, 401,
+        status, 403,
         "non-operator must not be blocked by the operator guard (got {status}): {body}"
     );
     assert!(
@@ -155,7 +157,7 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
         operator_job_token(uuid::Uuid::parse_str(RUNNING_JOB_ID).unwrap()).await;
     let (status, body) = post(&url, &running_job_token, &datatable_query_body()).await;
     assert_ne!(
-        status, 401,
+        status, 403,
         "operator job token of a running job must pass the guard for a datatable query (got {status}): {body}"
     );
     assert!(
@@ -188,7 +190,7 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
     ] {
         let (status, body) = post(&url, &running_job_token, &payload).await;
         assert_eq!(
-            status, 401,
+            status, 403,
             "operator job token must be rejected for a {label} payload (got {status}): {body}"
         );
         assert!(
@@ -197,25 +199,43 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
         );
     }
 
-    // 5. An Operator's job token whose job is not running is rejected like the
-    //    operator's own token, whether the job is over (no queue row) or merely
-    //    queued: a WM_TOKEN that leaked through logs cannot be replayed once the
-    //    job is over.
-    for (label, job_id) in [
-        ("finished", uuid::Uuid::new_v4()),
-        ("queued", uuid::Uuid::parse_str(QUEUED_JOB_ID).unwrap()),
+    // 5. An Operator's job token whose job is merely queued is rejected like the
+    //    operator's own token; one whose job is over is not accepted at all.
+    let token = operator_job_token(uuid::Uuid::parse_str(QUEUED_JOB_ID).unwrap()).await;
+    let (status, body) = post(&url, &token, &datatable_query_body()).await;
+    assert_eq!(status, 403, "operator job token of a queued job: {body}");
+    assert!(body.contains(OPERATOR_GUARD_MSG), "queued job: {body}");
+    let token = operator_job_token(uuid::Uuid::new_v4()).await;
+    let (status, body) = post(&url, &token, &datatable_query_body()).await;
+    assert_eq!(status, 401, "job token of a finished job: {body}");
+
+    //    A finished step's token stays accepted while an ancestor is queued, even when the
+    //    root is over: a handler flow (queued) is a child of the job it handles (finished),
+    //    and its nested step is a child of a finished subflow.
+    let [handled, handler, subflow, step] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+    for (id, parent) in [
+        (handled, None),
+        (handler, Some(handled)),
+        (subflow, Some(handler)),
+        (step, Some(subflow)),
     ] {
-        let token = operator_job_token(job_id).await;
-        let (status, body) = post(&url, &token, &datatable_query_body()).await;
-        assert_eq!(
-            status, 401,
-            "operator job token of a {label} job must be rejected (got {status}): {body}"
-        );
-        assert!(
-            body.contains(OPERATOR_GUARD_MSG),
-            "rejection for a {label} job must be the operator guard, got: {body}"
-        );
+        sqlx::query("INSERT INTO v2_job (id, workspace_id, parent_job, flow_innermost_root_job) VALUES ($1, 'test-workspace', $2, $3)")
+            .bind(id)
+            .bind(parent)
+            .bind(parent.map(|_| handled))
+            .execute(&db)
+            .await?;
     }
+    sqlx::query("INSERT INTO v2_job_queue (id, workspace_id, scheduled_for) VALUES ($1, 'test-workspace', now())")
+        .bind(handler)
+        .execute(&db)
+        .await?;
+    let token = operator_job_token(step).await;
+    let (status, body) = post(&url, &token, &datatable_query_body()).await;
+    assert_eq!(
+        status, 403,
+        "job token of a step under a queued handler flow: {body}"
+    );
 
     // 6. The SDKs fall back to `/jobs/run/preview` when the worker has no internal
     //    server (agent workers). The same exemption applies there: the running
@@ -229,7 +249,7 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
     );
     let (status, body) = post(&fallback_url, "OPERATOR_TOKEN", &datatable_query_body()).await;
     assert_eq!(
-        status, 401,
+        status, 403,
         "Operator must be rejected from the preview fallback (got {status}): {body}"
     );
     assert!(
@@ -246,7 +266,7 @@ async fn test_inline_preview_authorization(db: Pool<Postgres>) -> anyhow::Result
         let deferred_url = format!("{fallback_url}?{deferral}");
         let (status, body) = post(&deferred_url, &running_job_token, &datatable_query_body()).await;
         assert_eq!(
-            status, 401,
+            status, 403,
             "operator job token must not schedule a deferred preview with {deferral} (got {status}): {body}"
         );
         assert!(

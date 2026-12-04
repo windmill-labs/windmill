@@ -26,13 +26,15 @@
 		Braces
 	} from 'lucide-svelte'
 	import S3FilePicker from '../S3FilePicker.svelte'
-	import { workspaceStore } from '$lib/stores'
 	import AnimatedButton from '$lib/components/common/button/AnimatedButton.svelte'
 	import Popover from '../Popover.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import ContextMenu, {
 		type ContextMenuItem
 	} from '$lib/components/common/contextmenu/ContextMenu.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		json: any
@@ -49,6 +51,10 @@
 		connecting?: boolean
 		metaData?: Snippet<[any]>
 		editKey?: Snippet<[any]>
+		/** Keep each value on its key's line and widen the tree to its widest row, scrolling
+		 * sideways. Off, a long value wraps, which narrow panels (the flow pickers) rely on to
+		 * avoid a horizontal scrollbar. */
+		wideRows?: boolean
 	}
 
 	let {
@@ -65,7 +71,8 @@
 		expandedEvenOnLevel0 = undefined,
 		connecting = false,
 		metaData,
-		editKey
+		editKey,
+		wideRows = false
 	}: Props = $props()
 
 	let jsonFiltered = $state(untrack(() => json))
@@ -279,7 +286,7 @@
 	{/if}
 
 	{#if level == 0}
-		<div class="float-right">
+		{#snippet searchControl()}
 			{#if searchOpen}
 				<div class="px-1 relative">
 					<input
@@ -315,7 +322,21 @@
 					}}
 				></Button>
 			{/if}
-		</div>
+		{/snippet}
+		{#if wideRows}
+			<!-- Sticky, so it stays at the right edge when a wide value scrolls the viewer sideways. No
+			height, so it overlays the first line rather than taking room on it, which pushed a long
+			first value onto the next line. -->
+			<div class="float-right sticky right-0 z-[1] h-0 overflow-visible">
+				<div class="bg-surface rounded-md">
+					{@render searchControl()}
+				</div>
+			</div>
+		{:else}
+			<div class="float-right">
+				{@render searchControl()}
+			</div>
+		{/if}
 	{/if}
 
 	{#if keys.length > 0}
@@ -408,16 +429,14 @@
 					<div class="flex">
 						<span class="text-primary">{closeBracket}</span>
 						{#if getTypeAsString(jsonFiltered) === 's3object'}
-							{@const s3DownloadApiPath = `/w/${$workspaceStore}/job_helpers/download_s3_file?file_key=${encodeURIComponent(jsonFiltered?.s3 ?? '')}${jsonFiltered?.storage ? `&storage=${jsonFiltered.storage}` : ''}`}
+							{@const s3DownloadApiPath = `/w/${$operatingWorkspace}/job_helpers/download_s3_file?file_key=${encodeURIComponent(jsonFiltered?.s3 ?? '')}${jsonFiltered?.storage ? `&storage=${jsonFiltered.storage}` : ''}`}
 							{@const s3DownloadName = jsonFiltered?.s3.split('/').pop() ?? 'unnamed_download.file'}
 							{#if shouldDownloadViaClient()}
 								<button
 									class="text-secondary underline font-semibold text-2xs whitespace-nowrap ml-1 w-fit"
 									onclick={() => downloadViaClient(s3DownloadApiPath, s3DownloadName)}
 								>
-									<span class="flex items-center gap-1"
-										><Download size={12} />download</span
-									>
+									<span class="flex items-center gap-1"><Download size={12} />download</span>
 								</button>
 							{:else}
 								<a
@@ -425,9 +444,7 @@
 									href={`/api${s3DownloadApiPath}`}
 									download={s3DownloadName}
 								>
-									<span class="flex items-center gap-1"
-										><Download size={12} />download</span
-									>
+									<span class="flex items-center gap-1"><Download size={12} />download</span>
 								</a>
 							{/if}
 							<button
@@ -477,7 +494,15 @@
 
 {#if level === 0}
 	<ContextMenu items={menuItems}>
-		{@render viewerContent()}
+		{#if wideRows}
+			<!-- As wide as the widest row, so a long value widens every row (and its hover) instead of
+			running past it, and the sticky search button has the full width to stay in -->
+			<div class="w-max min-w-full">
+				{@render viewerContent()}
+			</div>
+		{:else}
+			{@render viewerContent()}
+		{/if}
 	</ContextMenu>
 {:else}
 	{@render viewerContent()}

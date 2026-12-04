@@ -1,0 +1,91 @@
+//! An app its publisher left unsandboxed renders same-origin only for members of its
+//! workspace; the embed-token response tells every other viewer to isolate it.
+//!
+//! Users from the `base` fixture:
+//!   test-user   (admin, superadmin, token SECRET_TOKEN)
+//!   test-user-2 (member, token SECRET_TOKEN_2)
+
+use serde_json::json;
+use sqlx::{Pool, Postgres};
+use windmill_test_utils::*;
+
+const APP_PATH: &str = "u/test-user/unsandboxed_app";
+const OUTSIDER_SUPERADMIN_TOKEN: &str = "OUTSIDER_SUPERADMIN";
+
+async fn embed_sandbox(url: &str, token: Option<&str>) -> anyhow::Result<bool> {
+    let mut req = reqwest::Client::new().get(url);
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req.send().await?;
+    assert_eq!(resp.status(), 200, "{url}: {}", resp.text().await?);
+    let body: serde_json::Value = resp.json().await?;
+    Ok(body["sandbox"]
+        .as_bool()
+        .expect("embed-token response must say how to render"))
+}
+
+#[sqlx::test(fixtures("base"))]
+async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+
+    // A superadmin of the instance who is not a member of the app's workspace.
+    sqlx::query(
+        "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name)
+         VALUES ('outsider@windmill.dev', 'not-a-real-hash', 'password', true, true, 'Outsider')",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256($1::bytea), 'hex'), 'OUTSIDER_S', $1, 'outsider@windmill.dev', 'session', true)",
+    )
+    .bind(OUTSIDER_SUPERADMIN_TOKEN)
+    .execute(&db)
+    .await?;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{ws}/apps/create"))
+        .header("Authorization", "Bearer SECRET_TOKEN")
+        .json(&json!({
+            "path": APP_PATH,
+            "summary": "Unsandboxed app",
+            "value": {},
+            "policy": { "execution_mode": "anonymous", "triggerables": {}, "sandbox": false }
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let secret = reqwest::Client::new()
+        .get(format!("{ws}/apps/secret_of/{APP_PATH}"))
+        .header("Authorization", "Bearer SECRET_TOKEN")
+        .send()
+        .await?
+        .text()
+        .await?;
+
+    let by_secret = format!("{ws}/apps_u/embed_token/{secret}");
+    assert!(embed_sandbox(&by_secret, None).await?, "anonymous visitor");
+    assert!(
+        embed_sandbox(&by_secret, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
+        "superadmin outside the workspace"
+    );
+    assert!(
+        !embed_sandbox(&by_secret, Some("SECRET_TOKEN_2")).await?,
+        "a member keeps the publisher's choice"
+    );
+
+    let by_path = format!("{ws}/apps/embed_token/p/{APP_PATH}");
+    assert!(
+        embed_sandbox(&by_path, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
+        "superadmin outside the workspace, in-workspace viewer"
+    );
+    assert!(
+        !embed_sandbox(&by_path, Some("SECRET_TOKEN")).await?,
+        "a member keeps the publisher's choice, in-workspace viewer"
+    );
+    Ok(())
+}

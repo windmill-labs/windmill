@@ -110,6 +110,8 @@ export type LiveEditorDraft = {
 	itemKind: UserDraftItemKind
 	storagePath: string
 	effectivePath?: string
+	/** An item the user just started from a new-item builder, still on its template. */
+	isNew?: boolean
 }
 
 export type LiveEditorDraftSpec = {
@@ -117,6 +119,7 @@ export type LiveEditorDraftSpec = {
 	storagePath: string
 	effectivePath?: string
 	workspace?: string
+	isNew?: boolean
 }
 
 export type ClearLiveEditorDraftOptions = UserDraftOptions & {
@@ -338,6 +341,11 @@ export const UserDraft = {
 		return writtenCache.get(mk)?.val !== undefined
 	},
 
+	/** Whether an editor in this tab holds a live handle on this key. */
+	isLive(itemKind: UserDraftItemKind, path: string, opts?: UserDraftOptions): boolean {
+		return entries.has(mapKey(resolveWorkspace(opts), itemKind, path))
+	},
+
 	remove(itemKind: UserDraftItemKind, path: string, opts?: UserDraftOptions): void {
 		const ws = resolveWorkspace(opts)
 		const mk = mapKey(ws, itemKind, path)
@@ -478,7 +486,8 @@ export const UserDraft = {
 			workspace: ws,
 			itemKind: spec.itemKind,
 			storagePath: spec.storagePath,
-			effectivePath: spec.effectivePath || undefined
+			effectivePath: spec.effectivePath || undefined,
+			isNew: spec.isNew || undefined
 		})
 	},
 
@@ -921,13 +930,25 @@ function releaseEntry(mk: string): void {
  */
 function makeDetachedHandle<V>(defaultValue?: V): UserDraftHandle<V> {
 	let val = $state<V | undefined>(snapshotDraftValue(defaultValue))
-	return {
-		get draft(): V | undefined {
-			return val
-		},
-		set draft(value: V | undefined) {
-			val = value
-		}
+	return new Handle<V>(
+		() => val,
+		(value) => (val = value)
+	)
+}
+
+// A class instance, not an object literal: `$state` proxies plain objects, so a literal
+// stored in `useMany`'s `handles` would reach callers as a new proxy on every reconcile,
+// and the reconcile's `===` no-op check would compare a proxy with its raw handle.
+class Handle<V> implements UserDraftHandle<V> {
+	constructor(
+		private read: () => V | undefined,
+		private write: (value: V | undefined) => void
+	) {}
+	get draft(): V | undefined {
+		return this.read()
+	}
+	set draft(value: V | undefined) {
+		this.write(value)
 	}
 }
 
@@ -941,15 +962,13 @@ function makeHandle<V>(
 	// throwing — the consumer should already be torn down by then.
 	const mk = mapKey(workspace, itemKind, path)
 	const stateOf = (): DraftState<unknown> | undefined => entries.get(mk)?.state
-	return {
-		get draft(): V | undefined {
-			return stateOf()?.val as V | undefined
-		},
-		set draft(value: V | undefined) {
+	return new Handle<V>(
+		() => stateOf()?.val as V | undefined,
+		(value) => {
 			const state = stateOf()
 			if (state) state.val = value
 		}
-	}
+	)
 }
 
 /** Test-only: clear all in-memory entries. */

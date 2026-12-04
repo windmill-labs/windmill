@@ -2,22 +2,25 @@
 	import { run } from 'svelte/legacy'
 
 	import ScriptPicker from '$lib/components/ScriptPicker.svelte'
-	import { Button } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import { page } from '$app/stores'
+	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
+	import InstanceUiSync from '$lib/components/InstanceUiSync.svelte'
 	import { userStore, workspaceStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
-	import UserSettings from '$lib/components/UserSettings.svelte'
+	import TokensDrawer from '$lib/components/account/TokensDrawer.svelte'
 	import { generateRandomString } from '$lib/utils'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import WorkspaceMenu from '$lib/components/sidebar/WorkspaceMenu.svelte'
 	import { Menubar } from '$lib/components/meltComponents'
+	import { parseHttpUrl } from '$lib/logoutRedirect'
 
 	let itemPath: string | undefined = $state(undefined)
 	let itemKind: 'script' | 'flow' | 'app' = $state('script')
 	let clientName = $page.url.searchParams.get('domain') ?? undefined
-	let redirectURI = $page.url.searchParams.get('redirect_uri')
+	const redirectURL = parseHttpUrl($page.url.searchParams.get('redirect_uri'))
 
-	let userSettings: UserSettings | undefined = $state()
+	let userSettings: TokensDrawer | undefined = $state()
 	let token: string | undefined = $state(undefined)
 	let scopes: string[] = $state([])
 
@@ -26,11 +29,11 @@
 			let webhook: string
 			switch (kind) {
 				case 'script':
-					webhook = `${$page.url.origin}/api/w/${$workspaceStore}/jobs/run/p/${path}`
+					webhook = `${apiBaseUrl('webhooks')}/api/w/${$workspaceStore}/jobs/run/p/${path}`
 					redirectSuccess(webhook, token)
 					break
 				case 'flow':
-					webhook = `${$page.url.origin}/api/w/${$workspaceStore}/jobs/run/f/${path}`
+					webhook = `${apiBaseUrl('webhooks')}/api/w/${$workspaceStore}/jobs/run/f/${path}`
 					redirectSuccess(webhook, token)
 					break
 				default:
@@ -43,15 +46,17 @@
 	}
 
 	function redirectSuccess(webhook: string, token: string) {
+		if (!redirectURL) return
 		const webhook_url = new URL(webhook)
 		webhook_url.searchParams.append('token', token)
-		const url = new URL(redirectURI!)
+		const url = new URL(redirectURL)
 		url.searchParams.append('webhook_url', webhook_url.toString())
 		window.location.href = url.toString()
 	}
 
 	function redirectCancel(e: string): void {
-		const url = new URL(redirectURI!)
+		if (!redirectURL) return
+		const url = new URL(redirectURL)
 		url.searchParams.append('error', e)
 		window.location.href = url.toString()
 	}
@@ -72,10 +77,12 @@
 	})
 </script>
 
-<UserSettings
+<!-- This page skips the logged layout, which is what normally loads the API base url. -->
+<InstanceUiSync />
+<TokensDrawer
 	bind:this={userSettings}
-	on:tokenCreated={(e) => {
-		token = e.detail
+	onTokenCreated={(newToken) => {
+		token = newToken
 	}}
 	newTokenLabel={`webhook-${$userStore?.username ?? 'superadmin'}-${generateRandomString(4)}`}
 	{scopes}
@@ -88,6 +95,15 @@
 				>{`${clientName} wants to create a webhook`}</h1
 			>
 		</div>
+		{#if redirectURL}
+			<p class="text-center text-sm text-secondary">
+				The webhook URL and its token will be sent to <b>{redirectURL.host}</b>
+			</p>
+		{:else}
+			<Alert type="error" title="Invalid redirect address">
+				This link has no valid http or https redirect address, so the request cannot be completed.
+			</Alert>
+		{/if}
 		<div class="flex flex-row gap-3 items-center">
 			<div
 				class="flex items-center justify-center min-w-10 w-10 h-10 border-2 border-blue-500 text-blue-500 font-bold rounded-full"
@@ -157,12 +173,16 @@
 				</div>
 				<div class="flex flex-row gap-2 mt-10">
 					<Button
-						disabled={!itemPath || !token || token === ''}
+						disabled={!redirectURL || !itemPath || !token || token === ''}
 						btnClasses="whitespace-normal break-words flex flex-wrap"
 						on:click={() => itemPath && token && createWebhook(itemPath, itemKind, token)}
 						>Approve and share with {clientName}</Button
 					>
-					<Button color="red" on:click={() => redirectCancel('user_canceled')}>Cancel</Button>
+					<Button
+						color="red"
+						disabled={!redirectURL}
+						on:click={() => redirectCancel('user_canceled')}>Cancel</Button
+					>
 				</div>
 			</div>
 		</div>

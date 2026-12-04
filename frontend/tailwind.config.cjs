@@ -552,7 +552,8 @@ const config = {
 				'spin-counter-clockwise': 'spin-counter-clockwise 1s linear infinite',
 				'zoom-in': 'zoom-in 0.25s ease-in-out',
 				'fade-out': 'fade-out 1s ease-in-out',
-				shake: 'shake 0.2s linear both'
+				shake: 'shake 0.2s linear both',
+				'ring-fade': 'ring-fade 1.6s ease-in-out infinite'
 			},
 			keyframes: {
 				'spin-counter-clockwise': {
@@ -569,6 +570,10 @@ const config = {
 				'fade-out': {
 					'0%': { opacity: '1' },
 					'100%': { opacity: '0' }
+				},
+				'ring-fade': {
+					'0%, 100%': { opacity: '1' },
+					'50%': { opacity: '0.2' }
 				}
 			}
 		}
@@ -603,6 +608,12 @@ const config = {
 					backgroundColor: 'rgb(var(--color-surface-primary))',
 					color: 'rgb(var(--color-text-primary))',
 
+					// Sidebar rail chrome — consumed via var(--sidebar-bg-light) (see sidebarChrome.ts).
+					// The `-base` vars hold the theme's color; the accent (accentColor.ts) tints
+					// `--sidebar-bg-*` from them, which a self-reference could not do.
+					'--sidebar-bg-light-base': '#F3F3F7',
+					'--sidebar-bg-light': 'var(--sidebar-bg-light-base)',
+
 					'--vscode-editorSuggestWidget-background': '#f3f3f3',
 					'--vscode-editorHoverWidget-foreground': '#616161',
 					'--vscode-editorHoverWidget-border': '#c8c8c8',
@@ -622,7 +633,8 @@ const config = {
 						...darkColorVariables,
 
 						// Sidebar rail chrome — consumed via var(--sidebar-bg-dark) (see sidebarChrome.ts).
-						'--sidebar-bg-dark': '#1e232e',
+						'--sidebar-bg-dark-base': '#1e232e',
+						'--sidebar-bg-dark': 'var(--sidebar-bg-dark-base)',
 
 						'--vscode-editorSuggestWidget-background': '#252526',
 						'--vscode-editorHoverWidget-foreground': '#cccccc',
@@ -638,7 +650,7 @@ const config = {
 						// GitHub's canvas.inset — the authentic recessed surface, sitting below
 						// the canvas (#0d1117) like the sidebar-vs-primary relationship in the
 						// default dark theme.
-						'--sidebar-bg-dark': '#010409',
+						'--sidebar-bg-dark-base': '#010409',
 
 						// Monaco popup chrome — the &.dark defaults above are VS Code's greys;
 						// override so the widgets match the GitHub Dark palette in this variant.

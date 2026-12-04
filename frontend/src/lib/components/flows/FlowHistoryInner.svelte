@@ -5,12 +5,14 @@
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { classNames, displayDate, emptyString, sendUserToast } from '$lib/utils'
 	import { type Flow, FlowService, type FlowVersion } from '$lib/gen'
-	import { workspaceStore } from '$lib/stores'
 	import { Skeleton } from '$lib/components/common'
 	import Button from '../common/button/Button.svelte'
 	import { ArrowRight, Loader2, Pencil, X } from 'lucide-svelte'
 	import { getContext } from 'svelte'
 	import type { FlowEditorContext } from './types'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		path: string
@@ -21,7 +23,7 @@
 	let { path, allowFork = false, onHistoryRestore }: Props = $props()
 
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
-	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $workspaceStore)
+	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 
 	let loading: boolean = $state(false)
 
@@ -93,6 +95,10 @@
 	let availableVersions = $derived(
 		selectedVersionIndex !== undefined ? versions.slice(selectedVersionIndex + 1) : []
 	)
+
+	function versionMeta(version: FlowVersion): string {
+		return [version.created_by, displayDate(version.created_at)].filter(Boolean).join(' · ')
+	}
 </script>
 
 <Splitpanes class="!overflow-visible">
@@ -118,9 +124,14 @@
 									deploymentMsgUpdateMode = false
 								}}
 							>
-								<span class="text-xs truncate">
-									{#if emptyString(version.deployment_msg)}Version {version.id}{:else}{version.deployment_msg}{/if}
-								</span>
+								<div class="flex flex-col gap-0.5 truncate">
+									<span class="text-xs truncate">
+										{#if emptyString(version.deployment_msg)}Version {version.id}{:else}{version.deployment_msg}{/if}
+									</span>
+									<span class="text-2xs text-tertiary truncate" title={versionMeta(version)}>
+										{versionMeta(version)}
+									</span>
+								</div>
 							</div>
 						{/each}
 					</div>
@@ -203,11 +214,8 @@
 										<Button
 											size="sm"
 											variant="accent"
-											on:click={() =>
-												window.open(
-													`/flows/add?template_id=${selectedVersion?.id}&template=${path}`,
-													'_blank'
-												)}
+											href={`/flows/add?template_id=${selectedVersion?.id}&template=${path}&workspace=${$operatingWorkspace}`}
+											target="_blank"
 										>
 											Restore as fork
 										</Button>

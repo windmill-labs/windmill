@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { enterpriseLicense, userStore, workspaceStore } from '$lib/stores'
-	import UserSettings from '../../UserSettings.svelte'
+	import { enterpriseLicense, userStore } from '$lib/stores'
+	import TokensDrawer from '$lib/components/account/TokensDrawer.svelte'
 	import { generateRandomString } from '$lib/utils'
 	import HighlightTheme from '../../HighlightTheme.svelte'
 	import Alert from '../../common/alert/Alert.svelte'
@@ -10,8 +10,11 @@
 	import Section from '../../Section.svelte'
 	import DefaultEmailConfigSection from './DefaultEmailConfigSection.svelte'
 	import { getEmailDomain } from './utils'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
-	let userSettings: UserSettings | undefined = $state(undefined)
+	const operatingWorkspace = useOperatingWorkspace()
+
+	let userSettings: TokensDrawer | undefined = $state(undefined)
 	interface Props {
 		token: string
 		scopes?: string[]
@@ -49,13 +52,13 @@
 
 <HighlightTheme />
 
-<UserSettings
+<TokensDrawer
 	bind:this={userSettings}
-	on:tokenCreated={(e) => {
-		token = e.detail
+	onTokenCreated={(newToken) => {
+		token = newToken
 		triggerTokens?.listTokens()
 	}}
-	newTokenWorkspace={$workspaceStore}
+	newTokenWorkspace={$operatingWorkspace}
 	newTokenLabel={`email-${$userStore?.username ?? 'superadmin'}-${generateRandomString(4)}`}
 	{scopes}
 />
@@ -70,11 +73,18 @@
 		<Skeleton layout={[[18]]} />
 	{:else}
 		{#if emailDomain}
-			<DefaultEmailConfigSection {runnableVersion} {token} {path} {isFlow} {userSettings} {emailDomain} />
+			<DefaultEmailConfigSection
+				{runnableVersion}
+				{token}
+				{path}
+				{isFlow}
+				{userSettings}
+				{emailDomain}
+			/>
 		{:else}
 			<div>
 				<Alert title="Email triggers are disabled" size="xs" type="warning">
-					Ask an instance superadmin to setup the instance for email triggering (<a
+					Ask an instance superadmin to set up the instance for email triggering (<a
 						target="_blank"
 						href="https://windmill.dev/docs/advanced/email_triggers">docs</a
 					>) and to set the email domain in the instance settings.

@@ -3,19 +3,25 @@
 	import type { NativeServiceName, TriggerMode } from '$lib/gen/types.gen'
 	import type { ExtendedNativeTrigger } from './utils'
 	import { getServiceConfig } from './utils'
-	import { canWrite, sendUserToast } from '$lib/utils'
-	import { userStore, workspaceStore } from '$lib/stores'
+	import { sendUserToast } from '$lib/utils'
+	import { useEditRights, useTriggerLock } from '$lib/operatorWriteRights'
 	import TriggerModeToggle from '$lib/components/triggers/TriggerModeToggle.svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
-	import { Eye, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { Eye, List, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { MediaQuery } from 'svelte/reactivity'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
-	import { goto } from '$lib/navigation'
+	import { isNewTabClick } from '$lib/navigation'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import GoogleDriveIcon from '$lib/components/icons/GoogleDriveIcon.svelte'
 	import GoogleCalendarIcon from '$lib/components/icons/GoogleCalendarIcon.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	const triggerLock = useTriggerLock()
+	const editRights = useEditRights()
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	type TriggerW = ExtendedNativeTrigger & { marked?: any }
 
@@ -32,6 +38,13 @@
 	let { service, triggers = [], loading = false, onEdit, onRecreate, onUpdate }: Props = $props()
 
 	const serviceConfig = $derived(getServiceConfig(service))
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
+	// A native trigger's runs record its external id as their trigger. The runnable's path is
+	// what lets the runs query use an index: `trigger` has none. The cost: runs made before the
+	// trigger was pointed at its current script or flow are not listed.
+	const runsHref = (externalId: string, runnablePath: string) =>
+		`/runs?trigger_path=${encodeURIComponent(externalId)}&job_trigger_kind=${service}&path=${encodeURIComponent(runnablePath)}`
 	let deleteConfirmationOpen = $state(false)
 	let triggerToDelete = $state<ExtendedNativeTrigger | null>(null)
 	let isDeleting = $state(false)
@@ -51,7 +64,7 @@
 		const enabled = mode === 'enabled'
 		try {
 			await NativeTriggerService.setNativeTriggerEnabled({
-				workspace: $workspaceStore!,
+				workspace: $operatingWorkspace!,
 				serviceName: service,
 				externalId: trigger.external_id,
 				requestBody: { enabled }
@@ -76,7 +89,7 @@
 		isDeleting = true
 		try {
 			await NativeTriggerService.deleteNativeTrigger({
-				workspace: $workspaceStore!,
+				workspace: $operatingWorkspace!,
 				serviceName: service,
 				externalId: triggerToDelete.external_id
 			})
@@ -106,16 +119,20 @@
 			{#each triggers as trigger (trigger.external_id)}
 				{@const isFlow = trigger.is_flow}
 				{@const href = `${isFlow ? '/flows/get' : '/scripts/get'}/${trigger.script_path}`}
+				{@const canEdit = editRights.canEditItem('trigger', trigger.script_path, {})}
 				<div
 					class="hover:bg-surface-hover w-full items-center px-4 py-2 gap-4 first-of-type:!border-t-0 first-of-type:rounded-t-md last-of-type:rounded-b-md flex flex-col"
 				>
-					<div class="w-full flex gap-5 items-center">
+					<div class="w-full flex gap-3 md:gap-5 items-center">
 						<RowIcon kind={isFlow ? 'flow' : 'script'} />
 
 						<a
-							href="#{trigger.external_id}"
-							onclick={() => onEdit?.(trigger)}
-							class="min-w-0 grow hover:underline decoration-gray-400"
+							href="#{encodeURIComponent(trigger.external_id)}"
+							onclick={(e) => {
+								if (isNewTabClick(e)) return
+								onEdit?.(trigger)
+							}}
+							class="min-w-0 md:min-w-[8rem] grow hover:underline decoration-gray-400"
 						>
 							<div class="text-emphasis flex-wrap text-left text-xs font-semibold mb-1 truncate">
 								{#if trigger.marked}
@@ -156,21 +173,32 @@
 							</div>
 						</a>
 
-						<div class="flex gap-2 items-center justify-end">
+						<div class="flex gap-2 items-center justify-end shrink-0">
 							<TriggerModeToggle
-								canWrite={canWrite(trigger.script_path, {}, $userStore)}
+								canWrite={canEdit}
+								title={$triggerLock}
 								triggerMode={trigger.enabled ? 'enabled' : 'disabled'}
 								onToggleMode={(mode) => onToggleMode(trigger, mode)}
 								hideToggleLabels
 								hideDropdown
 							/>
 							<Button
+								href={runsHref(trigger.external_id, trigger.script_path)}
+								unifiedSize="md"
+								startIcon={{ icon: List }}
+								variant="subtle"
+								wrapperClasses="max-md:hidden"
+							>
+								Runs
+							</Button>
+							<Button
 								on:click={() => onEdit?.(trigger)}
 								unifiedSize="md"
-								startIcon={{ icon: Pen }}
+								startIcon={{ icon: canEdit ? Pen : Eye }}
 								variant="subtle"
+								wrapperClasses="max-md:hidden"
 							>
-								Edit
+								{canEdit ? 'Edit' : 'View'}
 							</Button>
 							<Dropdown
 								size="md"
@@ -178,14 +206,26 @@
 									{
 										displayName: `View ${isFlow ? 'Flow' : 'Script'}`,
 										icon: Eye,
-										action: () => {
-											goto(href)
-										}
+										href
+									},
+									{
+										displayName: canEdit ? 'Edit' : 'View',
+										icon: canEdit ? Pen : Eye,
+										hide: wide.current,
+										action: () => onEdit?.(trigger)
+									},
+									{
+										displayName: 'View runs',
+										icon: List,
+										hide: wide.current,
+										href: runsHref(trigger.external_id, trigger.script_path)
 									},
 									{
 										displayName: 'Delete',
 										type: 'delete' as const,
 										icon: Trash,
+										disabled: !canEdit,
+										tooltip: $triggerLock,
 										action: () => openDeleteConfirmation(trigger)
 									}
 								]}
@@ -201,6 +241,8 @@
 								size="xs"
 								variant="subtle"
 								startIcon={{ icon: RefreshCw }}
+								disabled={!!$triggerLock}
+								title={$triggerLock}
 								on:click={() => onRecreate?.(trigger)}
 							>
 								Recreate

@@ -5,6 +5,7 @@ import type { IntrospectionQuery } from 'graphql'
 import {
 	CancelablePromise,
 	type OperatorSettings,
+	type RoleCapabilities,
 	type TokenResponse,
 	type UserWorkspaceList,
 	type Workspace,
@@ -12,6 +13,7 @@ import {
 	WorkspaceService
 } from './gen'
 import { getLocalSetting, type StateStore } from './utils'
+import { capabilitiesIn } from './roleCapabilities'
 import { createState } from './svelte5Utils.svelte'
 import { DEFAULT_HUB_BASE_URL } from './hub'
 import type { DbManagerUriState } from './components/dbManagerDrawerModel.svelte'
@@ -46,6 +48,9 @@ export interface UserWorkspace {
 	username: string
 	color?: string
 	operator_settings?: OperatorSettings
+	/** Absent from a server that predates roles; read it through `capabilitiesIn`. */
+	role?: string
+	capabilities?: RoleCapabilities
 	parent_workspace_id?: string | null
 	is_dev_workspace?: boolean
 	dev_workspace_label?: string | null
@@ -68,8 +73,6 @@ export function clearWorkspaceFromStorage() {
 	sessionStorage.removeItem('workspace')
 }
 
-export const tutorialsToDo = writable<number[]>([])
-export const skippedAll = writable<boolean>(false)
 export const globalEmailInvite = writable<string>('')
 export const awarenessStore = writable<Record<string, string>>(undefined)
 export const enterpriseLicense = writable<string | undefined>(undefined)
@@ -112,14 +115,28 @@ export const maybePremium: Readable<boolean> = derived(
 // polling or owning its own invalidation.
 export const workspaceMembershipVersion = writable<number>(0)
 export const usersWorkspaceStore = writable<UserWorkspaceList | undefined>(undefined)
+/**
+ * A token the app mints for a workspace reaches it through a membership, or, for a superadmin
+ * who has none there, only by carrying superadmin rights (`super_admin: true`, which the server
+ * ignores for anyone else).
+ */
+export function needsSuperAdminFor(workspace: string): boolean {
+	return !(get(usersWorkspaceStore)?.workspaces ?? []).some((w) => w.id === workspace)
+}
 // Stands in for `UserWorkspace.username` on entries with no `usr` row behind them. It
 // names nobody, so anything that would address a user by it (a `u/<username>/...` path)
 // must treat it as "no username here" rather than render it.
 export const NON_MEMBER_USERNAME = 'superadmin'
 export const superadmin = writable<string | false | undefined>(undefined)
 export const devopsRole = writable<string | false | undefined>(undefined)
-export const lspTokenStore = writable<string | undefined>(undefined)
+export const lspTokenStore = writable<{ workspace: string; token: string } | undefined>(
+	undefined
+)
 export const hubBaseUrlStore = writable<string>(DEFAULT_HUB_BASE_URL)
+// Whether the store above is the instance's answer or still the default it was seeded with.
+// It reads as the public hub either way, which is fine for a link and wrong for anything
+// deciding what may be reported about a hub — those must treat unknown as private.
+export const hubBaseUrlKnown = writable<boolean>(false)
 export const wsBaseUrlStore = writable<string | undefined>(undefined)
 export const disableHubStore = writable<boolean>(false)
 // What a superadmin standing in a workspace they are not a member of needs to see it as a
@@ -189,6 +206,18 @@ export const userWorkspaces: Readable<Array<UserWorkspace>> = derived(
 	}
 )
 
+/** The user's role capabilities in the navigation workspace. A component acting on another
+ * workspace (an AI session) reads `useRoleCapabilities` instead. */
+export const roleCapabilities: Readable<RoleCapabilities> = derived(
+	[userStore, userWorkspaces, workspaceStore],
+	([user, workspaces, workspace]) =>
+		capabilitiesIn(
+			// Mid-switch `user` still describes the workspace being left: only superadmin carries over.
+			user?.workspace_id === workspace ? user : { is_super_admin: user?.is_super_admin },
+			workspaces.find((w) => w.id === workspace)
+		)
+)
+
 export const codeCompletionLoading = writable<boolean>(false)
 export const metadataCompletionEnabled = writable<boolean>(true)
 export const stepInputCompletionEnabled = writable<boolean>(true)
@@ -199,6 +228,12 @@ export const CODE_COMPLETION_SETTING_NAME = 'codeCompletionSessionEnabled'
 export const COPILOT_SESSION_MODEL_SETTING_NAME = 'copilotSessionModel'
 export const COPILOT_SESSION_PROVIDER_SETTING_NAME = 'copilotSessionProvider'
 export const COPILOT_SESSION_REASONING_SETTING_NAME = 'copilotSessionReasoning'
+export const SCRIPT_GEN_MODEL_SETTING_NAME = 'scriptGenModel'
+export const SCRIPT_GEN_PROVIDER_SETTING_NAME = 'scriptGenProvider'
+export const SCRIPT_GEN_REASONING_SETTING_NAME = 'scriptGenReasoning'
+export const AI_REVIEW_MODEL_SETTING_NAME = 'aiReviewModel'
+export const AI_REVIEW_PROVIDER_SETTING_NAME = 'aiReviewProvider'
+export const AI_REVIEW_REASONING_SETTING_NAME = 'aiReviewReasoning'
 export const formatOnSave = writable<boolean>(
 	getLocalSetting(FORMAT_ON_SAVE_SETTING_NAME) != 'false'
 )
@@ -240,7 +275,7 @@ export type GlobalForkModalState = {
 export type ForkConflictModalState = {
 	kind: string
 	kindLabel: string
-	parentWorkspaceId: string
+	upstreamWorkspaceId: string
 	resolve: (proceed: boolean) => void
 }
 
@@ -332,8 +367,6 @@ export const workspaceColor: Readable<string | null | undefined> = derived(
 			})
 	}
 )
-
-export const isCurrentlyInTutorial: StateStore<boolean> = createState({ val: false })
 
 export function getFlatTableNamesFromSchema(dbSchema: DBSchema | undefined): string[] {
 	const schema = dbSchema?.schema ?? {}

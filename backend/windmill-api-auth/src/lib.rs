@@ -7,13 +7,23 @@
  */
 
 pub mod auth;
+pub mod composed;
 #[cfg(feature = "private")]
 pub mod ee;
 pub mod ee_oss;
+pub mod request_site;
 pub mod scopes;
+#[cfg(all(feature = "private", feature = "enterprise"))]
+mod token_ip_allowlist_ee;
+pub mod token_ip_allowlist_oss;
+pub use token_ip_allowlist_oss::{client_ip_allowed, token_ip_allowlist};
 
-use axum::extract::{FromRequestParts, OptionalFromRequestParts};
+use axum::extract::{FromRequestParts, OptionalFromRequestParts, Path, Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::Extension;
 use http::request::Parts;
+use std::collections::HashMap;
 
 use windmill_audit::audit_oss::AuditAuthorable;
 use windmill_common::{
@@ -24,12 +34,16 @@ use windmill_common::{
     db::{Authable, Authed, AuthedRef},
     error::{self, Error, Result},
     jobs::JobTriggerKind,
+    roles::RoleCapabilities,
     triggers::TriggerMetadata,
     users::username_to_permissioned_as,
+    workspaces::{check_operator_can_manage, ManageKind},
     DB,
 };
 
 use scopes::ScopeDefinition;
+use windmill_common::client_ip::IpNet;
+use windmill_common::scopes::scope_contains;
 
 // Re-export key auth types and functions
 pub use auth::{
@@ -79,10 +93,29 @@ pub struct ApiAuthed {
     /// superadmin (`require_super_admin`), GHSA-hfh4-cx4h-3fcr.
     pub job_id: Option<uuid::Uuid>,
     /// When this credential itself expires, if it carries its own expiry rather than a
-    /// token row. Set for a guest JWT (its `exp`): a token minted from it is capped at
-    /// this, since the JWT's expiry is a guest's only revocation and there is no row to
-    /// look the limit up in. `None` for every credential whose limit lives in `token`.
+    /// token row. Set for a guest JWT and an external JWT (`jwt_ext_`), from its `exp`: a
+    /// token minted from either is capped at this, since there is no row to look the limit
+    /// up in, and an app's isolated render refuses to mint for an external JWT without it.
+    /// `None` for every credential whose limit lives in `token`.
     pub credential_expiry: Option<chrono::DateTime<chrono::Utc>>,
+    /// The OAuth client of an external issuer acting for this user (`mcp_external_idp`).
+    /// Recorded on the runs it starts and handed to their steps as `WM_MCP_CLIENT`.
+    pub mcp_client: Option<String>,
+    /// The role's capabilities in the request's workspace (`AuthCache::get_opt_job_authed`); `None`
+    /// outside a request.
+    pub capabilities: Option<RoleCapabilities>,
+    /// The networks the token row this identity came from may be used from (`token.allowed_ips`).
+    /// Enforced by `AuthCache::get_opt_job_authed` against each request's client IP; a token
+    /// minted from this identity through `tokens/create` is held within them.
+    pub allowed_ips: Option<Vec<IpNet>>,
+    /// The token row this identity came from does not carry its owner's workspace admin rights
+    /// (`token.admin`): `is_admin` is already capped, and a credential minted from this identity
+    /// must not regain them.
+    pub admin_withheld: bool,
+    /// The token row this identity came from does not carry its owner's superadmin rights
+    /// (`token.super_admin`, sessions excepted). Superadmin gates key off the account's email,
+    /// so they must read this: [`require_super_admin`], [`is_super_admin_authed`].
+    pub super_admin_withheld: bool,
 }
 
 impl ApiAuthed {
@@ -96,6 +129,7 @@ impl ApiAuthed {
             folders: &self.folders,
             scopes: &self.scopes,
             token_prefix: &self.token_prefix,
+            capabilities: self.capabilities,
         }
     }
 
@@ -125,15 +159,16 @@ impl ApiAuthed {
     /// reports for these routes. Derived from the token, never from the request, because the
     /// column is authority-bearing for other kinds (`app` marks a file as app-produced).
     ///
-    /// A browser session is left unstamped rather than marked [`JobTriggerKind::Ui`]: that label
-    /// is one a worker built before this release cannot decode, and it would strand the jobs
-    /// carrying it. `webhook` has always been decodable, so it is safe to write today.
+    /// A browser session is [`JobTriggerKind::Ui`], left unstamped until every worker can decode
+    /// that label: an older one would strand the jobs carrying it.
     pub fn trigger_or_fallback(&self, trigger: Option<TriggerMetadata>) -> Option<TriggerMetadata> {
         if trigger.is_some() {
             return trigger;
         }
         if self.is_session_token {
-            return None;
+            return windmill_common::min_version::MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND
+                .met_conservatively()
+                .then(|| TriggerMetadata::new(None, JobTriggerKind::Ui));
         }
         Some(TriggerMetadata::new(None, JobTriggerKind::Webhook))
     }
@@ -150,6 +185,8 @@ impl From<ApiAuthed> for Authed {
             folders: value.folders,
             scopes: value.scopes,
             token_prefix: value.token_prefix,
+            mcp_client: value.mcp_client,
+            capabilities: value.capabilities,
         }
     }
 }
@@ -171,6 +208,11 @@ impl From<Authed> for ApiAuthed {
             read_only: false,
             job_id: None,
             credential_expiry: None,
+            mcp_client: value.mcp_client,
+            capabilities: value.capabilities,
+            allowed_ips: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
         }
     }
 }
@@ -197,6 +239,10 @@ impl Authable for ApiAuthed {
 
     fn is_operator(&self) -> bool {
         self.is_operator
+    }
+
+    fn capabilities(&self) -> Option<RoleCapabilities> {
+        self.capabilities
     }
 
     fn groups(&self) -> &[String] {
@@ -291,6 +337,13 @@ pub async fn require_super_admin(db: &DB, authed: &ApiAuthed) -> error::Result<(
                 .to_owned(),
         ));
     }
+    if authed.super_admin_withheld {
+        return Err(Error::NotAuthorized(
+            "This endpoint requires superadmin rights, which this token does not carry. Create \
+             a token with 'Superadmin rights' turned on to call it."
+                .to_owned(),
+        ));
+    }
     require_super_admin_email(db, &authed.email).await
 }
 
@@ -299,7 +352,7 @@ pub async fn require_super_admin(db: &DB, authed: &ApiAuthed) -> error::Result<(
 /// A job's `WM_TOKEN` is never a superadmin regardless of whose email it carries
 /// (GHSA-hfh4-cx4h-3fcr), so callers naturally fall through to the restricted path.
 pub async fn is_super_admin_authed(db: &DB, authed: &ApiAuthed) -> error::Result<bool> {
-    if authed.job_id.is_some() {
+    if authed.job_id.is_some() || authed.super_admin_withheld {
         return Ok(false);
     }
     is_super_admin_email(db, &authed.email).await
@@ -414,7 +467,8 @@ where
 {
     if let Some(scopes) = authed.scopes.as_ref() {
         let mut is_scoped_token = false;
-        let required_scope = ScopeDefinition::from_scope_string(&required())?;
+        let mut holds_path_scoped = false;
+        let required_scope = ScopeDefinition::from_required_scope_string(&required())?;
         for scope in scopes {
             if !scope.starts_with("if_jobs:filter_tags:") {
                 if !is_scoped_token {
@@ -422,18 +476,53 @@ where
                 }
 
                 match ScopeDefinition::from_scope_string(scope) {
-                    Ok(scope) if scope.includes(&required_scope) => return Ok(()),
+                    Ok(scope) if scope.grants(&required_scope) => return Ok(()),
+                    Ok(scope) if required_scope.resource.is_none() && scope.resource.is_some() => {
+                        let unpathed = ScopeDefinition { resource: None, ..scope };
+                        holds_path_scoped |= unpathed.grants(&required_scope);
+                    }
                     _ => {}
                 }
             }
         }
 
         if is_scoped_token {
+            let required = required_scope.as_string();
+            let hint = if holds_path_scoped {
+                path_scoped_hint(&required)
+            } else {
+                String::new()
+            };
             return Err(Error::PermissionDenied(format!(
-                "Required scope: {}",
-                required_scope.as_string()
+                "Required scope: {required}{hint}"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Appended when the token holds a path-scoped form of a scope the request needs whole.
+fn path_scoped_hint(required: &str) -> String {
+    format!(
+        ". This request is not limited to one path, so a path-scoped {required}:<path> does not \
+         grant it; add {required}."
+    )
+}
+
+/// A trigger or schedule runs what it names as its owner, in a background job that carries no
+/// token scopes, so the `jobs:run` scope a direct run would need is checked at save time against
+/// the caller's token.
+pub fn check_run_scopes<'a>(
+    authed: &ApiAuthed,
+    runnables: impl IntoIterator<Item = &'a windmill_common::runnable_ref::RunnableRef>,
+) -> error::Result<()> {
+    for runnable in runnables {
+        let kind = if runnable.is_flow() {
+            "flows"
+        } else {
+            "scripts"
+        };
+        check_scopes(authed, || format!("jobs:run:{kind}:{}", runnable.path()))?;
     }
     Ok(())
 }
@@ -470,11 +559,11 @@ pub fn is_effectively_unscoped(scopes: Option<&[String]>) -> bool {
 /// refused. An admin check is not a substitute — it answers for the user behind the
 /// token, not for the token's own scopes.
 ///
-/// This bounds the token making the request, not every route to the key. A job token
-/// is minted unscoped from its owner's privileges, so a `jobs:run` token still reaches
-/// the key indirectly by running a job as a workspace admin — the same property that
-/// lets git-sync export it. Confining that means not inheriting unscoped privilege
-/// into job tokens, which is a far wider change than this guard.
+/// This bounds the token making the request, not every route to the key. The jobs a
+/// scoped user token runs get a token with their owner's privileges, capped only by the
+/// runnable's own `job_token_scopes` (see [`caller_scope_ceiling`]), so a `jobs:run`
+/// token still reaches the key indirectly by running an unrestricted job as a workspace
+/// admin — the same property that lets git-sync export it.
 pub fn forbid_scoped_token_workspace_key(authed: &ApiAuthed) -> error::Result<()> {
     if is_effectively_unscoped(authed.scopes.as_deref()) {
         return Ok(());
@@ -485,6 +574,50 @@ pub fn forbid_scoped_token_workspace_key(authed: &ApiAuthed) -> error::Result<()
          the token that reached it. Use a token created without scopes."
             .to_string(),
     ))
+}
+
+/// For a route that authenticates its token itself rather than through the route layer
+/// (which checks scopes): a job token restricted by `job_token_scopes` must still hold
+/// `required` there. Other credentials keep the access those routes always gave them.
+pub fn check_job_token_scope<F>(authed: &ApiAuthed, required: F) -> error::Result<()>
+where
+    F: FnOnce() -> String,
+{
+    if authed.job_id.is_some() {
+        check_scopes(authed, required)
+    } else {
+        Ok(())
+    }
+}
+
+/// The cap on the token of a job pushed on `authed`'s request, to pass to `push` as its
+/// scope ceiling. A job token caps every job it starts at its own job's scopes, so a
+/// restricted job cannot widen its reach by running another one; the job row is the
+/// source rather than the token's claims, which the MCP proxy narrows per route. Any
+/// other credential caps nothing: the jobs it runs act as their owner, as they always did.
+pub async fn caller_scope_ceiling(
+    db: &windmill_common::DB,
+    authed: &ApiAuthed,
+) -> error::Result<Option<Vec<String>>> {
+    let Some(job_id) = authed.job_id else {
+        return Ok(None);
+    };
+    // A job token is minted with scopes exactly when its job is restricted, so an unscoped one
+    // has nothing to read.
+    if authed.scopes.is_none() {
+        return Ok(None);
+    }
+    let row = sqlx::query_scalar!(
+        "SELECT job_token_scopes FROM job_perms WHERE job_id = $1",
+        job_id
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(match row {
+        Some(scopes) => scopes,
+        // The job left the queue and its row was swept: only the token's own claims are left.
+        None => authed.scopes.clone(),
+    })
 }
 
 /// Enforce monotonic privilege when a token lifecycle endpoint mints or rescopes
@@ -502,7 +635,37 @@ pub fn ensure_scopes_within_caller(
     authed: &ApiAuthed,
     requested_scopes: Option<&[String]>,
 ) -> error::Result<()> {
-    if let Some(caller_restrictions) = scope_restrictions(authed.scopes.as_deref()) {
+    ensure_scopes_within(authed.scopes.as_deref(), requested_scopes)
+}
+
+/// Whether scopes mix MCP access with access to the regular API. The job tag fence narrows both.
+pub fn mixes_mcp_scopes(scopes: Option<&[String]>) -> bool {
+    let mut scopes = scopes
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| !s.starts_with("if_jobs:filter_tags:"))
+        .map(|s| s.starts_with("mcp:"));
+    scopes.next().is_some_and(|first| scopes.any(|s| s != first))
+}
+
+/// Refuses giving a token MCP scopes next to regular ones: an MCP token calls tools only, and a
+/// regular scope on it opens routes its MCP access level does not limit.
+pub fn ensure_mcp_scopes_unmixed(scopes: Option<&[String]>) -> error::Result<()> {
+    if mixes_mcp_scopes(scopes) {
+        return Err(Error::BadRequest(
+            "a token cannot mix MCP scopes with other scopes: create a token for each".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a credential holding `holder_scopes` covers `requested_scopes`, by the rules of
+/// [`ensure_scopes_within_caller`].
+pub fn ensure_scopes_within(
+    holder_scopes: Option<&[String]>,
+    requested_scopes: Option<&[String]>,
+) -> error::Result<()> {
+    if let Some(caller_restrictions) = scope_restrictions(holder_scopes) {
         let Some(requested_restrictions) = scope_restrictions(requested_scopes) else {
             return Err(Error::PermissionDenied(
                 "A scope-restricted token cannot create or update a token with broader (unscoped) \
@@ -538,9 +701,32 @@ pub fn ensure_scopes_within_caller(
             .map(|s| s.as_str())
             .collect();
 
+        // Some scopes narrow an MCP grant rather than add to it (`mcp:workspaces:`,
+        // `mcp:read_only`, `mcp:scripts:` beside `mcp:endpoints:`, a path cap the MCP proxy
+        // keeps), so a requested MCP grant must keep every scope the caller holds.
+        if requested_restrictions
+            .iter()
+            .any(|s| s.starts_with("mcp:") && s.as_str() != "mcp:session")
+        {
+            let requested: std::collections::HashSet<&str> =
+                requested_restrictions.iter().map(|s| s.as_str()).collect();
+            if let Some(missing) = caller_restrictions
+                .iter()
+                .find(|s| s.as_str() != "mcp:session" && !requested.contains(s.as_str()))
+            {
+                return Err(Error::PermissionDenied(format!(
+                    "A scope-restricted token can only grant MCP scopes together with every scope \
+                     it holds, including '{missing}'. Request the MCP scopes together with \
+                     '{missing}', or create the token from your session."
+                )));
+            }
+        }
+
         for requested in requested_restrictions {
             if requested.starts_with("mcp:") {
-                if !caller_mcp.contains(requested.as_str()) {
+                // `mcp:session` (windmill_mcp's SESSION_SCOPE) grants nothing: it only picks
+                // the toolset an `mcp:all` token gets, and `mcp:all` is matched here itself.
+                if requested != "mcp:session" && !caller_mcp.contains(requested.as_str()) {
                     return Err(Error::PermissionDenied(format!(
                         "A scope-restricted token cannot grant MCP scope '{requested}' unless the \
                          caller holds the same scope verbatim"
@@ -567,7 +753,7 @@ pub fn ensure_scopes_within_caller(
     // not be able to mint or rescope a credential that drops or widens the fence
     // — even if the caller has no other scope restrictions (filter_tags-only
     // tokens otherwise look "unscoped" to `scope_restrictions`).
-    if let Some(caller_tags) = first_filter_tags(authed.scopes.as_deref()) {
+    if let Some(caller_tags) = first_filter_tags(holder_scopes) {
         let Some(requested_tags) = first_filter_tags(requested_scopes) else {
             return Err(Error::PermissionDenied(
                 "A token restricted by if_jobs:filter_tags cannot mint or rescope a token that \
@@ -589,6 +775,54 @@ pub fn ensure_scopes_within_caller(
     Ok(())
 }
 
+/// What a stored token grants, as a token edit leaves it.
+pub struct TokenGrant<'a> {
+    pub scopes: Option<&'a [String]>,
+    pub super_admin: bool,
+    pub admin: bool,
+    pub allowed_ips: Option<&'a [IpNet]>,
+}
+
+/// Refuse a token edit that widens the token beyond what `authed` could mint through
+/// `tokens/create` right now. Widening a token in place is then never stronger than minting a
+/// new one: the scopes, the admin and superadmin rights and the IP allowlist are each held to
+/// the caller's, as minting holds them.
+pub fn ensure_grant_within_caller(authed: &ApiAuthed, grant: &TokenGrant) -> error::Result<()> {
+    ensure_scopes_within_caller(authed, grant.scopes)?;
+    let caller_scoped = authed
+        .scopes
+        .as_deref()
+        .is_some_and(|s| s.iter().any(|x| !x.starts_with("if_jobs:filter_tags:")));
+    if grant.super_admin && (caller_scoped || authed.super_admin_withheld) {
+        return Err(Error::NotAuthorized(
+            "Only an unscoped token carrying superadmin rights can widen a superadmin token"
+                .to_string(),
+        ));
+    }
+    if grant.admin && authed.admin_withheld {
+        return Err(Error::NotAuthorized(
+            "A token withholding workspace admin rights cannot widen a token carrying them"
+                .to_string(),
+        ));
+    }
+    if let Some(caller) = authed.allowed_ips.as_deref() {
+        if !ip_nets_within(caller, grant.allowed_ips) {
+            return Err(Error::PermissionDenied(
+                "A token restricted to IP addresses cannot widen a token beyond the networks it \
+                 may be used from itself"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether every network of `inner` lies within `outer`. `None` (usable from anywhere) lies
+/// within no list.
+pub fn ip_nets_within(outer: &[IpNet], inner: Option<&[IpNet]>) -> bool {
+    inner.is_some_and(|nets| nets.iter().all(|n| outer.iter().any(|o| o.contains(n))))
+}
+
 /// Tags from the first `if_jobs:filter_tags:<a,b,...>` scope, matching the
 /// semantics of [`get_scope_tags`] (which is what the job runtime consults).
 /// Returns `None` if no such scope is present.
@@ -597,83 +831,6 @@ fn first_filter_tags(scopes: Option<&[String]>) -> Option<Vec<&str>> {
         s.strip_prefix("if_jobs:filter_tags:")
             .map(|tags| tags.split(',').collect())
     })
-}
-
-/// Whether `caller` grants at least everything `requested` grants (directional
-/// containment).
-///
-/// This is intentionally NOT `ScopeDefinition::includes`: that method answers
-/// "does this scope grant access to a required action" using OR semantics over
-/// resources (any overlap counts, and a `*` on either side matches), which is
-/// correct for access checks but unsafe for subset checks — it would let a
-/// token scoped to `scripts:read:f/team/a` mint `scripts:read:*` or
-/// `scripts:read:f/team/a,f/other/b`. Subset containment instead requires that
-/// EVERY requested resource is covered by SOME caller resource.
-fn scope_contains(caller: &ScopeDefinition, requested: &ScopeDefinition) -> bool {
-    if caller.domain != requested.domain {
-        return false;
-    }
-
-    // write subsumes read; otherwise the action must match exactly.
-    match (caller.action.as_str(), requested.action.as_str()) {
-        (c, r) if c == r || (c == "write" && r == "read") => {}
-        // Apps only: `write` covers `run` (see `ScopeDefinition::includes`), so an
-        // app-editor token can mint the narrower run-only credential.
-        ("write", "run") if caller.domain == "apps" => {}
-        _ => return false,
-    }
-
-    if caller.domain == "jobs" && caller.action == "run" {
-        match (&caller.kind, &requested.kind) {
-            (Some(caller_kind), Some(requested_kind)) if caller_kind != requested_kind => {
-                return false
-            }
-            // Caller pinned to a kind, but the request covers any kind.
-            (Some(_), None) => return false,
-            _ => {}
-        }
-    }
-
-    match (&caller.resource, &requested.resource) {
-        // Caller is unrestricted on resources: covers everything.
-        (None, _) => true,
-        // Caller is resource-restricted but the request is not: broader, unless the
-        // caller lists `*` and so already spans every path. Kept in step with
-        // `ScopeDefinition::includes`, which accepts that same grant for a
-        // whole-collection read: what a token may exercise, it may also delegate.
-        (Some(caller_resources), None) => caller_resources.iter().any(|r| r == "*"),
-        (Some(caller_resources), Some(requested_resources)) => {
-            resource_set_contains(caller_resources, requested_resources)
-        }
-    }
-}
-
-/// Every resource in `requested` must be covered by some resource in `caller`.
-fn resource_set_contains(caller: &[String], requested: &[String]) -> bool {
-    if caller.iter().any(|r| r == "*") {
-        return true;
-    }
-    requested
-        .iter()
-        .all(|req| req != "*" && caller.iter().any(|c| resource_covers(c, req)))
-}
-
-/// Directional: does the single caller resource pattern cover `requested`?
-/// `caller` may be an exact path or a `<prefix>/*` subtree wildcard; `requested`
-/// may itself be a subtree wildcard, in which case the whole requested subtree
-/// must fall within the caller's subtree.
-fn resource_covers(caller: &str, requested: &str) -> bool {
-    if caller == requested {
-        return true;
-    }
-    let Some(prefix) = caller.strip_suffix("/*") else {
-        // An exact caller resource only covers itself (handled above).
-        return false;
-    };
-    let requested_base = requested.strip_suffix("/*").unwrap_or(requested);
-    requested_base == prefix
-        || (requested_base.starts_with(prefix)
-            && requested_base.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
 /// Returns a predicate that checks whether `path` is within the token's
@@ -712,11 +869,11 @@ pub fn build_scope_path_predicate(
             return true;
         }
         let required =
-            match ScopeDefinition::from_scope_string(&format!("{}:{}:{}", domain, action, path)) {
+            match ScopeDefinition::from_required_scope_string(&format!("{domain}:{action}:{path}")) {
                 Ok(r) => r,
                 Err(_) => return false,
             };
-        parsed.iter().any(|s| s.includes(&required))
+        parsed.iter().any(|s| s.grants(&required))
     }
 }
 
@@ -820,7 +977,20 @@ pub async fn require_devops_role(db: &DB, authed: &ApiAuthed) -> error::Result<(
                 .to_owned(),
         ));
     }
-    if is_devops_email(db, &authed.email).await? {
+    // `is_devops_email` is also true for a superadmin, which a token withholding those rights
+    // must not pass as: only the account's own devops role counts then.
+    let is_devops = if authed.super_admin_withheld {
+        sqlx::query_scalar!(
+            "SELECT devops FROM password WHERE email = $1",
+            &authed.email
+        )
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(false)
+    } else {
+        is_devops_email(db, &authed.email).await?
+    };
+    if is_devops {
         Ok(())
     } else {
         Err(Error::NotAuthorized(
@@ -940,6 +1110,102 @@ pub async fn maybe_refresh_folders(
     }
 }
 
+// ------------ Router-level gate for withdrawable operator rights ------------
+
+/// Refuses every write (anything but GET/HEAD/OPTIONS) under the router it layers, unless the
+/// workspace still grants operators `kind`. It sits on the router rather than in each handler so
+/// that a route added later is covered without its author doing anything; read
+/// `docs/operator-write-rights.md` before putting a new route under one of these routers.
+pub async fn gate_operator_writes(
+    State(kind): State<ManageKind>,
+    Extension(db): Extension<DB>,
+    Path(params): Path<HashMap<String, String>>,
+    request: Request,
+    next: Next,
+) -> Result<Response> {
+    if matches!(
+        *request.method(),
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    ) {
+        return Ok(next.run(request).await);
+    }
+
+    // Resolved here rather than taken as an extractor so that reads, which are the traffic under
+    // these routers, do not pay for it.
+    let (mut parts, body) = request.into_parts();
+    let authed = <ApiAuthed as FromRequestParts<()>>::from_request_parts(&mut parts, &()).await?;
+
+    // Absent only if this is layered outside `/w/{workspace_id}`, which is a wiring mistake:
+    // refuse rather than let the write through unchecked.
+    let w_id = params.get("workspace_id").ok_or_else(|| {
+        Error::internal_err("operator write gate layered outside a workspaced router".to_string())
+    })?;
+    check_operator_can_manage(&db, w_id, &authed, kind).await?;
+
+    Ok(next.run(Request::from_parts(parts, body)).await)
+}
+
+/// Whether a path of the jobs router starts a run on the caller's behalf. Anything under a run
+/// prefix is, so a run route added later is gated without its author doing anything; the
+/// exceptions are code tooling gated by `code` (dependency locks, inline dynamic selects) or steps
+/// of a run already started (workflow-as-code), which a view-only member's scheduled or triggered
+/// runs still need.
+fn starts_run(path: &str) -> bool {
+    let mut segments = path.trim_start_matches('/').split('/');
+    match (segments.next(), segments.next()) {
+        // Script previews check `run` in their handlers, after the in-job data table exemption.
+        (Some("run" | "run_inline" | "run_wait_result"), Some("preview")) => false,
+        (Some("run"), Some(next)) => !matches!(
+            next,
+            "dependencies"
+                | "dependencies_async"
+                | "flow_dependencies"
+                | "flow_dependencies_async"
+                | "dynamic_select"
+                | "workflow_as_code"
+        ),
+        (
+            Some(
+                "run_wait_result" | "run_and_stream" | "run_inline" | "restart" | "add_batch_jobs",
+            ),
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Refuses a run under the jobs router unless the caller's role holds `run`. Layered on the router
+/// rather than per handler for the reason `gate_operator_writes` is; GET counts, since
+/// `run_and_stream` and `run_wait_result` start runs over GET.
+pub async fn gate_role_runs(
+    Extension(db): Extension<DB>,
+    request: Request,
+    next: Next,
+) -> Result<Response> {
+    if matches!(
+        *request.method(),
+        http::Method::HEAD | http::Method::OPTIONS
+    ) || !starts_run(request.uri().path())
+    {
+        return Ok(next.run(request).await);
+    }
+    let (mut parts, body) = request.into_parts();
+    let Path(params) = <Path<HashMap<String, String>> as FromRequestParts<()>>::from_request_parts(
+        &mut parts,
+        &(),
+    )
+    .await
+    .map_err(|e| {
+        Error::internal_err(format!("run gate layered outside a workspaced router: {e}"))
+    })?;
+    let authed = <ApiAuthed as FromRequestParts<()>>::from_request_parts(&mut parts, &()).await?;
+    let w_id = params.get("workspace_id").ok_or_else(|| {
+        Error::internal_err("run gate layered outside a workspaced router".to_string())
+    })?;
+    windmill_common::workspaces::check_role_can_run(&db, w_id, &authed).await?;
+    Ok(next.run(Request::from_parts(parts, body)).await)
+}
+
 // ------------ FromRequestParts impls (direct call to auth module) ------------
 
 impl<S> FromRequestParts<S> for ApiAuthed
@@ -1053,6 +1319,10 @@ pub async fn fetch_api_authed_from_permissioned_as(
     db: &DB,
     username_override: Option<String>,
 ) -> error::Result<ApiAuthed> {
+    // Keyed by the supplied address, so an entry built for a principal's previous holder is reused
+    // while that address is still supplied, until its 120s expiry: a cached dispatch address is
+    // evicted sooner, an app's stored one (a username deleted then reused) may not be. Accepted;
+    // the rebuild after expiry is the current holder's.
     let key = (w_id.to_string(), permissioned_as.clone(), email.clone());
 
     let mut api_authed = match API_AUTHED_CACHE.get(&key) {
@@ -1068,7 +1338,10 @@ pub async fn fetch_api_authed_from_permissioned_as(
 
             let api_authed = ApiAuthed {
                 username: authed.username,
-                email,
+                // The resolved one, not the address we were handed: that is the point of
+                // `fetch_authed_from_permissioned_as` validating it against the principal's live
+                // binding, and this value goes on to the job row, `job_perms` and the JWT.
+                email: authed.email,
                 is_admin: authed.is_admin,
                 is_operator: authed.is_operator,
                 groups: authed.groups,
@@ -1081,6 +1354,11 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 read_only: false,
                 job_id: None,
                 credential_expiry: None,
+                mcp_client: None,
+                capabilities: None,
+                allowed_ips: None,
+                admin_withheld: false,
+                super_admin_withheld: false,
             };
 
             API_AUTHED_CACHE.insert(
@@ -1112,6 +1390,19 @@ pub struct NewToken {
     pub workspace_id: Option<String>,
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// Whether the token carries its owner's superadmin rights (admin in every workspace, the
+    /// superadmin routes). `None` inherits them, except for an MCP token; the `tokens/create`
+    /// handler turns `None` into `false`. Never grants rights the owner or caller lacks.
+    #[serde(default)]
+    pub super_admin: Option<bool>,
+    /// Whether the token carries its owner's workspace admin rights, under the same rules as
+    /// `super_admin` (`None` inherits, the handler withholds unless asked).
+    #[serde(default)]
+    pub admin: Option<bool>,
+    /// IPs or CIDRs the token may be used from; `None` is anywhere. [`create_token_internal`]
+    /// validates it and holds it within the caller's own.
+    #[serde(default)]
+    pub allowed_ips: Option<Vec<String>>,
 }
 
 impl NewToken {
@@ -1123,7 +1414,17 @@ impl NewToken {
         workspace_id: Option<String>,
         read_only: Option<bool>,
     ) -> Self {
-        Self { label, expiration, impersonate_email, scopes, workspace_id, read_only }
+        Self {
+            label,
+            expiration,
+            impersonate_email,
+            scopes,
+            workspace_id,
+            read_only,
+            super_admin: None,
+            admin: None,
+            allowed_ips: None,
+        }
     }
 }
 
@@ -1134,6 +1435,9 @@ impl NewToken {
 /// [`ensure_scopes_within_caller`] first (internal narrowing mints intentionally
 /// skip it, since their scopes derive from the action being authorized, not the
 /// caller's token).
+///
+/// A token the system mints for itself with an `expiration` needs a label reserved in
+/// `windmill_common::auth::is_user_token`, or its expiry alerts its owner (docs/auth-surface.md).
 pub async fn create_token_internal(
     tx: &mut sqlx::PgConnection,
     db: &DB,
@@ -1164,6 +1468,24 @@ pub async fn create_token_internal(
     .fetch_optional(&mut *tx)
     .await?
     .unwrap_or(false);
+    let is_mcp = token_config
+        .scopes
+        .as_deref()
+        .is_some_and(|s| s.iter().any(|scope| scope.starts_with("mcp:")));
+    // Held within the caller's own credential, so a token withholding them cannot mint one back.
+    let is_super_admin = is_super_admin
+        && !authed.super_admin_withheld
+        && match token_config.super_admin {
+            Some(requested) => requested,
+            None => !is_mcp,
+        };
+    let carries_admin = token_config.admin.unwrap_or(true) && !authed.admin_withheld;
+    // Here rather than in each handler: every token minted from a caller's identity (app SDK
+    // and embed tokens, native trigger webhooks included) must inherit its IP restriction.
+    let allowed_ips = token_ip_allowlist(
+        authed.allowed_ips.as_deref(),
+        token_config.allowed_ips.as_deref(),
+    )?;
     if *CLOUD_HOSTED {
         let nb_tokens =
             sqlx::query_scalar!("SELECT COUNT(*) FROM token WHERE email = $1", &authed.email)
@@ -1178,8 +1500,8 @@ pub async fn create_token_internal(
     }
     let rows = sqlx::query!(
         "INSERT INTO token
-            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, workspace_id, read_only)
-            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, workspace_id, read_only, allowed_ips, admin)
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[]::cidr[], $12
             WHERE $9::varchar IS NULL OR NOT EXISTS(
                 SELECT 1 FROM workspace WHERE id = $9 AND deleted = true
             )",
@@ -1193,6 +1515,8 @@ pub async fn create_token_internal(
         token_config.scopes.as_ref().map(|x| x.as_slice()),
         token_config.workspace_id,
         token_config.read_only.unwrap_or(false),
+        allowed_ips.as_deref(),
+        carries_admin,
     )
     .execute(&mut *tx)
     .await?;
@@ -1210,6 +1534,17 @@ pub async fn create_token_internal(
     )
     .await;
 
+    let grant = TokenAuditGrant {
+        label: token_config.label.as_deref(),
+        expiration: token_config.expiration,
+        scopes: token_config.scopes.as_deref(),
+        workspace_id: token_config.workspace_id.as_deref(),
+        read_only: token_config.read_only.unwrap_or(false),
+        allowed_ips: allowed_ips.as_deref(),
+        admin: carries_admin,
+        super_admin: is_super_admin,
+    }
+    .params();
     audit_log(
         &mut *tx,
         authed,
@@ -1217,7 +1552,7 @@ pub async fn create_token_internal(
         ActionKind::Create,
         &"global",
         Some(t_prefix),
-        None,
+        Some(audit_params(&grant)),
     )
     .instrument(tracing::info_span!("token", email = &authed.email))
     .await?;
@@ -1239,6 +1574,10 @@ pub async fn register_token_expiry_notification(
     if !windmill_common::auth::is_user_token(label) {
         return;
     }
+    let warning_days = windmill_common::auth::TOKEN_EXPIRY_WARNING_DAYS;
+    if expiration <= chrono::Utc::now() + chrono::Duration::days(warning_days.into()) {
+        return;
+    }
     if let Err(e) = sqlx::query!(
         "INSERT INTO token_expiry_notification (token_hash, expiration) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         token_hash,
@@ -1249,6 +1588,59 @@ pub async fn register_token_expiry_notification(
     {
         tracing::error!("Failed to register token expiry notification: {}", e);
     }
+}
+
+/// What a minted token row holds, recorded on its creation's audit entry. Token edits record
+/// their fields' values before and after, so a token's history can be replayed from this.
+pub struct TokenAuditGrant<'a> {
+    pub label: Option<&'a str>,
+    pub expiration: Option<chrono::DateTime<chrono::Utc>>,
+    pub scopes: Option<&'a [String]>,
+    pub workspace_id: Option<&'a str>,
+    pub read_only: bool,
+    pub allowed_ips: Option<&'a [String]>,
+    pub admin: bool,
+    pub super_admin: bool,
+}
+
+impl TokenAuditGrant<'_> {
+    /// Each value JSON-encoded, so a `null` (none, never, anywhere) stays distinct from `""`.
+    pub fn params(&self) -> Vec<(&'static str, String)> {
+        let j = |v: serde_json::Value| v.to_string();
+        vec![
+            ("label", j(serde_json::json!(self.label))),
+            ("expiration", j(serde_json::json!(self.expiration))),
+            ("scopes", j(serde_json::json!(self.scopes))),
+            ("workspace_id", j(serde_json::json!(self.workspace_id))),
+            ("read_only", j(serde_json::json!(self.read_only))),
+            ("allowed_ips", j(serde_json::json!(self.allowed_ips))),
+            ("admin", j(serde_json::json!(self.admin))),
+            ("super_admin", j(serde_json::json!(self.super_admin))),
+        ]
+    }
+}
+
+/// Audit parameters from owned values, as `audit_log` takes them.
+pub fn audit_params<'a>(params: &'a [(&'a str, String)]) -> HashMap<&'a str, &'a str> {
+    params.iter().map(|(k, v)| (*k, v.as_str())).collect()
+}
+
+/// Replace a token's pending expiry notification after its expiration changed, so a token
+/// extended after its warning went out is warned again before the new date.
+pub async fn reset_token_expiry_notification(
+    tx: &mut sqlx::PgConnection,
+    token_hash: &str,
+    label: Option<&str>,
+    expiration: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM token_expiry_notification WHERE token_hash = $1",
+        token_hash
+    )
+    .execute(&mut *tx)
+    .await?;
+    register_token_expiry_notification(tx, token_hash, label, expiration).await;
+    Ok(())
 }
 
 // ------------ Permission helpers ------------
@@ -1415,6 +1807,24 @@ pub fn require_path_read_access_for_preview(
 mod tests {
     use super::*;
 
+    #[test]
+    fn ip_nets_within_holds_lists_to_the_outer_networks() {
+        let nets = |v: &[&str]| v.iter().map(|x| x.parse().unwrap()).collect::<Vec<IpNet>>();
+        let outer = nets(&["10.0.0.0/8", "192.168.1.0/24"]);
+        assert!(ip_nets_within(
+            &outer,
+            Some(&nets(&["10.1.2.3/32", "192.168.1.0/25"]))
+        ));
+        assert!(!ip_nets_within(&outer, Some(&nets(&["10.0.0.0/7"]))));
+        assert!(!ip_nets_within(
+            &outer,
+            Some(&nets(&["10.1.0.0/16", "172.16.0.0/12"]))
+        ));
+        // Usable from anywhere lies within no list.
+        assert!(!ip_nets_within(&outer, None));
+        assert!(!ip_nets_within(&[], Some(&nets(&["10.0.0.1/32"]))));
+    }
+
     fn authed_with_scopes(scopes: Option<Vec<&str>>) -> ApiAuthed {
         ApiAuthed {
             scopes: scopes.map(|v| v.into_iter().map(String::from).collect()),
@@ -1480,11 +1890,11 @@ mod tests {
         );
     }
 
-    /// A browser session is the one shape left unstamped, so the Runs page can say "a token
-    /// started this" without claiming the converse. Every other label — every shape a member
-    /// can pass to `create_token` — is `webhook`.
+    /// A browser session is the one shape stamped `ui`, and only once every worker can decode
+    /// it. Every other label — every shape a member can pass to `create_token` — is `webhook`.
     #[test]
-    fn only_a_browser_session_is_left_unstamped() {
+    fn only_a_browser_session_is_stamped_ui() {
+        use windmill_common::min_version::MIN_VERSION;
         let kind_of = |label: Option<&str>| {
             ApiAuthed {
                 is_session_token: windmill_common::auth::is_session_label(label),
@@ -1494,7 +1904,14 @@ mod tests {
             .map(|t| t.trigger_kind.to_string())
         };
 
-        assert_eq!(kind_of(Some("session")), None);
+        let before = MIN_VERSION.load_full();
+        MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(0, 0, 0)));
+        assert_eq!(kind_of(Some("session")), None, "unknown fleet");
+        MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 775, 0)));
+        assert_eq!(kind_of(Some("session")), None, "a worker predates ui");
+        MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 776, 0)));
+        assert_eq!(kind_of(Some("session")).as_deref(), Some("ui"));
+        MIN_VERSION.store(before);
 
         for label in [
             Some("my-personal-token"),
@@ -1587,6 +2004,46 @@ mod tests {
         assert!(require_owner_of_path(&alice, "u/bob/script").is_err());
         // The user's own namespace resolves.
         assert!(require_owner_of_path(&alice, "u/alice/script").is_ok());
+    }
+
+    #[test]
+    fn check_scopes_reads_the_required_path_literally() {
+        let authed = authed_with_scopes(Some(vec![
+            "jobs:run:scripts:u/alice/ping",
+            "resources:read:f/team/*",
+        ]));
+        assert!(check_scopes(&authed, || "jobs:run:scripts:u/alice/ping".into()).is_ok());
+        assert!(check_scopes(&authed, || "resources:read:f/team/db".into()).is_ok());
+        for required in [
+            "jobs:run:scripts:hub/1/x,u/alice/ping",
+            "jobs:run:scripts:hub/1/x,*",
+            "jobs:run:scripts:*",
+            "jobs:run:scripts:u/*",
+            "resources:read:CUSTOM_INSTANCE_DB/x,f/team/db",
+            "resources:read:*",
+            "resources:read:f/*",
+        ] {
+            assert!(
+                check_scopes(&authed, || required.to_string()).is_err(),
+                "{required}"
+            );
+        }
+        let allowed = build_scope_path_predicate(&authed, "resources", "read");
+        assert!(!allowed("x,f/team/db"));
+        assert!(!allowed("*"));
+    }
+
+    #[test]
+    fn check_scopes_names_the_whole_scope_a_path_scoped_token_lacks() {
+        let authed = authed_with_scopes(Some(vec!["variables:read:u/alice/x"]));
+        let err = check_scopes(&authed, || "variables:read".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("add variables:read."), "{err}");
+        let err = check_scopes(&authed, || "resources:write".into())
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("path-scoped"), "{err}");
     }
 
     #[test]
@@ -1941,6 +2398,35 @@ mod tests {
             opt_scopes(Some(vec!["mcp:scripts:*"])).as_deref()
         )
         .is_err());
+        assert!(ensure_scopes_within_caller(
+            &mcp_all,
+            opt_scopes(Some(vec!["mcp:all", "mcp:session"])).as_deref()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn mcp_grant_keeps_every_caller_scope() {
+        let fenced = authed_with_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write"]));
+        for requested in [
+            vec!["mcp:all"],
+            vec!["mcp:all", "users:write"],
+            vec!["mcp:all", "mcp:workspaces:a"],
+        ] {
+            assert!(ensure_scopes_within_caller(&fenced, opt_scopes(Some(requested)).as_deref())
+                .is_err());
+        }
+        assert!(ensure_scopes_within_caller(
+            &fenced,
+            opt_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write", "mcp:session"]))
+                .as_deref()
+        )
+        .is_ok());
+        // A grant without MCP scopes is held to ordinary containment.
+        assert!(
+            ensure_scopes_within_caller(&fenced, opt_scopes(Some(vec!["users:write"])).as_deref())
+                .is_ok()
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
+use windmill_common::client_ip::{AttributedClientIp, ClientIp};
 
 use windmill_api_auth::ApiAuthed;
 
@@ -46,15 +47,20 @@ use tracing::Instrument;
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
 use windmill_common::audit::AuditAuthor;
-use windmill_common::auth::{safe_token_prefix, TOKEN_PREFIX_LEN};
-use windmill_common::global_settings::AUTOMATE_USERNAME_CREATION_SETTING;
+use windmill_common::auth::{
+    hash_token, lock_mcp_oauth_grants, safe_token_prefix, TOKEN_PREFIX_LEN,
+};
+use windmill_common::global_settings::{
+    load_value_from_global_settings, parse_max_token_expiration_days,
+    AUTOMATE_USERNAME_CREATION_SETTING, MAX_TOKEN_EXPIRATION_DAYS_SETTING,
+};
 use windmill_common::oauth2::InstanceEvent;
 use windmill_common::per_minute_counter::PerMinuteCounter;
 use windmill_common::users::truncate_token;
 use windmill_common::users::COOKIE_NAME;
 use windmill_common::users::{
-    username_to_permissioned_as, PERMISSIONED_AS_MAX_LEN, SUPERADMIN_NOTIFICATION_EMAIL,
-    SUPERADMIN_SECRET_EMAIL, SUPERADMIN_SYNC_EMAIL, VALID_EMAIL,
+    username_to_permissioned_as, EMAIL_COLUMN_MAX_LEN, PERMISSIONED_AS_MAX_LEN,
+    SUPERADMIN_NOTIFICATION_EMAIL, SUPERADMIN_SECRET_EMAIL, SUPERADMIN_SYNC_EMAIL, VALID_EMAIL,
 };
 use windmill_common::utils::paginate;
 use windmill_common::worker::CLOUD_HOSTED;
@@ -119,6 +125,7 @@ pub fn global_service() -> Router {
         .route("/exists/{email}", get(exists_email))
         .route("/email", get(get_email))
         .route("/whoami", get(global_whoami))
+        .nest("/totp", crate::totp::service())
         .route("/list_invites", get(list_invites))
         .route("/decline_invite", post(decline_invite))
         .route("/accept_invite", post(accept_invite))
@@ -135,11 +142,38 @@ pub fn global_service() -> Router {
             post(update_token_scopes),
         )
         .route(
+            "/tokens/update_limits/{token_prefix}",
+            post(update_token_limits),
+        )
+        .route(
             "/tokens/update_label/{token_prefix}",
             post(update_token_label),
         )
         .route("/tokens/list", get(list_tokens))
+        .route("/tokens/risk_counts", get(token_risk_counts))
+        .route(
+            "/tokens/risk_counts_as_super_admin",
+            get(token_risk_counts_as_super_admin),
+        )
+        .route(
+            "/tokens/list_as_super_admin",
+            get(list_tokens_as_super_admin),
+        )
+        .route(
+            "/tokens/delete_as_super_admin/{email}/{token_prefix}",
+            delete(delete_token_as_super_admin),
+        )
         .route("/tokens/impersonate", post(impersonate))
+        .route("/login_links", post(create_login_link))
+        .route(
+            "/cloud_trial_offer",
+            post(set_cloud_trial_offer).get(get_cloud_trial_offer),
+        )
+        .route("/cloud_trial_offer/go", post(go_cloud_trial_offer))
+        .route(
+            "/onboarding_profile",
+            post(set_onboarding_profile).get(get_onboarding_profile),
+        )
         .route("/usage", get(get_usage))
         .route("/all_runnables", get(get_all_runnables))
         .route("/refresh_token", get(refresh_token))
@@ -155,9 +189,12 @@ pub fn global_service() -> Router {
 pub fn make_unauthed_service() -> Router {
     Router::new()
         .route("/login", post(login))
+        .route("/login/totp/setup", post(login_totp_setup))
+        .route("/login/totp/enable", post(login_totp_enable))
         .route("/logout", post(logout).get(logout))
         .route("/is_first_time_setup", get(is_first_time_setup))
         .route("/request_password_reset", post(request_password_reset))
+        .route("/login_link/{token}", get(consume_login_link))
         .route("/is_smtp_configured", get(is_smtp_configured))
         .route(
             "/is_password_login_disabled",
@@ -248,6 +285,7 @@ pub struct WorkspaceInvite {
     pub email: String,
     pub is_admin: bool,
     pub operator: bool,
+    pub role: String,
     pub parent_workspace_id: Option<String>,
 }
 
@@ -255,11 +293,14 @@ pub struct WorkspaceInvite {
 #[derive(Deserialize)]
 pub struct NewUser {
     pub email: String,
-    pub password: String,
+    /// Required when `login_type` is `password` (the default), ignored otherwise.
+    pub password: Option<String>,
     pub super_admin: bool,
     pub name: Option<String>,
     pub company: Option<String>,
     pub skip_email: Option<bool>,
+    /// `password`, `pending_oauth`, or a configured OAuth login client key.
+    pub login_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -284,7 +325,10 @@ pub struct EditUser {
 #[derive(Deserialize)]
 pub struct EditWorkspaceUser {
     pub is_admin: Option<bool>,
+    /// Legacy role selector: `true` is the `operator` role, `false` `developer`. `role` wins.
     pub operator: Option<bool>,
+    /// The member's role, one of the workspace's roles.
+    pub role: Option<String>,
     pub disabled: Option<bool>,
 }
 
@@ -309,6 +353,11 @@ pub struct TruncatedToken {
     pub scopes: Option<Vec<String>>,
     pub workspace_id: Option<String>,
     pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_ips: Option<Vec<String>>,
+    pub admin: bool,
+    pub super_admin: bool,
+    pub risks: Vec<String>,
 }
 
 // NewToken is re-exported from windmill-api-auth above
@@ -317,6 +366,8 @@ pub struct TruncatedToken {
 pub struct Login {
     pub email: String,
     pub password: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
 }
 
 lazy_static::lazy_static! {
@@ -397,7 +448,9 @@ async fn list_users(
     let rows = sqlx::query_as!(
         User,
         "
-        SELECT workspace_id, username, email, is_admin, created_at, operator, disabled, role, added_via, is_service_account
+        SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
+               COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
+               added_via, is_service_account
           FROM usr
          WHERE workspace_id = $1
          ORDER BY email
@@ -473,7 +526,7 @@ async fn list_user_usage(
             "
     SELECT usr.email, usage.executions
         FROM usr, LATERAL (
-            SELECT COALESCE(SUM(c.duration_ms + 1000)/1000 , 0)::BIGINT executions
+            SELECT COALESCE(SUM(COALESCE((c.extras->>'wac_last_segment_ms')::bigint, c.duration_ms) + 1000)/1000 , 0)::BIGINT executions
                 FROM v2_job_completed c JOIN v2_job j USING (id)
                 WHERE j.workspace_id = $1
                 AND j.kind NOT IN ('flow', 'flowpreview', 'flownode', 'singlestepflow')
@@ -510,7 +563,7 @@ async fn list_users_as_super_admin(
     let rows = if active_only.is_some_and(|x| x) {
         sqlx::query_as!(
             GlobalUserInfo,
-            r#"WITH active_users AS (SELECT distinct username as email FROM (SELECT username, timestamp, operation FROM audit_partitioned UNION ALL SELECT username, timestamp, operation FROM audit) AS a WHERE timestamp > NOW() - INTERVAL '1 month' AND (operation = 'users.login' OR operation = 'oauth.login' OR operation = 'users.token.refresh')),
+            r#"WITH active_users AS (SELECT distinct username as email FROM audit_partitioned WHERE timestamp > NOW() - INTERVAL '1 month' AND (operation = 'users.login' OR operation = 'oauth.login' OR operation = 'users.token.refresh')),
             authors as (SELECT distinct email FROM usr WHERE usr.operator IS false)
             SELECT email as "email!", (email NOT IN (SELECT email FROM authors)) as operator_only, NULL::bool as is_workspace_admin, login_type::text, verified as "verified!", super_admin as "super_admin!", devops as "devops!", name, company, username, first_time_user as "first_time_user!", role_source as "role_source!", disabled as "disabled!", NULL::text as workspace_id
             FROM password
@@ -619,6 +672,7 @@ async fn list_invites(
             workspace_invite.email,
             workspace_invite.is_admin,
             workspace_invite.operator,
+            COALESCE(workspace_invite.workspace_role, CASE WHEN workspace_invite.operator THEN 'operator' ELSE 'developer' END) AS \"role!\",
             workspace.parent_workspace_id
         FROM workspace_invite JOIN workspace ON workspace_invite.workspace_id = workspace.id WHERE email = $1",
         authed.email
@@ -716,14 +770,20 @@ async fn logout(
 }
 
 async fn is_valid_logout_redirect(rd: &str) -> bool {
-    // Allow relative paths (same-origin redirects)
-    if rd.starts_with('/') && !rd.starts_with("//") {
-        return true;
+    if rd.starts_with('/') {
+        return same_origin_rd(Some(rd.to_string())).is_some();
+    }
+    if rd.chars().any(|c| c.is_ascii_control()) {
+        return false;
     }
     let parsed = match url::Url::parse(rd) {
         Ok(u) => u,
         Err(_) => return false,
     };
+    // Before the host check: `javascript://windmill.dev/...` has host `windmill.dev`.
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     let host: &str = match parsed.host_str() {
         Some(h) => h,
         None => return false,
@@ -748,7 +808,17 @@ async fn whoami(
     authed: ApiAuthed,
 ) -> JsonResult<UserInfo> {
     let is_guest = windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref());
-    let ApiAuthed { username, email, is_admin, groups, folders, .. } = authed;
+    let ApiAuthed {
+        username,
+        email,
+        is_admin,
+        is_operator,
+        groups,
+        folders,
+        mcp_client,
+        super_admin_withheld,
+        ..
+    } = authed;
     // A guest would otherwise fall through to the non-member branch below and be
     // handed a `superadmin` role. Answer it here, as the operator-shaped identity it is.
     if is_guest {
@@ -777,6 +847,31 @@ async fn whoami(
     // never happen, but guard against it so a non-member superadmin is never
     // shown another member's identity/role.
     if let Some(user) = user.filter(|u| u.email == email) {
+        // The frontend gates pages on `operator`, so it reports what `caller_capabilities`
+        // decides rather than the raw column: an admin (or superadmin) whose row still carries
+        // `operator` holds everything. Admin and superadmin are the credential's, which a token
+        // may withhold.
+        let user = UserInfo {
+            operator: is_operator && !is_admin,
+            is_admin,
+            is_super_admin: user.is_super_admin && !super_admin_withheld,
+            ..user
+        };
+        // An external MCP token brings its own groups, which the request and the jobs it starts
+        // act with, so report those rather than the stored memberships.
+        if mcp_client.is_some() {
+            return Ok(Json(UserInfo {
+                groups,
+                folders_read: folders.iter().map(|x| x.0.clone()).collect(),
+                folders_owners: folders
+                    .iter()
+                    .filter(|x| x.2)
+                    .map(|x| x.0.clone())
+                    .collect(),
+                folders: folders.into_iter().filter(|x| x.1).map(|x| x.0).collect(),
+                ..user
+            }));
+        }
         Ok(Json(user))
     } else {
         Ok(Json(UserInfo {
@@ -809,7 +904,7 @@ async fn whoami(
 
 async fn global_whoami(
     Extension(db): Extension<DB>,
-    ApiAuthed { email, .. }: ApiAuthed,
+    ApiAuthed { email, super_admin_withheld, .. }: ApiAuthed,
     Tokened { token }: Tokened,
 ) -> JsonResult<GlobalUserInfo> {
     let user = sqlx::query_as!(
@@ -823,7 +918,11 @@ async fn global_whoami(
     .map_err(|e| Error::internal_err(format!("fetching global identity: {e:#}")))?;
 
     if let Some(user) = user {
-        Ok(Json(user))
+        // The credential's rights, which a token may withhold.
+        Ok(Json(GlobalUserInfo {
+            super_admin: user.super_admin && !super_admin_withheld,
+            ..user
+        }))
     } else if std::env::var("SUPERADMIN_SECRET").ok() == Some(token) {
         Ok(Json(GlobalUserInfo {
             email: email.clone(),
@@ -920,12 +1019,13 @@ pub struct User2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_via: Option<serde_json::Value>,
     pub is_service_account: bool,
+    pub workspace_role: Option<String>,
 }
 
 async fn get_user(w_id: &str, username: &str, db: &DB) -> Result<Option<UserInfo>> {
     let user = sqlx::query_as!(
         User2,
-        "SELECT usr.*, COALESCE(password.super_admin, false) as \"super_admin!\", password.name FROM usr LEFT JOIN password ON usr.email = password.email Where usr.username = $1 AND workspace_id = $2
+        "SELECT usr.workspace_id, usr.email, usr.username, usr.is_admin, usr.created_at, usr.operator, usr.disabled, usr.role, usr.added_via, usr.is_service_account, usr.workspace_role, COALESCE(password.super_admin, false) as \"super_admin!\", password.name FROM usr LEFT JOIN password ON usr.email = password.email Where usr.username = $1 AND workspace_id = $2
         ",
         username,
         w_id
@@ -955,7 +1055,10 @@ async fn get_user(w_id: &str, username: &str, db: &DB) -> Result<Option<UserInfo
         created_at: usr.created_at,
         operator: usr.operator,
         disabled: usr.disabled,
-        role: usr.role,
+        role: Some(windmill_common::roles::resolve_role_name(
+            usr.workspace_role,
+            usr.operator,
+        )),
         folders_read: folders.clone().into_iter().map(|x| x.0).collect(),
         folders: folders
             .clone()
@@ -1065,8 +1168,6 @@ async fn decline_invite(
     }
 }
 
-pub use windmill_common::usernames::VALID_USERNAME;
-
 async fn accept_invite(
     authed: ApiAuthed,
     Extension(webhook): Extension<WebhookShared>,
@@ -1076,7 +1177,7 @@ async fn accept_invite(
     let mut tx = db.begin().await?;
 
     let r = sqlx::query!(
-        "DELETE FROM workspace_invite WHERE workspace_id = $1 AND email = $2 RETURNING is_admin, operator",
+        "DELETE FROM workspace_invite WHERE workspace_id = $1 AND email = $2 RETURNING is_admin, operator, workspace_role",
         nu.workspace_id,
         authed.email,
     )
@@ -1113,6 +1214,16 @@ async fn accept_invite(
             tx,
         )
         .await?;
+        if let Some(role) = &r.workspace_role {
+            sqlx::query!(
+                "UPDATE usr SET workspace_role = $1 WHERE workspace_id = $2 AND username = $3",
+                role,
+                &nu.workspace_id,
+                &username
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
 
         audit_log(
             &mut *tx,
@@ -1200,11 +1311,7 @@ async fn join_workspace<'c>(
             )));
         }
 
-        if !VALID_USERNAME.is_match(&username) {
-            return Err(windmill_common::error::Error::BadRequest(format!(
-                "Usermame can only contain alphanumeric characters and underscores and must start with a letter"
-            )));
-        }
+        windmill_common::usernames::validate_username(&username)?;
         username.to_string()
     };
 
@@ -1223,6 +1330,14 @@ async fn join_workspace<'c>(
             authed.email, w_id
         )));
     }
+
+    windmill_common::workspaces::check_new_member_sso(
+        &mut *tx,
+        &w_id,
+        &authed.email,
+        Some(&username),
+    )
+    .await?;
 
     sqlx::query!(
         "INSERT INTO usr
@@ -1261,6 +1376,10 @@ async fn join_workspace<'c>(
 async fn leave_instance(Extension(db): Extension<DB>, authed: ApiAuthed) -> Result<String> {
     forbid_job_token_account_destruction(&authed)?;
     let mut tx = db.begin().await?;
+    revoke_mcp_oauth_grants(&mut *tx, &authed.email, None).await?;
+    sqlx::query!("DELETE FROM token WHERE email = $1", &authed.email)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query!("DELETE FROM password WHERE email = $1", &authed.email)
         .execute(&mut *tx)
         .await?;
@@ -1290,7 +1409,10 @@ async fn get_workspace_user(
 
     let user = sqlx::query_as!(
         User,
-        "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled, role, added_via, is_service_account FROM usr WHERE username = $1 AND workspace_id = $2",
+        "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
+                COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
+                added_via, is_service_account
+         FROM usr WHERE username = $1 AND workspace_id = $2",
         &username_to_update,
         &w_id
     )
@@ -1308,20 +1430,30 @@ async fn update_workspace_user(
     Path((w_id, username_to_update)): Path<(String, String)>,
     Json(eu): Json<EditWorkspaceUser>,
 ) -> Result<String> {
-    let mut tx = db.begin().await?;
-
     require_admin(authed.is_admin, &authed.username)?;
+
+    #[cfg(feature = "enterprise")]
+    let seat_baseline = windmill_common::ee_oss::seat_cap_baseline(&db).await?;
+    let mut tx = db.begin().await?;
 
     update_workspace_user_internal(
         &w_id,
         &username_to_update,
         eu.is_admin,
         eu.operator,
+        eu.role,
         eu.disabled,
         &mut tx,
         Some(&authed),
     )
     .await?;
+
+    #[cfg(feature = "enterprise")]
+    if let Some(msg) =
+        windmill_common::ee_oss::check_seat_cap_for_role_change(&seat_baseline, &mut tx).await?
+    {
+        return Err(Error::BadRequest(msg));
+    }
 
     let user_email = sqlx::query_scalar!(
         "SELECT email FROM usr WHERE username = $1 AND workspace_id = $2",
@@ -1400,65 +1532,44 @@ async fn convert_user_to_group(
         ));
     }
 
-    // Determine the group with highest precedence (same logic as reconcile_workspace_instance_groups)
-    let roles: std::collections::HashMap<String, String> =
-        if let Some(roles_json) = &eligible_groups[0].instance_groups_roles {
-            serde_json::from_value(roles_json.clone()).unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
+    let roles: std::collections::HashMap<String, String> = eligible_groups[0]
+        .instance_groups_roles
+        .clone()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let group_names: Vec<String> = eligible_groups
+        .iter()
+        .map(|g| g.group_name.clone())
+        .collect();
+    let role_order: Vec<String> = windmill_common::roles::workspace_roles_on(&mut *tx, &w_id)
+        .await?
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    let (primary_group_name, is_admin, role) =
+        windmill_common::users::compute_highest_workspace_role(
+            &group_names,
+            &group_names,
+            &roles,
+            &role_order,
+        );
 
-    let mut best_group = &eligible_groups[0].group_name;
-    let mut best_precedence = 0u8;
-
-    for group in &eligible_groups {
-        let default_role = "developer".to_string();
-        let role = roles.get(&group.group_name).unwrap_or(&default_role);
-
-        let precedence = match role.as_str() {
-            "admin" => 3,
-            "developer" => 2,
-            "operator" => 1,
-            _ => 2,
-        };
-
-        if precedence > best_precedence {
-            best_precedence = precedence;
-            best_group = &group.group_name;
-        }
-    }
-
-    let primary_group_name = best_group;
-
-    // Determine role from group configuration using the selected primary group
-    let default_role = "developer".to_string();
-    let role = roles
-        .get(primary_group_name)
-        .unwrap_or(&default_role)
-        .as_str();
-
-    let (is_admin, is_operator) = match role {
-        "admin" => (true, false),
-        "operator" => (false, true),
-        _ => (false, false),
-    };
-
-    // Update user with instance group information
     let instance_group_source = serde_json::json!({
         "source": "instance_group",
         "group": primary_group_name
     });
 
     sqlx::query!(
-        "UPDATE usr SET added_via = $1, is_admin = $2, operator = $3 WHERE username = $4 AND workspace_id = $5",
+        "UPDATE usr SET added_via = $1, is_admin = $2 WHERE username = $3 AND workspace_id = $4",
         instance_group_source,
         is_admin,
-        is_operator,
         username_to_convert,
         &w_id
     )
     .execute(&mut *tx)
     .await?;
+    set_workspace_role(&mut tx, &w_id, &username_to_convert, &role).await?;
+    let role = if is_admin { "admin" } else { role.as_str() };
 
     audit_log(
         &mut *tx,
@@ -1505,6 +1616,13 @@ async fn update_user(
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
     let mut tx = db.begin().await?;
 
+    // What this request changes, for the audit entry: a super-admin grant must be visible in the
+    // audit log (and its stdout/OTEL copy), not just a parameterless "users.update".
+    let audit_super_admin = eu.is_super_admin.map(|b| b.to_string());
+    let audit_devops = eu.is_devops.map(|b| b.to_string());
+    let audit_disabled = eu.disabled.map(|b| b.to_string());
+    let audit_name_changed = eu.name.is_some();
+
     let mut new_super_admin: Option<bool> = None;
     if let Some(sa) = eu.is_super_admin {
         sqlx::query_scalar!(
@@ -1544,9 +1662,10 @@ async fn update_user(
         )
         .execute(&mut *tx)
         .await?;
-        // Update super_admin flag on non-session tokens (webhooks, API tokens, etc.)
+        // A demotion strips superadmin from every other token; a promotion grants it to none,
+        // since a token carries superadmin rights only when it was minted asking for them.
         sqlx::query!(
-            "UPDATE token SET super_admin = $1 WHERE email = $2 AND label != 'session'",
+            "UPDATE token SET super_admin = false WHERE email = $2 AND label != 'session' AND NOT $1",
             sa,
             &email_to_update
         )
@@ -1611,7 +1730,7 @@ async fn update_user(
                     .execute(&mut *tx)
                     .await?;
                     sqlx::query!(
-                        "UPDATE token SET super_admin = $1 WHERE email = $2 AND label != 'session'",
+                        "UPDATE token SET super_admin = false WHERE email = $2 AND label != 'session' AND NOT $1",
                         sa,
                         &email_to_update
                     )
@@ -1650,6 +1769,7 @@ async fn update_user(
         .execute(&mut *tx)
         .await?;
         if d {
+            revoke_mcp_oauth_grants(&mut *tx, &email_to_update, None).await?;
             // Delete all tokens for immediate session revocation
             sqlx::query!("DELETE FROM token WHERE email = $1", &email_to_update)
                 .execute(&mut *tx)
@@ -1657,6 +1777,19 @@ async fn update_user(
         }
     }
 
+    let mut audit_params: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    if let Some(v) = audit_super_admin.as_deref() {
+        audit_params.insert("super_admin", v);
+    }
+    if let Some(v) = audit_devops.as_deref() {
+        audit_params.insert("devops", v);
+    }
+    if let Some(v) = audit_disabled.as_deref() {
+        audit_params.insert("disabled", v);
+    }
+    if audit_name_changed {
+        audit_params.insert("name_changed", "true");
+    }
     audit_log(
         &mut *tx,
         &authed,
@@ -1664,7 +1797,7 @@ async fn update_user(
         ActionKind::Update,
         "global",
         Some(&email_to_update),
-        None,
+        (!audit_params.is_empty()).then_some(audit_params),
     )
     .await?;
     tx.commit().await?;
@@ -1681,6 +1814,7 @@ async fn delete_user(
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
     let mut tx = db.begin().await?;
 
+    revoke_mcp_oauth_grants(&mut *tx, &email_to_delete, None).await?;
     sqlx::query!("DELETE FROM token WHERE email = $1", &email_to_delete)
         .execute(&mut *tx)
         .await?;
@@ -1689,21 +1823,36 @@ async fn delete_user(
         .await?;
     windmill_common::user_drafts::delete_drafts_of_email(&mut *tx, &email_to_delete).await?;
 
-    let usernames = sqlx::query_scalar!(
-        "DELETE FROM usr WHERE email = $1 RETURNING username",
+    let memberships = sqlx::query!(
+        "DELETE FROM usr WHERE email = $1 RETURNING username, workspace_id",
         &email_to_delete
     )
     .fetch_all(&mut *tx)
     .await?;
 
-    for username in usernames {
+    for row in memberships {
+        let username = row.username;
+        // A tenant list names a principal of its workspace, so the name has to be freed in every
+        // workspace this account belonged to: a later account taking the username would otherwise
+        // inherit the data table access it had.
+        windmill_common::workspaces::remove_datatable_tenant_in_workspace(
+            &mut tx,
+            &row.workspace_id,
+            &format!("u/{username}"),
+        )
+        .await?;
+
         sqlx::query!("DELETE FROM password WHERE email = $1", &email_to_delete)
             .execute(&mut *tx)
             .await?;
 
-        sqlx::query!("DELETE FROM usr_to_group WHERE usr = $1", &username)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query!(
+            "DELETE FROM usr_to_group WHERE usr = $1 AND workspace_id = $2",
+            &username,
+            &row.workspace_id
+        )
+        .execute(&mut *tx)
+        .await?;
 
         sqlx::query!(
             "DELETE FROM workspace_invite WHERE email = $1",
@@ -1744,7 +1893,6 @@ struct ChangeUserEmail {
 /// `varchar(50)`, and `v2_job.permissioned_as` in a `varchar(55)`; every other email column is
 /// `varchar(255)`. The strictest of the two bounds is used for all of them.
 const SHORT_EMAIL_COLUMN_MAX_LEN: usize = 50;
-const EMAIL_COLUMN_MAX_LEN: usize = 255;
 
 /// Move an account to a new email address, in place: the `password` row (and with it the
 /// instance-wide username, the role and the login type) is kept and every email-keyed row is
@@ -1999,6 +2147,17 @@ async fn change_user_email(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query("DELETE FROM recent_run_hidden_item WHERE email = $1")
+        .bind(&new_email)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("UPDATE recent_run_hidden_item SET email = $1 WHERE email = $2")
+        .bind(&new_email)
+        .bind(&old_email)
+        .execute(&mut *tx)
+        .await?;
+
     // ---- credentials ---- (a password reset link was mailed to the old address)
     sqlx::query!("DELETE FROM magic_link WHERE email = $1", &old_email)
         .execute(&mut *tx)
@@ -2093,6 +2252,15 @@ async fn change_user_email(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "UPDATE resource SET value = jsonb_set(value, '{on_behalf_of}', to_jsonb($1::text))
+         WHERE resource_type = 'ai_agent' AND value->>'on_behalf_of' = $2",
+    )
+    .bind(&new_principal)
+    .bind(&old_principal)
+    .execute(&mut *tx)
+    .await?;
+
     sqlx::query!(
         "UPDATE script SET on_behalf_of = $1 WHERE on_behalf_of = $2",
         &new_principal,
@@ -2145,6 +2313,28 @@ async fn change_user_email(
         r#"UPDATE draft SET value = to_json(jsonb_set(to_jsonb(value), ARRAY['on_behalf_of'], to_jsonb($1::text))) WHERE typ IN ('script', 'flow') AND value->>'on_behalf_of' = $2"#,
         &new_principal,
         &old_principal
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // An app draft carries a copy of the deployed policy, principal included.
+    sqlx::query!(
+        r#"UPDATE draft SET value = to_json(jsonb_set(to_jsonb(value), ARRAY['policy', 'on_behalf_of'], to_jsonb($1::text))) WHERE typ IN ('app', 'raw_app') AND value->'policy'->>'on_behalf_of' = $2"#,
+        &new_principal,
+        &old_principal
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // A raw-app draft persists the address the client read back too. The deploy sends it beside
+    // the principal, where an address naming somebody else is rejected — and unlike a live read
+    // it never refreshes on its own. Same group guard as the deployed policy above, plus the
+    // `IS NULL` arm: without it the predicate is `NULL` for a draft with no principal, which is
+    // neither true nor false, so those rows would be skipped.
+    sqlx::query!(
+        r#"UPDATE draft SET value = to_json(jsonb_set(to_jsonb(value), ARRAY['policy', 'on_behalf_of_email'], to_jsonb($1::text))) WHERE typ IN ('app', 'raw_app') AND value->'policy'->>'on_behalf_of_email' = $2 AND (value->'policy'->>'on_behalf_of' IS NULL OR value->'policy'->>'on_behalf_of' NOT LIKE 'g/%')"#,
+        &new_email,
+        &old_email
     )
     .execute(&mut *tx)
     .await?;
@@ -2326,9 +2516,9 @@ async fn change_user_email(
     )
     .await?;
 
-    // Read back inside the transaction: the address is derived at dispatch through a cache
-    // that nothing else evicts, so without this a job pushed in the next 60s would resolve
-    // the old address and with it the wrong superadmin flag and instance groups.
+    // Read back inside the transaction so this process can evict its own keys immediately.
+    // `notify_user_email_change` reaches every replica for the same change, but asynchronously,
+    // and this one is the replica that just served the request.
     let memberships =
         sqlx::query_scalar!("SELECT workspace_id FROM usr WHERE email = $1", &new_email)
             .fetch_all(&mut *tx)
@@ -2356,15 +2546,29 @@ lazy_static::lazy_static! {
 }
 
 /// Internal helper for updating workspace user permissions - used by both API and system operations
+///
+/// `role` names one of the workspace's roles; without it, the legacy `operator` flag selects the
+/// `operator` or `developer` role. Admin is a flag on top of the role, so it is set independently.
 pub async fn update_workspace_user_internal(
     w_id: &str,
     username_to_update: &str,
     is_admin: Option<bool>,
     operator: Option<bool>,
+    role: Option<String>,
     disabled: Option<bool>,
     tx: &mut Transaction<'_, Postgres>,
     authed: Option<&ApiAuthed>, // None for system operations
 ) -> Result<()> {
+    if role.is_none() && is_admin == Some(true) && operator == Some(true) {
+        return Err(Error::BadRequest(
+            "A user cannot be both admin and operator".to_string(),
+        ));
+    }
+    // The legacy selector made admin and operator one choice: granting operator demoted.
+    let is_admin = match (&role, is_admin, operator) {
+        (None, None, Some(true)) => Some(false),
+        _ => is_admin,
+    };
     if let Some(a) = is_admin {
         sqlx::query_scalar!(
             "UPDATE usr SET is_admin = $1 WHERE username = $2 AND workspace_id = $3",
@@ -2375,15 +2579,20 @@ pub async fn update_workspace_user_internal(
         .execute(&mut **tx)
         .await?;
     }
-    if let Some(a) = operator {
-        sqlx::query_scalar!(
-            "UPDATE usr SET operator = $1 WHERE username = $2 AND workspace_id = $3",
-            a,
-            username_to_update,
-            w_id
-        )
-        .execute(&mut **tx)
-        .await?;
+    // A legacy payload granting admin also cleared `operator`; keep that, as the default role.
+    let role = match (role, is_admin, operator) {
+        (Some(role), _, _) => Some(role),
+        (None, _, Some(true)) => Some(windmill_common::roles::OPERATOR_ROLE.to_string()),
+        (None, Some(true), _) | (None, _, Some(false)) => {
+            let roles = windmill_common::roles::workspace_roles_on(&mut **tx, w_id).await?;
+            Some(windmill_common::roles::default_role_name(
+                roles.iter().map(|r| r.name.as_str()),
+            ))
+        }
+        _ => None,
+    };
+    if let Some(role) = role {
+        set_workspace_role(tx, w_id, username_to_update, &role).await?;
     }
     if let Some(a) = disabled {
         sqlx::query_scalar!(
@@ -2413,6 +2622,39 @@ pub async fn update_workspace_user_internal(
     Ok(())
 }
 
+/// Gives a member role `role`, which must be one of the workspace's roles. `usr.operator` is
+/// kept as "this role cannot write code", the reading clients that predate roles give it.
+///
+/// AUTHORIZATION: changes what the member may do and checks nothing. Callers MUST have verified
+/// that the caller is an admin of `w_id`, or run as trusted server-side code (instance group sync,
+/// invite acceptance).
+pub async fn set_workspace_role(
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+    username: &str,
+    role: &str,
+) -> Result<()> {
+    let caps = windmill_common::roles::workspace_roles_on(&mut **tx, w_id)
+        .await?
+        .iter()
+        .find(|r| r.name == role)
+        .map(|r| r.capabilities)
+        .ok_or_else(|| {
+            Error::BadRequest(format!("role `{role}` is not defined in workspace {w_id}"))
+        })?;
+    sqlx::query!(
+        "UPDATE usr SET workspace_role = $1, operator = $2 WHERE username = $3 AND workspace_id = $4",
+        role,
+        !caps.code,
+        username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?;
+    windmill_common::roles::invalidate_member_role_cache(w_id, username);
+    Ok(())
+}
+
 /// Internal helper for deleting workspace users - used by both API and system operations
 pub async fn delete_workspace_user_internal(
     w_id: &str,
@@ -2421,6 +2663,16 @@ pub async fn delete_workspace_user_internal(
     tx: &mut Transaction<'_, Postgres>,
     authed: Option<&ApiAuthed>, // None for system operations
 ) -> Result<()> {
+    revoke_mcp_oauth_grants(&mut **tx, email_to_delete, Some(w_id)).await?;
+    // Same reasoning as the `extra_perms` sweep below: a freed username must not stay named
+    // anywhere that grants access, tenant lists included.
+    windmill_common::workspaces::remove_datatable_tenant_in_workspace(
+        tx,
+        w_id,
+        &format!("u/{username_to_delete}"),
+    )
+    .await?;
+
     // ---- Clean up extra_perms referencing this user ----
     let extra_perms_tables = [
         "script",
@@ -2480,6 +2732,12 @@ pub async fn delete_workspace_user_internal(
     .execute(&mut **tx)
     .await?;
 
+    sqlx::query("DELETE FROM recent_run_hidden_item WHERE email = $1 AND workspace_id = $2")
+        .bind(email_to_delete)
+        .bind(w_id)
+        .execute(&mut **tx)
+        .await?;
+
     sqlx::query!(
         "DELETE FROM input WHERE created_by = $1 AND workspace_id = $2",
         username_to_delete,
@@ -2499,6 +2757,14 @@ pub async fn delete_workspace_user_internal(
     // ---- Delete user records ----
     sqlx::query_scalar!(
         "DELETE FROM usr WHERE email = $1 AND workspace_id = $2",
+        email_to_delete,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query!(
+        "DELETE FROM remote_deploy_token WHERE email = $1 AND workspace_id = $2",
         email_to_delete,
         w_id
     )
@@ -2538,9 +2804,9 @@ pub async fn delete_workspace_user_internal(
     Ok(())
 }
 
-/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove non-admin members
-/// from the fork they created, so that adding the wrong collaborator is theirs to undo rather than
-/// an admin's. Never on a root workspace, and never against an admin of the fork — the counterpart
+/// Non-admin path for `delete_workspace_user`: the creator of a fork may remove developers from
+/// the fork they created, so that adding the wrong collaborator is theirs to undo rather than an
+/// admin's. Never on a root workspace, and never against any other role of the fork — the counterpart
 /// of the add grant, whose bounds are spelled out on `add_user` in `windmill-api-workspaces`.
 ///
 /// `target_is_admin` must come from a row locked by the caller's deletion transaction: the grant
@@ -2568,6 +2834,26 @@ async fn authorize_fork_owner_delete_user(
         )));
     }
 
+    // Only the developers the add grant could seat: removing a member an admin of the fork
+    // restricted would let the creator re-add them as a developer.
+    let target_role = sqlx::query_as::<_, (Option<String>, bool)>(
+        "SELECT workspace_role, operator FROM usr WHERE workspace_id = $1 AND username = $2",
+    )
+    .bind(w_id)
+    .bind(username_to_delete)
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(|(role, operator)| windmill_common::roles::resolve_role_name(role, operator));
+    if target_role
+        .as_deref()
+        .is_some_and(|r| r != windmill_common::roles::DEVELOPER_ROLE)
+    {
+        return Err(Error::PermissionDenied(format!(
+            "as the creator of fork {w_id} you can only remove developers; ask an admin of {w_id} \
+             to remove {username_to_delete}"
+        )));
+    }
+
     Ok(())
 }
 
@@ -2577,6 +2863,19 @@ async fn delete_workspace_user(
     Path((w_id, username_to_delete)): Path<(String, String)>,
 ) -> Result<String> {
     let mut tx = db.begin().await?;
+
+    // The account row before the membership row, the order `delete_user` takes them in, since
+    // the revoke in `delete_workspace_user_internal` locks it (`lock_mcp_oauth_grants`).
+    if let Some(email) = sqlx::query_scalar!(
+        "SELECT email FROM usr WHERE username = $1 AND workspace_id = $2",
+        username_to_delete,
+        &w_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        lock_mcp_oauth_grants(&mut *tx, &email, true).await?;
+    }
 
     // Locked so that the authorization below and the delete it guards see the same row.
     let target = sqlx::query!(
@@ -2647,6 +2946,10 @@ async fn set_login_type(
     .execute(&mut *tx)
     .await?;
 
+    if et.login_type == "password" {
+        windmill_common::workspaces::check_password_login_allowed(&mut *tx, &email).await?;
+    }
+
     audit_log(
         &mut *tx,
         &authed,
@@ -2665,13 +2968,139 @@ async fn set_login_type(
     ))
 }
 
+struct PasswordAccount {
+    email: String,
+    super_admin: bool,
+    totp_enabled: bool,
+}
+
+fn login_audit_author(email: &str) -> AuditAuthor {
+    AuditAuthor {
+        email: email.to_string(),
+        username: email.to_string(),
+        username_override: None,
+        token_prefix: None,
+    }
+}
+
+/// The account a password login names, once its password matched, with the transaction the
+/// login continues in. A mismatch and an unknown email fail alike, and count against the login
+/// rate limit, which is checked before any connection is taken.
+async fn verify_password_login<'c>(
+    db: &DB,
+    client_ip: Option<std::net::IpAddr>,
+    argon2: &Argon2<'_>,
+    email: &str,
+    password: &str,
+) -> Result<(Transaction<'c, Postgres>, PasswordAccount)> {
+    if windmill_common::global_settings::DISABLE_PASSWORD_LOGIN
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(Error::BadRequest(
+            "Password login is disabled on this instance".to_string(),
+        ));
+    }
+
+    windmill_common::login_rate_limit::check_and_increment_login_attempt(client_ip, email)?;
+
+    let mut tx = db.begin().await?;
+    let row: Option<(String, String, bool, bool)> = sqlx::query_as(
+        "SELECT email, password_hash, super_admin, totp_secret IS NOT NULL FROM password \
+         WHERE email = $1 AND login_type = 'password' AND disabled = false",
+    )
+    .bind(email)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    match row {
+        Some((email, hash, super_admin, totp_enabled))
+            if argon2
+                .verify_password(password.as_bytes(), hash.as_str())
+                .is_ok() =>
+        {
+            Ok((tx, PasswordAccount { email, super_admin, totp_enabled }))
+        }
+        _ => {
+            audit_log(
+                &mut *tx,
+                &login_audit_author(email),
+                "users.login_failure",
+                ActionKind::Create,
+                "global",
+                None,
+                None,
+            )
+            .await?;
+            windmill_common::login_rate_limit::record_login_failure(email);
+            Err(Error::BadRequest("Invalid login".to_string()))
+        }
+    }
+}
+
+/// Audits a wrong two-factor code and commits, unlike a wrong password: the transaction holds
+/// the wrong-code count, and a guessed code must leave a trace.
+async fn reject_totp_code(mut tx: Transaction<'_, Postgres>, email: &str) -> Error {
+    let committed = async {
+        audit_log(
+            &mut *tx,
+            &login_audit_author(email),
+            "users.login_failure",
+            ActionKind::Create,
+            "global",
+            None,
+            Some([("reason", "invalid_totp_code")].into()),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(e) = committed {
+        return e;
+    }
+    windmill_common::login_rate_limit::record_login_failure(email);
+    Error::BadRequest(crate::totp::TOTP_INVALID.to_string())
+}
+
+async fn start_password_session(
+    mut tx: Transaction<'_, Postgres>,
+    account: &PasswordAccount,
+    cookies: Cookies,
+) -> Result<String> {
+    let token = create_session_token(
+        &account.email,
+        account.super_admin,
+        None,
+        false,
+        &mut tx,
+        cookies,
+    )
+    .await?;
+    let audit_author = AuditAuthor {
+        token_prefix: Some(safe_token_prefix(&token)),
+        ..login_audit_author(&account.email)
+    };
+    audit_log(
+        &mut *tx,
+        &audit_author,
+        "users.login",
+        ActionKind::Create,
+        "global",
+        Some(&truncate_token(&token)),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
 #[allow(unreachable_code, unused_variables)]
 async fn login(
-    headers: axum::http::HeaderMap,
+    AttributedClientIp(client_ip): AttributedClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
-    Json(Login { email, password }): Json<Login>,
+    Json(Login { email, password, totp_code }): Json<Login>,
 ) -> Result<String> {
     // In `--no-auth` mode there is no real login; the frontend never needs a
     // session cookie because every request already resolves as the admin
@@ -2681,88 +3110,95 @@ async fn login(
     }
 
     let email = email.to_lowercase();
+    let (mut tx, account) =
+        verify_password_login(&db, client_ip, &argon2, &email, &password).await?;
 
-    if windmill_common::global_settings::DISABLE_PASSWORD_LOGIN
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    // Asked only once the password matched, so whether an account has a second factor is not
+    // disclosed to someone who does not know its password.
+    if account.totp_enabled {
+        let Some(code) = totp_code.filter(|c| !c.trim().is_empty()) else {
+            return Err(Error::BadRequest(crate::totp::TOTP_REQUIRED.to_string()));
+        };
+        if !crate::totp::check_login_code(&mut tx, &db, &account.email, &code).await? {
+            return Err(reject_totp_code(tx, &account.email).await);
+        }
+    } else if crate::totp::required() {
         return Err(Error::BadRequest(
-            "Password login is disabled on this instance".to_string(),
+            crate::totp::TOTP_SETUP_REQUIRED.to_string(),
         ));
     }
+    start_password_session(tx, &account, cookies).await
+}
 
-    windmill_common::login_rate_limit::check_and_increment_login_attempt(&headers, &email)?;
-
-    let mut tx = db.begin().await?;
-    let audit_author = AuditAuthor {
-        email: email.clone(),
-        username: email.clone(),
-        username_override: None,
-        token_prefix: None,
-    };
-    let email_w_h: Option<(String, String, bool)> = sqlx::query_as(
-        "SELECT email, password_hash, super_admin FROM password WHERE email = $1 AND login_type = \
-         'password' AND disabled = false",
-    )
-    .bind(&email)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    if let Some((email, hash, super_admin)) = email_w_h {
-        if argon2
-            .verify_password(password.as_bytes(), hash.as_str())
-            .is_err()
-        {
-            audit_log(
-                &mut *tx,
-                &audit_author,
-                "users.login_failure",
-                ActionKind::Create,
-                "global",
-                None,
-                None,
-            )
-            .await?;
-            windmill_common::login_rate_limit::record_login_failure(&email);
-            Err(Error::BadRequest("Invalid login".to_string()))
-        } else {
-            let token =
-                create_session_token(&email, super_admin, None, false, &mut tx, cookies).await?;
-
-            let audit_author = AuditAuthor {
-                email: email.clone(),
-                username: email.clone(),
-                username_override: None,
-                token_prefix: Some(safe_token_prefix(&token)),
-            };
-
-            audit_log(
-                &mut *tx,
-                &audit_author,
-                "users.login",
-                ActionKind::Create,
-                "global",
-                Some(&truncate_token(&token)),
-                None,
-            )
-            .await?;
-
-            tx.commit().await?;
-            Ok(token)
-        }
-    } else {
-        audit_log(
-            &mut *tx,
-            &audit_author,
-            "users.login_failure",
-            ActionKind::Create,
-            "global",
-            None,
-            None,
-        )
-        .await?;
-        windmill_common::login_rate_limit::record_login_failure(&email);
-        Err(Error::BadRequest("Invalid login".to_string()))
+/// The account a login-time enrollment is for: one without a second factor, on an instance
+/// that requires it. Anyone else enrolls from their settings, inside a session.
+async fn verify_login_enrollment<'c>(
+    db: &DB,
+    client_ip: Option<std::net::IpAddr>,
+    argon2: &Argon2<'_>,
+    email: &str,
+    password: &str,
+) -> Result<(Transaction<'c, Postgres>, PasswordAccount)> {
+    let (tx, account) = verify_password_login(db, client_ip, argon2, email, password).await?;
+    if account.totp_enabled || !crate::totp::required() {
+        return Err(Error::BadRequest(
+            "Two-factor setup at login is only for accounts that must enroll".to_string(),
+        ));
     }
+    Ok((tx, account))
+}
+
+#[derive(Deserialize)]
+struct LoginTotpSetup {
+    email: String,
+    password: String,
+}
+
+async fn login_totp_setup(
+    AttributedClientIp(client_ip): AttributedClientIp,
+    Extension(db): Extension<DB>,
+    Extension(argon2): Extension<Arc<Argon2<'_>>>,
+    Json(LoginTotpSetup { email, password }): Json<LoginTotpSetup>,
+) -> JsonResult<crate::totp::TotpSetup> {
+    let email = email.to_lowercase();
+    let (tx, account) = verify_login_enrollment(&db, client_ip, &argon2, &email, &password).await?;
+    drop(tx);
+    Ok(Json(crate::totp::begin_setup(&db, &account.email).await?))
+}
+
+#[derive(Deserialize)]
+struct LoginTotpEnable {
+    email: String,
+    password: String,
+    code: String,
+}
+
+#[derive(Serialize)]
+struct LoginRecoveryCodes {
+    recovery_codes: Vec<String>,
+}
+
+/// Turns the second factor on and starts the session in one step, so the account is never
+/// left logged in without it.
+async fn login_totp_enable(
+    AttributedClientIp(client_ip): AttributedClientIp,
+    cookies: Cookies,
+    Extension(db): Extension<DB>,
+    Extension(argon2): Extension<Arc<Argon2<'_>>>,
+    Json(LoginTotpEnable { email, password, code }): Json<LoginTotpEnable>,
+) -> JsonResult<LoginRecoveryCodes> {
+    let email = email.to_lowercase();
+    let (mut tx, account) =
+        verify_login_enrollment(&db, client_ip, &argon2, &email, &password).await?;
+    let author = login_audit_author(&account.email);
+    let Some(recovery_codes) =
+        crate::totp::finish_setup(&mut tx, &db, &account.email, &code, &author).await?
+    else {
+        return Err(reject_totp_code(tx, &account.email).await);
+    };
+    start_password_session(tx, &account, cookies).await?;
+    crate::totp::notify(&account.email, crate::totp::TotpChange::Enabled);
+    Ok(Json(LoginRecoveryCodes { recovery_codes }))
 }
 
 #[derive(Deserialize)]
@@ -2788,8 +3224,53 @@ async fn refresh_token(
                 .to_string(),
         ));
     }
+    // A session carries no IP restriction, so exchanging for one would lift it.
+    if authed.allowed_ips.is_some() {
+        return Err(Error::NotAuthorized(
+            "A token restricted to IP addresses cannot be exchanged for a session".to_string(),
+        ));
+    }
+    // A session carries every right of the account, so a token withholding some may not be
+    // exchanged for one while the account holds them.
+    if authed.admin_withheld || authed.super_admin_withheld {
+        let lifts_withheld = sqlx::query_scalar!(
+            "SELECT ($2 AND EXISTS(SELECT 1 FROM usr WHERE email = $1 AND is_admin))
+                OR ($3 AND COALESCE((SELECT super_admin FROM password WHERE email = $1), false))",
+            &authed.email,
+            authed.admin_withheld,
+            authed.super_admin_withheld,
+        )
+        .fetch_one(&db)
+        .await?
+        .unwrap_or(true);
+        if lifts_withheld {
+            return Err(Error::NotAuthorized(
+                "A token without its owner's admin or superadmin rights cannot be exchanged for \
+                 a session"
+                    .to_string(),
+            ));
+        }
+    }
+    let t_hash = windmill_common::auth::hash_token(&token);
+    // Only a live, non-impersonation row may be exchanged for a session: an impersonation must
+    // end at its 24h expiry, not become a renewable service-account session billed as active.
+    // Read the row rather than trust `authed`, which the auth cache keeps serving for up to
+    // 120s after the row expired or was swept. `jwt_` tokens have no row.
+    if !token.starts_with("jwt_") {
+        let refreshable = sqlx::query_scalar!(
+            "SELECT NOT starts_with(COALESCE(label, ''), 'impersonation:') FROM token
+             WHERE token_hash = $1 AND (expiration IS NULL OR expiration > now())",
+            &t_hash
+        )
+        .fetch_optional(&db)
+        .await?
+        .flatten()
+        .unwrap_or(false);
+        if !refreshable {
+            return Ok("this session cannot be refreshed".to_string());
+        }
+    }
     if let Some(thresh_s) = query.if_expiring_in_less_than_s {
-        let t_hash = windmill_common::auth::hash_token(&token);
         let not_expired = sqlx::query_scalar!("SELECT true FROM token WHERE token_hash = $1 and expiration IS NOT NULL and expiration > now() + $2::int * '1 sec'::interval", &t_hash, thresh_s)
             .fetch_optional(&db)
             .await?
@@ -2802,13 +3283,21 @@ async fn refresh_token(
 
     let mut tx = db.begin().await?;
 
-    let super_admin = sqlx::query_scalar!(
-        "SELECT super_admin FROM password WHERE email = $1 AND disabled = false",
+    let account = sqlx::query!(
+        "SELECT super_admin, login_type = 'password' AND totp_secret IS NULL AS \"lacks_totp!\"
+         FROM password WHERE email = $1 AND disabled = false",
         &authed.email
     )
     .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(false);
+    .await?;
+    // A session from before the instance required a second factor is not renewed, so it ends
+    // within one session lifetime and the next login goes through the setup.
+    if crate::totp::required() && account.as_ref().is_some_and(|a| a.lacks_totp) {
+        return Err(Error::BadRequest(
+            crate::totp::TOTP_SETUP_REQUIRED.to_string(),
+        ));
+    }
+    let super_admin = account.is_some_and(|a| a.super_admin);
 
     let new_token = create_session_token(
         &authed.email,
@@ -2892,8 +3381,8 @@ pub async fn create_session_token<'c>(
 
     sqlx::query!(
         "INSERT INTO token
-            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, read_only)
-            VALUES ($1, $2, $3, $4, $5, now() + ($6 || ' seconds')::interval, $7, $8, $9)",
+            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, read_only, admin)
+            VALUES ($1, $2, $3, $4, $5, now() + ($6 || ' seconds')::interval, $7, $8, $9, true)",
         t_hash,
         t_prefix,
         plaintext as Option<&str>,
@@ -2987,8 +3476,8 @@ pub async fn create_guest_session_token<'c>(
 
     sqlx::query!(
         "INSERT INTO token
-            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, workspace_id)
-            VALUES ($1, $2, $3, $4, $5, now() + ($6 || ' seconds')::interval, false, $7, $8)",
+            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, workspace_id, admin)
+            VALUES ($1, $2, $3, $4, $5, now() + ($6 || ' seconds')::interval, false, $7, $8, false)",
         t_hash,
         t_prefix,
         plaintext as Option<&str>,
@@ -3037,11 +3526,68 @@ pub async fn create_guest_session_token<'c>(
 
 // create_token_internal is re-exported from windmill-api-auth above
 
+/// Applies the instance-wide ceiling on how long a token a caller picks the lifetime of may
+/// live (`create_token`, and `impersonate` for superadmins), returning the expiration to store:
+/// the requested one while it fits, the ceiling otherwise, and the ceiling as well when none was
+/// requested. Only the stored expiration is capped: tokens already stored when the setting is
+/// turned on or lowered keep theirs, since the auth lookup never reads the setting.
+///
+/// It shortens rather than refuses because most callers do not comply on their own. The CLI
+/// authorization page, `wmill user create-token` and the editor's language-server token each
+/// pick a lifetime, often none at all, without reading the setting (and CLIs already installed
+/// never will), so refusing would break logging in and the editor instead of the long-lived
+/// tokens the setting is aimed at.
+///
+/// Read from `global_settings` on each call rather than cached: token creation is rare
+/// enough that the round trip costs nothing, and the ceiling is then never served stale.
+///
+/// A token owned by a service account is exempt: in the workspace the token names, or in any
+/// workspace for a workspace-less token, which has none to match. Service accounts are the
+/// identity automation that needs a long-lived credential runs as. The cost is that any
+/// workspace admin can create and impersonate one to hold an uncapped token, so the ceiling
+/// bounds personal tokens rather than what an admin can obtain.
+async fn cap_token_expiration(
+    db: &DB,
+    owner_email: &str,
+    workspace_id: Option<&str>,
+    requested: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let value = load_value_from_global_settings(db, MAX_TOKEN_EXPIRATION_DAYS_SETTING).await?;
+    let max_days = match parse_max_token_expiration_days(value.as_ref()) {
+        Ok(Some(max_days)) => max_days,
+        Ok(None) => return Ok(requested),
+        // Both write paths reject this, so only a row written around them gets here.
+        Err(e) => {
+            tracing::warn!("ignoring {MAX_TOKEN_EXPIRATION_DAYS_SETTING}: {e}");
+            return Ok(requested);
+        }
+    };
+    let max = chrono::Utc::now() + chrono::Duration::days(max_days);
+
+    let is_service_account = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM usr WHERE email = $1 AND is_service_account IS true
+            AND ($2::varchar IS NULL OR workspace_id = $2))",
+        owner_email,
+        workspace_id,
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(false);
+    if is_service_account {
+        return Ok(requested);
+    }
+
+    Ok(Some(match requested {
+        Some(expiration) if expiration < max => expiration,
+        _ => max,
+    }))
+}
+
 async fn create_token(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
-    Json(token_config): Json<NewToken>,
+    Json(mut token_config): Json<NewToken>,
 ) -> Result<(StatusCode, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
     check_token_create_rate_limit(&authed.username)?;
@@ -3061,7 +3607,32 @@ async fn create_token(
         ));
     }
 
+    // A token asked for here carries its owner's admin and superadmin rights only when the
+    // request says so; server-side mints call `create_token_internal`, where `None` inherits.
+    token_config.super_admin = Some(token_config.super_admin.unwrap_or(false));
+    token_config.admin = Some(token_config.admin.unwrap_or(false));
+
     windmill_api_auth::ensure_scopes_within_caller(&authed, token_config.scopes.as_deref())?;
+    windmill_api_auth::ensure_mcp_scopes_unmixed(token_config.scopes.as_deref())?;
+    // Mirrors the MCP OAuth approve: a scoped token cannot mint superadmin access it may lack.
+    if token_config.super_admin == Some(true)
+        && authed
+            .scopes
+            .as_deref()
+            .is_some_and(|s| s.iter().any(|x| !x.starts_with("if_jobs:filter_tags:")))
+    {
+        return Err(Error::NotAuthorized(
+            "Only an unscoped token can grant superadmin access".to_string(),
+        ));
+    }
+
+    token_config.expiration = cap_token_expiration(
+        &db,
+        &authed.email,
+        token_config.workspace_id.as_deref(),
+        token_config.expiration,
+    )
+    .await?;
 
     let mut tx = db.begin().await?;
 
@@ -3110,6 +3681,10 @@ async fn impersonate(
         ));
     }
 
+    let allowed_ips = windmill_api_auth::token_ip_allowlist(
+        authed.allowed_ips.as_deref(),
+        new_token.allowed_ips.as_deref(),
+    )?;
     let impersonated = new_token.impersonate_email.unwrap();
 
     let is_super_admin = sqlx::query_scalar!(
@@ -3119,31 +3694,64 @@ async fn impersonate(
     .fetch_optional(&db)
     .await?
     .unwrap_or(false);
+    // As on `tokens/create`: the impersonated account's rights are carried only when asked.
+    let is_super_admin = is_super_admin && new_token.super_admin == Some(true);
+    let expiration = cap_token_expiration(
+        &db,
+        &impersonated,
+        new_token.workspace_id.as_deref(),
+        new_token.expiration,
+    )
+    .await?;
     let mut tx = db.begin().await?;
 
-    sqlx::query!(
+    let rows = sqlx::query!(
         "INSERT INTO token
-            (token_hash, token_prefix, token, email, label, expiration, super_admin)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            (token_hash, token_prefix, token, email, label, expiration, super_admin, allowed_ips,
+             workspace_id, admin)
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8::text[]::cidr[], $9, $10
+            WHERE $9::varchar IS NULL OR NOT EXISTS(
+                SELECT 1 FROM workspace WHERE id = $9 AND deleted = true
+            )",
         t_hash,
         t_prefix,
         plaintext as Option<&str>,
         impersonated,
         new_token.label,
-        new_token.expiration,
-        is_super_admin
+        expiration,
+        is_super_admin,
+        allowed_ips.as_deref(),
+        new_token.workspace_id,
+        new_token.admin == Some(true),
     )
     .execute(&mut *tx)
     .await?;
+    if rows.rows_affected() == 0 {
+        return Err(Error::BadRequest(
+            "Cannot create a token for an archived workspace".to_string(),
+        ));
+    }
 
     windmill_api_auth::register_token_expiry_notification(
         &mut *tx,
         &t_hash,
         new_token.label.as_deref(),
-        new_token.expiration,
+        expiration,
     )
     .await;
 
+    let mut params = windmill_api_auth::TokenAuditGrant {
+        label: new_token.label.as_deref(),
+        expiration,
+        scopes: None,
+        workspace_id: new_token.workspace_id.as_deref(),
+        read_only: false,
+        allowed_ips: allowed_ips.as_deref(),
+        admin: new_token.admin == Some(true),
+        super_admin: is_super_admin,
+    }
+    .params();
+    params.push(("impersonated", impersonated.clone()));
     audit_log(
         &mut *tx,
         &authed,
@@ -3151,12 +3759,533 @@ async fn impersonate(
         ActionKind::Delete,
         &"global",
         Some(t_prefix),
-        Some([("impersonated", &format!("{impersonated}")[..])].into()),
+        Some(windmill_api_auth::audit_params(&params)),
     )
     .instrument(tracing::info_span!("token", email = &impersonated))
     .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, token))
+}
+
+const LOGIN_LINK_DEFAULT_TTL_S: u32 = 600;
+const LOGIN_LINK_MAX_TTL_S: u32 = 900;
+const LOGIN_LINK_DEFAULT_RD: &str = "/user/workspaces";
+const LOGIN_LINK_EXPIRED_PAGE: &str = "/user/login_link_expired";
+
+#[derive(Deserialize)]
+pub struct NewLoginLink {
+    pub email: String,
+    pub expires_in_s: Option<u32>,
+    pub rd: Option<String>,
+    /// Refuse to mint unless the account still has this login type: a caller re-entering an
+    /// account it created can require `pending_oauth`, so the link stops working once the
+    /// owner has set a password or signed in with a provider.
+    pub require_login_type: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct LoginLink {
+    pub url: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A post-login destination is only ever a same-origin path: anything else would hand the
+/// fresh session's first navigation to another host. Control characters are refused because
+/// browsers strip tab/newline from a `Location` before parsing it, so `/\t/host` reads as
+/// the protocol-relative `//host`.
+fn same_origin_rd(rd: Option<String>) -> Option<String> {
+    rd.filter(|r| {
+        r.starts_with('/')
+            && !r.starts_with("//")
+            && !r.contains('\\')
+            && !r.chars().any(|c| c.is_ascii_control())
+    })
+}
+
+#[cfg(test)]
+mod same_origin_rd_tests {
+    use super::same_origin_rd;
+
+    fn accepts(rd: &str) -> bool {
+        same_origin_rd(Some(rd.to_string())).is_some()
+    }
+
+    #[test]
+    fn only_plain_same_origin_paths_pass() {
+        assert!(accepts("/"));
+        assert!(accepts("/user/workspaces?rd=%2Fx"));
+        assert!(!accepts("https://evil.example/"));
+        assert!(!accepts("//evil.example/"));
+        assert!(!accepts("/\\evil.example/"));
+        assert!(!accepts("/\t/evil.example/"));
+        assert!(!accepts("/x\r\nSet-Cookie: a=b"));
+        assert!(!accepts("user/workspaces"));
+    }
+
+    #[tokio::test]
+    async fn logout_redirect_takes_same_origin_paths_and_web_urls_only() {
+        use super::is_valid_logout_redirect as ok;
+        assert!(ok("/user/login").await);
+        assert!(ok("https://app.windmill.dev/user/login").await);
+        assert!(!ok("/\\evil.example/").await);
+        assert!(!ok("/\t/evil.example/").await);
+        assert!(!ok("//evil.example/").await);
+        assert!(!ok("https://evil.example/").await);
+        assert!(!ok("javascript://windmill.dev/%0aalert(1)").await);
+        assert!(!ok("JAVASCRIPT://app.windmill.dev/%0aalert(1)").await);
+        assert!(!ok("data://windmill.dev/x").await);
+        assert!(!ok("https://app.windmill.dev/\r\nSet-Cookie: a=b").await);
+    }
+}
+
+/// Both provisioning writes reference `password(email)`; a typo'd address from the
+/// provisioning script should read as "no such account", not as a foreign-key error.
+async fn require_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    email: &str,
+) -> Result<()> {
+    let exists = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM password WHERE email = $1)",
+        email
+    )
+    .fetch_one(&mut **tx)
+    .await?
+    .unwrap_or(false);
+    if !exists {
+        return Err(Error::NotFound(format!("no account for {email}")));
+    }
+    Ok(())
+}
+
+fn login_link_redirect(location: String) -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            ("location", location),
+            ("referrer-policy", "no-referrer".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+/// Mint a single-use link that signs `email` in when opened. The row is not a `token`:
+/// it can only ever become a session, and burning it needs no cache invalidation.
+async fn create_login_link(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Json(nl): Json<NewLoginLink>,
+) -> Result<(StatusCode, Json<LoginLink>)> {
+    require_super_admin(&db, &authed).await?;
+    forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    // The link opens into a session that carries no IP restriction.
+    if authed.allowed_ips.is_some() {
+        return Err(Error::NotAuthorized(
+            "A token restricted to IP addresses cannot create login links".to_string(),
+        ));
+    }
+
+    let email = nl.email.to_lowercase();
+    let rd = match nl.rd {
+        Some(rd) => Some(same_origin_rd(Some(rd)).ok_or_else(|| {
+            Error::BadRequest("rd must be a same-origin path starting with /".to_string())
+        })?),
+        None => None,
+    };
+    let ttl = nl
+        .expires_in_s
+        .unwrap_or(LOGIN_LINK_DEFAULT_TTL_S)
+        .clamp(1, LOGIN_LINK_MAX_TTL_S);
+
+    let mut tx = db.begin().await?;
+    let target = sqlx::query!(
+        "SELECT super_admin, devops, login_type FROM password WHERE email = $1 AND disabled = false",
+        &email
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(target) = target else {
+        return Err(Error::NotFound(format!("no active account for {email}")));
+    };
+    // A link is a full session for its account; whoever holds the minting credential
+    // must not be able to turn it into an instance-wide role.
+    if target.super_admin || target.devops {
+        return Err(Error::BadRequest(
+            "login links cannot target superadmin or devops accounts".to_string(),
+        ));
+    }
+    if let Some(required) = nl.require_login_type.as_deref() {
+        if target.login_type != required {
+            return Err(Error::Generic(
+                StatusCode::CONFLICT,
+                format!(
+                    "login_type_mismatch: {email} signs in with {}, not {required}",
+                    target.login_type
+                ),
+            ));
+        }
+    }
+
+    let token = rd_string(32);
+    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
+    sqlx::query!(
+        "INSERT INTO login_link (token_hash, email, rd, expiration, created_by)
+         VALUES ($1, $2, $3, $4, $5)",
+        hash_token(&token),
+        &email,
+        rd,
+        expires_at,
+        &authed.email,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    audit_log(
+        &mut *tx,
+        &authed,
+        "users.login_link.create",
+        ActionKind::Create,
+        "global",
+        Some(&email),
+        Some([("expires_in_s", &ttl.to_string()[..])].into()),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let url = format!(
+        "{}/api/auth/login_link/{}",
+        (**BASE_URL.load()).clone(),
+        token
+    );
+    Ok((StatusCode::CREATED, Json(LoginLink { url, expires_at })))
+}
+
+#[derive(Deserialize)]
+pub struct CloudTrialOfferUpdate {
+    pub email: String,
+    #[serde(default)]
+    pub consumed: bool,
+}
+
+#[derive(Deserialize)]
+pub struct OnboardingProfileUpdate {
+    pub email: String,
+    pub profile: serde_json::Value,
+}
+
+#[derive(Serialize)]
+pub struct OnboardingProfile {
+    pub profile: Option<serde_json::Value>,
+}
+
+/// Context the invite carried about this account's owner, written at provisioning.
+/// Onboarding tailors itself from it (today: `touch_point` answers the source question
+/// so it is never asked); everything degrades to the plain flow when absent.
+async fn set_onboarding_profile(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Json(body): Json<OnboardingProfileUpdate>,
+) -> Result<String> {
+    if !*CLOUD_HOSTED {
+        return Err(Error::NotFound("cloud only".to_string()));
+    }
+    require_super_admin(&db, &authed).await?;
+    forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    if !body.profile.is_object() {
+        return Err(Error::BadRequest(
+            "profile must be a JSON object".to_string(),
+        ));
+    }
+    let email = body.email.to_lowercase();
+    let mut tx = db.begin().await?;
+    require_account(&mut tx, &email).await?;
+    sqlx::query!(
+        "INSERT INTO cloud_onboarding_profile (email, profile, created_by) VALUES ($1, $2, $3)
+         ON CONFLICT (email) DO UPDATE SET profile = EXCLUDED.profile",
+        &email,
+        body.profile,
+        &authed.email
+    )
+    .execute(&mut *tx)
+    .await?;
+    audit_log(
+        &mut *tx,
+        &authed,
+        "users.onboarding_profile.set",
+        ActionKind::Update,
+        "global",
+        Some(&email),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(format!("onboarding profile for {email} recorded"))
+}
+
+async fn get_onboarding_profile(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+) -> JsonResult<OnboardingProfile> {
+    if !*CLOUD_HOSTED {
+        return Ok(Json(OnboardingProfile { profile: None }));
+    }
+    let profile = sqlx::query_scalar!(
+        "SELECT profile FROM cloud_onboarding_profile WHERE email = $1",
+        &authed.email
+    )
+    .fetch_optional(&db)
+    .await?;
+    Ok(Json(OnboardingProfile { profile }))
+}
+
+#[derive(Serialize)]
+pub struct CloudTrialOffer {
+    pub offered: bool,
+}
+
+/// What the customer portal answers when asked to sign a cloud account in and start its
+/// pre-approved trial.
+pub enum PortalTrialLogin {
+    /// Send the browser here: a short-lived portal login that starts the trial on landing.
+    LoginUrl(String),
+    /// The portal will not start one (a subscription exists, or it knows no offer); the
+    /// offer is spent and the browser goes to the portal home instead.
+    Unavailable { reason: String, portal_url: String },
+}
+
+async fn set_cloud_trial_offer(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Json(body): Json<CloudTrialOfferUpdate>,
+) -> Result<String> {
+    if !*CLOUD_HOSTED {
+        return Err(Error::NotFound("cloud only".to_string()));
+    }
+    require_super_admin(&db, &authed).await?;
+    forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    let email = body.email.to_lowercase();
+    let mut tx = db.begin().await?;
+    require_account(&mut tx, &email).await?;
+    if body.consumed {
+        sqlx::query!(
+            "UPDATE cloud_trial_offer SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL",
+            &email
+        )
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        // A consumed offer stays consumed: a trial or subscription already exists for it.
+        sqlx::query!(
+            "INSERT INTO cloud_trial_offer (email, created_by) VALUES ($1, $2)
+             ON CONFLICT (email) DO NOTHING",
+            &email,
+            &authed.email
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    audit_log(
+        &mut *tx,
+        &authed,
+        "users.cloud_trial_offer.set",
+        ActionKind::Update,
+        "global",
+        Some(&email),
+        Some([("consumed", if body.consumed { "true" } else { "false" })].into()),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(format!(
+        "cloud trial offer for {email} {}",
+        if body.consumed {
+            "consumed"
+        } else {
+            "recorded"
+        }
+    ))
+}
+
+async fn offered(db: &DB, email: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM cloud_trial_offer WHERE email = $1 AND consumed_at IS NULL)",
+        email
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(false))
+}
+
+async fn get_cloud_trial_offer(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+) -> JsonResult<CloudTrialOffer> {
+    if !*CLOUD_HOSTED {
+        return Ok(Json(CloudTrialOffer { offered: false }));
+    }
+    Ok(Json(CloudTrialOffer {
+        offered: offered(&db, &authed.email).await?,
+    }))
+}
+
+/// Where the browser goes to start the pre-approved trial: a signed-in portal login, or
+/// the portal's front page with the reason it could not start one.
+#[derive(Serialize)]
+pub struct CloudTrialOfferGo {
+    pub location: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The one click that turns a cloud account's pre-approved offer into a trial: the portal
+/// is asked for a login that starts it, and the browser is handed over. The portal is the
+/// authority on whether the offer still stands; its refusal spends the offer here so the
+/// sidebar stops advertising it.
+async fn go_cloud_trial_offer(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+) -> JsonResult<CloudTrialOfferGo> {
+    // The answer carries a signed-in portal login for this account: a credential for
+    // another system, and asking for it starts the trial. A script running as the offered
+    // user holds their identity through `$WM_TOKEN`, so a job token must not be able to
+    // fetch it and hand it to whoever wrote the script. It is a POST answered as JSON, not
+    // a redirecting GET, so a cross-site top-level navigation cannot start the trial with
+    // the SameSite=Lax session cookie either; the frontend navigates to `location` itself.
+    if authed.job_id.is_some() {
+        return Err(Error::NotAuthorized(
+            "This endpoint cannot be called with a job token ($WM_TOKEN).".to_string(),
+        ));
+    }
+    if !*CLOUD_HOSTED || !offered(&db, &authed.email).await? {
+        return Err(Error::NotFound(
+            "no pre-approved trial offer for this account".to_string(),
+        ));
+    }
+    let outcome = crate::users_oss::portal_cloud_trial_login(&authed.email).await?;
+    let (location, reason) = match outcome {
+        PortalTrialLogin::LoginUrl(url) => (url, None),
+        PortalTrialLogin::Unavailable { reason, portal_url } => (portal_url, Some(reason)),
+    };
+    let mut tx = db.begin().await?;
+    if reason.is_some() {
+        sqlx::query!(
+            "UPDATE cloud_trial_offer SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL",
+            &authed.email
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    audit_log(
+        &mut *tx,
+        &authed,
+        "users.cloud_trial_offer.go",
+        ActionKind::Execute,
+        "global",
+        Some(&authed.email),
+        Some([("outcome", reason.as_deref().unwrap_or("login"))].into()),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(CloudTrialOfferGo { location, reason }))
+}
+
+#[derive(Deserialize)]
+struct LoginLinkQuery {
+    rd: Option<String>,
+}
+
+async fn consume_login_link(
+    AttributedClientIp(client_ip): AttributedClientIp,
+    cookies: Cookies,
+    Extension(db): Extension<DB>,
+    Path(token): Path<String>,
+    Query(query): Query<LoginLinkQuery>,
+) -> Result<Response> {
+    let bounce = |reason: &str| {
+        Ok(login_link_redirect(format!(
+            "{LOGIN_LINK_EXPIRED_PAGE}?reason={reason}"
+        )))
+    };
+    if token.len() != 32 {
+        return bounce("invalid");
+    }
+    let t_hash = hash_token(&token);
+    // The account is unknown until the row is read, so only the global and per-IP tiers
+    // apply here; a 32-char random token leaves nothing for the per-account tier to guard.
+    windmill_common::login_rate_limit::check_and_increment_login_attempt(
+        client_ip,
+        &t_hash[..TOKEN_PREFIX_LEN],
+    )?;
+
+    let mut tx = db.begin().await?;
+    let link = sqlx::query!(
+        "UPDATE login_link SET consumed_at = now()
+         WHERE token_hash = $1 AND consumed_at IS NULL AND expiration > now()
+         RETURNING email, rd, created_by",
+        &t_hash
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(link) = link else {
+        let used = sqlx::query_scalar!(
+            "SELECT consumed_at IS NOT NULL AS \"used!\" FROM login_link WHERE token_hash = $1",
+            &t_hash
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        return bounce(match used {
+            Some(true) => "used",
+            Some(false) => "expired",
+            None => "invalid",
+        });
+    };
+
+    // Re-checked at open time and locked through session creation: a promotion inside
+    // the link's window must not turn a link minted for an ordinary account into a
+    // privileged session. The bounce drops the transaction, so the link is not spent.
+    let target = sqlx::query!(
+        "SELECT super_admin, devops FROM password WHERE email = $1 AND disabled = false FOR UPDATE",
+        &link.email
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(target) = target else {
+        return bounce("invalid");
+    };
+    if target.super_admin || target.devops {
+        return bounce("invalid");
+    }
+
+    let session = create_session_token(&link.email, false, None, false, &mut tx, cookies).await?;
+    audit_log(
+        &mut *tx,
+        &AuditAuthor {
+            email: link.email.clone(),
+            username: link.email.clone(),
+            username_override: None,
+            token_prefix: Some(safe_token_prefix(&session)),
+        },
+        "users.login",
+        ActionKind::Create,
+        "global",
+        Some(&truncate_token(&session)),
+        Some(
+            [
+                ("method", "login_link"),
+                ("minted_by", link.created_by.as_str()),
+            ]
+            .into(),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let rd = link
+        .rd
+        .or_else(|| same_origin_rd(query.rd))
+        .unwrap_or_else(|| LOGIN_LINK_DEFAULT_RD.to_string());
+    Ok(login_link_redirect(rd))
 }
 
 #[derive(Deserialize)]
@@ -3202,6 +4331,9 @@ struct ListTokenQuery {
     exclude_ephemeral: Option<bool>,
 }
 
+/// `admin` and `super_admin` report the rights a token carries: its opt-in flag (a session
+/// always opts in to superadmin) and what its owner holds, so a member's token is never
+/// listed as admin because of the column's default.
 async fn list_tokens(
     Extension(db): Extension<DB>,
     ApiAuthed { email, .. }: ApiAuthed,
@@ -3212,9 +4344,12 @@ async fn list_tokens(
     let rows = if query.exclude_ephemeral.unwrap_or(false) {
         sqlx::query_as!(
             TruncatedToken,
-            "SELECT label, token_prefix, expiration, created_at, \
-             last_used_at, scopes, workspace_id, read_only FROM token WHERE email = $1 AND (label != 'ephemeral-script' OR label IS NULL)
-             ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+            r#"SELECT label, token_prefix AS "token_prefix!", expiration,
+             created_at AS "created_at!", last_used_at AS "last_used_at!", scopes, workspace_id,
+             read_only AS "read_only!", allowed_ips::text[] AS allowed_ips,
+             admin AS "admin!", super_admin AS "super_admin!", risks AS "risks!"
+             FROM token_risk WHERE email = $1 AND (label != 'ephemeral-script' OR label IS NULL)
+             ORDER BY created_at DESC LIMIT $2 OFFSET $3"#,
             email,
             per_page as i64,
             offset as i64,
@@ -3224,9 +4359,12 @@ async fn list_tokens(
     } else {
         sqlx::query_as!(
             TruncatedToken,
-            "SELECT label, token_prefix, expiration, created_at, \
-            last_used_at, scopes, workspace_id, read_only FROM token WHERE email = $1
-            ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+            r#"SELECT label, token_prefix AS "token_prefix!", expiration,
+            created_at AS "created_at!", last_used_at AS "last_used_at!", scopes, workspace_id,
+            read_only AS "read_only!", allowed_ips::text[] AS allowed_ips,
+             admin AS "admin!", super_admin AS "super_admin!", risks AS "risks!"
+            FROM token_risk WHERE email = $1
+            ORDER BY created_at DESC LIMIT $2 OFFSET $3"#,
             email,
             per_page as i64,
             offset as i64,
@@ -3235,6 +4373,156 @@ async fn list_tokens(
         .await?
     };
     Ok(Json(rows))
+}
+
+/// How many tokens carry each risk of the `token_risk` view.
+#[derive(Serialize, Default)]
+pub struct TokenRiskCounts {
+    pub superadmin: i64,
+    pub admin: i64,
+    pub all_workspaces: i64,
+    pub never_expires: i64,
+    pub unused: i64,
+}
+
+impl TokenRiskCounts {
+    fn from_rows(rows: Vec<(Option<String>, Option<i64>)>) -> Self {
+        let mut c = Self::default();
+        for (risk, n) in rows {
+            let n = n.unwrap_or(0);
+            match risk.as_deref() {
+                Some("superadmin") => c.superadmin = n,
+                Some("admin") => c.admin = n,
+                Some("all_workspaces") => c.all_workspaces = n,
+                Some("never_expires") => c.never_expires = n,
+                Some("unused") => c.unused = n,
+                _ => {}
+            }
+        }
+        c
+    }
+}
+
+/// The caller's own counts, over all their tokens rather than one page of `tokens/list`.
+async fn token_risk_counts(
+    Extension(db): Extension<DB>,
+    ApiAuthed { email, .. }: ApiAuthed,
+) -> JsonResult<TokenRiskCounts> {
+    let rows = sqlx::query!(
+        "SELECT r AS risk, count(*) AS n FROM token_risk, unnest(risks) r WHERE email = $1 GROUP BY r",
+        email,
+    )
+    .fetch_all(&db)
+    .await?;
+    Ok(Json(TokenRiskCounts::from_rows(
+        rows.into_iter().map(|r| (r.risk, r.n)).collect(),
+    )))
+}
+
+/// Instance-wide counts, for the token review's summary.
+async fn token_risk_counts_as_super_admin(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+) -> JsonResult<TokenRiskCounts> {
+    require_super_admin(&db, &authed).await?;
+    let rows =
+        sqlx::query!("SELECT r AS risk, count(*) AS n FROM token_risk, unnest(risks) r GROUP BY r")
+            .fetch_all(&db)
+            .await?;
+    Ok(Json(TokenRiskCounts::from_rows(
+        rows.into_iter().map(|r| (r.risk, r.n)).collect(),
+    )))
+}
+
+#[derive(FromRow, Serialize)]
+pub struct TokenForReview {
+    pub email: Option<String>,
+    pub label: Option<String>,
+    pub token_prefix: String,
+    pub expiration: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub last_used_at: chrono::DateTime<chrono::Utc>,
+    pub scopes: Option<Vec<String>>,
+    pub workspace_id: Option<String>,
+    pub read_only: bool,
+    pub risks: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TokenReviewQuery {
+    /// A risk to narrow to, `all` for every token, or none for any risk.
+    pub flag: Option<String>,
+    pub search: Option<String>,
+    pub per_page: Option<usize>,
+    /// The last row of the previous page. A cursor rather than an offset, since the order
+    /// moves as tokens are used: an offset would skip rows that move behind it.
+    pub after_last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub after_token_prefix: Option<String>,
+}
+
+pub(crate) fn token_review_requires_ee() -> Error {
+    Error::BadRequest(
+        "Listing and deleting every user's tokens requires a valid Windmill Enterprise Edition license"
+            .to_string(),
+    )
+}
+
+async fn list_tokens_as_super_admin(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    Query(query): Query<TokenReviewQuery>,
+) -> JsonResult<Vec<TokenForReview>> {
+    require_super_admin(&db, &authed).await?;
+    Ok(Json(
+        crate::users_oss::list_tokens_as_super_admin(&db, query).await?,
+    ))
+}
+
+async fn delete_token_as_super_admin(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    Path((email, token_prefix)): Path<(String, String)>,
+) -> Result<String> {
+    require_super_admin(&db, &authed).await?;
+    crate::users_oss::delete_token_as_super_admin(&db, &authed, &email, &token_prefix).await
+}
+
+/// Ends a user's MCP OAuth connections (only those bound to `workspace_id` when given),
+/// including idle ones whose access token is already gone and codes not yet exchanged.
+/// Lock the user's `password` row before writing their tokens (see `lock_mcp_oauth_grants`).
+pub async fn revoke_mcp_oauth_grants(
+    conn: &mut sqlx::PgConnection,
+    email: &str,
+    workspace_id: Option<&str>,
+) -> Result<()> {
+    lock_mcp_oauth_grants(&mut *conn, email, true).await?;
+    // Separate statements, tokens first: a token delete's trigger locks its token row, then its
+    // grant, and the sibling CTEs of a single statement run in no fixed order.
+    sqlx::query!(
+        "DELETE FROM token WHERE email = $1 AND label LIKE 'mcp-oauth-%'
+             AND ($2::varchar IS NULL OR workspace_id = $2)",
+        email,
+        workspace_id,
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM mcp_oauth_refresh_token WHERE user_email = $1
+             AND ($2::varchar IS NULL OR workspace_id = $2)",
+        email,
+        workspace_id,
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM mcp_oauth_server_code WHERE user_email = $1
+             AND ($2::varchar IS NULL OR workspace_id = $2)",
+        email,
+        workspace_id,
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 async fn delete_token(
@@ -3267,6 +4555,9 @@ async fn delete_token(
     )
     .await?;
     tx.commit().await?;
+    if !tokens_deleted.is_empty() {
+        windmill_api_auth::invalidate_token_from_cache(&token_prefix);
+    }
 
     Ok(format!(
         "deleted {} tokens {:?} with prefix {}",
@@ -3287,37 +4578,81 @@ async fn update_token_scopes(
     Path(token_prefix): Path<String>,
     Json(req): Json<UpdateTokenScopesRequest>,
 ) -> Result<String> {
-    // Widening is what makes a narrowly-scoped mint (app embed, raw-app SDK, MCP
-    // OAuth) recoverable as a general credential: a job token is unscoped, so the
-    // caller check below would let it clear the scopes of any token sharing its
-    // email (GHSA-hfh4-cx4h-3fcr).
-    forbid_elevated_job_token(&db, &authed.email, authed.job_id).await?;
+    // A job token is unscoped, so the caller checks below would let it widen any token
+    // sharing its email (GHSA-hfh4-cx4h-3fcr), and narrowing one breaks whatever holds it.
+    forbid_job_token_account_destruction(&authed)?;
     windmill_api_auth::ensure_scopes_within_caller(&authed, req.scopes.as_deref())?;
 
     let mut tx = db.begin().await?;
 
+    let token = lock_owned_token(&mut tx, &authed.email, &token_prefix).await?;
     // A guest-labelled token is never rescoped: its scopes are its whole confinement,
     // and after promotion the same email owns an account that could otherwise strip
-    // them from the still-valid guest credential. Same shape as the relabel guard.
-    let updated: Option<String> = sqlx::query_scalar!(
-        "UPDATE token SET scopes = $1
-           WHERE email = $2 AND token_prefix = $3
-             AND (label IS NULL OR label <> 'guest_session')
-           RETURNING token_prefix",
-        req.scopes.as_deref(),
-        &authed.email,
-        &token_prefix,
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let prefix = updated.ok_or_else(|| {
-        Error::NotFound(format!(
+    // them from the still-valid guest credential.
+    if windmill_common::auth::is_guest_session_label(token.label.as_deref()) {
+        return Err(Error::NotFound(format!(
             "token {token_prefix} not found, not owned by user, or not rescopable"
-        ))
-    })?;
+        )));
+    }
+    // A token that mixes them already stays editable.
+    if !windmill_api_auth::mixes_mcp_scopes(token.scopes.as_deref()) {
+        windmill_api_auth::ensure_mcp_scopes_unmixed(req.scopes.as_deref())?;
+    }
+    let widens =
+        windmill_api_auth::ensure_scopes_within(token.scopes.as_deref(), req.scopes.as_deref())
+            .is_err();
+    if widens {
+        // A system token is minted narrow for one purpose and handed wherever that purpose
+        // needs it (an app's viewers, the editor, a deploy), so widening it in place makes a
+        // general credential of a secret its owner never held. A sign-in the owner approved
+        // for an MCP client is theirs to widen.
+        let label = token.label.as_deref();
+        if !windmill_common::auth::is_user_token(label)
+            && !label.is_some_and(|l| l.starts_with("mcp-oauth-"))
+        {
+            return Err(Error::BadRequest(
+                "the scopes of a token the server minted can only be narrowed".to_string(),
+            ));
+        }
+        let allowed_ips =
+            windmill_api_auth::token_ip_allowlist_oss::load_allowed_ips(token.allowed_ips.clone());
+        windmill_api_auth::ensure_grant_within_caller(
+            &authed,
+            &windmill_api_auth::TokenGrant {
+                scopes: req.scopes.as_deref(),
+                super_admin: token.super_admin,
+                admin: token.admin,
+                allowed_ips: allowed_ips.as_deref(),
+            },
+        )?;
+    }
+
+    sqlx::query!(
+        "UPDATE token SET scopes = $1 WHERE token_hash = $2",
+        req.scopes.as_deref(),
+        &token.token_hash,
+    )
+    .execute(&mut *tx)
+    .await?;
+    // A refresh re-issues the grant's scopes. A grant is never left unrestricted, which an empty
+    // list is too: it keeps its own scopes then.
+    let restricted = req
+        .scopes
+        .as_deref()
+        .filter(|s| !windmill_api_auth::is_effectively_unscoped(Some(s)));
+    if let Some(scopes) = restricted {
+        sqlx::query!(
+            "UPDATE mcp_oauth_refresh_token SET scopes = $1 WHERE access_token_hash = $2",
+            scopes,
+            &token.token_hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    let prefix = token_prefix;
 
     let scopes_json = serde_json::to_string(&req.scopes).unwrap_or_default();
+    let previous_json = serde_json::to_string(&token.scopes).unwrap_or_default();
     audit_log(
         &mut *tx,
         &authed,
@@ -3325,7 +4660,13 @@ async fn update_token_scopes(
         ActionKind::Update,
         &"global",
         Some(&prefix),
-        Some([("scopes", scopes_json.as_str())].into()),
+        Some(
+            [
+                ("scopes", scopes_json.as_str()),
+                ("previous_scopes", previous_json.as_str()),
+            ]
+            .into(),
+        ),
     )
     .await?;
 
@@ -3334,6 +4675,210 @@ async fn update_token_scopes(
     windmill_api_auth::invalidate_token_from_cache(&prefix);
 
     Ok(format!("updated scopes for token {prefix}"))
+}
+
+/// The grant of a token row a token edit compares the requested change against.
+struct OwnedToken {
+    token_hash: String,
+    label: Option<String>,
+    scopes: Option<Vec<String>>,
+    super_admin: bool,
+    admin: bool,
+    allowed_ips: Option<Vec<String>>,
+    expiration: Option<chrono::DateTime<chrono::Utc>>,
+    workspace_id: Option<String>,
+}
+
+async fn lock_owned_token(
+    tx: &mut Transaction<'_, Postgres>,
+    email: &str,
+    token_prefix: &str,
+) -> Result<OwnedToken> {
+    sqlx::query_as!(
+        OwnedToken,
+        r#"SELECT token_hash, label, scopes, super_admin, admin,
+                  allowed_ips::text[] AS allowed_ips, expiration, workspace_id
+             FROM token
+            WHERE email = $1 AND token_prefix = $2
+              AND (expiration IS NULL OR expiration > now())
+            FOR UPDATE"#,
+        email,
+        token_prefix,
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        Error::NotFound(format!(
+            "token {token_prefix} not found or not owned by user"
+        ))
+    })
+}
+
+/// Deserializes a field that is present into `Some`, so `Option<Option<T>>` tells an absent
+/// field (`None`, leave as is) from an explicit `null` (`Some(None)`, clear it).
+fn present<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct UpdateTokenLimitsRequest {
+    #[serde(default, deserialize_with = "present")]
+    expiration: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    #[serde(default, deserialize_with = "present")]
+    allowed_ips: Option<Option<Vec<String>>>,
+}
+
+/// Change when a token expires and which networks it may be used from. Tightening either is
+/// always allowed; widening only to what the caller could mint through `tokens/create` now.
+async fn update_token_limits(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+    Path(token_prefix): Path<String>,
+    Json(req): Json<UpdateTokenLimitsRequest>,
+) -> Result<String> {
+    forbid_job_token_account_destruction(&authed)?;
+    if req.expiration.is_none() && req.allowed_ips.is_none() {
+        return Err(Error::BadRequest(
+            "nothing to update: pass expiration or allowed_ips".to_string(),
+        ));
+    }
+    if let Some(Some(expiration)) = req.expiration {
+        if expiration <= chrono::Utc::now() {
+            return Err(Error::BadRequest(
+                "expiration must be in the future; delete the token to revoke it".to_string(),
+            ));
+        }
+    }
+    // Validated and normalized as on create, the caller's own networks applied below.
+    let requested_ips = match &req.allowed_ips {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(list)) => Some(windmill_api_auth::token_ip_allowlist(None, Some(list))?),
+    };
+
+    let mut tx = db.begin().await?;
+    let token = lock_owned_token(&mut tx, &authed.email, &token_prefix).await?;
+    // System tokens' lifetimes and reach are the server's to manage (sessions are refreshed,
+    // app and SDK tokens live as long as the open app, OAuth grants follow their refresh).
+    if !windmill_common::auth::is_user_token(token.label.as_deref()) {
+        return Err(Error::BadRequest(
+            "only the expiration and allowed IPs of a token you created can be changed".to_string(),
+        ));
+    }
+
+    use windmill_api_auth::token_ip_allowlist_oss::load_allowed_ips;
+    let stored_ips = load_allowed_ips(token.allowed_ips.clone());
+    let new_ips_text = match &requested_ips {
+        None => token.allowed_ips.clone(),
+        Some(ips) => ips.clone(),
+    };
+    let new_ips = load_allowed_ips(new_ips_text.clone());
+    let widens_ips = requested_ips.is_some()
+        && stored_ips
+            .as_deref()
+            .is_some_and(|old| !windmill_api_auth::ip_nets_within(old, new_ips.as_deref()));
+
+    let (expiration, widens_expiration) = match req.expiration {
+        None => (token.expiration, false),
+        Some(requested) => {
+            let widens = match (token.expiration, requested) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(old), Some(new)) => new > old,
+            };
+            let expiration = if widens {
+                cap_token_expiration(&db, &authed.email, token.workspace_id.as_deref(), requested)
+                    .await?
+            } else {
+                requested
+            };
+            (expiration, widens)
+        }
+    };
+
+    if widens_ips || widens_expiration {
+        windmill_api_auth::ensure_grant_within_caller(
+            &authed,
+            &windmill_api_auth::TokenGrant {
+                scopes: token.scopes.as_deref(),
+                super_admin: token.super_admin,
+                admin: token.admin,
+                allowed_ips: new_ips.as_deref(),
+            },
+        )?;
+    }
+
+    sqlx::query!(
+        "UPDATE token SET expiration = $1, allowed_ips = $2::text[]::cidr[]
+           WHERE token_hash = $3",
+        expiration,
+        new_ips_text.as_deref(),
+        &token.token_hash,
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Other API servers drop their cached identity, which carries the old list, on this
+    // event; `invalidate_token_from_cache` below only reaches this process.
+    sqlx::query!(
+        "INSERT INTO notify_event (channel, payload) VALUES ('notify_token_invalidation', $1)",
+        &token_prefix,
+    )
+    .execute(&mut *tx)
+    .await?;
+    if expiration != token.expiration {
+        windmill_api_auth::reset_token_expiry_notification(
+            &mut *tx,
+            &token.token_hash,
+            token.label.as_deref(),
+            expiration,
+        )
+        .await?;
+    }
+
+    let j = |v: serde_json::Value| v.to_string();
+    let changed: Vec<&str> = [
+        req.expiration.is_some().then_some("expiration"),
+        req.allowed_ips.is_some().then_some("allowed_ips"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut params = vec![
+        ("changed", j(serde_json::json!(changed))),
+        ("expiration", j(serde_json::json!(expiration))),
+        (
+            "previous_expiration",
+            j(serde_json::json!(token.expiration)),
+        ),
+        ("allowed_ips", j(serde_json::json!(new_ips_text))),
+        (
+            "previous_allowed_ips",
+            j(serde_json::json!(token.allowed_ips)),
+        ),
+    ];
+    // Shortened by `max_token_expiration_days`.
+    if let Some(requested) = req.expiration.filter(|r| *r != expiration) {
+        params.push(("requested_expiration", j(serde_json::json!(requested))));
+    }
+    audit_log(
+        &mut *tx,
+        &authed,
+        "users.token.update_limits",
+        ActionKind::Update,
+        &"global",
+        Some(&token_prefix),
+        Some(windmill_api_auth::audit_params(&params)),
+    )
+    .await?;
+    tx.commit().await?;
+
+    windmill_api_auth::invalidate_token_from_cache(&token_prefix);
+
+    Ok(format!("updated limits for token {token_prefix}"))
 }
 
 #[derive(Deserialize)]
@@ -3347,8 +4892,8 @@ async fn update_token_label(
     Path(token_prefix): Path<String>,
     Json(req): Json<UpdateTokenLabelRequest>,
 ) -> Result<String> {
-    // The new label must not collide with a system-token namespace (`session`,
-    // `ephemeral*`, `debugger-token`, `mcp-oauth-*`): those labels are
+    // The new label must not collide with a system-token namespace (see
+    // `windmill_common::auth::is_user_token`): those labels are
     // load-bearing, and a user-set collision would orphan the token — hidden
     // from the UI (`isUserToken`) and rejected by the editability guard below —
     // while it still authenticates. (`is_user_token(None)` is true, so clearing
@@ -3378,29 +4923,38 @@ async fn update_token_label(
     // load-bearing labels described above. This SQL mirrors the canonical
     // `windmill_common::auth::is_user_token`; keep the two in sync (note the
     // case-insensitive `ephemeral` match).
-    let updated: Option<String> = sqlx::query_scalar!(
-        "UPDATE token SET label = $1
-           WHERE email = $2 AND token_prefix = $3
-             AND (label IS NULL OR (
-                 label <> 'session'
-                 AND label <> 'guest_session'
-                 AND lower(label) NOT LIKE 'ephemeral%'
-                 AND label <> 'debugger-token'
-                 AND label NOT LIKE 'mcp-oauth-%'
+    // `old` is the row as it stood before this statement, for the audit entry.
+    let updated = sqlx::query!(
+        "UPDATE token t SET label = $1
+           FROM token old
+          WHERE old.token_hash = t.token_hash
+            AND t.email = $2 AND t.token_prefix = $3
+            AND (t.label IS NULL OR (
+                 t.label <> 'session'
+                 AND t.label <> 'guest_session'
+                 AND lower(t.label) NOT LIKE 'ephemeral%'
+                 AND t.label <> 'debugger-token'
+                 AND t.label NOT LIKE 'mcp-oauth-%'
+                 AND NOT starts_with(t.label, 'embed_app:')
+                 AND NOT starts_with(t.label, 'sdk_app:')
+                 AND NOT starts_with(t.label, 'impersonation:')
+                 AND NOT starts_with(t.label, 'cli-login:')
+                 AND NOT starts_with(t.label, 'remote-deploy:')
              ))
-           RETURNING token_prefix",
+          RETURNING t.token_prefix, old.label AS previous_label",
         req.label.as_deref(),
         &authed.email,
         &token_prefix,
     )
     .fetch_optional(&mut *tx)
-    .await?;
-
-    let prefix = updated.ok_or_else(|| {
+    .await?
+    .ok_or_else(|| {
         Error::NotFound(format!(
             "token {token_prefix} not found, not owned by user, or not editable"
         ))
     })?;
+    let prefix = updated.token_prefix;
+    let previous_label = updated.previous_label.unwrap_or_default();
 
     audit_log(
         &mut *tx,
@@ -3409,7 +4963,13 @@ async fn update_token_label(
         ActionKind::Update,
         &"global",
         Some(&prefix),
-        Some([("label", req.label.as_deref().unwrap_or(""))].into()),
+        Some(
+            [
+                ("label", req.label.as_deref().unwrap_or("")),
+                ("previous_label", previous_label.as_str()),
+            ]
+            .into(),
+        ),
     )
     .await?;
 
@@ -3427,13 +4987,31 @@ async fn leave_workspace(
 ) -> Result<String> {
     forbid_job_token_account_destruction(&authed)?;
     let mut tx = db.begin().await?;
-    sqlx::query!(
+    windmill_common::workspaces::remove_datatable_tenant_in_workspace(
+        &mut tx,
+        &w_id,
+        &format!("u/{}", authed.username),
+    )
+    .await?;
+    let left = sqlx::query!(
         "DELETE FROM usr WHERE workspace_id = $1 AND username = $2",
         &w_id,
         authed.username
     )
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    // A superadmin deploys from workspaces it is no member of; leaving none is no reason to drop
+    // its connection.
+    if left > 0 {
+        sqlx::query!(
+            "DELETE FROM remote_deploy_token WHERE email = $1 AND workspace_id = $2",
+            &authed.email,
+            &w_id
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
 
     audit_log(
         &mut *tx,
@@ -3466,6 +5044,7 @@ async fn get_all_runnables(
     Extension(db): Extension<UserDB>,
     authed: ApiAuthed,
     Tokened { token }: Tokened,
+    ClientIp(client_ip): ClientIp,
     Extension(cache): Extension<Arc<windmill_api_auth::AuthCache>>,
 ) -> JsonResult<Vec<Runnable>> {
     let mut tx = db.clone().begin(&authed).await?;
@@ -3481,7 +5060,7 @@ async fn get_all_runnables(
 
     for workspace in workspaces {
         let nauthed = cache
-            .get_authed(Some(workspace.clone()), &token)
+            .get_authed(Some(workspace.clone()), &token, client_ip)
             .await
             .ok_or_else(|| {
                 Error::BadRequest(format!("not authorized to access workspace: {workspace}"))
@@ -3549,10 +5128,61 @@ async fn get_all_runnables(
 #[derive(Deserialize, Debug, Clone)]
 pub struct LoginUserInfo {
     pub email: Option<String>,
+    /// OIDC `email_verified` claim where the provider sends one.
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
+    pub email_verified: Option<bool>,
     pub name: Option<String>,
     pub company: Option<String>,
     pub preferred_username: Option<String>,
     pub displayName: Option<String>,
+}
+
+/// Some providers (Cognito among them) send `email_verified` as the strings "true"/"false";
+/// a strict bool would reject their whole userinfo document and break login.
+fn deserialize_lenient_bool<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        Some(serde_json::Value::Bool(b)) => Some(b),
+        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod login_user_info_tests {
+    use super::LoginUserInfo;
+
+    fn email_verified(json: &str) -> Option<bool> {
+        serde_json::from_str::<LoginUserInfo>(json)
+            .unwrap()
+            .email_verified
+    }
+
+    #[test]
+    fn email_verified_accepts_bool_and_stringified_bool() {
+        assert_eq!(
+            email_verified(r#"{"email":"a@b","email_verified":true}"#),
+            Some(true)
+        );
+        assert_eq!(
+            email_verified(r#"{"email":"a@b","email_verified":"true"}"#),
+            Some(true)
+        );
+        assert_eq!(
+            email_verified(r#"{"email":"a@b","email_verified":"false"}"#),
+            Some(false)
+        );
+        assert_eq!(
+            email_verified(r#"{"email":"a@b","email_verified":"maybe"}"#),
+            None
+        );
+        assert_eq!(email_verified(r#"{"email":"a@b"}"#), None);
+    }
 }
 
 #[derive(Serialize)]
@@ -3687,9 +5317,22 @@ async fn overwrite_global_users(
     // Replaces the account table, so — unlike the paths that remove one account — it deliberately
     // does not call `delete_drafts_of_email`: the addresses are about to be reinstated, and
     // dropping every draft on the instance to restore accounts would be pure collateral.
-    sqlx::query!("DELETE FROM password")
-        .execute(&mut *tx)
-        .await?;
+    // The export leaves TOTP secrets out, since its files end up in git. A second factor is
+    // kept for every account the overwrite reinstates, rather than silently switched off.
+    // Read by the DELETE itself: a separate snapshot would miss an enrollment committing
+    // between the two and then delete it. The secrets are under the `admins` key: its row lock
+    // keeps a rotation from re-encrypting while the restored rows are not visible to it.
+    sqlx::query!(
+        "SELECT 1 AS \"one!\" FROM workspace_key
+         WHERE workspace_id = 'admins' AND kind = 'cloud' FOR UPDATE"
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let totp = sqlx::query!(
+        "DELETE FROM password RETURNING email, totp_secret, totp_last_step, totp_recovery_codes"
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     for user in users {
         sqlx::query!(
             "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name, company, first_time_user, username)
@@ -3703,6 +5346,18 @@ async fn overwrite_global_users(
             user.company,
             user.first_time_user,
             user.username
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    for t in totp.into_iter().filter(|t| t.totp_secret.is_some()) {
+        sqlx::query!(
+            "UPDATE password SET totp_secret = $2, totp_last_step = $3, totp_recovery_codes = $4
+             WHERE email = $1",
+            t.email,
+            t.totp_secret,
+            t.totp_last_step,
+            t.totp_recovery_codes.as_deref()
         )
         .execute(&mut *tx)
         .await?;

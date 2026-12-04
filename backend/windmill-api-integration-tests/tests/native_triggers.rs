@@ -5,15 +5,16 @@
  * 1. Resource path change — cleanup old path, recreate at new path
  * 2. Config loading — workspace-level, instance-level, token update
  * 3. Channel expiration renewal — should_renew_channel pure logic
- * 4. Delete workspace integration — full cascade, cleanup preserves triggers, parse_stop_channel_params
+ * 4. Delete workspace integration — unlinks connections, cleanup preserves triggers, parse_stop_channel_params
  */
 
 use serde_json::json;
 use sqlx::{Pool, Postgres};
 
 use axum::http::StatusCode;
-use windmill_api_auth::ApiAuthed;
+use windmill_api_auth::{ApiAuthed, ScopePathFilter};
 use windmill_common::{
+    db::UserDB,
     error::Error,
     variables::{build_crypt, encrypt},
 };
@@ -22,12 +23,13 @@ use windmill_native_triggers::{
     get_workspace_integration,
     github::GitHub,
     google::{parse_stop_channel_params, should_renew_channel},
-    grant_refused, http_error_status, list_native_triggers, map_external_error,
-    native_trigger_is_enabled,
+    http_error_status, list_native_triggers, list_usable_connections,
+    map_external_error, native_trigger_is_enabled,
     nextcloud::NextCloud,
-    require_native_integration_use, set_native_trigger_enabled, store_native_trigger,
-    store_workspace_integration, update_native_trigger, External, ExternalReadFailure,
-    HttpRequestError, NativeTriggerConfig, OAuthConfig, ServiceName,
+    require_native_integration_use, resolve_usable_connection, set_native_trigger_enabled,
+    store_native_trigger, store_workspace_integration, update_native_trigger,
+    External, ExternalReadFailure, HttpRequestError,
+    NativeTriggerConfig, OAuthConfig, ServiceName,
 };
 
 // ============================================================================
@@ -65,6 +67,11 @@ fn test_authed() -> ApiAuthed {
         read_only: false,
         job_id: None,
         credential_expiry: None,
+        mcp_client: None,
+        capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+        allowed_ips: None,
+        admin_withheld: false,
+        super_admin_withheld: false,
     }
 }
 
@@ -133,7 +140,6 @@ async fn setup_oauth_integration(
         "test-workspace",
         service_name,
         oauth_data,
-        Some(resource_path),
     )
     .await?;
     tx.commit().await?;
@@ -149,73 +155,97 @@ fn now_ms() -> i64 {
 }
 
 // ============================================================================
-// 1. Resource Path Change
+// 1. Several connections of one service
 // ============================================================================
 
+/// Each connection keeps its own tokens: disconnecting one must not touch another.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
-async fn test_resource_path_change(db: Pool<Postgres>) -> anyhow::Result<()> {
-    let path_a = "u/test-user/native_gworkspace";
-    setup_oauth_integration(
-        &db,
-        ServiceName::Google,
-        path_a,
-        "token-a",
-        "refresh-a",
-        None,
-    )
-    .await?;
+async fn test_connections_are_isolated(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let path_a = "u/test-user/native_nextcloud";
+    let path_b = "u/other-user/native_nextcloud";
+    for (path, token) in [(path_a, "a"), (path_b, "b")] {
+        setup_oauth_integration(
+            &db,
+            ServiceName::Nextcloud,
+            path,
+            &format!("access-{token}"),
+            &format!("refresh-{token}"),
+            None,
+        )
+        .await?;
+    }
 
-    // Verify decrypt works at path A
-    let config: OAuthConfig =
-        decrypt_oauth_data(&db, "test-workspace", ServiceName::Google).await?;
-    assert_eq!(config.access_token, "token-a");
-
-    // Cleanup old path
     let mut tx = db.begin().await?;
-    windmill_native_triggers::workspace_integrations::cleanup_oauth_resource(
+    windmill_native_triggers::workspace_integrations::cleanup_connection(
         &mut *tx,
         "test-workspace",
-        ServiceName::Google,
-    )
-    .await;
-    tx.commit().await?;
-
-    // Recreate at path B
-    let path_b = "u/test-user/native_gworkspace_v2";
-    setup_oauth_integration(
-        &db,
-        ServiceName::Google,
-        path_b,
-        "token-b",
-        "refresh-b",
-        None,
+        path_a,
     )
     .await?;
+    tx.commit().await?;
 
-    // Path A resources should be gone
-    let var_count: i64 = sqlx::query_scalar!(
-        "SELECT count(*) FROM variable WHERE workspace_id = 'test-workspace' AND path = $1",
-        path_a,
+    assert!(decrypt_oauth_data::<OAuthConfig>(
+        &db,
+        "test-workspace",
+        ServiceName::Nextcloud,
+        Some(path_a)
     )
-    .fetch_one(&db)
-    .await?
-    .unwrap_or(0);
-    assert_eq!(var_count, 0, "variable at old path should be deleted");
+    .await
+    .is_err());
+    let b: OAuthConfig =
+        decrypt_oauth_data(&db, "test-workspace", ServiceName::Nextcloud, Some(path_b)).await?;
+    assert_eq!(b.refresh_token.as_deref(), Some("refresh-b"));
 
-    let res_count: i64 = sqlx::query_scalar!(
-        "SELECT count(*) FROM resource WHERE workspace_id = 'test-workspace' AND path = $1",
-        path_a,
+    Ok(())
+}
+
+/// A member who cannot read the admin's connection may still use it once it is shared as the
+/// workspace connection.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_workspace_connection_usable_by_members(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let path = "u/test-user/native_nextcloud";
+    setup_oauth_integration(&db, ServiceName::Nextcloud, path, "a", "r", None).await?;
+    let member = ApiAuthed {
+        email: "test2@windmill.dev".to_string(),
+        username: "test-user-2".to_string(),
+        is_admin: false,
+        ..test_authed()
+    };
+    let usable_paths = || async {
+        let mut tx = UserDB::new(db.clone()).begin(&member).await?;
+        let connections =
+            list_usable_connections(&db, &mut tx, "test-workspace", ServiceName::Nextcloud).await?;
+        tx.commit().await?;
+        anyhow::Ok(
+            connections
+                .into_iter()
+                .map(|c| (c.path, c.workspace))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    assert!(usable_paths().await?.is_empty());
+
+    sqlx::query(
+        "UPDATE workspace_integrations SET resource_path = $1
+         WHERE workspace_id = 'test-workspace' AND service_name = 'nextcloud'",
     )
-    .fetch_one(&db)
-    .await?
-    .unwrap_or(0);
-    assert_eq!(res_count, 0, "resource at old path should be deleted");
+    .bind(path)
+    .execute(&db)
+    .await?;
+    assert_eq!(usable_paths().await?, vec![(path.to_string(), true)]);
 
-    // Path B should work
-    let config: OAuthConfig =
-        decrypt_oauth_data(&db, "test-workspace", ServiceName::Google).await?;
-    assert_eq!(config.access_token, "token-b");
-    assert_eq!(config.refresh_token.as_deref(), Some("refresh-b"));
+    // Clients and specs that predate connections name none: they keep getting the shared
+    // account once the member also has their own.
+    let own = "u/test-user-2/native_nextcloud";
+    setup_oauth_integration(&db, ServiceName::Nextcloud, own, "b", "s", None).await?;
+    let mut tx = UserDB::new(db.clone()).begin(&member).await?;
+    let default =
+        resolve_usable_connection(&db, &mut tx, "test-workspace", ServiceName::Nextcloud, None)
+            .await?;
+    tx.commit().await?;
+    assert_eq!(usable_paths().await?.len(), 2);
+    assert_eq!(default, path);
 
     Ok(())
 }
@@ -237,13 +267,16 @@ async fn test_decrypt_workspace_level(db: Pool<Postgres>) -> anyhow::Result<()> 
     )
     .await?;
 
-    let config: OAuthConfig =
-        decrypt_oauth_data(&db, "test-workspace", ServiceName::Google).await?;
+    let config: OAuthConfig = decrypt_oauth_data(
+        &db,
+        "test-workspace",
+        ServiceName::Google,
+        Some(resource_path),
+    )
+    .await?;
 
     assert_eq!(config.access_token, "ws-access-token");
     assert_eq!(config.refresh_token.as_deref(), Some("ws-refresh-token"));
-    assert_eq!(config.client_id, "test-client-id");
-    assert_eq!(config.client_secret, "test-client-secret");
     assert_eq!(config.base_url, "https://example.com");
 
     Ok(())
@@ -282,12 +315,73 @@ async fn test_decrypt_instance_level(db: Pool<Postgres>) -> anyhow::Result<()> {
     )
     .await?;
 
-    let config: OAuthConfig =
-        decrypt_oauth_data(&db, "test-workspace", ServiceName::Google).await?;
+    let config: OAuthConfig = decrypt_oauth_data(
+        &db,
+        "test-workspace",
+        ServiceName::Google,
+        Some(resource_path),
+    )
+    .await?;
 
-    assert_eq!(config.client_id, "instance-client-id");
-    assert_eq!(config.client_secret, "instance-client-secret");
     assert_eq!(config.access_token, "inst-access-token");
+    assert_eq!(config.base_url, "https://accounts.google.com");
+
+    Ok(())
+}
+
+/// A resource connected for runnables is a connection too: its account was issued by the instance
+/// connect client (`gworkspace`, not the trigger flow's `google`), and the workspace may have no
+/// OAuth app at all. Its stored scopes say what a trigger still lacks.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_connected_resource_is_a_connection(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let path = "u/test-user/my_google";
+    let account_id: i32 = sqlx::query_scalar(
+        "INSERT INTO account (workspace_id, client, expires_at, refresh_token, scopes)
+         VALUES ('test-workspace', 'gworkspace', now() + interval '1 hour', 'r',
+                 ARRAY['https://www.googleapis.com/auth/drive.readonly'])
+         RETURNING id",
+    )
+    .fetch_one(&db)
+    .await?;
+    let mc = build_crypt(&db, "test-workspace").await?;
+    sqlx::query(
+        "INSERT INTO variable (workspace_id, path, value, is_secret, description, account, is_oauth)
+         VALUES ('test-workspace', $1, $2, true, '', $3, true)",
+    )
+    .bind(path)
+    .bind(encrypt(&mc, "resource-token"))
+    .bind(account_id)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO resource (workspace_id, path, value, resource_type, extra_perms, created_by)
+         VALUES ('test-workspace', $1, $2, 'gworkspace', '{}'::jsonb, 'test-user')",
+    )
+    .bind(path)
+    .bind(json!({ "token": format!("$var:{path}") }))
+    .execute(&db)
+    .await?;
+
+    let config: OAuthConfig =
+        decrypt_oauth_data(&db, "test-workspace", ServiceName::Google, Some(path)).await?;
+    assert_eq!(config.access_token, "resource-token");
+    assert_eq!(config.account_id, Some(account_id));
+    assert!(!config.managed);
+
+    let mut tx = UserDB::new(db.clone()).begin(&test_authed()).await?;
+    let connections =
+        list_usable_connections(&db, &mut tx, "test-workspace", ServiceName::Google).await?;
+    tx.commit().await?;
+    let connection = connections.iter().find(|c| c.path == path).expect("listed");
+    assert_eq!(
+        connection.missing_scopes.as_deref(),
+        Some(
+            &[
+                "https://www.googleapis.com/auth/calendar.readonly".to_string(),
+                "https://www.googleapis.com/auth/calendar.events".to_string(),
+            ][..]
+        )
+    );
 
     Ok(())
 }
@@ -306,8 +400,13 @@ async fn test_token_update_persists(db: Pool<Postgres>) -> anyhow::Result<()> {
     .await?;
 
     // Verify old tokens
-    let config: OAuthConfig =
-        decrypt_oauth_data(&db, "test-workspace", ServiceName::Google).await?;
+    let config: OAuthConfig = decrypt_oauth_data(
+        &db,
+        "test-workspace",
+        ServiceName::Google,
+        Some(resource_path),
+    )
+    .await?;
     assert_eq!(config.access_token, "old-access-token");
 
     // Simulate token refresh: update variable + account
@@ -330,8 +429,13 @@ async fn test_token_update_persists(db: Pool<Postgres>) -> anyhow::Result<()> {
     .await?;
 
     // Verify new tokens
-    let config: OAuthConfig =
-        decrypt_oauth_data(&db, "test-workspace", ServiceName::Google).await?;
+    let config: OAuthConfig = decrypt_oauth_data(
+        &db,
+        "test-workspace",
+        ServiceName::Google,
+        Some(resource_path),
+    )
+    .await?;
     assert_eq!(config.access_token, "new-access-token");
     assert_eq!(config.refresh_token.as_deref(), Some("new-refresh-token"));
 
@@ -342,24 +446,58 @@ async fn test_token_update_persists(db: Pool<Postgres>) -> anyhow::Result<()> {
 // 3. Channel Expiration Renewal — should_renew_channel
 // ============================================================================
 
-#[test]
-fn test_require_native_integration_use_blocks_operators() {
-    // Regression: the integration *use* routes (calendar/drive/repo/event pickers)
-    // must reject read-only operators, who cannot create native triggers and so
-    // must not be able to drive the admin-configured integration's upstream API.
+#[sqlx::test(migrations = "../migrations", fixtures("base", "permissions_test"))]
+async fn test_require_native_integration_use_needs_code_and_manage_triggers(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    // The pickers drive the admin-connected account's upstream API: the default operator, which
+    // may manage triggers but not write code, must stay locked out of them.
+    windmill_common::roles::invalidate_all_roles_cache();
     let mut operator = test_authed();
+    operator.username = "operator".to_string();
     operator.is_admin = false;
     operator.is_operator = true;
-    assert!(require_native_integration_use(&operator).is_err());
+    operator.capabilities = None;
+    assert!(
+        require_native_integration_use(&db, "test-workspace", &operator)
+            .await
+            .is_err()
+    );
 
-    // A regular non-admin author (the population that configures triggers) is allowed.
-    let mut author = test_authed();
-    author.is_admin = false;
-    author.is_operator = false;
-    assert!(require_native_integration_use(&author).is_ok());
+    let set_override = |caps: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query(
+                "UPDATE workspace_settings SET role_overrides = jsonb_build_object('operator',
+                    jsonb_build_object('capabilities', $1::jsonb))
+                 WHERE workspace_id = 'test-workspace'",
+            )
+            .bind(caps)
+            .execute(&db)
+            .await
+            .unwrap();
+            windmill_common::roles::invalidate_all_roles_cache();
+        }
+    };
+    set_override(r#"{"code": true}"#).await;
+    assert!(
+        require_native_integration_use(&db, "test-workspace", &operator)
+            .await
+            .is_ok()
+    );
+    set_override(r#"{"code": true, "manage_triggers": false}"#).await;
+    assert!(
+        require_native_integration_use(&db, "test-workspace", &operator)
+            .await
+            .is_err()
+    );
 
-    // Admins are allowed.
-    assert!(require_native_integration_use(&test_authed()).is_ok());
+    assert!(
+        require_native_integration_use(&db, "test-workspace", &test_authed())
+            .await
+            .is_ok()
+    );
+    Ok(())
 }
 
 #[test]
@@ -430,7 +568,7 @@ fn test_should_renew_channel_missing_fields() {
 // ============================================================================
 
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
-async fn test_delete_integration_full_cascade(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn test_delete_integration_unlinks_connections(db: Pool<Postgres>) -> anyhow::Result<()> {
     let resource_path = "u/test-user/native_gworkspace";
     let account_id = setup_oauth_integration(
         &db,
@@ -458,6 +596,7 @@ async fn test_delete_integration_full_cascade(db: Pool<Postgres>) -> anyhow::Res
         json!({"triggerType": "drive"}),
         None,
         true,
+        "u/test-user/native_conn",
     )
     .await?;
 
@@ -468,12 +607,12 @@ async fn test_delete_integration_full_cascade(db: Pool<Postgres>) -> anyhow::Res
 
     // Step 2: Cleanup OAuth resources
     let mut tx = db.begin().await?;
-    windmill_native_triggers::workspace_integrations::cleanup_oauth_resource(
+    windmill_native_triggers::workspace_integrations::cleanup_service_connections(
         &mut *tx,
         "test-workspace",
         ServiceName::Google,
     )
-    .await;
+    .await?;
     tx.commit().await?;
 
     // Step 3: Delete workspace integration
@@ -483,15 +622,15 @@ async fn test_delete_integration_full_cascade(db: Pool<Postgres>) -> anyhow::Res
     tx.commit().await?;
     assert!(deleted);
 
-    // Verify everything is gone
-    let var_count: i64 = sqlx::query_scalar!(
-        "SELECT count(*) FROM variable WHERE workspace_id = 'test-workspace' AND path = $1",
+    // Scripts and flows may use the resource, so it and its variable stay, unlinked from the
+    // account that refreshed through the removed app.
+    let var_account = sqlx::query_scalar!(
+        "SELECT account FROM variable WHERE workspace_id = 'test-workspace' AND path = $1",
         resource_path,
     )
     .fetch_one(&db)
-    .await?
-    .unwrap_or(0);
-    assert_eq!(var_count, 0);
+    .await?;
+    assert_eq!(var_account, None);
 
     let acc_count: i64 = sqlx::query_scalar!(
         "SELECT count(*) FROM account WHERE workspace_id = 'test-workspace' AND id = $1",
@@ -509,7 +648,7 @@ async fn test_delete_integration_full_cascade(db: Pool<Postgres>) -> anyhow::Res
     .fetch_one(&db)
     .await?
     .unwrap_or(0);
-    assert_eq!(res_count, 0);
+    assert_eq!(res_count, 1);
 
     assert!(
         get_workspace_integration(&db, "test-workspace", ServiceName::Google)
@@ -549,17 +688,18 @@ async fn test_cleanup_preserves_triggers(db: Pool<Postgres>) -> anyhow::Result<(
         json!({"triggerType": "drive"}),
         None,
         true,
+        "u/test-user/native_conn",
     )
     .await?;
 
     // Cleanup OAuth only — should NOT remove the trigger
     let mut tx = db.begin().await?;
-    windmill_native_triggers::workspace_integrations::cleanup_oauth_resource(
+    windmill_native_triggers::workspace_integrations::cleanup_connection(
         &mut *tx,
         "test-workspace",
-        ServiceName::Google,
+        resource_path,
     )
-    .await;
+    .await?;
     tx.commit().await?;
 
     // OAuth resources gone
@@ -607,6 +747,7 @@ async fn test_rename_moves_native_trigger(db: Pool<Postgres>) -> anyhow::Result<
         json!({"event": "OCP\\Files\\Events\\Node\\NodeCreatedEvent"}),
         None,
         true,
+        "u/test-user/native_conn",
     )
     .await?;
     // An unrelated trigger already sitting on the target path must not be reported as moved.
@@ -624,6 +765,7 @@ async fn test_rename_moves_native_trigger(db: Pool<Postgres>) -> anyhow::Result<
         json!({"event": "OCP\\Files\\Events\\Node\\NodeCreatedEvent"}),
         None,
         true,
+        "u/test-user/native_conn",
     )
     .await?;
 
@@ -661,12 +803,63 @@ async fn test_rename_moves_native_trigger(db: Pool<Postgres>) -> anyhow::Result<
         None,
         Some("f/test/after"),
         Some(false),
+        ScopePathFilter::AllowAll,
     )
     .await?;
     assert_eq!(
         triggers.len(),
         2,
         "the moved trigger should be listed under the new path"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// 6. Token scope filtering on list
+// ============================================================================
+
+/// A `native_triggers:read:f/test/*` token must only list triggers under `f/test/`, on the `/`
+/// boundary (`f/testx/` is out of scope).
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_list_native_triggers_scope_filter(db: Pool<Postgres>) -> anyhow::Result<()> {
+    for (i, path) in ["f/testx/out", "f/test/in"].into_iter().enumerate() {
+        insert_test_script(&db, path).await?;
+        store_native_trigger(
+            &db,
+            "test-workspace",
+            ServiceName::Nextcloud,
+            &format!("ext-{i}"),
+            &NativeTriggerConfig {
+                script_path: path.to_string(),
+                is_flow: false,
+                webhook_token: format!("abcdefghij123456789{i}"),
+            },
+            json!({"event": "OCP\\Files\\Events\\Node\\NodeCreatedEvent"}),
+            None,
+            true,
+            "u/test-user/native_conn",
+        )
+        .await?;
+    }
+
+    let triggers = list_native_triggers(
+        &db,
+        "test-workspace",
+        ServiceName::Nextcloud,
+        None,
+        None,
+        None,
+        None,
+        ScopePathFilter::Restricted { exact: vec![], prefix: vec!["f/test".to_string()] },
+    )
+    .await?;
+    assert_eq!(
+        triggers
+            .iter()
+            .map(|t| t.script_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f/test/in"]
     );
 
     Ok(())
@@ -751,7 +944,7 @@ fn test_provider_rejection_is_readable_and_not_internal() {
         "the envelope should not reach the user: {message}"
     );
     assert!(
-        message.contains("Workspace settings > Integrations"),
+        message.contains("the workspace's shared account"),
         "the hint should say what to do: {message}"
     );
 }
@@ -769,29 +962,6 @@ fn test_provider_404_is_recognized() {
     assert!(matches!(
         classify_read_failure(nextcloud_error(StatusCode::NOT_FOUND, "{}")),
         ExternalReadFailure::Missing
-    ));
-}
-
-/// Sending a user to reconnect their integration is only right when the token endpoint refused
-/// the grant; a busy or broken endpoint has them fix credentials that are fine.
-#[test]
-fn test_refresh_failures_blame_only_the_grant_they_refuse() {
-    let refused = |code: u16| grant_refused(Some(StatusCode::from_u16(code).unwrap()), "");
-    for code in [400, 401, 403] {
-        assert!(refused(code), "{code} refuses the grant");
-    }
-    for code in [404, 408, 429, 500, 503] {
-        assert!(!refused(code), "{code} says nothing about the grant");
-    }
-    assert!(!grant_refused(None, ""));
-
-    // GitHub answers `bad_refresh_token` with HTTP 200, so the body is the only tell.
-    let ok = Some(StatusCode::OK);
-    assert!(grant_refused(ok, r#"{"error":"bad_refresh_token"}"#));
-    assert!(grant_refused(ok, r#"{"error":"invalid_grant"}"#));
-    assert!(!grant_refused(
-        ok,
-        r#"{"access_token":"t","token_type":"bearer"}"#
     ));
 }
 
@@ -881,6 +1051,7 @@ async fn test_native_trigger_enabled_toggle(db: Pool<Postgres>) -> anyhow::Resul
         json!({"event": "OCA\\Files\\Event\\LoadAdditionalScriptsEvent"}),
         None,
         true,
+        "u/test-user/native_conn",
     )
     .await?;
 
@@ -930,6 +1101,7 @@ async fn test_native_trigger_enabled_toggle(db: Pool<Postgres>) -> anyhow::Resul
         json!({}),
         None,
         false,
+        "u/test-user/native_conn",
     )
     .await?;
     assert!(
@@ -947,6 +1119,7 @@ async fn test_native_trigger_enabled_toggle(db: Pool<Postgres>) -> anyhow::Resul
         json!({}),
         None,
         true,
+        "u/test-user/native_conn",
     )
     .await?;
     assert!(
@@ -970,5 +1143,76 @@ async fn test_native_trigger_enabled_toggle(db: Pool<Postgres>) -> anyhow::Resul
         "a trigger Windmill has no row for is not treated as paused"
     );
 
+    Ok(())
+}
+
+/// Re-pointing a trigger replaces its webhook token, so the caller must be able to write the
+/// runnable it targets now, not only the one it is moved to.
+#[sqlx::test(migrations = "../migrations", fixtures("base", "permissions_test"))]
+async fn test_update_requires_writer_on_current_runnable(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let conn = "u/bob/native_nextcloud";
+    setup_oauth_integration(&db, ServiceName::Nextcloud, conn, "a", "r", None).await?;
+    let config = NativeTriggerConfig {
+        script_path: "u/alice/my_script".to_string(),
+        is_flow: false,
+        webhook_token: "abcdefghij1234567890".to_string(),
+    };
+    store_native_trigger(
+        &db,
+        "test-workspace",
+        ServiceName::Nextcloud,
+        "ext-1",
+        &config,
+        json!({"event": "e"}),
+        None,
+        true,
+        conn,
+    )
+    .await?;
+
+    let bob = ApiAuthed {
+        email: "bob@windmill.dev".to_string(),
+        username: "bob".to_string(),
+        is_admin: false,
+        ..test_authed()
+    };
+    let app = axum::Router::new()
+        .nest(
+            "/w/{workspace_id}/native_triggers/nextcloud",
+            windmill_native_triggers::handler::service_routes(NextCloud),
+        )
+        .layer(axum::Extension(windmill_api_auth::OptJobAuthed {
+            job_id: None,
+            authed: bob,
+        }))
+        .layer(axum::Extension(UserDB::new(db.clone())))
+        .layer(axum::Extension(db.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "http://{addr}/w/test-workspace/native_triggers/nextcloud/update/ext-1"
+        ))
+        .json(&json!({
+            "script_path": "u/bob/my_script",
+            "is_flow": false,
+            "service_config": {"event": "e"},
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert!(
+        !status.is_success() && body.contains("u/alice/my_script"),
+        "{status}: {body}"
+    );
+
+    let path: String =
+        sqlx::query_scalar("SELECT script_path FROM native_trigger WHERE external_id = 'ext-1'")
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(path, "u/alice/my_script");
     Ok(())
 }

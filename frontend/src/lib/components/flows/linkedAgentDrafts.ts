@@ -3,14 +3,16 @@ import {
 	type FlowModule,
 	type FlowValue,
 	type InputTransform,
+	type RoleCapabilities,
 	type Resource
 } from '$lib/gen'
 import { UserDraft } from '$lib/userDraft.svelte'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
-import { canWrite } from '$lib/utils'
+import { canEditItem } from '$lib/editRights'
 import type { UserExt } from '$lib/stores'
 import { dfs } from './dfs'
 import { flowLocalInputs, type AIAgentConfig } from './agentResourceUtils'
+import { AGENT_HISTORY_KEYS } from './agentFormFields'
 import type { AgentResourceState } from './agentDraft.svelte'
 import type { AgentTool } from './agentToolUtils'
 
@@ -35,6 +37,25 @@ export function linkedAgentPaths(value: FlowValue | undefined): string[] {
 	return [...paths]
 }
 
+/** Point every step of this flow linked to `from` at `to`, for an agent renamed from inside it.
+ *  Returns the ids of the steps it moved. */
+export function repointLinkedAgent(
+	value: FlowValue | undefined,
+	from: string,
+	to: string
+): string[] {
+	if (!value?.modules) return []
+	const moved: string[] = []
+	for (const module of dfs(value.modules, (m) => m)) {
+		const v = module?.value as { type?: string; agent?: string } | undefined
+		if (v?.type === 'aiagent' && v.agent === from) {
+			v.agent = to
+			moved.push(module.id)
+		}
+	}
+	return moved
+}
+
 /**
  * The unsaved draft for an agent, freshest first: the cell an open agent editor is writing, then
  * what a `get_draft` response carried.
@@ -57,17 +78,15 @@ export function agentDraftState(
 export class AgentDraftUnavailable extends Error {}
 
 /**
- * An agent's resource together with the draft a run of it would use.
+ * Land the agent editor's pending save of `path`, or refuse: a read of the stored draft would
+ * otherwise be older than the edit still held in the browser.
  *
- * The flush is what makes the answer current. Autosave is debounced by 1.5s (10s ceiling), and
+ * The flush is what makes the stored row current. Autosave is debounced by 1.5s (10s ceiling), and
  * closing the agent editor releases the in-memory cell without cancelling that pending POST — so
  * testing or deploying right after closing would otherwise read a row the last edits have not
  * reached yet. `flush` replays the parked save and is a no-op when there is none.
  */
-export async function fetchAgentWithDraft(
-	path: string,
-	workspace: string
-): Promise<{ response: Resource; draft: AgentResourceState | undefined }> {
+export async function settleAgentDraft(path: string, workspace: string): Promise<void> {
 	const query = { workspace, itemKind: 'resource' as const, path }
 	await UserDraftDbSyncer.flush(query)
 	// `flush` resolves whether or not the save actually landed: `postSave` catches network and
@@ -85,6 +104,14 @@ export async function fetchAgentWithDraft(
 			`The unsaved changes to ${path} could not be saved because it was edited elsewhere. Open the agent to resolve it.`
 		)
 	}
+}
+
+/** An agent's resource together with the draft a run of it would use, its pending save landed. */
+export async function fetchAgentWithDraft(
+	path: string,
+	workspace: string
+): Promise<{ response: Resource; draft: AgentResourceState | undefined }> {
+	await settleAgentDraft(path, workspace)
 	const response = await ResourceService.getResource({ workspace, path, getDraft: true })
 	return { response, draft: agentDraftState(response, path, workspace) }
 }
@@ -102,11 +129,15 @@ export interface LinkedAgentDraft {
 	extraPerms: Record<string, boolean>
 }
 
-/** Whether `user` may write this agent's resource. Split from the load so that resolving the
- *  drafts of a whole flow costs no `whoami` — only the deploy dialog needs the answer, and it
- *  looks the user up once for every agent it lists. */
-export function agentDraftCanWrite(draft: LinkedAgentDraft, user: UserExt | undefined): boolean {
-	return canWrite(draft.path, draft.extraPerms, user)
+/** Whether `user`, holding a role with `caps`, may write this agent's resource.
+ *  Split from the load so that resolving the drafts of a whole flow costs no `whoami` — only the
+ *  deploy dialog needs the answer, and it looks the user up once for every agent it lists. */
+export function agentDraftCanWrite(
+	draft: LinkedAgentDraft,
+	user: UserExt | undefined,
+	caps: RoleCapabilities
+): boolean {
+	return canEditItem('agent', draft.path, draft.extraPerms, user, caps)
 }
 
 /** A link that cannot resolve for the user rather than because something went wrong: the agent was
@@ -114,7 +145,7 @@ export function agentDraftCanWrite(draft: LinkedAgentDraft, user: UserExt | unde
  *  neither should stop the caller — the flow still tests and deploys, against the deployed agent.
  *  Every other failure is an outage, and answering "no draft" to one would quietly run or deploy
  *  the wrong configuration, which is the whole thing this module exists to prevent. */
-function isExpectedLinkFailure(err: unknown): boolean {
+export function isExpectedLinkFailure(err: unknown): boolean {
 	const status = (err as { status?: number } | null | undefined)?.status
 	return status === 401 || status === 403 || status === 404
 }
@@ -177,17 +208,21 @@ type AiAgentValue = Extract<FlowModule['value'], { type: 'aiagent' }>
  * the step's own flow-local inputs kept on top.
  *
  * The overlay order is the worker's (`ai_executor.rs`): its linked branch interpolates the whole
- * resource brain and only then writes `user_message`/`user_attachments` back from the step's own
- * args. `tool_inputs` stays untouched — the worker overlays it onto the tools in both branches, so
- * an inlined step keeps the host flow's tool bindings.
+ * resource brain and only then writes the flow-local inputs (`user_message`, `user_attachments`,
+ * `enabled_tools`, `memory_id`, `previous_messages`) back from the step's own args. `tool_inputs`
+ * stays untouched — the worker overlays it onto the tools in both branches, so an inlined step
+ * keeps the host flow's tool bindings. The worker never reads a history input from the resource,
+ * so one a draft happens to carry is left out here too.
  */
 export function inlineAgentDraft(value: AiAgentValue, args: AIAgentConfig): AiAgentValue {
 	const { agent: _agent, ...rest } = value
+	const brain = agentArgsToTransforms(args)
+	for (const key of AGENT_HISTORY_KEYS) delete brain[key]
 	return {
 		...rest,
 		tools: (args.tools ?? []) as AgentTool[],
 		input_transforms: {
-			...agentArgsToTransforms(args),
+			...brain,
 			...flowLocalInputs(value.input_transforms as Record<string, InputTransform>)
 		}
 	} as AiAgentValue

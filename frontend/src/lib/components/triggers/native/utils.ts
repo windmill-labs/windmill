@@ -2,11 +2,64 @@ import type { NativeServiceName, NativeTrigger, NativeTriggerData } from '$lib/g
 import { isCloudHosted } from '$lib/cloud'
 import { NativeTriggerService, WorkspaceIntegrationService } from '$lib/gen'
 import { get, type Writable } from 'svelte/store'
+import { getContext, setContext } from 'svelte'
 import { sendUserToast } from '$lib/toast'
+
+const CONNECTION_CONTEXT = Symbol('nativeTriggerConnection')
+
+/** Makes the connection a trigger editor acts through available to the pickers of its form. */
+export function setNativeConnectionContext(connectionPath: () => string | undefined) {
+	setContext(CONNECTION_CONTEXT, connectionPath)
+}
+
+/** The connection the service pickers browse through; undefined lets the server pick. */
+export function useNativeConnection(): () => string | undefined {
+	return getContext<(() => string | undefined) | undefined>(CONNECTION_CONTEXT) ?? (() => undefined)
+}
+
+/** The workspace and service a connect made with a workspace OAuth app was signed for. A login
+ * state has no `:`, so this is undefined for one. */
+export function decodeNativeOAuthState(
+	state: string
+): { workspace: string; service: NativeServiceName } | undefined {
+	const [payload, signature] = state.split(':')
+	if (!signature) return undefined
+	try {
+		const [workspace, service] = atob(payload.replace(/-/g, '+').replace(/_/g, '/')).split(':')
+		return workspace && service ? { workspace, service: service as NativeServiceName } : undefined
+	} catch {
+		return undefined
+	}
+}
+
+/** The redirect URI to register on a workspace OAuth app: the one it was saved with, the
+ * workspace settings page for an app saved before it was kept, else the resource connect
+ * callback, which every connection lands on. */
+export function workspaceAppRedirectUri(
+	service: NativeServiceName,
+	existing: { redirect_uri?: string } | null | undefined
+): string {
+	const origin = window.location.origin
+	if (existing) {
+		return (
+			existing.redirect_uri || `${origin}/workspace_settings?tab=native_triggers&service=${service}`
+		)
+	}
+	return `${origin}/oauth/callback/${NATIVE_TRIGGER_SERVICES[service].resourceType}`
+}
+
+/** The service whose workspace OAuth app can connect resources of this type, if any. */
+export function serviceForResourceType(resourceType: string): NativeServiceName | undefined {
+	return (Object.keys(NATIVE_TRIGGER_SERVICES) as NativeServiceName[]).find(
+		(s) => NATIVE_TRIGGER_SERVICES[s].resourceType === resourceType
+	)
+}
 
 export interface NativeTriggerConfig {
 	readonly serviceDisplayName: string
 	readonly serviceKey: NativeServiceName
+	/** The type of the resource a connection is saved as. */
+	readonly resourceType: string
 	readonly supportsSync: boolean
 	readonly isCloudCompatible: boolean
 	readonly templates?: {
@@ -19,6 +72,7 @@ export const NATIVE_TRIGGER_SERVICES: Record<NativeServiceName, NativeTriggerCon
 	nextcloud: {
 		serviceDisplayName: 'Nextcloud',
 		serviceKey: 'nextcloud',
+		resourceType: 'nextcloud',
 		supportsSync: true,
 		isCloudCompatible: true,
 		templates: {
@@ -30,6 +84,7 @@ export const NATIVE_TRIGGER_SERVICES: Record<NativeServiceName, NativeTriggerCon
 	google: {
 		serviceDisplayName: 'Google',
 		serviceKey: 'google',
+		resourceType: 'gworkspace',
 		supportsSync: true,
 		isCloudCompatible: true,
 		templates: {
@@ -40,6 +95,7 @@ export const NATIVE_TRIGGER_SERVICES: Record<NativeServiceName, NativeTriggerCon
 	github: {
 		serviceDisplayName: 'GitHub',
 		serviceKey: 'github',
+		resourceType: 'github',
 		supportsSync: true,
 		isCloudCompatible: true,
 		templates: {
@@ -216,8 +272,13 @@ export async function saveNativeTriggerFromCfg(
 		service_config: triggerCfg.service_config,
 		summary: triggerCfg.summary
 	}
-	// Only a create can set it: an update ignores the field, and `setenabled` owns it thereafter.
-	const createBody: NativeTriggerData = { ...requestBody, enabled: triggerCfg.enabled ?? true }
+	// Only a create can set these: an update ignores both, `setenabled` owns `enabled` thereafter,
+	// and the connection stays the one the webhook was registered under.
+	const createBody: NativeTriggerData = {
+		...requestBody,
+		enabled: triggerCfg.enabled ?? true,
+		connection_path: triggerCfg.connection_path
+	}
 
 	const serviceName = NATIVE_TRIGGER_SERVICES[service].serviceDisplayName
 

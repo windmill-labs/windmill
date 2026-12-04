@@ -11,15 +11,18 @@
 		tabToAuthSubTab,
 		categoryToTabMap,
 		buildSearchableSettingItems,
+		listedNavigationGroups,
+		usesExternalOidcSigner,
 		type SearchableSettingItem
 	} from '$lib/components/instanceSettings'
 	import SettingsSearchInput from '$lib/components/instanceSettings/SettingsSearchInput.svelte'
 	import Breadcrumb from '$lib/components/common/breadcrumb/Breadcrumb.svelte'
 	import { ChevronRight, ArrowLeft } from 'lucide-svelte'
-	import { superadmin } from '$lib/stores'
+	import { enterpriseLicense, superadmin } from '$lib/stores'
 	import { onDestroy, tick } from 'svelte'
-	import { UserService, JobService } from '$lib/gen'
+	import { SettingService, UserService } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
+	import { loginErrorDetail, TOTP_SETUP_REQUIRED } from '$lib/loginError'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import SettingsPageHeader from '$lib/components/settings/SettingsPageHeader.svelte'
@@ -89,17 +92,27 @@
 	// --- Account step state ---
 	let newEmail = $state('')
 	let newPassword = $state('')
-	let enableHubSync = $state(true)
 	let accountSubmitting = $state(false)
 	let accountError = $state('')
 	let showOssAccountDialog = $state(false)
+	// Offered only when this build serves two-factor authentication. When the instance
+	// requires it, the new account sets it up at the login page anyway.
+	let totpAvailable = $state(false)
+	let totpRequired = $state(false)
+	let setUpTotp = $state(true)
+	UserService.getTotpStatus()
+		.then((status) => {
+			totpAvailable = true
+			totpRequired = status.required
+		})
+		.catch(() => {})
 	let ossAccountError = $state('')
 
 	// --- Resource type sync (triggered on entering account step) ---
 	let rtSyncStatus: 'idle' | 'loading' | 'success' | 'error' = $state('idle')
 	let rtSyncMessage = $state('')
 
-	async function syncCachedResourceTypes() {
+	async function syncResourceTypes() {
 		rtSyncStatus = 'loading'
 		rtSyncMessage = ''
 		try {
@@ -116,40 +129,23 @@
 		}
 	}
 
+	// --- Daily resource type sync (saved on finish) ---
+	const SYNC_DAILY_SETTING = 'sync_hub_resource_types_daily'
+	let syncResourceTypesDaily = $state(true)
+	SettingService.getGlobal({ key: SYNC_DAILY_SETTING })
+		.then((value) => {
+			if (typeof value === 'boolean') syncResourceTypesDaily = value
+		})
+		.catch(() => {})
+
 	$effect(() => {
 		if (
 			rtSyncStatus === 'idle' &&
 			((mode === 'wizard' && !isSettingsStep(wizardStep)) || (mode === 'full' && fullStep === 1))
 		) {
-			syncCachedResourceTypes()
+			syncResourceTypes()
 		}
 	})
-
-	// --- Live hub sync ---
-	let hubSyncStatus: 'idle' | 'loading' | 'success' | 'error' = $state('idle')
-	let hubSyncMessage = $state('')
-
-	async function syncFromHub() {
-		hubSyncStatus = 'loading'
-		hubSyncMessage = ''
-		try {
-			await JobService.runWaitResultScriptByPath({
-				workspace: 'admins',
-				path: 'u/admin/hub_sync',
-				requestBody: {}
-			})
-			hubSyncStatus = 'success'
-			hubSyncMessage = 'Resource types synced from hub successfully'
-		} catch (e: any) {
-			hubSyncMessage =
-				e?.body?.error?.message ||
-				e?.body?.message ||
-				(typeof e?.body === 'string' ? e.body : null) ||
-				e?.message ||
-				'Failed to sync from hub'
-			hubSyncStatus = 'error'
-		}
-	}
 
 	const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 	let emailValid = $derived(emailPattern.test(newEmail))
@@ -196,7 +192,14 @@
 	}
 
 	// --- Settings search (full mode) ---
-	const searchableItems = buildSearchableSettingItems(setupNavigationGroups)
+	let externalOidcSigner = $state(false)
+	$effect(() => {
+		if ($enterpriseLicense) usesExternalOidcSigner().then((v) => (externalOidcSigner = v))
+	})
+	const navigationGroups = $derived(
+		listedNavigationGroups(setupNavigationGroups, externalOidcSigner)
+	)
+	const searchableItems = $derived(buildSearchableSettingItems(navigationGroups))
 
 	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
@@ -281,6 +284,12 @@
 		accountError = ''
 		accountSubmitting = true
 		try {
+			// Before the account switch: on CE it fails and setup ends with the default account.
+			await SettingService.setGlobal({
+				key: SYNC_DAILY_SETTING,
+				requestBody: { value: syncResourceTypesDaily }
+			})
+
 			let oldEmail = $superadmin
 			if (!oldEmail) {
 				oldEmail = await UserService.getCurrentEmail()
@@ -297,40 +306,21 @@
 				}
 			})
 
-			const token = await UserService.login({
-				requestBody: { email: newEmail, password: newPassword }
-			})
+			let token: string | undefined
+			try {
+				token = await UserService.login({
+					requestBody: { email: newEmail, password: newPassword }
+				})
+			} catch (e) {
+				// The instance requires two-factor authentication: the password matched, and the new
+				// account sets it up at the login page. The current session removes the old account.
+				if (loginErrorDetail(e) !== TOTP_SETUP_REQUIRED) throw e
+			}
 
-			// Update the client token for subsequent requests
-			const { OpenAPI } = await import('$lib/gen')
-			OpenAPI.TOKEN = token
-
-			if (enableHubSync) {
-				try {
-					// Use direct fetch with token as query param to avoid the old session cookie
-					// overriding the Authorization header
-					const resp = await fetch(
-						`/api/w/admins/schedules/create?token=${encodeURIComponent(token)}`,
-						{
-							method: 'POST',
-							headers: { 'Content-Type': 'application/json' },
-							body: JSON.stringify({
-								path: 'g/all/hub_sync',
-								schedule: '0 0 0 * * *',
-								script_path: 'u/admin/hub_sync',
-								is_flow: false,
-								args: {},
-								enabled: true,
-								timezone: 'Etc/UTC'
-							})
-						}
-					)
-					if (!resp.ok) {
-						console.warn('Schedule creation failed:', await resp.text())
-					}
-				} catch (e: any) {
-					console.warn('Schedule creation failed:', e?.body ?? e)
-				}
+			if (token) {
+				// Update the client token for subsequent requests
+				const { OpenAPI } = await import('$lib/gen')
+				OpenAPI.TOKEN = token
 			}
 
 			try {
@@ -346,7 +336,8 @@
 						'/user/login?email=' +
 							encodeURIComponent(newEmail) +
 							'&password=' +
-							encodeURIComponent(newPassword)
+							encodeURIComponent(newPassword) +
+							(totpAvailable && !totpRequired && setUpTotp ? '&setup_2fa=1' : '')
 					)
 			)
 		} catch (e: any) {
@@ -398,56 +389,68 @@
 						size="md"
 					/>
 				</div>
+				{#if totpAvailable && totpRequired}
+					<Alert type="info" title="Two-factor authentication is required" size="xs">
+						This instance requires it. After Set account &amp; finish, you log in with this account
+						and set it up before getting in.
+					</Alert>
+				{:else if totpAvailable}
+					<Alert type="info" title="Recommended: two-factor authentication" size="xs">
+						A superadmin account controls the whole instance. Protect it with a code from an
+						authenticator app on top of its password.
+					</Alert>
+					<div class="flex flex-col gap-1">
+						<Toggle
+							bind:checked={setUpTotp}
+							options={{ right: 'Set up two-factor authentication next' }}
+							size="xs"
+						/>
+						{#if setUpTotp}
+							<p class="text-tertiary text-2xs">
+								After Set account &amp; finish, you log in with this account and set it up right
+								away. You can skip it.
+							</p>
+						{/if}
+					</div>
+				{/if}
 			</div>
 		</SettingCard>
 
 		<SettingCard
 			label="Resource Types"
-			description="Resource types bundled with the Docker image are synced automatically. You can also fetch the latest from the hub."
+			description="Resource types are synced from the Hub when you reach this step. Without access to a Hub, the ones bundled with the Docker image are used."
 		>
 			<div class="flex flex-col gap-3 mt-1">
 				{#if rtSyncStatus === 'loading'}
-					<Alert type="info" title="Syncing cached resource types..." />
+					<Alert type="info" title="Syncing resource types..." />
 				{:else if rtSyncStatus === 'success'}
-					<Alert type="success" title="Cached resource types synced">
+					<Alert type="success" title="Resource types synced">
 						{rtSyncMessage}
 					</Alert>
 				{:else if rtSyncStatus === 'error'}
-					<Alert type="error" title="Cached resource types sync failed">
+					<Alert type="error" title="Resource type sync failed">
 						{rtSyncMessage}
 					</Alert>
 				{/if}
 
-				<div class="flex items-center gap-2">
+				<div class="flex">
 					<Button
-						variant="accent"
+						variant="default"
 						unifiedSize="sm"
-						loading={hubSyncStatus === 'loading'}
-						onClick={syncFromHub}
+						loading={rtSyncStatus === 'loading'}
+						onClick={syncResourceTypes}
 					>
 						Sync latest from hub
 					</Button>
-					<p class="text-tertiary text-2xs">
-						Fetches the latest resource types directly from the Windmill Hub (requires internet
-						access).
-					</p>
 				</div>
-				{#if hubSyncStatus === 'success'}
-					<Alert type="success" title="Hub sync complete">
-						{hubSyncMessage}
-					</Alert>
-				{:else if hubSyncStatus === 'error'}
-					<Alert type="error" title="Hub sync failed">
-						{hubSyncMessage}
-					</Alert>
-				{/if}
 				<Toggle
-					bind:checked={enableHubSync}
+					bind:checked={syncResourceTypesDaily}
 					options={{ right: 'Sync resource types every day' }}
 					size="xs"
 				/>
 				<p class="text-tertiary text-2xs">
-					The daily schedule synchronizes resource types from the Hub every day at midnight UTC.
+					The server updates them from the Hub once a day, overwriting local edits to the types the
+					Hub also defines. You can change this later in the instance settings.
 				</p>
 			</div>
 		</SettingCard>
@@ -500,7 +503,6 @@
 					<InstanceAISettings
 						bind:this={instanceAiSettings}
 						bind:hasUnsavedChanges={aiHasUnsavedChanges}
-						disableChatOffset
 						showHubSync
 					/>
 				{:else}
@@ -539,7 +541,7 @@
 						<div class="w-44 shrink-0 h-full overflow-auto pb-4 pr-4">
 							<SettingsSearchInput {searchableItems} onSelect={handleSearchSelect} class="mb-3" />
 							<SidebarNavigation
-								groups={setupNavigationGroups}
+								groups={navigationGroups}
 								selectedId={fullTab}
 								onNavigate={handleNavigate}
 							/>
@@ -551,7 +553,6 @@
 							<InstanceAISettings
 								bind:this={instanceAiSettings}
 								bind:hasUnsavedChanges={aiHasUnsavedChanges}
-								disableChatOffset
 								showHubSync
 							/>
 						{:else}

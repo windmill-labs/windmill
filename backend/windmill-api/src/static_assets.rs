@@ -18,6 +18,8 @@ use hyper::Uri;
 use mime_guess::mime;
 #[cfg(feature = "static_frontend")]
 use rust_embed::RustEmbed;
+#[cfg(feature = "static_frontend")]
+use windmill_common::worker::CLOUD_HOSTED;
 
 // Content Security Policy configuration
 #[cfg(feature = "static_frontend")]
@@ -51,30 +53,17 @@ const TWO_HUNDRED: &str = "200.html";
 /// Check if the original path requires cross-origin isolation headers.
 ///
 /// CANONICAL COEP RATIONALE (the dev-server mirror in `frontend/vite.config.js`
-/// and the navigation guards in `frontend/src/routes/(root)/(logged)/+layout.svelte`
-/// point here): the headers are needed for SharedArrayBuffer and TypeScript
-/// workers (raw app editor at `/apps_raw/edit|add`, in-browser bundler at
-/// `/ui_builder/`). The raw app *viewer* (`/apps_raw/get/`) must NOT get them:
-/// COEP `require-corp` blocks the viewed app's cross-origin subresources
-/// (external images, embeds) that lack CORP — and since headers stick to the
-/// document, apps would break on a page reload while working when reached via
-/// client-side navigation.
-///
-/// Public apps (`/public/` and custom paths `/a/`) opt in via the `wm_coep`
-/// query param: a public (raw) app must set COEP to be embeddable as an iframe
-/// inside a cross-origin-isolated page (which requires the embedded document to
-/// also set COEP). It is opt-in rather than always-on because cross-origin
-/// isolation also blocks subresources without CORP (e.g. external image URLs
-/// or embeds used by classic apps), so we only enable it when the embedder
-/// explicitly requests it.
+/// points here). Only public apps (`/public/` and custom paths `/a/`) ever get
+/// them, and only when they opt in via the `wm_coep` query param: a public (raw)
+/// app must set COEP to be embeddable as an iframe inside a cross-origin-isolated
+/// page (which requires the embedded document to also set COEP). It is opt-in
+/// rather than always-on because COEP `require-corp` blocks subresources without
+/// CORP (external image URLs, embeds), and since headers stick to the document,
+/// isolating an SPA route leaks into every page reached from it client-side.
 #[cfg(feature = "static_frontend")]
 fn needs_cross_origin_isolation(original_path: &str, query: Option<&str>) -> bool {
-    // no trailing slash on edit/add: matches the +layout.svelte guards
-    original_path.starts_with("/apps_raw/edit")
-        || original_path.starts_with("/apps_raw/add")
-        || original_path.starts_with("/ui_builder/")
-        || ((original_path.starts_with("/public/") || original_path.starts_with("/a/"))
-            && query_has_flag(query, "wm_coep"))
+    (original_path.starts_with("/public/") || original_path.starts_with("/a/"))
+        && query_has_flag(query, "wm_coep")
 }
 
 /// Returns true if `query` contains the given flag key (with or without a
@@ -82,6 +71,22 @@ fn needs_cross_origin_isolation(original_path: &str, query: Option<&str>) -> boo
 #[cfg(feature = "static_frontend")]
 fn query_has_flag(query: Option<&str>, flag: &str) -> bool {
     query.is_some_and(|q| q.split('&').any(|kv| kv.split('=').next() == Some(flag)))
+}
+
+/// Paths served with `X-Robots-Tag: noindex, nofollow`. The app is client-rendered,
+/// so a meta tag only exists after a render pass; the header is seen on the first
+/// fetch.
+///
+/// Login and its siblings carry a different `rd` on every page that links to them,
+/// so a crawler meets thousands of URLs for one form. On cloud, public apps
+/// (`/public/` and custom paths `/a/`) are published by anyone with a paid
+/// workspace; spam apps get linked from outside and indexed under our domain. A
+/// self-hoster may want a public app indexed, so that rule is cloud-only.
+#[cfg(feature = "static_frontend")]
+fn needs_noindex(original_path: &str, cloud_hosted: bool) -> bool {
+    original_path.starts_with("/user/")
+        || (cloud_hosted
+            && (original_path.starts_with("/public/") || original_path.starts_with("/a/")))
 }
 
 fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<Body> {
@@ -98,13 +103,30 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
                 .header(header::CONTENT_TYPE, mime.as_ref())
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
 
-            // Add cross-origin isolation headers only for paths that need them
-            // (apps_raw editor needs SharedArrayBuffer for TypeScript workers)
             if needs_cross_origin_isolation(original_path, query) {
                 res = res
                     .header("Cross-Origin-Opener-Policy", "same-origin")
                     .header("Cross-Origin-Embedder-Policy", "require-corp")
                     .header("Cross-Origin-Resource-Policy", "cross-origin");
+            }
+
+            if needs_noindex(original_path, *CLOUD_HOSTED) {
+                res = res.header("X-Robots-Tag", "noindex, nofollow");
+            }
+
+            // The raw-app preview shell evaluates whatever js is posted to it, so it is
+            // only ever served opaque-origin, with the deployed app wrapper's exact flags
+            // (`get_raw_app_data`). Matched on the embedded file, not the request path,
+            // so `//ui_builder/...` is covered. A sandboxed app's editor preview loads it
+            // as served, framed with the same flags (`RAW_APP_SANDBOX_FLAGS` in the
+            // frontend); an unsandboxed one loads a same-origin blob: copy.
+            if path == "ui_builder/app-preview.html" {
+                res = res.header(
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox allow-scripts allow-forms allow-popups \
+                     allow-popups-to-escape-sandbox allow-downloads allow-modals \
+                     allow-top-navigation",
+                );
             }
 
             // Add Content-Security-Policy header for static assets when policy is set
@@ -159,12 +181,13 @@ mod tests {
 
     #[test]
     fn test_needs_cross_origin_isolation() {
-        // editor + bundler are always isolated, regardless of query
-        assert!(needs_cross_origin_isolation("/apps_raw/edit/foo", None));
-        assert!(needs_cross_origin_isolation("/apps_raw/add", None));
-        assert!(needs_cross_origin_isolation("/ui_builder/index.html", None));
-
-        // the raw app viewer must NOT be isolated
+        // the raw app editor, its UI builder frames and the viewer are never isolated
+        assert!(!needs_cross_origin_isolation("/apps_raw/edit/foo", None));
+        assert!(!needs_cross_origin_isolation("/apps_raw/add", None));
+        assert!(!needs_cross_origin_isolation(
+            "/ui_builder/index.html",
+            None
+        ));
         assert!(!needs_cross_origin_isolation(
             "/apps_raw/get/u/foo/bar",
             None
@@ -201,5 +224,31 @@ mod tests {
             Some("wm_coep")
         ));
         assert!(!needs_cross_origin_isolation("/", None));
+    }
+
+    #[test]
+    fn test_needs_noindex() {
+        // login and its siblings are noindex on every instance
+        for cloud in [false, true] {
+            assert!(needs_noindex("/user/login", cloud));
+            assert!(needs_noindex("/user/logout", cloud));
+        }
+
+        // public apps and custom paths are noindex on cloud only
+        assert!(needs_noindex("/public/ws/secret", true));
+        assert!(needs_noindex("/a/my/path", true));
+        assert!(!needs_noindex("/public/ws/secret", false));
+        assert!(!needs_noindex("/a/my/path", false));
+
+        // other pages are never noindex
+        for cloud in [false, true] {
+            assert!(!needs_noindex("/scripts/get/u/foo/bar", cloud));
+            assert!(!needs_noindex("/apps/get/u/foo/bar", cloud));
+            assert!(!needs_noindex("/", cloud));
+            // `/api/` must not be caught by the `/a/` prefix
+            assert!(!needs_noindex("/api/version", cloud));
+            // nor `/users...` by `/user/`
+            assert!(!needs_noindex("/users", cloud));
+        }
     }
 }

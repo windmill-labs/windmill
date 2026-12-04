@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use crate::db::{ApiAuthed, OptJobAuthed};
-use crate::secret_backend_ext::rename_vault_secrets_with_prefix;
+use crate::secret_backend_ext::{
+    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix,
+};
 use axum::{
     extract::{Extension, Path},
     Json,
@@ -83,8 +85,42 @@ fn default_true() -> bool {
 pub(crate) struct OffboardResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     conflicts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conflict_items: Vec<PathConflict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<OffboardSummary>,
+}
+
+impl OffboardResponse {
+    fn conflicts(conflict_items: Vec<PathConflict>, global: bool) -> Self {
+        let conflicts = conflict_items
+            .iter()
+            .map(|c| {
+                if global {
+                    format!("[{}] {}: {}", c.workspace_id, c.kind, c.target_path)
+                } else {
+                    format!("{}: {}", c.kind, c.target_path)
+                }
+            })
+            .collect();
+        Self { conflicts, conflict_items, summary: None }
+    }
+
+    fn done(summary: OffboardSummary) -> Self {
+        Self { conflicts: vec![], conflict_items: vec![], summary: Some(summary) }
+    }
+}
+
+/// An item of the departing user whose reassigned path is already taken.
+#[derive(Serialize)]
+struct PathConflict {
+    workspace_id: String,
+    /// The table the item lives in (`script`, `flow`, `http_trigger`, ...).
+    kind: String,
+    /// The departing user's item, under `u/{username}/`.
+    source_path: String,
+    /// The existing item the reassignment would collide with.
+    target_path: String,
 }
 
 #[derive(Serialize)]
@@ -128,6 +164,11 @@ struct WorkspaceReassignment {
 
 // ---- Preview helpers ----
 
+/// `None` binds NULL, which the `on_behalf_of = $n` queries then match nowhere.
+fn departing_principal(username: &str) -> Option<String> {
+    windmill_common::users::username_to_own_permissioned_as(username)
+}
+
 async fn get_offboard_preview(
     db: impl sqlx::PgExecutor<'_> + Copy,
     w_id: &str,
@@ -136,10 +177,8 @@ async fn get_offboard_preview(
 ) -> Result<OffboardPreview> {
     let user_prefix = format!("u/{}/%", username);
     let user_owner = format!("u/{}", username);
-    // Same form the mutation reassigns, so preview and execution cannot disagree. `usr.username`
-    // is constrained to `[\w-]+`, so a member is always named `u/{username}` — the address form a
-    // principal can also take names an account with no `usr` row, which is nobody offboardable.
-    let departing = windmill_common::users::username_to_permissioned_as(username);
+    // Same form the mutation reassigns, so preview and execution cannot disagree.
+    let departing = departing_principal(username);
 
     // ---- Owned objects (under u/{username}/) ----
     let scripts = sqlx::query_scalar!(
@@ -195,19 +234,7 @@ async fn get_offboard_preview(
     .fetch_all(db)
     .await?;
 
-    let trigger_tables = [
-        "http_trigger",
-        "websocket_trigger",
-        "kafka_trigger",
-        "postgres_trigger",
-        "mqtt_trigger",
-        "amqp_trigger",
-        "nats_trigger",
-        "sqs_trigger",
-        "gcp_trigger",
-        "azure_trigger",
-        "email_trigger",
-    ];
+    let trigger_tables = crate::users::TRIGGER_TABLES;
     let mut triggers = HashMap::new();
     for table in &trigger_tables {
         // SAFETY: `table` comes from a hardcoded allowlist `trigger_tables`, not user input.
@@ -244,18 +271,29 @@ async fn get_offboard_preview(
     // ---- Operator references (not under user's path) ----
     let obo_scripts = sqlx::query_scalar!(
         "SELECT path FROM script WHERE on_behalf_of = $1 AND NOT path LIKE $2 AND workspace_id = $3 AND NOT archived AND NOT deleted",
-        &departing, &user_prefix, w_id
+        departing.as_deref(), &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let obo_flows = sqlx::query_scalar!(
         "SELECT path FROM flow WHERE on_behalf_of = $1 AND NOT path LIKE $2 AND workspace_id = $3 AND NOT archived",
-        &departing, &user_prefix, w_id
+        departing.as_deref(), &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let obo_apps = sqlx::query_scalar!(
         "SELECT path FROM app WHERE policy->>'on_behalf_of' = $1 AND NOT path LIKE $2 AND workspace_id = $3",
-        &user_owner, &user_prefix, w_id
+        departing.as_deref(), &user_prefix, w_id
     ).fetch_all(db).await?;
+
+    // An agent's identity sits in its value, under any path, the user's own included: those
+    // move with the path but keep running as the departing user until re-pointed.
+    let obo_agents: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM resource WHERE resource_type = 'ai_agent'
+         AND value->>'on_behalf_of' = $1 AND workspace_id = $2",
+    )
+    .bind(departing.as_deref())
+    .bind(w_id)
+    .fetch_all(db)
+    .await?;
 
     let obo_schedules = sqlx::query_scalar!(
         "SELECT path FROM schedule WHERE permissioned_as = $1 AND NOT path LIKE $2 AND workspace_id = $3",
@@ -345,6 +383,7 @@ async fn get_offboard_preview(
             scripts: obo_scripts,
             flows: obo_flows,
             apps: obo_apps,
+            resources: obo_agents,
             schedules: obo_schedules,
             triggers: obo_triggers,
             ..Default::default()
@@ -410,7 +449,7 @@ pub(crate) async fn offboard_workspace_user(
 
     let conflicts = check_path_conflicts(&db, &w_id, &username, &req.reassign_to).await?;
     if !conflicts.is_empty() {
-        return Ok(Json(OffboardResponse { conflicts, summary: None }));
+        return Ok(Json(OffboardResponse::conflicts(conflicts, false)));
     }
 
     let email = sqlx::query_scalar!(
@@ -473,10 +512,7 @@ pub(crate) async fn offboard_workspace_user(
         .await?;
     }
 
-    Ok(Json(OffboardResponse {
-        conflicts: vec![],
-        summary: Some(summary),
-    }))
+    Ok(Json(OffboardResponse::done(summary)))
 }
 
 // ---- Instance-level endpoints ----
@@ -552,16 +588,11 @@ pub(crate) async fn offboard_global_user(
                 &reassignment.reassign_to,
             )
             .await?;
-            for c in conflicts {
-                all_conflicts.push(format!("[{}] {}", &ws.workspace_id, c));
-            }
+            all_conflicts.extend(conflicts);
         }
     }
     if !all_conflicts.is_empty() {
-        return Ok(Json(OffboardResponse {
-            conflicts: all_conflicts,
-            summary: None,
-        }));
+        return Ok(Json(OffboardResponse::conflicts(all_conflicts, true)));
     }
 
     let mut tx = db.begin().await?;
@@ -612,6 +643,7 @@ pub(crate) async fn offboard_global_user(
     }
 
     if req.delete_user {
+        windmill_api_users::users::revoke_mcp_oauth_grants(&mut *tx, &email, None).await?;
         sqlx::query!("DELETE FROM token WHERE email = $1", &email)
             .execute(&mut *tx)
             .await?;
@@ -648,10 +680,7 @@ pub(crate) async fn offboard_global_user(
 
     tx.commit().await?;
 
-    Ok(Json(OffboardResponse {
-        conflicts: vec![],
-        summary: Some(total_summary),
-    }))
+    Ok(Json(OffboardResponse::done(total_summary)))
 }
 
 // ---- Validation helpers ----
@@ -763,7 +792,7 @@ async fn check_path_conflicts(
     w_id: &str,
     username: &str,
     reassign_to: &str,
-) -> Result<Vec<String>> {
+) -> Result<Vec<PathConflict>> {
     let new_prefix = format!("{}/", reassign_to);
     let mut conflicts = Vec::new();
 
@@ -794,11 +823,14 @@ async fn check_path_conflicts(
             "flow" => " AND NOT t1.archived",
             _ => "",
         };
+        // A conflict is resolved by deleting one of its two paths, so the source must be the
+        // departing user's: `starts_with` rather than LIKE, where the `_` usernames may hold
+        // matches any character and would report another user's item as conflicting with itself.
         // SAFETY: `table_name` comes from a hardcoded allowlist `tables`, not user input.
-        let rows: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT REGEXP_REPLACE(t1.path, '^u/' || $1 || '/', $3) \
+        let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+            "SELECT DISTINCT t1.path, REGEXP_REPLACE(t1.path, '^u/' || $1 || '/', $3) \
              FROM {table} t1 \
-             WHERE t1.path LIKE ('u/' || $1 || '/%') AND t1.workspace_id = $2{extra_filter} \
+             WHERE starts_with(t1.path, 'u/' || $1 || '/') AND t1.workspace_id = $2{extra_filter} \
              AND EXISTS ( \
                  SELECT 1 FROM {table} t2 \
                  WHERE t2.path = REGEXP_REPLACE(t1.path, '^u/' || $1 || '/', $3) \
@@ -812,8 +844,13 @@ async fn check_path_conflicts(
         .fetch_all(db)
         .await?;
 
-        for path in rows {
-            conflicts.push(format!("{}: {}", table_name, path));
+        for (source_path, target_path) in rows {
+            conflicts.push(PathConflict {
+                workspace_id: w_id.to_string(),
+                kind: table_name.to_string(),
+                source_path,
+                target_path,
+            });
         }
     }
 
@@ -831,7 +868,7 @@ async fn offboard_user_from_workspace<'c>(
     new_permissioned_as: &str,
 ) -> Result<OffboardSummary> {
     let new_prefix = reassign_to.to_string();
-    let departing = windmill_common::users::username_to_permissioned_as(username);
+    let departing = departing_principal(username);
 
     // The app policy stores an address beside its principal, and script/flow keep one for the
     // workers that still read it, so the replacement's is resolved here.
@@ -871,7 +908,7 @@ async fn offboard_user_from_workspace<'c>(
     sqlx::query!(
         "UPDATE script SET on_behalf_of = $1, on_behalf_of_email = $4 WHERE on_behalf_of = $2 AND workspace_id = $3",
         new_permissioned_as,
-        &departing,
+        departing.as_deref(),
         w_id,
         new_on_behalf_of_user_email
     )
@@ -882,8 +919,8 @@ async fn offboard_user_from_workspace<'c>(
     let flows_reassigned = sqlx::query_scalar!(
         r#"WITH inserted AS (
             INSERT INTO flow
-                (workspace_id, path, summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, labels, lock_error_logs)
-            SELECT workspace_id, REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1'), summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, labels, lock_error_logs
+                (workspace_id, path, summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, labels, lock_error_logs, job_token_scopes)
+            SELECT workspace_id, REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1'), summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, labels, lock_error_logs, job_token_scopes
                 FROM flow
                 WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
             RETURNING 1
@@ -897,7 +934,7 @@ async fn offboard_user_from_workspace<'c>(
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        r#"UPDATE flow_node SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE flow_node SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3 AND NOT EXISTS (SELECT 1 FROM flow_node d WHERE d.workspace_id = $3 AND d.hash_v2 = flow_node.hash_v2 AND d.path = REGEXP_REPLACE(flow_node.path, 'u/' || $2 || '/(.*)', $1 || '/\1'))"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
@@ -912,7 +949,7 @@ async fn offboard_user_from_workspace<'c>(
     sqlx::query!(
         "UPDATE flow SET on_behalf_of = $1, on_behalf_of_email = $4 WHERE on_behalf_of = $2 AND workspace_id = $3",
         new_permissioned_as,
-        &departing,
+        departing.as_deref(),
         w_id,
         new_on_behalf_of_user_email
     )
@@ -925,7 +962,7 @@ async fn offboard_user_from_workspace<'c>(
     sqlx::query!(
         r#"UPDATE draft SET value = to_json(jsonb_set(jsonb_set(to_jsonb(value), ARRAY['on_behalf_of'], to_jsonb($1::text)), ARRAY['on_behalf_of_email'], to_jsonb($4::text))) WHERE typ IN ('script', 'flow') AND value->>'on_behalf_of' = $2 AND workspace_id = $3"#,
         new_permissioned_as,
-        &departing,
+        departing.as_deref(),
         w_id,
         new_on_behalf_of_user_email
     )
@@ -951,9 +988,21 @@ async fn offboard_user_from_workspace<'c>(
         "UPDATE app SET policy = jsonb_set(
             jsonb_set(policy, ARRAY['on_behalf_of'], to_jsonb($1::text)),
             ARRAY['on_behalf_of_email'], to_jsonb($4::text)
-        ) WHERE policy->>'on_behalf_of' = ('u/' || $2) AND workspace_id = $3",
+        ) WHERE policy->>'on_behalf_of' = $2 AND workspace_id = $3",
         &new_permissioned_as,
-        username,
+        departing.as_deref(),
+        w_id,
+        new_on_behalf_of_user_email
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    // An app draft carries a copy of the deployed policy and is deployed from it, so it needs
+    // the same pair rewritten — the draft sweep above only covers scripts and flows.
+    sqlx::query!(
+        r#"UPDATE draft SET value = to_json(jsonb_set(jsonb_set(to_jsonb(value), ARRAY['policy', 'on_behalf_of'], to_jsonb($1::text)), ARRAY['policy', 'on_behalf_of_email'], to_jsonb($4::text))) WHERE typ IN ('app', 'raw_app') AND value->'policy'->>'on_behalf_of' = $2 AND workspace_id = $3"#,
+        new_permissioned_as,
+        departing.as_deref(),
         w_id,
         new_on_behalf_of_user_email
     )
@@ -985,6 +1034,16 @@ async fn offboard_user_from_workspace<'c>(
     .fetch_one(&mut **tx)
     .await?
     .unwrap_or(0);
+
+    sqlx::query(
+        "UPDATE resource SET value = jsonb_set(value, '{on_behalf_of}', to_jsonb($1::text))
+         WHERE resource_type = 'ai_agent' AND value->>'on_behalf_of' = $2 AND workspace_id = $3",
+    )
+    .bind(new_permissioned_as)
+    .bind(departing.as_deref())
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
 
     // ---- eval datasets ----
     // The foreign keys cascade the rename onto cases and experiments; the paths held inside JSONB
@@ -1030,9 +1089,10 @@ async fn offboard_user_from_workspace<'c>(
     // ---- variables (with Vault secret handling) ----
     let old_var_prefix = format!("u/{}/", username);
     let new_var_prefix = format!("{}/", reassign_to);
+    reject_http_store_refs_under_prefix(&mut **tx, w_id, &old_var_prefix).await?;
 
     let vault_secrets: Vec<(String, String)> = sqlx::query!(
-        r#"SELECT path, value FROM variable
+        r#"SELECT path, value::text AS "value!" FROM variable
            WHERE path LIKE ('u/' || $1 || '/%')
            AND workspace_id = $2
            AND is_secret = true
@@ -1106,19 +1166,7 @@ async fn offboard_user_from_workspace<'c>(
     ).execute(&mut **tx).await?;
 
     // ---- triggers (all 10 types with path/permissioned_as) ----
-    let trigger_tables = [
-        "http_trigger",
-        "websocket_trigger",
-        "kafka_trigger",
-        "postgres_trigger",
-        "mqtt_trigger",
-        "amqp_trigger",
-        "nats_trigger",
-        "sqs_trigger",
-        "gcp_trigger",
-        "azure_trigger",
-        "email_trigger",
-    ];
+    let trigger_tables = crate::users::TRIGGER_TABLES;
 
     let mut triggers_reassigned: i64 = 0;
     // SAFETY: `table` comes from a hardcoded allowlist `trigger_tables`, not user input.
@@ -1161,11 +1209,24 @@ async fn offboard_user_from_workspace<'c>(
         .await?;
     }
 
+    crate::users::move_handler_paths(
+        tx,
+        w_id,
+        &format!("u/{username}/"),
+        &format!("{new_prefix}/"),
+    )
+    .await?;
+
     // NOTE: extra_perms cleanup, folder owners, favorites, inputs, captures,
     // and token deletion are handled by delete_workspace_user_internal when delete_user=true.
     // They are NOT done here for reassign-only (delete_user=false) since the user stays.
 
     // ---- Related path tables ----
+    sqlx::query!(
+        r#"UPDATE native_trigger SET connection_path = REGEXP_REPLACE(connection_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE connection_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        &new_prefix, username, w_id
+    ).execute(&mut **tx).await?;
+
     sqlx::query!(
         r#"UPDATE workspace_integrations SET resource_path = REGEXP_REPLACE(resource_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE resource_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
         &new_prefix, username, w_id
@@ -1186,12 +1247,47 @@ async fn offboard_user_from_workspace<'c>(
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
+    // Deleting a script or flow by path leaves its asset usages behind, on the keys the moved
+    // usages take; such a row is an orphan or the same usage, so it is dropped, not renamed onto.
+    sqlx::query(
+        "DELETE FROM asset d WHERE d.workspace_id = $3 AND EXISTS ( \
+             SELECT 1 FROM asset s \
+             WHERE s.workspace_id = $3 AND starts_with(s.usage_path, 'u/' || $2 || '/') \
+             AND s.ctid <> d.ctid AND s.path = d.path AND s.kind = d.kind AND s.usage_kind = d.usage_kind \
+             AND REGEXP_REPLACE(s.usage_path, '^u/' || $2 || '/(.*)', $1 || '/\\1') = d.usage_path)",
+    )
+    .bind(&new_prefix)
+    .bind(username)
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
+
     sqlx::query!(
         r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE usage_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     // ---- dependency_map ----
+    // Deleting an item by path leaves its rows here, so an item deleted to make room at the
+    // target still holds the keys the moved rows take. A row already holding a moved row's final
+    // key is such an orphan or the same edge, so it is dropped rather than renamed onto.
+    // SAFETY: `column` comes from the hardcoded list below, not user input.
+    for column in ["importer_path", "imported_path"] {
+        sqlx::query(&format!(
+            "DELETE FROM dependency_map d WHERE d.workspace_id = $3 AND EXISTS ( \
+                 SELECT 1 FROM dependency_map s \
+                 WHERE s.workspace_id = $3 AND starts_with(s.{column}, 'u/' || $2 || '/') \
+                 AND s.ctid <> d.ctid AND s.importer_node_id = d.importer_node_id AND s.importer_kind = d.importer_kind \
+                 AND REGEXP_REPLACE(s.importer_path, '^u/' || $2 || '/(.*)', $1 || '/\\1') = d.importer_path \
+                 AND REGEXP_REPLACE(s.imported_path, '^u/' || $2 || '/(.*)', $1 || '/\\1') = d.imported_path)"
+        ))
+        .bind(&new_prefix)
+        .bind(username)
+        .bind(w_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+
     sqlx::query!(
         r#"UPDATE dependency_map SET importer_path = REGEXP_REPLACE(importer_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE importer_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
         &new_prefix, username, w_id

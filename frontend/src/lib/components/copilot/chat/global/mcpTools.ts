@@ -1,15 +1,20 @@
 import { z } from 'zod'
 import { ResourceService, type GetMcpToolsResponse } from '$lib/gen'
-import { createToolDef, type Tool } from '../shared'
+import { createToolDef } from '../shared'
+import { NONE, type SessionTool } from '../sessionCapabilities'
 import { enabledMcpPaths } from '$lib/components/mcp/enabledServers'
+import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
+import { mcpUnavailableMessage } from './mcpUnavailable'
+import { MAX_ATTACHED_IMAGES, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
+import { modelSupportsVision } from '../../modelConfig'
+import { sessionModel } from './sessionModel'
 
 /**
  * Access to the MCP servers the user has connected (resources of type `mcp`)
  * as three static tools — search, read call, write call — instead of one
  * registered tool per remote tool. A server like GitHub's exposes ~90 tools,
  * whose schemas would otherwise be re-sent on every chat iteration; here only
- * matched summaries enter the model's context, and a full input schema only
- * after a call fails.
+ * the tools a search matched enter the model's context, with their schemas.
  */
 
 type McpToolDef = GetMcpToolsResponse[number]
@@ -17,8 +22,11 @@ type McpToolDef = GetMcpToolsResponse[number]
 export type McpServer = { path: string; editedAt?: string }
 
 const MAX_SEARCH_RESULTS = 10
-const MAX_DESCRIPTION_CHARS = 200
+const MAX_DESCRIPTION_CHARS = 1_000
 const MAX_RESULT_CHARS = 20_000
+// Checked on the server's raw image, before it is decoded and downscaled: decoding
+// allocates the full bitmap, so the cap has to bite first.
+const MAX_IMAGE_BYTES = 8_000_000
 // A server writes its own error text, and every enabled server can contribute
 // one, so search results are capped the same way call results are.
 const MAX_SERVER_ERROR_CHARS = 500
@@ -92,14 +100,7 @@ export async function loadMcpServers(workspace: string): Promise<McpServer[]> {
 	const enabled = enabledMcpPaths(workspace)
 	if (enabled.length === 0) return []
 	try {
-		const resources = await ResourceService.listResource({
-			workspace,
-			resourceType: 'mcp',
-			perPage: 100
-		})
-		return resources
-			.filter((r) => enabled.includes(r.path))
-			.map((r) => ({ path: r.path, editedAt: r.edited_at }))
+		return (await listVisibleMcpServers(workspace)).filter((s) => enabled.includes(s.path))
 	} catch (e) {
 		console.error('Failed to load MCP servers', e)
 		return []
@@ -139,24 +140,17 @@ function isReadOnly(tool: McpToolDef): boolean {
 	return tool.annotations?.readOnlyHint === true
 }
 
-function schemaPropertyNames(schema: unknown): string[] {
-	const properties = (schema as { properties?: Record<string, unknown> } | null | undefined)
-		?.properties
-	return properties ? Object.keys(properties) : []
-}
-
 function truncate(text: string, max: number): string {
 	return text.length > max ? text.slice(0, max) + '…' : text
 }
 
 function summarizeTool(server: McpServer, tool: McpToolDef) {
-	const params = schemaPropertyNames(tool.inputSchema)
 	return {
 		server: server.path,
 		tool: tool.name,
 		description: truncate(tool.description ?? '', MAX_DESCRIPTION_CHARS),
 		mode: isReadOnly(tool) ? 'read' : 'write',
-		...(params.length > 0 ? { params } : {})
+		inputSchema: tool.inputSchema
 	}
 }
 
@@ -172,9 +166,7 @@ async function resolveTool(
 ): Promise<{ server: McpServer; tool: McpToolDef } | { error: string }> {
 	const server = servers.find((s) => s.path === serverPath)
 	if (!server) {
-		return {
-			error: `Unknown MCP server "${serverPath}". Connected servers: ${servers.map((s) => s.path).join(', ')}`
-		}
+		return { error: await mcpUnavailableMessage(workspace, serverPath) }
 	}
 	const tools = await loadServerTools(workspace, server.path, server.editedAt)
 	const tool = tools.find((t) => t.name === toolName)
@@ -186,17 +178,72 @@ async function resolveTool(
 	return { server, tool }
 }
 
-/** Flatten the MCP content blocks into the text the model can act on. */
-function extractResultData(result: unknown): unknown {
+/** `index` counts the result's image blocks, so a note names the one the server sent. */
+export type McpImage = { index: number; mimeType: string; data: string }
+
+/** Decoded bytes of base64 text, without decoding it. */
+function base64Size(b64: string): number {
+	const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+	return Math.max(0, Math.floor((b64.length * 3) / 4) - padding)
+}
+
+function describeImage(index: number, mimeType: string): string {
+	return `image ${index + 1} (${truncate(mimeType, 40)})`
+}
+
+/**
+ * Split an MCP result into the data the model reads as text and the image blocks it
+ * is shown as images. Images never go into the text: base64 cut at the text cap is
+ * unreadable, so an image over the limits is dropped whole and named in `omitted`.
+ */
+export function splitMcpResult(result: unknown): {
+	data: unknown
+	images: McpImage[]
+	omitted: string[]
+} {
 	const content = (result as { content?: unknown })?.content
-	if (Array.isArray(content)) {
-		const texts = content
-			.filter((c) => (c as { type?: string })?.type === 'text')
-			.map((c) => (c as { text?: string }).text ?? '')
-		if (texts.length === content.length) return texts.join('\n')
+	const images: McpImage[] = []
+	const omitted: string[] = []
+	if (!Array.isArray(content)) {
+		const structured = (result as { structuredContent?: unknown })?.structuredContent
+		return { data: structured ?? content ?? result, images, omitted }
 	}
+	let imageIndex = 0
+	const rest = content.filter((c) => {
+		const block = c as { type?: string; data?: unknown; mimeType?: unknown }
+		if (block?.type !== 'image') return true
+		const index = imageIndex++
+		const mimeType = typeof block.mimeType === 'string' ? block.mimeType : 'unknown type'
+		if (typeof block.data !== 'string' || !mimeType.startsWith('image/')) {
+			omitted.push(`${describeImage(index, mimeType)}: not a base64 image`)
+		} else if (base64Size(block.data) > MAX_IMAGE_BYTES) {
+			omitted.push(
+				`${describeImage(index, mimeType)}: larger than ${MAX_IMAGE_BYTES / 1_000_000} MB`
+			)
+		} else if (images.length >= MAX_ATTACHED_IMAGES) {
+			omitted.push(`${describeImage(index, mimeType)}: over ${MAX_ATTACHED_IMAGES} images`)
+		} else {
+			images.push({ index, mimeType, data: block.data })
+		}
+		return false
+	})
+	const texts = rest
+		.filter((c) => (c as { type?: string })?.type === 'text')
+		.map((c) => (c as { text?: string }).text ?? '')
 	const structured = (result as { structuredContent?: unknown })?.structuredContent
-	return structured ?? content ?? result
+	// A result that mixed in images was never read as text alone: its structured
+	// content is what carried the fields, so taking the images out must not drop it.
+	const textOnly = rest.length === content.length || structured === undefined
+	if (texts.length === rest.length && textOnly) return { data: texts.join('\n'), images, omitted }
+	return { data: structured ?? rest, images, omitted }
+}
+
+/** What the model is told about the images a call returned, or undefined for none. */
+function imagesNote(attached: number, omitted: string[]): string | undefined {
+	const parts: string[] = []
+	if (attached > 0) parts.push(`${attached} image(s) attached in the following message.`)
+	if (omitted.length > 0) parts.push(`Not shown: ${omitted.join('; ')}.`)
+	return parts.length > 0 ? truncate(parts.join(' '), MAX_SERVER_ERROR_CHARS) : undefined
 }
 
 async function executeTool(
@@ -204,8 +251,9 @@ async function executeTool(
 	server: McpServer,
 	tool: McpToolDef,
 	args: Record<string, unknown>,
-	skippedConfirmation: boolean
-): Promise<string> {
+	skippedConfirmation: boolean,
+	canSeeImages: boolean
+): Promise<{ result: string; images: AttachedImage[] }> {
 	let raw: unknown
 	try {
 		raw = await ResourceService.callMcpTool({
@@ -229,7 +277,7 @@ async function executeTool(
 		if (skippedConfirmation && status === 400 && /read-only/i.test(error)) {
 			forgetServerTools(workspace, server.path)
 		}
-		return bounded({
+		const result = bounded({
 			success: false,
 			...(status ? { status } : {}),
 			error,
@@ -237,19 +285,36 @@ async function executeTool(
 			// can self-correct on the next call without a separate schema tool.
 			...(status >= 400 && status < 500 ? { schema: tool.inputSchema } : {})
 		})
+		return { result, images: [] }
 	}
 
-	const data = extractResultData(raw)
+	const { data, images: rawImages, omitted } = splitMcpResult(raw)
 	// A tool that ran but reported failure comes back as a success with isError set.
 	if ((raw as { isError?: boolean })?.isError) {
-		return bounded({
+		const result = bounded({
 			success: false,
 			error: typeof data === 'string' ? data : JSON.stringify(data),
 			schema: tool.inputSchema
 		})
+		return { result, images: [] }
 	}
 
-	return bounded({ success: true, data })
+	const images: AttachedImage[] = []
+	for (const image of rawImages) {
+		const name = describeImage(image.index, image.mimeType)
+		// A text-only model would reject the follow-up image message and fail the turn.
+		if (!canSeeImages) {
+			omitted.push(`${name}: the current model cannot read images`)
+			continue
+		}
+		try {
+			images.push(await normalizeImageDataUrl(`data:${image.mimeType};base64,${image.data}`))
+		} catch {
+			omitted.push(`${name}: could not be decoded`)
+		}
+	}
+	const note = imagesNote(images.length, omitted)
+	return { result: bounded({ success: true, data, ...(note ? { images: note } : {}) }), images }
 }
 
 /**
@@ -261,6 +326,8 @@ function bounded(payload: {
 	success: boolean
 	data?: unknown
 	error?: string
+	/** Already bounded; kept through truncation, since it says what the next message holds. */
+	images?: string
 	[k: string]: unknown
 }) {
 	const full = JSON.stringify(payload)
@@ -277,6 +344,7 @@ function bounded(payload: {
 			success: payload.success,
 			truncated: true,
 			[payload.success ? 'data' : 'error']: text.slice(0, take),
+			...(payload.images ? { images: payload.images } : {}),
 			note: `Truncated to fit ${MAX_RESULT_CHARS} characters. Use filter or pagination parameters to narrow it.`
 		})
 		take = Math.floor(take / 2)
@@ -285,28 +353,44 @@ function bounded(payload: {
 }
 
 /**
- * The search payload under the same ceiling as a call result. Server error text
- * goes first: the matches are what the model asked for.
+ * The search payload under the same ceiling as a call result. Schemas go before
+ * matches: a tool listed without its schema is still callable, since a rejected
+ * call returns the schema, while a tool dropped from the list is not.
  */
 function boundedSearch(payload: { matches: unknown[]; [k: string]: unknown }): string {
-	const { unavailable, ...rest } = payload
-	const dropped = Array.isArray(unavailable) ? { unavailableCount: unavailable.length } : {}
-	let out = JSON.stringify(payload, null, 2)
+	let out = JSON.stringify(payload)
 	if (out.length <= MAX_RESULT_CHARS) return out
-	const matches = [...payload.matches]
-	const build = () =>
-		JSON.stringify(
-			{
-				...rest,
-				...dropped,
-				matches,
-				truncated: true,
-				note: `Truncated to ${MAX_RESULT_CHARS} characters. Refine the query.`
-			},
-			null,
-			2
-		)
+
+	// The caller's note says how many matches the score cut off, which truncating
+	// only adds to.
+	const { unavailable, note: scoreNote, ...rest } = payload
+	const dropped = Array.isArray(unavailable) ? { unavailableCount: unavailable.length } : {}
+	const found = payload.matches.length
+	const matches = payload.matches.map((m) => ({ ...(m as object) })) as Record<string, unknown>[]
+	const build = () => {
+		const schemaless = matches.filter((m) => !m.inputSchema).length
+		const note = typeof scoreNote === 'string' ? [scoreNote] : []
+		note.push(`Truncated to ${MAX_RESULT_CHARS} characters.`)
+		if (schemaless > 0) {
+			note.push(
+				`${schemaless} lower-ranked match(es) are listed without their inputSchema; calling one returns the schema if the arguments are wrong.`
+			)
+		}
+		if (matches.length < found) {
+			note.push(`${found - matches.length} match(es) dropped — refine the query to see them.`)
+		}
+		return JSON.stringify({ ...rest, ...dropped, matches, truncated: true, note: note.join(' ') })
+	}
+	// Dropping the server error text is the first reduction, and the only one left
+	// when nothing matched.
 	out = build()
+	if (out.length <= MAX_RESULT_CHARS) return out
+	// `matches` is ordered by score, so the tail is what the query matched least.
+	for (let i = matches.length - 1; i >= 0; i--) {
+		delete matches[i].inputSchema
+		out = build()
+		if (out.length <= MAX_RESULT_CHARS) return out
+	}
 	while (out.length > MAX_RESULT_CHARS && matches.length > 0) {
 		matches.pop()
 		out = build()
@@ -331,12 +415,14 @@ const callMcpToolSchema = z.object({
 
 /**
  * The read and write call tools differ only in which side of the `readOnlyHint`
- * split they accept, and that check is what keeps a mutating call behind the
- * user's confirmation — building both from one body keeps them from drifting.
+ * split they accept, and that check is what keeps a mutating call out of plan
+ * mode and behind the user's confirmation — building both from one body keeps
+ * them from drifting.
  */
-function createCallTool(servers: McpServer[], mode: 'read' | 'write'): Tool<{}> {
+function createCallTool(servers: McpServer[], mode: 'read' | 'write'): SessionTool<{}> {
 	const isRead = mode === 'read'
 	return {
+		requires: NONE,
 		def: createToolDef(
 			callMcpToolSchema,
 			isRead ? 'call_mcp_read_tool' : 'call_mcp_write_tool',
@@ -346,13 +432,24 @@ function createCallTool(servers: McpServer[], mode: 'read' | 'write'): Tool<{}> 
 		),
 		showDetails: true,
 		...(isRead
-			? {}
+			? { planModeSafe: true, lookup: true }
 			: {
+					// Changes the external system, never the workspace, like a deployed run does.
+					readOnlySafe: true,
 					requiresConfirmation: true,
+					confirmAction: 'run',
 					confirmationMessage: (args: any) => `Call ${args?.tool ?? ''} on ${args?.server ?? ''}`
 				}),
-		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+		fn: async ({ args, workspace, toolId, toolCallbacks, helpers }) => {
 			const parsed = callMcpToolSchema.parse(args)
+			// Marks the row with the provider it reaches. Recorded before the listing is
+			// awaited, so an unreachable server still marks its own failure row, and taken
+			// from the connected list rather than from `parsed.server`, which is a path the
+			// model could point anywhere.
+			const named = servers.find((s) => s.path === parsed.server)
+			if (named) {
+				toolCallbacks.setToolStatus(toolId, { mcpServer: { workspace, path: named.path } })
+			}
 			// Listing is a live call to a third party: a server that has gone away
 			// must fail this tool, not the chat loop around it.
 			let resolved: Awaited<ReturnType<typeof resolveTool>>
@@ -373,17 +470,23 @@ function createCallTool(servers: McpServer[], mode: 'read' | 'write'): Tool<{}> 
 				return bounded({ success: false, error })
 			}
 			toolCallbacks.setToolStatus(toolId, { content: `Calling ${parsed.tool}...` })
-			const result = await executeTool(
+			const model = sessionModel(helpers)
+			const { result, images } = await executeTool(
 				workspace,
 				resolved.server,
 				resolved.tool,
 				parsed.arguments ?? {},
-				isRead
+				isRead,
+				!model || modelSupportsVision(model.provider, model.model)
 			)
+			const caption = `Image(s) returned by ${parsed.tool} on ${resolved.server.path}:`
+			for (const image of images) toolCallbacks.attachToolImage?.(toolId, { image, caption })
 			const ok = JSON.parse(result).success === true
 			toolCallbacks.setToolStatus(toolId, {
 				content: ok ? `Called ${parsed.tool}` : `Call to ${parsed.tool} failed`,
 				result,
+				// The card has room for one image; the model gets all of them.
+				...(images.length > 0 ? { imageUrl: images[0].dataUrl } : {}),
 				...(ok ? {} : { error: `Call to ${parsed.tool} failed` })
 			})
 			return result
@@ -396,17 +499,20 @@ function createCallTool(servers: McpServer[], mode: 'read' | 'write'): Tool<{}> 
  * are not registered at all, so a workspace without an MCP connection pays no
  * per-iteration schema cost for them.
  */
-export function createMcpTools(servers: McpServer[]): Tool<{}>[] {
+export function createMcpTools(servers: McpServer[]): SessionTool<{}>[] {
 	if (servers.length === 0) return []
 	const serverList = servers.map((s) => s.path).join(', ')
 
 	return [
 		{
+			requires: NONE,
 			def: createToolDef(
 				searchMcpToolsSchema,
 				'search_mcp_tools',
-				'Search the tools exposed by the MCP servers connected to this workspace (listed in the system prompt). Returns server + tool names to pass to call_mcp_read_tool or call_mcp_write_tool.'
+				'Search the tools exposed by the MCP servers connected to this workspace (listed in the system prompt). Returns server + tool names to pass to call_mcp_read_tool or call_mcp_write_tool, each with the input schema its arguments must follow.'
 			),
+			planModeSafe: true,
+			lookup: true,
 			fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 				const parsed = searchMcpToolsSchema.parse(args)
 				toolCallbacks.setToolStatus(toolId, { content: 'Searching MCP tools...' })

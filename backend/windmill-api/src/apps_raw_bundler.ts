@@ -6,7 +6,7 @@
  * The build itself is `wmill app bundle`, the same one `wmill app push` runs, so
  * an app deployed through the API is compiled exactly as the CLI and the editor
  * compile it — entry point, virtual `wmill` module, `/ui/` shared-UI resolution
- * and the Svelte/Vue plugins included. Reimplementing any of that here would be
+ * and the Svelte plugin included. Reimplementing any of that here would be
  * a third bundler to keep in step with the other two.
  */
 declare const __wmillAppPolicy: {
@@ -17,15 +17,21 @@ declare const __wmillAppPolicy: {
 }
 
 export async function main(
-	files: Record<string, string>,
-	shared_ui: Record<string, string> | undefined,
+	// The app's data comes as JSON text so that the worker leaves the `$var:`/`$res:`
+	// references in it alone: see `json_text_arg` in `apps_raw_bundle.rs`.
+	files_json: string,
+	shared_ui_json: string,
 	cli_command: string[],
 	// Set unless the server was told to build with a specific command.
 	prefer_installed_cli: boolean | undefined,
 	// The app's `value.runnables`, whose policy is derived here for the same
 	// reason the bundle is built here: it has to match what the editor writes.
-	runnables: Record<string, unknown> | undefined
+	runnables_json: string
 ): Promise<{ js_gz: string; css_gz: string; triggerables_v2: Record<string, unknown> }> {
+	const files: Record<string, string> = JSON.parse(files_json)
+	const shared_ui: Record<string, string> = JSON.parse(shared_ui_json)
+	const runnables: Record<string, unknown> | null = JSON.parse(runnables_json)
+
 	const fs = await import('node:fs/promises')
 	const path = await import('node:path')
 
@@ -47,7 +53,19 @@ export async function main(
 		await fs.mkdir(path.dirname(abs), { recursive: true })
 		await fs.writeFile(abs, content)
 	}
+	// bun reads `bunfig.toml` from the build directory, and some of its settings (install
+	// scanners, preloads, plugins) load modules from the app. The build is the deployer's job,
+	// and the app's files may have been written by someone else, so only the settings that say
+	// where packages come from are kept.
+	const bunfig = path.join(dir, 'bunfig.toml')
 	for (const [p, content] of Object.entries(files ?? {})) {
+		if (target(p) === bunfig) {
+			const kept = registryOnlyBunfig(content)
+			if (kept !== undefined) {
+				await write(p, kept)
+			}
+			continue
+		}
 		await write(p, content)
 	}
 	// `ui/` next to the app is where `wmill app bundle` looks for the shared UI.
@@ -60,8 +78,13 @@ export async function main(
 	// Piped rather than inherited so the output can go in the error too, then
 	// echoed either way — the job's log is where someone looks to see what the
 	// build did.
+	// The install and the build read the app's files (an `.npmrc` expands `${VAR}`), so they
+	// get the worker's environment without the job's own credentials.
+	const env = Object.fromEntries(
+		Object.entries(process.env).filter(([k]) => !k.startsWith('WM_'))
+	)
 	const spawn = (argv: string[]) => {
-		const proc = Bun.spawnSync(argv, { cwd: dir, stdout: 'pipe', stderr: 'pipe' })
+		const proc = Bun.spawnSync(argv, { cwd: dir, env, stdout: 'pipe', stderr: 'pipe' })
 		const output = proc.stdout.toString() + proc.stderr.toString()
 		console.log(output)
 		return { ok: proc.exitCode === 0, output }
@@ -74,6 +97,9 @@ export async function main(
 		return output
 	}
 
+	console.log(
+		"Dependencies are installed without lifecycle scripts, and the build runs without the job's WM_* variables."
+	)
 	if (hasPackageJson) {
 		// Installed here rather than left to the CLI so it can be --ignore-scripts:
 		// the app's dependencies are compiled, never run, so a package's lifecycle
@@ -135,7 +161,7 @@ export async function main(
 	const nonEmpty = (v: unknown) => typeof v === 'string' && v.length > 0
 	// The prefixes `execute_component` resolves a run against; anything else is a
 	// grant no run can match.
-	const RUN_TYPES = ['script', 'flow', 'hubscript']
+	const RUN_TYPES = ['script', 'flow', 'hubscript', 'agent']
 	const malformed = Object.entries(runnables ?? {})
 		.filter(([, r]) => r != null)
 		.filter(([, r]) => {
@@ -173,4 +199,61 @@ export async function main(
 	// a deployment can set far below the 500MB default.
 	const gz = (s: string) => Buffer.from(Bun.gzipSync(Buffer.from(s, 'utf8'))).toString('base64')
 	return { js_gz: gz(js), css_gz: gz(css), triggerables_v2 }
+}
+
+/** `[install]` keys that only say where packages come from and how to resolve them. */
+const BUNFIG_INSTALL_KEYS = [
+	'registry',
+	'scopes',
+	'cafile',
+	'ca',
+	'exact',
+	'optional',
+	'dev',
+	'peer',
+	'production',
+	'frozenLockfile',
+	'saveTextLockfile',
+	'linkWorkspacePackages'
+]
+
+function bunfigRule(ignored: string[]): string {
+	const keys = BUNFIG_INSTALL_KEYS.join(', ')
+	const dropped = ignored.length > 0 ? `; ignored: ${ignored.join(', ')}` : ''
+	return `Server builds use only these [install] keys of bunfig.toml: ${keys}${dropped}. For other settings, build locally with \`wmill app bundle\`.`
+}
+
+/** The app's bunfig reduced to the allowed `[install]` keys, or undefined if none is set. */
+function registryOnlyBunfig(content: string): string | undefined {
+	let parsed: any
+	try {
+		parsed = Bun.TOML.parse(content)
+	} catch (e) {
+		throw new Error(`the app's bunfig.toml is not valid TOML: ${e}`)
+	}
+	const install = parsed?.install
+	if (install === null || typeof install !== 'object') {
+		console.log(`ignoring the app's bunfig.toml: it has no [install] settings. ${bunfigRule([])}`)
+		return undefined
+	}
+	const lines = Object.keys(install)
+		.filter((k) => BUNFIG_INSTALL_KEYS.includes(k))
+		.map((k) => `${JSON.stringify(k)} = ${tomlValue(install[k])}`)
+	const dropped = Object.keys(parsed).filter((k) => k !== 'install')
+	dropped.push(...Object.keys(install).filter((k) => !BUNFIG_INSTALL_KEYS.includes(k)))
+	if (dropped.length > 0) {
+		console.log(bunfigRule(dropped))
+	}
+	return lines.length > 0 ? `[install]\n${lines.join('\n')}\n` : undefined
+}
+
+function tomlValue(v: unknown): string {
+	if (typeof v === 'string') return JSON.stringify(v)
+	if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+	if (Array.isArray(v)) return `[${v.map(tomlValue).join(', ')}]`
+	if (v !== null && typeof v === 'object') {
+		const entries = Object.entries(v).map(([k, x]) => `${JSON.stringify(k)} = ${tomlValue(x)}`)
+		return `{ ${entries.join(', ')} }`
+	}
+	throw new Error(`unsupported bunfig.toml value: ${JSON.stringify(v)}`)
 }

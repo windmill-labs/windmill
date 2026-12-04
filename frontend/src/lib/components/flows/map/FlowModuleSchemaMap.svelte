@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
+	const hostActive = overlayHostActive()
 	import type { FlowEditorContext } from '../types'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
@@ -11,6 +13,7 @@
 	} from '$lib/components/flows/flowStateUtils.svelte'
 	import type { FlowModule, Job, ScriptLang } from '$lib/gen'
 	import { emptyFlowModuleState } from '../utils.svelte'
+	import { nextMock } from '../flowMock'
 
 	import { dfs } from '../dfs'
 	import { nextId, copyId } from '../flowModuleNextId'
@@ -20,8 +23,6 @@
 	import { overlayPortalTarget } from '$lib/components/common/overlayHost.svelte'
 
 	import { locateModules, groupByParent } from '../multiSelectUtils'
-	import { workspaceStore } from '$lib/stores'
-	import FlowTutorials from '$lib/components/FlowTutorials.svelte'
 	import FlowGraphV2 from '$lib/components/graph/FlowGraphV2.svelte'
 	import { replaceId } from '../flowStore.svelte'
 	import { setScheduledPollSchedule, type TriggerContext } from '$lib/components/triggers'
@@ -51,11 +52,14 @@
 		dfsStructure,
 		moduleToStructureNode
 	} from '$lib/components/graph/flowStructure'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		sidebarSize?: number | undefined
 		disableStaticInputs?: boolean
-		disableTutorials?: boolean
 		disableAi?: boolean
 		disableSettings?: boolean
 		newFlow?: boolean
@@ -64,9 +68,7 @@
 		onEditInput?: (moduleId: string, key: string) => void
 		localModuleStates?: Record<string, GraphModuleState>
 		testModuleStates?: ModulesTestStates
-		aiChatOpen?: boolean
 		showFlowAiButton?: boolean
-		toggleAiChat?: () => void
 		sessionOpen?: OpenInSessionSource
 		isOwner?: boolean
 		onTestFlow?: () => void
@@ -86,7 +88,6 @@
 	let {
 		sidebarSize = $bindable(undefined),
 		disableStaticInputs = false,
-		disableTutorials = false,
 		disableAi = false,
 		disableSettings = false,
 		newFlow = false,
@@ -95,9 +96,7 @@
 		onEditInput,
 		localModuleStates = {},
 		testModuleStates = new ModulesTestStates(),
-		aiChatOpen,
 		showFlowAiButton,
-		toggleAiChat,
 		sessionOpen,
 		isOwner,
 		onTestFlow,
@@ -114,10 +113,18 @@
 		flowHasChanged
 	}: Props = $props()
 
+	const aiChat = getAiChatManager()
+	// The session workspace's config in a session pane, so new loops match the IteratorGen shown.
+	const aiOff = $derived(disableAi || !aiChat.aiInfo?.enabled)
+	// A step's description goes to the session's chat or to a new session: with neither, it
+	// would be dropped.
+	const inSession = !!getContext('aiChatManager')
+	const stepGenOff = $derived(disableAi || (!inSession && !sessionOpen))
+
 	const { customUi, selectionManager, history, flowStateStore, flowStore, pathStore, opWorkspace } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 
-	let opWs = $derived(opWorkspace?.() ?? $workspaceStore)
+	let opWs = $derived(opWorkspace?.() ?? $operatingWorkspace)
 
 	const moveManager = new MoveManager()
 	const { triggersCount, triggersState } = getContext<TriggerContext>('TriggerContext')
@@ -133,7 +140,7 @@
 		if (!moveManager.movingModuleId) return
 
 		function onKeyDown(e: KeyboardEvent) {
-			if (e.key === 'Escape') {
+			if (hostActive() && e.key === 'Escape') {
 				moveManager.clearMoving()
 			}
 		}
@@ -159,7 +166,7 @@
 			inlineScript,
 			agentPath,
 			opWs,
-			disableAi
+			aiOff
 		)
 	}
 
@@ -176,14 +183,7 @@
 		const agentMod = findModuleInFlow(flowStore.val.value, agentId)
 		const agentValue = agentMod?.value as { tools?: AgentTool[] } | undefined
 		if (agentValue) {
-			const id = await insertAgentTool(
-				flowStore,
-				flowStateStore,
-				agentValue,
-				detail,
-				opWs,
-				disableAi
-			)
+			const id = await insertAgentTool(flowStore, flowStateStore, agentValue, detail, opWs, aiOff)
 			// Reveal the new tool's config right away — in modal (unanchored) panel mode its editor
 			// is otherwise hidden behind the graph.
 			if (id) selectionManager.selectId(id, { openPanel: true })
@@ -213,7 +213,7 @@
 			inlineScript,
 			toolKind,
 			opWs,
-			disableAi
+			aiOff
 		)
 	}
 
@@ -498,14 +498,12 @@
 	>
 		<FlowStickyNode
 			compact={compactTopbar}
-			{disableAi}
+			disableAi={stepGenOff}
 			{showFlowAiButton}
 			{disableSettings}
 			{disableStaticInputs}
 			{smallErrorHandler}
 			on:generateStep
-			{aiChatOpen}
-			{toggleAiChat}
 			{sessionOpen}
 			{noteMode}
 			{toggleNoteMode}
@@ -521,7 +519,7 @@
 			triggerNode={customUi?.triggers != false}
 			path={$pathStore}
 			{newFlow}
-			{disableAi}
+			disableAi={stepGenOff}
 			insertable
 			scroll
 			{minHeight}
@@ -772,7 +770,8 @@
 							if (
 								mod.value.type == 'rawscript' ||
 								mod.value.type == 'script' ||
-								mod.value.type == 'flow'
+								mod.value.type == 'flow' ||
+								mod.value.type == 'aidecision'
 							) {
 								mod.value.input_transforms = Object.fromEntries(
 									Object.entries(mod.value.input_transforms).map(([k, v]) => {
@@ -806,6 +805,19 @@
 						}
 						if (group.end_id === id) {
 							group.end_id = newId
+						}
+					}
+				}
+				// Group notes reference their members by module id. A stale id here is not
+				// merely cosmetic: cleanupGroupNotes drops ids it cannot resolve and deletes
+				// the note once none are left.
+				const notes = flowStore.val.value.notes
+				if (notes) {
+					for (const note of notes) {
+						if (note.contained_node_ids) {
+							note.contained_node_ids = note.contained_node_ids.map((nid) =>
+								nid === id ? newId : nid
+							)
 						}
 					}
 				}
@@ -864,7 +876,8 @@
 				if (!module) {
 					throw new Error(`Node ${detail.id} not found`)
 				}
-				module.mock = $state.snapshot(detail.mock)
+				const mock = $state.snapshot(detail.mock)
+				module.mock = mock ? nextMock(module.mock, mock) : mock
 				refreshStateStore(flowStore)
 			}}
 			{onTestFlow}
@@ -888,7 +901,3 @@
 		/>
 	</div>
 </div>
-
-{#if !disableTutorials}
-	<FlowTutorials on:reload />
-{/if}

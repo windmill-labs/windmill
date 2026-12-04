@@ -23,6 +23,20 @@ mod dedicated_worker_tests {
         WorkspacedPath { workspace_id: workspace.to_string(), path: path.to_string() }
     }
 
+    /// Waits on one listener for every job: the jobs may complete in any order, and a listener
+    /// opened after one completes never sees that notification.
+    async fn wait_for_all(
+        mut listener: impl futures::Stream<Item = uuid::Uuid> + Unpin,
+        jobs: &[uuid::Uuid],
+    ) {
+        use futures::StreamExt;
+        let mut pending: std::collections::HashSet<_> = jobs.iter().copied().collect();
+        while !pending.is_empty() {
+            let id = listener.next().await.expect("completed job listener ended");
+            pending.remove(&id);
+        }
+    }
+
     /// Assert that a completed job (or any descendant job) was executed
     /// by a dedicated worker process with the expected mode by checking job logs
     /// for the "dedicated worker {mode}:" prefix.
@@ -85,6 +99,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000001,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -108,6 +123,51 @@ mod dedicated_worker_tests {
         Ok(())
     }
 
+    /// A flow named in a worker's config that does not enable dedicated_worker gets no
+    /// subprocesses: only admins can enable it, and its steps would start with an admin token.
+    #[sqlx::test(fixtures("base", "dedicated_flows"))]
+    #[serial]
+    async fn test_dedicated_flow_requires_flag(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let path = "f/system/dedicated_rawscript_flow";
+        sqlx::query("UPDATE flow SET dedicated_worker = NULL WHERE path = $1")
+            .bind(path)
+            .execute(&db)
+            .await?;
+        let uuid = RunJob::from(JobPayload::Flow {
+            path: path.to_string(),
+            dedicated_worker: Some(true),
+            apply_preprocessor: false,
+            labels: None,
+            version: 3000000000000001,
+            job_token_scopes: None,
+        })
+        .arg("x", json!(5))
+        .push(&db)
+        .await;
+        let listener = listen_for_completed_jobs(&db).await;
+        in_test_worker_dedicated(
+            db.clone(),
+            listener.find(&uuid),
+            port,
+            vec![wp("test-workspace", &format!("flow/{path}"))],
+        )
+        .await;
+        let job = completed_job(uuid, &db).await;
+        assert_eq!(job.json_result().unwrap(), json!(15));
+        let on_dedicated: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM job_logs l JOIN v2_job j ON j.id = l.job_id
+             WHERE j.parent_job = $1 AND l.logs LIKE '%dedicated worker bun:%')",
+        )
+        .bind(uuid)
+        .fetch_one(&db)
+        .await?;
+        assert!(!on_dedicated);
+        Ok(())
+    }
+
     /// Test a dedicated flow with a Script step referencing an external workspace script.
     #[sqlx::test(fixtures("base", "dedicated_flows"))]
     #[serial]
@@ -122,6 +182,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000002,
+            job_token_scopes: None,
         })
         .arg("x", json!(7))
         .push(&db)
@@ -161,6 +222,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000003,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -205,6 +267,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(21))
         .push(&db)
@@ -247,6 +310,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -265,6 +329,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -274,10 +339,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                // Wait for both jobs to complete
-                listener.find(&uuid_a).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_b).await;
+                wait_for_all(listener, &[uuid_a, uuid_b]).await;
             },
             port,
             vec![
@@ -327,6 +389,7 @@ mod dedicated_worker_tests {
                     apply_preprocessor: false,
                     labels: None,
                     version: 3000000000000004,
+                    job_token_scopes: None,
                 })
                 .run_until_complete(&db, false, port)
                 .await
@@ -356,6 +419,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000005,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -391,6 +455,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000006,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -427,6 +492,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000007,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -465,6 +531,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000008,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -500,6 +567,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000009,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -511,6 +579,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000010,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -520,9 +589,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                listener.find(&uuid_a).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_b).await;
+                wait_for_all(listener, &[uuid_a, uuid_b]).await;
             },
             port,
             vec![
@@ -564,6 +631,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -622,6 +690,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(7))
         .push(&db)
@@ -634,6 +703,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000011,
+            job_token_scopes: None,
         })
         .arg("x", json!(7))
         .push(&db)
@@ -643,9 +713,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                listener.find(&uuid_standalone).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_flow).await;
+                wait_for_all(listener, &[uuid_standalone, uuid_flow]).await;
             },
             port,
             vec![
@@ -683,6 +751,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000012,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -742,6 +811,7 @@ mod dedicated_worker_tests {
                     apply_preprocessor: false,
                     labels: None,
                     version: 3000000000000013,
+                    job_token_scopes: None,
                 })
                 .run_until_complete(&db, false, port)
                 .await
@@ -777,6 +847,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -795,6 +866,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -804,9 +876,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                listener.find(&uuid_a).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_b).await;
+                wait_for_all(listener, &[uuid_a, uuid_b]).await;
             },
             port,
             vec![
@@ -818,7 +888,8 @@ mod dedicated_worker_tests {
 
         let job_a = completed_job(uuid_a, &db).await;
         let job_b = completed_job(uuid_b, &db).await;
-        assert_eq!(job_a.json_result().unwrap(), json!(105));
+        // helper(5) = 50, + 100
+        assert_eq!(job_a.json_result().unwrap(), json!(150));
         assert_eq!(job_b.json_result().unwrap(), json!(205));
         assert_ran_on_dedicated_worker(&db, uuid_a, "python3").await;
         assert_ran_on_dedicated_worker(&db, uuid_b, "python3").await;
@@ -848,6 +919,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -867,6 +939,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -876,9 +949,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                listener.find(&uuid_pre).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_other).await;
+                wait_for_all(listener, &[uuid_pre, uuid_other]).await;
             },
             port,
             vec![
@@ -926,6 +997,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000014,
+            job_token_scopes: None,
         })
         .arg("x", json!(20))
         .push(&db)
@@ -938,6 +1010,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000014,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -947,9 +1020,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                listener.find(&uuid_branch).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_default).await;
+                wait_for_all(listener, &[uuid_branch, uuid_default]).await;
             },
             port,
             vec![wp("test-workspace", "flow/f/system/dedicated_branch_flow")],
@@ -988,6 +1059,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1038,6 +1110,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1089,6 +1162,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1142,6 +1216,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1160,6 +1235,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1169,9 +1245,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                listener.find(&uuid_pre).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_other).await;
+                wait_for_all(listener, &[uuid_pre, uuid_other]).await;
             },
             port,
             vec![
@@ -1222,6 +1296,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(7))
         .push(&db)
@@ -1240,6 +1315,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .workspace("test-workspace-2")
         .arg("x", json!(7))
@@ -1250,9 +1326,7 @@ mod dedicated_worker_tests {
         in_test_worker_dedicated(
             db.clone(),
             async {
-                listener.find(&uuid_ws1).await;
-                let listener2 = listen_for_completed_jobs(&db).await;
-                listener2.find(&uuid_ws2).await;
+                wait_for_all(listener, &[uuid_ws1, uuid_ws2]).await;
             },
             port,
             vec![
@@ -1294,6 +1368,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1311,6 +1386,65 @@ mod dedicated_worker_tests {
         let job = completed_job(uuid, &db).await;
         // helper(5) = 50, main = 50 + 1 = 51
         assert_eq!(job.json_result().unwrap(), json!(51));
+        assert_ran_on_dedicated_worker(&db, uuid, "bun").await;
+        Ok(())
+    }
+
+    /// Code outside of main runs with the process's workspace admin token; each job still runs
+    /// main with its caller's.
+    #[sqlx::test(fixtures("base", "dedicated_flows"))]
+    #[serial]
+    async fn test_dedicated_module_level_call(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let code = r#"
+const get = () => fetch(
+    `${process.env.BASE_URL}/api/w/test-workspace/variables/get_value/u/test-user/private`,
+    { headers: { Authorization: "Bearer " + process.env.WM_TOKEN } },
+);
+const atStart = await (await get()).json();
+export async function main() {
+    return [atStart, (await get()).ok, process.env.WM_EMAIL];
+}"#;
+        insert_dedicated_script(&db, 300913, "bun", code).await;
+        sqlx::query(
+            "INSERT INTO variable(workspace_id, path, value, is_secret)
+             VALUES ('test-workspace', 'u/test-user/private', 'of-test-user', false)",
+        )
+        .execute(&db)
+        .await?;
+        let path = "f/system/identity_bun";
+        let uuid = RunJob::from(JobPayload::ScriptHash {
+            hash: windmill_common::scripts::ScriptHash(300913),
+            path: path.to_string(),
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            dedicated_worker: Some(true),
+            language: windmill_common::scripts::ScriptLang::Bun,
+            priority: None,
+            apply_preprocessor: false,
+            labels: None,
+            concurrency_settings: Default::default(),
+            debouncing_settings: Default::default(),
+            job_token_scopes: None,
+        })
+        .as_user("test-user-2", "test2@windmill.dev")
+        .push(&db)
+        .await;
+        let listener = listen_for_completed_jobs(&db).await;
+        in_test_worker_dedicated(
+            db.clone(),
+            listener.find(&uuid),
+            port,
+            vec![wp("test-workspace", path)],
+        )
+        .await;
+        let job = completed_job(uuid, &db).await;
+        assert_eq!(
+            job.json_result().unwrap(),
+            json!(["of-test-user", false, "test2@windmill.dev"])
+        );
         assert_ran_on_dedicated_worker(&db, uuid, "bun").await;
         Ok(())
     }
@@ -1338,6 +1472,7 @@ mod dedicated_worker_tests {
             concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
             ),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1375,6 +1510,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000015,
+            job_token_scopes: None,
         })
         .push(&db)
         .await;
@@ -1412,6 +1548,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000019,
+            job_token_scopes: None,
         })
         .push(&db)
         .await;
@@ -1451,6 +1588,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000016,
+            job_token_scopes: None,
         })
         .arg("x", json!(1))
         .push(&db)
@@ -1490,6 +1628,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000017,
+            job_token_scopes: None,
         })
         .arg("x", json!(5))
         .push(&db)
@@ -1529,6 +1668,7 @@ mod dedicated_worker_tests {
             apply_preprocessor: false,
             labels: None,
             version: 3000000000000018,
+            job_token_scopes: None,
         })
         .push(&db)
         .await;
@@ -1548,6 +1688,416 @@ mod dedicated_worker_tests {
         //   iter 2 (value=2): branchone condition 2>1 true → branch: 2+100=102
         assert_eq!(job.json_result().unwrap(), json!([201, 102]));
         assert_ran_on_dedicated_worker(&db, uuid, "bun").await;
+        Ok(())
+    }
+
+    /// What a script of this shape returns: `[WM_EMAIL, whoami's email, whether it read the
+    /// admin-only settings, x]`, the whoami sent with a token cached at import as SDK clients do.
+    const IDENTITY_TS: &str = r#"
+const cached = "Bearer " + process.env.WM_TOKEN;
+let cachedInJob: string | undefined;
+const get = (path: string, auth: string) =>
+    fetch(`${process.env.BASE_URL ?? process.env.BASE_INTERNAL_URL}/api/w/test-workspace/${path}`, { headers: { Authorization: auth } });
+export async function main(x: any) {
+    cachedInJob ??= "Bearer " + process.env.WM_TOKEN;
+    const who = await get("users/whoami", cached);
+    const whoInJob = await get("users/whoami", cachedInJob);
+    const settings = await get("workspaces/get_settings", "Bearer " + process.env.WM_TOKEN);
+    const emails = new Set([(await who.json()).email, (await whoInJob.json()).email]);
+    return [process.env.WM_EMAIL, [...emails].join(), settings.ok, x ?? null];
+}"#;
+    #[cfg(feature = "python")]
+    const IDENTITY_PY: &str = r#"
+import json, os, urllib.request, urllib.error
+def get(path):
+    req = urllib.request.Request(os.environ["BASE_INTERNAL_URL"] + "/api/w/test-workspace/" + path,
+        headers={"Authorization": "Bearer " + os.environ["WM_TOKEN"]})
+    try:
+        return json.load(urllib.request.urlopen(req))
+    except urllib.error.HTTPError:
+        return None
+def main(x = None):
+    # The job of x = 1 cannot read this script; the next one, of x = 2, can.
+    if x in (1, 2):
+        from u.someone.helper import value
+        assert x == 1 or value == 7
+    return [os.environ["WM_EMAIL"], get("users/whoami")["email"], get("workspaces/get_settings") is not None, x]
+"#;
+
+    async fn insert_dedicated_script(db: &Pool<Postgres>, hash: i64, lang: &str, content: &str) {
+        let lock = if lang == "python3" || lang == "deno" {
+            ""
+        } else {
+            "{}\n//bun.lock\n<empty>"
+        };
+        sqlx::query(
+            "INSERT INTO script(workspace_id, created_by, content, schema, summary, description,
+                path, hash, language, lock, dedicated_worker)
+             VALUES ('test-workspace', 'test-user', $1, '{}', '', '', $2, $3, $4::text::script_lang, $5, true)",
+        )
+        .bind(content)
+        .bind(format!("f/system/identity_{lang}"))
+        .bind(hash)
+        .bind(lang)
+        .bind(lock)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// Jobs of different users share one process, each with its own token, for its variables,
+    /// its API calls and the references in its arguments.
+    async fn check_job_identity(
+        db: Pool<Postgres>,
+        lang: windmill_common::scripts::ScriptLang,
+        mode: &str,
+        content: &str,
+    ) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let name = lang.as_str();
+        insert_dedicated_script(&db, 300900, name, content).await;
+        sqlx::query(
+            "INSERT INTO variable(workspace_id, path, value, is_secret)
+             VALUES ('test-workspace', 'u/test-user/private', 'of-test-user', false)",
+        )
+        .execute(&db)
+        .await?;
+
+        let admin = ("test-user", "test@windmill.dev");
+        let other = ("test-user-2", "test2@windmill.dev");
+        let path = format!("f/system/identity_{name}");
+        let mut jobs = vec![];
+        for (user, arg) in [
+            (admin, json!("$var:u/test-user/private")),
+            (other, json!("$var:u/test-user/private")),
+            (other, json!(1)),
+            (admin, json!(2)),
+            (other, json!(3)),
+        ] {
+            jobs.push(
+                RunJob::from(JobPayload::ScriptHash {
+                    hash: windmill_common::scripts::ScriptHash(300900),
+                    path: path.clone(),
+                    cache_ttl: None,
+                    cache_ignore_s3_path: None,
+                    dedicated_worker: Some(true),
+                    language: lang,
+                    priority: None,
+                    apply_preprocessor: false,
+                    labels: None,
+                    concurrency_settings: Default::default(),
+                    debouncing_settings: Default::default(),
+                    job_token_scopes: None,
+                })
+                .arg("x", arg)
+                .as_user(user.0, user.1)
+                .push(&db)
+                .await,
+            );
+        }
+        let listener = listen_for_completed_jobs(&db).await;
+        in_test_worker_dedicated(
+            db.clone(),
+            wait_for_all(listener, &jobs),
+            port,
+            vec![wp("test-workspace", &path)],
+        )
+        .await;
+
+        let (a, o) = (admin.1, other.1);
+        let expected = [
+            Some(json!([a, a, true, "of-test-user"])),
+            // Its argument names a variable it cannot read: it alone fails.
+            None,
+            Some(json!([o, o, false, 1])),
+            Some(json!([a, a, true, 2])),
+            Some(json!([o, o, false, 3])),
+        ];
+        for (id, expected) in jobs.iter().zip(expected) {
+            let job = completed_job(*id, &db).await;
+            match expected {
+                Some(expected) => assert_eq!(job.json_result().unwrap(), expected),
+                None => assert!(!job.success),
+            }
+            assert_ran_on_dedicated_worker(&db, *id, mode).await;
+        }
+        let minted: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM token WHERE label NOT LIKE 'test token%'")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(minted, 0);
+        Ok(())
+    }
+
+    #[sqlx::test(fixtures("base"))]
+    #[serial]
+    async fn test_dedicated_job_identity_bun(db: Pool<Postgres>) -> anyhow::Result<()> {
+        use windmill_common::scripts::ScriptLang;
+        check_job_identity(db, ScriptLang::Bun, "bun", IDENTITY_TS).await
+    }
+
+    #[sqlx::test(fixtures("base"))]
+    #[serial]
+    async fn test_dedicated_job_identity_nodejs(db: Pool<Postgres>) -> anyhow::Result<()> {
+        use windmill_common::scripts::ScriptLang;
+        let content = format!("//nodejs\n{IDENTITY_TS}");
+        check_job_identity(db, ScriptLang::Bun, "nodejs", &content).await
+    }
+
+    #[sqlx::test(fixtures("base"))]
+    #[serial]
+    async fn test_dedicated_job_identity_deno(db: Pool<Postgres>) -> anyhow::Result<()> {
+        use windmill_common::scripts::ScriptLang;
+        check_job_identity(db, ScriptLang::Deno, "deno", IDENTITY_TS).await
+    }
+
+    #[cfg(feature = "deno_core")]
+    #[sqlx::test(fixtures("base"))]
+    #[serial]
+    async fn test_dedicated_job_identity_native(db: Pool<Postgres>) -> anyhow::Result<()> {
+        use windmill_common::scripts::ScriptLang;
+        let content = format!("//native\n{IDENTITY_TS}");
+        check_job_identity(db, ScriptLang::Bunnative, "nativets", &content).await
+    }
+
+    #[cfg(feature = "python")]
+    #[sqlx::test(fixtures("base"))]
+    #[serial]
+    async fn test_dedicated_job_identity_python(db: Pool<Postgres>) -> anyhow::Result<()> {
+        use windmill_common::scripts::ScriptLang;
+        sqlx::query(
+            "INSERT INTO script(workspace_id, created_by, content, schema, summary, description,
+                path, hash, language, lock)
+             VALUES ('test-workspace', 'system', 'value = 7', '{}', '', '', 'u/someone/helper',
+                300901, 'python3', '')",
+        )
+        .execute(&db)
+        .await?;
+        check_job_identity(db, ScriptLang::Python3, "python", IDENTITY_PY).await
+    }
+
+    /// A process that ends before completing its job fails it, instead of leaving it running.
+    #[sqlx::test(fixtures("base", "dedicated_flows"))]
+    #[serial]
+    async fn test_flow_runner_exits_at_import(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        // The job is handed over while the process is still importing the script.
+        sqlx::query(
+            "INSERT INTO flow_version(id, workspace_id, path, schema, value, created_by)
+             SELECT 3000000000000099, workspace_id, path, schema, replace(value::text,
+                'export function main', 'await new Promise((r) => setTimeout(r, 2000)); process.exit(1); export function main'
+             )::jsonb, created_by FROM flow_version WHERE id = 3000000000000004",
+        )
+        .execute(&db)
+        .await?;
+        let run = RunJob::from(JobPayload::Flow {
+            path: "f/system/dedicated_flow_runners".to_string(),
+            dedicated_worker: None,
+            apply_preprocessor: false,
+            labels: None,
+            version: 3000000000000099,
+            job_token_scopes: None,
+        });
+        let job = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run.run_until_complete(&db, false, port),
+        )
+        .await?;
+        assert!(job.json_result().unwrap().to_string().contains("exited before completing"));
+        assert!(!job.success);
+        Ok(())
+    }
+
+    /// A flow the loop calls has step ids of its own: its jobs run its code, as its identity, and
+    /// not the runner of the loop's step of that id.
+    #[sqlx::test(fixtures("base"))]
+    #[serial]
+    async fn test_flow_runner_called_flow(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let step = |content: &str, inputs: serde_json::Value| {
+            json!({ "id": "b", "value": {
+                "type": "rawscript", "language": "bun", "content": content,
+                "lock": "{}\n//bun.lock\n<empty>", "input_transforms": inputs,
+            }})
+        };
+        let called = json!({ "modules": [step(
+            "export function main() { return ['called', process.env.WM_EMAIL]; }", json!({}),
+        )]});
+        let outer = json!({ "modules": [{ "id": "a", "value": {
+            "type": "forloopflow", "squash": true, "parallel": false, "skip_failures": false,
+            "iterator": { "type": "javascript", "expr": "[1, 2]" },
+            "modules": [
+                { "id": "c", "value": {
+                    "type": "flow", "path": "f/system/called", "input_transforms": {},
+                }},
+                step(
+                    r#"
+const base = `${process.env.BASE_URL}/api/w/test-workspace/users/whoami`;
+const who = await fetch(base, { headers: { Authorization: "Bearer " + process.env.WM_TOKEN } });
+const atImport = (await who.json()).email;
+export function main(c: any) {
+    const { WM_EMAIL, WM_FLOW_STEP_ID, WM_FLOW_PATH, WM_FLOW_JOB_ID } = process.env;
+    return [c, atImport, WM_EMAIL, WM_FLOW_STEP_ID, !!WM_FLOW_PATH, !!WM_FLOW_JOB_ID];
+}"#,
+                    json!({ "c": { "type": "javascript", "expr": "results.c" } }),
+                ),
+            ],
+        }}]});
+        for (version, path, value, on_behalf_of) in [
+            (3000000000000201i64, "f/system/called", &called, Some("u/test-user")),
+            (3000000000000202, "f/system/outer", &outer, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO flow(workspace_id, summary, description, path, versions, schema,
+                    value, edited_by, on_behalf_of, on_behalf_of_email)
+                 VALUES ('test-workspace', '', '', $1, ARRAY[$2], '{}', $3, 'system', $4,
+                    CASE WHEN $4 IS NOT NULL THEN 'test@windmill.dev' END)",
+            )
+            .bind(path)
+            .bind(version)
+            .bind(value)
+            .bind(on_behalf_of)
+            .execute(&db)
+            .await?;
+            sqlx::query(
+                "INSERT INTO flow_version(id, workspace_id, path, schema, value, created_by)
+                 VALUES ($1, 'test-workspace', $2, '{}', $3, 'system')",
+            )
+            .bind(version)
+            .bind(path)
+            .bind(value)
+            .execute(&db)
+            .await?;
+        }
+        let job = RunJob::from(JobPayload::Flow {
+            path: "f/system/outer".to_string(),
+            dedicated_worker: None,
+            apply_preprocessor: false,
+            labels: None,
+            version: 3000000000000202,
+            job_token_scopes: None,
+        })
+        .as_user("test-user-2", "test2@windmill.dev")
+        .run_until_complete(&db, false, port)
+        .await;
+        let (called, caller) = (json!(["called", "test@windmill.dev"]), "test2@windmill.dev");
+        let iteration = json!([called, caller, caller, "b", true, true]);
+        assert_eq!(job.json_result().unwrap(), json!([iteration, iteration]));
+        assert_ran_on_dedicated_worker(&db, job.id, "bun").await;
+        Ok(())
+    }
+
+    /// A step that runs as someone else, asks for a sandbox or is a hub script is not run by a
+    /// loop's runners, whose directories are removed with them.
+    #[sqlx::test(fixtures("base"))]
+    #[serial]
+    async fn test_flow_runner_excluded_steps(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let content = "export function main() { return [process.env.WM_EMAIL, process.cwd()]; }";
+        let sandboxed = format!("//sandbox\n{content}");
+        for (hash, name, content, on_behalf_of) in [
+            (300901i64, "plain", content, None),
+            (300902, "as_other", content, Some("u/test-user")),
+            (300903, "sandboxed", &sandboxed, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO script(workspace_id, created_by, content, schema, summary, description,
+                    path, hash, language, lock, on_behalf_of, on_behalf_of_email)
+                 VALUES ('test-workspace', 'test-user', $1, '{}', '', '', $2, $3, 'bun', $4, $5,
+                    CASE WHEN $5 IS NOT NULL THEN 'test@windmill.dev' END)",
+            )
+            .bind(content)
+            .bind(format!("f/system/{name}"))
+            .bind(hash)
+            .bind("{}\n//bun.lock\n<empty>")
+            .bind(on_behalf_of)
+            .execute(&db)
+            .await?;
+        }
+        let step = |name: &str| {
+            json!({ "id": name, "value": {
+                "type": "script", "path": format!("f/system/{name}"), "input_transforms": {},
+            }})
+        };
+        // A sandboxed job fails on a host without nsjail, so the hub step never runs there.
+        let value = json!({ "modules": [{ "id": "a", "value": {
+            "type": "forloopflow", "squash": true, "parallel": false, "skip_failures": false,
+            "iterator": { "type": "javascript", "expr": "[1]" },
+            "modules": [step("plain"), step("as_other"), step("sandboxed"),
+                { "id": "hub", "value": { "type": "script", "path": "hub/1/none/none", "input_transforms": {} } }],
+        }}]});
+        sqlx::query(
+            "INSERT INTO flow(workspace_id, summary, description, path, versions, schema, value, edited_by)
+             VALUES ('test-workspace', '', '', 'f/system/excluded', ARRAY[3000000000000301], '{}', $1, 'system')",
+        )
+        .bind(&value)
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO flow_version(id, workspace_id, path, schema, value, created_by)
+             VALUES (3000000000000301, 'test-workspace', 'f/system/excluded', '{}', $1, 'system')",
+        )
+        .bind(&value)
+        .execute(&db)
+        .await?;
+        RunJob::from(JobPayload::Flow {
+            path: "f/system/excluded".to_string(),
+            dedicated_worker: None,
+            apply_preprocessor: false,
+            labels: None,
+            version: 3000000000000301,
+            job_token_scopes: None,
+        })
+        .as_user("test-user-2", "test2@windmill.dev")
+        .run_until_complete(&db, false, port)
+        .await;
+        let steps: Vec<(String, bool, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT j.flow_step_id, COALESCE(l.logs, '') LIKE '%dedicated worker bun:%', c.result
+             FROM v2_job j JOIN v2_job_completed c USING (id) LEFT JOIN job_logs l ON l.job_id = j.id
+             WHERE j.kind = 'script' ORDER BY j.created_at",
+        )
+        .fetch_all(&db)
+        .await?;
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        let ran = |i: usize| {
+            let (step, on_runner, result) = &steps[i];
+            (
+                step.as_str(),
+                *on_runner,
+                result.as_ref().unwrap()[0].as_str().unwrap().to_string(),
+            )
+        };
+        assert_eq!(ran(0), ("plain", true, "test2@windmill.dev".to_string()));
+        assert_eq!(ran(1), ("as_other", false, "test@windmill.dev".to_string()));
+        assert_eq!(
+            (steps[2].0.as_str(), steps[2].1),
+            ("sandboxed", false),
+            "{steps:?}"
+        );
+
+        let runner_dir = steps[0].2.as_ref().unwrap()[1]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(runner_dir.contains("dedicated-"), "{runner_dir}");
+        for _ in 0..100 {
+            if !std::path::Path::new(&runner_dir).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            !std::path::Path::new(&runner_dir).exists(),
+            "{runner_dir} was left"
+        );
         Ok(())
     }
 }

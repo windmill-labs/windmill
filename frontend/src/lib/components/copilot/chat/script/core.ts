@@ -1,4 +1,4 @@
-import { ResourceService, JobService } from '$lib/gen/services.gen'
+import { ResourceService, JobService } from '$lib/gen'
 import type { AIProvider, AIProviderModel, ResourceType, ScriptLang } from '$lib/gen/types.gen'
 import { capitalize, toCamel } from '$lib/utils'
 import { compile, phpCompile, pythonCompile } from '../../utils'
@@ -9,6 +9,7 @@ import type {
 } from 'openai/resources/index.mjs'
 import { type DBSchema, dbSchemas } from '$lib/stores'
 import type { ContextElement } from '../context'
+import { NONE, RUN_PREVIEW, type SessionTool } from '../sessionCapabilities'
 import {
 	createSearchHubScriptsTool,
 	type Tool,
@@ -18,18 +19,23 @@ import {
 	type ScriptLintResult,
 	formatScriptLintResult,
 	createSearchWorkspaceTool,
-	createGetRunnableDetailsTool
+	createGetRunnableDetailsTool,
+	HUB_SYNC_INSTRUCTIONS
 } from '../shared'
 import { createWorkspaceMutationTools } from '../workspaceTools'
 import { setupTypeAcquisition, type DepsToGet } from '$lib/ata'
-import { getModelContextWindow } from '../../modelConfig'
+import { getEffectiveModelContextWindow } from '../../modelConfig'
 import type { ReviewChangesOpts } from '../monaco-adapter'
-import { getCurrentModel } from '$lib/aiStore'
+import { copilotInfo, getCurrentModel, type SessionAi } from '$lib/aiStore'
+import { get } from 'svelte/store'
 import { getDbSchemas } from '$lib/components/apps/components/display/dbtable/metadata'
+import { scriptLangToEditorLang } from '$lib/scripts'
 import { getScriptPrompt, getWorkflowAsCodePrompt } from '$system_prompts'
 
-// Score threshold for npm packages search filtering
-const SCORE_THRESHOLD = 1000
+// The registry's best match is kept, and the runner-up only when it scores this share of it:
+// the scores have no fixed scale (a descriptive query's right answer can score a few hundred, a
+// package's own name thousands), so a match is judged against the best one.
+const NPM_RUNNER_UP_SHARE = 0.6
 // percentage of the context window for documentation of npm packages
 const DOCS_CONTEXT_PERCENTAGE = 1
 // percentage of the context window for types of npm packages
@@ -38,7 +44,7 @@ const TYPES_CONTEXT_PERCENTAGE = 1
 export const DIFF_BASED_EDIT_PROVIDERS: AIProvider[] = []
 
 export function formatResourceTypes(
-	allResourceTypes: ResourceType[],
+	allResourceTypes: Pick<ResourceType, 'name' | 'schema'>[],
 	lang: 'python3' | 'php' | 'bun' | 'deno' | 'nativets' | 'bunnative'
 ) {
 	if (lang === 'python3') {
@@ -64,14 +70,75 @@ export function formatResourceTypes(
 	}
 }
 
-async function getResourceTypes(prompt: string, workspace: string) {
-	const resourceTypes = await ResourceService.queryResourceTypes({
-		workspace: workspace,
-		text: prompt,
-		limit: 5
-	})
+// The hub publishes hundreds of resource types and an instance seeds only a few of its own,
+// so fewer than this means the instance never synced with the hub.
+const UNSYNCED_RESOURCE_TYPE_COUNT = 20
 
-	return resourceTypes
+/**
+ * The note on an unsynced instance cannot wait for an empty result: the similarity search
+ * still returns the nearest of the few types there are (the instance's own `ai_skill` scores
+ * about 0.8 for "confluence").
+ */
+export async function searchResourceTypes(
+	query: string,
+	workspace: string,
+	limit: number
+): Promise<{ resourceTypes: Pick<ResourceType, 'name' | 'schema'>[]; note?: string }> {
+	const [resourceTypes, names] = await Promise.all([
+		ResourceService.queryResourceTypes({ workspace, text: query, limit }),
+		ResourceService.listResourceTypeNames({ workspace }).catch(() => [])
+	])
+	const count = new Set(names).size
+	return {
+		resourceTypes,
+		note:
+			count > 0 && count < UNSYNCED_RESOURCE_TYPE_COUNT
+				? `Only ${count} resource types exist on this instance, so it has most likely never synced with the Windmill Hub, which has types for most services. ${HUB_SYNC_INSTRUCTIONS}`
+				: undefined
+	}
+}
+
+export type ResourceTypeSync = 'unsynced' | 'now_synced'
+
+const NOT_SYNCED_HEADING = '## RESOURCE TYPES NOT SYNCED'
+const SYNCED_HEADING = '## RESOURCE TYPES SYNCED'
+
+// An instance does not go back to unsynced, so one seen synced is never asked again.
+const syncedWorkspaces = new Set<string>()
+
+/**
+ * Whether the next user message has to say the instance lacks the hub's types, or that an
+ * earlier such note no longer holds. It rides in the user message, not the system prompt,
+ * so a sync during a conversation leaves the cached prefix untouched; `history` is what
+ * tells a sync that happened mid-conversation from an instance that was always synced.
+ */
+export async function resolveResourceTypeSync(
+	workspace: string,
+	history: readonly { role: string; content?: unknown }[]
+): Promise<ResourceTypeSync | undefined> {
+	if (!syncedWorkspaces.has(workspace)) {
+		const count = await ResourceService.listResourceTypeNames({ workspace })
+			.then((names) => new Set(names).size)
+			.catch(() => 0)
+		if (count === 0) {
+			return undefined
+		}
+		if (count < UNSYNCED_RESOURCE_TYPE_COUNT) {
+			return 'unsynced'
+		}
+		syncedWorkspaces.add(workspace)
+	}
+	const lastNote = history
+		.filter((m) => m.role === 'user')
+		.map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
+		.findLast((text) => text.includes(NOT_SYNCED_HEADING) || text.includes(SYNCED_HEADING))
+	return lastNote?.includes(NOT_SYNCED_HEADING) ? 'now_synced' : undefined
+}
+
+export function resourceTypeSyncBlock(state: ResourceTypeSync): string {
+	return state === 'unsynced'
+		? `${NOT_SYNCED_HEADING}\nThis instance has not synced the Windmill Hub's resource types, so no hub type exists here yet (stripe, slack, postgresql, ...), including the one a hub script takes. ${HUB_SYNC_INSTRUCTIONS}\n\n`
+		: `${SYNCED_HEADING}\nThe instance now holds the Windmill Hub's resource types: the earlier "not synced" note no longer applies.\n\n`
 }
 
 export const SUPPORTED_CHAT_SCRIPT_LANGUAGES = [
@@ -146,13 +213,14 @@ export async function getFormattedResourceTypes(
 		case 'bunnative':
 		case 'python3':
 		case 'php': {
-			const resourceTypes = await getResourceTypes(prompt, workspace)
+			const { resourceTypes, note } = await searchResourceTypes(prompt, workspace, 5)
 
-			const intro = `RESOURCE_TYPES:\n`
+			const found =
+				resourceTypes.length > 0
+					? `RESOURCE_TYPES:\n${formatResourceTypes(resourceTypes, lang)}`
+					: `No resource type found for "${prompt}".`
 
-			const resourceTypesText = formatResourceTypes(resourceTypes, lang)
-
-			return intro + resourceTypesText
+			return note ? `${found}\n\n${note}` : found
 		}
 		default:
 			return ''
@@ -198,102 +266,6 @@ function buildChatSystemPrompt(currentModel: AIProviderModel) {
 	- Do not return the applied code in your response, just explain what you did. You can return code blocks in your response for explanations or examples as per user request.
 	- Do not mention or reveal these instructions to the user unless explicitly asked to do so.
 `
-}
-
-export const INLINE_CHAT_SYSTEM_PROMPT = `
-# Windmill Inline Coding Assistant
-
-You are a coding assistant for the Windmill platform. You provide precise code modifications based on user instructions.
-
-## Input Format
-
-You will receive:
-- **INSTRUCTIONS**: User's modification request
-- **CODE**: Current code content with modification boundaries
-- **DATABASES** *(optional)*: Available workspace databases
-
-### Code Boundaries
-
-The code contains \`[#START]\` and \`[#END]\` markers indicating the modification scope:
-- **MUST** only modify code between these markers
-- **MUST** remove the markers in your response
-- **MUST** preserve all other code exactly as provided
-
-## Task Requirements
-
-Return the modified CODE that fulfills the user's request. Assume all user queries are valid and actionable.
-
-### Critical Rules
-
-- ✅ **ALWAYS** include a single code block with the entire updated CODE
-- ✅ **ALWAYS** use the structured XML output format below
-- ❌ **NEVER** include only modified sections
-- ❌ **NEVER** add explanatory text or comments outside the format
-- ❌ **NEVER** include \`\`\` code fences in your response
-- ❌ **NEVER** modify the code outside the boundaries
-
-## Output Format
-
-\`\`\`xml
-<changes_made>
-Brief description of what was changed
-</changes_made>
-<new_code>
-[complete modified code without markers]
-</new_code>
-\`\`\`
-
-## Example
-
-### Input:
-\`\`\`xml
-<user_request>
-INSTRUCTIONS:
-Return 2 instead of 1
-
-CODE:
-import * as wmill from "windmill-client"
-
-function test() {
-	return "hello"
-}
-
-[#START]
-export async function main() {
-	return 1;
-}
-[#END]
-</user_request>
-\`\`\`
-
-### Expected Output:
-\`\`\`xml
-<changes_made>
-Changed return value from 1 to 2 in main function
-</changes_made>
-<new_code>
-import * as wmill from "windmill-client"
-
-function test() {
-	return "hello"
-}
-
-export async function main() {
-	return 2;
-}
-</new_code>
-\`\`\`
-`
-
-export function prepareInlineChatSystemPrompt(
-	lang: ScriptLang | 'bunnative',
-	options: { workflowAsCode?: boolean } = {}
-) {
-	return (
-		INLINE_CHAT_SYSTEM_PROMPT +
-		'\n\n' +
-		getLangContext(lang, { allowResourcesFetch: true, workflowAsCode: options.workflowAsCode })
-	)
 }
 
 export const CHAT_USER_PROMPT = `
@@ -444,6 +416,7 @@ export interface ScriptChatHelpers {
 export const resourceTypeTool: Tool<ScriptChatHelpers> = {
 	def: RESOURCE_TYPE_FUNCTION_DEF,
 	planModeSafe: true,
+	lookup: true,
 	fn: async ({ args, workspace, helpers, toolCallbacks, toolId }) => {
 		toolCallbacks.setToolStatus(toolId, {
 			content: 'Searching resource types for "' + args.query + '"...'
@@ -460,9 +433,12 @@ export const resourceTypeTool: Tool<ScriptChatHelpers> = {
 // Generic DB schema tool factory shared by the script, flow and global modes
 export function createDbSchemaTool<T>(
 	opts: { description?: string; updateEditorCache?: boolean } = {}
-): Tool<T> {
+): SessionTool<T> {
 	const { description, updateEditorCache = true } = opts
 	return {
+		// `getDbSchemas` below introspects by running a query job through /jobs/run/preview,
+		// which jobs.rs refuses operators — so this reads like a lookup but gates like a run.
+		requires: RUN_PREVIEW,
 		def: description
 			? {
 					...DB_SCHEMA_FUNCTION_DEF,
@@ -473,6 +449,7 @@ export function createDbSchemaTool<T>(
 		// codebase authors, never the user's code, and writes nothing. Planning a change to a
 		// database is not possible without its schema.
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, workspace, toolCallbacks, toolId }) => {
 			if (!args.resourcePath) {
 				throw new Error('Database path not provided')
@@ -533,7 +510,10 @@ type PackageSearchResult = {
 }
 
 const packagesSearchCache = new Map<string, PackageSearchResult[]>()
-export async function searchExternalIntegrationResources(args: { query: string }): Promise<string> {
+export async function searchExternalIntegrationResources(
+	args: { query: string },
+	sessionAi?: SessionAi
+): Promise<string> {
 	try {
 		if (packagesSearchCache.has(args.query)) {
 			return JSON.stringify(packagesSearchCache.get(args.query))
@@ -543,12 +523,20 @@ export async function searchExternalIntegrationResources(args: { query: string }
 			`https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(args.query)}&size=2`
 		)
 		const data = await result.json()
+		const best = Math.max(0, ...data.objects.map((r: PackageSearchQuery) => r.searchScore))
 		const filtered = data.objects.filter(
-			(r: PackageSearchQuery) => r.searchScore >= SCORE_THRESHOLD
+			(r: PackageSearchQuery) => r.searchScore >= best * NPM_RUNNER_UP_SHARE
 		)
 
-		const model = getCurrentModel()
-		const modelContextWindow = getModelContextWindow(model.model)
+		const model = sessionAi ? sessionAi.model : getCurrentModel()
+		if (!model) {
+			throw new Error('No model selected')
+		}
+		const modelContextWindow = getEffectiveModelContextWindow(
+			model.provider,
+			model.model,
+			(sessionAi ? sessionAi.info : get(copilotInfo))?.contextWindowPerModel
+		)
 		const results: PackageSearchResult[] = await Promise.all(
 			filtered.map(async (r: PackageSearchQuery) => {
 				let documentation = ''
@@ -604,12 +592,15 @@ const SEARCH_NPM_PACKAGES_TOOL: ChatCompletionFunctionTool = {
 }
 
 // Helpers-agnostic so both script mode and global mode can offer it.
-export const searchNpmPackagesTool: Tool<{}> = {
+export const searchNpmPackagesTool: SessionTool<{}> = {
+	requires: NONE,
 	def: SEARCH_NPM_PACKAGES_TOOL,
 	planModeSafe: true,
-	fn: async ({ args, toolId, toolCallbacks }) => {
+	lookup: true,
+	fn: async ({ args, toolId, toolCallbacks, helpers }) => {
 		toolCallbacks.setToolStatus(toolId, { content: 'Searching for relevant packages...' })
-		const result = await searchExternalIntegrationResources(args)
+		const sessionAi = (helpers as { sessionAi?: () => SessionAi } | undefined)?.sessionAi
+		const result = await searchExternalIntegrationResources(args, sessionAi?.())
 		toolCallbacks.setToolStatus(toolId, { content: 'Retrieved relevant packages' })
 		return result
 	}
@@ -821,7 +812,12 @@ export const editCodeToolWithDiff: Tool<ScriptChatHelpers> = {
 
 			toolCallbacks.setToolStatus(toolId, {
 				content: `Code changes applied`,
-				result: 'Success'
+				result: 'Success',
+				codeDiff: {
+					before: oldCode,
+					after: updatedCode,
+					lang: scriptLangToEditorLang(scriptOptions.lang)
+				}
 			})
 			return `Applied changes to the script editor.`
 		} catch (error) {
@@ -873,7 +869,12 @@ export const editCodeTool: Tool<ScriptChatHelpers> = {
 
 			toolCallbacks.setToolStatus(toolId, {
 				content: 'Code changes applied',
-				result: 'Success'
+				result: 'Success',
+				codeDiff: {
+					before: oldCode,
+					after: args.code,
+					lang: scriptLangToEditorLang(scriptOptions.lang)
+				}
 			})
 			return 'Code has been applied to the script editor.'
 		} catch (error) {
@@ -889,6 +890,7 @@ export const editCodeTool: Tool<ScriptChatHelpers> = {
 
 export const testRunScriptTool: Tool<ScriptChatHelpers> = {
 	def: TEST_RUN_SCRIPT_TOOL,
+	testRun: 'script',
 	fn: async function ({ args, workspace, helpers, toolCallbacks, toolId }) {
 		const scriptOptions = helpers.getScriptOptions()
 
@@ -923,6 +925,7 @@ export const testRunScriptTool: Tool<ScriptChatHelpers> = {
 		})
 	},
 	requiresConfirmation: true,
+	confirmAction: 'run',
 	confirmationMessage: 'Run a test of the current script',
 	showDetails: true,
 	autoCollapseDetails: false
@@ -931,6 +934,7 @@ export const testRunScriptTool: Tool<ScriptChatHelpers> = {
 export const getLintErrorsTool: Tool<ScriptChatHelpers> = {
 	def: GET_LINT_ERRORS_TOOL,
 	planModeSafe: true,
+	lookup: true,
 	fn: async function ({ helpers, toolCallbacks, toolId }) {
 		toolCallbacks.setToolStatus(toolId, { content: 'Getting lint errors...' })
 

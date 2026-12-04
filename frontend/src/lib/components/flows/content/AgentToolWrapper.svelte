@@ -5,6 +5,7 @@
 	import FlowModuleComponent from './FlowModuleComponent.svelte'
 	import McpToolEditor from './McpToolEditor.svelte'
 	import WebsearchToolDisplay from './WebsearchToolDisplay.svelte'
+	import QuestionToolDisplay from './QuestionToolDisplay.svelte'
 
 	interface Props {
 		tool: AgentTool
@@ -18,8 +19,6 @@
 		/** See `FlowModuleComponent`: set when the tool belongs to a saved agent rather than to a
 		 *  step of this flow. */
 		staticOnly?: boolean
-		/** See `FlowModuleComponent`: set where there is no graph to select a nested tool on. */
-		noToolNavigation?: boolean
 	}
 
 	let {
@@ -31,8 +30,7 @@
 		forceTestTab,
 		highlightArg,
 		siblingToolNames = undefined,
-		staticOnly = false,
-		noToolNavigation = false
+		staticOnly = false
 	}: Props = $props()
 </script>
 
@@ -64,8 +62,14 @@
 		highlightArg={highlightArg?.[tool.id]}
 		isAgentTool={true}
 		{staticOnly}
-		{noToolNavigation}
 		bind:toolDescription={tool.description}
+		bind:toolRequiresApproval={
+			() => tool.requires_approval, (v) => (tool.requires_approval = v || undefined)
+		}
+		bind:toolBackground={() => tool.background, (v) => (tool.background = v || undefined)}
+		bind:toolBackgroundAfterSecs={
+			() => tool.background_after_secs, (v) => (tool.background_after_secs = v)
+		}
 		{siblingToolNames}
 	/>
 {:else if isMcpTool(tool)}
@@ -73,4 +77,6 @@
 	<McpToolEditor bind:tool {noEditor} />
 {:else if isWebsearchTool(tool)}
 	<WebsearchToolDisplay {noEditor} />
+{:else if tool.value?.tool_type === 'question'}
+	<QuestionToolDisplay bind:tool {noEditor} />
 {/if}

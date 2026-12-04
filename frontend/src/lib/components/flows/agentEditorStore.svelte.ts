@@ -14,10 +14,15 @@ export interface AgentEditorTarget {
 	workspace?: string
 	toolId?: string
 	/** A level of the editor that is not the form. Mutually exclusive with `toolId`. */
-	view?: 'evals'
+	view?: 'evals' | 'settings'
 	/** Where to re-resolve a graph's tool nodes after a deploy, when opened from a flow step. Only a
 	 *  real flow sets it: the agent editor offers no way to open a second editor from inside itself. */
 	host?: { flowPath: string; moduleId: string }
+	/** The path was minted for an agent that does not exist yet: a missing row is an empty agent to
+	 *  start from rather than a load failure. */
+	isNew?: boolean
+	/** With `isNew`: the agent the new one copies. */
+	template?: string
 }
 
 let target = $state<AgentEditorTarget | undefined>(undefined)

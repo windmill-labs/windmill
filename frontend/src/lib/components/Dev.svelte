@@ -4,7 +4,7 @@
 	import { argsToJsonPayload } from '$lib/schema'
 	import JobLoader from '$lib/components/JobLoader.svelte'
 	import { Button } from '$lib/components/common'
-	import { WindmillIcon } from '$lib/components/icons'
+	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
 	import LogPanel from '$lib/components/scriptEditor/LogPanel.svelte'
 	import {
 		type CompletedJob,
@@ -30,6 +30,7 @@
 	import { onDestroy, onMount, setContext, untrack } from 'svelte'
 	import DarkModeToggle from '$lib/components/sidebar/DarkModeToggle.svelte'
 	import { page } from '$app/state'
+	import { isFromWindowEmbedder } from '$lib/utils/embedderMessage'
 	import { getUserExt } from '$lib/user'
 	import FlowPreviewButtons from './flows/header/FlowPreviewButtons.svelte'
 	import FlowModuleSchemaMap from './flows/map/FlowModuleSchemaMap.svelte'
@@ -271,8 +272,8 @@
 		modeInitialized = true
 	}
 
-	const el = (event) => {
-		// sendUserToast(`Received message from parent ${event.data.type}`, true)
+	const el = (event: MessageEvent) => {
+		if (!isFromWindowEmbedder(event)) return
 		if (event.data.type == 'runTest') {
 			runTest()
 			event.preventDefault()
@@ -711,7 +712,6 @@
 		currentEditor: writable(undefined),
 		modulesTestStates,
 		outputPickerOpenFns,
-		preserveOnBehalfOf: writable(false),
 		savedOnBehalfOfEmail: writable<string | undefined>(undefined),
 		savedOnBehalfOfPermissionedAs: writable<string | undefined>(undefined),
 		devTempScriptRefs: () => flowTempScriptRefs
@@ -986,7 +986,7 @@
 				{#if $userStore}
 					{$userStore?.username} on {$workspaceStore}
 				{:else}
-					<span class="text-red-600">Unable to login on {$workspaceStore}</span>
+					<span class="text-red-600">Unable to log in on {$workspaceStore}</span>
 				{/if}
 			</div>
 			<div class="max-w-3xl mx-auto pt-8">
@@ -1083,7 +1083,7 @@
 				{#if $userStore != undefined}
 					As {$userStore?.username} in {$workspaceStore}
 				{:else}
-					<span class="text-red-600">Unable to login</span>
+					<span class="text-red-600">Unable to log in</span>
 				{/if}
 			</div>
 
@@ -1113,7 +1113,7 @@
 							/>
 						{:else if currentScript?.language == 'python3'}
 							<div class="text-xs text-yellow-500"
-								>relative imports detected<Tooltip
+								>workspace imports detected<Tooltip
 									>Beware that when using relative imports, the code used in preview for those is
 									the one that is already deployed. If you make update to the common logic, you will
 									need to `wmill sync push` to see it reflected in the preview runs.</Tooltip
@@ -1218,7 +1218,7 @@
 					{#if $userStore}
 						As {$userStore?.username} in {$workspaceStore}
 					{:else}
-						<span class="text-red-600">Unable to login on {$workspaceStore}</span>
+						<span class="text-red-600">Unable to log in on {$workspaceStore}</span>
 					{/if}
 				</div>
 
@@ -1245,7 +1245,6 @@
 								<FlowModuleSchemaMap
 									bind:this={flowModuleSchemaMap}
 									disableAi
-									disableTutorials
 									smallErrorHandler={true}
 									disableStaticInputs
 									localModuleStates={showJobStatus ? localModuleStates : {}}

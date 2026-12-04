@@ -35,6 +35,36 @@ binary and starts a shared backend instance.
 
 Examples: `sync_pull_push`, `dev_server`, `standalone_commands`
 
+## Module mocks
+
+`mock.module` replaces a module for the **whole process**, and it does reach modules that
+were already imported — a stub one file installs lands on a consumer an earlier file
+loaded.
+
+Handing the module back in `afterAll` is not a reliable undo. Files do run one at a time
+(a root-level `afterAll` completes before the next file's body evaluates), so it looks
+like it should be — but stubbing `bundle.ts` and restoring it that way still left
+`raw_app_svelte_plugin_unit.test.ts` asserting against an empty bundle, green on Linux
+and red on Windows, where the `readdir` file order differs. Treat a stub as permanent for
+the run.
+
+So the rule is about what you stub, not how you clean up: **stub only a module no other
+in-process suite imports.** Check with `grep -rl "<exported fn>" test/` before reaching
+for one. A suite that drives the CLI through a spawned process is out of reach of a
+module mock and doesn't count.
+
+The API client `gen/services.gen.ts` is the exception, and is stubbed only through
+`mockServices` in `test/mock_services.ts`. Bun fixes a mocked module's export names at
+the first `mock.module` call of the run, so a stub that replaced the module with just the
+functions its suite needed left every other name undefined for the rest of the run, even
+for suites that stubbed that name themselves. `test/mock_services.ts` therefore calls
+`mock.module` exactly once, with every real export behind a dispatcher; `mockServices`
+only swaps which stubs the dispatcher routes to, so it doesn't rely on the unreliable
+`afterAll` re-mock described above.
+
+`raw_app_push_policy_unit.test.ts` deliberately does not stub `bundle.ts`, which failed
+the rule.
+
 ## AI Benchmark Caveats
 
 The repo-level benchmark CLI lives under `ai_evals/`, but it currently depends on

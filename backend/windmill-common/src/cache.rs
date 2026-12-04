@@ -626,6 +626,25 @@ pub mod flow {
         });
         fut.map_ok(|Entry(data)| data)
     }
+
+    /// A full version (from [`fetch_version`]) shaped as its lite row would be for running it:
+    /// a trailing suspend or sleep only takes effect through the virtual step after it, which
+    /// the dependency job writes into the lite row. Running from the full version without it
+    /// would end the flow at the suspended step.
+    pub fn as_run_version(data: Arc<FlowData>) -> error::Result<Arc<FlowData>> {
+        let needs_virtual = data
+            .value()
+            .modules
+            .last()
+            .is_some_and(|m| m.sleep.is_some() || m.suspend.is_some());
+        if !needs_virtual {
+            return Ok(data);
+        }
+        let mut value = data.value().clone();
+        crate::flows::add_virtual_items_if_necessary(&mut value.modules);
+        let raw_flow = data.extras().reattach(&value)?;
+        Ok(Arc::new(FlowData::from_raw(raw_flow)?))
+    }
 }
 
 pub mod script {
@@ -687,8 +706,9 @@ pub mod script {
                 schema_validation AS \"schema_validation: bool\", \
                 codebase LIKE '%.tar' as use_tar, \
                 codebase LIKE '%.esm%' as is_esm, \
-                modules AS \"modules: serde_json::Value\" \
-            FROM script WHERE hash = $1 LIMIT 1",
+                modules AS \"modules: serde_json::Value\", \
+                deleted \
+            FROM script WHERE hash = $1 ORDER BY deleted LIMIT 1",
             hash.0
         )
         .fetch_optional(db)
@@ -696,6 +716,14 @@ pub mod script {
         .map_err(Into::into)
         .and_then(unwrap_or_error(&loc, "Script", hash))
         .and_then(|r| {
+            // The hash leaves out the workspace, so forks and clones share it, and a deleted
+            // copy keeps its row with the content wiped. Any live copy holds the same code;
+            // only when every copy is deleted is there nothing left to run.
+            if r.deleted {
+                return Err(error::Error::NotFound(format!(
+                    "Script version {hash} was deleted"
+                )));
+            }
             Ok(RawScript {
                 content: r.content,
                 lock: r.lock,
@@ -839,6 +867,33 @@ pub mod job {
         }
     }
 
+    /// The flow a flow job runs: its stored version, else the inline `raw_flow` of a preview.
+    /// A job with neither fails with the stored lookup's error (e.g. a version deleted along
+    /// with its flow), which says what is missing where the preview's error would not.
+    /// Performs no permission check: the caller must have scoped `job` to its workspace.
+    #[track_caller]
+    pub fn fetch_flow_or_preview<'a>(
+        db: &'a DB,
+        kind: &JobKind,
+        hash: Option<ScriptHash>,
+        job: &'a Uuid,
+        raw_flow: Option<Json<Box<RawValue>>>,
+    ) -> impl Future<Output = error::Result<Arc<FlowData>>> + 'a {
+        let fetch_flow = fetch_flow(db, kind, hash);
+        async move {
+            let err = match fetch_flow.await {
+                Ok(data) => return Ok(data),
+                Err(err) => err,
+            };
+            let conn = Connection::from(db);
+            match fetch_preview(&conn, job, None, None, raw_flow).await {
+                Ok(RawData::Flow(data)) => Ok(data),
+                Ok(RawData::Script(_)) => Err(err),
+                Err(preview_err) => Err(preview_err),
+            }
+        }
+    }
+
     #[track_caller]
     pub fn fetch_preview_script<'a, 'c>(
         e: &'a Connection,
@@ -952,7 +1007,9 @@ pub mod job {
                 (Flow, Some(id)) | (SingleStepFlow, Some(id)) => {
                     match flow::fetch_version_lite(db, id).await {
                         Ok(raw_flow) => Ok(raw_flow),
-                        Err(_) => flow::fetch_version(db, id).await,
+                        Err(_) => flow::fetch_version(db, id)
+                            .await
+                            .and_then(flow::as_run_version),
                     }
                 }
                 _ => Err(error::Error::internal_err(format!(
@@ -1306,6 +1363,24 @@ const _: () = {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn full_flow_version_runs_its_trailing_suspend() {
+        let raw = serde_json::value::to_raw_value(&json!({
+            "modules": [
+                {"id": "a", "value": {"type": "identity"}},
+                {"id": "b", "value": {"type": "identity"}, "suspend": {"required_events": 1}}
+            ],
+            "notes": [{"id": "n"}]
+        }))
+        .unwrap();
+        let run = flow::as_run_version(Arc::new(FlowData::from_raw(raw).unwrap())).unwrap();
+        let ids: Vec<_> = run.value().modules.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "b-v"]);
+        assert!(run.extras().notes.is_some());
+        let again = flow::as_run_version(run.clone()).unwrap();
+        assert!(Arc::ptr_eq(&run, &again));
+    }
 
     #[test]
     fn fs_cache_put_overwrites_without_stale_tail() {

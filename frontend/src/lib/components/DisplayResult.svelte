@@ -5,24 +5,40 @@
 	import { json } from 'svelte-highlight/languages'
 	import DbtRunResult from '$lib/components/dbt/DbtRunResult.svelte'
 	import { parseDbtRun } from '$lib/components/dbt/parseDbtRun'
-	import { copyToClipboard, parseS3Object, roughSizeOfObject } from '$lib/utils'
+	import {
+		copyToClipboard,
+		isS3ImageKey,
+		parseS3Object,
+		roughSizeOfObject,
+		s3ImagePreviewUrl
+	} from '$lib/utils'
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
-	import { base } from '$lib/base'
-	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
+	import { getImageOpener } from '$lib/components/common/image/imageOpener'
+	import type { ImageResultFormat, ResultPath } from '$lib/components/sessions/previewRouter'
+	import {
+		downloadBlob,
+		downloadViaClient,
+		fetchViaClient,
+		shouldDownloadViaClient
+	} from '$lib/utils/downloadFile'
+	import { sendUserToast } from '$lib/toast'
 	import { appendViewToken } from '$lib/viewToken'
 	import { Badge, Button, Drawer, DrawerContent } from './common'
 	import {
 		ClipboardCopy,
 		Download,
-		PanelRightOpen,
 		Table2,
 		Braces,
+		Brackets,
 		Highlighter,
-		ArrowDownFromLine,
 		Database,
+		Eye,
+		FileImage,
+		FileText,
 		Loader2
 	} from 'lucide-svelte'
-	import DucklakeResultPreview from './assets/AssetGraph/DucklakeResultPreview.svelte'
+	import Tooltip from './Tooltip.svelte'
+	import MeltTooltip from './meltComponents/Tooltip.svelte'
 	import DataTestsResult from './DataTestsResult.svelte'
 	import Portal from '$lib/components/Portal.svelte'
 	import DisplayResultControlBar from './DisplayResultControlBar.svelte'
@@ -32,17 +48,28 @@
 	import Alert from './common/alert/Alert.svelte'
 	import AutoDataTable from './table/AutoDataTable.svelte'
 	import Markdown from 'svelte-exmarkdown'
+	import { markdownPlugins } from './markdownPlugins'
+	import {
+		approvalPageHref,
+		resumeRequestCredentials,
+		signedResumeUrl
+	} from '$lib/utils/approvalResultUrls'
 	import { markdownProse } from './markdownProse'
 	import Toggle from './Toggle.svelte'
-	import FileDownload from './common/fileDownload/FileDownload.svelte'
+	import S3ObjectHeader from './common/fileDownload/S3ObjectHeader.svelte'
+	import S3TextPreview from './common/fileDownload/S3TextPreview.svelte'
+	import AuthedFileUrl from './common/fileDownload/AuthedFileUrl.svelte'
 
-	import ParqetTableRenderer from './ParqetCsvTableRenderer.svelte'
+	import S3ObjectTable from './common/fileDownload/S3ObjectTable.svelte'
+	import { S3TableView } from './common/fileDownload/s3TableView.svelte'
+	import { serverTableFormat } from './s3TableOps'
+	import { isMarkdownFile } from './common/fileDownload/FileTextPreview.svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import MapResult from './MapResult.svelte'
-	import DownloadCsv from './table/DownloadCsv.svelte'
+	import ChartResult from './display/ChartResult.svelte'
+	import { isChartResult } from './display/displayCatalog'
 	import { convertJsonToCsv } from './table/tableUtils'
-	import Tooltip from './Tooltip.svelte'
 	import HighlightTheme from './HighlightTheme.svelte'
 	import type { DisplayResultUi } from './custom_ui'
 	import { getContext, hasContext, createEventDispatcher, onDestroy, untrack } from 'svelte'
@@ -54,6 +81,11 @@
 	import DOMPurify from 'dompurify'
 	import MarkupApprovalGate from './MarkupApprovalGate.svelte'
 	import type { MarkupTrust } from './apps/markupTrust'
+	import AgentResultDisplay from './AgentResultDisplay.svelte'
+	import AgentStreamDisplay from './AgentStreamDisplay.svelte'
+	import AgentTrace from './AgentTrace.svelte'
+	import { isAgentStream, parseAgentErrorMessages, parseAgentResult } from './aiAgentResult'
+	import { buildAgentTrace } from './agentTrace'
 
 	const TABLE_MAX_SIZE = 5000000
 	const DISPLAY_MAX_SIZE = 100000
@@ -85,6 +117,8 @@
 		| 'map'
 		| 'nondisplayable'
 		| 'pdf'
+		| 'aiagent'
+		| 'chart'
 		| undefined
 	let resultKind: ResultKind = $state()
 	/** Kinds whose renderer leaves the page: S3/ducklake previews fetch the file or
@@ -94,7 +128,10 @@
 	const REPLAY_INERT_KINDS: ResultKind[] = ['s3object', 's3object-list', 'materialized', 'approval']
 	/** Kinds whose markup pulls subresources: DOMPurify stops scripting but keeps
 	 * `<img src>` and SVG `<image href>`, and `map` tiles are requests by
-	 * construction. Kinds absent here carry their bytes as `data:` and reach nothing.
+	 * construction. Kinds absent here carry their bytes as `data:` and reach nothing,
+	 * or render through a component that is itself inert on the public page —
+	 * `aiagent` is the second case, via `GfmMarkdown`, which is why it renders
+	 * markdown yet is not listed while `markdown` still is.
 	 * Inert only on the public page, which promises to issue no requests. */
 	const OFFLINE_INERT_KINDS: ResultKind[] = ['markdown', 'html', 'svg', 'map']
 	let length = $state(1)
@@ -110,6 +147,15 @@
 		filename?: string | undefined
 		disableExpand?: boolean
 		jobId?: string | undefined
+		/**
+		 * Which run this result belongs to. Separate from `jobId`, which the replay
+		 * page withholds so nothing fetches: the agent views still have to tell one
+		 * run from the next, or a second one continues the first one's fold.
+		 */
+		runKey?: string | undefined
+		/** Where `result` sits inside the job's result, for a nested render; null when it
+		 * cannot be addressed from the job (an agent's structured output). */
+		resultPath?: ResultPath | null
 		workspaceId?: string | undefined
 		hideAsJson?: boolean
 		noControls?: boolean
@@ -135,6 +181,8 @@
 		filename = undefined,
 		disableExpand = false,
 		jobId = undefined,
+		runKey = undefined,
+		resultPath = [],
 		workspaceId = undefined,
 		hideAsJson = false,
 		noControls = false,
@@ -153,25 +201,46 @@
 		loading = false,
 		growVertical = false
 	}: Props = $props()
-	let s3FileDisplayRawMode = $state(false)
+	/** What a max-iterations failure got through before it gave up, if this is one.
+	 *  Empty for a run that failed before the worker tagged anything, and for one
+	 *  that predates the tags reaching this payload at all — in which case the
+	 *  section is not rendered rather than heading an empty box. */
+	let agentErrorTrace = $derived.by(() => {
+		const messages = parseAgentErrorMessages(result)
+		if (!messages) return undefined
+		const entries = buildAgentTrace(messages)
+		return entries.length > 0 ? entries : undefined
+	})
 
 	// Build the image/PDF source URL for an S3 object. When `appPath` is set
 	// (deployed app view) the read is authorized on-behalf of the app author via
 	// the provenance-gated `apps_u/download_s3_file/{appPath}` endpoint; otherwise
 	// (editor/preview) it uses the viewer-scoped `job_helpers/load_image_preview`.
 	function s3DisplayUrl(s3object: { s3: string; storage?: string; presigned?: string }): string {
-		const endpoint = appPath
-			? `apps_u/download_s3_file/${appPath}`
-			: 'job_helpers/load_image_preview'
-		const keyParam = appPath ? 's3' : 'file_key'
-		let url = `/api/w/${workspaceId}/${endpoint}?${keyParam}=${encodeURIComponent(s3object.s3)}`
+		if (!appPath) return s3ImagePreviewUrl(workspaceId ?? '', s3object)
+		let url = `/api/w/${workspaceId}/apps_u/download_s3_file/${appPath}?s3=${encodeURIComponent(s3object.s3)}`
 		if (s3object.storage) {
 			url += `&storage=${s3object.storage}`
 		}
-		if (appPath && s3object.presigned) {
+		if (s3object.presigned) {
 			url += `&${s3object.presigned}`
 		}
 		return url
+	}
+
+	function s3PreviewKind(
+		key: unknown
+	): 'table' | 'image' | 'pdf' | 'text' | 'markdown' | undefined {
+		if (typeof key !== 'string') return undefined
+		// Previews read the file with the viewer's rights: a logged-out viewer outside an app (a
+		// public run page) has none, and gets the download only.
+		if (!$userStore && !appPath) return undefined
+		if (serverTableFormat(key)) return 'table'
+		if (isS3ImageKey(key)) return 'image'
+		if (key.endsWith('.pdf')) return 'pdf'
+		if (/\.(txt|log)$/i.test(key)) return 'text'
+		if (isMarkdownFile(key)) return 'markdown'
+		return undefined
 	}
 
 	function isTableRow(result: any): boolean {
@@ -229,10 +298,212 @@
 	)
 	let resultDownloadHref = $derived(
 		resultApiPath
-			? `${base}/api${resultApiPath}`
+			? `/api${resultApiPath}`
 			: `data:text/json;charset=utf-8,${encodeURIComponent(toJsonStr(result))}`
 	)
 	let resultDownloadName = $derived(`${filename ?? 'result'}.json`)
+
+	// A result over the backend's inline cap arrives as 'WINDMILL_TOO_BIG'. Ask the backend for
+	// `file.filename` alone to tell a `{ file: { content, filename } }` result. The root
+	// `{ file, filename }` shape is a file only when those are its sole keys, which cannot be
+	// checked without reading the large value, so it keeps the JSON download.
+	let tooBigFilename: string | undefined = $state(undefined)
+	let downloadingTooBigFile = $state(false)
+	async function fetchResultAt(apiPath: string, jsonPath: string): Promise<unknown> {
+		const r = await fetchViaClient(
+			`${apiPath}${apiPath.includes('?') ? '&' : '?'}json_path=${jsonPath}`
+		)
+		if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
+		return r.json()
+	}
+	$effect(() => {
+		tooBigFilename = undefined
+		tooBigInfo = undefined
+		const apiPath = result === 'WINDMILL_TOO_BIG' ? resultApiPath : undefined
+		if (!apiPath) return
+		// The placeholder is drawn again (the view showed another result, then this one), so the
+		// elements loaded before are no longer shown: Load starts over from the first.
+		if (!untrack(() => tooBigLoaded.loading)) tooBigLoaded = { values: [], loading: false }
+		let stale = false
+		fetchResultAt(apiPath, 'file.filename').then(
+			(name) => {
+				if (!stale && typeof name === 'string') tooBigFilename = name
+			},
+			() => {}
+		)
+		// `nodeId` reads a flow step's collected results, which have no row of their own.
+		if (workspaceId && jobId && !nodeId) {
+			readTooBigShape(workspaceId, jobId).then(
+				(shape) => {
+					if (!stale && shape) tooBigInfo = { apiPath, ...shape }
+				},
+				() => {}
+			)
+		}
+		return () => (stale = true)
+	})
+	type ResultShape = {
+		type: string
+		length: number
+		keys?: string[]
+		item_count?: number
+		items?: { length: number; keys?: string[] }[]
+	}
+	/** A part of a large result: the image of an image result (read under its key and wrapped
+	 *  back), or an element of a `render_all`. */
+	type TooBigPart = {
+		path: string
+		index?: number
+		length: number
+		imageKind?: string
+		wrap?: string
+	}
+	/** `render_all` elements read per click, and listed before the rest are counted */
+	const TOO_BIG_PAGE_SIZE = 10
+	const TOO_BIG_LISTED = 5
+	type TooBigShape = {
+		length: number
+		/** The image of an image result, or the `render_all` elements the shape lists (the first 100) */
+		parts: TooBigPart[]
+		/** Element count, when the result is a list or a `render_all` */
+		itemCount?: number
+		renderAll?: boolean
+	}
+	let tooBigInfo = $state<({ apiPath: string } & TooBigShape) | undefined>(undefined)
+	// Read only on a click: a view is mounted for every loop iteration stepped through and every
+	// run card of a chat, and each would download the result. Tied to the result it was read
+	// from, so a new result never shows the previous one's elements.
+	type TooBigLoaded = {
+		apiPath?: string
+		shape?: TooBigShape
+		/** The `render_all` elements read so far */
+		values: unknown[]
+		loading: boolean
+	}
+	let tooBigLoaded = $state<TooBigLoaded>({ values: [], loading: false })
+	function imageKindOf(keys: string[] | undefined): string | undefined {
+		return keys?.length === 1 && IMG_KINDS.includes(keys[0]) ? keys[0] : undefined
+	}
+	async function fetchResultShape(
+		workspace: string,
+		id: string,
+		jsonPath?: string
+	): Promise<ResultShape | undefined> {
+		const query = jsonPath ? `?json_path=${jsonPath}` : ''
+		const r = await fetchViaClient(
+			appendViewToken(`/w/${workspace}/jobs_u/completed/get_result_shape/${id}${query}`)
+		)
+		return r.ok ? r.json() : undefined
+	}
+	async function readTooBigShape(workspace: string, id: string): Promise<TooBigShape | undefined> {
+		const root = await fetchResultShape(workspace, id)
+		if (!root) return
+		const rootImage = imageKindOf(root.keys)
+		if (rootImage) {
+			return {
+				length: root.length,
+				parts: [{ path: rootImage, length: root.length, imageKind: rootImage, wrap: rootImage }]
+			}
+		}
+		// Only a `render_all` is split into its elements, as it is drawn element by element when
+		// small. A bare list is drawn as a table, which needs every row, so it loads whole.
+		if (!(root.keys?.length === 1 && root.keys[0] === 'render_all')) {
+			return {
+				length: root.length,
+				parts: [],
+				itemCount: root.type === 'array' ? root.item_count : undefined
+			}
+		}
+		const list = await fetchResultShape(workspace, id, 'render_all')
+		// A `render_all` that is not a list, or a list whose shape could not be read, loads whole
+		if (list?.type !== 'array' || list.item_count === undefined) {
+			return { length: root.length, parts: [] }
+		}
+		const items = list.items ?? []
+		return {
+			length: root.length,
+			itemCount: list.item_count,
+			renderAll: true,
+			parts: items.map((item, index) => ({
+				path: `render_all.${index}`,
+				index,
+				length: item.length,
+				imageKind: imageKindOf(item.keys)
+			}))
+		}
+	}
+	function formatSize(chars: number): string {
+		return chars >= 1_000_000
+			? `${(chars / 1_000_000).toFixed(1)} MB`
+			: `${Math.max(1, Math.round(chars / 1000))} KB`
+	}
+	/** Size of the `render_all` elements `from` to `to`, when the shape lists them all */
+	function tooBigPageSize(shape: TooBigShape, from: number, to: number): number | undefined {
+		if (shape.parts.length < to) return undefined
+		return shape.parts.slice(from, to).reduce((n, p) => n + p.length, 0)
+	}
+	/** Reads the whole result, its image, or the next page of its `render_all`, and draws what was
+	 *  read in place of the placeholder, as a result under the limit is drawn (Pretty/JSON toggle
+	 *  included). A new result from the parent wins. */
+	async function loadTooBig(apiPath: string, shape: TooBigShape | undefined) {
+		const current: TooBigLoaded =
+			tooBigLoaded.apiPath === apiPath
+				? tooBigLoaded
+				: { apiPath, shape, values: [], loading: false }
+		if (current.loading) return
+		tooBigLoaded = { ...current, loading: true }
+		try {
+			let next: unknown
+			let values = current.values
+			if (shape?.renderAll && shape.itemCount !== undefined) {
+				const from = values.length
+				const to = Math.min(shape.itemCount, from + TOO_BIG_PAGE_SIZE)
+				const page = await Promise.all(
+					Array.from({ length: to - from }, (_, i) =>
+						fetchResultAt(apiPath, `render_all.${from + i}`)
+					)
+				)
+				values = [...values, ...page]
+				next = { render_all: values }
+			} else {
+				const part = shape?.parts[0]
+				const value = part
+					? await fetchResultAt(apiPath, part.path)
+					: await fetchViaClient(apiPath).then((r) => {
+							if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
+							return r.json()
+						})
+				next = part?.wrap ? { [part.wrap]: value } : value
+			}
+			if (resultApiPath !== apiPath || tooBigLoaded.apiPath !== apiPath) return
+			tooBigLoaded = { ...tooBigLoaded, values }
+			result = next
+		} catch (e) {
+			sendUserToast(`Could not load the result: ${e instanceof Error ? e.message : e}`, true)
+		} finally {
+			if (tooBigLoaded.apiPath === apiPath) tooBigLoaded = { ...tooBigLoaded, loading: false }
+		}
+	}
+	function base64ToBytes(content: string): Uint8Array<ArrayBuffer> {
+		const bin = atob(content)
+		// Filled byte by byte: a per-character array is several times the file's size
+		const bytes = new Uint8Array(bin.length)
+		for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+		return bytes
+	}
+	async function downloadTooBigFile(apiPath: string, name: string) {
+		downloadingTooBigFile = true
+		try {
+			const content = await fetchResultAt(apiPath, 'file.content')
+			if (typeof content !== 'string' || !content) throw new Error('the result has no file content')
+			// A blob, not a data: URL, which browsers cap well below a large file's size
+			downloadBlob(new Blob([base64ToBytes(content)]), name)
+		} catch (e) {
+			sendUserToast(`Download failed: ${e instanceof Error ? e.message : e}`, true)
+		} finally {
+			downloadingTooBigFile = false
+		}
+	}
 
 	function checkIfS3(result: any, keys: string[]) {
 		return keys.includes('s3') && typeof result.s3 === 'string'
@@ -261,10 +532,17 @@
 
 	let showMaterializedPreview = $state(true)
 	let is_render_all = $state(false)
+	/** `roughSizeOfObject` of the result: UTF-16 bytes, two per character. */
+	let loadedResultBytes = $state(0)
 	let download_as_csv = $state(false)
 	function inferResultKind(result: any) {
-		if (typeof result === 'string' && result.match(/s3:\/\/[^/]*\/.+/)) {
-			largeObject = true
+		// Reset first: the same view is reused across results (the runs page's preview), and the
+		// early returns below would keep a previous `render_all` or table's flags.
+		is_render_all = false
+		download_as_csv = false
+		// The whole string, on one line: text that mentions an `s3://` URI is a plain string.
+		if (typeof result === 'string' && result.match(/^s3:\/\/[^/]*\/.+$/)) {
+			largeObject = false
 			return 's3object'
 		}
 		try {
@@ -293,14 +571,31 @@
 					return 'materialized'
 				}
 
+				// Classified before the size caps below: an agent's answer stays small
+				// however long its conversation grows, so a run with a long trace
+				// must not fall back to the JSON tree that hides the answer inside it.
+				// `largeObject` is still set honestly, so switching to JSON gets the
+				// same too-big handling as any other oversized result.
+				if (parseAgentResult(result)) {
+					is_render_all = false
+					loadedResultBytes = roughSizeOfObject(result)
+					largeObject = loadedResultBytes > DISPLAY_MAX_SIZE
+					return 'aiagent'
+				}
+
 				is_render_all =
 					keys.length == 1 && keys.includes('render_all') && Array.isArray(result['render_all'])
 
 				let size = roughSizeOfObject(result)
+				loadedResultBytes = size
 				console.debug('size of object', size)
 				// Otherwise, check if the result is too large (10kb) for json
 
-				if (size > TABLE_MAX_SIZE) {
+				// An image, file, pdf or html result is drawn whatever its size
+				if (
+					size > TABLE_MAX_SIZE &&
+					!(keys.length === 1 && NO_SIZE_LIMIT_KINDS.includes(keys[0]))
+				) {
 					largeObject = true
 					if (Array.isArray(result) && isTableRowObject(result)) {
 						download_as_csv = true
@@ -343,7 +638,11 @@
 				}
 
 				if (keys.length != 0) {
-					if (
+					// Only a chart the catalog accepts: any other `{ chart }` result stays JSON. The
+					// catalog caps its rows, so it is exempt from the display size limit.
+					if (keys.length == 1 && keys[0] === 'chart' && isChartResult(result)) {
+						return 'chart'
+					} else if (
 						keys.length == 1 &&
 						[...IMG_KINDS, 'html', 'map', 'pdf', 'file', 'error'].includes(keys[0])
 					) {
@@ -427,6 +726,8 @@
 
 	let jsonViewer: Drawer | undefined = $state()
 	let s3FileViewer: S3FilePicker | undefined = $state()
+	// The file browser is only mounted with the result's controls.
+	let canExplore = $derived(!!$userStore && !disableExpand && !noControls)
 
 	function checkIfHasBigInt(result: any) {
 		if (typeof result === 'number' && Number.isInteger(result) && !Number.isSafeInteger(result)) {
@@ -441,6 +742,44 @@
 			return Object.values(result).some(checkIfHasBigInt)
 		}
 		return false
+	}
+
+	const imageOpener = getImageOpener()
+
+	/** In a session, an image result opens in the preview panel. Only a result whose job is
+	 * known: the tab refetches it from there, and a result shown without one (a replay, a
+	 * value an app computed) keeps expanding in place. */
+	function openResultImage(format: ImageResultFormat): (() => void) | undefined {
+		if (!imageOpener || !jobId || !workspaceId || !resultPath) return undefined
+		const opener = imageOpener
+		const job = jobId
+		const workspace = workspaceId
+		const node = nodeId
+		const path = resultPath
+		const at = path.length ? ` #${path.filter((k) => typeof k === 'number').join('.')}` : ''
+		return () =>
+			opener(
+				{
+					kind: 'result',
+					workspace,
+					jobId: job,
+					format,
+					...(node ? { nodeId: node } : {}),
+					...(path.length ? { path } : {})
+				},
+				(node ? `${node} result` : `Result ${job.slice(-8)}`) + at
+			)
+	}
+
+	function openS3Image(s3object: {
+		s3: string
+		storage?: string
+		presigned?: string
+	}): (() => void) | undefined {
+		if (!imageOpener) return undefined
+		const opener = imageOpener
+		const url = s3DisplayUrl(s3object)
+		return () => opener({ kind: 'url', url }, s3object.s3.split('/').pop() || s3object.s3)
 	}
 
 	function contentOrRootString(obj: string | { filename: string; content: string } | undefined) {
@@ -570,7 +909,58 @@
 
 	let globalForceJson: boolean = $state(false)
 
-	let seeS3PreviewFileFromList = $state('')
+	// Rows of an S3 list whose preview is open, and those opened once: a hidden preview stays
+	// mounted, so a table keeps its rows, scroll and search. By row index, since a list can
+	// repeat a key; tied to the result so another result starts closed.
+	let s3ListPreviews: { result: unknown; open: number[]; mounted: number[] } = $state.raw({
+		result: undefined,
+		open: [],
+		mounted: []
+	})
+	let s3ListOpen = $derived(s3ListPreviews.result === result ? s3ListPreviews.open : [])
+	let s3ListMounted = $derived(s3ListPreviews.result === result ? s3ListPreviews.mounted : [])
+	function toggleS3ListPreview(index: number) {
+		const open = s3ListOpen.includes(index)
+		s3ListPreviews = {
+			result,
+			open: open ? s3ListOpen.filter((i) => i !== index) : [...s3ListOpen, index],
+			mounted: s3ListMounted.includes(index) ? s3ListMounted : [...s3ListMounted, index]
+		}
+	}
+	// The two below are also tied to the result: a rerun that writes the same key is a new file,
+	// and must not open with the previous run's filters or separator.
+	// Keyed by storage too: the same key in two storages is two files.
+	function s3FileId(s3object: { s3: string; storage?: string }) {
+		return `${s3object.storage ?? ''}\u0000${s3object.s3}`
+	}
+	/** The markdown files shown as their source rather than rendered, by `s3FileId`. */
+	let markdownSource: { result: unknown; ids: string[] } = $state.raw({
+		result: undefined,
+		ids: []
+	})
+	let markdownSourceIds = $derived(markdownSource.result === result ? markdownSource.ids : [])
+	function showsMarkdownSource(s3object: { s3: string; storage?: string }) {
+		return markdownSourceIds.includes(s3FileId(s3object))
+	}
+	function setMarkdownSource(s3object: { s3: string; storage?: string }, source: boolean) {
+		const id = s3FileId(s3object)
+		markdownSource = {
+			result,
+			ids: source ? [...markdownSourceIds, id] : markdownSourceIds.filter((i) => i !== id)
+		}
+	}
+	// Not reactive: filled while rendering, each entry holding its own state.
+	let s3TableViews: { result: unknown; views: Map<string, S3TableView> } = {
+		result: undefined,
+		views: new Map()
+	}
+	function s3TableView(s3object: { s3: string; storage?: string }) {
+		if (s3TableViews.result !== result) s3TableViews = { result, views: new Map() }
+		const id = s3FileId(s3object)
+		let view = s3TableViews.views.get(id)
+		if (!view) s3TableViews.views.set(id, (view = new S3TableView()))
+		return view
+	}
 
 	const disableTooltips = hasContext('disableTooltips')
 		? getContext('disableTooltips') === true
@@ -716,6 +1106,52 @@
 	let dbtRun = $derived(parseDbtRun(result))
 </script>
 
+{#snippet s3Preview(s3object: {
+	s3: string
+	storage?: string
+	presigned?: string
+	disable_download?: boolean
+})}
+	{@const kind = s3PreviewKind(s3object?.s3)}
+	{#if kind === 'table'}
+		<S3ObjectTable {s3object} {workspaceId} {appPath} view={s3TableView(s3object)} />
+	{:else if kind === 'image'}
+		<AuthedFileUrl url={s3DisplayUrl(s3object)}>
+			{#snippet children(src)}
+				<div class="h-full p-3">
+					<ExpandableImage
+						alt="Preview of {s3object?.s3}"
+						title={s3object?.s3}
+						class="w-auto h-full"
+						{src}
+						onOpen={openS3Image(s3object)}
+					/>
+				</div>
+			{/snippet}
+		</AuthedFileUrl>
+	{:else if kind === 'pdf'}
+		<AuthedFileUrl url={s3DisplayUrl(s3object)}>
+			{#snippet children(src)}
+				<div class="h-96 overflow-hidden" data-interactive>
+					{#await import('$lib/components/display/PdfViewer.svelte')}
+						<Loader2 class="animate-spin" />
+					{:then Module}
+						<Module.default allowFullscreen source={src} />
+					{/await}
+				</div>
+			{/snippet}
+		</AuthedFileUrl>
+	{:else if kind === 'text' || kind === 'markdown'}
+		<S3TextPreview
+			{s3object}
+			{workspaceId}
+			{appPath}
+			markdown={kind === 'markdown'}
+			markdownSource={showsMarkdownSource(s3object)}
+		/>
+	{/if}
+{/snippet}
+
 <HighlightTheme />
 
 {#if dataTests}
@@ -731,41 +1167,90 @@
 		<div class="flex items-center gap-2 text-secondary text-xs">
 			<Loader2 class="animate-spin" size={14} /> Streaming result
 		</div>
-		<ResultStreamDisplay {result_stream} />
+		{#if isAgentStream(result_stream)}
+			<!-- An agent streams one JSON event per line, so the raw stream is a wall of
+			     event objects rather than the answer being written. -->
+			<AgentStreamDisplay raw={result_stream} streamKey={runKey ?? jobId} />
+		{:else}
+			<ResultStreamDisplay {result_stream} />
+		{/if}
 	</div>
 {:else if is_render_all}
 	<div class="flex flex-col w-full gap-2">
 		{#if !noControls}
-			<div class="text-primary text-sm">
-				<ToggleButtonGroup
-					selected={globalForceJson ? 'json' : 'pretty'}
-					on:selected={(ev) => {
-						globalForceJson = ev.detail === 'json'
-					}}
-				>
-					{#snippet children({ item })}
-						<ToggleButton value="pretty" label="Pretty" icon={Highlighter} {item} />
-						<ToggleButton value="json" label="JSON" icon={Braces} {item} />
-					{/snippet}
-				</ToggleButtonGroup>
-			</div>
-		{/if}
-		<div class="flex flex-col w-full gap-10">
-			{#each result['render_all'] as res}
-				<DisplayResult
-					{noControls}
-					result={res}
-					{markupTrust}
+			<!-- Wraps, so in a narrow pane (a flow step's node panel) the toolbar takes its own line
+			instead of running out of the pane -->
+			<div class="flex flex-row flex-wrap items-center justify-between gap-2">
+				<div class="text-primary text-sm">
+					<ToggleButtonGroup
+						selected={globalForceJson ? 'json' : 'pretty'}
+						on:selected={(ev) => {
+							globalForceJson = ev.detail === 'json'
+						}}
+					>
+						{#snippet children({ item })}
+							<ToggleButton value="pretty" label="Pretty" icon={Highlighter} {item} />
+							<ToggleButton value="json" label="JSON" icon={Braces} {item} />
+						{/snippet}
+					</ToggleButtonGroup>
+				</div>
+				<DisplayResultControlBar
+					{customUi}
 					{filename}
-					{disableExpand}
+					{workspaceId}
 					{jobId}
 					{nodeId}
-					{workspaceId}
-					{appPath}
-					forceJson={globalForceJson}
-					hideAsJson={true}
+					{result}
+					{disableTooltips}
+					{disableExpand}
+					on:open-drawer={() => openDrawer()}
 				/>
+			</div>
+		{/if}
+		<!-- A size container: below 400px (a flow step's node panel) the element cards drop their
+		border and padding, whose width an element as wide as the pane would no longer fit in -->
+		<div class="flex flex-col w-full gap-3 [container-type:inline-size]">
+			{#each result['render_all'] as res, i}
+				<!-- Drops the 160px floor a result pane keeps, so a short element hugs its content -->
+				<div
+					class="min-w-0 [@container(min-width:400px)]:rounded-md [@container(min-width:400px)]:border [@container(min-width:400px)]:p-3 [&>div]:min-h-0 [&>div>div.grow]:overflow-x-auto [&>div>div.grow]:pb-2"
+				>
+					<DisplayResult
+						{noControls}
+						result={res}
+						resultPath={resultPath ? [...resultPath, 'render_all', i] : null}
+						{markupTrust}
+						{filename}
+						{disableExpand}
+						{jobId}
+						{nodeId}
+						{workspaceId}
+						{appPath}
+						forceJson={globalForceJson}
+						hideAsJson={true}
+					/>
+				</div>
 			{/each}
+			{#if tooBigLoaded.apiPath === resultApiPath && tooBigLoaded.shape?.itemCount !== undefined && tooBigLoaded.values.length < tooBigLoaded.shape.itemCount}
+				{@const shape = tooBigLoaded.shape}
+				{@const done = tooBigLoaded.values.length}
+				{@const next = Math.min(shape.itemCount ?? 0, done + TOO_BIG_PAGE_SIZE)}
+				{@const nextSize = tooBigPageSize(shape, done, next)}
+				<div class="flex flex-row flex-wrap items-center justify-center gap-3 py-2">
+					<span class="text-xs text-secondary">{done} of {shape.itemCount} loaded</span>
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						disabled={tooBigLoaded.loading}
+						startIcon={{ icon: tooBigLoaded.loading ? Loader2 : Eye }}
+						onclick={() => {
+							if (resultApiPath) loadTooBig(resultApiPath, shape)
+						}}
+					>
+						Load {next - done} more{nextSize ? ` (${formatSize(nextSize)})` : ''}
+					</Button>
+				</div>
+			{/if}
 		</div>
 	</div>
 {:else if resultKind === 'nondisplayable'}
@@ -784,7 +1269,7 @@
 					class="text-primary text-sm flex flex-row gap-2 items-center"
 					bind:clientHeight={resultHeaderHeight}
 				>
-					{#if !hideAsJson && !['json', 's3object'].includes(resultKind ?? '') && typeof result === 'object'}<ToggleButtonGroup
+					{#if !hideAsJson && resultKind !== 'json' && (typeof result === 'object' || resultKind === 's3object')}<ToggleButtonGroup
 							selected={forceJson ? 'json' : resultKind?.startsWith('table-') ? 'table' : 'pretty'}
 							on:selected={(ev) => {
 								forceJson = ev.detail === 'json'
@@ -814,7 +1299,6 @@
 							{workspaceId}
 							{jobId}
 							{nodeId}
-							{base}
 							{result}
 							{disableTooltips}
 							on:open-drawer={() => openDrawer()}
@@ -867,6 +1351,8 @@
 							{@html renderResultMarkup(result.html)}
 						{/if}
 					</div>
+				{:else if !forceJson && resultKind === 'chart'}
+					<ChartResult chart={result.chart} />
 				{:else if !forceJson && resultKind === 'map'}
 					<div class="h-full" data-interactive>
 						<MapResult
@@ -877,18 +1363,20 @@
 						/>
 					</div>
 				{:else if !forceJson && resultKind === 'png'}
-					<div class="h-full">
+					<div class="h-full pt-2">
 						<ExpandableImage
 							alt="png rendered"
 							class="w-auto h-full"
+							onOpen={openResultImage('png')}
 							src="data:image/png;base64,{contentOrRootString(result.png)}"
 						/>
 					</div>
 				{:else if !forceJson && resultKind === 'jpeg'}
-					<div class="h-full">
+					<div class="h-full pt-2">
 						<ExpandableImage
 							alt="jpeg rendered"
 							class="w-auto h-full"
+							onOpen={openResultImage('jpeg')}
 							src="data:image/jpeg;base64,{contentOrRootString(result.jpeg)}"
 						/>
 					</div>
@@ -914,10 +1402,11 @@
 						{/if}
 					</div>
 				{:else if !forceJson && resultKind === 'gif'}
-					<div class="h-full">
+					<div class="h-full pt-2">
 						<ExpandableImage
 							alt="gif rendered"
 							class="w-auto h-full"
+							onOpen={openResultImage('gif')}
 							src="data:image/gif;base64,{contentOrRootString(result.gif)}"
 						/>
 					</div>
@@ -973,6 +1462,16 @@
 						{/if}
 						{@render children?.()}
 					</div>
+					{#if agentErrorTrace}
+						<!-- A run stopped by max_iterations fails, so the error above is what it
+						     returned. What it managed to do rides inside that error and is the
+						     whole reason to look at such a run, so it is added under the error
+						     rather than replacing it. -->
+						<div class="flex flex-col gap-1 pt-4 w-full min-w-0">
+							<span class="text-emphasis text-xs font-semibold">Trace</span>
+							<AgentTrace entries={agentErrorTrace} {workspaceId} />
+						</div>
+					{/if}
 					{#if !isTest && language === 'bun'}
 						<div class="pt-20"></div>
 						<Alert size="xs" type="info" title="Seeing an odd error?">
@@ -1002,27 +1501,48 @@
 							>
 						</Alert>
 					{/if}
-				{:else if !forceJson && resultKind === 'approval'}<div
-						class="flex flex-col gap-3 mt-2 mx-4"
-					>
-						<Button
-							variant="accent"
-							on:click={() =>
-								fetch(result['resume'], {
-									method: 'POST',
-									body: JSON.stringify({}),
-									headers: { 'Content-Type': 'application/json' }
-								})}
-						>
-							Resume</Button
-						>
-						<Button variant="default" destructive on:click={() => fetch(result['cancel'])}
-							>Cancel</Button
-						>
-						<div class="center-center"
-							><a rel="noreferrer" target="_blank" href={result['approvalPage']}>Approval Page</a
-							></div
-						>
+				{:else if !forceJson && resultKind === 'approval'}
+					{@const resumeUrl = signedResumeUrl(result['resume'], 'resume', window.location.href)}
+					{@const cancelUrl = signedResumeUrl(result['cancel'], 'cancel', window.location.href)}
+					{@const approvalHref = approvalPageHref(
+						result['approvalPage'],
+						window.location.href,
+						resumeUrl
+					)}
+					<div class="flex flex-col gap-3 mt-2 mx-4">
+						{#if resumeUrl && cancelUrl}
+							<Button
+								variant="accent"
+								on:click={() =>
+									fetch(resumeUrl, {
+										method: 'POST',
+										body: JSON.stringify({}),
+										headers: { 'Content-Type': 'application/json' },
+										credentials: resumeRequestCredentials(resumeUrl, window.location.href)
+									})}
+							>
+								Resume</Button
+							>
+							<Button
+								variant="default"
+								destructive
+								on:click={() =>
+									fetch(cancelUrl, {
+										credentials: resumeRequestCredentials(cancelUrl, window.location.href)
+									})}>Cancel</Button
+							>
+						{/if}
+						{#if approvalHref}
+							<div class="center-center"
+								><a rel="noreferrer" target="_blank" href={approvalHref}>Approval Page</a></div
+							>
+						{/if}
+						{#if !(resumeUrl && cancelUrl) && !approvalHref}
+							<span class="text-xs text-secondary"
+								>Resume and Cancel buttons appear for the URLs returned by getResumeUrls(); return
+								them unchanged.</span
+							>
+						{/if}
 					</div>
 				{:else if !forceJson && resultKind === 'materialized'}
 					{@const m = parseMaterializedResult(result)}
@@ -1052,186 +1572,107 @@
 							/>
 							{#if showMaterializedPreview}
 								<div class="border rounded-md h-80 min-h-0 overflow-hidden">
-									<DucklakeResultPreview
-										assetUri={m.materialized}
-										partition={m.partition}
-										class="h-full"
-									/>
+									<!-- Dynamic: the DuckDB preview reaches ~450 modules (data table editor, low-code
+									     components), and every page that shows a job result imports this file. -->
+									{#await import('./assets/AssetGraph/DucklakeResultPreview.svelte') then DucklakeResultPreview}
+										<DucklakeResultPreview.default
+											assetUri={m.materialized}
+											partition={m.partition}
+											class="h-full"
+										/>
+									{/await}
 								</div>
 							{/if}
 						</div>
 					{/if}
 				{:else if !forceJson && resultKind === 's3object'}
 					{@const s3object = parseS3Object(result) as typeof result}
-					<div
-						class="h-full w-full {typeof s3object?.s3 === 'string' &&
-						s3object?.s3?.endsWith('.parquet')
-							? 'h-min-[600px]'
-							: ''}"
-					>
-						<div class="flex flex-col gap-2">
-							<Toggle
-								class="flex"
-								bind:checked={s3FileDisplayRawMode}
-								size="xs"
-								options={{ right: 'Raw S3 object' }}
-							/>
-
-							{#if s3FileDisplayRawMode}
-								<Highlight
-									class=""
-									language={json}
-									code={toJsonStr(s3object).replace(/\\n/g, '\n')}
-								/>
-								{#if $userStore}
-									<button
-										class="text-secondary underline text-2xs whitespace-nowrap"
-										onclick={() => {
-											s3FileViewer?.open?.(s3object)
-										}}
-										><span class="flex items-center gap-1"
-											><PanelRightOpen size={12} />object store explorer<Tooltip
-												>Require admin privilege or "S3 resource details and content can be accessed
-												by all users of this workspace" of S3 Storage to be set in the workspace
-												settings</Tooltip
-											></span
-										>
-									</button>
-								{/if}
-							{:else if !s3object?.disable_download}
-								<FileDownload {workspaceId} {s3object} {appPath} />
-								{#if $userStore}
-									<button
-										class="text-secondary underline text-2xs whitespace-nowrap"
-										onclick={() => {
-											s3FileViewer?.open?.(s3object)
-										}}
-										><span class="flex items-center gap-1"
-											><PanelRightOpen size={12} />object store explorer<Tooltip
-												>Require admin privilege or "S3 resource details and content can be accessed
-												by all users of this workspace" of S3 Storage to be set in the workspace
-												settings</Tooltip
-											></span
-										>
-									</button>
-								{/if}
-							{/if}
-						</div>
+					<div class="h-full w-full pt-2">
 						{#if typeof s3object?.s3 === 'string'}
-							{#if s3object?.s3?.endsWith('.parquet') || s3object?.s3?.endsWith('.csv')}
-								{#key s3object.s3}
-									<ParqetTableRenderer
-										disable_download={s3object?.disable_download}
+							<!-- One card: the header, then the preview flush below a separator, as in the S3
+							     file browser. -->
+							<div class="rounded-md border bg-surface overflow-hidden">
+								<div class="px-3 py-2">
+									<S3ObjectHeader
+										{s3object}
 										{workspaceId}
 										{appPath}
-										s3resource={s3object?.s3}
-										storage={s3object?.storage}
-										presigned={s3object?.presigned}
-									/>
-								{/key}
-							{:else if s3object?.s3?.endsWith('.png') || s3object?.s3?.endsWith('.jpeg') || s3object?.s3?.endsWith('.jpg') || s3object?.s3?.endsWith('.webp')}
-								<div class="h-full mt-2">
-									<ExpandableImage
-										alt="preview rendered"
-										title={s3object?.s3}
-										class="w-auto h-full"
-										src={s3DisplayUrl(s3object)}
+										onExplore={canExplore ? () => s3FileViewer?.open?.(s3object) : undefined}
+										markdownSource={s3PreviewKind(s3object.s3) === 'markdown'
+											? showsMarkdownSource(s3object)
+											: undefined}
+										onMarkdownSource={(source) => setMarkdownSource(s3object, source)}
 									/>
 								</div>
-							{:else if s3object?.s3?.endsWith('.pdf')}
-								<div class="h-96 mt-2 border">
-									{#await import('$lib/components/display/PdfViewer.svelte')}
-										<Loader2 class="animate-spin" />
-									{:then Module}
-										<Module.default allowFullscreen source={s3DisplayUrl(s3object)} />
-									{/await}
-								</div>
-							{/if}
+								{#if s3PreviewKind(s3object.s3)}
+									<div class="border-t">
+										{#key s3object.s3}
+											{@render s3Preview(s3object)}
+										{/key}
+									</div>
+								{/if}
+							</div>
 						{/if}
 					</div>
 				{:else if !forceJson && resultKind === 's3object-list'}
-					<div class="h-full w-full">
+					<div class="h-full w-full pt-2">
 						<div class="flex flex-col gap-2">
-							<Toggle
-								class="flex mt-1"
-								bind:checked={s3FileDisplayRawMode}
-								size="xs"
-								options={{ right: 'Raw S3 object' }}
-							/>
-							{#each result as _s3object}
-								{@const s3object = parseS3Object(_s3object) as typeof _s3object}
-								{#if s3FileDisplayRawMode}
-									<Highlight
-										class=""
-										language={json}
-										code={toJsonStr(s3object).replace(/\\n/g, '\n')}
-									/>
-									<button
-										class="text-primary text-2xs whitespace-nowrap"
-										onclick={() => {
-											s3FileViewer?.open?.(s3object)
-										}}
-										><span class="flex items-center gap-1"
-											><PanelRightOpen size={12} />open preview</span
-										>
-									</button>
-								{:else if !s3object?.disable_download}
-									<FileDownload {workspaceId} {s3object} {appPath} />
-								{:else}
-									<div class="flex text-primary pt-2">{s3object?.s3} (download disabled)</div>
-								{/if}
-								{#if s3object?.s3?.endsWith('.parquet') || s3object?.s3?.endsWith('.csv')}
-									{#if seeS3PreviewFileFromList == s3object?.s3}
-										<ParqetTableRenderer
-											disable_download={s3object?.disable_download}
-											{workspaceId}
-											{appPath}
-											s3resource={s3object?.s3}
-											storage={s3object?.storage}
-											presigned={s3object?.presigned}
-										/>{:else}
-										<button
-											class="text-primary whitespace-nowrap flex gap-2 items-center"
-											onclick={() => {
-												seeS3PreviewFileFromList = s3object?.s3
-											}}
-											>open table preview <ArrowDownFromLine />
-										</button>
-									{/if}
-								{:else if s3object?.s3?.endsWith('.png') || s3object?.s3?.endsWith('.jpeg') || s3object?.s3?.endsWith('.jpg') || s3object?.s3?.endsWith('.webp')}
-									{#if seeS3PreviewFileFromList == s3object?.s3}
-										<div class="h-full mt-2">
-											<ExpandableImage
-												alt="preview rendered"
-												title={s3object?.s3}
-												class="w-auto h-full"
-												src={s3DisplayUrl(s3object)}
+							<div class="rounded-md border bg-surface divide-y overflow-hidden">
+								{#each result as _s3object, index}
+									{@const s3object = parseS3Object(_s3object) as typeof _s3object}
+									{@const kind = s3PreviewKind(s3object?.s3)}
+									{@const collapsible = kind !== undefined && kind !== 'pdf'}
+									{@const previewOpen = s3ListOpen.includes(index)}
+									<div class="flex flex-col">
+										<div class="px-3 py-2">
+											<S3ObjectHeader
+												{s3object}
+												{workspaceId}
+												{appPath}
+												onExplore={canExplore ? () => s3FileViewer?.open?.(s3object) : undefined}
+												previewOpen={collapsible ? previewOpen : undefined}
+												onTogglePreview={() => toggleS3ListPreview(index)}
+												markdownSource={kind === 'markdown' && previewOpen
+													? showsMarkdownSource(s3object)
+													: undefined}
+												onMarkdownSource={(source) => setMarkdownSource(s3object, source)}
 											/>
 										</div>
-									{:else}
-										<button
-											class="text-primary whitespace-nowrap flex gap-2 items-center"
-											onclick={() => {
-												seeS3PreviewFileFromList = s3object?.s3
-											}}
-											>open image preview <ArrowDownFromLine />
-										</button>
-									{/if}
-								{:else if s3object?.s3?.endsWith('.pdf')}
-									<div class="h-96 mt-2 border" data-interactive>
-										{#await import('$lib/components/display/PdfViewer.svelte')}
-											<Loader2 class="animate-spin" />
-										{:then Module}
-											<Module.default allowFullscreen source={s3DisplayUrl(s3object)} />
-										{/await}
+										{#if kind !== undefined && (!collapsible || s3ListMounted.includes(index))}
+											<div class="border-t" class:hidden={collapsible && !previewOpen}>
+												{@render s3Preview(s3object)}
+											</div>
+										{/if}
 									</div>
-								{/if}
-							{/each}
+								{/each}
+							</div>
 						</div>
 					</div>
+				{:else if !forceJson && resultKind === 'aiagent'}
+					{@const agentResult = parseAgentResult(result)}
+					{#if agentResult}
+						<AgentResultDisplay result={agentResult} {workspaceId} runKey={runKey ?? jobId}>
+							{#snippet structuredOutput(output)}
+								<DisplayResult
+									noControls
+									hideAsJson
+									result={output}
+									resultPath={null}
+									{markupTrust}
+									{filename}
+									{disableExpand}
+									{jobId}
+									{nodeId}
+									{workspaceId}
+									{appPath}
+									growVertical
+								/>
+							{/snippet}
+						</AgentResultDisplay>
+					{/if}
 				{:else if !forceJson && resultKind === 'markdown'}
 					<div class={markdownProse.sm}>
-						<Markdown md={result?.md ?? result?.markdown} />
+						<Markdown md={result?.md ?? result?.markdown} plugins={markdownPlugins} />
 					</div>
 				{:else if largeObject || hasBigInt}
 					{#if result && typeof result === 'object' && 'file' in result}
@@ -1244,36 +1685,205 @@
 						</div>
 					{:else}
 						{#if largeObject}
-							<div class="text-xs text-emphasis"
-								>{#if resultApiPath && shouldDownloadViaClient()}
-									<button onclick={() => downloadViaClient(resultApiPath!, resultDownloadName)}>
-										Download {filename ? '' : 'as JSON'}
-									</button>
+							{@const notSent = result === 'WINDMILL_TOO_BIG'}
+							{@const info = tooBigInfo?.apiPath === resultApiPath ? tooBigInfo : undefined}
+							{@const loaded = tooBigLoaded.apiPath === resultApiPath ? tooBigLoaded : undefined}
+							{@const size = notSent ? info?.length : loadedResultBytes / 2}
+							<!-- Not beside this component's own toolbar, whose download icon saves the same JSON. An
+								external toolbar may have no download (the flow output picker's mock), so it keeps it. -->
+							{@const toolbarDownloads =
+								toolbarLocation === 'self' && customUi?.disableDownload !== true}
+							{#snippet downloadJson(variant: 'default' | 'subtle')}
+								{#if resultApiPath && shouldDownloadViaClient()}
+									<Button
+										onclick={() => downloadViaClient(resultApiPath!, resultDownloadName)}
+										startIcon={{ icon: Download }}
+										{variant}
+										unifiedSize="sm"
+									>
+										Download JSON
+									</Button>
 								{:else}
-									<a download={resultDownloadName} href={resultDownloadHref}>
-										Download {filename ? '' : 'as JSON'}
-									</a>
+									<Button
+										href={resultDownloadHref}
+										download={resultDownloadName}
+										startIcon={{ icon: Download }}
+										{variant}
+										unifiedSize="sm"
+									>
+										Download JSON
+									</Button>
 								{/if}
-								{#if download_as_csv}
-									<DownloadCsv
-										getContent={() => convertJsonToCsv(result)}
-										customText="Download as CSV"
-									/>
-								{/if}
-							</div>
-
-							<div class="mt-1 mb-2">
-								<Alert
-									size="xs"
-									title="Large result detected"
-									type="warning"
-									tooltip="We recommend using persistent object storage for large result. See docs for setting up an object storage service integration using s3 or any other s3 compatible services."
-									documentationLink="https://www.windmill.dev/docs/core_concepts/persistent_storage#object-storage-for-large-data-s3-r2-minio-azure-blob"
-								/>
-							</div>
+							{/snippet}
+							{#if notSent}
+								<!-- One placeholder for any result over the limit: the elements of a `render_all`,
+									or the whole result as one row. Loading draws it as a result under the limit. -->
+								{@const parts = info?.parts ?? []}
+								{@const count = info?.renderAll ? (info.itemCount ?? 0) : 0}
+								{@const firstPage = Math.min(count, TOO_BIG_PAGE_SIZE)}
+								{@const loadSize = info?.renderAll ? tooBigPageSize(info, 0, firstPage) : size}
+								<div
+									class="mt-2 mb-2 rounded-md border border-dashed px-4 py-6 flex flex-col items-center gap-4"
+								>
+									{#snippet partRows(rows: TooBigPart[])}
+										{#each rows as part (part.path)}
+											{@const Icon = part.imageKind ? FileImage : Braces}
+											<li class="flex flex-row items-center gap-2 text-xs whitespace-nowrap">
+												<Icon size={16} class="shrink-0 text-secondary" />
+												<span class="font-medium text-emphasis"
+													>{part.imageKind ? `${part.imageKind.toUpperCase()} image` : 'JSON'}</span
+												>
+												<span class="text-secondary">{formatSize(part.length)}</span>
+											</li>
+										{/each}
+									{/snippet}
+									<ul class="flex flex-col gap-1.5">
+										{#if parts.length}
+											{@render partRows(parts.slice(0, TOO_BIG_LISTED))}
+											{#if Math.max(parts.length, count) > TOO_BIG_LISTED}
+												{@const rest = parts.slice(TOO_BIG_LISTED)}
+												{@const images = rest.filter((p) => p.imageKind).length}
+												{@const json = rest.length - images}
+												<!-- The shape lists the first 100 elements: the rest are only counted -->
+												{@const unlisted = Math.max(
+													0,
+													count - Math.max(parts.length, TOO_BIG_LISTED)
+												)}
+												<li class="text-xs text-secondary pl-6">
+													<MeltTooltip
+														placement="bottom-start"
+														class="underline decoration-dotted cursor-default"
+														customBgClass="bg-surface-secondary w-56"
+													>
+														<!-- A fixed width: a box sized to its rows leaves no room for a scrollbar that
+														takes width, which then wraps or scrolls them sideways -->
+														+{[
+															images ? `${images} ${images === 1 ? 'image' : 'images'}` : '',
+															json ? `${json} JSON` : '',
+															unlisted ? `${unlisted} more` : ''
+														]
+															.filter(Boolean)
+															.join(', ')}
+														{#snippet text()}
+															<ul class="flex flex-col gap-1.5">
+																{@render partRows(rest)}
+															</ul>
+														{/snippet}
+													</MeltTooltip>
+												</li>
+											{/if}
+										{:else}
+											{@const Icon = tooBigFilename
+												? FileText
+												: info?.itemCount !== undefined
+													? Brackets
+													: Braces}
+											<li class="flex flex-row items-center gap-2 text-xs whitespace-nowrap">
+												<Icon size={16} class="shrink-0 text-secondary" />
+												<span class="font-medium text-emphasis"
+													>{tooBigFilename ??
+														(info?.itemCount !== undefined
+															? `List of ${info.itemCount} ${info.itemCount === 1 ? 'item' : 'items'}`
+															: 'JSON')}</span
+												>
+												{#if size}
+													<span class="text-secondary">{formatSize(size)}</span>
+												{/if}
+											</li>
+										{/if}
+									</ul>
+									<div class="flex flex-row flex-wrap justify-center gap-2">
+										<Button
+											variant="default"
+											unifiedSize="sm"
+											disabled={!resultApiPath || loaded?.loading}
+											startIcon={{ icon: loaded?.loading ? Loader2 : Eye }}
+											onclick={() => {
+												if (!resultApiPath) return
+												loadTooBig(resultApiPath, info)
+											}}
+										>
+											{count > TOO_BIG_PAGE_SIZE
+												? `Load first ${TOO_BIG_PAGE_SIZE}`
+												: count > 1
+													? 'Load all'
+													: 'Load'}{loadSize ? ` (${formatSize(loadSize)})` : ''}
+										</Button>
+										{#if tooBigFilename && resultApiPath}
+											<Button
+												onclick={() => downloadTooBigFile(resultApiPath!, tooBigFilename!)}
+												disabled={downloadingTooBigFile}
+												startIcon={{ icon: Download }}
+												variant="subtle"
+												unifiedSize="sm"
+											>
+												Download
+											</Button>
+										{/if}
+										{#if !toolbarDownloads}
+											{@render downloadJson('subtle')}
+										{/if}
+									</div>
+									<span class="text-2xs text-secondary">
+										Over the 90 KB display limit
+										<Tooltip
+											small
+											documentationLink="https://www.windmill.dev/docs/core_concepts/persistent_storage#object-storage-for-large-data-s3-r2-minio-azure-blob"
+										>
+											Results over 90 KB are kept with the job but not loaded with it, so they
+											appear here only after you click Load.
+											<br /><br />
+											For large outputs such as images, files or big tables, we recommend workspace object
+											storage (S3): write the file there and return
+											<code>{'{ "s3": "path/to/key" }'}</code>. The job then stores only the path,
+											and the file is previewed right away, by type, with no Load step.
+										</Tooltip>
+									</span>
+								</div>
+							{:else}
+								<!-- Over DISPLAY_MAX_SIZE, a table, chart or document is drawn as this JSON tree
+								instead; the note says why. -->
+								<div class="text-2xs text-secondary mb-2">
+									Shown as JSON: over 50,000 characters
+									<Tooltip
+										small
+										documentationLink="https://www.windmill.dev/docs/core_concepts/persistent_storage#object-storage-for-large-data-s3-r2-minio-azure-blob"
+									>
+										Results over 50,000 characters are shown as JSON rather than as a table, chart
+										or document.
+										<br /><br />
+										For large outputs, we recommend workspace object storage (S3): write the file there
+										and return <code>{'{ "s3": "path/to/key" }'}</code>, and the file is previewed
+										by type.
+									</Tooltip>
+								</div>
+							{/if}
+							{#if !notSent && (download_as_csv || !toolbarDownloads)}
+								<div class="flex flex-row gap-2 mb-2">
+									{#if download_as_csv}
+										<Button
+											onclick={() =>
+												downloadBlob(
+													new Blob([convertJsonToCsv(result)], {
+														type: 'text/csv;charset=utf-8;'
+													}),
+													'data.csv'
+												)}
+											startIcon={{ icon: Download }}
+											variant="default"
+											unifiedSize="sm"
+										>
+											Download CSV
+										</Button>
+									{/if}
+									{#if !toolbarDownloads}
+										{@render downloadJson('subtle')}
+									{/if}
+								</div>
+							{/if}
 						{/if}
 						{#if result && result != 'WINDMILL_TOO_BIG'}
-							<ObjectViewer json={result} />
+							<ObjectViewer json={result} wideRows />
 						{/if}
 					{/if}
 				{:else if typeof result === 'string' && result.length > 0}
@@ -1312,62 +1922,64 @@
 			<div class="text-primary text-xs">No result: {toJsonStr(result)}</div>
 		{/if}
 	</div>
+{/if}
 
-	{#if !disableExpand && !noControls}
-		<Drawer bind:this={jsonViewer} bind:open={drawerOpen} size="900px">
-			<DrawerContent title="Expanded Result" on:close={jsonViewer.closeDrawer}>
-				{#snippet actions()}
-					{#if customUi?.disableDownload !== true}
-						{#if resultApiPath && shouldDownloadViaClient()}
-							<Button
-								on:click={() => downloadViaClient(resultApiPath!, resultDownloadName)}
-								startIcon={{ icon: Download }}
-								variant="subtle"
-								unifiedSize="md"
-							>
-								Download
-							</Button>
-						{:else}
-							<Button
-								download={resultDownloadName}
-								href={resultDownloadHref}
-								startIcon={{ icon: Download }}
-								variant="subtle"
-								unifiedSize="md"
-							>
-								Download
-							</Button>
-						{/if}
+<!-- Outside the result kinds above, so a `render_all` can expand too -->
+{#if !disableExpand && !noControls}
+	<Drawer bind:this={jsonViewer} bind:open={drawerOpen} size="900px">
+		<DrawerContent title="Expanded Result" on:close={jsonViewer.closeDrawer}>
+			{#snippet actions()}
+				{#if customUi?.disableDownload !== true}
+					{#if resultApiPath && shouldDownloadViaClient()}
+						<Button
+							on:click={() => downloadViaClient(resultApiPath!, resultDownloadName)}
+							startIcon={{ icon: Download }}
+							variant="subtle"
+							unifiedSize="md"
+						>
+							Download
+						</Button>
+					{:else}
+						<Button
+							download={resultDownloadName}
+							href={resultDownloadHref}
+							startIcon={{ icon: Download }}
+							variant="subtle"
+							unifiedSize="md"
+						>
+							Download
+						</Button>
 					{/if}
-					<Button
-						on:click={() => copyToClipboard(toJsonStr(result))}
-						variant="subtle"
-						unifiedSize="md"
-						startIcon={{
-							icon: ClipboardCopy
-						}}
-					>
-						Copy to clipboard
-					</Button>
-				{/snippet}
-				<DisplayResult
-					{noControls}
-					{result}
-					{markupTrust}
-					{filename}
-					{jobId}
-					{nodeId}
-					{workspaceId}
-					{appPath}
-					{hideAsJson}
-					{forceJson}
-					disableExpand={true}
-				/>
-			</DrawerContent>
-		</Drawer>
+				{/if}
+				<Button
+					on:click={() => copyToClipboard(toJsonStr(result))}
+					variant="subtle"
+					unifiedSize="md"
+					startIcon={{
+						icon: ClipboardCopy
+					}}
+				>
+					Copy to clipboard
+				</Button>
+			{/snippet}
+			<DisplayResult
+				{noControls}
+				{result}
+				{resultPath}
+				{markupTrust}
+				{filename}
+				{jobId}
+				{nodeId}
+				{workspaceId}
+				{appPath}
+				{hideAsJson}
+				{forceJson}
+				disableExpand={true}
+			/>
+		</DrawerContent>
+	</Drawer>
 
-		<Portal name="s3filepicker">
-			<S3FilePicker bind:this={s3FileViewer} readOnlyMode={true} />
-		</Portal>
-	{/if}
+	<Portal name="s3filepicker">
+		<S3FilePicker bind:this={s3FileViewer} readOnlyMode={true} />
+	</Portal>
 {/if}

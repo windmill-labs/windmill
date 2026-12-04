@@ -7,9 +7,9 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
     common::{
-        build_command_with_isolation, create_args_and_out_file, get_reserved_variables,
-        parse_npm_config, read_file, read_result, start_child_process, OccupancyMetrics,
-        StreamNotifier,
+        build_command_with_isolation, create_args_and_out_file, deno_not_installed_error,
+        get_reserved_variables, parse_npm_config, read_file, read_result, start_child_process,
+        OccupancyMetrics, StreamNotifier,
     },
     get_proxy_envs_for_lang,
     handle_child::handle_child,
@@ -65,6 +65,28 @@ lazy_static::lazy_static! {
 
 }
 
+/// The module the deno wrapper imports first, so `envs` are set before the script's
+/// own modules evaluate.
+fn deno_env_module(envs: &HashMap<String, String>) -> error::Result<String> {
+    let json = serde_json::to_string(envs)
+        .map_err(|e| error::Error::internal_err(format!("could not serialize envs: {e}")))?;
+    Ok(format!(
+        "for (const [k, v] of Object.entries({json})) Deno.env.set(k, v as string);\n"
+    ))
+}
+
+/// Deno stores what a job's imports resolve to in `DENO_DIR` and serves it, without a
+/// download, to every later job importing the same specifier, while that resolution
+/// depends on the job's own settings (`$HOME/.npmrc`, registry and proxy env). With
+/// sandboxing on, each workspace therefore gets a cache of its own.
+fn deno_cache_dir(w_id: &str) -> String {
+    if is_sandboxing_enabled() {
+        format!("{}/w/{w_id}", *DENO_CACHE_DIR)
+    } else {
+        DENO_CACHE_DIR.to_string()
+    }
+}
+
 async fn get_common_deno_proc_envs(
     token: &str,
     base_internal_url: &str,
@@ -85,7 +107,7 @@ async fn get_common_deno_proc_envs(
         (String::from("HOME"), HOME_ENV.clone()),
         (String::from("TZ"), TZ_ENV.clone()),
         (String::from("RUST_LOG"), "info".to_string()),
-        (String::from("DENO_DIR"), DENO_CACHE_DIR.to_string()),
+        (String::from("DENO_DIR"), deno_cache_dir(w_id)),
         (String::from("DENO_AUTH_TOKENS"), deno_auth_tokens),
         (
             String::from("BASE_INTERNAL_URL"),
@@ -155,6 +177,17 @@ async fn get_common_deno_proc_envs(
     return deno_envs;
 }
 
+/// A spawn failure only names Deno when Deno itself is the spawned executable; behind an
+/// isolation wrapper or a dedicated worker it surfaces as an opaque exit. A bare `DENO_PATH`
+/// is resolved through PATH at spawn time, so it is left to the spawn error.
+fn ensure_deno_installed() -> Result<()> {
+    let path = std::path::Path::new(DENO_PATH.as_str());
+    if path.is_absolute() && !path.exists() {
+        return Err(deno_not_installed_error());
+    }
+    Ok(())
+}
+
 pub async fn generate_deno_lock(
     job_id: &Uuid,
     code: &str,
@@ -167,6 +200,7 @@ pub async fn generate_deno_lock(
     base_internal_url: &str,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
 ) -> error::Result<String> {
+    ensure_deno_installed()?;
     let _ = write_file(job_dir, "main.ts", code)?;
 
     let import_map_path = format!("{job_dir}/import_map.json");
@@ -231,6 +265,49 @@ pub async fn generate_deno_lock(
     }
 }
 
+/// SECURITY: a sandboxed deno job is not nsjail-wrapped; its confinement is
+/// `--allow-read=./` / `--allow-write=./`, which Deno checks against the path
+/// as written and then hands to the kernel, which follows symlinks. `./shared`
+/// is the worker's own link to the flow's shared directory, and every other
+/// step of a `same_worker` flow gets that directory bind-mounted read-write
+/// inside its jail. A link planted there (`ln -s / /tmp/shared/root` from a
+/// bash step) would let the following deno step read and write the whole
+/// worker host through `./shared/root/...`. Links pointing inside the
+/// directory are not safe either: Deno collapses `..` textually before the
+/// check while the kernel applies it to the resolved target. So nothing but
+/// regular files and directories may be in there when the job starts.
+/// `DirEntry::file_type` reports a link's own type without following it.
+async fn refuse_links_in_shared_dir(job_dir: &str) -> error::Result<()> {
+    let shared = format!("{job_dir}/shared");
+    let mut dirs = vec![std::path::PathBuf::from(&shared)];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let file_type = entry.file_type().await?;
+            if file_type.is_dir() {
+                dirs.push(entry.path());
+            } else if !file_type.is_file() {
+                let path = entry.path();
+                return Err(error::Error::ExecutionErr(format!(
+                    "the flow's shared directory contains ./{}, which is not a regular file \
+                     or directory: a sandboxed deno step cannot run with it",
+                    path.strip_prefix(job_dir).unwrap_or(&path).display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+// An admin may pass a config of their own, or --no-config, through DENO_FLAGS; deno
+// refuses --config next to --no-config or a second --config, so it then stands on its
+// own. `-c` also takes its value attached (`-c/path`, `-c=/path`).
+fn deno_flags_choose_config(flags: &[String]) -> bool {
+    flags.iter().any(|f| {
+        f.starts_with("-c") || f == "--config" || f.starts_with("--config=") || f == "--no-config"
+    })
+}
+
 #[tracing::instrument(level = "trace", skip_all)]
 pub async fn handle_deno_job(
     requirements_o: Option<&String>,
@@ -249,7 +326,12 @@ pub async fn handle_deno_job(
     occupancy_metrics: &mut OccupancyMetrics,
     has_stream: &mut bool,
 ) -> error::Result<Box<RawValue>> {
+    ensure_deno_installed()?;
     let annotations = TypeScriptAnnotations::parse(inner_content);
+
+    if job.same_worker && (is_sandboxing_enabled() || annotations.sandbox) {
+        refuse_links_in_shared_dir(job_dir).await?;
+    }
 
     // let mut start = Instant::now();
     let mut logs1 = "\n\n--- DENO CODE EXECUTION ---\n".to_string();
@@ -329,6 +411,7 @@ pub async fn handle_deno_job(
 
         let wrapper_content: String = format!(
             r#"
+import "./wm_envs.ts";
 import {{ {main_name} }} from "./main.ts";
 {preprocessor_import}
 
@@ -372,6 +455,14 @@ try {{
     let step_id = Deno.env.get("WM_FLOW_STEP_ID");
     if (step_id) {{
         err["step_id"] = step_id;
+    }}
+    let job_id = Deno.env.get("WM_JOB_ID");
+    if (job_id) {{
+        err["job_id"] = job_id;
+    }}
+    let flow_path = Deno.env.get("WM_FLOW_PATH");
+    if (flow_path) {{
+        err["flow_path"] = flow_path;
     }}
     await Deno.writeTextFile("result.json", JSON.stringify(err));
     Deno.exit(1);
@@ -431,6 +522,12 @@ try {{
         conn,
     )
     .await;
+    // The only deno.json deno may honour is the one the worker writes here. Script modules
+    // are written verbatim into the job dir, so without an explicit choice deno would
+    // discover a `deno.json(c)` the job shipped as a module, and a config is applied by
+    // the runtime itself, outside the --allow-* permissions: its `lock` key alone makes
+    // deno write a file wherever it points, past --allow-write.
+    let mut deno_config_path: Option<String> = None;
     if let Some(ref npmrc_content) = npmrc {
         if !npmrc_content.trim().is_empty() {
             write_file(job_dir, ".npmrc", npmrc_content)?;
@@ -439,8 +536,12 @@ try {{
             // routinely serve just-published versions, so the guard would break them.
             // Older Deno ignores the unknown field, so this is safe across versions.
             write_file(job_dir, "deno.json", r#"{"minimumDependencyAge":"0"}"#)?;
+            deno_config_path = Some(format!("{job_dir}/deno.json"));
         }
     }
+    let config_in_deno_flags = DENO_FLAGS
+        .as_ref()
+        .is_some_and(|flags| deno_flags_choose_config(flags));
 
     //do not cache local dependencies
     let child = {
@@ -450,6 +551,15 @@ try {{
         let mut args = Vec::with_capacity(12);
         args.push("run");
         args.push("--no-check");
+        if !config_in_deno_flags {
+            match deno_config_path.as_deref() {
+                Some(config) => {
+                    args.push("--config");
+                    args.push(config);
+                }
+                None => args.push("--no-config"),
+            }
+        }
         args.push("--import-map");
         args.push(&import_map_path);
         args.push(&reload);
@@ -467,7 +577,7 @@ try {{
 
         let allow_read = format!(
             "--allow-read=./,{}/,{}",
-            *DENO_CACHE_DIR,
+            deno_cache_dir(&job.workspace_id),
             DENO_PATH.as_str()
         );
         if let Some(deno_flags) = DENO_FLAGS.as_ref() {
@@ -495,6 +605,29 @@ try {{
         }
         args.push(&script_path);
 
+        // Deno is never jailed, and env set on its process also configures the runtime
+        // itself. With sandboxing on, the script's and the workspace's env are set by the
+        // job's first module instead; a key the worker sets keeps the worker's value.
+        let (process_envs, module_envs): (HashMap<_, _>, HashMap<_, _>) = if is_sandboxing_enabled()
+        {
+            let process_envs: HashMap<String, String> = crate::job_proxy_envs()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            let module_envs = envs
+                .into_iter()
+                .filter(|(k, _)| {
+                    !process_envs.contains_key(k)
+                        && !reserved_variables.contains_key(k)
+                        && !common_deno_proc_envs.contains_key(k)
+                })
+                .collect();
+            (process_envs, module_envs)
+        } else {
+            (envs, HashMap::new())
+        };
+        write_file(job_dir, "wm_envs.ts", &deno_env_module(&module_envs)?)?;
+
         let mut deno_cmd = build_command_with_isolation(
             DENO_PATH.as_str(),
             &args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>(),
@@ -502,7 +635,7 @@ try {{
         deno_cmd
             .current_dir(job_dir)
             .env_clear()
-            .envs(envs)
+            .envs(process_envs)
             .envs(reserved_variables)
             .envs(common_deno_proc_envs)
             .stdin(Stdio::null())
@@ -536,8 +669,11 @@ try {{
     *has_stream = handle_result.result_stream.is_some();
 
     // logs.push_str(format!("execute: {:?}\n", start.elapsed().as_millis()).as_str());
-    if let Err(e) =
-        tokio::fs::remove_dir_all(format!("{}/gen/file/{job_dir}", *DENO_CACHE_DIR)).await
+    if let Err(e) = tokio::fs::remove_dir_all(format!(
+        "{}/gen/file/{job_dir}",
+        deno_cache_dir(&job.workspace_id)
+    ))
+    .await
     {
         tracing::error!("failed to remove deno gen tmp cache dir: {}", e);
     }
@@ -572,9 +708,8 @@ pub(crate) async fn build_import_map(
     let mut relative_mounts = "".to_string();
     for c in 0..script_path_parts_len {
         relative_mounts += ",\n          ";
-        relative_mounts += &format!(
-            "\"./{}\": \"{base_internal_url}/api/w/{w_id}/scripts/raw/p/{}{}\"",
-            (0..c).map(|_| "../").join(""),
+        let mount = format!(
+            "{base_internal_url}/api/w/{w_id}/scripts/raw/p/{}{}",
             &script_path_split
                 .clone()
                 .take(script_path_parts_len - c - 1)
@@ -585,6 +720,14 @@ pub(crate) async fn build_import_map(
                 "/"
             },
         );
+        // A Hub path keeps whatever follows its id and a preview path is request-supplied:
+        // encoded, the path cannot add entries to the map.
+        relative_mounts += &format!(
+            "\"./{}\": {}",
+            (0..c).map(|_| "../").join(""),
+            serde_json::to_string(&mount)
+                .map_err(|e| error::Error::internal_err(format!("encoding job path: {e}")))?,
+        );
     }
     let extra_import_map = DENO_EXTRA_IMPORT_MAP.as_str();
     let import_map = format!(
@@ -594,6 +737,7 @@ pub(crate) async fn build_import_map(
               "{base_internal_url}": "{base_internal_url}/api/w/{w_id}/scripts/raw/p/",
               "/": "{base_internal_url}/api/w/{w_id}/scripts/raw/p/",
               "./wrapper.ts": "./wrapper.ts",
+              "./wm_envs.ts": "./wm_envs.ts",
               "./main.ts": "./main.ts"{relative_mounts}
               {extra_import_map}
             }}
@@ -610,6 +754,8 @@ use crate::{dedicated_worker_oss::handle_dedicated_process, JobCompletedSender};
 /// and preprocessor logic. Uses the `execd:<args>` protocol (single-script, no path needed).
 #[cfg(any(feature = "private", test))]
 pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> {
+    use crate::common::JOB_ENV_JS;
+
     let args = windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)?.args;
     let dates = args
         .iter()
@@ -662,7 +808,7 @@ pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> 
                 let res: any = await main(...[ {spread} ]);
                 console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
             }} catch (e) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack, line: line }}) + '\n');
+                console.log("wm_res[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack }}) + '\n');
             }}
             continue;
         }}"#
@@ -675,7 +821,7 @@ pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> 
         r#"
 import {{ main }} from "./main.ts";
 {preprocessor_import}
-
+{JOB_ENV_JS}
 BigInt.prototype.toJSON = function () {{
     return this.toString();
 }};
@@ -696,6 +842,10 @@ for await (const chunk of Deno.stdin.readable) {{
             exit = true;
             break;
         }}
+        if (line.startsWith("env:")) {{
+            _wmSetJobEnv(line.slice("env:".length));
+            continue;
+        }}
         {preprocessor_logic}
         if (line.startsWith("execd:")) {{
             const argsJson = line.slice("execd:".length);
@@ -705,7 +855,7 @@ for await (const chunk of Deno.stdin.readable) {{
                 let res: any = await main(...[ {spread} ]);
                 console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
             }} catch (e) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack, line: argsJson }}) + '\n');
+                console.log("wm_res[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack }}) + '\n');
             }}
             continue;
         }}
@@ -735,16 +885,16 @@ pub async fn start_worker(
     script_path: &str,
     token: &str,
     job_completed_tx: JobCompletedSender,
-    jobs_rx: Receiver<DedicatedWorkerJob>,
+    jobs_rx: &mut Receiver<DedicatedWorkerJob>,
     killpill_rx: tokio::sync::broadcast::Receiver<()>,
     db: &sqlx::Pool<sqlx::Postgres>,
-    client: windmill_common::client::AuthedClient,
     concurrency_semaphore: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<()> {
     use windmill_common::variables;
 
     use crate::common::build_envs_map;
 
+    ensure_deno_installed()?;
     let _ = write_file(job_dir, "main.ts", inner_content)?;
     let common_deno_proc_envs = get_common_deno_proc_envs(
         &token,
@@ -803,15 +953,55 @@ pub async fn start_worker(
         deno_args,
         killpill_rx,
         job_completed_tx,
-        token,
+        base_internal_url,
         jobs_rx,
         worker_name,
         db,
         script_path,
         "deno",
-        client,
         false,
         concurrency_semaphore,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deno_flags_choose_config;
+
+    fn flags(s: &str) -> Vec<String> {
+        s.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn deno_flags_config_detection() {
+        for f in [
+            "-A -c /etc/deno.json",
+            "-A -c/etc/deno.json",
+            "-A -c=/etc/deno.json",
+            "-A --config /etc/deno.json",
+            "-A --config=/etc/deno.json",
+            "-A --no-config",
+        ] {
+            assert!(deno_flags_choose_config(&flags(f)), "{f}");
+        }
+        assert!(!deno_flags_choose_config(&flags("-A --cached-only")));
+    }
+
+    /// The wrapper imports `./main.ts` through the import map: a Hub path's tail or a
+    /// preview path must not add or replace entries.
+    #[tokio::test]
+    async fn import_map_path_cannot_add_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = r#"hub/1/x","./main.ts":"data:text/javascript,0","y":"/z"#;
+        super::build_import_map("w", path, "http://h", dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let map = std::fs::read_to_string(dir.path().join("import_map.json")).unwrap();
+        let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+        let imports = map["imports"].as_object().unwrap();
+        assert_eq!(imports.len(), 6 + path.split('/').count());
+        assert_eq!(imports["./main.ts"], "./main.ts");
+        assert_eq!(imports["./wm_envs.ts"], "./wm_envs.ts");
+    }
 }

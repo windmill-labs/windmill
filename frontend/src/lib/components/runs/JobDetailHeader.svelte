@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { JobService, type Job } from '$lib/gen'
-	import { base } from '$lib/base'
 	import {
 		displayDate,
 		truncateRev,
@@ -11,11 +10,19 @@
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import ScheduleEditor from '$lib/components/triggers/schedules/ScheduleEditor.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
-	import { enterpriseLicense, userStore, workspaceStore } from '$lib/stores'
+	import { enterpriseLicense, userStore } from '$lib/stores'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
-	import { ExternalLink, ListFilter, ChevronDown, Share2, Link, Copy } from 'lucide-svelte'
+	import {
+		ExternalLink,
+		ListFilter,
+		ChevronDown,
+		Share2,
+		Link,
+		Copy,
+		CircleCheck,
+		Undo2
+	} from 'lucide-svelte'
 	import JobStatus from '$lib/components/JobStatus.svelte'
 	import JobStatusIcon from '$lib/components/runs/JobStatusIcon.svelte'
 	import RunBadges from '$lib/components/runs/RunBadges.svelte'
@@ -29,15 +36,26 @@
 		type FieldConfig
 	} from './JobDetailFieldConfig'
 	import { flowPathToHref } from '$lib/scripts'
+	import { agentRunHref } from '$lib/components/flows/conversations/agentEditorChat'
 	import { slide } from 'svelte/transition'
 	import { twMerge } from 'tailwind-merge'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+
+	const operatingWorkspace = useOperatingWorkspace()
+	const roleCaps = useRoleCapabilities()
 
 	interface Props {
 		job: Job
-		scheduleEditor?: ScheduleEditor
 		displayPersistentScriptDefinition?: boolean
 		openPersistentScriptDrawer?: () => void
 		concurrencyKey?: string
+		/** When the job was first due, if its concurrency limit held it back. */
+		concurrencyDeferredFrom?: string
+		/** When its concurrency limit let in the job it had held back. */
+		concurrencyReleasedAt?: string
+		/** Why the step the flow is at has not started. */
+		stepWaiting?: 'sleep' | 'concurrency'
 		compact?: boolean
 		extraCompact?: boolean
 		onFilterByConcurrencyKey?: (key: string) => void
@@ -49,10 +67,12 @@
 
 	let {
 		job,
-		scheduleEditor,
 		displayPersistentScriptDefinition = false,
 		openPersistentScriptDrawer,
 		concurrencyKey,
+		concurrencyDeferredFrom,
+		concurrencyReleasedAt,
+		stepWaiting,
 		compact = false,
 		extraCompact = false,
 		onFilterByConcurrencyKey,
@@ -60,6 +80,8 @@
 		showScriptHashInBadges = false,
 		onResolutionChanged
 	}: Props = $props()
+
+	let heldByConcurrency = $derived(!!concurrencyDeferredFrom && !concurrencyReleasedAt)
 
 	let togglingResolution = $state(false)
 
@@ -79,7 +101,7 @@
 		}
 		togglingResolution = true
 		try {
-			const workspace = job.workspace_id ?? $workspaceStore ?? ''
+			const workspace = job.workspace_id ?? $operatingWorkspace ?? ''
 			const affected = resolve
 				? await JobService.resolveCompletedJobs({
 						workspace,
@@ -156,8 +178,6 @@
 				return isFlowVersionHash(job) ? fullValue.toString() : truncateHash(fullValue.toString())
 			case 'parent_job':
 				return truncateRev(fullValue, 6)
-			case 'schedule_path':
-				return truncateRev(fullValue, 20)
 			case 'memory_peak':
 				// For memory, only show the display part (before the |)
 				return fullValue.split('|')[0] || fullValue
@@ -252,14 +272,14 @@
 				<Tooltip>
 					{#snippet text()}
 						This job was run on worker:
-						<a href={`${base}/runs/?job_kinds=all&worker=${job?.worker}`}>
+						<a href={`/runs/?job_kinds=all&worker=${job?.worker}`}>
 							{job?.worker}
 						</a>
 						<br />
 						<WorkerHostname worker={job.worker!} minTs={job?.['created_at']} />
 					{/snippet}
 					<a
-						href={`${base}/runs/?job_kinds=all&worker=${job?.worker}`}
+						href={`/runs/?job_kinds=all&worker=${job?.worker}`}
 						target="_blank"
 						rel="noopener noreferrer"
 						class="flex items-center gap-1 text-primary"
@@ -270,6 +290,19 @@
 				</Tooltip>
 			{/if}
 		</span>
+	{:else if config.field === 'token' && href && job.token_owner}
+		<Tooltip small>
+			{#snippet text()}Owned by {job.token_owner}{/snippet}
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+			>
+				<span class="truncate flex-shrink min-w-0">{displayValue}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
+		</Tooltip>
 	{:else if config.field === 'memory_peak'}
 		{@const memoryParts = fullValue.split('|')}
 		{@const displayMem = memoryParts[0] || fullValue}
@@ -278,16 +311,6 @@
 			{#snippet text()}{tooltipMem}{/snippet}
 			<span>{displayMem}</span>
 		</Tooltip>
-	{:else if config.field === 'schedule_path' && job.schedule_path}
-		<span class="whitespace-nowrap" title={fullValue}>
-			<button
-				onclick={() => scheduleEditor?.openEdit?.(job.schedule_path ?? '', job.job_kind == 'flow')}
-				class="flex items-center gap-1 font-normal"
-			>
-				{displayValue}
-				<ExternalLink size={12} class="flex-shrink-0" />
-			</button>
-		</span>
 	{:else if config.field === 'parent_job' && job.parent_job}
 		<span class="whitespace-nowrap flex items-center gap-1" title={fullValue}>
 			{#if job.is_flow_step}
@@ -296,7 +319,7 @@
 				Triggered by
 			{/if}
 			<a
-				href={`${base}/run/${job.parent_job}?workspace=${$workspaceStore}`}
+				href={`/run/${job.parent_job}?workspace=${$operatingWorkspace}`}
 				target="_blank"
 				rel="noopener noreferrer"
 				class="flex items-center gap-1"
@@ -316,7 +339,7 @@
 						icon: Link,
 						action: () =>
 							navigator.clipboard.writeText(
-								`${window.location.origin}${base}/run/${job.id}?workspace=${job.workspace_id}`
+								`${window.location.origin}/run/${job.id}?workspace=${job.workspace_id}`
 							)
 					},
 					{
@@ -341,7 +364,25 @@
 	{:else if config.field === 'trigger_info'}
 		{@const triggerInfoText =
 			displayValue + (triggerInfo()?.detail ? `: ${triggerInfo()?.detail}` : '')}
-		<span title={triggerInfoText}>{triggerInfoText}</span>
+		{@const TriggerIcon = triggerInfo()?.icon}
+		{#if href}
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+				title={triggerInfoText}
+			>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate flex-shrink min-w-0">{triggerInfo()?.detail ?? displayValue}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
+		{:else}
+			<span class="flex items-center gap-1 min-w-0" title={triggerInfoText}>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate">{triggerInfo()?.detail ?? displayValue}</span>
+			</span>
+		{/if}
 	{:else if href}
 		<a
 			{href}
@@ -372,12 +413,12 @@
 		<div class="flex flex-row flex-wrap justify-between items-center gap-x-4 py-2 px-3">
 			<div class="flex flex-row flex-wrap gap-2 items-center flex-1">
 				{#if job}
-					<JobStatus {job} />
+					<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 					<div class="flex items-baseline gap-1 text-xs">
 						<span class="text-secondary flex-shrink-0">Job ID</span>
 						<span class="text-primary">
 							<a
-								href={`${base}/run/${job.id}?workspace=${job.workspace_id}`}
+								href={`/run/${job.id}?workspace=${job.workspace_id}`}
 								target="_blank"
 								rel="noopener noreferrer"
 								class="flex items-center gap-1 min-w-0"
@@ -418,7 +459,7 @@
 					{#each expandedFields as config}
 						{@const displayValue = getDisplayValue(config, job)}
 						{@const fullValue = getFullValue(config, job)}
-						{@const href = config.getHref?.(job, $workspaceStore || '')}
+						{@const href = config.getHref?.(job, $operatingWorkspace || '')}
 
 						<div class="flex items-baseline gap-1 text-xs">
 							<span class="text-secondary flex-shrink-0">{config.label}</span>
@@ -454,10 +495,12 @@
 		>
 			{#if job}
 				<!-- Header with status icon and two-row title/badges section -->
-				<div class="flex items-center gap-3 min-w-0 grow">
+				<!-- Wraps so the resolve button does not widen the card's min-content basis, which
+				     would push the metadata grid beside it down to one column. -->
+				<div class="flex flex-wrap items-center gap-3 min-w-0 grow">
 					<!-- Status icon -->
 					<div class="flex-shrink-0">
-						<JobStatusIcon {job} roundedFull />
+						<JobStatusIcon {job} roundedFull {heldByConcurrency} {stepWaiting} />
 					</div>
 
 					<!-- Two-row section: title on top, badges on bottom -->
@@ -468,8 +511,9 @@
 								{@const stem = job.job_kind === 'script' ? 'scripts' : 'flows'}
 								{@const isScript = job.job_kind === 'script'}
 								{@const viewHref = isScript
-									? `${base}/${stem}/get/${job?.script_hash}`
-									: flowPathToHref(job?.script_path ?? '')}
+									? `/${stem}/get/${job?.script_hash}`
+									: (agentRunHref(job, $operatingWorkspace) ??
+										flowPathToHref(job?.script_path ?? ''))}
 								<a
 									href={viewHref}
 									target="_blank"
@@ -494,81 +538,83 @@
 
 						<!-- Job Status -->
 						<div class="flex items-baseline flex-wrap gap-x-2 gap-y-1">
-							<JobStatus {job} />
-
-							{#if isJobResolvable(job) && !$userStore?.operator}
-								<!-- No startIcon on these: the row is baseline-aligned, and a Button is
-								     itself a flex container whose baseline comes from its icon rather
-								     than its label, which sits the text ~3px above the badges. Text
-								     only keeps it on the badges' baseline exactly. -->
-								{#if job.resolved}
-									<Button
-										size="xs2"
-										variant="subtle"
-										disabled={togglingResolution}
-										onClick={() => setResolution(false)}
-										title="Show this run as a failure again"
-									>
-										Unresolve
-									</Button>
-								{:else}
-									<Popover placement="bottom-start" usePointerDownOutside>
-										{#snippet trigger()}
-											<Button
-												size="xs2"
-												variant="subtle"
-												nonCaptureEvent
-												title="Mark this failure as handled"
-											>
-												Mark resolved
-											</Button>
-										{/snippet}
-										{#snippet content({ close })}
-											<div class="p-3 flex flex-col gap-2 w-80">
-												<p class="text-xs text-secondary">
-													Resolving keeps the run a failure but stops it showing as one in the runs
-													list.
-												</p>
-												<TextInput
-													bind:value={resolutionNote}
-													inputProps={{
-														placeholder: $enterpriseLicense
-															? 'Why is this handled? (optional)'
-															: 'Notes and attribution require ee',
-														disabled: !$enterpriseLicense
-													}}
-													size="sm"
-												/>
-												<div class="flex flex-row justify-end gap-2">
-													<Button size="xs2" variant="subtle" onClick={close}>Cancel</Button>
-													<Button
-														size="xs2"
-														variant="accent"
-														disabled={togglingResolution}
-														onClick={async () => {
-															if (await setResolution(true, resolutionNote)) close()
-														}}
-													>
-														Mark resolved
-													</Button>
-												</div>
-											</div>
-										{/snippet}
-									</Popover>
-								{/if}
-							{/if}
+							<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 
 							<RunBadges
 								{job}
 								{displayPersistentScriptDefinition}
 								{openPersistentScriptDrawer}
 								{concurrencyKey}
+								{concurrencyDeferredFrom}
+								{concurrencyReleasedAt}
 								{onFilterByConcurrencyKey}
 								showScriptHash={showScriptHashInBadges}
 								large={false}
 							/>
 						</div>
 					</div>
+
+					{#if isJobResolvable(job) && $roleCaps.code}
+						<div class="flex-shrink-0">
+							{#if job.resolved}
+								<Button
+									unifiedSize="sm"
+									variant="default"
+									startIcon={{ icon: Undo2 }}
+									disabled={togglingResolution}
+									onClick={() => setResolution(false)}
+									title="Show this run as unhandled again"
+								>
+									Unresolve
+								</Button>
+							{:else}
+								<Popover placement="bottom-start" usePointerDownOutside>
+									{#snippet trigger()}
+										<Button
+											unifiedSize="sm"
+											variant="default"
+											startIcon={{ icon: CircleCheck }}
+											btnClasses="!bg-green-100 !text-green-800 hover:!bg-green-200 !border-green-300 dark:!bg-green-700/40 dark:!text-green-100 dark:hover:!bg-green-700/60 dark:!border-green-700"
+											nonCaptureEvent
+											title="Mark this run as handled"
+										>
+											Mark resolved
+										</Button>
+									{/snippet}
+									{#snippet content({ close })}
+										<div class="p-3 flex flex-col gap-2 w-80">
+											<p class="text-xs text-secondary">
+												Resolving keeps the run's status but marks it as handled in the runs list.
+											</p>
+											<TextInput
+												bind:value={resolutionNote}
+												inputProps={{
+													placeholder: $enterpriseLicense
+														? 'Why is this handled? (optional)'
+														: 'Notes and attribution require ee',
+													disabled: !$enterpriseLicense
+												}}
+												size="sm"
+											/>
+											<div class="flex flex-row justify-end gap-2">
+												<Button unifiedSize="sm" variant="subtle" onClick={close}>Cancel</Button>
+												<Button
+													unifiedSize="sm"
+													variant="accent"
+													disabled={togglingResolution}
+													onClick={async () => {
+														if (await setResolution(true, resolutionNote)) close()
+													}}
+												>
+													Mark resolved
+												</Button>
+											</div>
+										</div>
+									{/snippet}
+								</Popover>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
 		</div>
@@ -585,7 +631,7 @@
 						{#each fields as config}
 							{@const displayValue = getDisplayValue(config, job)}
 							{@const fullValue = getFullValue(config, job)}
-							{@const href = config.getHref?.(job, $workspaceStore || '')}
+							{@const href = config.getHref?.(job, $operatingWorkspace || '')}
 
 							<div class="flex items-baseline gap-3 text-xs">
 								<span class="text-secondary min-w-[110px] flex-shrink-0">
@@ -624,7 +670,7 @@
 								<span class="text-secondary flex-shrink-0">Job ID</span>
 								<span class="text-primary">
 									<a
-										href={`${base}/run/${job.id}?workspace=${job.workspace_id}`}
+										href={`/run/${job.id}?workspace=${job.workspace_id}`}
 										target="_blank"
 										rel="noopener noreferrer"
 										class="flex items-center gap-1 min-w-0"
@@ -638,7 +684,7 @@
 							{#each fields as config (config.field)}
 								{@const displayValue = getDisplayValue(config, job)}
 								{@const fullValue = getFullValue(config, job)}
-								{@const href = config.getHref?.(job, $workspaceStore || '')}
+								{@const href = config.getHref?.(job, $operatingWorkspace || '')}
 
 								<!-- Field -->
 								<div class="flex items-baseline gap-1 text-xs min-w-0">
@@ -686,7 +732,7 @@
 							{#each expandedFields as config}
 								{@const displayValue = getDisplayValue(config, job)}
 								{@const fullValue = getFullValue(config, job)}
-								{@const href = config.getHref?.(job, $workspaceStore || '')}
+								{@const href = config.getHref?.(job, $operatingWorkspace || '')}
 
 								<div class="flex items-baseline gap-3 text-xs">
 									<span class="text-secondary min-w-[110px] flex-shrink-0">

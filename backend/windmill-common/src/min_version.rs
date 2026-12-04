@@ -19,6 +19,49 @@ pub const MIN_VERSION_SUPPORTS_BINARY_PREBUILD: VC = vc(1, 789, 0, "Auto-build b
 // dependency job asks bun for a v1 lockfile, and refuses to store one bun raised anyway.
 // Must name the release this ships in.
 pub const MIN_VERSION_SUPPORTS_BUN_LOCKFILE_V2: VC = vc(1, 794, 0, "Bun v2 lockfiles");
+// A worker that predates `job_token_scopes` mints the token of every job it pulls without
+// them, so a restriction set while one is live is silently ignored on the jobs it runs. Must
+// name the release this ships in.
+pub const MIN_VERSION_SUPPORTS_JOB_TOKEN_SCOPES: VC = vc(1, 822, 0, "Restricted job tokens");
+// Gates writing AES-256-GCM workspace ciphertext and the background pass that rewrites the
+// stored secret variables. Reading it ships one release earlier (1.831), so a rollback to
+// that release still reads every secret; below it, secrets written after the switch stay
+// unreadable until rolled forward. Only worker versions are seen here, not servers.
+pub const MIN_VERSION_SUPPORTS_AEAD_SECRETS: VC = vc(1, 832, 0, "AES-GCM secret encryption");
+// Gates widening `variable.value`. Every query returning that column casts it to text from
+// this release, so the widening changes no result type: before it, each statement prepared on
+// the column fails once per connection, and behind PgBouncer until its server connection
+// closes. Must name the release this ships in.
+pub const MIN_VERSION_SUPPORTS_VARIABLE_VALUE_WIDENING: VC =
+    vc(1, 848, 0, "variable.value widening");
+// A renewed license key replaces the one every process reads, and a worker that predates
+// Ed25519 support rejects an Ed25519-signed key and stops pulling jobs, so renewal only offers
+// to accept one once this is met. Only worker versions are seen here, not servers. Must name
+// the release this ships in.
+pub const MIN_VERSION_SUPPORTS_ED25519_LICENSE: VC = vc(1, 838, 0, "Ed25519 license keys");
+// `volume:ro` mounts pull without the volume's lease and rely on every writer marking its
+// write in `volume.generation`. A worker that predates it writes without that mark, so a
+// lease-free pull overlapping its write would keep a mix of old and new files; until the
+// whole fleet has it, read-only mounts take the lease. Must name the release this ships in.
+pub const MIN_VERSION_SUPPORTS_LEASE_FREE_VOLUMES: VC = vc(1, 872, 0, "Lease-free volume reads");
+// A failed-only restart queues its parallel step as `InProgress` with nil slots to rerun. A
+// worker that predates it rejects that status and fails the restart. Must name the release
+// this ships in.
+pub const MIN_VERSION_SUPPORTS_FAILED_ONLY_RESTART: VC =
+    vc(1, 884, 0, "Rerun only failed iterations");
+// A worker that predates `FlowStatus::test_subflows` ignores it and runs the deployed subflow,
+// so a step the test mocks would run for real. Must name the release this ships in.
+pub const MIN_VERSION_SUPPORTS_FLOW_TEST_SUBFLOWS: VC =
+    vc(1, 879, 0, "Overriding steps inside subflows in flow tests");
+// A dedicated worker that predates per-job tokens uses one `token` row for as long as it runs,
+// so the rows left behind are only deleted once no such worker is live. Must name the release
+// this ships in or a later one. When the keep-alive minimum passes it, the deletion can become
+// a migration.
+pub const MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS: VC =
+    vc(1, 897, 0, "Per-job tokens on dedicated workers");
+// A worker before this release decodes `trigger_kind` strictly and cannot read `ui`, so a job
+// stamped with it would fail on every pull of that worker.
+pub const MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND: VC = vc(1, 776, 0, "ui trigger kind");
 pub const MIN_VERSION_SUPPORTS_NODE_DEBOUNCING: VC = vc(1, 658, 0, "Flow node debouncing");
 pub const MIN_VERSION_SUPPORTS_TOKEN_HASH: VC = vc(1, 659, 0, "Token hash storage");
 pub const MIN_VERSION_SUPPORTS_SYNC_JOBS_DEBOUNCING: VC = vc(1, 602, 0, "Sync jobs debouncing");

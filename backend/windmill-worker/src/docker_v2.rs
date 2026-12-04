@@ -15,6 +15,7 @@
 //! `# docker` keeps the v1 daemon path). The script body runs inside the image via
 //! `/bin/sh`; an empty body runs the image's ENTRYPOINT/CMD.
 
+use std::collections::HashMap;
 use std::process::Stdio;
 
 use serde::Deserialize;
@@ -32,13 +33,13 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
     common::{
-        build_args_map, get_reserved_variables, raw_to_string, read_and_check_file,
-        resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, start_child_process,
-        OccupancyMetrics, DEV_CONF_NSJAIL,
+        build_args_map, get_reserved_variables, proto_str, raw_to_string, read_and_check_file,
+        render_envars, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars,
+        start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
-    get_proxy_envs_for_lang,
+    get_run_proxy_envs,
     handle_child::handle_child,
-    DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, SANDBOX_IMAGE_CACHE_MAX_MB,
+    nsjail_clone_newnet, DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, SANDBOX_IMAGE_CACHE_MAX_MB,
     SANDBOX_IMAGE_DEFAULT_REGISTRY, SANDBOX_IMAGE_MAX_SIZE_MB, SANDBOX_IMAGE_PULL_POLICY,
     SANDBOX_REGISTRY_AUTH,
 };
@@ -163,36 +164,6 @@ struct OciConfig {
     working_dir: Option<String>,
 }
 
-/// Quote a string as a protobuf-text-format string literal for safe inclusion in
-/// the nsjail config. Image-controlled values (mount srcs/dsts, symlink targets,
-/// WorkingDir) flow into the config, so they MUST be escaped — an unescaped `"` or
-/// newline would otherwise let a hostile image config inject arbitrary nsjail
-/// directives and break out of the sandbox. Every byte is emitted as a printable
-/// ASCII char or a valid protobuf escape (`\"`, `\\`, `\n`/`\r`/`\t`, or 3-digit
-/// octal `\NNN` for control/non-ASCII bytes), so the result always parses.
-///
-/// `{` and `}` are escaped too: the profile is rendered by substituting `{PLACEHOLDER}`
-/// tokens one after another, so a value that still contained braces could smuggle in a
-/// later placeholder's expansion — and `{ENVARS}` expands to unquoted directives.
-fn proto_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for &b in s.as_bytes() {
-        match b {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            b'{' | b'}' => out.push_str(&format!("\\{b:03o}")),
-            0x20..=0x7e => out.push(b as char),
-            _ => out.push_str(&format!("\\{b:03o}")),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Why `./result.json` can't be collected, phrased for the job log.
 const UNVERIFIABLE_DST: &str =
     "it cannot be proven to resolve inside the container root (a `..` component, or a \
@@ -268,16 +239,6 @@ fn render_result_mount(job_dir: &str, dst: &str) -> String {
         proto_str(&format!("{job_dir}/result.json")),
         proto_str(dst),
     )
-}
-
-/// Render container env vars as nsjail `envar:` directives (one per line). Each
-/// `KEY=VALUE` is proto-escaped, so image-controlled keys/values can neither break
-/// the config nor reach nsjail's own process environment.
-fn render_envars(env: &[(String, String)]) -> String {
-    env.iter()
-        .map(|(k, v)| format!("envar: {}", proto_str(&format!("{k}={v}"))))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Run `crane` with the optional per-job `DOCKER_CONFIG` auth dir.
@@ -682,6 +643,7 @@ async fn generate_rootfs_mounts(rootfs: &str) -> Result<String, Error> {
 #[tracing::instrument(level = "trace", skip_all)]
 pub async fn handle_docker_v2_job(
     image: &str,
+    no_network: bool,
     mem_peak: &mut i32,
     canceled_by: &mut Option<CanceledBy>,
     job: &MiniPulledJob,
@@ -693,6 +655,7 @@ pub async fn handle_docker_v2_job(
     shared_mount: &str,
     base_internal_url: &str,
     worker_name: &str,
+    envs: &HashMap<String, String>,
     occupancy_metrics: &mut OccupancyMetrics,
 ) -> Result<Box<RawValue>, Error> {
     // The sandboxed container runtime *is* nsjail, so it requires nsjail. (`# docker`
@@ -711,7 +674,10 @@ pub async fn handle_docker_v2_job(
     append_logs(
         &job.id,
         &job.workspace_id,
-        format!("\n\n--- SANDBOXED CONTAINER (nsjail) ---\nextracting image {image}...\n"),
+        format!(
+            "\n\n--- SANDBOXED CONTAINER (nsjail) ---\n{}extracting image {image}...\n",
+            if no_network { "no network\n" } else { "" }
+        ),
         conn,
     )
     .await;
@@ -795,7 +761,7 @@ pub async fn handle_docker_v2_job(
     if !container_env.iter().any(|(k, _)| k == "HOME") {
         container_env.push(("HOME".to_string(), "/root".to_string()));
     }
-    let envars = render_envars(&container_env);
+    let envars = render_envars(container_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
     // Render the nsjail profile: dynamic per-entry rootfs binds + image WorkingDir.
     let nsjail_timeout = resolve_nsjail_timeout(conn, &job.workspace_id, job.id, job.timeout).await;
@@ -815,35 +781,6 @@ pub async fn handle_docker_v2_job(
         )
         .await;
     }
-    write_file(
-        job_dir,
-        "run.docker.config.proto",
-        &NSJAIL_CONFIG_RUN_DOCKER_CONTENT
-            .replace("{TIMEOUT}", &nsjail_timeout)
-            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
-            // proto_str-quoted: WorkingDir is image-controlled, must not break out
-            // of the `cwd:` string and inject nsjail directives.
-            .replace("{WORKDIR}", &proto_str(working_dir))
-            .replace("{ROOTFS_MOUNTS}", &rootfs_mounts)
-            .replace(
-                "{TMP_MOUNT_BLOCK}",
-                &resolve_nsjail_tmp_mount_block(job_dir).await,
-            )
-            // `# volume` mounts + same-worker shared folder (empty if none).
-            .replace("{SHARED_MOUNT}", shared_mount)
-            .replace(
-                "{RESULT_MOUNT}",
-                &result_dst
-                    .as_deref()
-                    .map(|dst| render_result_mount(job_dir, dst))
-                    .unwrap_or_default(),
-            )
-            // Image env as `envar:` directives (child-only), so it never touches
-            // nsjail's process env.
-            .replace("{ENVARS}", &envars)
-            .replace("#{DEV}", DEV_CONF_NSJAIL),
-    )?;
-
     // nsjail's OWN process env: only windmill-trusted keys (reserved vars so
     // `wmill`/API calls work, + proxy). `keep_env: true` forwards these to the
     // child. The image env is NOT here — see container_env above.
@@ -854,13 +791,15 @@ pub async fn handle_docker_v2_job(
         "BASE_INTERNAL_URL".to_string(),
         base_internal_url.to_string(),
     );
+    crate::strip_no_network_token(&mut reserved_variables, no_network);
 
-    let proxy_envs = get_proxy_envs_for_lang(
+    let proxy_envs = get_run_proxy_envs(
         &ScriptLang::Bash,
         job.kind,
         &job.id,
         &job.workspace_id,
         conn,
+        no_network,
     )
     .await?;
 
@@ -877,6 +816,50 @@ pub async fn handle_docker_v2_job(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    write_file(
+        job_dir,
+        "run.docker.config.proto",
+        &NSJAIL_CONFIG_RUN_DOCKER_CONTENT
+            .replace("{TIMEOUT}", &nsjail_timeout)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{CLONE_NEWNET}", nsjail_clone_newnet(no_network))
+            // proto_str-quoted: WorkingDir comes from the image and must stay inside
+            // the `cwd:` string.
+            .replace("{WORKDIR}", &proto_str(working_dir))
+            .replace("{ROOTFS_MOUNTS}", &rootfs_mounts)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(job_dir).await,
+            )
+            // `# volume` mounts + same-worker shared folder (empty if none).
+            .replace("{SHARED_MOUNT}", shared_mount)
+            .replace(
+                "{RESULT_MOUNT}",
+                &result_dst
+                    .as_deref()
+                    .map(|dst| render_result_mount(job_dir, dst))
+                    .unwrap_or_default(),
+            )
+            // Script env, less the keys the image sets, then the image env, as `envar:`
+            // directives (child-only), so neither touches nsjail's process env.
+            .replace(
+                "{ENVARS}",
+                &[
+                    script_envars(
+                        &envs
+                            .iter()
+                            .filter(|(k, _)| !container_env.iter().any(|(ck, _)| ck == *k))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                        &nsjail_cmd,
+                        &[],
+                    ),
+                    envars,
+                ]
+                .join("\n"),
+            )
+            .replace("#{DEV}", DEV_CONF_NSJAIL),
+    )?;
     let child = start_child_process(nsjail_cmd, NSJAIL_PATH.as_str(), false).await?;
 
     let child_result = handle_child(
@@ -926,9 +909,10 @@ pub async fn handle_docker_v2_job(
 #[cfg(test)]
 mod tests {
     use super::{
-        digest_key, proto_str, ref_key, registry_qualified, render_envars, render_result_mount,
-        result_mount_dst, SHADOWED_DST, UNVERIFIABLE_DST,
+        digest_key, ref_key, registry_qualified, render_result_mount, result_mount_dst,
+        SHADOWED_DST, UNVERIFIABLE_DST,
     };
+    use crate::common::{proto_str, render_envars};
 
     #[tokio::test]
     async fn result_mount_dst_targets_working_dir() {
@@ -1046,14 +1030,14 @@ mod tests {
             ("PATH".to_string(), "/usr/bin".to_string()),
             ("LD_PRELOAD".to_string(), "rootfs/evil.so".to_string()),
         ];
-        let out = render_envars(&env);
+        let out = render_envars(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         assert_eq!(
             out,
             "envar: \"PATH=/usr/bin\"\nenvar: \"LD_PRELOAD=rootfs/evil.so\""
         );
         // A value trying to inject extra directives is escaped, not interpreted.
         let evil = vec![("X".to_string(), "v\"\nclone_newuser: false".to_string())];
-        let line = render_envars(&evil);
+        let line = render_envars(evil.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         assert!(line.starts_with("envar: \""));
         assert!(!line.contains("\nclone_newuser"));
         assert!(line.contains("\\n"));

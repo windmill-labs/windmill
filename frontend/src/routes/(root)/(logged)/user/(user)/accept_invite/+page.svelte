@@ -1,8 +1,7 @@
 <script lang="ts">
-	import { run } from 'svelte/legacy';
+	import { run } from 'svelte/legacy'
 
 	import { goto } from '$lib/navigation'
-	import { base } from '$lib/base'
 
 	import { SettingService, UserService, WorkspaceService } from '$lib/gen'
 	import { validateUsername } from '$lib/utils'
@@ -10,12 +9,12 @@
 	import { usersWorkspaceStore, workspaceStore } from '$lib/stores'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
 	import { Button } from '$lib/components/common'
+	import { toSameOriginRelativePath } from '$lib/logoutRedirect'
 
 	let workspace_id = $page.url.searchParams.get('workspace') ?? ''
 	let username = $state('')
 	let errorUsername = $state('')
 	let checking = $state(false)
-
 
 	async function acceptInvite(): Promise<void> {
 		await UserService.acceptInvite({
@@ -26,7 +25,7 @@
 		})
 		usersWorkspaceStore.set(await WorkspaceService.listUserWorkspaces())
 		workspaceStore.set(workspace_id)
-		goto($page.url.searchParams.get('rd') ?? '/')
+		goto(toSameOriginRelativePath($page.url.searchParams.get('rd')) ?? '/')
 	}
 
 	async function validateName(username: string): Promise<void> {
@@ -68,7 +67,7 @@
 	getAutomateUsernameCreationSetting()
 	run(() => {
 		validateName(username)
-	});
+	})
 </script>
 
 <!-- Enable submit form on enter -->
@@ -84,7 +83,7 @@
 		</label>
 	{/if}
 	<div class="flex flex-row justify-between pt-4 gap-x-1">
-		<Button variant="default" unifiedSize="md" href="{base}/user/workspaces"
+		<Button variant="default" unifiedSize="md" href="/user/workspaces"
 			>&leftarrow; Back to workspaces</Button
 		>
 		<Button

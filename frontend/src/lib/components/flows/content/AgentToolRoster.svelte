@@ -1,7 +1,13 @@
 <script lang="ts">
 	import { ChevronRight, Plus, Wrench, X } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { getToolNameError, toolDisplayName } from '../agentToolUtils'
+	import {
+		BUILTIN_TOOLS,
+		builtinToolType,
+		getToolNameError,
+		isNamedTool,
+		toolDisplayName
+	} from '../agentToolUtils'
 	import type { AgentTool } from '../agentToolUtils'
 	import { Button } from '$lib/components/common'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
@@ -20,6 +26,8 @@
 		emptyMessage?: string
 		/** Where the picker's popover belongs, when the roster is not inside the flow editor. */
 		pickerPortal?: string
+		/** The roster of an agent used as a tool, which cannot run agent or decision tools. */
+		nestedAgent?: boolean
 	}
 
 	let {
@@ -28,7 +36,8 @@
 		onAddTool = undefined,
 		onDeleteTool = undefined,
 		emptyMessage = 'No tools yet. Add one from the agent on the flow graph.',
-		pickerPortal = '#flow-editor'
+		pickerPortal = '#flow-editor',
+		nestedAgent = false
 	}: Props = $props()
 
 	let funcDesc = $state('')
@@ -37,16 +46,16 @@
 	function toolKind(tool: AgentTool): string | undefined {
 		const value = tool?.value as Record<string, any>
 		if (value?.type === 'aiagent') return 'agent'
+		if (value?.type === 'aidecision') return 'decision'
 		if (value?.tool_type === 'mcp') return 'MCP'
-		if (value?.tool_type === 'websearch') return 'web search'
+		const builtin = builtinToolType(tool)
+		if (builtin) return BUILTIN_TOOLS[builtin].label.toLowerCase()
 		return undefined
 	}
 
-	/** Only a flow module tool's summary is the name the model is given; an mcp or websearch
+	/** Only a flow module tool's summary is the name the model is given; an mcp or built-in tool's
 	 *  summary is never sent, so a blank one there is not an error. Same rule as `agentToolTree`. */
-	function isNamed(tool: AgentTool): boolean {
-		return tool?.value?.tool_type !== 'mcp' && tool?.value?.tool_type !== 'websearch'
-	}
+	const isNamed = isNamedTool
 
 	let siblingNames = $derived(tools.filter(isNamed).map((tool) => tool?.summary ?? ''))
 
@@ -81,6 +90,7 @@
 			<InsertModuleInner
 				bind:funcDesc
 				toolMode
+				{nestedAgent}
 				on:close={close}
 				on:new={(e) => (onAddTool?.(e.detail), close())}
 				on:insert={(e) => (onAddTool?.(e.detail), close())}
@@ -98,7 +108,9 @@
 				)}
 				on:pickMcpTool={() => (onAddTool?.({ kind: 'mcpTool' }), close())}
 				on:pickWebsearchTool={() => (onAddTool?.({ kind: 'websearchTool' }), close())}
+				on:pickQuestionTool={() => (onAddTool?.({ kind: 'questionTool' }), close())}
 				on:pickAiAgentTool={() => (onAddTool?.({ kind: 'aiAgentTool' }), close())}
+				on:pickAiDecisionTool={() => (onAddTool?.({ kind: 'aiDecisionTool' }), close())}
 			/>
 		{/snippet}
 	</Popover>

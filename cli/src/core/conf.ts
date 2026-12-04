@@ -5,6 +5,7 @@ import { stringify as yamlStringify } from "yaml";
 import {
   getCurrentGitBranch,
   getOriginalBranchForWorkspaceForks,
+  getWorkspaceIdForWorkspaceForkFromBranchName,
   isGitRepository,
 } from "../utils/git.ts";
 import { join, dirname, resolve, relative } from "node:path";
@@ -88,6 +89,9 @@ export interface SyncOptions {
   includeUsers?: boolean;
   includeGroups?: boolean;
   includeSettings?: boolean;
+  /** With includeSettings: settings.yaml also states who may connect to each data table as which
+   * role. Off by default, since tenants and roles are specific to a workspace and an instance. */
+  includeDatatablePermissions?: boolean;
   includeKey?: boolean;
   skipReencryptOnKeyChange?: boolean;
   skipBranchValidation?: boolean;
@@ -115,6 +119,8 @@ export interface SyncOptions {
 
 export interface Codebase {
   relative_path: string;
+  extra_digest_paths?: string[];
+  per_script_digest?: boolean;
   includes?: string[];
   excludes?: string[];
   assets?: {
@@ -219,6 +225,12 @@ export async function peekWorkspaceEntry(
   if (RESERVED_WORKSPACE_KEYS.has(workspaceName)) {
     return undefined;
   }
+  const entry = (await peekWorkspaces())?.[workspaceName];
+  return typeof entry === "object" && entry !== null ? entry : undefined;
+}
+
+/** The whole `workspaces` block, under the same diagnostics-only contract. */
+export async function peekWorkspaces(): Promise<WorkspacesConfig | undefined> {
   const wmillYamlPath = locateWmillYaml();
   if (!wmillYamlPath) {
     return undefined;
@@ -230,8 +242,16 @@ export async function peekWorkspaceEntry(
       conf?.gitBranches ??
       conf?.environments ??
       conf?.git_branches;
-    const entry = (workspaces as any)?.[workspaceName];
-    return typeof entry === "object" && entry !== null ? entry : undefined;
+    if (typeof workspaces !== "object" || workspaces === null) {
+      return undefined;
+    }
+    // A bare `main:` key parses as null; readConfigFile reads it as {}.
+    return Object.fromEntries(
+      Object.entries(workspaces).map(([k, v]) => [
+        k,
+        typeof v === "object" && v !== null ? v : {},
+      ])
+    ) as WorkspacesConfig;
   } catch (e) {
     log.debug(`Failed to parse ${wmillYamlPath} for workspace lookup: ${e}`);
     return undefined;
@@ -318,12 +338,6 @@ export async function readConfigFile(opts?: { warnIfMissing?: boolean }): Promis
     delete (conf as any)?.environments;
     delete conf?.git_branches;
 
-    if (conf?.defaultTs == undefined) {
-      log.warn(
-        "No defaultTs defined in your wmill.yaml. Using 'bun' as default."
-      );
-    }
-
     // Initialize global nonDottedPaths setting from config
     setNonDottedPaths(conf?.nonDottedPaths ?? false);
 
@@ -374,7 +388,6 @@ export const DEFAULT_SYNC_OPTIONS: Readonly<
   Required<
     Pick<
       SyncOptions,
-      | "defaultTs"
       | "includes"
       | "excludes"
       | "codebases"
@@ -393,13 +406,13 @@ export const DEFAULT_SYNC_OPTIONS: Readonly<
       | "includeUsers"
       | "includeGroups"
       | "includeSettings"
+      | "includeDatatablePermissions"
       | "includeKey"
       | "nonDottedPaths"
       | "syncBehavior"
     >
   >
 > = {
-  defaultTs: "bun",
   includes: ["f/**"],
   excludes: [],
   codebases: [],
@@ -416,6 +429,7 @@ export const DEFAULT_SYNC_OPTIONS: Readonly<
   includeUsers: false,
   includeGroups: false,
   includeSettings: false,
+  includeDatatablePermissions: false,
   includeKey: false,
   skipWorkspaceDependencies: false,
   skipDatatableMigrations: false,
@@ -722,6 +736,30 @@ export function inferWsNameFromProfile(
     }
   }
   return undefined;
+}
+
+/**
+ * The workspace config entry a fork inherits from its parent: the one bound to
+ * the base branch of the checked-out `wm-fork/<base>/<id>` branch, when
+ * `workspaceId` is the fork that branch names. A fork id never has an entry of
+ * its own, so without this its specific items and file suffix fall back to
+ * the common/base files and clobber what the fork cloned from its parent.
+ */
+export function inferWsNameFromForkBranch(
+  opts: SyncOptions,
+  workspaceId: string
+): string | undefined {
+  if (!opts.workspaces || !isGitRepository()) return undefined;
+  const branch = getCurrentGitBranch();
+  const baseBranch = getOriginalBranchForWorkspaceForks(branch);
+  if (
+    !branch ||
+    !baseBranch ||
+    getWorkspaceIdForWorkspaceForkFromBranchName(branch) !== workspaceId
+  ) {
+    return undefined;
+  }
+  return findWorkspaceByGitBranch(opts.workspaces, baseBranch)?.[0];
 }
 
 /**

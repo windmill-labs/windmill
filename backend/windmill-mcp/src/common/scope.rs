@@ -20,9 +20,93 @@ pub struct McpScopeConfig {
     pub granular: bool,
     /// Hub app filter (if any)
     pub hub_apps: Option<String>,
+    /// The workspaces a token without a bound workspace may act in
+    /// (`mcp:workspaces:a,b`); `None` is every workspace its owner belongs to.
+    pub workspaces: Option<Vec<String>>,
+    /// `mcp:read_run`: reads, plus running deployed scripts, flows and agents, and nothing else.
+    pub read_run: bool,
+    /// `mcp:read_only`: reads alone, as the token's read-only flag does. An OAuth grant
+    /// carries scopes and no flag, so this is how a sign-in asks for read-only access.
+    pub read_only: bool,
+    /// No endpoint tools on any URL: set by `mcp:read_only`, `mcp:read_run` and
+    /// `mcp:runnables_as_tools`, and by the server on `/api/mcp` for a selection.
+    pub no_endpoints: bool,
+}
+
+/// The most a member's workspace role lets an MCP connection do, whatever its token grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpLimit {
+    ReadAndRun,
+    ReadOnly,
+    /// These scripts and flows, one tool each, and nothing else.
+    Runnables {
+        scripts: Vec<String>,
+        flows: Vec<String>,
+        /// The role's instructions to the AI client, sent with the tools server's own.
+        instructions: Option<String>,
+    },
+    Off,
 }
 
 impl McpScopeConfig {
+    /// How the token came to have endpoint tools, as a closed set of telemetry keys.
+    pub fn endpoint_shape(&self) -> &'static str {
+        if self.all {
+            "all"
+        } else if self.favorites {
+            "favorites"
+        } else if self.endpoints.is_empty() {
+            "runnables_only"
+        } else if self.endpoints.iter().any(|e| e == "*") {
+            "selection_all_endpoints"
+        } else {
+            "selection_picked_endpoints"
+        }
+    }
+
+    /// This token's grant held to a role's limit. A limited role gets no endpoint tools; a
+    /// selection intersects with the token's own, so each runnable left is one both allow.
+    pub fn limited_by(mut self, limit: &McpLimit) -> Self {
+        self.no_endpoints = true;
+        self.endpoints.clear();
+        // Every limit leaves at most deployed runnables to run, which a Hub script is not.
+        self.hub_apps = None;
+        match limit {
+            McpLimit::ReadAndRun => {
+                // `all` reaches any Hub script by name; its `*` selection stays.
+                if self.all {
+                    self.all = false;
+                    self.granular = true;
+                }
+            }
+            McpLimit::ReadOnly | McpLimit::Off => self.read_only = true,
+            McpLimit::Runnables { scripts, flows, .. } => {
+                // Favorites name no path: the listing's favorites join keeps narrowing them.
+                if self.favorites && !self.all {
+                    self.scripts = scripts.clone();
+                    self.flows = flows.clone();
+                } else {
+                    self.scripts = intersect_patterns(&self.scripts, scripts);
+                    self.flows = intersect_patterns(&self.flows, flows);
+                }
+                // `mcp:all mcp:read_run` runs any deployed runnable, so these too; the tools
+                // server otherwise reads `read_run` as read only.
+                if self.all {
+                    self.read_run = false;
+                }
+                self.all = false;
+                self.granular = true;
+            }
+        }
+        self
+    }
+
+    pub fn allows_workspace(&self, workspace_id: &str) -> bool {
+        self.workspaces
+            .as_ref()
+            .is_none_or(|ws| ws.iter().any(|w| w == workspace_id))
+    }
+
     /// Whether the token grants access to *any* concrete resource of this type by
     /// path. Used to decide whether to advertise the run-by-path tools in
     /// multi-workspace mode (a `mcp:scripts:*`-only token should see
@@ -68,6 +152,21 @@ impl McpScopeConfig {
     /// semantics), this requires every requested pattern to be covered by some
     /// caller pattern — so `mcp:scripts:f/x` cannot widen into `mcp:scripts:*`.
     pub fn contains(&self, requested: &McpScopeConfig) -> bool {
+        if let Some(caller_ws) = self.workspaces.as_ref() {
+            match requested.workspaces.as_ref() {
+                Some(req_ws) if req_ws.iter().all(|w| caller_ws.contains(w)) => {}
+                _ => return false,
+            }
+        }
+        if self.read_only && !requested.read_only {
+            return false;
+        }
+        if self.read_run && !(requested.read_run || requested.read_only) {
+            return false;
+        }
+        if self.no_endpoints && !requested.no_endpoints {
+            return false;
+        }
         if self.all {
             return true;
         }
@@ -106,6 +205,27 @@ fn resource_list_covers(caller: &[String], requested: &[String]) -> bool {
         .all(|req| caller.iter().any(|c| pattern_covers(c, req)))
 }
 
+/// The patterns matching exactly the paths both lists match: two patterns are nested or disjoint,
+/// so the narrower of each nested pair.
+fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in a {
+        for y in b {
+            let narrower = if pattern_covers(x, y) {
+                y
+            } else if pattern_covers(y, x) {
+                x
+            } else {
+                continue;
+            };
+            if !out.contains(narrower) {
+                out.push(narrower.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Directional: does the single caller pattern cover `requested`? `caller` may
 /// be `*`, an exact path/name, or a `<prefix>/*` subtree; `requested` may itself
 /// be a subtree wildcard, in which case the whole requested subtree must fall
@@ -124,6 +244,16 @@ fn pattern_covers(caller: &str, requested: &str) -> bool {
         || (requested_base.starts_with(prefix)
             && requested_base.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
+
+/// Marks a selection made as "scripts and flows as tools": it gets no endpoint tools on any
+/// URL, which an older selection, carrying none of the newer scopes, still does.
+pub const RUNNABLES_AS_TOOLS_SCOPE: &str = "mcp:runnables_as_tools";
+
+/// Carried by every build-and-run `mcp:all` token Windmill makes (the token forms write it, the
+/// OAuth approve adds it) so the tools server's URLs serve it the AI session's toolset.
+/// Grants nothing: an un-narrowed `mcp:all` token without it predates the
+/// session toolset there, and must keep the tools server's endpoint tools.
+pub const SESSION_SCOPE: &str = "mcp:session";
 
 /// Parse MCP scopes from token scope strings
 pub fn parse_mcp_scopes(scopes: &[String]) -> Result<McpScopeConfig, String> {
@@ -177,6 +307,35 @@ pub fn parse_mcp_scopes(scopes: &[String]) -> Result<McpScopeConfig, String> {
         if let Some(resources) = scope.strip_prefix("mcp:flows:") {
             // New granular flow scope: mcp:flows:path1,path2,f/folder/*
             config.flows.extend(parse_resource_list(resources));
+            continue;
+        }
+
+        if scope == "mcp:read_run" {
+            config.read_run = true;
+            config.no_endpoints = true;
+            continue;
+        }
+
+        if scope == "mcp:read_only" {
+            config.read_only = true;
+            config.no_endpoints = true;
+            continue;
+        }
+
+        if scope == RUNNABLES_AS_TOOLS_SCOPE {
+            config.no_endpoints = true;
+            continue;
+        }
+
+        if scope == SESSION_SCOPE {
+            continue;
+        }
+
+        if let Some(ids) = scope.strip_prefix("mcp:workspaces:") {
+            config
+                .workspaces
+                .get_or_insert_with(Vec::new)
+                .extend(parse_resource_list(ids));
             continue;
         }
 
@@ -259,6 +418,59 @@ fn resource_matches_pattern(resource_path: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_limit_narrows_and_never_widens() {
+        let parse = |scopes: &[&str]| {
+            parse_mcp_scopes(&scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        let limit = McpLimit::Runnables {
+            scripts: vec!["f/ops/*".to_string(), "f/a/x".to_string()],
+            flows: vec![],
+            instructions: None,
+        };
+        let all = parse(&["mcp:all"]).limited_by(&limit);
+        assert!(all.is_allowed("script", "f/ops/check") && all.is_allowed("script", "f/a/x"));
+        assert!(!all.is_allowed("script", "f/b/x") && !all.is_allowed("flow", "f/ops/check"));
+        assert!(!all.is_allowed("endpoint", "listJobs") && all.no_endpoints && !all.all);
+
+        let selection = parse(&["mcp:scripts:f/ops/sub/*,f/b/x,f/a/*", "mcp:flows:*"]);
+        let both = selection.limited_by(&limit);
+        assert_eq!(both.scripts, ["f/ops/sub/*", "f/a/x"]);
+        assert!(both.flows.is_empty());
+
+        assert!(
+            !parse(&["mcp:all", "mcp:read_run"])
+                .limited_by(&limit)
+                .read_run
+        );
+        assert!(
+            parse(&["mcp:all", "mcp:read_only"])
+                .limited_by(&limit)
+                .read_only
+        );
+
+        for scopes in [
+            &["mcp:all"][..],
+            &["mcp:scripts:f/a/*", "mcp:hub:slack"][..],
+        ] {
+            let runs = parse(scopes).limited_by(&McpLimit::ReadAndRun);
+            assert!(runs.is_allowed("script", "f/a/x") && !runs.read_only);
+            assert!(!runs.all && runs.hub_apps.is_none(), "{scopes:?}");
+        }
+
+        let favorites = parse(&["mcp:favorites"]).limited_by(&limit);
+        assert!(favorites.favorites && favorites.granular);
+        assert!(!favorites.is_allowed("script", "f/b/x"));
+        assert!(parse(&["mcp:endpoints:*"])
+            .limited_by(&limit)
+            .scripts
+            .is_empty());
+        assert!(parse(&["mcp:all", "mcp:hub:slack"])
+            .limited_by(&limit)
+            .hub_apps
+            .is_none());
+    }
 
     #[test]
     fn test_parse_legacy_scopes() {
@@ -345,6 +557,31 @@ mod tests {
     }
 
     #[test]
+    fn test_endpoint_shape() {
+        assert_eq!(cfg(&["mcp:all"]).endpoint_shape(), "all");
+        assert_eq!(
+            cfg(&["mcp:favorites", "mcp:hub:slack"]).endpoint_shape(),
+            "favorites"
+        );
+        assert_eq!(
+            cfg(&["mcp:scripts:f/a/*", "mcp:endpoints:*"]).endpoint_shape(),
+            "selection_all_endpoints"
+        );
+        assert_eq!(
+            cfg(&["mcp:all:f/a/*"]).endpoint_shape(),
+            "selection_all_endpoints"
+        );
+        assert_eq!(
+            cfg(&["mcp:scripts:f/a/*", "mcp:endpoints:listJobs,getJob"]).endpoint_shape(),
+            "selection_picked_endpoints"
+        );
+        assert_eq!(
+            cfg(&["mcp:scripts:f/a/*"]).endpoint_shape(),
+            "runnables_only"
+        );
+    }
+
+    #[test]
     fn test_has_any() {
         // mcp:all grants everything by path.
         assert!(cfg(&["mcp:all"]).has_any("script"));
@@ -408,5 +645,39 @@ mod tests {
         assert!(!ep.contains(&cfg(&["mcp:all"])));
         // mcp:all grants all endpoints.
         assert!(cfg(&["mcp:all"]).contains(&cfg(&["mcp:endpoints:getResource"])));
+    }
+
+    #[test]
+    fn test_workspaces_scope() {
+        let two = cfg(&["mcp:all", "mcp:workspaces:dev,staging"]);
+        assert!(two.allows_workspace("dev") && !two.allows_workspace("prod"));
+        assert!(cfg(&["mcp:all"]).allows_workspace("prod"));
+        // A workspace list only narrows: it cannot be dropped or widened by a grant.
+        assert!(two.contains(&cfg(&["mcp:all", "mcp:workspaces:dev"])));
+        assert!(!two.contains(&cfg(&["mcp:all", "mcp:workspaces:dev,prod"])));
+        assert!(!two.contains(&cfg(&["mcp:all"])));
+        assert!(cfg(&["mcp:all"]).contains(&two));
+    }
+
+    #[test]
+    fn test_read_run_scope_only_narrows() {
+        let read_run = cfg(&["mcp:all", "mcp:read_run"]);
+        assert!(read_run.read_run && read_run.all);
+        assert!(read_run.contains(&cfg(&["mcp:all", "mcp:read_run"])));
+        assert!(!read_run.contains(&cfg(&["mcp:all"])));
+        assert!(read_run.contains(&cfg(&["mcp:all", "mcp:read_only"])));
+        let read_only = cfg(&["mcp:all", "mcp:read_only"]);
+        assert!(!read_only.contains(&cfg(&["mcp:all", "mcp:read_run"])));
+    }
+
+    #[test]
+    fn test_runnables_as_tools_scope_only_narrows() {
+        let fenced = cfg(&["mcp:favorites", "mcp:runnables_as_tools"]);
+        assert!(fenced.no_endpoints);
+        assert!(cfg(&["mcp:all", "mcp:read_only"]).no_endpoints);
+        assert!(cfg(&["mcp:all", "mcp:read_run"]).no_endpoints);
+        assert!(fenced.contains(&cfg(&["mcp:favorites", "mcp:runnables_as_tools"])));
+        assert!(!fenced.contains(&cfg(&["mcp:favorites"])));
+        assert!(cfg(&["mcp:all"]).contains(&fenced));
     }
 }

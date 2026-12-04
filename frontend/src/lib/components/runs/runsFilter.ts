@@ -119,6 +119,12 @@ export function buildRunsFilterSearchbarSchema({
 			icon: Clock,
 			description: 'Filter by schedule that triggered the job'
 		},
+		trigger_path: {
+			type: 'string' as const,
+			label: 'Trigger path',
+			icon: Zap,
+			description: 'Filter by the trigger that started the job'
+		},
 		concurrency_key: {
 			type: 'string' as const,
 			label: 'Concurrency key',
@@ -186,7 +192,7 @@ export function buildRunsFilterSearchbarSchema({
 			],
 			label: 'Resolution',
 			icon: Wrench,
-			description: 'Filter by whether a failure has been marked as handled'
+			description: 'Filter by whether a failed or canceled run has been marked as handled'
 		},
 		job_trigger_kind: {
 			type: 'oneof' as const,
@@ -254,7 +260,7 @@ export const buildRunsFilterPresets = ({
 	{ name: 'Hide schedules', value: 'job_trigger_kind:\\ !schedule' },
 	{ name: 'Hide future jobs', value: 'show_future_jobs:\\ false' },
 	{ name: 'Show skipped', value: 'show_skipped:\\ true' },
-	{ name: 'Hide resolved failures', value: 'resolved:\\ unresolved' },
+	{ name: 'Hide resolved runs', value: 'resolved:\\ unresolved' },
 	...(isSuperAdminOrDevops && isAdminsWorkspace
 		? [{ name: 'All workspaces', value: 'all_workspaces:\\ true' }]
 		: [])

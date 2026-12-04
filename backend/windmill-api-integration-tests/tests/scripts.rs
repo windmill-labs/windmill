@@ -15,6 +15,17 @@ fn authed(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     builder.header("Authorization", "Bearer SECRET_TOKEN")
 }
 
+async fn last_script_deletion(db: &Pool<Postgres>) -> windmill_common::DeletedScriptVersions {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM notify_event WHERE channel = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(windmill_common::SCRIPT_VERSION_DELETED_CHANNEL)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    serde_json::from_str(&payload).unwrap()
+}
+
 async fn authed_get(port: u16, endpoint: &str, path: &str) -> reqwest::Response {
     authed(client().get(script_url(port, endpoint, path)))
         .send()
@@ -366,6 +377,12 @@ async fn test_script_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    // Every process evicts deleted versions from its script caches on this event.
+    let deleted = last_script_deletion(&db).await;
+    let another: windmill_common::scripts::ScriptHash =
+        serde_json::from_value(json!(another_hash))?;
+    assert_eq!(deleted.paths, ["u/test-user/another_script"]);
+    assert_eq!(deleted.hashes, [another.0]);
 
     // --- delete_bulk ---
     let resp = authed(client().delete(format!("{base}/delete_bulk")))
@@ -374,6 +391,9 @@ async fn test_script_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200, "delete_bulk: {}", resp.text().await?);
+    let deleted = last_script_deletion(&db).await;
+    assert_eq!(deleted.paths, ["u/test-user/test_script"]);
+    assert!(!deleted.hashes.is_empty(), "{deleted:?}");
 
     let resp = authed_get(port, "exists/p", "u/test-user/test_script").await;
     assert_eq!(resp.json::<bool>().await?, false);
@@ -1012,5 +1032,94 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
     assert!(unscoped.contains(&"f/allowed/foo".to_string()));
     assert!(unscoped.contains(&"f/private/bar".to_string()));
 
+    Ok(())
+}
+
+async fn deploy_as(
+    db: &Pool<Postgres>,
+    base: &str,
+    token: &str,
+    path: String,
+    dedicated: bool,
+) -> reqwest::StatusCode {
+    let mut body = new_script(&path, "", "export async function main() { return 1; }");
+    body["dedicated_worker"] = json!(dedicated);
+    let deployed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM script WHERE path = $1)")
+        .bind(&path)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let url = if deployed {
+        format!("{base}/scripts/update/{path}")
+    } else {
+        format!("{base}/scripts/create")
+    };
+    client()
+        .post(url)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// A dedicated worker's process starts with a workspace admin token, so only admins deploy a
+/// script or flow that runs on dedicated workers.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let deploy = |token: &'static str, path: String, dedicated: bool| {
+        deploy_as(&db, &base, token, path, dedicated)
+    };
+    let (admin, user) = ("SECRET_TOKEN", "SECRET_TOKEN_2");
+    let p = |name: &str| format!("u/test-user-2/{name}");
+
+    assert_eq!(deploy(user, p("dedicated"), true).await, 403);
+    assert_eq!(deploy(admin, p("dedicated"), true).await, 201);
+    assert_eq!(deploy(user, p("dedicated"), false).await, 403);
+    assert_eq!(deploy(user, p("other"), false).await, 201);
+
+    let new_flow = |path: &str| {
+        json!({ "path": path, "summary": "", "description": "", "dedicated_worker": true,
+            "value": { "modules": [] }, "schema": {} })
+    };
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(user)
+        .json(&new_flow("u/test-user-2/flow"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403);
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(admin)
+        .json(&new_flow("u/test-user-2/flow"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let mut plain = new_flow("u/test-user-2/plain_flow");
+    plain["dedicated_worker"] = json!(false);
+    let resp = client()
+        .post(format!("{base}/flows/create"))
+        .bearer_auth(user)
+        .json(&plain)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let mut edit = new_flow("u/test-user-2/flow");
+    edit["dedicated_worker"] = json!(false);
+    let resp = client()
+        .post(format!("{base}/flows/update/u/test-user-2/flow"))
+        .bearer_auth(user)
+        .json(&edit)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403);
     Ok(())
 }

@@ -6,6 +6,7 @@ use axum::{
 };
 use chrono::TimeZone;
 use http::{request::Parts, StatusCode};
+use itertools::Itertools;
 use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -14,6 +15,7 @@ use tracing::Span;
 
 use crate::{ApiAuthed, OptJobAuthed};
 use std::{
+    net::IpAddr,
     str::FromStr,
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -40,7 +42,60 @@ lazy_static::lazy_static! {
     pub static ref AUTH_CACHE: Cache<(String, String), ExpiringAuthCache> = Cache::new(300);
     // Cache for token -> email lookups (for non-workspace-member authenticated users)
     static ref TOKEN_EMAIL_CACHE: Cache<String, (Option<String>, std::time::Instant)> = Cache::new(500);
+    // Joined hashes of a request's duplicate `token` cookies -> index of the live one.
+    static ref PICKED_SESSION_CACHE: Cache<String, (Option<usize>, std::time::Instant)> = Cache::new(500);
 }
+
+/// Throttles the log line for refused IP-restricted tokens: a leaked token hammered from outside
+/// its networks would otherwise log once per request.
+static REFUSAL_LOG: std::sync::LazyLock<RefusalLog> = std::sync::LazyLock::new(RefusalLog::default);
+
+const REFUSAL_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bounds the memory an attacker cycling through many tokens can pin; a reset only lets each
+/// token log once more early.
+const REFUSAL_LOG_MAX_TOKENS: usize = 10_000;
+
+#[derive(Default)]
+struct RefusalLog(std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u64)>>);
+
+impl RefusalLog {
+    /// Records one refusal of `token_prefix`. Returns the number of its refusals to report when a
+    /// line is due (the first one, then at most one per interval), `None` while suppressed.
+    fn note(&self, token_prefix: &str, now: std::time::Instant) -> Option<u64> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((last, count)) = map.get_mut(token_prefix) {
+            *count += 1;
+            if now.duration_since(*last) < REFUSAL_LOG_INTERVAL {
+                return None;
+            }
+            let refused = *count;
+            *last = now;
+            *count = 0;
+            return Some(refused);
+        }
+        if map.len() >= REFUSAL_LOG_MAX_TOKENS {
+            map.clear();
+        }
+        map.insert(token_prefix.to_string(), (now, 0));
+        Some(1)
+    }
+}
+
+fn log_ip_refusal(token_prefix: &str, client_ip: Option<IpAddr>) {
+    if let Some(refused) = REFUSAL_LOG.note(token_prefix, std::time::Instant::now()) {
+        tracing::warn!(
+            token_prefix,
+            client_ip = client_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            refused_since_last_log = refused,
+            "token refused: request is outside the token's allowed IPs"
+        );
+    }
+}
+
+/// Marks a request whose IP refusal was already logged: a failed resolution is not memoized,
+/// so a second auth extractor on the same request resolves the token again.
+#[derive(Clone)]
+struct IpRefusalLogged;
 
 /// A token keeps its identity when a superadmin moves the account to another address, so entries
 /// here must expire on their own; nothing invalidates them by token hash.
@@ -97,11 +152,45 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
     );
 }
 
+/// Drops every identity resolved under `w_id`, in this process. Call it when the id is freed:
+/// an entry describes the caller in the workspace that held the id, and must not carry over to
+/// the next workspace created under it. `notify_workspace_auth_reset` reaches the other servers.
+pub fn invalidate_workspace_from_cache(w_id: &str) {
+    AUTH_CACHE.retain(|(workspace_id, _), _| workspace_id != w_id);
+    crate::API_AUTHED_CACHE.retain(|(workspace_id, _, _), _| workspace_id != w_id);
+}
+
 #[derive(Clone)]
 pub struct ExpiringAuthCache {
     pub authed: ApiAuthed,
     pub expiry: chrono::DateTime<chrono::Utc>,
     pub job_id: Option<uuid::Uuid>,
+}
+
+/// Whether `target` belongs to the flow run of the job `job_id`: the job itself, one of its
+/// ancestors, or a job whose parent or root is one of them (a sibling step, a loop or branch
+/// iteration, any job pushed as a child of one of them). A lookup that fails reads as no.
+pub async fn job_in_same_flow_run(db: &DB, job_id: uuid::Uuid, target: uuid::Uuid) -> bool {
+    if job_id == target {
+        return true;
+    }
+    sqlx::query_scalar!(
+        "SELECT EXISTS (
+            SELECT 1 FROM v2_job o, v2_job t,
+                LATERAL (SELECT ARRAY_REMOVE(ARRAY[o.id, o.parent_job, o.root_job,
+                    o.flow_innermost_root_job], NULL) AS run) l
+            WHERE o.id = $1 AND t.id = $2 AND t.workspace_id = o.workspace_id
+                AND (t.id = ANY(l.run) OR t.parent_job = ANY(l.run)
+                    OR t.root_job = ANY(l.run) OR t.flow_innermost_root_job = ANY(l.run))
+        )",
+        job_id,
+        target
+    )
+    .fetch_one(db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
 }
 
 pub struct AuthCache {
@@ -125,29 +214,80 @@ impl AuthCache {
         }
     }
 
-    pub async fn invalidate(&self, w_id: &str, token: String) {
-        AUTH_CACHE.remove(&(w_id.to_string(), token));
+    /// Drops every cached identity of `email`, whatever token it was resolved from. A change
+    /// to what the user can reach must reach all of them: the AI session tools act through a
+    /// JWT minted from the caller's cached identity, so the token presenting the change is
+    /// not the one that will present the next request.
+    pub fn invalidate_user(&self, email: &str) {
+        AUTH_CACHE.retain(|_, cached| cached.authed.email != email);
     }
 
-    pub async fn get_authed(&self, w_id: Option<String>, token: &str) -> Option<ApiAuthed> {
-        Some(self.get_opt_job_authed(w_id, token).await?.authed)
+    /// `client_ip` is the address of the request presenting `token` (`ClientIp`), `None` outside
+    /// one: a token restricted to `allowed_ips` resolves only when it is inside them.
+    pub async fn get_authed(
+        &self,
+        w_id: Option<String>,
+        token: &str,
+        client_ip: Option<IpAddr>,
+    ) -> Option<ApiAuthed> {
+        Some(
+            self.get_opt_job_authed(w_id, token, client_ip)
+                .await?
+                .authed,
+        )
     }
 
     pub async fn get_opt_job_authed(
         &self,
         w_id: Option<String>,
         token: &str,
+        client_ip: Option<IpAddr>,
+    ) -> Option<OptJobAuthed> {
+        self.get_opt_job_authed_lazy_ip(w_id, token, move || client_ip, log_ip_refusal)
+            .await
+    }
+
+    /// `client_ip` is resolved only for a token that has `allowed_ips`, so the hot path pays
+    /// nothing for unrestricted tokens. `on_refused` gets the token prefix and address of a
+    /// request refused for being outside them.
+    async fn get_opt_job_authed_lazy_ip(
+        &self,
+        w_id: Option<String>,
+        token: &str,
+        client_ip: impl FnOnce() -> Option<IpAddr>,
+        on_refused: impl FnOnce(&str, Option<IpAddr>),
     ) -> Option<OptJobAuthed> {
         let mut opt_job_authed = self.get_opt_job_authed_inner(w_id.clone(), token).await?;
+        // Checked per request, outside the cache: the cached identity carries the list, and each
+        // request brings its own address.
+        if let Some(allowed) = opt_job_authed.authed.allowed_ips.as_deref() {
+            let client_ip = client_ip();
+            if !crate::client_ip_allowed(Some(allowed), client_ip) {
+                on_refused(
+                    opt_job_authed.authed.token_prefix.as_deref().unwrap_or(""),
+                    client_ip,
+                );
+                return None;
+            }
+        }
         // Single source of truth: mirror the resolved job_id onto the authed so
         // every consumer (require_super_admin, ...) sees that this identity came
         // from a job's WM_TOKEN, even on an AUTH_CACHE hit whose cached authed
         // predates this field.
         opt_job_authed.authed.job_id = opt_job_authed.job_id;
-        // The workspace's guest switch is enforced here, once, for every guest request
-        // — not per handler, where each guest-reachable route would have to remember
-        // it. Uncached, so turning guests off takes effect on the next request of every
-        // guest session and every token derived from one.
+        // Read for each request, before any handler opens a transaction, so a check inside one
+        // never needs a second connection. Never cached with the login: the role caches it reads
+        // are the ones role changes clear. An unreadable role stays `None`, read again later.
+        if let Some(w_id) = w_id.as_deref() {
+            opt_job_authed.authed.capabilities =
+                windmill_common::roles::caller_capabilities(&self.db, w_id, &opt_job_authed.authed)
+                    .await
+                    .ok();
+        }
+        // The no-account rule is enforced here, once, for every guest request — not per
+        // handler, where each guest-reachable route would have to remember it. Uncached,
+        // so an account provisioned after the mint ends the guest session, and every
+        // token derived from one, on its next request.
         if crate::scopes::has_guest_sentinel(opt_job_authed.authed.scopes.as_deref()) {
             let Some(w_id) = w_id else { return None };
             let email = &opt_job_authed.authed.email;
@@ -250,11 +390,9 @@ impl AuthCache {
                             return None;
                         }
                     };
-                // The workspace switch, the instance switch and the app being in guest
-                // mode, in one answer (guest_app_admits). The door re-reads the switches
-                // and the no-account rule per request through the sentinel below
-                // (guest_session_stands), so turning any of them off stops a cached JWT
-                // session on its next call.
+                // The app being in guest mode (guest_app_admits). The door re-reads the
+                // no-account rule per request through the sentinel below
+                // (guest_session_stands), and the on-behalf resolver re-reads the mode.
                 match windmill_common::workspaces::guest_app_admits(
                     &self.db,
                     w_id,
@@ -322,6 +460,11 @@ impl AuthCache {
                     read_only: false,
                     job_id: None,
                     credential_expiry: Some(credential_expiry),
+                    mcp_client: None,
+                    capabilities: None,
+                    allowed_ips: None,
+                    admin_withheld: false,
+                    super_admin_withheld: false,
                 };
                 AUTH_CACHE.insert(
                     key,
@@ -367,6 +510,11 @@ impl AuthCache {
                             read_only: false,
                             job_id: None,
                             credential_expiry: None,
+                            mcp_client: claims.mcp_client,
+                            capabilities: None,
+                            allowed_ips: None,
+                            admin_withheld: claims.admin_withheld,
+                            super_admin_withheld: claims.super_admin_withheld,
                         };
                         // Fail closed: a `job_id` claim that does not parse must reject
                         // the token rather than resolve to `None`, which would clear the
@@ -381,14 +529,17 @@ impl AuthCache {
                             },
                             None => None,
                         };
+                        let mut expiry =
+                            chrono::Utc.timestamp_nanos(claims.exp as i64 * 1_000_000_000);
+                        if let Some(job_id) = job_id {
+                            if !job_token_job_live(&self.db, job_id).await {
+                                return None;
+                            }
+                            expiry = expiry.min(chrono::Utc::now() + JOB_LIVE_TTL);
+                        }
                         AUTH_CACHE.insert(
                             key,
-                            ExpiringAuthCache {
-                                authed: authed.clone(),
-                                expiry: chrono::Utc
-                                    .timestamp_nanos(claims.exp as i64 * 1_000_000_000),
-                                job_id,
-                            },
+                            ExpiringAuthCache { authed: authed.clone(), expiry, job_id },
                         );
 
                         Some(OptJobAuthed { authed, job_id })
@@ -406,18 +557,23 @@ impl AuthCache {
                         token_hash = $1
                         AND (expiration > NOW() OR expiration IS NULL)
                         AND (workspace_id IS NULL OR workspace_id = $2)
-                    RETURNING owner, email, super_admin, scopes, label, read_only",
+                    RETURNING owner, email, super_admin, scopes, label, read_only,
+                        allowed_ips::text[] AS allowed_ips, admin",
                     t_hash,
                     w_id.as_ref(),
                 )
                 .map(|x| {
                     (
-                        x.owner,
-                        x.email,
-                        x.super_admin,
-                        x.scopes,
-                        x.label,
-                        x.read_only,
+                        (
+                            x.owner,
+                            x.email,
+                            x.super_admin,
+                            x.scopes,
+                            x.label,
+                            x.read_only,
+                        ),
+                        x.allowed_ips,
+                        x.admin,
                     )
                 })
                 .fetch_optional(&self.db)
@@ -425,7 +581,12 @@ impl AuthCache {
                 .ok()
                 .flatten();
 
-                if let Some(user) = user_o {
+                if let Some((user, allowed_ips, token_admin)) = user_o {
+                    let admin_withheld = !token_admin;
+                    // A session always stands for the account as it is; any other row carries
+                    // superadmin rights only if it was minted with them.
+                    let super_admin_withheld = !user.2 && !is_session_label(user.4.as_deref());
+                    let allowed_ips = crate::token_ip_allowlist_oss::load_allowed_ips(allowed_ips);
                     let authed_o = {
                         match user {
                             (Some(owner), Some(email), super_admin, _, label, read_only)
@@ -439,8 +600,8 @@ impl AuthCache {
                                         let lookup = if super_admin {
                                             Some((true, false))
                                         } else {
-                                            sqlx::query!(
-                                                "SELECT is_admin, operator FROM usr where username = $1 AND \
+                                            let row = sqlx::query!(
+                                                "SELECT is_admin, operator, workspace_role FROM usr where username = $1 AND \
                                                  workspace_id = $2 AND disabled = false",
                                                 name,
                                                 &w_id.as_ref().unwrap()
@@ -448,8 +609,29 @@ impl AuthCache {
                                             .fetch_optional(&self.db)
                                             .await
                                             .ok()
-                                            .flatten()
-                                            .map(|r| (r.is_admin, r.operator))
+                                            .flatten();
+                                            match row {
+                                                Some(r) => {
+                                                    // Fails closed: an unreadable role config
+                                                    // gates the member rather than freeing it.
+                                                    let restricted =
+                                                        windmill_common::roles::member_is_restricted_db(
+                                                            &self.db,
+                                                            w_id.as_ref().unwrap(),
+                                                            r.workspace_role,
+                                                            r.operator,
+                                                        )
+                                                        .await
+                                                        .unwrap_or(true);
+                                                    // A withheld admin acts as a member that
+                                                    // is not restricted, not as an operator.
+                                                    Some((
+                                                        r.is_admin && token_admin,
+                                                        restricted && !r.is_admin,
+                                                    ))
+                                                }
+                                                None => None,
+                                            }
                                         };
 
                                         if let Some((is_admin, is_operator)) = lookup {
@@ -482,6 +664,11 @@ impl AuthCache {
                                                 read_only,
                                                 job_id: None,
                                                 credential_expiry: None,
+                                                mcp_client: None,
+                                                capabilities: None,
+                                                allowed_ips: None,
+                                                admin_withheld: false,
+                                                super_admin_withheld: false,
                                             })
                                         } else {
                                             tracing::warn!(
@@ -536,6 +723,11 @@ impl AuthCache {
                                                 read_only,
                                                 job_id: None,
                                                 credential_expiry: None,
+                                                mcp_client: None,
+                                                capabilities: None,
+                                                allowed_ips: None,
+                                                admin_withheld: false,
+                                                super_admin_withheld: false,
                                             })
                                         } else {
                                             tracing::warn!(
@@ -569,15 +761,35 @@ impl AuthCache {
                                     username_override_from_label(label);
                                 if w_id.is_some() {
                                     let row_o = sqlx::query!(
-                                        "SELECT username, is_admin, operator FROM usr WHERE
+                                        "SELECT username, is_admin, operator, workspace_role FROM usr WHERE
                                             email = $1 AND workspace_id = $2 AND disabled = false",
                                         &email,
                                         w_id.as_ref().unwrap()
                                     )
-                                    .map(|x| (x.username, x.is_admin, x.operator))
+                                    .map(|x| (x.username, x.is_admin, x.operator, x.workspace_role))
                                     .fetch_optional(&self.db)
                                     .await
-                                    .unwrap_or(Some(("error".to_string(), false, false)));
+                                    .unwrap_or(Some(("error".to_string(), false, false, None)));
+                                    let row_o = match row_o {
+                                        Some((username, is_admin, operator, workspace_role)) => {
+                                            // Fails closed, as above.
+                                            let restricted =
+                                                windmill_common::roles::member_is_restricted_db(
+                                                    &self.db,
+                                                    w_id.as_ref().unwrap(),
+                                                    workspace_role,
+                                                    operator,
+                                                )
+                                                .await
+                                                .unwrap_or(true);
+                                            Some((
+                                                username,
+                                                is_admin,
+                                                restricted && !is_admin && !super_admin,
+                                            ))
+                                        }
+                                        None => None,
+                                    };
 
                                     match row_o {
                                         Some((username, is_admin, is_operator)) => {
@@ -603,7 +815,7 @@ impl AuthCache {
                                             Some(ApiAuthed {
                                                 email,
                                                 username,
-                                                is_admin: is_admin || super_admin,
+                                                is_admin: (is_admin && token_admin) || super_admin,
                                                 is_operator,
                                                 groups,
                                                 folders,
@@ -615,6 +827,11 @@ impl AuthCache {
                                                 read_only,
                                                 job_id: None,
                                                 credential_expiry: None,
+                                                mcp_client: None,
+                                                capabilities: None,
+                                                allowed_ips: None,
+                                                admin_withheld: false,
+                                                super_admin_withheld: false,
                                             })
                                         }
                                         None if super_admin => {
@@ -640,6 +857,11 @@ impl AuthCache {
                                                     read_only,
                                                     job_id: None,
                                                     credential_expiry: None,
+                                                    mcp_client: None,
+                                                    capabilities: None,
+                                                    allowed_ips: None,
+                                                    admin_withheld: false,
+                                                    super_admin_withheld: false,
                                                 }),
                                                 Err(e) => {
                                                     tracing::error!(
@@ -678,6 +900,11 @@ impl AuthCache {
                                                 read_only,
                                                 job_id: None,
                                                 credential_expiry: None,
+                                                mcp_client: None,
+                                                capabilities: None,
+                                                allowed_ips: None,
+                                                admin_withheld: false,
+                                                super_admin_withheld: false,
                                             })
                                         }
                                         None => None,
@@ -698,12 +925,23 @@ impl AuthCache {
                                         read_only,
                                         job_id: None,
                                         credential_expiry: None,
+                                        mcp_client: None,
+                                        capabilities: None,
+                                        allowed_ips: None,
+                                        admin_withheld: false,
+                                        super_admin_withheld: false,
                                     })
                                 }
                             }
                             _ => None,
                         }
                     };
+                    let authed_o = authed_o.map(|authed| ApiAuthed {
+                        allowed_ips,
+                        admin_withheld,
+                        super_admin_withheld,
+                        ..authed
+                    });
                     if let Some(authed) = authed_o.as_ref() {
                         AUTH_CACHE.insert(
                             key,
@@ -724,7 +962,8 @@ impl AuthCache {
                 {
                     let authed = ApiAuthed {
                         email: SUPERADMIN_SECRET_EMAIL.to_string(),
-                        username: "superadmin_secret".to_string(),
+                        username: windmill_common::usernames::SUPERADMIN_SECRET_USERNAME
+                            .to_string(),
                         is_admin: true,
                         is_operator: false,
                         groups: Vec::new(),
@@ -737,6 +976,11 @@ impl AuthCache {
                         read_only: false,
                         job_id: None,
                         credential_expiry: None,
+                        mcp_client: None,
+                        capabilities: None,
+                        allowed_ips: None,
+                        admin_withheld: false,
+                        super_admin_withheld: false,
                     };
                     Some(OptJobAuthed { authed, job_id: None })
                 } else {
@@ -747,9 +991,52 @@ impl AuthCache {
     }
 }
 
+/// How long a job token outlives its job at most: the auth cache entry and the liveness answer
+/// are each held this long.
+const JOB_LIVE_TTL: chrono::Duration = chrono::Duration::seconds(30);
+
+lazy_static::lazy_static! {
+    static ref JOB_LIVE_CACHE: Cache<uuid::Uuid, (bool, chrono::DateTime<chrono::Utc>)> =
+        Cache::new(10_000);
+}
+
+/// A job token is valid while its job, or any job up its `parent_job` chain, is queued or running.
+/// The ancestors are needed: the worker keeps a finished step's token to fetch earlier results for
+/// the next steps' inputs, up through every enclosing flow. The root alone is not enough: an error
+/// or success handler flow is a child of the job that already finished.
+async fn job_token_job_live(db: &DB, job_id: uuid::Uuid) -> bool {
+    if let Some((live, at)) = JOB_LIVE_CACHE.get(&job_id) {
+        if chrono::Utc::now() < at + JOB_LIVE_TTL {
+            return live;
+        }
+    }
+    match sqlx::query_scalar!(
+        "WITH RECURSIVE up AS (
+            SELECT $1::uuid AS id, (SELECT parent_job FROM v2_job WHERE id = $1) AS parent_job
+            UNION
+            SELECT j.id, j.parent_job FROM v2_job j JOIN up ON j.id = up.parent_job
+        )
+        SELECT EXISTS(SELECT 1 FROM v2_job_queue q JOIN up ON q.id = up.id)",
+        job_id
+    )
+    .fetch_one(db)
+    .await
+    {
+        Ok(live) => {
+            let live = live.unwrap_or(false);
+            JOB_LIVE_CACHE.insert(job_id, (live, chrono::Utc::now()));
+            live
+        }
+        Err(e) => {
+            tracing::error!("Could not check whether job {job_id} is still queued: {e:#}");
+            false
+        }
+    }
+}
+
 /// How long a guest JWT resolves from the auth cache before the arm re-runs (and
-/// re-reads the key). A guest JWT is not revocable except by the workspace switch or
-/// by rotating the key, so the entry must be short enough that a rotated key bites
+/// re-reads the key). A guest JWT is not revocable except by taking its app out of
+/// guest mode or by rotating the key, so the entry must be short enough that a rotated key bites
 /// soon, unlike a normal token whose row can be deleted. Also what makes the
 /// day-keyed activity dedupe below reachable across a midnight.
 const GUEST_JWT_CACHE_TTL: chrono::Duration = chrono::Duration::minutes(5);
@@ -840,10 +1127,9 @@ async fn admit_and_record_guest_jwt(db: &DB, w_id: &str, email: &str, app_path: 
         return false;
     }
     GUEST_JWT_ACTIVITY_CACHE.insert(cache_key, ());
-    // Audit last, best-effort, on its own connection: the EE writer swallows an
-    // `audit_partitioned` failure but that failing statement still aborts the
-    // transaction it runs in, so auditing before the commit would let the whole
-    // activity row roll back while this returned success, admitting an uncounted guest.
+    // Audit last, best-effort, on its own connection: a failed `audit_partitioned`
+    // insert aborts the transaction it runs in, so auditing before the commit would
+    // let an audit failure drop the activity row that counts this guest.
     if first_jwt {
         let author = windmill_common::audit::AuditAuthor {
             email: email.to_string(),
@@ -868,6 +1154,96 @@ async fn admit_and_record_guest_jwt(db: &DB, w_id: &str, email: &str, app_path: 
     true
 }
 
+/// Browsers send one or two; checking more would let one request try many guessed tokens
+/// while `BRUTE_FORCE_COUNTER` counts a single failure.
+const MAX_SESSION_COOKIES: usize = 4;
+
+/// The first `token` cookie values, parsed the way `Cookies` parses them, in the order sent.
+fn session_cookie_values(parts: &Parts) -> Vec<String> {
+    parts
+        .headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|c| tower_cookies::Cookie::parse_encoded(c).ok())
+        .filter(|c| c.name() == COOKIE_NAME)
+        .map(|c| c.value_trimmed().to_owned())
+        .take(MAX_SESSION_COOKIES)
+        .collect()
+}
+
+/// A browser can hold two `token` cookies for one host: this instance's, and one a parent-domain
+/// instance set with `Domain=` (app.windmill.dev on `.windmill.dev`), which JS cannot clear since
+/// it is HttpOnly. Browsers disagree on their order (Safari sends the host's first, Chrome last),
+/// so neither position can be trusted: keep the first one that is a live session here.
+async fn pick_live_session_token<S: Send + Sync>(
+    parts: &mut Parts,
+    state: &S,
+    candidates: Vec<String>,
+) -> Option<String> {
+    // `Cookies::get` keeps the last duplicate: the pick when nothing can be checked.
+    let fallback = candidates.last().cloned();
+    let Ok(Extension(cache)) = Extension::<Arc<AuthCache>>::from_request_parts(parts, state).await
+    else {
+        return fallback;
+    };
+    let hashes: Vec<String> = candidates.iter().map(|t| hash_token(t)).collect();
+    // A browser keeps sending the same pair on every request, so the pick is cached. A token
+    // revoked within the TTL can still be picked, and then fails authentication as revoked.
+    let key = hashes.join(",");
+    if let Some((picked, at)) = PICKED_SESSION_CACHE.get(&key) {
+        if at.elapsed().as_secs() < TOKEN_EMAIL_CACHE_TTL_SECS {
+            return picked.map(|i| candidates[i].clone()).or(fallback);
+        }
+    }
+    let live: Vec<String> = match sqlx::query_scalar(
+        "SELECT h FROM unnest($1::text[]) AS h \
+         WHERE EXISTS (SELECT 1 FROM token WHERE token_hash = h \
+                       AND (expiration > NOW() OR expiration IS NULL))",
+    )
+    .bind(&hashes)
+    .fetch_all(&cache.db)
+    .await
+    {
+        Ok(live) => live,
+        Err(e) => {
+            tracing::error!("checking duplicate session cookies: {e:#}");
+            return fallback;
+        }
+    };
+    let picked = hashes.iter().position(|h| live.contains(h));
+    PICKED_SESSION_CACHE.insert(key, (picked, std::time::Instant::now()));
+    picked.map(|i| candidates[i].clone()).or(fallback)
+}
+
+/// Set on a request whose session cookie [`refuse_foreign_cookie`] set aside, so that the
+/// rejection names the reason rather than reading as a plain logged-out 401.
+#[derive(Clone)]
+struct ForeignCookieRefused(String);
+
+/// Whether to set aside the session cookie of a state-changing request sent by a page of
+/// another origin (see [`crate::request_site`]). The request then authenticates as if it had no
+/// cookie: on its `token` query parameter if it has one, else not at all, so routes that take
+/// an optional caller (public apps, approval links, HTTP routes, login callbacks) still serve
+/// it anonymously. Safe methods are left to the routes that act on a GET, which check for
+/// themselves (`CrossSiteGetGuard`).
+fn refuse_foreign_cookie(parts: &mut Parts) -> bool {
+    if parts.method.is_safe() {
+        return false;
+    }
+    if parts.extensions.get::<ForeignCookieRefused>().is_some() {
+        return true;
+    }
+    let Some(foreign) = crate::request_site::foreign_request(&parts.headers, &parts.uri) else {
+        return false;
+    };
+    foreign.log("ignoring the session cookie");
+    let message = foreign.cookie_refusal_message(&parts.headers);
+    parts.extensions.insert(ForeignCookieRefused(message));
+    true
+}
+
 pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) -> Option<String> {
     let auth_header = parts
         .headers
@@ -877,14 +1253,22 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
 
     let from_cookie = match auth_header {
         Some(x) => Some(x.to_owned()),
-        None => Extension::<Cookies>::from_request_parts(parts, state)
-            .await
-            .ok()
-            .and_then(|cookies| {
-                cookies
-                    .get(COOKIE_NAME)
-                    .map(|c| c.value_trimmed().to_owned())
-            }),
+        None => {
+            let candidates = session_cookie_values(parts);
+            let cookie = if candidates.len() > 1 {
+                pick_live_session_token(parts, state, candidates).await
+            } else {
+                Extension::<Cookies>::from_request_parts(parts, state)
+                    .await
+                    .ok()
+                    .and_then(|cookies| {
+                        cookies
+                            .get(COOKIE_NAME)
+                            .map(|c| c.value_trimmed().to_owned())
+                    })
+            };
+            cookie.filter(|_| !refuse_foreign_cookie(parts))
+        }
     };
 
     #[derive(Deserialize)]
@@ -965,6 +1349,8 @@ where
                 let tokened = Self { token: "no_auth".to_string() };
                 parts.extensions.insert(tokened.clone());
                 Ok(tokened)
+            } else if let Some(ForeignCookieRefused(message)) = parts.extensions.get() {
+                Err((StatusCode::FORBIDDEN, message.clone()))
             } else {
                 BRUTE_FORCE_COUNTER.increment().await;
                 Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_owned()))
@@ -996,6 +1382,49 @@ where
     }
 }
 
+/// Adds the suffixed form of each tag of an `if_jobs:filter_tags:` scope: in a dev workspace a
+/// job allowed on `gpu` is queued on `gpu-dev`, and the token must still reach the jobs it starts.
+fn expand_filter_tags_with_dev_suffix(scopes: &mut [String], suffix: &str) {
+    for scope in scopes.iter_mut() {
+        if let Some(tags) = scope.strip_prefix("if_jobs:filter_tags:") {
+            let expanded = tags
+                .split(',')
+                .flat_map(|t| {
+                    let suffixed = windmill_common::worker::with_dev_workspace_suffix(t, suffix);
+                    [t.to_string(), suffixed]
+                })
+                .unique()
+                .join(",");
+            *scope = format!("if_jobs:filter_tags:{expanded}");
+        }
+    }
+}
+
+/// Only while isolation is on and for a workspace whose jobs get the suffix then: otherwise the
+/// suffixed tags are other tags the token was not given.
+async fn expand_filter_tags_for_dev_workspace(
+    db: &DB,
+    workspace_id: &str,
+    scopes: Option<&mut Vec<String>>,
+) {
+    let Some(scopes) = scopes else { return };
+    if !windmill_common::worker::DEV_WORKSPACE_ISOLATION.load(std::sync::atomic::Ordering::Relaxed)
+        || !scopes.iter().any(|s| s.starts_with("if_jobs:filter_tags:"))
+    {
+        return;
+    }
+    let (is_dev, in_dev_lineage) = windmill_common::workspaces::dev_lineage(db, workspace_id)
+        .await
+        .unwrap_or((
+            workspace_id.starts_with(windmill_common::workspaces::WM_FORK_PREFIX),
+            true,
+        ));
+    if windmill_common::worker::is_isolated_workspace(is_dev, in_dev_lineage) {
+        let suffix = windmill_common::worker::DEV_WORKSPACE_TAG_SUFFIX.load();
+        expand_filter_tags_with_dev_suffix(scopes, &suffix);
+    }
+}
+
 pub fn transform_old_scope_to_new_scope(scopes: Option<&mut Vec<String>>) {
     if let Some(scopes) = scopes {
         for scope in scopes.iter_mut() {
@@ -1023,7 +1452,7 @@ pub fn transform_old_scope_to_new_scope(scopes: Option<&mut Vec<String>>) {
     }
 }
 
-fn maybe_get_workspace_id_from_path(path_vec: &[&str]) -> Option<String> {
+pub fn maybe_get_workspace_id_from_path(path_vec: &[&str]) -> Option<String> {
     let workspace_id = if path_vec.len() >= 4 && path_vec[0] == "" && path_vec[2] == "w" {
         Some(path_vec[3].to_owned())
     } else if path_vec.len() >= 5
@@ -1069,11 +1498,17 @@ fn no_auth_admin_authed() -> ApiAuthed {
         read_only: false,
         job_id: None,
         credential_expiry: None,
+        mcp_client: None,
+        capabilities: None,
+        allowed_ips: None,
+        admin_withheld: false,
+        super_admin_withheld: false,
     }
 }
 
 /// Resolves OptJobAuthed from request parts.
-/// Takes ownership of Parts and returns them back.
+/// Takes ownership of Parts and returns them back, memoized into the extensions so a
+/// second extraction in the same request is free.
 #[allow(unreachable_code, unused_mut)]
 pub async fn resolve_opt_job_authed(
     mut parts: Parts,
@@ -1083,16 +1518,17 @@ pub async fn resolve_opt_job_authed(
     };
 
     if is_no_auth() {
-        return Ok((
-            OptJobAuthed { authed: no_auth_admin_authed(), job_id: None },
-            parts,
-        ));
+        let authed = no_auth_admin_authed();
+        // Handlers taking `Extension<ApiAuthed>` read this insert, as on the token path.
+        parts.extensions.insert(authed.clone());
+        return Ok((OptJobAuthed { authed, job_id: None }, parts));
     }
 
-    let already_authed = parts.extensions.get::<OptJobAuthed>().cloned();
-
-    if let Some(authed) = already_authed {
-        return Ok((authed, parts));
+    // Safe only while what the route checks below read is fixed before the first
+    // extraction: path and method always are, `workspace_id` only while every
+    // `GatewayWorkspaceId` writer stays layered outside auth extraction.
+    if let Some(opt_job_authed) = parts.extensions.get::<OptJobAuthed>().cloned() {
+        return Ok((opt_job_authed, parts));
     }
 
     let already_tokened = parts.extensions.get::<Tokened>().cloned();
@@ -1118,50 +1554,36 @@ pub async fn resolve_opt_job_authed(
                     .map(|g| g.0.clone())
             });
 
-            if let Some(mut opt_job_authed) =
-                cache.get_opt_job_authed(workspace_id.clone(), &token).await
-            {
+            let mut ip_refused = None;
+            let resolved = cache
+                .get_opt_job_authed_lazy_ip(
+                    workspace_id.clone(),
+                    &token,
+                    || windmill_common::client_ip::client_ip_of_parts(&parts),
+                    |prefix, ip| ip_refused = Some((prefix.to_string(), ip)),
+                )
+                .await;
+            if let Some((prefix, ip)) = ip_refused {
+                if parts.extensions.get::<IpRefusalLogged>().is_none() {
+                    log_ip_refusal(&prefix, ip);
+                    parts.extensions.insert(IpRefusalLogged);
+                }
+            }
+            if let Some(mut opt_job_authed) = resolved {
                 let path = original_uri.path();
                 let method = parts.method.as_str();
-                if workspace_id.is_none() && opt_job_authed.job_id.is_some() {
-                    if let Err(err) = crate::scopes::check_job_token_for_global_route(path, method)
-                    {
-                        return Err((err, parts));
-                    }
+                if let Err(err) = check_route_layer(
+                    &cache.db,
+                    &mut opt_job_authed,
+                    workspace_id.as_deref(),
+                    path,
+                    method,
+                )
+                .await
+                {
+                    return Err((err, parts));
                 }
-                let authed = &mut opt_job_authed.authed;
-                if authed.scopes.is_some() {
-                    transform_old_scope_to_new_scope(authed.scopes.as_mut());
-
-                    if let Err(err) = crate::scopes::check_scopes_for_route(
-                        authed.scopes.as_deref(),
-                        path,
-                        method,
-                    ) {
-                        return Err((err, parts));
-                    }
-                }
-                if authed.read_only {
-                    // MCP transport runs over POST (streamable HTTP / SSE handshake),
-                    // so the middleware can't safely reject mutating methods on it —
-                    // the MCP runner itself filters out write tools and rejects
-                    // mutating tool calls for read-only tokens. Narrow to the actual
-                    // transport endpoints: anything else under `/api/mcp/*` (OAuth
-                    // approve, token exchange, client registration) must still go
-                    // through the read-only check, otherwise a read-only token
-                    // could approve an OAuth flow that mints a new non-read-only
-                    // token.
-                    let is_mcp_transport = path == "/api/mcp/gateway"
-                        || (path.starts_with("/api/mcp/w/")
-                            && (path.ends_with("/mcp")
-                                || path.ends_with("/sse")
-                                || path.ends_with("/list_tools")));
-                    if !is_mcp_transport {
-                        if let Err(err) = crate::scopes::check_read_only_for_route(path, method) {
-                            return Err((err, parts));
-                        }
-                    }
-                }
+                let authed = &opt_job_authed.authed;
                 parts.extensions.insert(authed.clone());
 
                 Span::current().record("username", &authed.username.as_str());
@@ -1185,12 +1607,75 @@ pub async fn resolve_opt_job_authed(
                 if let Some(workspace_id) = workspace_id {
                     Span::current().record("workspace_id", &workspace_id);
                 }
+                // Separate from the ApiAuthed insert above, which handlers taking
+                // `Extension<ApiAuthed>` read.
+                parts.extensions.insert(opt_job_authed.clone());
                 return Ok((opt_job_authed, parts));
             }
         }
     }
+    if let Some(ForeignCookieRefused(message)) = parts.extensions.get() {
+        let message = message.clone();
+        return Err((Error::PermissionDenied(message), parts));
+    }
     BRUTE_FORCE_COUNTER.increment().await;
     Err((Error::NotAuthorized("Unauthorized".to_string()), parts))
+}
+
+/// The route checks every request passes before its handler runs: job-token confinement,
+/// scopes and `read_only`. `workspace_id` is the request's workspace, `None` on a global route.
+/// Normalizes `opt_job_authed`'s scopes in place, as handlers then read them. Token
+/// introspection calls this to report a verdict, so a check added to the route layer belongs
+/// here rather than beside the call in `resolve_opt_job_authed`.
+pub async fn check_route_layer(
+    db: &DB,
+    opt_job_authed: &mut OptJobAuthed,
+    workspace_id: Option<&str>,
+    path: &str,
+    method: &str,
+) -> windmill_common::error::Result<()> {
+    if workspace_id.is_none() && opt_job_authed.job_id.is_some() {
+        crate::scopes::check_job_token_for_global_route(path, method)?;
+    }
+    let own_job_runtime_route = match opt_job_authed.job_id {
+        Some(job_id) if opt_job_authed.authed.scopes.is_some() => {
+            crate::scopes::is_own_job_runtime_route(path, method, job_id)
+                || match crate::scopes::flow_run_read_route_job(path, method) {
+                    Some(target) => job_in_same_flow_run(db, job_id, target).await,
+                    None => false,
+                }
+        }
+        _ => false,
+    };
+    let authed = &mut opt_job_authed.authed;
+    if authed.scopes.is_some() && !own_job_runtime_route {
+        transform_old_scope_to_new_scope(authed.scopes.as_mut());
+        if let Some(w_id) = workspace_id {
+            expand_filter_tags_for_dev_workspace(db, w_id, authed.scopes.as_mut()).await;
+        }
+        crate::scopes::check_scopes_for_route(authed.scopes.as_deref(), path, method)?;
+    }
+    if authed.read_only {
+        // MCP transport runs over POST (streamable HTTP / SSE handshake),
+        // so the middleware can't safely reject mutating methods on it —
+        // the MCP runner itself filters out write tools and rejects
+        // mutating tool calls for read-only tokens. Narrow to the actual
+        // transport endpoints: anything else under `/api/mcp/*` (OAuth
+        // approve, token exchange, client registration) must still go
+        // through the read-only check, otherwise a read-only token
+        // could approve an OAuth flow that mints a new non-read-only
+        // token.
+        let is_mcp_transport = path == "/api/mcp/gateway"
+            || path == "/api/mcp"
+            || (path.starts_with("/api/mcp/w/")
+                && (path.ends_with("/mcp")
+                    || path.ends_with("/sse")
+                    || path.ends_with("/list_tools")));
+        if !is_mcp_transport {
+            crate::scopes::check_read_only_for_route(path, method)?;
+        }
+    }
+    Ok(())
 }
 
 /// Returns the override and whether it names the token's *label* rather than the entity that
@@ -1310,4 +1795,101 @@ pub async fn list_tokens_internal(
     };
 
     Ok(Json(tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_log_reports_once_per_interval_with_the_count() {
+        let log = RefusalLog::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(log.note("tok_a", t0), Some(1));
+        for _ in 0..4 {
+            assert_eq!(
+                log.note("tok_a", t0 + std::time::Duration::from_secs(1)),
+                None
+            );
+        }
+        // A token of its own is not held back by another's suppression.
+        assert_eq!(log.note("tok_b", t0), Some(1));
+        // The four suppressed refusals plus this one.
+        assert_eq!(log.note("tok_a", t0 + REFUSAL_LOG_INTERVAL), Some(5));
+        assert_eq!(log.note("tok_a", t0 + REFUSAL_LOG_INTERVAL), None);
+    }
+
+    #[test]
+    fn filter_tags_reach_their_dev_workspace_form() {
+        let mut scopes = vec![
+            "jobs:read".to_string(),
+            "if_jobs:filter_tags:gpu,bash-dev".to_string(),
+        ];
+        expand_filter_tags_with_dev_suffix(&mut scopes, "-dev");
+        assert_eq!(
+            scopes,
+            vec!["jobs:read", "if_jobs:filter_tags:gpu,gpu-dev,bash-dev"]
+        );
+    }
+
+    /// Dropping the `AUTH_CACHE` entry between the two resolutions is what makes a memo
+    /// hit observable: only a working memo can answer the second one.
+    #[tokio::test]
+    async fn resolve_opt_job_authed_is_memoized() {
+        // Never connected: an AUTH_CACHE hit resolves without a query, and AuthCache
+        // only needs the handle to exist. Without the timeout a regression — which
+        // falls through to a real lookup — spends sqlx's 30s default failing.
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://memo@127.0.0.1:1/memo")
+            .expect("lazy pool");
+
+        let token = "memo_guard_token";
+        // Workspace-scoped: a job token on a workspace-less route is refused by
+        // check_job_token_for_global_route before the memo is ever taken.
+        let key = ("memo_workspace".to_string(), token.to_string());
+        let job_id = uuid::Uuid::from_u128(0x6d656d6f);
+        AUTH_CACHE.insert(
+            key.clone(),
+            ExpiringAuthCache {
+                authed: ApiAuthed {
+                    email: "memo@windmill.dev".to_string(),
+                    username: "memo".to_string(),
+                    ..Default::default()
+                },
+                expiry: chrono::Utc::now() + chrono::Duration::hours(1),
+                job_id: Some(job_id),
+            },
+        );
+
+        #[cfg(feature = "enterprise")]
+        let cache = AuthCache::new(db, None, None);
+        #[cfg(not(feature = "enterprise"))]
+        let cache = AuthCache::new(db, None);
+
+        let mut parts = http::Request::builder()
+            .uri("/api/w/memo_workspace/jobs/list")
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        parts.extensions.insert(Arc::new(cache));
+
+        let (_, parts) = resolve_opt_job_authed(parts)
+            .await
+            .map_err(|(e, _)| e)
+            .expect("first resolution");
+
+        AUTH_CACHE.remove(&key);
+
+        let (second, _) = resolve_opt_job_authed(parts)
+            .await
+            .map_err(|(e, _)| e)
+            .expect("second resolution must hit the memo, not re-resolve");
+        assert_eq!(second.authed.username, "memo");
+        // The wrapper must survive whole: memoizing only the inner ApiAuthed and
+        // rebuilding around it drops the provenance forbid_elevated_job_token gates on.
+        assert_eq!(second.job_id, Some(job_id));
+    }
 }

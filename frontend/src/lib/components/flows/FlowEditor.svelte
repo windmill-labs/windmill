@@ -4,6 +4,7 @@
 	import FlowEditorPanel from './content/FlowEditorPanel.svelte'
 	import { agentEditorTarget, type AgentEditorTarget } from './agentEditorStore.svelte'
 	import AgentEditorModal from './content/AgentEditorModal.svelte'
+	import { repointLinkedAgent } from './linkedAgentDrafts'
 	import FlowModuleSchemaMap from './map/FlowModuleSchemaMap.svelte'
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import WindmillIcon from '../icons/WindmillIcon.svelte'
@@ -37,16 +38,17 @@
 	import { Button } from '../common'
 	import { MousePointerClick, X } from 'lucide-svelte'
 	import FlowPanelPlacementPicker from './common/FlowPanelPlacementPicker.svelte'
-	import { prefersSessionHandoff } from '../copilot/chat/global/gate'
 	import { openSourceInSession } from '$lib/components/sessions/sessionSwitch.svelte'
-	import { userStore, workspaceStore } from '$lib/stores'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+
+	const operatingWorkspace = useOperatingWorkspace()
 	const { flowStore, selectionManager, pathStore, opWorkspace } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 	// Flow paths repeat across workspaces, and a session keeps every tab it has visited alive, so two
 	// editors can hold the same path at once. Both halves are needed to tell them apart.
-	let editorWorkspace = $derived(opWorkspace?.() ?? $workspaceStore)
+	let editorWorkspace = $derived(opWorkspace?.() ?? $operatingWorkspace)
 	function targetWorkspace(t: AgentEditorTarget): string | undefined {
-		return t.workspace ?? $workspaceStore
+		return t.workspace ?? $operatingWorkspace
 	}
 
 	const sessionScopedManager = getContext<AIChatManager>('aiChatManager')
@@ -55,7 +57,6 @@
 	interface Props {
 		loading: boolean
 		disableStaticInputs?: boolean
-		disableTutorials?: boolean
 		disableAi?: boolean
 		disableSettings?: boolean
 		disabledFlowInputs?: boolean
@@ -72,9 +73,7 @@
 		onEditInput?: ((moduleId: string, key: string) => void) | undefined
 		forceTestTab?: Record<string, boolean>
 		highlightArg?: Record<string, string | undefined>
-		aiChatOpen?: boolean
 		showFlowAiButton?: boolean
-		toggleAiChat?: () => void
 		sessionOpen?: OpenInSessionSource
 		localModuleStates?: Record<string, GraphModuleState>
 		testModuleStates?: ModulesTestStates
@@ -99,7 +98,6 @@
 	let {
 		loading,
 		disableStaticInputs = false,
-		disableTutorials = false,
 		disableAi = false,
 		disableSettings = false,
 		disabledFlowInputs = false,
@@ -114,9 +112,7 @@
 		highlightArg,
 		localModuleStates = {},
 		testModuleStates = undefined,
-		aiChatOpen,
 		showFlowAiButton,
-		toggleAiChat,
 		sessionOpen,
 		isOwner,
 		onTestFlow,
@@ -298,8 +294,8 @@
 		aiChatManager.flowOptions = options
 	})
 
-	// The step exists but is empty, so name it: a GLOBAL-mode request carries no
-	// implicit "current step" the way the old SCRIPT-mode generateStep did.
+	// The step exists but is empty, so name it: a GLOBAL-mode request carries no implicit
+	// "current step".
 	function stepInstructionsPrompt(moduleId: string, instructions: string): string {
 		return `Write the code for step \`${moduleId}\` of the flow open in the editor:\n\n${instructions}`
 	}
@@ -329,6 +325,13 @@
 			aiChatManager.changeMode(AIMode.NAVIGATOR)
 		}
 	})
+
+	// The docked scroller outlives the selection, so without this a step opens at the scroll
+	// position of the one selected before it.
+	function scrollToTopOnSelect(node: HTMLElement) {
+		selectionManager.getSelectedId()
+		node.scrollTop = 0
+	}
 </script>
 
 {#snippet panelBody()}
@@ -391,7 +394,6 @@
 						bind:this={flowModuleSchemaMap}
 						controlsPosition={compactGraphOverlay ? 'bottom' : 'top'}
 						{disableStaticInputs}
-						{disableTutorials}
 						{disableAi}
 						{disableSettings}
 						{smallErrorHandler}
@@ -400,14 +402,9 @@
 						on:reload
 						on:generateStep={({ detail }) => {
 							// The step is already inserted; the prompt describes what it should
-							// contain. Hand it to a session opened on that step rather than the
-							// docked chat, which sessions leave unmounted. Sent on arrival: the
+							// contain. Hand it to a session opened on that step. Sent on arrival: the
 							// user already said what they wanted in the description field.
-							if (
-								!sessionScopedManager &&
-								sessionOpen &&
-								prefersSessionHandoff($userStore?.operator)
-							) {
+							if (!sessionScopedManager && sessionOpen) {
 								void openSourceInSession(sessionOpen, {
 									previewParams: { selected: detail.moduleId },
 									seedPrompt: stepInstructionsPrompt(detail.moduleId, detail.instructions),
@@ -419,24 +416,15 @@
 							// Not `generateStep` — that forces the request into SCRIPT mode, and
 							// changeMode is persistent, so it would strand the session outside
 							// GLOBAL. Global mode writes step code through set_flow_module_code.
-							if (sessionScopedManager) {
-								sessionScopedManager.sendOrQueue(
-									stepInstructionsPrompt(detail.moduleId, detail.instructions)
-								)
-								return
-							}
-							if (!aiChatManager.open) {
-								aiChatManager.openChat()
-							}
-							aiChatManager.generateStep(detail.moduleId, detail.lang, detail.instructions)
+							sessionScopedManager?.sendOrQueue(
+								stepInstructionsPrompt(detail.moduleId, detail.instructions)
+							)
 						}}
 						{onTestUpTo}
 						{onEditInput}
 						{localModuleStates}
 						{testModuleStates}
-						{aiChatOpen}
 						{showFlowAiButton}
-						{toggleAiChat}
 						{sessionOpen}
 						{isOwner}
 						{onTestFlow}
@@ -454,9 +442,10 @@
 			</div>
 		</Pane>
 		{#if panelMode === 'docked'}
-			<!-- Panels manage their own scrolling, so the pane must not scroll as well or a second
-			     scrollbar appears beside theirs. `!` because splitpanes' own `overflow: auto` rule
-			     has equal specificity and wins on cascade order. -->
+			<!-- The wrapper around the panel body scrolls, not the pane: scrolling the pane would
+			     carry the placement strip away. A panel with its own scrolling must fill the wrapper
+			     exactly, or a second scrollbar appears. `!` because splitpanes' own `overflow: auto`
+			     rule has equal specificity and wins on cascade order. -->
 			<Pane class="relative z-10 !overflow-hidden" size={50} minSize={20}>
 				{#if loading}
 					<div class="w-full h-full">
@@ -464,23 +453,21 @@
 							<WindmillIcon height="40px" width="40px" spin="fast" />
 						</div>
 					</div>
-				{:else if modalPanel}
+				{:else}
 					<div class="flex h-full flex-col">
 						<!-- Fallback for panels without a card header hosting the placement
 						     picker: a slim strip so moving the panel stays reachable. Toggled
 						     around a stable panelBody — re-parenting it would re-mount
 						     the claiming header and loop. -->
-						{#if detachClaims === 0}
+						{#if modalPanel && detachClaims === 0}
 							<div class="flex items-center justify-end border-b px-1">
 								<FlowPanelPlacementPicker variant="header" />
 							</div>
 						{/if}
-						<div class="min-h-0 flex-1">
+						<div class="min-h-0 flex-1 overflow-auto" {@attach scrollToTopOnSelect}>
 							{@render panelBody()}
 						</div>
 					</div>
-				{:else}
-					{@render panelBody()}
 				{/if}
 			</Pane>
 		{/if}
@@ -554,4 +541,5 @@
 <AgentEditorModal
 	enableAi={!disableAi}
 	owns={(t) => t.host?.flowPath === $pathStore && targetWorkspace(t) === editorWorkspace}
+	onRenamed={(from, to) => repointLinkedAgent(flowStore.val.value, from, to)}
 />

@@ -9,15 +9,17 @@ import { expect, test, describe, afterAll, beforeEach, mock } from "bun:test";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mockServices } from "./mock_services.ts";
 
 let updateScheduleCalls: any[] = [];
 let remotePermissionedAs: string | undefined = "u/svc";
+let remoteScriptPath = "u/admin/script";
 
 const REMOTE_SCHEDULE = () => ({
   path: "u/admin/sched",
   schedule: "0 0 */6 * * *",
   timezone: "Etc/UTC",
-  script_path: "u/admin/script",
+  script_path: remoteScriptPath,
   is_flow: false,
   args: {},
   enabled: false,
@@ -45,7 +47,7 @@ afterAll(() => {
   }
 });
 
-await mockModule("../gen/services.gen.ts", () => ({
+mockServices({
   getSchedule: async () => REMOTE_SCHEDULE(),
   updateSchedule: async (a: unknown) => {
     updateScheduleCalls.push(a);
@@ -56,7 +58,7 @@ await mockModule("../gen/services.gen.ts", () => ({
     is_admin: true,
     groups: [],
   }),
-}));
+});
 
 await mockModule("../src/core/context.ts", (real) => ({
   ...real,
@@ -73,8 +75,8 @@ await mockModule("../src/core/auth.ts", (real) => ({
   requireLogin: async () => ({}),
 }));
 
-const scheduleCommand = (await import("../src/commands/schedule/schedule.ts"))
-  .default;
+const scheduleModule = await import("../src/commands/schedule/schedule.ts");
+const scheduleCommand = scheduleModule.default;
 
 async function pushIn(wmillYamlTail: string): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "windmill_sched_push_"));
@@ -106,6 +108,7 @@ describe("wmill schedule push ownership", () => {
   beforeEach(() => {
     updateScheduleCalls = [];
     remotePermissionedAs = "u/svc";
+    remoteScriptPath = "u/admin/script";
   });
 
   test("keeps the remote's permissioned_as under syncBehavior v1", async () => {
@@ -140,4 +143,20 @@ describe("wmill schedule push ownership", () => {
     expect(body.permissioned_as).toBeUndefined();
     expect(body.preserve_permissioned_as).toBeUndefined();
   });
+
+  for (const [server, stored] of [
+    ["a current server", "u/admin/script"],
+    ["an older server", "/u/admin/script"],
+  ]) {
+    test(`a target written with one leading slash matches what ${server} stores (${stored})`, async () => {
+      remoteScriptPath = stored;
+      const { permissioned_as: _, path: __, ...remote } = REMOTE_SCHEDULE();
+      await scheduleModule.pushSchedule("w", "u/admin/sched.schedule.yaml", undefined, {
+        ...remote,
+        script_path: "/u/admin/script",
+      } as any);
+
+      expect(updateScheduleCalls).toHaveLength(0);
+    });
+  }
 });

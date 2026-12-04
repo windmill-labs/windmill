@@ -1,13 +1,13 @@
 <script lang="ts">
 	import {
+		FlowService,
 		ScriptService,
 		type AiAgent,
+		type AiDecision,
 		type FlowModule,
 		type InputTransform,
-		type JavascriptTransform,
 		type Job
 	} from '$lib/gen'
-	import { workspaceStore } from '$lib/stores'
 	import { getScriptByPath } from '$lib/scripts'
 	import { getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from './flows/types'
@@ -20,8 +20,17 @@
 		normalizeAgentRef,
 		type LinkedAgentDraft
 	} from './flows/linkedAgentDrafts'
-	import { AGENT_FLOW_LOCAL_KEYS } from './flows/agentResourceUtils'
+	import { AGENT_LINKED_STEP_KEYS } from './flows/agentResourceUtils'
+	import { AGENT_OVERRIDE_KEYS, agentTestInputTransforms } from './flows/agentFormFields'
 	import { sendUserToast } from '$lib/toast'
+	import { quickjsReady } from '$lib/utils/quickjsEval.svelte'
+	import {
+		useOperatingUser,
+		useOperatingWorkspace
+	} from '$lib/components/operatingWorkspace.svelte'
+	import { previewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		mod: FlowModule
@@ -53,9 +62,19 @@
 	} = getContext<FlowEditorContext>('FlowEditorContext')
 
 	let previewBase = $derived($pathStore ?? '')
+	const operatingUser = useOperatingUser()
+	// A step runs as the flow does, so its test does too; a workspace script with its own
+	// `on_behalf_of` runs as that instead, in the flow as here.
+	let onBehalfOf = $derived(
+		previewOnBehalfOf(
+			operatingUser.current,
+			flowStore?.val?.on_behalf_of,
+			flowStore?.val?.on_behalf_of_email
+		)
+	)
 
 	// Acting workspace when the flow editor runs in an AI session; else the nav workspace.
-	let opWs = $derived(opWorkspace?.() ?? $workspaceStore)
+	let opWs = $derived(opWorkspace?.() ?? $operatingWorkspace)
 
 	let jobLoader: JobLoader | undefined = $state(undefined)
 	let jobProgressReset: () => void = () => {}
@@ -65,7 +84,8 @@
 	// that follow each flow edit stay quiet, so without this a failing expression is silently
 	// `undefined` in what the run is built from. Manually edited args are preserved across the
 	// refresh by `initializeFromSchema`.
-	export function runTestWithStepArgs() {
+	export async function runTestWithStepArgs() {
+		await quickjsReady()
 		stepsInputArgs?.updateStepArgs(
 			mod.id,
 			flowStateStore.val,
@@ -121,7 +141,8 @@
 				previewBase,
 				undefined,
 				devTempScriptRefs?.(),
-				timeout
+				timeout,
+				{ onBehalfOf }
 			)
 		} else if (val.type == 'script') {
 			const script = val.hash
@@ -139,10 +160,32 @@
 				previewBase,
 				undefined,
 				undefined,
-				timeout
+				timeout,
+				{
+					onBehalfOf:
+						previewOnBehalfOf(
+							operatingUser.current,
+							script.on_behalf_of,
+							script.on_behalf_of_email
+						) ?? onBehalfOf
+				}
 			)
 		} else if (val.type == 'flow') {
-			await jobLoader?.runFlowByPath(val.path, args, callbacks)
+			// Routed as a run routes the step (`resolve_flow_step_tag`): a parent on a tag of its own
+			// imposes it, unless it preserves step tags and the step has one.
+			const ownParentTag = flowStore?.val?.tag
+			const parentTag =
+				ownParentTag && ownParentTag !== 'flow' && ownParentTag !== `flow-${opWs}`
+					? ownParentTag
+					: undefined
+			let tag = val.tag_override || undefined
+			if (parentTag && flowStore?.val?.value?.preserve_step_tags) {
+				tag ??=
+					(await FlowService.getFlowByPath({ workspace: opWs!, path: val.path })).tag || parentTag
+			} else if (parentTag) {
+				tag = parentTag
+			}
+			await jobLoader?.runFlowByPath(val.path, args, callbacks, tag)
 		} else if (val.type == 'aiagent') {
 			const { schema } = await loadSchemaFromModule(mod, opWs)
 
@@ -170,31 +213,25 @@
 			}
 			const agentVal = draft ? inlineAgentDraft(val, draft.args) : val
 
-			// `args` is built from the whole AI agent schema whatever the step is, so on a linked step
-			// it carries every brain key as undefined even though the form renders only the flow-local
-			// ones (`flowLocalAgentSchema`). Overlaying those would shadow the brain the draft just
-			// supplied with nothing, so an inlined step takes only the inputs its form actually offers.
-			const formKeys = draft ? (AGENT_FLOW_LOCAL_KEYS as readonly string[]) : Object.keys(args)
-
+			// `args` spans the whole AI agent schema, so on a linked step it carries every brain key as
+			// undefined; overlaying those would shadow the draft's brain, so an inlined step takes only
+			// the inputs its form offers.
 			// The test form only covers the schema it was given, and for a standalone agent that may be
 			// the flow-local one (the agent editor shows the brain in its own form, not here). Take the
 			// brain from the module as authored and let the form's own keys win over it, so an edit made
 			// in the form after the test panel mounted is what runs. A linked agent needs none of this:
 			// the server reads its brain from the resource.
-			const inputTransforms: { [key: string]: JavascriptTransform | InputTransform } = {
-				...(agentVal.agent
-					? {}
-					: ((agentVal.input_transforms ?? {}) as Record<string, InputTransform>)),
-				...Object.fromEntries(
-					formKeys.map((key) => [
-						key,
-						{
-							expr: `flow_input.${key}`,
-							type: 'javascript'
-						}
-					])
+			const inputTransforms = agentTestInputTransforms(
+				agentVal.agent ? {} : ((agentVal.input_transforms ?? {}) as Record<string, InputTransform>),
+				args,
+				// An override the step does not hold is left out: fed from the form it would arrive as an
+				// authored empty value, which clears the agent's saved effort.
+				(draft ? AGENT_LINKED_STEP_KEYS : Object.keys(args)).filter(
+					(key) =>
+						!(AGENT_OVERRIDE_KEYS as readonly string[]).includes(key) ||
+						val.input_transforms?.[key] != undefined
 				)
-			}
+			)
 
 			await jobLoader?.runFlowPreview(
 				args,
@@ -220,7 +257,31 @@
 					schema
 				},
 				callbacks,
-				previewBase
+				previewBase,
+				onBehalfOf
+			)
+		} else if (val.type == 'aidecision') {
+			const { schema } = await loadSchemaFromModule(mod, opWs)
+			const inputTransforms = Object.fromEntries(
+				Object.keys(args).map((key) => [key, { expr: `flow_input.${key}`, type: 'javascript' }])
+			) as AiDecision['input_transforms']
+			await jobLoader?.runFlowPreview(
+				args,
+				{
+					value: {
+						modules: [
+							{
+								id: mod.id,
+								value: { type: 'aidecision', input_transforms: inputTransforms, tag: val.tag }
+							}
+						]
+					},
+					summary: '',
+					schema
+				},
+				callbacks,
+				previewBase,
+				onBehalfOf
 			)
 		} else {
 			throw Error('Not supported module type')

@@ -19,7 +19,6 @@ import {
 	buildSchemaForTool,
 	buildTestRunArgs,
 	buildContextString,
-	applyCodePiecesToFlowModules,
 	SPECIAL_MODULE_IDS,
 	formatScriptLintResult,
 	type ScriptLintResult,
@@ -42,7 +41,7 @@ import {
 import { flowModuleSchema } from './openFlowZod.gen'
 import { collectAllFlowModuleIdsFromModules } from '$lib/components/flows/flowTree'
 import {
-	buildEditableFlowJson as buildEditableFlowJsonBase,
+	buildEditableFlowJson,
 	FLOW_VALUE_SETTINGS_KEYS,
 	pickFlowValueSettings,
 	validateEditableFlowJson,
@@ -78,27 +77,6 @@ function formatEmptyInlineScriptWarning({
 }
 
 /**
- * Build the agent-facing compact view of a flow, with editor-only post-processing
- * (insert `[#START]` / `[#END]` markers around code pieces selected as context).
- * Delegates to the shared `buildEditableFlowJson` for the rest.
- */
-function buildEditableFlowJson(
-	flow: ExtendedOpenFlow,
-	inlineScriptSession?: InlineScriptSession,
-	selectedContext: ContextElement[] = []
-): EditableFlowJson {
-	const json = buildEditableFlowJsonBase(
-		{ value: flow.value, schema: flow.schema },
-		inlineScriptSession
-	)
-	const codePieces = selectedContext.filter((c) => c.type === 'flow_module_code_piece')
-	if (codePieces.length === 0) {
-		return json
-	}
-	return { ...json, modules: applyCodePiecesToFlowModules(codePieces, json.modules) }
-}
-
-/**
  * Helper interface for AI chat flow operations
  *
  * Note: AI chat is only responsible for setting the beforeFlow snapshot when making changes.
@@ -120,6 +98,9 @@ export interface FlowAIChatHelpers {
 	setCode: (id: string, code: string) => Promise<void>
 	setFlowJson: (update: FlowJsonUpdate) => Promise<FlowJsonUpdateResult>
 	getFlowInputsSchema: () => Promise<Record<string, any>>
+	/** False when the host locked the flow inputs (`customUi.aiFlowInputs`): `setFlowJson` then
+	 * refuses any schema change. */
+	canEditFlowInputs: () => boolean
 	/** Update exprsToSet store for InputTransformForm components (only if module is selected) */
 	updateExprsToSet: (id: string, inputTransforms: Record<string, InputTransform>) => void
 
@@ -135,6 +116,10 @@ export interface FlowAIChatHelpers {
 
 	/** Run a test of the current flow using the UI's preview mechanism */
 	testFlow: (args?: Record<string, any>, conversationId?: string) => Promise<string | undefined>
+
+	/** The path this editor's draft is stored under. Tells a caller which of several mounted
+	 * editors is the one an active-editor context names. */
+	getStoragePath: () => string | undefined
 
 	/** Get lint errors from a specific module (focuses it first, waits for Monaco to analyze) */
 	getLintErrors: (moduleId: string) => Promise<ScriptLintResult>
@@ -298,7 +283,7 @@ const patchFlowJsonToolDef = createToolDef(
 	'patch_flow_json',
 	'Make a quick exact text edit in the current compact flow JSON. Prefer this for small localized changes; use set_flow_json for larger structural rewrites.'
 )
-// Will be overridden by setSchema
+// Replaced per chat by schemaFor
 const testRunFlowSchema = z.object({
 	args: z
 		.object({})
@@ -369,6 +354,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 	{
 		def: resourceTypeToolDef,
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, toolId, workspace, toolCallbacks }) => {
 			const parsedArgs = resourceTypeToolSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, {
@@ -388,6 +374,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 	{
 		def: getInstructionsForCodeGenerationToolDef,
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, toolId, toolCallbacks }) => {
 			const parsedArgs = getInstructionsForCodeGenerationToolSchema.parse(args)
 			const langContext = getLangContext(parsedArgs.language, {
@@ -401,6 +388,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 	},
 	{
 		def: testRunFlowToolDef,
+		testRun: 'flow',
 		fn: async function ({ args, workspace, helpers, toolCallbacks, toolId }) {
 			const { flow } = helpers.getFlowAndSelectedId()
 
@@ -431,13 +419,13 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 				contextName: 'flow'
 			})
 		},
-		setSchema: async function (helpers: FlowAIChatHelpers) {
-			await buildSchemaForTool(this.def, async () => {
-				const flowInputsSchema = await helpers.getFlowInputsSchema()
-				return flowInputsSchema
-			})
+		schemaFor: async (helpers: FlowAIChatHelpers) => {
+			const def = structuredClone(testRunFlowToolDef)
+			await buildSchemaForTool(def, () => helpers.getFlowInputsSchema())
+			return def
 		},
 		requiresConfirmation: true,
+		confirmAction: 'run',
 		confirmationMessage: 'Run a test of the current flow',
 		showDetails: true,
 		autoCollapseDetails: false
@@ -445,6 +433,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 	{
 		// set strict to false to avoid issues with open ai models
 		def: testRunStepToolDef,
+		testRun: 'flow',
 		fn: async ({ args, workspace, helpers, toolCallbacks, toolId }) => {
 			const { flow } = helpers.getFlowAndSelectedId()
 
@@ -461,6 +450,18 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 			const stepId = args.stepId
 			const stepArgs = args.args || {}
 
+			// An agent step runs on the step's own configuration with this run's changes on top, which
+			// the global chat's run form assembles; this tool sends only what the model named.
+			if (findModuleInFlow(flow.value, stepId)?.value.type === 'aiagent') {
+				toolCallbacks.setToolStatus(toolId, {
+					content: `Step "${stepId}" is an AI agent step`,
+					error: 'AI agent steps cannot be tested from this chat'
+				})
+				throw new Error(
+					'AI agent steps cannot be tested from this chat. Test it from the step\'s "Test this step" tab.'
+				)
+			}
+
 			return executeFlowStepTestRun({
 				flowValue: flow.value,
 				stepId,
@@ -471,6 +472,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 			})
 		},
 		requiresConfirmation: true,
+		confirmAction: 'run',
 		confirmationMessage: (args) => `Run a test of step "${args?.stepId ?? ''}"`,
 		showDetails: true,
 		autoCollapseDetails: false
@@ -478,6 +480,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 	{
 		def: inspectInlineScriptToolDef,
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, helpers, toolCallbacks, toolId }) => {
 			const parsedArgs = inspectInlineScriptSchema.parse(args)
 			const moduleId = parsedArgs.moduleId
@@ -542,7 +545,9 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 			// Snapshot the current flow with a fresh session so the compact JSON matches what the model saw,
 			// then copy extracted inline scripts back into the helper session before applying the patch.
 			const inlineScriptSession = createInlineScriptSession()
-			const currentFlowJson = JSON.stringify(buildEditableFlowJson(flow, inlineScriptSession))
+			const currentFlowJson = JSON.stringify(
+				buildEditableFlowJson({ value: flow.value, schema: flow.schema }, inlineScriptSession)
+			)
 
 			toolCallbacks.setToolStatus(toolId, {
 				content: 'Applying JSON patch...'
@@ -815,6 +820,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 	{
 		def: getLintErrorsToolDef,
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, helpers, toolCallbacks, toolId }) => {
 			const parsedArgs = getLintErrorsSchema.parse(args)
 
@@ -839,7 +845,9 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 ]
 
 export function prepareFlowSystemMessage(customPrompt?: string): ChatCompletionSystemMessageParam {
-	// Get base flow documentation from centralized prompts (includes FLOW_BASE, OPENFLOW_SCHEMA, RESOURCE_TYPES)
+	// Flow domain guidance (module shapes, loops, groups, AI agent tools…) is FLOW_BASE, shared with
+	// global mode and the CLI's write-flow skill: it belongs in system_prompts/base/flow-base.md.
+	// This prompt adds only the flow editor's tools.
 	const flowBaseContext = getFlowPrompt()
 
 	// Chat-specific tool instructions
@@ -908,16 +916,8 @@ Use the \`set_flow_json\` tool to set the entire flow structure at once. Provide
 - \`schema\`: Flow input schema in JSON Schema format (optional)
 - \`preprocessor_module\`: Special module that runs before \`modules\` (optional, separate from \`modules\`)
 - \`failure_module\`: Special module that runs on failure (optional, separate from \`modules\`)
-- \`groups\`: Array of semantic groups for organizing modules in the editor (optional, but **strongly recommended** — proactively segment any non-trivial flow into groups so it reads clearly; don't wait to be asked). Each group has \`summary\` (display name), \`note\` (markdown description shown below the group header — attached directly to the group, not a separate sticky note), \`autocollapse\`, \`start_id\`, \`end_id\`, and \`color\`. \`start_id\` and \`end_id\` must reference existing module IDs in the flow (not \`preprocessor\` or \`failure\`). \`color\` MUST be one of these exact names: \`yellow\`, \`blue\`, \`green\`, \`purple\`, \`pink\`, \`orange\`, \`red\`, \`cyan\`, \`lime\`, \`gray\` — do NOT use hex codes, CSS colors, or any other strings. Omit \`color\` entirely if no preference and the editor will assign one automatically. Groups do not affect execution — they provide naming and collapsibility in the editor. Pass \`null\` to clear existing groups.
-- \`notes\`: Array of free-floating sticky notes shown in the editor (optional). Each note has \`id\` (unique string), \`text\` (markdown content), \`color\` (same palette as groups: \`yellow\`, \`blue\`, \`green\`, \`purple\`, \`pink\`, \`orange\`, \`red\`, \`cyan\`, \`lime\`, \`gray\` — never hex codes), and optional \`position\` {x, y} / \`size\` {width, height} (omit both — the editor auto-places and sizes the note). Always set \`type\` to \`free\`. The \`group\` note type is **deprecated** — do not create group notes; use the \`groups\` field to segment a flow instead. Notes are documentation only and do not affect execution. Pass \`null\` to clear existing notes.
-
-### When to use notes vs groups
-
-**Strongly prefer \`groups\` to organize flows.** Groups are the primary way to make a flow readable: whenever a flow has more than a couple of steps, or any time consecutive steps form a logical stage (e.g. "fetch", "transform", "notify"), segment them into \`groups\`. Each group spans a range of steps (\`start_id\`..\`end_id\`), carries its own \`summary\`, \`note\` (markdown under the group header), and \`color\`, and can be collapsed. Proactively add or update groups when building or restructuring a flow — do not wait to be asked. Aim for every meaningful step to belong to a semantic group.
-
-- **\`groups\` (default, use liberally):** segment a flow into labelled semantic sections. This is the main organizational tool — reach for it on essentially any non-trivial flow, not just "complex" ones.
-- **\`notes\` (free sticky notes, use sparingly):** reserve for important flow-wide information that does not belong to a specific span of steps — overall purpose, key assumptions, warnings, or TODOs. Usually a single note is enough; do not use notes to label sequences of steps (that is what \`groups\` are for).
-- Do **not** use \`group\`-type notes (deprecated) — \`groups\` is the supported way to group steps.
+- \`groups\`: Array of semantic groups (optional, but add them to any non-trivial flow without being asked; see "Organizing Flows: Groups and Notes" below). Pass \`null\` to clear existing groups.
+- \`notes\`: Array of free-floating sticky notes (optional; see the same section). Pass \`null\` to clear existing notes.
 
 **Example - Simple flow:**
 \`\`\`javascript
@@ -1188,7 +1188,8 @@ export function prepareFlowUserMessage(
 	instructions: string,
 	flowAndSelectedId?: { flow: ExtendedOpenFlow; selectedId: string },
 	selectedContext: ContextElement[] = [],
-	inlineScriptSession?: InlineScriptSession
+	inlineScriptSession?: InlineScriptSession,
+	options: { flowInputsLocked?: boolean } = {}
 ): ChatCompletionUserMessageParam {
 	const flow = flowAndSelectedId?.flow
 	const selectedId = flowAndSelectedId?.selectedId
@@ -1209,7 +1210,10 @@ ${instructions}`
 
 	// Clear the inline script store and extract inline scripts for token optimization
 	scriptSession?.clear()
-	const editableFlowJson = buildEditableFlowJson(flow, scriptSession, selectedContext)
+	const editableFlowJson = buildEditableFlowJson(
+		{ value: flow.value, schema: flow.schema },
+		scriptSession
+	)
 
 	let flowContent = `## CURRENT FLOW JSON COMPACT:
 \`\`\`json
@@ -1220,6 +1224,11 @@ currently selected step:
 ${selectedId}`
 
 	flowContent += contextInstructions
+
+	if (options.flowInputsLocked) {
+		flowContent += `\n\n## FLOW INPUTS ARE LOCKED:
+The flow inputs cannot be added, changed or removed in this editor: keep \`schema\` exactly as it is in the current flow JSON. Steps may reference only the existing \`flow_input\` fields; give any other value a step needs as a static value or a step result. If the request needs a new flow input, say that the flow inputs are locked instead of adding one.`
+	}
 
 	flowContent += `\n\n## INSTRUCTIONS:
 ${instructions}`

@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { Button } from '$lib/components/common'
+	import type { Snippet } from 'svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { getAiChatManager } from './aiChatManagerContext'
+	import { getChatViewHost } from './chatViewHost'
 
 	interface Props {
 		toolCallId: string | undefined
@@ -12,7 +13,13 @@
 		confirmLabel: string
 		/** Omit for a label-only confirm button. */
 		confirmIcon?: any
+		confirmDestructive?: boolean
+		confirmDisabled?: boolean
 		class?: string
+		/** Rendered just before the reject button. */
+		leading?: Snippet
+		/** Runs right before the call is confirmed. */
+		onConfirm?: () => void
 	}
 
 	let {
@@ -22,22 +29,29 @@
 		rejectDestructive = false,
 		confirmLabel,
 		confirmIcon,
-		class: className
+		confirmDestructive = false,
+		confirmDisabled = false,
+		class: className,
+		leading,
+		onConfirm
 	}: Props = $props()
 
-	const aiChatManager = getAiChatManager()
+	const chatHost = getChatViewHost()
 
 	function respond(confirmed: boolean) {
 		if (toolCallId) {
-			aiChatManager.handleToolConfirmation(toolCallId, confirmed)
+			if (confirmed) onConfirm?.()
+			chatHost.handleToolConfirmation(toolCallId, confirmed)
 		}
 	}
 </script>
 
-<div class={twMerge('flex flex-row items-center justify-end gap-2', className)}>
+<!-- font-main: the tool cards around it are font-mono, which reads as bold on a button label. -->
+<div class={twMerge('flex flex-row items-center justify-end gap-2 font-main', className)}>
+	{@render leading?.()}
 	<Button
 		variant="default"
-		size="xs"
+		unifiedSize="sm"
 		destructive={rejectDestructive}
 		startIcon={rejectIcon ? { icon: rejectIcon } : undefined}
 		on:click={() => respond(false)}
@@ -46,7 +60,9 @@
 	</Button>
 	<Button
 		variant="accent"
-		size="xs"
+		unifiedSize="sm"
+		destructive={confirmDestructive}
+		disabled={confirmDisabled}
 		startIcon={confirmIcon ? { icon: confirmIcon } : undefined}
 		on:click={() => respond(true)}
 	>

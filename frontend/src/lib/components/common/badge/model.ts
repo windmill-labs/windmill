@@ -3,10 +3,12 @@ type BaseColor = 'blue' | 'gray' | 'red' | 'green' | 'yellow' | 'indigo' | 'oran
 // distinguishable hues, and nothing asks a label chip for the filled `dark-` treatment.
 type LightOnlyColor = 'purple' | 'pink' | 'cyan' | 'lime'
 export const ColorModifier = 'dark-'
+/** `transparent` is outlined; `subtle` has neither fill nor border. */
 export type BadgeColor =
 	| BaseColor
 	| LightOnlyColor
 	| 'transparent'
+	| 'subtle'
 	| `${typeof ColorModifier}${BaseColor}`
 
 export interface BadgeIconProps {
@@ -35,7 +37,8 @@ export const badgeColors: Record<BadgeColor, string> = {
 	['dark-indigo']: 'bg-indigo-500 text-indigo-100 dark:bg-indigo-600 dark:text-indigo-200',
 	['dark-orange']: 'bg-orange-500 text-orange-100 dark:bg-orange-600 dark:text-orange-200',
 	['dark-violet']: 'bg-violet-500 text-violet-100 dark:bg-violet-600 dark:text-violet-200',
-	transparent: 'bg-transparent border'
+	transparent: 'bg-transparent border',
+	subtle: 'bg-transparent'
 }
 
 export const badgeSelectedColors: Record<BadgeColor, string> = {
@@ -59,7 +62,9 @@ export const badgeSelectedColors: Record<BadgeColor, string> = {
 	['dark-indigo']: 'bg-indigo-700 text-indigo-100 dark:bg-indigo-800 dark:text-indigo-200',
 	['dark-orange']: 'bg-orange-700 text-orange-100 dark:bg-orange-800 dark:text-orange-200',
 	['dark-violet']: 'bg-violet-700 text-violet-100 dark:bg-violet-800 dark:text-violet-200',
-	transparent: 'bg-surface-accent-selected text-accent border-gray-400 dark:border-gray-500'
+	// Keeps the unselected chip's border, so selecting one does not change its height.
+	transparent: 'bg-surface-accent-selected text-accent border border-surface-accent-selected',
+	subtle: 'bg-surface-accent-selected text-accent'
 }
 
 export const badgeHovers: Partial<Record<BadgeColor, string>> = {
@@ -83,5 +88,6 @@ export const badgeHovers: Partial<Record<BadgeColor, string>> = {
 	['dark-indigo']: 'hover:bg-indigo-600 dark:hover:bg-indigo-700',
 	['dark-orange']: 'hover:bg-orange-600 dark:hover:bg-orange-700',
 	['dark-violet']: 'hover:bg-violet-600 dark:hover:bg-violet-700',
-	transparent: 'hover:bg-surface-hover dark:hover:border-gray-500'
+	transparent: 'hover:bg-surface-hover dark:hover:border-gray-500',
+	subtle: 'hover:bg-surface-hover'
 }

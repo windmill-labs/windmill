@@ -9,13 +9,14 @@ import { createBundle, detectFrameworks } from "./bundle.ts";
 interface BundleOptions {
   out?: string;
   minify?: boolean;
+  runInstallScripts?: boolean;
 }
 
 /** Every entry point a raw app may have, most specific first, with the
- * framework's preferred one promoted — Svelte and Vue mount from a `.ts`. */
+ * framework's preferred one promoted — Svelte mounts from a `.ts`. */
 function entryPointFor(appDir: string): string {
   const frameworks = detectFrameworks(appDir);
-  const candidates = frameworks.svelte || frameworks.vue
+  const candidates = frameworks.svelte
     ? ["index.ts", "index.tsx", "index.js"]
     : ["index.tsx", "index.ts", "index.js"];
   const entry = candidates.find((c) => fs.existsSync(path.join(appDir, c)));
@@ -50,6 +51,7 @@ async function bundleApp(opts: BundleOptions, appFolder?: string) {
     // path against cwd — so name one that is ours to delete rather than let it
     // default to `dist`, which is very likely the caller's.
     outDir: `.wmill-bundle-${process.pid}`,
+    runInstallScripts: opts.runInstallScripts,
   });
 
   const outDir = path.resolve(opts.out ?? path.join(appDir, "dist"));
@@ -67,6 +69,10 @@ const command = new Command()
     "Directory to write bundle.js and bundle.css into (default: <app_folder>/dist)",
   )
   .option("--no-minify", "Skip minification")
+  .option(
+    "--run-install-scripts",
+    "Run the dependencies' lifecycle scripts when installing node_modules",
+  )
   .action(bundleApp as any);
 
 export default command;

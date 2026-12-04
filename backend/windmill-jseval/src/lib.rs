@@ -57,13 +57,16 @@ const END_BRACKET_PATTERN: &str = "\"]";
 // ── Regex statics ─────────────────────────────────────────────────────
 
 lazy_static! {
-    // `results` is fetched lazily via the `__getResult` async proxy, so we
-    // wrap each `results.X` access with `(await ...)` to drive the proxy.
-    // `flow_env` used to be wrapped here too (it was an async Deno op-backed
-    // proxy in the deno_core era); QuickJS now exposes flow_env as a plain
-    // in-memory object, so no await is needed.
+    // Step ids statically referenced as `results.X` / `results["X"]`. They are
+    // prefetched before the expression runs so `results` reads synchronously:
+    // rewriting accesses to `await` breaks inside non-async inner functions.
+    // Over-matching (e.g. inside a string literal) only costs a spurious fetch.
+    // Bracket keys are captured as the whole JS string literal and decoded by
+    // QuickJS (`__loadResults`), dropping any that fail to parse: a match may
+    // come from a comment. The boundary must allow `.`, or `...results.a` is
+    // never prefetched.
     static ref RE: Regex = Regex::new(
-        r#"(?m)(?P<r>results(?:\?)?(?:(?:\.[a-zA-Z_0-9]+)|(?:\[\".*?\"\])))"#
+        r#"(?:^|[^a-zA-Z0-9_$])results(?:\??\.([a-zA-Z_0-9]+)|(?:\?\.)?\[("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')\])"#
     )
     .unwrap();
     // SQL fast-path: simple `results.X.Y[i]...` accesses are dispatched to
@@ -89,9 +92,20 @@ pub fn replace_with_await(expr: String, fn_name: &str) -> String {
     s
 }
 
+/// JS string literals naming the step ids statically read from `results`.
 #[cfg(feature = "quickjs")]
-pub fn replace_with_await_result(expr: String) -> String {
-    RE.replace_all(&expr, "(await $r)").to_string()
+fn referenced_step_ids(expr: &str) -> Vec<String> {
+    let mut ids: Vec<String> = RE
+        .captures_iter(expr)
+        .filter_map(|c| match (c.get(1), c.get(2)) {
+            (Some(ident), _) => Some(format!("\"{}\"", ident.as_str())),
+            (_, Some(literal)) => Some(literal.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 #[cfg(feature = "quickjs")]
@@ -112,6 +126,66 @@ fn add_closing_bracket(s: &str) -> String {
     }
     s.insert_str(idx, ")");
     s
+}
+
+/// Characters a key needs to compare, choose or quote: an argument name holding them that is
+/// also valid JavaScript is read as the expression.
+#[cfg(feature = "quickjs")]
+const CHOICE_CHARS: &[char] = &['"', '\'', '`', '\\', '?', '|', '&', '<', '>', '!'];
+
+/// The editors write `flow_input.<name>` for any argument name (`first name`, `customer:email`,
+/// `amount (USD)`), which only this literal lookup resolves. It must not cover an expression
+/// doing more than reading one (`flow_input.a == "x" ? b : c`, or `flow_input.a.b` reading into
+/// an argument `a`): an argument named after the whole expression would replace its value. A
+/// name that is not valid JavaScript after `flow_input.` cannot be such an expression.
+fn is_literal_dot_key(key: &str, obj: Option<&HashMap<String, Box<RawValue>>>) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    if key.is_empty() {
+        return false;
+    }
+    if key.chars().all(is_ident) {
+        return true;
+    }
+    let (leading_name, rest) = key.split_at(key.find(|c: char| !is_ident(c)).unwrap_or(key.len()));
+    let reads_into_argument =
+        rest.starts_with('.') && obj.is_some_and(|obj| obj.contains_key(leading_name));
+    #[cfg(feature = "quickjs")]
+    {
+        if !parses_as_expression(&format!("{FLOW_INPUT_PREFIX}.{key}")) {
+            return true;
+        }
+        !reads_into_argument && !key.contains(CHOICE_CHARS) && !key.contains("==")
+    }
+    #[cfg(not(feature = "quickjs"))]
+    {
+        const EXPRESSION_CHARS: &[char] = &[
+            '"', '\'', '`', '\\', '?', ':', '(', ')', '[', ']', '{', '}', '=', '!', '<', '>', '|',
+            '&', ',', ';',
+        ];
+        !key.contains(EXPRESSION_CHARS) && !reads_into_argument
+    }
+}
+
+/// Whether `expr` compiles in either shape the evaluator runs it in: returned from an async
+/// function, or as its body. Compiled as a module that is never evaluated, so nothing in it
+/// runs; a failure to set up the check counts as compiling, the stricter answer.
+#[cfg(feature = "quickjs")]
+fn parses_as_expression(expr: &str) -> bool {
+    let Ok(runtime) = rquickjs::Runtime::new() else {
+        return true;
+    };
+    let Ok(context) = rquickjs::Context::full(&runtime) else {
+        return true;
+    };
+    // The line breaks keep a `//` in `expr` from commenting out the rest of the wrapper.
+    [
+        format!("(async function() {{ return {expr}\n; }});"),
+        format!("(async function() {{ {expr}\n }});"),
+    ]
+    .into_iter()
+    .any(|source| {
+        context.with(|ctx| rquickjs::Module::declare(ctx, "flow_input_key", source).is_ok())
+    })
 }
 
 pub fn try_exact_property_access(
@@ -135,7 +209,7 @@ pub fn try_exact_property_access(
         let suffix = &expr[access_pattern_pos..];
         let maybe_key_name = if suffix.starts_with(DOT_PATTERN) {
             let key_name_pos = DOT_PATTERN.len();
-            Some(&suffix[key_name_pos..])
+            Some(&suffix[key_name_pos..]).filter(|key| is_literal_dot_key(key, obj))
         } else if suffix.starts_with(START_BRACKET_PATTERN) {
             let key_name_pos = START_BRACKET_PATTERN.len();
             let suffix = &suffix[key_name_pos..];
@@ -147,7 +221,7 @@ pub fn try_exact_property_access(
                     let end_key_name_pos = expr.len() - END_BRACKET_PATTERN.len();
                     &expr[start_key_name_pos..end_key_name_pos]
                 })
-                .filter(|s| s.len() > 0);
+                .filter(|s| s.len() > 0 && !s.contains(['"', '\\']));
             flow_arg_name
         } else {
             None
@@ -240,6 +314,32 @@ pub async fn eval_timeout_quickjs(
     by_id: Option<&IdContext>,
     ctx: Option<Vec<(String, String)>>,
 ) -> anyhow::Result<Box<RawValue>> {
+    eval_timeout_quickjs_within(
+        std::time::Duration::from_millis(EVAL_TIMEOUT_MS),
+        expr,
+        transform_context,
+        flow_input,
+        flow_env,
+        authed_client,
+        by_id,
+        ctx,
+    )
+    .await
+}
+
+/// [`eval_timeout_quickjs`] with its own time limit. QuickJS is interrupted at the limit, so a
+/// script that never returns does not keep its blocking thread busy after the caller gave up.
+#[cfg(feature = "quickjs")]
+pub async fn eval_timeout_quickjs_within(
+    timeout: std::time::Duration,
+    expr: String,
+    transform_context: HashMap<String, Arc<Box<RawValue>>>,
+    flow_input: Option<mappable_rc::Marc<HashMap<String, Box<RawValue>>>>,
+    flow_env: Option<&HashMap<String, Box<RawValue>>>,
+    authed_client: Option<&AuthedClient>,
+    by_id: Option<&IdContext>,
+    ctx: Option<Vec<(String, String)>>,
+) -> anyhow::Result<Box<RawValue>> {
     let expr = expr.trim().to_string();
 
     tracing::debug!(
@@ -301,8 +401,9 @@ pub async fn eval_timeout_quickjs(
     // and producing spurious "DispatchGone" / "runtime dropped the dispatch
     // task" errors on subsequent requests from the main runtime.
     let handle = tokio::runtime::Handle::current();
-    tokio::time::timeout(
-        std::time::Duration::from_millis(EVAL_TIMEOUT_MS),
+    let deadline = std::time::Instant::now() + timeout;
+    let evaluated = tokio::time::timeout(
+        timeout,
         tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 eval_quickjs_inner(
@@ -315,6 +416,7 @@ pub async fn eval_timeout_quickjs(
                     ctx,
                     context_keys,
                     memory_limit,
+                    Some(deadline),
                 )
                 .await
             })
@@ -323,9 +425,32 @@ pub async fn eval_timeout_quickjs(
     .await
     .map_err(|_| {
         anyhow::anyhow!(
-            "The expression evaluation `{expr}` took too long to execute (>{EVAL_TIMEOUT_MS}ms)"
+            "The expression evaluation `{expr}` took too long to execute (>{}ms)",
+            timeout.as_millis()
         )
-    })??
+    })?;
+    evaluated?.map_err(
+        |e| match bracket_lookup_hint(&expr, flow_input.as_deref()) {
+            Some(hint) => anyhow::anyhow!("{e}. {hint}"),
+            None => e,
+        },
+    )
+}
+
+/// For a failed `flow_input.<key>` whose `<key>` names an argument the literal lookup did not
+/// take: how to read that argument.
+#[cfg(feature = "quickjs")]
+fn bracket_lookup_hint(
+    expr: &str,
+    flow_input: Option<&HashMap<String, Box<RawValue>>>,
+) -> Option<String> {
+    let key = expr
+        .strip_prefix(FLOW_INPUT_PREFIX)?
+        .strip_prefix(DOT_PATTERN)?;
+    flow_input?.contains_key(key).then(|| {
+        let quoted = serde_json::to_string(key).unwrap_or_default();
+        format!("The flow has an argument named {quoted}: read it with flow_input[{quoted}].")
+    })
 }
 
 /// Default memory cap, in bytes, for a single flow step-input transform eval
@@ -431,9 +556,17 @@ async fn eval_quickjs_inner(
     extra_ctx: Option<Vec<(String, String)>>,
     context_keys: Vec<String>,
     memory_limit: usize,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Box<RawValue>> {
     let runtime = AsyncRuntime::new()?;
     runtime.set_memory_limit(memory_limit).await;
+    if let Some(deadline) = deadline {
+        runtime
+            .set_interrupt_handler(Some(Box::new(move || {
+                std::time::Instant::now() >= deadline
+            })))
+            .await;
+    }
     let context = AsyncContext::full(&runtime).await?;
 
     // Create shared state for async ops if we have a client
@@ -442,13 +575,20 @@ async fn eval_quickjs_inner(
     let op_state_clone = op_state.clone();
     let by_id_clone = by_id.clone();
 
-    // Transform expression to add await for variable/resource/results access
-    let expr_with_funcs = ["variable", "resource", "flow_user_state"]
+    let transformed_expr = ["variable", "resource", "flow_user_state"]
         .into_iter()
         .fold(expr.to_string(), replace_with_await);
-    let transformed_expr = replace_with_await_result(expr_with_funcs);
+    let step_ids = by_id
+        .as_ref()
+        .map(|_| referenced_step_ids(expr))
+        .unwrap_or_default();
+    let prefetch = if step_ids.is_empty() {
+        "Promise.resolve()".to_string()
+    } else {
+        format!("__loadResults({})", serde_json::to_string(&step_ids)?)
+    };
 
-    async_with!(context => |ctx| {
+    let result: anyhow::Result<Box<RawValue>> = async_with!(context => |ctx| {
         let globals = ctx.globals();
 
         // Set up context variables
@@ -552,24 +692,40 @@ async fn eval_quickjs_inner(
         .map_err(quickjs_error_to_anyhow)?;
 
         // Determine if we need to add return statement.
+        // The prefetch runs outside the expression's function so user declarations
+        // can't shadow `__loadResults`; the expression stays a zero-arg IIFE.
         let code = if should_add_return_quickjs(&transformed_expr) {
-            format!("(async function() {{ return {}; }})().then((x) => JSON.stringify(x ?? null))", transformed_expr)
+            format!("{}.then(() => (async function() {{ return {}; }})()).then((x) => JSON.stringify(x ?? null))", prefetch, transformed_expr)
         } else {
-            format!("(async function() {{ {} }})().then((x) => JSON.stringify(x ?? null))", transformed_expr)
+            format!("{}.then(() => (async function() {{ {} }})()).then((x) => JSON.stringify(x ?? null))", prefetch, transformed_expr)
         };
 
         // Evaluate the expression (returns a Promise that resolves to a JSON string)
         let promise: rquickjs::Promise = ctx.eval(code).catch(&ctx).map_err(|e| map_quickjs_error(e, memory_limit, Some("QUICKJS_MEMORY_LIMIT_MB")))?;
 
-        // Await the promise
-        let result: Value = promise.into_future().await.catch(&ctx).map_err(|e| map_quickjs_error(e, memory_limit, Some("QUICKJS_MEMORY_LIMIT_MB")))?;
+        // An interrupted job never settles its promise, so the deadline also bounds the wait.
+        let settled = promise.into_future::<Value>();
+        let settled = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), settled)
+                .await
+                .map_err(|_| anyhow::anyhow!("The expression evaluation `{expr}` took too long to execute"))?,
+            None => settled.await,
+        };
+        let result: Value = settled.catch(&ctx).map_err(|e| map_quickjs_error(e, memory_limit, Some("QUICKJS_MEMORY_LIMIT_MB")))?;
 
         let json_str = String::from_js(&ctx, result)
             .unwrap_or_else(|_| "null".to_string());
 
         Ok(unsafe_raw(json_str))
     })
-    .await
+    .await;
+    // Whatever the interrupt surfaced as, report it the way callers recognize (and retry) a timeout.
+    match result {
+        Err(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => Err(anyhow::anyhow!(
+            "The expression evaluation `{expr}` took too long to execute"
+        )),
+        result => result,
+    }
 }
 
 #[cfg(feature = "quickjs")]
@@ -802,16 +958,37 @@ fn setup_results_proxy<'js>(
             .map_err(quickjs_error_to_anyhow)?;
     }
 
+    // Prefetched steps read synchronously; a fetch error is rethrown only when
+    // the step is actually read. Other (dynamic) names still return a Promise.
     let proxy_setup = r#"
+        function __resolveResult(name) {
+            if (name === __previous_id && typeof previous_result !== 'undefined') {
+                return Promise.resolve(previous_result);
+            }
+            return __getResult(name);
+        }
+        const __loaded = new Map();
+        async function __loadResults(literals) {
+            const ids = new Set();
+            for (const lit of literals) {
+                try { ids.add((0, eval)(lit)); } catch {}
+            }
+            await Promise.all([...ids].map((id) => __resolveResult(id).then(
+                (v) => __loaded.set(id, { v }),
+                (e) => __loaded.set(id, { e }),
+            )));
+        }
         const results = new Proxy({}, {
             get: function(target, name, receiver) {
                 if (typeof name === 'symbol') {
                     return undefined;
                 }
-                if (name === __previous_id && typeof previous_result !== 'undefined') {
-                    return Promise.resolve(previous_result);
+                const r = __loaded.get(name);
+                if (r) {
+                    if ('e' in r) throw r.e;
+                    return r.v;
                 }
-                return __getResult(name);
+                return __resolveResult(name);
             }
         });
     "#;
@@ -1010,6 +1187,20 @@ pub async fn eval_timeout_quickjs(
 }
 
 #[cfg(not(feature = "quickjs"))]
+pub async fn eval_timeout_quickjs_within(
+    _timeout: std::time::Duration,
+    _expr: String,
+    _transform_context: HashMap<String, Arc<Box<RawValue>>>,
+    _flow_input: Option<mappable_rc::Marc<HashMap<String, Box<RawValue>>>>,
+    _flow_env: Option<&HashMap<String, Box<RawValue>>>,
+    _authed_client: Option<&windmill_common::client::AuthedClient>,
+    _by_id: Option<&IdContext>,
+    _ctx: Option<Vec<(String, String)>>,
+) -> anyhow::Result<Box<RawValue>> {
+    anyhow::bail!("JavaScript expression evaluation requires the `quickjs` feature. Enable it with: cargo build --features quickjs")
+}
+
+#[cfg(not(feature = "quickjs"))]
 pub async fn eval_simple_js(
     _expr: String,
     _globals: HashMap<String, serde_json::Value>,
@@ -1116,19 +1307,94 @@ mod tests {
     }
 
     #[test]
-    fn test_replace_with_await_result() {
+    fn test_referenced_step_ids() {
         assert_eq!(
-            replace_with_await_result("results.step_a".to_string()),
-            "(await results.step_a)"
+            referenced_step_ids(r#"results.b + results?.["a"] + results['c'] + my_results.e"#),
+            vec![r#""a""#, r#""b""#, "'c'"]
+        );
+        assert!(referenced_step_ids("// results[\"\n\"]").is_empty());
+        assert!(referenced_step_ids("no_results_here").is_empty());
+        assert_eq!(referenced_step_ids("{...results.a}"), vec![r#""a""#]);
+    }
+
+    /// `results.a` resolves to `previous_result` (step `a` is the previous
+    /// step), so no client is needed.
+    async fn eval_with_results(expr: &str) -> anyhow::Result<serde_json::Value> {
+        let mut ctx = HashMap::new();
+        ctx.insert(
+            "previous_result".to_string(),
+            Arc::new(to_raw_value(&json!({"x": 1, "y": 2}))),
+        );
+        let mut fi = HashMap::new();
+        fi.insert("ids".to_string(), to_raw_value(&json!(["y", "x"])));
+        let by_id = IdContext {
+            flow_job: Uuid::nil(),
+            root_flow_job: Uuid::nil(),
+            steps_results: HashMap::new(),
+            previous_id: "a".to_string(),
+        };
+        let result = eval_timeout_quickjs(
+            expr.to_string(),
+            ctx,
+            Some(mappable_rc::Marc::new(fi)),
+            None,
+            None,
+            Some(&by_id),
+            None,
+        )
+        .await?;
+        Ok(serde_json::from_str(result.get())?)
+    }
+
+    #[tokio::test]
+    async fn test_results_in_nested_functions() {
+        assert_eq!(
+            eval_with_results("return (() => { const tm = results.a; return tm.x + tm.y; })();")
+                .await
+                .unwrap(),
+            json!(3)
         );
         assert_eq!(
-            replace_with_await_result("results.a + results.b".to_string()),
-            "(await results.a) + (await results.b)"
+            eval_with_results("flow_input.ids.map(id => results.a[id])")
+                .await
+                .unwrap(),
+            json!([2, 1])
         );
         assert_eq!(
-            replace_with_await_result("no_results_here".to_string()),
-            "no_results_here"
+            eval_with_results(r#""results.a is " + JSON.stringify({...results.a})"#)
+                .await
+                .unwrap(),
+            json!(r#"results.a is {"x":1,"y":2}"#)
         );
+        assert_eq!(
+            eval_with_results(
+                r#"[0].map(() => results["\x61"].x + results?.['a'].y + results.a.y)"#
+            )
+            .await
+            .unwrap(),
+            json!([5])
+        );
+        assert_eq!(
+            eval_with_results(r#"results.a.x /* results["\xZZ"] */"#)
+                .await
+                .unwrap(),
+            json!(1)
+        );
+        assert_eq!(
+            eval_with_results(
+                "function __loadResults() {}\nreturn [results.a.x, arguments.length];"
+            )
+            .await
+            .unwrap(),
+            json!([1, 0])
+        );
+        // A failed prefetch only throws when that step is actually read.
+        assert_eq!(
+            eval_with_results("true ? 1 : results.other").await.unwrap(),
+            json!(1)
+        );
+        let err = eval_with_results("results.other").await.unwrap_err();
+        assert!(err.to_string().contains("Result fetching not available"));
     }
 
     #[test]
@@ -1161,6 +1427,62 @@ mod tests {
         let result = try_exact_property_access("flow_env.ENV", None, Some(&fe));
         assert!(result.is_some());
         assert_eq!(result.unwrap().get(), "\"production\"");
+    }
+
+    #[test]
+    fn test_try_exact_property_access_only_reads_one_argument() {
+        let expr_key = r#"region == "eu" ? "a" : "b""#;
+        let bracket_key = r#"x"] || flow_input["y"#;
+        let mut fi = HashMap::new();
+        for key in [
+            expr_key,
+            bracket_key,
+            "first name",
+            "my-arg",
+            "customer.email",
+            "pinned",
+            "pinned.field",
+            "first",
+            "customer:email",
+            "amount (USD)",
+            "a=b",
+            "amount",
+            "my",
+        ] {
+            fi.insert(key.to_string(), to_raw_value(&json!("argument")));
+        }
+        let fi = mappable_rc::Marc::new(fi);
+
+        for expr in [
+            format!("flow_input.{expr_key}"),
+            format!("flow_input[\"{bracket_key}\"]"),
+            "flow_input.pinned.field".to_string(),
+        ] {
+            assert!(try_exact_property_access(&expr, Some(&fi), None).is_none());
+        }
+        for expr in [
+            "flow_input.first name",
+            "flow_input.my-arg",
+            "flow_input.customer.email",
+            "flow_input.customer:email",
+            "flow_input.amount (USD)",
+            "flow_input.a=b",
+        ] {
+            assert!(
+                try_exact_property_access(expr, Some(&fi), None).is_some(),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parses_as_expression() {
+        assert!(parses_as_expression(
+            r#"flow_input.region == "eu" ? "a" : "b""#
+        ));
+        assert!(parses_as_expression("flow_input.amount (USD)"));
+        assert!(!parses_as_expression("flow_input.customer:email"));
+        assert!(!parses_as_expression("flow_input.first name"));
     }
 
     #[test]
@@ -1213,6 +1535,27 @@ mod tests {
         assert_eval("obj.value", env.clone(), json!(42)).await;
         assert_eval("obj.nested.deep.property", env.clone(), json!("found")).await;
         assert_eval("obj['name']", env.clone(), json!("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_dot_lookup_names_the_bracket_form() {
+        let fi = mappable_rc::Marc::new(HashMap::from([(
+            "a=b".to_string(),
+            to_raw_value(&json!("argument")),
+        )]));
+        let err = eval_timeout_quickjs(
+            "flow_input.a=b".to_string(),
+            HashMap::new(),
+            Some(fi),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(r#"read it with flow_input["a=b"]"#), "{err}");
     }
 
     // =====================================================================
@@ -2868,6 +3211,7 @@ mod tests {
             None,
             Vec::new(),
             4 * 1024 * 1024,
+            None,
         )
         .await
         .expect_err("expected OOM to fail")
@@ -2943,6 +3287,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_eval_stops_at_its_deadline() {
+        // Without the interrupt the script never returns, and a caller's timeout only stops
+        // waiting for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let err = eval_quickjs_inner(
+            "(() => { while (true) {} })()",
+            HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            4 * 1024 * 1024,
+            Some(deadline),
+        )
+        .await;
+        let err = err
+            .expect_err("an endless script must be interrupted")
+            .to_string();
+        assert!(err.contains("took too long"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
     async fn test_eval_issue_payload_succeeds_with_raised_cap() {
         // The exact #8073 payload exceeds the conservative default but succeeds
         // once the cap is raised to 256MB (what the env override lets operators
@@ -2958,6 +3326,7 @@ mod tests {
             None,
             Vec::new(),
             256 * 1024 * 1024,
+            None,
         )
         .await
         .expect("issue payload should evaluate once the cap is raised");

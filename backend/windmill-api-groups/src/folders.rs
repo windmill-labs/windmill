@@ -17,7 +17,7 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use windmill_api_auth::{
     build_scope_path_filter, build_scope_path_predicate, check_scopes, ApiAuthed, AuthCache,
-    ScopePathFilter, Tokened,
+    ScopePathFilter,
 };
 use windmill_audit::audit_oss::{audit_log, AuditAuthorable};
 use windmill_audit::ActionKind;
@@ -263,7 +263,6 @@ lazy_static! {
 
 async fn create_folder(
     authed: ApiAuthed,
-    Tokened { token }: Tokened,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Extension(webhook): Extension<WebhookShared>,
@@ -295,7 +294,6 @@ async fn create_folder(
         )));
     }
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
-    cache.invalidate(&w_id, token).await;
     let owner = username_to_permissioned_as(&authed.username);
     let owners = ng.owners.unwrap_or_else(|| vec![owner.clone()]);
     let owners = if owners.contains(&owner) {
@@ -394,6 +392,8 @@ async fn create_folder(
         .await?;
 
     tx.commit().await?;
+    // After the commit: a request resolving the identity in between would cache the old folders.
+    cache.invalidate_user(&authed.email);
 
     handle_deployment_metadata(
         &authed.email,
@@ -694,6 +694,7 @@ struct FolderUsage {
     pub flows: i64,
     pub apps: i64,
     pub resources: i64,
+    pub agents: i64,
     pub variables: i64,
 }
 async fn get_folder_usage(
@@ -749,8 +750,19 @@ async fn get_folder_usage(
     .await?
     .unwrap_or(0);
 
+    // A saved AI agent is an `ai_agent` resource, but it is listed and used as an item of
+    // its own, so it is counted apart rather than among the credentials.
+    let agents = sqlx::query_scalar!(
+        "SELECT count(path) FROM resource WHERE path LIKE 'f/' || $1 || '%' AND resource_type = 'ai_agent' AND workspace_id = $2",
+        name,
+        w_id
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    .unwrap_or(0);
+
     let resources = sqlx::query_scalar!(
-        "SELECT count(path) FROM resource WHERE path LIKE 'f/' || $1 || '%'  AND workspace_id = $2",
+        "SELECT count(path) FROM resource WHERE path LIKE 'f/' || $1 || '%' AND resource_type IS DISTINCT FROM 'ai_agent' AND workspace_id = $2",
         name,
         w_id
     )
@@ -774,6 +786,7 @@ async fn get_folder_usage(
         schedules,
         apps: apps + raw_apps,
         resources,
+        agents,
         variables,
     }))
 }
@@ -799,6 +812,14 @@ async fn delete_folder(
     let mut tx = user_db.begin(&authed).await?;
 
     not_found_if_none(get_folderopt(&mut tx, &w_id, &name).await?, "Folder", &name)?;
+
+    // See the same call in `delete_group`: a freed name must not stay in a tenant list.
+    windmill_common::workspaces::remove_datatable_tenant_in_workspace(
+        &mut tx,
+        &w_id,
+        &format!("f/{name}"),
+    )
+    .await?;
 
     let del = sqlx::query_scalar!(
         "DELETE FROM folder WHERE name = $1 AND workspace_id = $2 RETURNING 1",

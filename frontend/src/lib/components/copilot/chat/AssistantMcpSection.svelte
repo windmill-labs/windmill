@@ -14,12 +14,18 @@ switch that decides whether this chat carries its tools.
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import { isMcpEnabled, setMcpEnabled } from '$lib/components/mcp/enabledServers'
+	import {
+		isOwnOrSharedMcpPath,
+		MCP_LIST_PER_PAGE,
+		mcpViewer
+	} from '$lib/components/mcp/ownServers'
 	import { loadProviderIcon } from '$lib/components/mcp/providerIcon'
 	import {
 		cachedProviderKey,
 		forgetProviderKey,
 		rememberProviderKey
 	} from '$lib/components/mcp/iconCache'
+	import McpServerIcon from '$lib/components/mcp/McpServerIcon.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import type { Component } from 'svelte'
 	import { ResourceService } from '$lib/gen'
@@ -29,10 +35,13 @@ switch that decides whether this chat carries its tools.
 	import { untrack } from 'svelte'
 	import { getAiChatManager } from './aiChatManagerContext'
 	import { clearMcpToolsCache } from './global/mcpTools'
+	import { forgetMcpServerMarks } from '$lib/components/mcp/serverMark'
+	import { ownerRoot } from './workingScope'
 
 	let {
 		ws,
 		active,
+		focusRoot,
 		count = $bindable(),
 		blocksClose = $bindable()
 	}: {
@@ -42,6 +51,9 @@ switch that decides whether this chat carries its tools.
 		 * costs a read of the instance OAuth connects — not worth paying for on a modal
 		 * opened for one of the other three sections. */
 		active: boolean
+		/** The folder (`f/x` or `u/x`) the modal was opened on: the list shows its servers
+		 * until the user asks for all of them. */
+		focusRoot?: string
 		/** Number of connected servers, for the sidebar badge. */
 		count: number
 		/** True while this section is in the middle of something the modal must not
@@ -142,6 +154,18 @@ switch that decides whether this chat carries its tools.
 	let detailSeq = $state(0)
 
 	let page = $derived(connectOpen ? 'connect' : detailOpen ? 'detail' : 'list')
+
+	let showAll = $state(false)
+	let shown = $derived(
+		focusRoot && !showAll ? servers.filter((s) => ownerRoot(s.path) === focusRoot) : servers
+	)
+
+	/** Back on the list narrowed to `focusRoot`. A connection holding unsaved edits stays
+	 * open, as the Skills editor does. */
+	export function showFolder() {
+		showAll = false
+		if (!editingChanged) detailOpen = false
+	}
 
 	$effect(() => {
 		count = servers.length
@@ -273,11 +297,15 @@ switch that decides whether this chat carries its tools.
 		loading = true
 		loadError = undefined
 		try {
-			const resources = await ResourceService.listResource({
-				workspace: target,
-				resourceType: 'mcp',
-				perPage: 100
-			})
+			const [listed, viewer] = await Promise.all([
+				ResourceService.listResource({
+					workspace: target,
+					resourceType: 'mcp',
+					perPage: MCP_LIST_PER_PAGE
+				}),
+				mcpViewer(target)
+			])
+			const resources = listed.filter((r) => isOwnOrSharedMcpPath(r.path, r.extra_perms, viewer))
 			if (seq !== loadSeq) return
 			servers = resources.map((r) => ({
 				path: r.path,
@@ -389,8 +417,10 @@ switch that decides whether this chat carries its tools.
 
 	async function refresh(target = ws) {
 		// A path can be reconnected to a different server, so the cached tool list
-		// (and the readOnlyHint the confirmation gate reads) must not survive.
+		// (and the readOnlyHint the confirmation gate reads) must not survive — nor the
+		// provider mark the transcript's call rows show.
 		clearMcpToolsCache()
+		forgetMcpServerMarks()
 		await loadServers(target)
 		// `refreshMcpServers` blanks the list when the workspace it is handed is not
 		// the one the chat is on, so a refresh landing after a switch would take B's
@@ -467,22 +497,25 @@ switch that decides whether this chat carries its tools.
 				/>
 			{:else}
 				<div class="flex flex-col gap-0.5">
-					{#each servers as server (server.path)}
+					{#each shown as server (server.path)}
 						{#snippet icon()}
-							{#if server.icon}
-								{@const Icon = server.icon}
-								<Icon width="16px" height="16px" />
-							{:else}
-								<Plug size={16} class="text-tertiary" />
-							{/if}
+							<McpServerIcon icon={server.icon} size={16} />
 						{/snippet}
 						{#snippet title()}
 							<span class="truncate leading-5">{server.path}</span>
 						{/snippet}
-						{#snippet subtitle()}{server.description}{/snippet}
+						{@const scopeRoots = aiChatManager.workingScope?.roots}
+						{@const fromRoot = scopeRoots?.find((r) => ownerRoot(server.path) === r)}
+						{@const fromScope = !!fromRoot}
+						{#snippet subtitle()}
+							{#if fromRoot}
+								<span class="text-accent">From {fromRoot}, where this session works.</span>
+							{/if}
+							{server.description}
+						{/snippet}
 						{#snippet trailing()}
 							<Toggle
-								size="sm"
+								size="xs"
 								disabled={forkPending}
 								checked={server.enabled}
 								on:change={async (e) => await toggle(server.path, e.detail)}
@@ -510,10 +543,21 @@ switch that decides whether this chat carries its tools.
 							{icon}
 							{title}
 							{trailing}
-							subtitle={server.description ? subtitle : undefined}
+							subtitle={server.description || fromScope ? subtitle : undefined}
 							onClick={() => openServer(server)}
 						/>
 					{/each}
+					{#if shown.length < servers.length}
+						<Button
+							variant="subtle"
+							unifiedSize="xs"
+							wrapperClasses="self-start"
+							btnClasses="text-secondary"
+							onClick={() => (showAll = true)}
+						>
+							Show all {servers.length} connections
+						</Button>
+					{/if}
 				</div>
 			{/if}
 		</Section>

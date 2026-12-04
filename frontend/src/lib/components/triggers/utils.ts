@@ -30,7 +30,6 @@ import GoogleMonoIcon from '$lib/components/icons/triggers/GoogleIcon.svelte'
 import GithubMonoIcon from '$lib/components/icons/triggers/GithubIcon.svelte'
 import type {
 	CaptureTriggerKind,
-	ErrorHandler,
 	Flow,
 	JobTriggerKind,
 	NewScript,
@@ -111,9 +110,8 @@ export const jobTriggerKinds: JobTriggerKind[] = [
 	'github',
 	'asset',
 	'freshness',
-	'app'
-	// `ui` is deliberately absent: the backend does not stamp it yet, so offering it here
-	// would be a filter that can only ever return nothing.
+	'app',
+	'ui'
 ]
 
 export type Trigger = {
@@ -121,7 +119,6 @@ export type Trigger = {
 	path?: string
 	isDraft?: boolean
 	isPrimary?: boolean
-	canWrite?: boolean
 	id?: string
 	draftConfig?: Record<string, any>
 	captureConfig?: Record<string, any>
@@ -732,17 +729,3 @@ export function sortTriggers(triggers: Trigger[]): Trigger[] {
 
 export type FlowWithDraftAndDraftTriggers = Flow
 export type NewScriptWithDraftAndDraftTriggers = NewScript & { hash?: string }
-
-export function getHandlerType(scriptPath: string): ErrorHandler {
-	const handlerMap = {
-		teams: '/workspace-or-schedule-error-handler-teams',
-		slack: '/workspace-or-schedule-error-handler-slack',
-		email: '/workspace-or-error-handler-email'
-	}
-	for (const [type, suffix] of Object.entries(handlerMap)) {
-		if (scriptPath.startsWith('hub/') && scriptPath.endsWith(suffix)) {
-			return type as ErrorHandler
-		}
-	}
-	return 'custom'
-}

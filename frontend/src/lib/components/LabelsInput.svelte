@@ -5,20 +5,32 @@
 	import LabelBadge from './labels/LabelBadge.svelte'
 	import LabelPickerDropdown from './labels/LabelPickerDropdown.svelte'
 	import { loadLabels } from './labels/labelStore'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
 		labels: string[] | undefined
 		/**
-		 * The workspace the edited item lives in. Not always the navigated one — a
-		 * session editor operates on a fork while the sidebar still browses the
-		 * origin — so a color picked here must be written where the item is.
+		 * The workspace the edited item lives in, when it is not the operating one (the
+		 * folder drawer opened from a cross-workspace picker). A color picked here is
+		 * written there, so it must be where the item is.
 		 */
-		workspace: string | undefined
+		workspace?: string
 		onchange?: () => void
 		class?: string
+		disabled?: boolean
 	}
 
-	let { labels = $bindable(), workspace, onchange, class: clazz = '' }: Props = $props()
+	let {
+		labels = $bindable(),
+		workspace: workspaceProp,
+		onchange,
+		class: clazz = '',
+		disabled = false
+	}: Props = $props()
+
+	let workspace = $derived(workspaceProp ?? $operatingWorkspace)
 
 	let adding = $state(false)
 	let existingLabels: Label[] = $state([])
@@ -70,9 +82,9 @@
 
 <div class="inline-flex items-center gap-1 ml-0.5 h-5 {clazz}">
 	{#each labels ?? [] as label (label)}
-		<LabelBadge {label} {workspace} onRemove={removeLabel} />
+		<LabelBadge {label} {workspace} onRemove={disabled ? undefined : removeLabel} />
 	{/each}
-	{#if adding}
+	{#if adding && !disabled}
 		<div class="w-40">
 			<LabelPickerDropdown
 				bind:this={picker}
@@ -85,7 +97,7 @@
 				inputClass="!h-5 !min-h-0 !py-0 text-2xs"
 			/>
 		</div>
-	{:else}
+	{:else if !disabled}
 		<Button
 			variant="subtle"
 			unifiedSize="xs"

@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { base } from '$lib/base'
 	import YAML from 'yaml'
+	import { isNewTabClick } from '$lib/navigation'
 	import { yamlStringifyExceptKeys } from './utils'
 	import { sliceModules } from '../flows/flowStateUtils.svelte'
 	import { dfs } from '../flows/dfs'
@@ -14,13 +14,17 @@
 	import { logStepInputFill } from './stepInputFillTelemetry'
 	import { Check, ExternalLink, Loader2, Wand2 } from 'lucide-svelte'
 	import { stepInputCompletionEnabled } from '$lib/stores'
-	import { copilotInfo } from '$lib/aiStore'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import type { SchemaProperty, Schema } from '$lib/common'
 	import FlowCopilotInputsModal from './FlowCopilotInputsModal.svelte'
 	import type { Flow } from '$lib/gen'
 	import { twMerge } from 'tailwind-merge'
 	import { AIBtnClasses } from './chat/AIButtonStyle'
+	import { newFlowInputOf, newFlowInputsInstruction } from './stepInputFlowInputs'
+	import { getAiChatManager } from './chat/aiChatManagerContext'
+
+	const aiChat = getAiChatManager()
+	const aiInfo = $derived(aiChat.aiInfo)
 
 	let loading = $state(false)
 	interface Props {
@@ -31,7 +35,9 @@
 
 	let { pickableProperties = undefined, argNames = [], schema = undefined }: Props = $props()
 
-	const { flowStore, selectionManager } = getContext<FlowEditorContext>('FlowEditorContext')
+	const { flowStore, selectionManager, customUi } =
+		getContext<FlowEditorContext>('FlowEditorContext')
+	const canAddFlowInputs = customUi?.aiFlowInputs != false
 
 	const { exprsToSet, stepInputsLoading, generatedExprs } =
 		getContext<FlowCopilotContext | undefined>('FlowCopilotContext') || {}
@@ -82,7 +88,7 @@ ${
 Here's a summary of the available data:
 <available>
 ${YAML.stringify(availableData)}</available>
-If none of the available results are appropriate, are already used or are more appropriate for other inputs, you can also imagine new flow_input properties which we will create programmatically based on what you provide.
+${newFlowInputsInstruction(canAddFlowInputs, 'leave that input out of your answer')}
 
 Reply with the most probable answer, do not explain or discuss.
 Use javascript object dot notation to access the properties.
@@ -98,7 +104,8 @@ input_name2: expression2
 						content: user
 					}
 				],
-				abortController
+				abortController,
+				aiChat.loadedSessionAiTarget
 			)
 
 			parsedInputs = generatedContent.split('\n').map((x) => x.split(': '))
@@ -106,18 +113,14 @@ input_name2: expression2
 			const exprs = {}
 			newFlowInputs = []
 			for (const [key, value] of parsedInputs) {
-				if (argNames.includes(key)) {
+				if (argNames.includes(key) && value) {
+					const newFlowInput = newFlowInputOf(value, pickableProperties)
+					if (newFlowInput && !canAddFlowInputs) continue
 					exprs[key] = value
-					if (
-						pickableProperties &&
-						value.startsWith('flow_input.') &&
-						value.split('.')[1] &&
-						!(value.split('.')[1] in pickableProperties.flow_input)
-					) {
-						newFlowInputs.push(value.split('.')[1])
-					}
+					if (newFlowInput) newFlowInputs.push(newFlowInput)
 				}
 			}
+			parsedInputs = parsedInputs.filter(([key]) => key in exprs)
 			generatedExprs?.set(exprs)
 		} catch (err) {
 			if (!abortController.signal.aborted) {
@@ -192,7 +195,7 @@ input_name2: expression2
 </script>
 
 <div class="flex flex-row justify-end">
-	{#if $copilotInfo.enabled && $stepInputCompletionEnabled}
+	{#if aiInfo?.enabled && $stepInputCompletionEnabled}
 		<FlowCopilotInputsModal
 			on:confirmed={async () => {
 				createFlowInputs()
@@ -226,7 +229,7 @@ input_name2: expression2
 				Fill inputs
 			{/if}
 		</Button>
-	{:else if !$copilotInfo.workspaceDisabled}
+	{:else if aiInfo && !aiInfo.workspaceDisabled}
 		<Popover
 			floatingConfig={{
 				placement: 'top-end'
@@ -249,10 +252,10 @@ input_name2: expression2
 			{#snippet content({ close })}
 				<div class="p-4">
 					<p class="text-sm">
-						{#if !$copilotInfo.enabled}
+						{#if !aiInfo?.enabled}
 							Enable Windmill AI in the{' '}
 							<a
-								href="{base}/workspace_settings?tab=ai"
+								href="/workspace_settings?tab=ai"
 								target="_blank"
 								class="inline-flex flex-row items-center gap-1"
 							>
@@ -261,10 +264,10 @@ input_name2: expression2
 						{:else}
 							Enable step input completion in the{' '}
 							<a
-								href="#user-settings"
+								href="#user-settings-ai"
 								class="inline-flex flex-row items-center gap-1"
-								onclick={() => {
-									close()
+								onclick={(e) => {
+									if (!isNewTabClick(e)) close()
 								}}
 							>
 								user settings

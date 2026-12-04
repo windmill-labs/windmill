@@ -9,9 +9,9 @@ export const PLAN_MODE_MESSAGES = {
 	blockedLabel: 'Blocked in plan mode',
 	blockedResult:
 		'Blocked: plan mode is active. Put this change in your plan; call exit_plan_mode when ready for approval.',
-	/** Sits beside the autonomy picker while plan mode holds. The picker's tooltip carries
-	 * the rest, so this states only the constraint. */
-	modeNote: 'Read-only',
+	/** Refuses a pending run form. Its own string because nothing is settled: the form stays
+	 * live, so this names the way out rather than telling the user their run was blocked. */
+	runFormRefused: 'Plan mode runs nothing — switch to Use, or Use & build, to run this script.',
 	// One pair for both artifact tools: the fact and the way forward are the same whether the
 	// model tried to mint the plan or to rewrite it, and the generic refusal above ("put this
 	// change in your plan") reads as nonsense for a call that writes a document.
@@ -24,6 +24,13 @@ export const PLAN_MODE_MESSAGES = {
 	approvedWithDoc: 'Plan approved and saved as a document. You may now execute it.',
 	persistenceFailed:
 		'Plan approval could not be saved. Plan mode remains active. Retry after artifact persistence is available.',
+	planNotStored:
+		"The plan was not put up for approval: this browser could not store the plan document, because its storage is full, or unavailable as in a private window. Plan mode remains active. Tell the user, so they can free up space in this browser's storage or use a window that keeps site data, then call exit_plan_mode again.",
+	// The plan document has a version past the one this chat read: proposing the same text
+	// again would overwrite it.
+	stalePlanLabel: 'The plan document has a newer version',
+	stalePlan: (latest: number) =>
+		`The plan document is now at version ${latest}, past the version you last read, so your plan was not saved. Plan mode remains active. Read the plan document with read_artifact, fold your plan into it, and call exit_plan_mode again.`,
 	enterPrompt:
 		'Switch to plan mode? The assistant will research and draft a plan for your approval before changing anything.',
 	exitPrompt: 'Ready to execute this plan?',
@@ -43,7 +50,7 @@ export const PLAN_MODE_MESSAGES = {
 		`The plan is too large to save (${bytes} bytes, limit ${MAX_ARTIFACT_BYTES}) and was not shown to the user. Cut it to the decisions and the steps — name the files you will touch instead of quoting them — and call exit_plan_mode again.`,
 	// What the version picker shows for a revision the model did not label.
 	revisionNote: 'Revised the plan',
-	// States the outcome, not a decision: pressing Stop and moving the autonomy picker out of
+	// States the outcome, not a decision: pressing Stop and moving the mode picker out of
 	// plan mode both land here too, and this text persists in the transcript — asserting a
 	// rejection would open the next turn interrogating a user who never made one.
 	exitDeclined:

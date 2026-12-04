@@ -19,15 +19,19 @@ use crate::{
 };
 
 /// Whether `label` denotes a user-created token rather than a system token
-/// (`session`, `guest_session`, `ephemeral*`, `debugger-token`, `mcp-oauth-*`). System-token
-/// labels are load-bearing — session cleanup, super_admin propagation, expiry
-/// notifications and username overrides all key off them — so they must not be
-/// user-editable. `None` (no label) is treated as a user token.
+/// (`session`, `guest_session`, `ephemeral*`, `debugger-token`, `mcp-oauth-*`,
+/// `embed_app:*`, `sdk_app:*`, `impersonation:*`, `cli-login:*`, `remote-deploy:*`).
+/// System-token labels are load-bearing —
+/// session cleanup, super_admin propagation, expiry notifications and username overrides
+/// all key off them — so they must not be user-editable. `None` (no label) is treated as
+/// a user token.
 ///
 /// This is the canonical copy. When updating it, also update its mirrors:
 /// - the `update_token_label` editability guard (SQL `WHERE`) in
 ///   windmill-api-users/src/users.rs
 /// - `isUserToken` in frontend/src/lib/components/settings/TokensTable.svelte
+/// - `self_managed` in the `token_risk` view (a migration), for a label the server also expires or
+///   renews on its own
 pub fn is_user_token(label: Option<&str>) -> bool {
     match label {
         None => true,
@@ -40,15 +44,71 @@ pub fn is_user_token(label: Option<&str>) -> bool {
                 && !l.to_lowercase().starts_with("ephemeral")
                 && l != "debugger-token"
                 && !l.starts_with("mcp-oauth-")
+                // Short-lived tokens the server mints per app open or per service-account
+                // impersonation (EE `users_ee.rs`) and nobody manages, so an expiry warning
+                // for one is noise.
+                && !l.starts_with(APP_EMBED_TOKEN_LABEL_PREFIX)
+                && !l.starts_with(RAW_APP_SDK_TOKEN_LABEL_PREFIX)
+                && !l.starts_with("impersonation:")
+                && !l.starts_with(CLI_LOGIN_TOKEN_LABEL_PREFIX)
+                && !l.starts_with(REMOTE_DEPLOY_TOKEN_LABEL_PREFIX)
         }
     }
 }
 
+/// How far ahead of a user token's expiration its owner is warned (`check_expiring_tokens` in
+/// the monitor). A token whose whole lifetime fits in this window gets no warning at all: it
+/// would arrive minutes after creation, about a lifetime its creator just picked. Its
+/// "expired and deleted" notice still goes out.
+pub const TOKEN_EXPIRY_WARNING_DAYS: i32 = 7;
+
+/// Label prefix, followed by the app path, of the token an app viewer's sandboxed iframe
+/// runs with. Reserved in [`is_user_token`], whose SQL and frontend mirrors spell it out.
+pub const APP_EMBED_TOKEN_LABEL_PREFIX: &str = "embed_app:";
+
+/// Label prefix, followed by the app path, of the token a raw app's bundle uses for the
+/// frontend SDK. Reserved in [`is_user_token`], whose SQL and frontend mirrors spell it out.
+pub const RAW_APP_SDK_TOKEN_LABEL_PREFIX: &str = "sdk_app:";
+
+/// Label prefix, followed by the username, of the token the CLI authorization page mints for
+/// `wmill` logins. Reserved in [`is_user_token`], whose SQL and frontend mirrors spell it out:
+/// the CLI signs in again on its own once that token expires, so an expiry email for it asks
+/// the user to do nothing. Not in [`is_server_minted_label`], since the page mints it through
+/// `/users/tokens/create`.
+pub const CLI_LOGIN_TOKEN_LABEL_PREFIX: &str = "cli-login:";
+
+/// Label prefix, followed by the host of the instance deploying with it, of the token the
+/// `/user/remote_deploy_authorize` page mints for another Windmill instance. Reserved in
+/// [`is_user_token`], whose SQL and frontend mirrors spell it out: it is renewed by connecting
+/// again from the deploying instance, which reports this one rejecting it, so an expiry email or
+/// alert here points at the wrong place. Not in [`is_server_minted_label`], since the page mints it
+/// through `/users/tokens/create`.
+pub const REMOTE_DEPLOY_TOKEN_LABEL_PREFIX: &str = "remote-deploy:";
+
+/// Shared while issuing an MCP OAuth grant, exclusive while revoking: no grant outlives a revoke.
+/// The lock is the user's `password` row because every path that changes a user locks that row
+/// before their tokens, the order a refresh takes them in (this row, then its access-token row,
+/// then its grant). A separate lock taken anywhere in that sequence would deadlock with some path.
+pub async fn lock_mcp_oauth_grants(
+    conn: &mut sqlx::PgConnection,
+    email: &str,
+    exclusive: bool,
+) -> std::result::Result<(), sqlx::Error> {
+    let q = if exclusive {
+        "SELECT 1 FROM password WHERE email = $1 FOR UPDATE"
+    } else {
+        "SELECT 1 FROM password WHERE email = $1 FOR SHARE"
+    };
+    sqlx::query(q).bind(email).execute(conn).await?;
+    Ok(())
+}
+
 /// Whether `label` belongs to a namespace only the server mints, and which therefore must be
 /// rejected by `create_token`. Narrower than [`is_user_token`], which also drives label
-/// editability and expiry notifications and can afford to reserve more: `Ephemeral lsp token`
-/// and `debugger-token` are minted by the editor and the debugger through that same handler,
-/// so reserving them would break those features.
+/// editability and expiry notifications and can afford to reserve more: `Ephemeral lsp token`,
+/// `debugger-token` and `ephemeral-test-connection: *` are minted by the editor, the debugger
+/// and object-storage connection tests through that same handler, so reserving them would
+/// break those features.
 ///
 /// `username_override_from_label` trusts a label to name the entity acting only if it is in
 /// here, so anything added must be unmintable by a member.
@@ -284,6 +344,17 @@ pub struct JWTAuthClaims {
     pub job_id: Option<String>,
     pub scopes: Option<Vec<String>>,
     pub audit_span: Option<String>,
+    /// [`Authed::mcp_client`], so a request the caller's tools make on its behalf still
+    /// records the client on the runs it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_client: Option<String>,
+    /// The rights the credential this JWT was minted from withholds from its owner (a token's
+    /// `admin` / `super_admin`), which `is_admin` alone cannot carry: superadmin gates key off
+    /// the email, and `tokens/create` would otherwise mint them back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admin_withheld: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub super_admin_withheld: bool,
 }
 
 impl JWTAuthClaims {
@@ -322,6 +393,17 @@ pub struct JobPerms {
     pub groups: Vec<String>,
     pub folders: Vec<serde_json::Value>,
     pub end_user_email: Option<String>,
+    /// The job's effective scopes, stored on its `job_perms` row at push and minted into its
+    /// token.
+    #[serde(default)]
+    pub job_token_scopes: Option<Vec<String>>,
+    /// Whether the job reads data as `end_user_email`: its data table connections that name no
+    /// role, and the object storage advanced permission rules it is checked against.
+    #[serde(default)]
+    pub viewer_data_access: bool,
+    /// The OAuth client of an external issuer the root run was started through.
+    #[serde(default)]
+    pub mcp_client: Option<String>,
 }
 
 impl From<JobPerms> for Authed {
@@ -339,6 +421,8 @@ impl From<JobPerms> for Authed {
                 .collect(),
             scopes: None,
             token_prefix: None,
+            mcp_client: value.mcp_client,
+            capabilities: None,
         }
     }
 }
@@ -452,6 +536,44 @@ async fn fetch_authed_from_permissioned_as_inner(
     w_id: &str,
     conn: &mut sqlx::PgConnection,
 ) -> Result<Authed> {
+    // The `usr` row is the live binding between a `u/` principal and an address, and it is read
+    // here anyway for the workspace role. Callers may hand us a cached address, so read it before
+    // anything is granted: `super_admin` and `email_to_igroup` below are keyed on the address
+    // while the role is keyed on the principal, and an address that no longer belongs to this
+    // principal — a username freed and reassigned while its previous holder keeps a privileged
+    // account — would mix one account's role with another's instance privileges.
+    let member = match permissioned_as.split_once('/') {
+        Some(("u", name)) => {
+            sqlx::query!(
+                "SELECT is_admin, operator, workspace_role, email FROM usr where username = $1 AND \
+                                         workspace_id = $2 AND disabled = false",
+                name,
+                &w_id
+            )
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        _ => None,
+    };
+    let resolved_email;
+    let email = match member.as_ref() {
+        Some(m) => m.email.as_str(),
+        // No enabled `usr` row. Resolve as `resolve_username_to_email` does: a disabled member's
+        // own row still wins over the `password` superadmin fallback, so it can never resolve to
+        // an unrelated superadmin who shares the username (workspace usernames are only unique per
+        // workspace). Off the member path, which is why it is worth a query that path skips.
+        None => match permissioned_as.split_once('/') {
+            Some(("u", name)) => {
+                resolved_email =
+                    crate::users::resolve_username_to_email(w_id, name, &mut *conn).await?;
+                // No live binding at all: the supplied address stands. A cached one is at most one
+                // notify poll stale; accepted, see `users::get_email_from_permissioned_as`.
+                resolved_email.as_deref().unwrap_or(email)
+            }
+            _ => email,
+        },
+    };
+
     let is_super_admin = permissioned_as == SUPERADMIN_SYNC_EMAIL
         || email == SUPERADMIN_SECRET_EMAIL
         || email == SUPERADMIN_NOTIFICATION_EMAIL
@@ -465,22 +587,19 @@ async fn fetch_authed_from_permissioned_as_inner(
         if prefix == "u" {
             let (is_admin, is_operator) = if is_super_admin {
                 (true, false)
-            } else {
-                let r = sqlx::query!(
-                    "SELECT is_admin, operator FROM usr where username = $1 AND \
-                                                 workspace_id = $2 AND disabled = false",
-                    name,
-                    &w_id
+            } else if let Some(m) = member.as_ref() {
+                let restricted = crate::roles::member_is_restricted(
+                    &mut *conn,
+                    w_id,
+                    m.workspace_role.clone(),
+                    m.operator,
                 )
-                .fetch_optional(&mut *conn)
                 .await?;
-                if let Some(r) = r {
-                    (r.is_admin, r.operator)
-                } else {
-                    return Err(Error::NotFound(format!(
-                        "user {name} not found in workspace {w_id}"
-                    )));
-                }
+                (m.is_admin, restricted && !m.is_admin)
+            } else {
+                return Err(Error::NotFound(format!(
+                    "user {name} not found in workspace {w_id}"
+                )));
             };
 
             let groups = get_groups_for_user(w_id, &name, email, &mut *conn).await?;
@@ -496,6 +615,8 @@ async fn fetch_authed_from_permissioned_as_inner(
                 folders,
                 scopes: None,
                 token_prefix: None,
+                mcp_client: None,
+                capabilities: None,
             })
         } else {
             let groups = vec![name.to_string()];
@@ -509,6 +630,8 @@ async fn fetch_authed_from_permissioned_as_inner(
                 folders,
                 scopes: None,
                 token_prefix: None,
+                mcp_client: None,
+                capabilities: None,
             })
         }
     } else {
@@ -530,6 +653,8 @@ async fn fetch_authed_from_permissioned_as_inner(
             folders: vec![],
             scopes: None,
             token_prefix: None,
+            mcp_client: None,
+            capabilities: None,
         })
     }
 }
@@ -586,7 +711,9 @@ pub async fn get_job_perms<'a, E: sqlx::PgExecutor<'a>>(
 ) -> sqlx::Result<Option<JobPerms>> {
     sqlx::query_as!(
         JobPerms,
-        "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
+        "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,
+            job_token_scopes, viewer_data_access, mcp_client
+        FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
         job_id,
         w_id
     )
@@ -677,17 +804,29 @@ pub async fn create_token_for_owner(
     } else {
         get_job_perms(db, job_id, w_id).await
     };
-    let job_authed = match job_perms {
-        Ok(Some(jp)) => jp.into(),
-        _ => {
+    let (job_authed, job_token_scopes) = match job_perms {
+        Ok(Some(mut jp)) => {
+            let scopes = jp.job_token_scopes.take();
+            (jp.into(), scopes)
+        }
+        // A failed read must not mint as if the job had no row: that would drop its restriction.
+        Err(e) => {
+            return Err(Error::internal_err(format!(
+                "Could not read permissions for job {job_id}: {e:#}"
+            )))
+        }
+        // Push writes a job's `job_perms` row and its scopes in one statement, so a job with no
+        // row was never restricted.
+        Ok(None) => {
             tracing::warn!("Could not get permissions for job {job_id} from job_perms table, getting permissions directly...");
-            fetch_authed_from_permissioned_as(owner, email, w_id, db)
+            let authed = fetch_authed_from_permissioned_as(owner, email, w_id, db)
                 .await
                 .map_err(|e| {
                     Error::internal_err(format!(
                         "Could not get permissions directly for job {job_id}: {e:#}"
                     ))
-                })?
+                })?;
+            (authed, None)
         }
     };
 
@@ -698,7 +837,7 @@ pub async fn create_token_for_owner(
         Some(*job_id),
         Some(label.to_string()),
         audit_span,
-        None,
+        crate::scopes::job_token_jwt_scopes(job_token_scopes),
     )
     .await
 }
@@ -711,6 +850,31 @@ pub async fn create_jwt_token(
     label: Option<String>,
     audit_span: Option<String>,
     scopes: Option<Vec<String>>,
+) -> crate::error::Result<String> {
+    create_jwt_token_withholding(
+        authed,
+        workspace_id,
+        expires_in_seconds,
+        job_id,
+        label,
+        audit_span,
+        scopes,
+        (false, false),
+    )
+    .await
+}
+
+/// [`create_jwt_token`] for a JWT minted from a caller's credential, carrying the
+/// `(admin, super_admin)` rights that credential withholds.
+pub async fn create_jwt_token_withholding(
+    authed: Authed,
+    workspace_id: &str,
+    expires_in_seconds: u64,
+    job_id: Option<Uuid>,
+    label: Option<String>,
+    audit_span: Option<String>,
+    scopes: Option<Vec<String>>,
+    (admin_withheld, super_admin_withheld): (bool, bool),
 ) -> crate::error::Result<String> {
     let payload = JWTAuthClaims {
         email: authed.email.clone(),
@@ -727,6 +891,9 @@ pub async fn create_jwt_token(
         job_id: job_id.map(|id| id.to_string()),
         scopes,
         audit_span,
+        mcp_client: authed.mcp_client.clone(),
+        admin_withheld,
+        super_admin_withheld,
     };
 
     let token = jwt::encode_with_internal_secret(&payload)
@@ -865,6 +1032,9 @@ mod tests {
             job_id: None,
             scopes: None,
             audit_span: None,
+            mcp_client: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
         };
         // Signature is irrelevant — the gate decodes without verifying — so any key works.
         let token = jsonwebtoken::encode(
@@ -935,6 +1105,11 @@ mod tests {
         assert!(!is_user_token(Some("Ephemeral lsp token")));
         assert!(!is_user_token(Some("debugger-token")));
         assert!(!is_user_token(Some("mcp-oauth-client")));
+        assert!(!is_user_token(Some("embed_app:f/team/dashboard")));
+        assert!(!is_user_token(Some("sdk_app:u/admin/raw app")));
+        assert!(!is_user_token(Some("impersonation:admin@windmill.dev")));
+        assert!(!is_user_token(Some("cli-login:admin")));
+        assert!(!is_user_token(Some("remote-deploy:windmill.example.com")));
     }
 
     #[test]

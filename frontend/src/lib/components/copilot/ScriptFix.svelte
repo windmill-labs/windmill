@@ -1,14 +1,11 @@
 <script lang="ts">
-	import { base } from '$lib/base'
 	import { Button } from '../common'
 
 	import { SUPPORTED_LANGUAGES } from './lib'
 	import type { SupportedLanguage } from '$lib/common'
-	import Popover from '$lib/components/meltComponents/Popover.svelte'
-	import { autoPlacement } from '@floating-ui/core'
 	import { WandSparkles } from 'lucide-svelte'
-	import { aiChatManager, type AIChatManager } from './chat/AIChatManager.svelte'
-	import { copilotInfo } from '$lib/aiStore'
+	import type { AIChatManager } from './chat/AIChatManager.svelte'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import OpenInSessionButton from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { getOpenInSessionHandoff } from '$lib/components/sessions/openInSessionContext'
 	import { AIBtnClasses } from './chat/AIButtonStyle'
@@ -25,13 +22,16 @@
 		/** The failing run's error, used when there is no job to point at. */
 		error?: string
 		/** The failing run's job id. Preferred over `error`: the chat reads the
-		 * run itself with `get_job_logs`, which gives it the logs rather than
+		 * run itself with `get_run`, which gives it the logs rather than
 		 * just the thrown value, and keeps the composer readable. */
 		jobId?: string
 		/** Set when this sits in a flow step's preview, so the session opens on
 		 * that step rather than the flow root. */
 		moduleId?: string
 	} = $props()
+
+	const aiChat = getAiChatManager()
+	const aiInfo = $derived(aiChat.aiInfo)
 
 	// The enclosing editor's "Open in AI session" hand-off (ScriptEditor for a
 	// standalone script, FlowBuilder for a step).
@@ -77,7 +77,7 @@
 	const sessionScopedManager = getContext<AIChatManager | undefined>('aiChatManager')
 </script>
 
-{#if SUPPORTED_LANGUAGES.has(lang) && !$copilotInfo.workspaceDisabled}
+{#if SUPPORTED_LANGUAGES.has(lang) && aiInfo && !aiInfo.workspaceDisabled}
 	{#if sessionScopedManager}
 		<Button
 			title="Fix the failing run in this chat"
@@ -100,54 +100,6 @@
 			label="Fix in AI session"
 			tooltip="Open an AI session on this item and fix the failing run"
 			btnProps={{ iconOnly: false, startIcon: { icon: WandSparkles } }}
-		>
-			{#snippet fallback()}
-				<Popover
-					floatingConfig={{
-						middleware: [
-							autoPlacement({
-								allowedPlacements: ['bottom-end', 'top-end']
-							})
-						]
-					}}
-					displayArrow={true}
-				>
-					{#snippet trigger()}
-						<div class="flex flex-row">
-							<Button
-								title="Fix code"
-								size="xs"
-								color="light"
-								spacingSize="xs2"
-								startIcon={{ icon: WandSparkles }}
-								on:click={() => {
-									if ($copilotInfo.enabled) {
-										logAiFix()
-										aiChatManager.fix()
-									}
-								}}
-								btnClasses="text-ai bg-violet-100 dark:bg-gray-700 min-w-[84px]"
-								propagateEvent={!$copilotInfo.enabled}
-							>
-								AI Fix
-							</Button>
-						</div>
-					{/snippet}
-					{#snippet content()}
-						<div class="p-4">
-							<div class="w-80">
-								<p class="text-sm"
-									>Enable Windmill AI in the <a
-										class="inline-flex flex-row items-center gap-1"
-										href="{base}/workspace_settings?tab=ai"
-										target="_blank">workspace settings</a
-									></p
-								></div
-							>
-						</div>
-					{/snippet}
-				</Popover>
-			{/snippet}
-		</OpenInSessionButton>
+		/>
 	{/if}
 {/if}

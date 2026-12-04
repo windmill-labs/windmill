@@ -7,6 +7,8 @@ edition.workspace = true
 [lib]
 name = "windmill_api_jobs"
 path = "src/lib.rs"
+# src/ has no doctests: remove this line before adding one, or cargo test never runs it.
+doctest = false
 
 [features]
 default = []
@@ -15,13 +17,16 @@ enterprise = ["windmill-common/enterprise"]
 [dependencies]
 windmill-api-auth.workspace = true
 windmill-api-sse.workspace = true
+windmill-audit.workspace = true
 windmill-common = { workspace = true, default-features = false }
 windmill-queue.workspace = true
+windmill-store.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
+ulid.workspace = true
 chrono.workspace = true
 http.workspace = true
 tower-http.workspace = true

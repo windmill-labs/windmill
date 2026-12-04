@@ -78,6 +78,10 @@
 			extra_include_path: repo.settings.extra_include_path,
 			include_type: repo.settings.include_type
 		}}
+		repoSetup={{
+			promotion: repo.use_individual_branch === true,
+			auto_pull: repo.auto_pull?.enabled === true
+		}}
 		isNewConnection={isNewConnection}
 		onSuccess={handlePushSuccess}
 		onSaveWithoutInit={isNewConnection ? () => handleSaveWithoutInit(idx) : undefined}
@@ -111,5 +115,7 @@
 		bind:open={gitSyncContext.activeModals.success.open}
 		savedWithoutInit={gitSyncContext.activeModals.success.savedWithoutInit}
 		autoPullOn={gitSyncContext.activeModals.success.autoPullOn}
+		explainAutoPullOff={gitSyncContext.activeModals.success.ownsAutoPull ?? false}
+		webhookError={gitSyncContext.activeModals.success.webhookError}
 	/>
 {/if}
