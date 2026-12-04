@@ -152,6 +152,14 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
     );
 }
 
+/// Drops every identity resolved under `w_id`, in this process. Call it when the id is freed:
+/// an entry describes the caller in the workspace that held the id, and must not carry over to
+/// the next workspace created under it. `notify_workspace_auth_reset` reaches the other servers.
+pub fn invalidate_workspace_from_cache(w_id: &str) {
+    AUTH_CACHE.retain(|(workspace_id, _), _| workspace_id != w_id);
+    crate::API_AUTHED_CACHE.retain(|(workspace_id, _, _), _| workspace_id != w_id);
+}
+
 #[derive(Clone)]
 pub struct ExpiringAuthCache {
     pub authed: ApiAuthed,
