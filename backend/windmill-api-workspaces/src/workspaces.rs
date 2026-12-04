@@ -133,6 +133,7 @@ pub fn workspaced_service() -> Router {
             "/edit_variable_expiration_handler",
             post(edit_variable_expiration_handler),
         )
+        .route("/edit_post_fork_script", post(edit_post_fork_script))
         .route(
             "/edit_large_file_storage_config",
             post(edit_large_file_storage_config),
@@ -351,6 +352,10 @@ pub struct WorkspaceSettings {
     pub success_handler: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_expiration_handler: Option<serde_json::Value>,
+    /// The `script/<path>` or `flow/<path>` each new fork of this workspace runs in itself, as
+    /// its creator, once its data tables are copied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_fork_script: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_app_execution_limit_per_minute: Option<i32>,
     pub error_handler_fallback_to_instance_alerts: bool,
@@ -387,6 +392,9 @@ pub struct WorkspacePublicSettings {
     pub mute_critical_alerts: Option<bool>,
     /// Read by the fork dialog, which tells the forker who else the fork will include.
     pub add_admins_and_developers_to_forks: bool,
+    /// Read by the fork dialog, which tells the forker what the fork will run as them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_fork_script: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deploy_ui: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1222,6 +1230,7 @@ async fn get_settings(
             error_handler,
             success_handler,
             variable_expiration_handler,
+            post_fork_script,
             public_app_execution_limit_per_minute,
             error_handler_fallback_to_instance_alerts,
             guest_jwt_public_key,
@@ -1268,6 +1277,7 @@ async fn get_public_settings(
             teams_team_guid,
             mute_critical_alerts,
             add_admins_and_developers_to_forks,
+            post_fork_script,
             deploy_ui,
             large_file_storage,
             datatable
@@ -6702,6 +6712,86 @@ async fn edit_variable_expiration_handler(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct EditPostForkScript {
+    /// `script/<path>` or `flow/<path>`; none to stop running one.
+    pub path: Option<String>,
+}
+
+async fn edit_post_fork_script(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Path(w_id): Path<String>,
+    Json(es): Json<EditPostForkScript>,
+) -> Result<String> {
+    require_admin(authed.is_admin, &authed.username)?;
+    let mut tx = db.begin().await?;
+    let path = match es.path.as_deref().filter(|p| !p.is_empty()) {
+        Some(path) => {
+            let runnable = RunnableRef::from_prefixed(path)?;
+            let exists = if runnable.is_flow() {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2 AND archived = false)",
+                    w_id,
+                    runnable.path()
+                )
+                .fetch_one(&mut *tx)
+                .await?
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false)",
+                    w_id,
+                    runnable.path()
+                )
+                .fetch_one(&mut *tx)
+                .await?
+            };
+            if !exists.unwrap_or(false) {
+                return Err(Error::BadRequest(format!(
+                    "Post-fork script '{path}' not found: it must be an existing, non-archived \
+                     script or flow of this workspace, which its forks copy"
+                )));
+            }
+            Some(runnable.prefixed())
+        }
+        None => None,
+    };
+    sqlx::query!(
+        "UPDATE workspace_settings SET post_fork_script = $1 WHERE workspace_id = $2",
+        path,
+        &w_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    audit_log(
+        &mut *tx,
+        &authed,
+        "workspaces.edit_post_fork_script",
+        ActionKind::Update,
+        &w_id,
+        Some(&authed.email),
+        Some([("post_fork_script", path.as_deref().unwrap_or("none"))].into()),
+    )
+    .await?;
+    tx.commit().await?;
+
+    handle_deployment_metadata(
+        &authed.email,
+        &authed.username,
+        &db,
+        &w_id,
+        windmill_git_sync::DeployedObject::Settings {
+            setting_type: "post_fork_script".to_string(),
+        },
+        Some("Post-fork script updated".to_string()),
+        false,
+        None,
+    )
+    .await?;
+
+    Ok(format!("Edit post_fork_script for workspace {w_id}"))
+}
+
 async fn edit_success_handler(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -8152,7 +8242,8 @@ async fn update_workspace_settings(
             dbt_warehouses = source_ws.dbt_warehouses,
             datatable = source_ws.datatable,
             git_app_installations = source_ws.git_app_installations,
-            add_admins_and_developers_to_forks = source_ws.add_admins_and_developers_to_forks
+            add_admins_and_developers_to_forks = source_ws.add_admins_and_developers_to_forks,
+            post_fork_script = source_ws.post_fork_script
         FROM workspace_settings source_ws
         WHERE source_ws.workspace_id = $1
         AND workspace_settings.workspace_id = $2
@@ -11337,7 +11428,15 @@ async fn write_workspace_fork(
         (!copied.is_empty()).then(|| [("copied_datatables", copied.as_str())].into()),
     )
     .await?;
-    let warnings: Vec<String> = copies.iter().flat_map(|c| c.warnings.clone()).collect();
+    let mut warnings: Vec<String> = copies.iter().flat_map(|c| c.warnings.clone()).collect();
+    let post_fork_script =
+        match post_fork_runnable(&mut tx, &parent_workspace_id, &forked_id).await? {
+            Ok(runnable) => runnable,
+            Err(warning) => {
+                warnings.push(warning);
+                None
+            }
+        };
     // Committed with the fork, so its attempt reads complete exactly when the fork exists.
     if let Some(creation_id) = progress.creation_id {
         sqlx::query(
@@ -11365,12 +11464,150 @@ async fn write_workspace_fork(
         windmill_common::workspaces::invalidate_protection_rules_cache(&parent_workspace_id);
     }
 
+    // After the commit, so the job reads the fork it runs in. The fork stands whatever the script
+    // does: a failure to start it is reported like the copies' warnings.
+    if let Some(runnable) = post_fork_script {
+        if let Err(e) = start_post_fork_script(&db, &authed, &forked_id, &runnable).await {
+            let warning = format!(
+                "Could not start the post-fork script {}: {e}",
+                runnable.prefixed()
+            );
+            tracing::warn!("Fork {forked_id}: {warning}");
+            if let Some(creation_id) = progress.creation_id {
+                sqlx::query(
+                    "UPDATE workspace_fork_creation
+                     SET warnings = array_append(COALESCE(warnings, ARRAY[]::text[]), $2)
+                     WHERE creation_id = $1",
+                )
+                .bind(creation_id)
+                .bind(&warning)
+                .execute(&db)
+                .await?;
+            }
+            warnings.push(warning);
+        }
+    }
+
     // Clients that ask for a background fork recognise a server without it by this answer.
     let mut message = format!("Created forked workspace {}", &forked_id);
     for warning in &warnings {
         message.push_str(&format!("\n{warning}"));
     }
     Ok(message)
+}
+
+/// The parent's post-fork script, when it has one and the fork has it too: `Err` is the warning
+/// for one the fork lacks. Read on the fork's transaction, which holds the copied scripts.
+async fn post_fork_runnable(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    parent_workspace_id: &str,
+    forked_id: &str,
+) -> Result<std::result::Result<Option<RunnableRef>, String>> {
+    let Some(path) = sqlx::query_scalar!(
+        "SELECT post_fork_script FROM workspace_settings WHERE workspace_id = $1",
+        parent_workspace_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten() else {
+        return Ok(Ok(None));
+    };
+    let runnable = RunnableRef::from_prefixed(&path)?;
+    let exists = if runnable.is_flow() {
+        sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2 AND archived = false)",
+            forked_id,
+            runnable.path()
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false)",
+            forked_id,
+            runnable.path()
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    };
+    if !exists.unwrap_or(false) {
+        return Ok(Err(format!(
+            "The post-fork script {path} is not in the fork, so it was not run"
+        )));
+    }
+    Ok(Ok(Some(runnable)))
+}
+
+/// Run `runnable` in the new fork `w_id` as its creator, with no arguments. Its path was checked
+/// when an admin of the parent saved it, as for a deployed trigger. The creator's identity is read
+/// in the fork, not carried from the parent: their groups and folders there are the fork's.
+async fn start_post_fork_script(
+    db: &DB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    runnable: &RunnableRef,
+) -> Result<Uuid> {
+    let (payload, tag, on_behalf_of) = windmill_common::jobs::runnable_ref_to_payload(
+        runnable,
+        windmill_common::jobs::RunOrigin::Deployed,
+        db,
+        w_id,
+    )
+    .await?;
+    let (email, permissioned_as) = match on_behalf_of {
+        Some(o) => (o.email, o.permissioned_as),
+        None => (
+            authed.email.clone(),
+            username_to_permissioned_as(&authed.username),
+        ),
+    };
+    let scope_ceiling = windmill_api_auth::caller_scope_ceiling(db, authed).await?;
+    let args = HashMap::new();
+    let (uuid, mut tx) = windmill_queue::push(
+        db,
+        windmill_queue::PushIsolationLevel::IsolatedRoot(db.clone()),
+        w_id,
+        payload,
+        windmill_queue::PushArgs { extra: None, args: &args },
+        authed.display_username(),
+        &email,
+        permissioned_as,
+        authed.token_prefix.as_deref(),
+        authed.username_override.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+        true,
+        tag,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+        scope_ceiling.as_deref(),
+    )
+    .await?;
+    sqlx::query!(
+        "UPDATE v2_job SET labels = (
+                SELECT array_agg(DISTINCT l)
+                FROM unnest(coalesce(labels, ARRAY[]::TEXT[]) || $2) l
+            ) WHERE id = $1",
+        uuid,
+        &vec!["post_fork_script".to_string()],
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(uuid)
 }
 
 #[derive(Deserialize)]
@@ -16174,6 +16411,7 @@ pub enum SettingsEdit {
     ErrorHandler,
     SuccessHandler,
     VariableExpirationHandler,
+    PostForkScript,
     LargeFileStorage,
     GitSync,
     DefaultScripts,
@@ -16230,6 +16468,7 @@ pub async fn apply_settings_edit(
         VariableExpirationHandler => {
             edit_variable_expiration_handler(a, d, p, settings_edit_body(edit, body)?).await?
         }
+        PostForkScript => edit_post_fork_script(a, d, p, settings_edit_body(edit, body)?).await?,
         LargeFileStorage => {
             edit_large_file_storage_config(a, d, p, settings_edit_body(edit, body)?).await?
         }

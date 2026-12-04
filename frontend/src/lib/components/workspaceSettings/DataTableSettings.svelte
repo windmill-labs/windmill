@@ -116,6 +116,7 @@
 	import MissingWorkerTagAlert from '../jobs/MissingWorkerTagAlert.svelte'
 	import { isCloudHosted } from '$lib/cloud'
 	import AddDataTableWizard from './AddDataTableWizard.svelte'
+	import PostForkScriptSetting from './PostForkScriptSetting.svelte'
 	import DataTableConnectionReport from './DataTableConnectionReport.svelte'
 	import { takeParkedWizard, type WizardResume } from './wizardParking'
 	import { onMount } from 'svelte'
@@ -414,6 +415,8 @@
 {/if}
 
 <MissingWorkerTagAlert tag="postgresql" subject="Browsing and querying data tables" class="mb-4" />
+
+<PostForkScriptSetting />
 
 {#if tempSettings.dataTables.length == 0}
 	<EmptyState
