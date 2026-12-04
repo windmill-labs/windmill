@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.899.0](https://github.com/windmill-labs/windmill/compare/v1.898.1...v1.899.0) (2026-12-04)
+
+
+### Features
+
+* use aws-lc-rs for rustls to get post-quantum key exchange ([#12872](https://github.com/windmill-labs/windmill/issues/12872)) ([bc56488](https://github.com/windmill-labs/windmill/commit/bc564887bb4fed949483c5b85674ca9446bd98e2))
+
+
+### Bug Fixes
+
+* open an approval without its link only to those who can read the run ([#12874](https://github.com/windmill-labs/windmill/issues/12874)) ([b318256](https://github.com/windmill-labs/windmill/commit/b3182562d08c4d05245d69e806303ceaf4701423))
+
 ## [1.898.1](https://github.com/windmill-labs/windmill/compare/v1.898.0...v1.898.1) (2026-12-04)
 
 
