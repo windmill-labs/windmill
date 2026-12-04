@@ -571,7 +571,7 @@ pub async fn source_imports(
         .map(|i| (i.path, i.relative))
         .collect();
     while let Some((path, relative)) = queue.pop() {
-        if path == script_path || found.scripts.iter().any(|(p, _)| *p == path) {
+        if found.scripts.iter().any(|(p, _)| *p == path) {
             continue;
         }
         if let Some(missing) = found.missing.iter_mut().find(|(p, _, _)| *p == path) {
