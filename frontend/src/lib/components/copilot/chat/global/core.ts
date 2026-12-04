@@ -1643,7 +1643,7 @@ function externalSkills(skills: AiSkillListItem[]): string {
 		? `
 
 Skills:
-- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with the tools above.
+- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with your tools.
 ${skills.map((s) => `- ${s.path}: ${s.description}`).join('\n')}`
 		: ''
 }

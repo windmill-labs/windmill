@@ -268,9 +268,10 @@ impl RunSchema {
 /// The args of a run started through a `/jobs/run*` route, with the references the worker would
 /// resolve omitted when it would resolve them with more than the caller holds: the run executes
 /// as an `on_behalf_of` identity other than the caller's, or the caller is
-/// [`restricted_caller`]. Such a caller's references are resolved here instead, with their own
-/// access, and passed encrypted: every one for a caller without scopes, and for a restricted
-/// caller a plain `$res:` in an input the schema declares as a resource of the type it names.
+/// [`restricted_caller`]. The references the caller can read are resolved here instead, as the
+/// caller and within its scopes, and passed encrypted. A restricted caller also gets a plain
+/// `$res:` in an input the schema declares as a resource of the type it names. An argument the
+/// caller may not resolve this way is omitted.
 pub async fn caller_run_args(
     db: &DB,
     user_db: &UserDB,
@@ -288,52 +289,73 @@ pub async fn caller_run_args(
     let mut resolved = vec![];
     // The worker decrypts with the key of the job's root, which is this job's own id only when
     // it is pushed without a parent.
-    let top_level = run_query.parent_job.is_none() && run_query.root_job.is_none();
-    if top_level && !restricted_caller(authed) {
+    if run_query.parent_job.is_none() && run_query.root_job.is_none() {
+        let restricted = restricted_caller(authed);
+        // An `mcp:all` token reads everything its user can, which the walker's scope check does
+        // not know. A scoped token and a job token keep the scopes that bound what they may read.
+        let caller = if restricted || authed.job_id.is_some() {
+            authed.clone()
+        } else {
+            ApiAuthed { scopes: None, ..authed.clone() }
+        };
         let db_with_authed =
-            DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
+            DbWithOptAuthed::from_authed(&caller, db.clone(), Some(user_db.clone()));
+        let types = match schema {
+            Some(schema)
+                if restricted && args.values().any(|v| v.get().starts_with("\"$res:")) =>
+            {
+                resource_inputs(db, w_id, &schema).await?
+            }
+            _ => HashMap::new(),
+        };
+        let job_id = run_query.job_id.unwrap_or_else(|| ulid::Ulid::new().into());
         let picked: Vec<String> = args
             .iter()
             .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
             .map(|(k, _)| k.clone())
             .collect();
         for k in picked {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(args[&k].get()) else {
-                continue;
+            let typed = types.get(&k).and_then(|rt| {
+                let path = serde_json::from_str::<String>(args[&k].get()).ok()?;
+                Some((path.strip_prefix("$res:")?.to_string(), rt))
+            });
+            let value = match typed {
+                Some((path, rt)) => {
+                    resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id).await
+                }
+                None => async {
+                    let value = serde_json::from_str(args[&k].get())
+                        .map_err(|e| Error::BadRequest(e.to_string()))?;
+                    let value = windmill_store::resources::transform_json_value(
+                        &db_with_authed,
+                        w_id,
+                        value,
+                        &None,
+                        None,
+                        0,
+                    )
+                    .await?;
+                    encrypted_for_job(db, w_id, job_id, &value).await
+                }
+                .await,
             };
-            let value = windmill_store::resources::transform_json_value(
-                &db_with_authed,
-                w_id,
-                value,
-                &None,
-                None,
-                0,
-            )
-            .await?;
-            let job_id = *run_query.job_id.get_or_insert_with(|| ulid::Ulid::new().into());
-            args.remove(&k);
-            resolved.push((k, encrypted_for_job(db, w_id, job_id, &value).await?));
-        }
-    } else if let Some(schema) = schema.filter(|_| top_level) {
-        let picked: Vec<(String, String)> = args
-            .iter()
-            .filter_map(|(k, v)| {
-                let path = serde_json::from_str::<String>(v.get()).ok()?;
-                Some((k.clone(), path.strip_prefix("$res:")?.to_string()))
-            })
-            .collect();
-        if !picked.is_empty() {
-            let types = resource_inputs(db, w_id, &schema).await?;
-            for (k, path) in picked {
-                if let Some(rt) = types.get(&k) {
-                    let job_id = *run_query.job_id.get_or_insert_with(|| ulid::Ulid::new().into());
-                    let value =
-                        resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id)
-                            .await?;
+            match value {
+                Ok(value) => {
                     args.remove(&k);
                     resolved.push((k, value));
                 }
+                Err(
+                    Error::NotFound(_)
+                    | Error::NotAuthorized(_)
+                    | Error::PermissionDenied(_)
+                    | Error::RequireAdmin(_)
+                    | Error::BadRequest(_),
+                ) => (),
+                Err(e) => return Err(e),
             }
+        }
+        if !resolved.is_empty() {
+            run_query.job_id = Some(job_id);
         }
     }
     let mut args = PushArgsOwned { args, extra }.omit_untrusted_interpolation();

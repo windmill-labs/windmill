@@ -5,6 +5,9 @@
 	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
 	import type { McpRoleSetting, RoleCapabilities } from '$lib/gen'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
+	import { Badge, Button } from '$lib/components/common'
+	import { Eye, Pen, RotateCcw } from 'lucide-svelte'
 	import {
 		MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
 		MCP_ROLE_LIMIT_LABELS,
@@ -27,6 +30,8 @@
 		/** Without a valid license a stored setting keeps applying and can only be removed. */
 		frozen?: boolean
 		disabled?: boolean
+		/** What the reset goes back to, as RoleCapabilitiesEditor's `baseName` names it. */
+		baseName?: string
 		onchange: (setting: McpRoleSetting | undefined) => void
 	}
 
@@ -34,6 +39,7 @@
 		setting,
 		instanceLimit,
 		inherits = false,
+		baseName = inherits ? 'instance' : 'default',
 		caps,
 		workspace,
 		frozen = false,
@@ -45,6 +51,8 @@
 	const ROLE = 'follow_role'
 
 	const canRun = $derived(caps?.run)
+
+	let open = $state(false)
 
 	function limitLabel(access: Access): string {
 		return access === ROLE ? 'What the role allows' : MCP_ROLE_LIMIT_LABELS[access]
@@ -126,6 +134,27 @@
 			.concat(builds.length ? '.' : '. No building.')
 	})
 
+	// Under the row's description: the paths offered, or what the setting leaves members. The
+	// setting itself is the row's value, and where it comes from the status column's.
+	const details = $derived.by(() => {
+		const paths = [...(setting?.scripts ?? []), ...(setting?.flows ?? [])]
+		return effective === 'runnables' && setting?.access === 'runnables' && canRun !== false
+			? [
+					paths.length > 3
+						? `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`
+						: joined(paths),
+					...(setting.instructions?.trim() ? ['with instructions'] : [])
+				].join(', ')
+			: // Following the role, what members get is the capabilities listed above.
+				effective === ROLE && canRun !== false
+				? ''
+				: gets
+	})
+
+	const showUrls = $derived(
+		effective === 'runnables' ? !!workspace && !error && canRun !== false : effective !== 'off'
+	)
+
 	const globalUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
 	const workspaceUrl = $derived(workspace ? `${apiBaseUrl('mcp')}/api/mcp/w/${workspace}/mcp` : '')
 
@@ -146,7 +175,8 @@
 
 	function setInstructions(text: string) {
 		if (setting?.access !== 'runnables' || text === (setting.instructions ?? '')) return
-		onchange({ ...setting, instructions: text.trim() ? text : undefined })
+		// Not trimmed here, or typing a leading space would clear the field; the server trims.
+		onchange({ ...setting, instructions: text || undefined })
 	}
 
 	function parsePaths(text: string): string[] {
@@ -170,75 +200,7 @@
 	}
 </script>
 
-<div class="flex flex-col gap-2">
-	<div class="flex items-center gap-4">
-		<div class="flex flex-col grow min-w-0">
-			<span class="text-xs font-semibold text-emphasis">MCP access</span>
-			<span class="text-2xs text-secondary">
-				What an AI client may do for members of this role, admins holding it included, at most what
-				the role allows. Does not affect the chat in Windmill.
-			</span>
-		</div>
-		<!-- Lines up with the toggles and status column of RoleCapabilitiesEditor. -->
-		<div class="w-60 shrink-0">
-			<Select
-				size="sm"
-				{items}
-				disabled={disabled || (frozen && !setting)}
-				bind:value={() => selected, (v) => v && setAccess(v)}
-			/>
-		</div>
-		<div class="w-32 shrink-0"></div>
-	</div>
-	<span class="text-2xs text-primary">
-		<span class="font-semibold">Members get:</span>
-		{gets}
-	</span>
-	{#if setting?.access === 'runnables'}
-		{#if frozen || disabled}
-			<span class="text-2xs text-secondary font-mono break-all">
-				{[...(setting.scripts ?? []), ...(setting.flows ?? [])].join(', ')}
-			</span>
-		{:else if workspace}
-			<div class="rounded-md border p-3">
-				<McpScopeSelector
-					workspaceId={workspace}
-					pathsOnly
-					initialScope={scopeOf(setting)}
-					bind:scope={
-						() => scopeOf(setting),
-						(scope) => setPaths(pathsOf(scope, 'scripts'), pathsOf(scope, 'flows'))
-					}
-				/>
-				<!-- Here rather than in the picker: its other users, the sign-in and token forms, set
-				     no instructions. -->
-				<div class="flex flex-col gap-2 mt-4 pt-4 border-t border-surface-hover">
-					<span class="block text-xs font-semibold">Instructions for the AI client</span>
-					<TextInput
-						underlyingInputEl="textarea"
-						bind:value={() => setting?.instructions ?? '', (v) => setInstructions(String(v ?? ''))}
-						inputProps={{
-							rows: 2,
-							maxlength: MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
-							placeholder: 'Optional, e.g. Always confirm the customer ID before running a refund.'
-						}}
-						class="min-h-10 resize-y"
-						size="sm"
-					/>
-					<span class="text-2xs text-secondary">
-						Guidance for the AI client across these tools. Describe what each script or flow does in
-						its own description.
-					</span>
-				</div>
-			</div>
-		{/if}
-		{#if error}
-			<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
-		{/if}
-		{#if (frozen || disabled) && setting.instructions}
-			<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
-		{/if}
-	{/if}
+{#snippet urls()}
 	{#if effective === 'runnables'}
 		{#if workspace && !error && canRun !== false}
 			<div class="flex flex-col gap-1">
@@ -272,4 +234,133 @@
 			</div>
 		{/if}
 	{/if}
+{/snippet}
+
+<!-- A section and rows shaped like RoleCapabilitiesEditor's, so the role reads as one list. -->
+<div class="flex flex-col divide-y">
+	<span class="text-xs font-semibold text-secondary pb-1">MCP</span>
+	<!-- One item for the divider: the URLs belong to the row above them. -->
+	<div class="flex flex-col gap-1 pb-1.5">
+		<div class="flex items-center gap-4 pt-1.5">
+			<div class="flex flex-col grow min-w-0">
+				<span class="text-xs font-semibold text-emphasis">Access</span>
+				<span class="text-2xs text-secondary">
+					What an AI client may do for members of this role.
+				</span>
+				{#if details}
+					<span class="text-2xs text-secondary">{details}</span>
+				{/if}
+				{#if error}
+					<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
+				{/if}
+			</div>
+			<div class="flex justify-end w-60 shrink-0 min-w-0">
+				<Button
+					variant="default"
+					unifiedSize="sm"
+					endIcon={{ icon: frozen || disabled ? Eye : Pen }}
+					title={frozen || disabled ? 'View MCP access' : 'Edit MCP access'}
+					onclick={() => (open = true)}
+				>
+					<span class="truncate">{limitLabel(effective)}</span>
+				</Button>
+			</div>
+			<div class="flex items-center justify-end gap-1 w-32 shrink-0">
+				{#if setting}
+					<Badge color="blue" verySmall>{inherits ? 'Overridden' : 'Set'}</Badge>
+					<Button
+						variant="subtle"
+						unifiedSize="xs"
+						iconOnly
+						startIcon={{ icon: RotateCcw }}
+						title="Reset to the {baseName} value"
+						aria-label="Reset to the {baseName} value"
+						{disabled}
+						onclick={() => onchange(undefined)}
+					/>
+				{:else}
+					<span class="text-2xs text-hint">{inherits ? 'From instance' : 'Default'}</span>
+				{/if}
+			</div>
+		</div>
+		{#if showUrls}
+			{@render urls()}
+		{/if}
+	</div>
 </div>
+
+<Modal
+	bind:open
+	title="MCP access"
+	description="What an AI client may do for members of this role, admins holding it included, at most what the role allows. Does not affect the chat in Windmill."
+	cancelText="Done"
+	enterConfirms={false}
+	class="sm:max-w-3xl"
+>
+	<div class="flex flex-col gap-2">
+		<div class="flex flex-col gap-1">
+			<span class="text-xs font-semibold text-emphasis">Access</span>
+			<Select
+				size="sm"
+				{items}
+				disabled={disabled || (frozen && !setting)}
+				bind:value={() => selected, (v) => v && setAccess(v)}
+			/>
+		</div>
+		<span class="text-2xs text-primary">
+			<span class="font-semibold">Members get:</span>
+			{gets}
+		</span>
+		{#if setting?.access === 'runnables'}
+			{#if frozen || disabled}
+				<span class="text-2xs text-secondary font-mono break-all">
+					{[...(setting.scripts ?? []), ...(setting.flows ?? [])].join(', ')}
+				</span>
+			{:else if workspace}
+				<div class="rounded-md border p-3">
+					<McpScopeSelector
+						workspaceId={workspace}
+						pathsOnly
+						initialScope={scopeOf(setting)}
+						bind:scope={
+							() => scopeOf(setting),
+							(scope) => setPaths(pathsOf(scope, 'scripts'), pathsOf(scope, 'flows'))
+						}
+					/>
+					<!-- Here rather than in the picker: its other users, the sign-in and token forms, set
+				     no instructions. -->
+					<div class="flex flex-col gap-2 mt-4 pt-4 border-t border-surface-hover">
+						<span class="block text-xs font-semibold">Instructions for the AI client</span>
+						<TextInput
+							underlyingInputEl="textarea"
+							bind:value={
+								() => setting?.instructions ?? '', (v) => setInstructions(String(v ?? ''))
+							}
+							inputProps={{
+								rows: 2,
+								maxlength: MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
+								placeholder:
+									'Optional, e.g. Always confirm the customer ID before running a refund.'
+							}}
+							class="min-h-10 resize-y"
+							size="sm"
+						/>
+						<span class="text-2xs text-secondary">
+							Guidance for the AI client across these tools. Describe what each script or flow does
+							in its own description.
+						</span>
+					</div>
+				</div>
+			{/if}
+			{#if error}
+				<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
+			{/if}
+			{#if (frozen || disabled) && setting.instructions?.trim()}
+				<div class="flex flex-col gap-1">
+					<span class="text-xs font-semibold">Instructions for the AI client</span>
+					<span class="text-2xs text-secondary whitespace-pre-wrap">{setting.instructions}</span>
+				</div>
+			{/if}
+		{/if}
+	</div>
+</Modal>
