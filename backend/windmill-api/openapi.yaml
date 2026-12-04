@@ -30025,7 +30025,7 @@ paths:
             type: boolean
         - name: admin
           in: query
-          description: As a connection carrying the caller's workspace admin rights. Without them, an admin member is held to their role.
+          description: As a connection carrying the caller's workspace admin rights, which decide whether the deploy rules hold an admin member. The role's MCP setting applies either way.
           schema:
             type: boolean
         - name: with_counts
