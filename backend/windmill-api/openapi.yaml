@@ -17359,6 +17359,8 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17428,6 +17430,11 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  description: "Absent keeps the icon; null removes it."
+                  nullable: true
+                  allOf:
+                    - $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
