@@ -3873,9 +3873,10 @@ async fn raw_script_by_path_internal(
         && !path.ends_with(".ts")
         && !path.ends_with(".go")
         && !path.ends_with(".sh")
+        && !path.ends_with(".r")
     {
         return Err(Error::BadRequest(format!(
-            "Path must ends with a .py, .ts, .go. or .sh extension: {}",
+            "Path must ends with a .py, .ts, .go, .sh or .r extension: {}",
             path
         )));
     }
@@ -3885,7 +3886,8 @@ async fn raw_script_by_path_internal(
         .trim_end_matches(".deno.ts")
         .trim_end_matches(".ts")
         .trim_end_matches(".go")
-        .trim_end_matches(".sh");
+        .trim_end_matches(".sh")
+        .trim_end_matches(".r");
 
     // Content cache is keyed by the IMPORTED script's own latest hash, not by the
     // importer's runnable hash (`query.cache_key`). The importer hash never moves

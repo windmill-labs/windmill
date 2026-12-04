@@ -81,21 +81,19 @@ struct MemberAccess {
     /// With `BuildAndRun`, whether the role still authors only some kinds, or the deploy rules
     /// block the member.
     restricted: bool,
+    is_admin: bool,
 }
 
-/// What a connection with `access` gets in each workspace, for `list_workspaces`. Community, where
-/// no role limits anything, queries nothing and lists none.
+/// What a connection with `access` gets in each workspace, for `list_workspaces`.
 pub(super) async fn workspace_accesses(
     db: &DB,
     email: &str,
     workspaces: &[WorkspaceInfo],
     access: SessionAccess,
+    admin: bool,
 ) -> BackendResult<HashMap<String, String>> {
-    if !cfg!(feature = "enterprise") {
-        return Ok(HashMap::new());
-    }
     let ids = workspaces.iter().map(|w| w.id.clone()).collect();
-    Ok(accesses(db, email, ids, access, false)
+    Ok(accesses(db, email, ids, access, false, admin)
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
         .into_iter()
@@ -117,13 +115,15 @@ pub(super) async fn workspace_accesses(
         .collect())
 }
 
-/// `super_admin`: the connection carries its owner's superadmin rights. In three queries however many workspaces there are.
+/// `super_admin`: the connection carries its owner's superadmin rights; `admin`: its workspace
+/// admin rights, without which the deploy rules hold an admin member as any member. In three queries however many workspaces there are.
 async fn accesses(
     db: &DB,
     email: &str,
     ids: Vec<String>,
     access: SessionAccess,
     super_admin: bool,
+    admin: bool,
 ) -> windmill_common::error::Result<HashMap<String, MemberAccess>> {
     let members = sqlx::query!(
         "SELECT workspace_id, username, is_admin, operator, workspace_role FROM usr
@@ -186,8 +186,10 @@ async fn accesses(
                     .iter()
                     .any(|r| r.mcp_limit().is_some())
                     .then_some(McpLimit::Off),
-                (None, _) => cfg!(feature = "enterprise").then_some(McpLimit::Off),
+                (None, _) => Some(McpLimit::Off),
             };
+            // A credential without its owner's admin rights is no operator either: `is_operator`
+            // reads the membership, so an admin member's role capabilities never bind it.
             if !m.is_admin && !super_admin {
                 let caps = role.map_or(RoleCapabilities::NONE, |r| r.capabilities);
                 can_run = caps.run;
@@ -221,8 +223,14 @@ async fn accesses(
             let groups =
                 windmill_common::auth::get_groups_for_user(&id, &m.username, email, db).await?;
             restricted = matches!(
-                check_deploy_rules(&id, &m.username, &groups, m.is_admin || super_admin, db)
-                    .await?,
+                check_deploy_rules(
+                    &id,
+                    &m.username,
+                    &groups,
+                    (m.is_admin && admin) || super_admin,
+                    db
+                )
+                .await?,
                 RuleCheckResult::Blocked(_)
             );
         }
@@ -230,7 +238,15 @@ async fn accesses(
         let username = member.map(|m| m.username.clone());
         out.insert(
             id,
-            MemberAccess { access, limit, username, can_run, edits, restricted },
+            MemberAccess {
+                access,
+                limit,
+                username,
+                can_run,
+                edits,
+                restricted,
+                is_admin: member.is_some_and(|m| m.is_admin),
+            },
         );
     }
     Ok(out)
@@ -247,6 +263,8 @@ pub struct WorkspaceAccessEntry {
     /// With `build_and_run`, whether the role still authors only some kinds, or the deploy rules
     /// block the caller.
     restricted: bool,
+    /// The caller is an admin of this workspace, rights a connection may carry or not.
+    admin: bool,
 }
 
 #[derive(Deserialize)]
@@ -254,6 +272,9 @@ pub struct WorkspaceAccessQuery {
     /// As a connection carrying the caller's superadmin rights: every workspace of the instance.
     #[serde(default)]
     super_admin: bool,
+    /// As a connection carrying the caller's workspace admin rights.
+    #[serde(default)]
+    admin: bool,
     #[serde(default)]
     with_counts: bool,
 }
@@ -297,6 +318,7 @@ pub async fn list_workspace_access(
         ids,
         SessionAccess::Full,
         query.super_admin,
+        query.admin,
     )
     .await?;
     // Counted as the owner, who as a superadmin sees more than a connection without those rights.
@@ -331,6 +353,7 @@ pub async fn list_workspace_access(
             access: member.access,
             runnables,
             restricted: member.restricted,
+            admin: member.is_admin,
             id: w.id,
             name: w.name,
         });

@@ -59,7 +59,9 @@ change seats: a role is a full seat by what it authors, not by whether it runs.
 
 ## MCP access
 
-A role may carry an MCP setting beside its capabilities (`McpRoleSetting`, EE): `follow_role`,
+A role may carry an MCP setting beside its capabilities (`McpRoleSetting`), with the same edition
+rules: Community sets it on a workspace's override of a default role, Enterprise on instance and
+workspace-only roles too, and a lapsed license freezes it where it freezes capabilities. `follow_role`,
 `read_run`, `read_only`, `runnables` (listed scripts and flows as tools, nothing else) or `off`.
 `runnables` is refused on an instance role, since the paths are a workspace's. The setting
 is a maximum for every MCP connection of the role's members, whatever the token and whenever it was
@@ -78,8 +80,8 @@ it must not restrict a role, cost a seat or reach an authoring gate.
 - The connect page and the MCP tab of the home page read `workspace_access`, the same computation
   as `list_workspaces`, so a user is shown what they get rather than what they ask for.
 - A selection intersects with the token's own (`McpScopeConfig::limited_by`).
-- A lapsed license freezes it as it does roles: it keeps applying and can be removed, not changed.
-  On Community it is ignored and refused at write.
+- A lapsed license freezes it where it freezes capabilities, on workspace-only roles: it keeps
+  applying and can be removed, not changed. An instance role's override stays editable.
 
 ## Forks
 

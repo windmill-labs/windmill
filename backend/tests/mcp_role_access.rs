@@ -1,5 +1,6 @@
 //! A role's MCP setting is a maximum for every connection of its members, whatever their token
 //! grants and whichever MCP URL they use, and an MCP token reaches nothing but MCP.
+//! Community too: a workspace sets it on its override of a default role.
 #![cfg(feature = "mcp")]
 
 use serde_json::{json, Value};
@@ -26,7 +27,6 @@ async fn mcp(port: u16, path: &str, token: &str, method: &str, params: Value) ->
     serde_json::from_str(data).unwrap_or(Value::Null)
 }
 
-#[cfg(feature = "enterprise")]
 async fn tools(port: u16, path: &str, token: &str) -> Vec<String> {
     let list = mcp(port, path, token, "tools/list", json!({})).await;
     list["result"]["tools"]
@@ -37,7 +37,6 @@ async fn tools(port: u16, path: &str, token: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(feature = "enterprise")]
 async fn set_access(db: &Pool<Postgres>, mcp: Value) {
     sqlx::query(
         "UPDATE workspace_settings SET role_overrides = $1 WHERE workspace_id = 'test-workspace'",
@@ -49,10 +48,8 @@ async fn set_access(db: &Pool<Postgres>, mcp: Value) {
     windmill_common::roles::invalidate_workspace_roles_cache("test-workspace");
 }
 
-#[cfg(feature = "enterprise")]
 const WORKSPACE: &str = "/api/mcp/w/test-workspace/mcp";
 const DEFAULT: &str = "/api/mcp";
-#[cfg(feature = "enterprise")]
 const GATEWAY: &str = "/api/mcp/gateway";
 
 async fn token(db: &Pool<Postgres>, name: &str, email: &str, scopes: &[&str], bound: bool) {
@@ -69,7 +66,6 @@ async fn token(db: &Pool<Postgres>, name: &str, email: &str, scopes: &[&str], bo
     .unwrap();
 }
 
-#[cfg(feature = "enterprise")]
 #[sqlx::test(fixtures("base"))]
 async fn role_setting_caps_every_token(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -376,6 +372,93 @@ async fn mcp_tokens_reach_mcp_alone(db: Pool<Postgres>) -> anyhow::Result<()> {
             .await?
             .status();
         assert_eq!(status.is_success(), ok, "{scopes:?}: {status}");
+    }
+    Ok(())
+}
+
+/// What the consent page shows for a workspace and what a connection there is served are worked
+/// out apart (batched, and per call); with and without the owner's admin rights they must agree.
+#[cfg(feature = "enterprise")]
+#[sqlx::test(fixtures("base"))]
+async fn consent_access_matches_what_a_connection_gets(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    // An admin holding the operator role. Without admin rights it is still no operator, so only
+    // the role's MCP setting binds it.
+    // Its own workspace: the roles caches are keyed by workspace and shared across tests.
+    sqlx::raw_sql(
+        "INSERT INTO workspace (id, name, owner) VALUES ('mcp-cmp', 'mcp-cmp', 'test-user');
+         INSERT INTO workspace_settings (workspace_id) VALUES ('mcp-cmp');
+         INSERT INTO group_ (workspace_id, name, summary, extra_perms) VALUES ('mcp-cmp', 'all', 'All users', '{}');
+         INSERT INTO usr (workspace_id, email, username, is_admin, role, operator)
+         VALUES ('mcp-cmp', 'test@windmill.dev', 'test-user', true, 'Admin', true);",
+    )
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start_mcp(db.clone()).await?;
+    let port = server.addr.port();
+    let level = |tools: &[String]| match () {
+        _ if tools.iter().any(|t| t == "deploy_workspace_item") => "full",
+        _ if tools.iter().any(|t| t == "run_script") => "read_run",
+        _ => "read",
+    };
+    let shown = |access: &str| match access {
+        "build_and_run" | "run_and_edit" => "full",
+        "read_and_run" => "read_run",
+        _ => "read",
+    };
+    // With admin rights, then without.
+    let cases = [
+        (
+            json!({"operator": {"capabilities": {"run": false}}}),
+            ["full", "full"],
+        ),
+        (
+            json!({"operator": {"capabilities": {}, "mcp": {"access": "read_run"}}}),
+            ["read_run", "read_run"],
+        ),
+    ];
+    for (i, (o, expected)) in cases.iter().enumerate() {
+        sqlx::query(
+            "UPDATE workspace_settings SET role_overrides = $1 WHERE workspace_id = 'mcp-cmp'",
+        )
+        .bind(o)
+        .execute(&db)
+        .await?;
+        windmill_common::roles::invalidate_workspace_roles_cache("mcp-cmp");
+        for (admin, expected) in [true, false].into_iter().zip(expected) {
+            let name = format!("CMP_{i}_{admin}_TOKEN");
+            sqlx::query(
+                "INSERT INTO token (token_hash, token_prefix, email, label, super_admin, scopes, workspace_id, admin)
+                 VALUES (encode(sha256($1::text::bytea), 'hex'), left($1::text, 10), 'test@windmill.dev', 'mcp', false,
+                         ARRAY['mcp:all', 'mcp:session'], 'mcp-cmp', $2)",
+            )
+            .bind(&name)
+            .bind(admin)
+            .execute(&db)
+            .await?;
+            let served = level(&tools(port, "/api/mcp/w/mcp-cmp/mcp", &name).await);
+            assert_eq!(served, *expected, "{o} admin={admin}");
+            let page: Value = reqwest::Client::new()
+                .get(format!(
+                    "http://localhost:{port}/api/mcp/gateway/oauth/server/workspace_access?admin={admin}"
+                ))
+                .bearer_auth("SECRET_TOKEN")
+                .send()
+                .await?
+                .json()
+                .await?;
+            let here = page
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["id"] == "mcp-cmp")
+                .unwrap();
+            assert_eq!(
+                shown(here["access"].as_str().unwrap()),
+                served,
+                "{o} admin={admin}: page {here}"
+            );
+        }
     }
     Ok(())
 }

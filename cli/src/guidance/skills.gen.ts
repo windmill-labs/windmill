@@ -5551,6 +5551,8 @@ main <- function() {
 
 Packages without a pin resolve to the latest version the repository has for the worker's R version. A pinned version older than the repository's latest is built from source.
 
+A workspace can instead fix every version in a shared \`renv.lock\` (workspace dependencies, language R). A script uses a named one with \`# renv_lock: name\`, and the workspace's default one applies to R scripts that name none; \`# renv_lock:\` with no name opts out of the default. Such a script runs with exactly the lock's versions, never resolved again, so a package it uses must be in that lock.
+
 ## Parameters
 
 R types map to Windmill types:
@@ -5571,6 +5573,21 @@ main <- function(
     # ...
 }
 \`\`\`
+
+## Sharing code between scripts
+
+\`source()\` another R script of the workspace by its path, absolute (\`/f/folder/helpers\`) or relative to the script (\`./helpers\`, \`../shared/consts\`), with or without the \`.r\` extension:
+
+\`\`\`r
+source("./helpers")          # f/my_folder/helpers
+source("/f/shared/consts")
+
+main <- function(x) {
+    clean(x)                 # defined in f/my_folder/helpers
+}
+\`\`\`
+
+The sourced script is the latest deployed version, read with the permissions of the job, and the packages it loads are installed with the script's own. In a flow, an inline step resolves relative paths from the flow's own path, as if it were a folder: in flow \`f/team/pipeline\`, \`./helpers\` is \`f/team/pipeline/helpers\` and \`../helpers\` is \`f/team/helpers\`. A string path starting with \`/f/\` or \`/u/\` must name a script; one starting with \`./\` or \`../\` that names no script, such as a file a previous flow step wrote, is left to R. Keep \`main\` out of the scripts you source: the last definition of \`main\` is the one that runs.
 
 ## Resources and Variables
 
@@ -5612,7 +5629,10 @@ Control execution behavior with comment annotations:
 #renv_verbose = true        # Show verbose renv output during resolution
 #renv_install_verbose = true # Show verbose output during package installation
 #sandbox = true              # Run in nsjail sandbox (requires nsjail)
+#r: 3.6                      # Fail unless the worker runs R 3.6.x
 \`\`\`
+
+\`#r:\` takes a version prefix (\`3\`, \`3.6\` or \`3.6.2\`) and only checks: a run on a worker whose R does not match fails at once. Each worker runs one R, the one at \`RSCRIPT_PATH\`, so a script needing another R is routed with a worker tag to a worker group whose \`RSCRIPT_PATH\` points to it. Its dependency jobs should run there too (the worker tag, or the instance's dependency job tag): a lock resolved under another R can hold versions the requested R cannot install. On an old R, the repository's latest version of a package may no longer support it: pin the versions the script needs with \`# pin:\`.
 `,
   "write-script-rust": `---
 name: write-script-rust
@@ -8690,7 +8710,7 @@ write a secret you were not given: keep the placeholder.
 | \`default_app\` | Path of the app shown as the workspace home. |
 | \`default_scripts\` | \`{ order?, hidden?, default_script_content? }\` for the script language picker. |
 | \`deploy_ui\` | \`{ include_path?, include_type? }\`: what the deploy-to-workspace UI offers. |
-| \`role_overrides\` | \`{ <role>: { label?, capabilities, mcp?, workspace_only? } }\`: the workspace's overrides of the instance's roles, and with \`workspace_only: true\` a role of this workspace only (Enterprise). A role the value omits loses its override. Overriding a role the instance does not define is refused. Edit operator rights in \`role_overrides.operator\`. \`mcp\` (Enterprise) caps what the role's members may do through MCP: \`{ access: follow_role \\| read_run \\| read_only \\| runnables \\| off, scripts?, flows? }\`, the paths only with \`runnables\`. |
+| \`role_overrides\` | \`{ <role>: { label?, capabilities, mcp?, workspace_only? } }\`: the workspace's overrides of the instance's roles, and with \`workspace_only: true\` a role of this workspace only (Enterprise). A role the value omits loses its override. Overriding a role the instance does not define is refused. Edit operator rights in \`role_overrides.operator\`. \`mcp\` caps what the role's members may do through MCP: \`{ access: follow_role \\| read_run \\| read_only \\| runnables \\| off, scripts?, flows? }\`, the paths only with \`runnables\`. |
 | \`operator_settings\` | Legacy view of the \`operator\` role, kept for older servers: page visibility flags (\`runs\`, \`schedules\`, \`resources\`, \`variables\`, \`assets\`, \`audit_logs\`, \`groups\`, \`folders\`, \`workers\`, \`triggers\`) and write rights (\`manage_schedules\`, \`manage_triggers\`, \`builder_flows\`, \`builder_apps\`). Not applied when the document also states \`role_overrides\`. |
 | \`mute_critical_alerts\` | Mute the workspace's critical alerts. |
 | \`slack_team_id\`, \`slack_name\` | Read only: set by connecting Slack on the settings page. |
