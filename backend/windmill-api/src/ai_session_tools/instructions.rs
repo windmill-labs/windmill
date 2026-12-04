@@ -258,11 +258,25 @@ fn folder_guidance(auth: &crate::db::ApiAuthed, profile: &Profile) -> String {
         .replace("{{readonly_folders}}", &folder_list(&readonly))
 }
 
-/// The workspace's skills and its admin-written instructions.
+/// The workspace's admin-written instructions and its skills.
 async fn appendix(ctx: &Ctx<'_>) -> String {
     let mut text = String::new();
     // Either lookup failing leaves its section out: a client that cannot connect at all
     // is worse than one that connects without the skills list.
+    if let Ok(info) = ctx.get(&ctx.ws("workspaces/get_copilot_info")).await {
+        let workspace = info
+            .pointer("/custom_prompts/global")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(workspace) = workspace {
+            text.push_str(
+                &PARTS
+                    .workspace_instructions
+                    .replace("{{workspace_instructions}}", workspace),
+            );
+        }
+    }
     if let Ok(skills) = list_skills(ctx).await {
         if !skills.is_empty() {
             text.push_str(&PARTS.skills_header);
@@ -279,33 +293,39 @@ async fn appendix(ctx: &Ctx<'_>) -> String {
             text.push_str(&lines);
         }
     }
-    if let Ok(info) = ctx.get(&ctx.ws("workspaces/get_copilot_info")).await {
-        let workspace = info
-            .pointer("/custom_prompts/global")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(workspace) = workspace {
-            text.push_str(
-                &PARTS
-                    .workspace_instructions
-                    .replace("{{workspace_instructions}}", workspace),
-            );
-        }
-    }
     text
 }
 
 /// The whole prompt, for a connection that reaches one workspace.
 pub(crate) async fn session_instructions(ctx: &Ctx<'_>, profile: &str) -> String {
     let profile = profile_for(profile);
-    let mut text = render(
+    let mut text = leading(&appendix(ctx).await);
+    text.push_str(&render(
         profile,
         ctx.auth.username(),
         &folder_guidance(ctx.auth, profile),
-    );
-    text.push_str(&appendix(ctx).await);
+    ));
     text
+}
+
+/// Some clients keep only the first 4096 characters of the instructions (Claude Code does),
+/// and the rendered prompt alone can fill them, so the workspace's own part goes first, cut
+/// short enough to leave room for the rules; `get_workspace_context` returns it whole.
+const MAX_LEADING_APPENDIX_CHARS: usize = 1500;
+
+fn leading(appendix: &str) -> String {
+    let appendix = appendix.trim();
+    if appendix.is_empty() {
+        return String::new();
+    }
+    match appendix.char_indices().nth(MAX_LEADING_APPENDIX_CHARS) {
+        Some((cut, _)) => format!(
+            "{}\n… [cut short: call get_workspace_context for the rest of the workspace \
+             instructions and skills]\n\n",
+            &appendix[..cut]
+        ),
+        None => format!("{appendix}\n\n"),
+    }
 }
 
 /// The prompt without anything specific to a workspace, for a connection that reaches
@@ -362,6 +382,17 @@ pub(crate) async fn workspace_context(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn a_long_appendix_is_cut_on_a_char_boundary_with_a_pointer() {
+        assert_eq!(leading("  \n"), "");
+        assert_eq!(leading("\n\nshort"), "short\n\n");
+        let long = "é".repeat(MAX_LEADING_APPENDIX_CHARS + 1);
+        let cut = leading(&long);
+        assert!(cut.starts_with(&"é".repeat(MAX_LEADING_APPENDIX_CHARS)));
+        assert!(!cut.starts_with(&long));
+        assert!(cut.contains("get_workspace_context"));
+    }
 
     #[test]
     fn folder_guidance_follows_the_template() {

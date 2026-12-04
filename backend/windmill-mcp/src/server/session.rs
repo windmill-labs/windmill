@@ -345,11 +345,9 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let caller = Self::caller(&context)?;
-        let mut tools = vec![list_workspaces_tool()];
-        // A bound token's one workspace is described in the instructions already.
-        if let McpMode::Multi(_) = caller.mode {
-            tools.push(get_workspace_context_tool());
-        }
+        // A bound token's instructions describe its one workspace, but may cut the workspace's
+        // own instructions and skills short, and point here for the rest.
+        let mut tools = vec![list_workspaces_tool(), get_workspace_context_tool()];
         // The highest access a covered workspace gives, as each call there is checked; one giving
         // less refuses per call what it does not allow.
         let granted = access(&caller.auth, &caller.scope);
