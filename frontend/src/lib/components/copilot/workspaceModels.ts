@@ -20,9 +20,9 @@ export type WorkspaceModel = AIProviderModel & {
 
 /** The workspace's models as an AI agent (or, with `decision`, an AI decision) can use them.
  *  Gemini and Bedrock are refused on this path. A decision runs on OpenAI's decision model only.
- *  The free tier never serves this path, so a workspace on it has none. */
+ *  The free tier never serves this path, nor a workspace that turned it off, so those have none. */
 export function workspaceModels(info: CopilotInfo | undefined, decision = false): WorkspaceModel[] {
-	if (!info || info.freeTier) return []
+	if (!info || info.freeTier || info.workspaceModelsDisabled) return []
 	return info.aiModels
 		.filter(
 			(m) =>

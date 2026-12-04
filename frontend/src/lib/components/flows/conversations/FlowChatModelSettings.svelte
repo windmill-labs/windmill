@@ -95,9 +95,11 @@
 	)
 
 	const browsing = new SourceBrowsing(() => onWorkspace)
-	const viewWorkspace = $derived(browsing.showsWorkspace)
 
 	const info = $derived(workspace ? getWorkspaceCopilotInfo(workspace) : undefined)
+	// The workspace turned workspace models off for flows: only AI resources are offered.
+	const workspaceOff = $derived(info?.workspaceModelsDisabled === true)
+	const viewWorkspace = $derived(!workspaceOff && browsing.showsWorkspace)
 	// The workspace's models an agent can use, within the provider the flow fixes if it fixes one.
 	const usableWorkspaceModels = $derived.by(() => {
 		const fixedKind = editable('kind') ? undefined : fieldValue('kind')
@@ -248,7 +250,7 @@
 
 	// The switch shows only where the workspace has something to offer; a person chatting
 	// cannot set up the AI settings. Where the flow fixes the source it stays, greyed out.
-	const showSource = $derived(usableWorkspaceModels.length > 0 || onWorkspace)
+	const showSource = $derived(!workspaceOff && (usableWorkspaceModels.length > 0 || onWorkspace))
 
 	// A model the flow fixes runs on the workspace only if its AI settings enable it: the
 	// proxy refuses any other, so the switch must not lead there.
@@ -339,13 +341,16 @@
 					onSelect: (toWorkspace) => browsing.show(toWorkspace),
 					fixedReason: resourceEditable ? undefined : FIXED_REASON,
 					workspaceDisabledReason:
-						!onWorkspace && fixedModelRefused ? `${fixedModel} ${NOT_ENABLED}` : undefined,
-					warning:
-						onWorkspace && fixedModelRefused
-							? `${fixedModel} ${NOT_ENABLED}. Messages will fail${resourceEditable ? ': switch to an AI resource' : ''}.`
-							: undefined
+						!onWorkspace && fixedModelRefused ? `${fixedModel} ${NOT_ENABLED}` : undefined
 				}
 			: undefined,
+		warning: !onWorkspace
+			? undefined
+			: workspaceOff
+				? `Workspace models are turned off for flows in the AI settings. Messages will fail${resourceEditable ? ': pick an AI resource' : ''}.`
+				: fixedModelRefused
+					? `${fixedModel} ${NOT_ENABLED}. Messages will fail${resourceEditable ? ': switch to an AI resource' : ''}.`
+					: undefined,
 		topItems: viewWorkspace
 			? undefined
 			: resourceEditable

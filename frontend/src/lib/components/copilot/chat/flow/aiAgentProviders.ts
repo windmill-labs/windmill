@@ -37,6 +37,8 @@ export type AiAgentProviderCatalog = {
 	workspaceModels?: WorkspaceModelOption[]
 	/** The workspace's default model among `workspaceModels`, when an agent can run on it. */
 	workspaceDefault?: { kind: AIProvider; model: string }
+	/** The workspace turned workspace models off for flows: the proxy refuses every step on them. */
+	workspaceModelsDisabled?: boolean
 }
 
 export type WorkspaceModelOption = {
@@ -320,6 +322,11 @@ function checkWorkspaceModel(
 	catalog: AiAgentProviderCatalog,
 	stepType: string
 ): ProviderIssue | undefined {
+	if (catalog.workspaceModelsDisabled) {
+		return blocking(
+			`workspace models are turned off for flows in the AI settings: reference a "$res:" AI provider resource instead`
+		)
+	}
 	if (RESOURCE_ONLY_KINDS.includes(kind)) {
 		return blocking(
 			`"${kind}" cannot run on the workspace models: reference a "$res:" AI provider resource instead`

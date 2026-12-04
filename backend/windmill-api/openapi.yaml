@@ -33073,6 +33073,12 @@ components:
             workspace's own settings like `copilot_disabled`.
         web_search:
           $ref: "#/components/schemas/AIWebSearchConfig"
+        workspace_models_in_flows_disabled:
+          type: boolean
+          description: >-
+            Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents
+            and eval judges included); other callers of the AI proxy are not restricted. Read
+            from the workspace's own settings like `copilot_disabled`.
 
     AIWebSearchConfig:
       type: object

@@ -1109,6 +1109,11 @@ pub struct AIConfig {
     /// workspace's own row like `copilot_disabled`, its resource from that workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchConfig>,
+    /// Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents and
+    /// eval judges included); other callers of the proxy are not restricted. Read from the
+    /// workspace's own row like `copilot_disabled`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_models_in_flows_disabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -2063,6 +2068,19 @@ async fn global_proxy(
     Ok((status_code, headers, body))
 }
 
+/// The workspace's own switch, which holds even when its providers come from the instance.
+async fn workspace_models_in_flows_disabled(db: &DB, w_id: &str) -> Result<bool> {
+    let workspace_ai_config = sqlx::query_scalar!(
+        "SELECT ai_config FROM workspace_settings WHERE workspace_id = $1",
+        w_id
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(workspace_ai_config
+        .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
+        .is_some_and(|c| c.workspace_models_in_flows_disabled))
+}
+
 async fn proxy(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -2088,6 +2106,12 @@ async fn proxy(
     {
         return Err(Error::BadRequest(
             "A call that uses the AI settings can't name a resource".to_string(),
+        ));
+    }
+    if settings_only && workspace_models_in_flows_disabled(&db, &w_id).await? {
+        return Err(Error::BadRequest(
+            "Workspace models are turned off for flows in the AI settings: pick an AI resource for this step"
+                .to_string(),
         ));
     }
 

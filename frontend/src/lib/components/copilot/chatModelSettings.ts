@@ -67,9 +67,9 @@ export type ChatModelSettingsConfig = {
 		fixedReason?: string
 		/** The Workspace half greyed out, with this on hover. */
 		workspaceDisabledReason?: string
-		/** Shown under the switch: the current pick will fail, and why. */
-		warning?: string
 	}
+	/** Shown at the top, under the switch if there is one: the current pick will fail, and why. */
+	warning?: string
 	sections?: ChoiceSection[]
 	bottomItems?: (close: () => void) => Item[]
 	/** Called when the menu closes, e.g. to drop what was only being browsed. */

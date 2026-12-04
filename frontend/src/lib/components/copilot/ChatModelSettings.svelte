@@ -287,14 +287,20 @@
 			<div
 				class="bg-surface-tertiary dark:border w-64 origin-top-right rounded-lg shadow-lg focus:outline-none py-1 text-xs"
 			>
-				{#if config.source}
-					{@const { warning, ...switchProps } = config.source}
+				{#if config.source || config.warning}
 					<div class="px-2 pt-1 pb-1">
-						<AISourceSwitch {...switchProps} fullWidth />
-						{#if warning}
-							<div class="flex gap-1.5 pt-1.5 px-1 text-2xs text-yellow-700 dark:text-yellow-400">
+						{#if config.source}
+							<AISourceSwitch {...config.source} fullWidth />
+						{/if}
+						{#if config.warning}
+							<div
+								class={twMerge(
+									'flex gap-1.5 px-1 text-2xs text-yellow-700 dark:text-yellow-400',
+									config.source && 'pt-1.5'
+								)}
+							>
 								<TriangleAlert size={12} class="shrink-0 mt-px" />
-								<span>{warning}</span>
+								<span>{config.warning}</span>
 							</div>
 						{/if}
 					</div>

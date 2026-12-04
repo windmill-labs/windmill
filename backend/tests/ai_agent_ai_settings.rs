@@ -131,6 +131,21 @@ async fn agent_step_on_ai_settings_goes_through_the_proxy(
         1 + windmill_ai::retry::MAX_RETRIES as usize
     );
 
+    calls.lock().unwrap().clear();
+    sqlx::query(
+        "UPDATE workspace_settings SET ai_config = ai_config || '{\"workspace_models_in_flows_disabled\": true}'
+         WHERE workspace_id = 'test-workspace'",
+    )
+    .execute(&db)
+    .await?;
+    let job = run_agent(&db, port, "customai", "m1").await;
+    let error = job.json_result().unwrap().to_string();
+    assert!(
+        !job.success && error.contains("turned off for flows"),
+        "{error}"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
     stub.abort();
     server.close().await?;
     Ok(())

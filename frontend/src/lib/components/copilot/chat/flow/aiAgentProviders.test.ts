@@ -212,6 +212,13 @@ describe('workspace models', () => {
 		expect(() =>
 			validateAiAgentProviders(onSettings('googleai', 'gemini-3-pro'), WITH_SETTINGS)
 		).toThrow(/cannot run on the workspace models/)
+		// A workspace that turned workspace models off for flows refuses even an enabled model.
+		expect(() =>
+			validateAiAgentProviders(onSettings('anthropic', 'claude-sonnet-5'), {
+				...WITH_SETTINGS,
+				workspaceModelsDisabled: true
+			})
+		).toThrow(/turned off for flows/)
 	})
 
 	it("runs a decision on OpenAI only, and warns it off OpenAI's chat models", () => {

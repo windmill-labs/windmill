@@ -91,6 +91,7 @@
 	let usingOpenaiClientCredentialsOauth = $state(false)
 	let workspaceOverrideEditorOpened = $state(false)
 	let copilotDisabled = $state(false)
+	let workspaceModelsDisabled = $state(false)
 	let sessionsStorageDisabled = $state(false)
 	let sessionsRetentionDays: number | undefined = $state(undefined)
 	let webSearch: AIWebSearchConfig | undefined = $state(undefined)
@@ -106,6 +107,7 @@
 	let initialModelPricing: Record<string, ModelPriceOverride> = $state({})
 	let initialPrompts: Record<string, string> = $state({})
 	let initialCopilotDisabled = $state(false)
+	let initialWorkspaceModelsDisabled = $state(false)
 	let initialSessionsStorageDisabled = $state(false)
 	let initialSessionsRetentionDays: number | undefined = $state(undefined)
 	let initialWebSearch: AIWebSearchConfig | undefined = $state(undefined)
@@ -138,6 +140,7 @@
 		contextWindowPerModel = clone(config?.context_window_per_model ?? {})
 		modelPricing = clone(config?.model_pricing ?? {})
 		copilotDisabled = config?.copilot_disabled === true
+		workspaceModelsDisabled = config?.workspace_models_in_flows_disabled === true
 		sessionsStorageDisabled = config?.sessions_storage_disabled === true
 		sessionsRetentionDays = config?.sessions_retention_days
 		webSearch = config?.web_search ? clone(config.web_search) : undefined
@@ -159,6 +162,7 @@
 		initialModelPricing = clone(modelPricing)
 		initialPrompts = clone(customPrompts)
 		initialCopilotDisabled = copilotDisabled
+		initialWorkspaceModelsDisabled = workspaceModelsDisabled
 		initialSessionsStorageDisabled = sessionsStorageDisabled
 		initialSessionsRetentionDays = sessionsRetentionDays
 		initialWebSearch = webSearch ? clone(webSearch) : undefined
@@ -179,6 +183,7 @@
 		contextWindowPerModel = clone(initialContextWindowPerModel)
 		modelPricing = clone(initialModelPricing)
 		copilotDisabled = initialCopilotDisabled
+		workspaceModelsDisabled = initialWorkspaceModelsDisabled
 		sessionsStorageDisabled = initialSessionsStorageDisabled
 		sessionsRetentionDays = initialSessionsRetentionDays
 		webSearch = initialWebSearch ? clone(initialWebSearch) : undefined
@@ -219,6 +224,7 @@
 			JSON.stringify(contextWindowPerModel) !== JSON.stringify(initialContextWindowPerModel) ||
 			JSON.stringify(modelPricing) !== JSON.stringify(initialModelPricing) ||
 			copilotDisabled !== initialCopilotDisabled ||
+			workspaceModelsDisabled !== initialWorkspaceModelsDisabled ||
 			sessionsStorageDisabled !== initialSessionsStorageDisabled ||
 			sessionsRetentionDays !== initialSessionsRetentionDays ||
 			JSON.stringify(webSearch) !== JSON.stringify(initialWebSearch)
@@ -328,10 +334,13 @@
 
 		// The flags, the retention and the search API are what a workspace on instance
 		// defaults still stores of its own.
-		const copilot_disabled = copilotDisabled ? true : undefined
-		const sessions_storage_disabled = sessionsStorageDisabled ? true : undefined
-		const sessions_retention_days = sessionsRetentionDays
-		const web_search = webSearch
+		const flags = {
+			copilot_disabled: copilotDisabled ? true : undefined,
+			workspace_models_in_flows_disabled: workspaceModelsDisabled ? true : undefined,
+			sessions_storage_disabled: sessionsStorageDisabled ? true : undefined,
+			sessions_retention_days: sessionsRetentionDays,
+			web_search: webSearch
+		}
 		return Object.keys(aiProviders ?? {}).length > 0
 			? {
 					providers: aiProviders,
@@ -344,12 +353,9 @@
 					context_window_per_model:
 						Object.keys(contextWindowPerModel).length > 0 ? contextWindowPerModel : undefined,
 					model_pricing: Object.keys(modelPricing).length > 0 ? modelPricing : undefined,
-					copilot_disabled,
-					sessions_storage_disabled,
-					sessions_retention_days,
-					web_search
+					...flags
 				}
-			: { copilot_disabled, sessions_storage_disabled, sessions_retention_days, web_search }
+			: flags
 	}
 
 	// The server refuses anything outside this range; the input holds the same bounds.
@@ -767,6 +773,18 @@
 					{/key}
 				{/if}
 			</div>
+		</SettingCard>
+		<SettingCard
+			label="Workspace models in flows"
+			description="AI agent and AI decision steps, saved agents and eval judges can run on the models enabled here, with no AI resource of their own. Every flow author can then spend the workspace's AI budget, within the output limits set above. Turned off, these steps can only use AI resources, and those already set to workspace models fail until they are changed. It does not restrict scripts that call the configured providers through the API."
+		>
+			<Toggle
+				checked={!workspaceModelsDisabled}
+				on:change={(e) => {
+					workspaceModelsDisabled = !e.detail
+				}}
+				options={{ right: 'Let AI agent steps, saved agents and eval judges run on these models' }}
+			/>
 		</SettingCard>
 		<SettingCard
 			label="Hide AI sessions"

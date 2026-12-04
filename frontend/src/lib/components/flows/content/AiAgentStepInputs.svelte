@@ -310,7 +310,10 @@
 		if (!ws || !provider || !isWorkspaceModels(provider.resource)) return undefined
 		const own = args?.model?.type === 'static' ? args.model.value : undefined
 		const model = (typeof own === 'string' && own.trim()) || provider.model
-		return getWorkspaceCopilotInfo(ws)?.maxTokensPerModel?.[`${provider.kind}:${model}`]
+		const info = getWorkspaceCopilotInfo(ws)
+		return info?.workspaceModelsDisabled
+			? undefined
+			: info?.maxTokensPerModel?.[`${provider.kind}:${model}`]
 	})
 	let maxTokensAboveCap = $derived.by(() => {
 		const transform = args?.max_completion_tokens

@@ -215,13 +215,17 @@ async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 		)
 	// The workspace models path never serves the free tier, so its config offers none. The proxy
 	// serves a legacy `x/thinking` entry as `x`.
-	const workspaceModels = aiConfig.free_tier
-		? []
-		: Object.entries(aiConfig.providers ?? {}).flatMap(([kind, providerConfig]) =>
-				[
-					...new Set((providerConfig.models ?? []).filter(isModelId).map(stripLegacyThinkingSuffix))
-				].map((model) => ({ kind: kind as AIProvider, model }))
-			)
+	const workspaceModelsDisabled = aiConfig.workspace_models_in_flows_disabled === true
+	const workspaceModels =
+		aiConfig.free_tier || workspaceModelsDisabled
+			? []
+			: Object.entries(aiConfig.providers ?? {}).flatMap(([kind, providerConfig]) =>
+					[
+						...new Set(
+							(providerConfig.models ?? []).filter(isModelId).map(stripLegacyThinkingSuffix)
+						)
+					].map((model) => ({ kind: kind as AIProvider, model }))
+				)
 	const workspaceDefault = workspaceModels.find(
 		(m) =>
 			m.kind === defaultModel?.provider &&
@@ -235,7 +239,8 @@ async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 			? { kind: defaultModel!.provider, model: defaultModel!.model }
 			: undefined,
 		workspaceModels: configRead ? workspaceModels : undefined,
-		workspaceDefault: configRead ? workspaceDefault : undefined
+		workspaceDefault: configRead ? workspaceDefault : undefined,
+		workspaceModelsDisabled
 	}
 }
 
