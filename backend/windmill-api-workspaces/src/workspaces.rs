@@ -11443,14 +11443,18 @@ async fn write_workspace_fork(
                 None
             }
         };
-    // Committed with the fork, so its attempt reads complete exactly when the fork exists.
+    // Committed with the fork, so its attempt reads complete exactly when the fork exists, unless
+    // a post-fork script is still to start: then it completes once that attempt's warning is in,
+    // since pollers stop at the first `completed`.
     if let Some(creation_id) = progress.creation_id {
         sqlx::query(
-            "UPDATE workspace_fork_creation SET finished_at = now(), error = NULL, warnings = $2
+            "UPDATE workspace_fork_creation
+             SET finished_at = CASE WHEN $3 THEN NULL ELSE now() END, error = NULL, warnings = $2
              WHERE creation_id = $1",
         )
         .bind(creation_id)
         .bind((!warnings.is_empty()).then_some(&warnings))
+        .bind(post_fork_script.is_some())
         .execute(&mut *tx)
         .await?;
     }
@@ -11473,6 +11477,7 @@ async fn write_workspace_fork(
     // After the commit, so the job reads the fork it runs in. The fork stands whatever the script
     // does: a failure to start it is reported like the copies' warnings.
     if let Some(runnable) = post_fork_script {
+        progress.step("Starting the post-fork script");
         let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
         windmill_common::feature_usage::log_feature_usage(
             "post_fork_script",
@@ -11489,21 +11494,21 @@ async fn write_workspace_fork(
                 runnable.prefixed()
             );
             tracing::warn!("Fork {forked_id}: {warning}");
-            if let Some(creation_id) = progress.creation_id {
-                if let Err(e) = sqlx::query(
-                    "UPDATE workspace_fork_creation
-                     SET warnings = array_append(COALESCE(warnings, ARRAY[]::text[]), $2)
-                     WHERE creation_id = $1",
-                )
-                .bind(creation_id)
-                .bind(&warning)
-                .execute(&db)
-                .await
-                {
-                    tracing::error!("Fork {forked_id}: could not record warning: {e:#}");
-                }
-            }
             warnings.push(warning);
+        }
+        // The background task also completes an attempt left open, but without these warnings.
+        if let Some(creation_id) = progress.creation_id {
+            if let Err(e) = sqlx::query(
+                "UPDATE workspace_fork_creation SET finished_at = now(), warnings = $2
+                 WHERE creation_id = $1 AND finished_at IS NULL",
+            )
+            .bind(creation_id)
+            .bind((!warnings.is_empty()).then_some(&warnings))
+            .execute(&db)
+            .await
+            {
+                tracing::error!("Fork {forked_id}: could not record its completion: {e:#}");
+            }
         }
     }
 
