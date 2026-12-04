@@ -103,7 +103,7 @@
 	let workspaceInfo = $derived(
 		effectiveWorkspace ? getWorkspaceCopilotInfo(effectiveWorkspace) : undefined
 	)
-	// The workspace turned workspace models off for flows: only AI resources are offered.
+	// The workspace turned workspace models off for flows and agents: only AI resources are offered.
 	let workspaceOff = $derived(workspaceInfo?.workspaceModelsDisabled === true)
 	let viewWorkspace = $derived(!workspaceOff && browsing.showsWorkspace)
 	let workspaceFailed = $derived(
@@ -377,7 +377,7 @@
 			{disabled}
 		/>
 	{:else if onWorkspace}
-		<Alert type="error" size="xs" title="Workspace models are turned off for flows">
+		<Alert type="error" size="xs" title="Workspace models are turned off for flows and agents">
 			This step runs on {value?.model || 'a model'} from the workspace, which the AI settings turned
 			off. Runs of this step fail until you pick an AI resource.
 		</Alert>

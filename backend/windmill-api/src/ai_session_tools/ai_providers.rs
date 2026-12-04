@@ -28,7 +28,7 @@ pub(crate) struct Catalog {
     /// `AI_SETTINGS_MARKER`. `None` when the settings could not be read.
     #[serde(default)]
     workspace_models: Option<Vec<WorkspaceModel>>,
-    /// The workspace turned workspace models off for flows, so the proxy refuses every step on
+    /// The workspace turned workspace models off for flows and agents, so the proxy refuses every step on
     /// `AI_SETTINGS_MARKER`.
     #[serde(default)]
     workspace_models_disabled: bool,
@@ -396,7 +396,7 @@ fn check_workspace_model(
     step_type: &str,
 ) -> Option<Issue> {
     if catalog.workspace_models_disabled {
-        return blocking("workspace models are turned off for flows in the AI settings: reference a \"$res:\" AI provider resource instead".to_string());
+        return blocking("workspace models are turned off for flows and agents in the AI settings: reference a \"$res:\" AI provider resource instead".to_string());
     }
     if RESOURCE_ONLY_KINDS.contains(&kind) {
         return blocking(format!("\"{kind}\" cannot run on the workspace models: reference a \"$res:\" AI provider resource instead"));
@@ -634,7 +634,7 @@ mod tests {
         assert!(validate(&decision("openai", "gpt-6"), Some(&catalog), &mut warnings).is_ok());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
 
-        // A workspace that turned workspace models off for flows refuses even an enabled model.
+        // A workspace that turned workspace models off for flows and agents refuses even an enabled model.
         let off = Catalog { workspace_models_disabled: true, ..catalog };
         assert!(validate(
             &step_of("aiagent", "anthropic", "claude-x"),
@@ -642,7 +642,7 @@ mod tests {
             &mut warnings
         )
         .unwrap_err()
-        .contains("turned off for flows"));
+        .contains("turned off for flows and agents"));
     }
 
     #[test]

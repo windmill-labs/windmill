@@ -104,7 +104,7 @@ export type CopilotInfo = {
 	// Windmill's free tier. `exhausted` means the grant is spent: there is no model, but
 	// that is a different state from "never configured" and the UI must say so.
 	freeTier?: FreeTierInfo
-	/** Workspace models are turned off for flows, by the workspace or by the instance it runs on
+	/** Workspace models are turned off for flows and agents, by the workspace or by the instance it runs on
 	 *  (`workspace_models_in_flows_disabled`): the proxy refuses every step on `$ai_settings`. */
 	workspaceModelsDisabled?: boolean
 }

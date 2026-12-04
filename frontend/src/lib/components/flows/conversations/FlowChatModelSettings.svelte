@@ -97,7 +97,7 @@
 	const browsing = new SourceBrowsing(() => onWorkspace)
 
 	const info = $derived(workspace ? getWorkspaceCopilotInfo(workspace) : undefined)
-	// The workspace turned workspace models off for flows: only AI resources are offered.
+	// The workspace turned workspace models off for flows and agents: only AI resources are offered.
 	const workspaceOff = $derived(info?.workspaceModelsDisabled === true)
 	const viewWorkspace = $derived(!workspaceOff && browsing.showsWorkspace)
 	// The workspace's models an agent can use, within the provider the flow fixes if it fixes one.
@@ -347,7 +347,7 @@
 		warning: !onWorkspace
 			? undefined
 			: workspaceOff
-				? `Workspace models are turned off for flows in the AI settings. Messages will fail${resourceEditable ? ': pick an AI resource' : ''}.`
+				? `Workspace models are turned off for flows and agents in the AI settings. Messages will fail${resourceEditable ? ': pick an AI resource' : ''}.`
 				: fixedModelRefused
 					? `${fixedModel} ${NOT_ENABLED}. Messages will fail${resourceEditable ? ': switch to an AI resource' : ''}.`
 					: undefined,

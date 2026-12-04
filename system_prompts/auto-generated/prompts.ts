@@ -153,7 +153,7 @@ waits that long for the result, then the call continues in the background.
   there for that kind, and the kind cannot be \`googleai\` or \`aws_bedrock\`. Such a step needs no AI
   resource, the workspace's output limits apply to it, and anyone who can run the flow can use it,
   but a flow whose \`job_token_scopes\` restrict its token must include \`ai:write\`. It is refused
-  while the AI settings turn workspace models off for flows.
+  while the AI settings turn workspace models off for flows and agents.
   Static is right for a flow run from a form; a chat flow wires its
   fields to flow inputs instead — see below
 
@@ -993,7 +993,7 @@ each is fixed when the agent is saved. Only a tool's arguments keep \`input_tran
 - \`provider\` (required): \`{ "kind", "resource": "$res:<path>", "model" }\`, plus an optional
   \`reasoning_effort\`. \`resource\` names the workspace's AI provider resource of that kind, or is
   \`"$ai_settings"\` to run on a model enabled in the workspace AI settings (not for \`googleai\` or
-  \`aws_bedrock\`, and refused while the AI settings turn workspace models off for flows)
+  \`aws_bedrock\`, and refused while the AI settings turn workspace models off for flows and agents)
 - \`system_prompt\`: how the agent behaves. Write it for the agent's job: who it serves, what it may
   do with its tools, and what it should refuse or hand back
 - \`memory\`: what lets the agent see earlier turns. \`{ "kind": "compaction" }\` keeps the whole

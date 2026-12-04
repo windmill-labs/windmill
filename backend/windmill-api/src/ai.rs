@@ -2142,7 +2142,7 @@ async fn proxy(
     }
     if settings_only && workspace_models_in_flows_disabled(&db, &w_id).await? {
         return Err(Error::BadRequest(
-            "Workspace models are turned off for flows in the AI settings: pick an AI resource for this step"
+            "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
                 .to_string(),
         ));
     }
