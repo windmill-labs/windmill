@@ -80,8 +80,8 @@ it must not restrict a role, cost a seat or reach an authoring gate.
 - The connect page and the MCP tab of the home page read `workspace_access`, the same computation
   as `list_workspaces`, so a user is shown what they get rather than what they ask for.
 - A selection intersects with the token's own (`McpScopeConfig::limited_by`).
-- A lapsed license freezes it as it does roles: it keeps applying and can be removed, not changed.
-  On Community it is ignored and refused at write.
+- A lapsed license freezes it where it freezes capabilities, on workspace-only roles: it keeps
+  applying and can be removed, not changed. An instance role's override stays editable.
 
 ## Forks
 
