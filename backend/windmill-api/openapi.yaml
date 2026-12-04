@@ -42413,6 +42413,10 @@ components:
           description: With `runnables`, flow paths, as for scripts.
           items:
             type: string
+        instructions:
+          type: string
+          maxLength: 2000
+          description: With `runnables`, sent to the AI client when it connects, after the server's own instructions. A request to the model, not a permission.
       required: [access]
 
     RoleDefinition:

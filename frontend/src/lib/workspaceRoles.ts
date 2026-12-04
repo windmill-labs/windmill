@@ -211,6 +211,9 @@ export function mcpSettingError(
 		: undefined
 }
 
+/** `MCP_ROLE_INSTRUCTIONS_MAX_CHARS` in windmill-common's roles.rs. */
+export const MCP_ROLE_INSTRUCTIONS_MAX_CHARS = 2000
+
 /** The settings that limit something. `follow_role` is the absence of a limit. */
 export const MCP_ROLE_LIMIT_LABELS: Record<
 	Exclude<McpRoleSetting['access'], 'follow_role'>,
