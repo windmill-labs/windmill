@@ -235,51 +235,54 @@
 <!-- A section and rows shaped like RoleCapabilitiesEditor's, so the role reads as one list. -->
 <div class="flex flex-col divide-y">
 	<span class="text-xs font-semibold text-secondary pb-1">MCP</span>
-	<div class="flex items-center gap-4 py-1.5">
-		<div class="flex flex-col grow min-w-0">
-			<span class="text-xs font-semibold text-emphasis">Access</span>
-			<span class="text-2xs text-secondary">
-				What an AI client may do for members of this role.
-			</span>
-			{#if details}
-				<span class="text-2xs text-secondary">{details}</span>
-			{/if}
-			{#if error}
-				<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
-			{/if}
-		</div>
-		<div class="flex justify-end w-60 shrink-0 min-w-0">
-			<Button
-				variant="default"
-				unifiedSize="sm"
-				endIcon={{ icon: frozen || disabled ? Eye : Pen }}
-				title={frozen || disabled ? 'View MCP access' : 'Edit MCP access'}
-				onclick={() => (open = true)}
-			>
-				<span class="truncate">{limitLabel(effective)}</span>
-			</Button>
-		</div>
-		<div class="flex items-center justify-end gap-1 w-32 shrink-0">
-			{#if setting}
-				<Badge color="blue" verySmall>{inherits ? 'Overridden' : 'Set'}</Badge>
+	<!-- One item for the divider: the URLs belong to the row above them. -->
+	<div class="flex flex-col gap-1 pb-1.5">
+		<div class="flex items-center gap-4 pt-1.5">
+			<div class="flex flex-col grow min-w-0">
+				<span class="text-xs font-semibold text-emphasis">Access</span>
+				<span class="text-2xs text-secondary">
+					What an AI client may do for members of this role.
+				</span>
+				{#if details}
+					<span class="text-2xs text-secondary">{details}</span>
+				{/if}
+				{#if error}
+					<span class="text-2xs text-red-600 dark:text-red-400">{error}</span>
+				{/if}
+			</div>
+			<div class="flex justify-end w-60 shrink-0 min-w-0">
 				<Button
-					variant="subtle"
-					unifiedSize="xs"
-					iconOnly
-					startIcon={{ icon: RotateCcw }}
-					title={inherits ? 'Reset to the instance value' : 'Reset to the default'}
-					aria-label={inherits ? 'Reset to the instance value' : 'Reset to the default'}
-					{disabled}
-					onclick={() => onchange(undefined)}
-				/>
-			{:else}
-				<span class="text-2xs text-hint">{inherits ? 'From instance' : 'Default'}</span>
-			{/if}
+					variant="default"
+					unifiedSize="sm"
+					endIcon={{ icon: frozen || disabled ? Eye : Pen }}
+					title={frozen || disabled ? 'View MCP access' : 'Edit MCP access'}
+					onclick={() => (open = true)}
+				>
+					<span class="truncate">{limitLabel(effective)}</span>
+				</Button>
+			</div>
+			<div class="flex items-center justify-end gap-1 w-32 shrink-0">
+				{#if setting}
+					<Badge color="blue" verySmall>{inherits ? 'Overridden' : 'Set'}</Badge>
+					<Button
+						variant="subtle"
+						unifiedSize="xs"
+						iconOnly
+						startIcon={{ icon: RotateCcw }}
+						title={inherits ? 'Reset to the instance value' : 'Reset to the default'}
+						aria-label={inherits ? 'Reset to the instance value' : 'Reset to the default'}
+						{disabled}
+						onclick={() => onchange(undefined)}
+					/>
+				{:else}
+					<span class="text-2xs text-hint">{inherits ? 'From instance' : 'Default'}</span>
+				{/if}
+			</div>
 		</div>
+		{#if showUrls}
+			{@render urls()}
+		{/if}
 	</div>
-	{#if showUrls}
-		<div class="py-1.5">{@render urls()}</div>
-	{/if}
 </div>
 
 <Modal
