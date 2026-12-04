@@ -101,7 +101,21 @@ async fn read_plan(
                         SELECT 1 FROM pg_depend d
                         WHERE d.classid = 'pg_namespace'::regclass AND d.objid = n.oid
                           AND d.deptype = 'e'),
-                    'pg_namespace'::regclass::oid, n.oid, obj_description(n.oid, 'pg_namespace')
+                    'pg_namespace'::regclass::oid, n.oid, obj_description(n.oid, 'pg_namespace'),
+                    ARRAY(
+                        SELECT w.fdwname::text
+                        FROM pg_foreign_data_wrapper w JOIN pg_depend d
+                          ON d.classid = 'pg_foreign_data_wrapper'::regclass AND d.objid = w.oid
+                        WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid
+                          AND d.deptype = 'e'
+                          AND has_foreign_data_wrapper_privilege(w.oid, 'USAGE')
+                          AND EXISTS (
+                              SELECT 1 FROM pg_foreign_server s
+                              WHERE s.srvfdw = w.oid AND NOT EXISTS (
+                                  SELECT 1 FROM pg_depend sd
+                                  WHERE sd.classid = 'pg_foreign_server'::regclass
+                                    AND sd.objid = s.oid AND sd.deptype = 'e'))
+                        ORDER BY 1)
              FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
              WHERE e.extname <> 'plpgsql'
              ORDER BY e.oid",
@@ -121,6 +135,7 @@ async fn read_plan(
             name: row.get(0),
             schema: row.get(1),
             schema_comment: if dumped_schema { row.get(5) } else { None },
+            wrappers: row.get(6),
         });
     }
     plan.extension_schemas = extension_schemas.into_iter().collect();
@@ -717,6 +732,32 @@ impl ExtensionPlan {
                         pg_error_message(&e).trim_end_matches('.')
                     ))
                 })?;
+        }
+        let wrappers: Vec<&String> = self.extensions.iter().flat_map(|e| &e.wrappers).collect();
+        if wrappers.is_empty() {
+            return Ok(());
+        }
+        let denied: Vec<String> = client
+            .query(
+                "SELECT fdwname::text FROM pg_foreign_data_wrapper
+                 WHERE fdwname = ANY($1) AND NOT has_foreign_data_wrapper_privilege(oid, 'USAGE')
+                 ORDER BY 1",
+                &[&wrappers],
+            )
+            .await
+            .map_err(target_err)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if !denied.is_empty() {
+            return Err(Error::BadRequest(format!(
+                "The copy's foreign servers use foreign-data wrappers ({}) that role '{}' may not \
+                 use in database '{}': grant the role USAGE on them in the server's template1 \
+                 database, which new databases are made from",
+                denied.join(", "),
+                target.login_name(),
+                target.dbname
+            )));
         }
         Ok(())
     }
