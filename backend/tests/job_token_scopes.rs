@@ -39,6 +39,13 @@ async fn insert_job_with(
     .execute(db)
     .await?;
     sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+        VALUES ($1, 'test-workspace', now(), true)",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    sqlx::query(
         "INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups,
             workspace_id, job_token_scopes)
         VALUES ($1, 'test3@windmill.dev', 'test-user-3', false, false, '{}', '{}',
@@ -164,6 +171,13 @@ async fn test_restricted_job_token_is_confined(db: Pool<Postgres>) -> anyhow::Re
             kind, script_lang, runnable_path, tag)
         VALUES ($1, 'test-workspace', 'test-user', 'u/test-user', 'test@windmill.dev',
             'script', 'deno', 'u/test-user/agent', 'deno')",
+    )
+    .bind(admin_job)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+        VALUES ($1, 'test-workspace', now(), true)",
     )
     .bind(admin_job)
     .execute(&db)
@@ -380,8 +394,7 @@ async fn test_oidc_claim_carries_the_presented_scopes(db: Pool<Postgres>) -> any
         .execute(&db)
         .await?;
     sqlx::query(
-        "INSERT INTO v2_job_queue (id, workspace_id, running, scheduled_for, tag)
-        SELECT id, workspace_id, true, now(), tag FROM v2_job WHERE id = ANY($1)",
+        "UPDATE v2_job_queue q SET tag = j.tag FROM v2_job j WHERE q.id = j.id AND q.id = ANY($1)",
     )
     .bind([Uuid::parse_str(OIDC_JOB)?, Uuid::parse_str(OPEN_JOB)?])
     .execute(&db)
