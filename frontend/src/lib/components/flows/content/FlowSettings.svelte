@@ -83,6 +83,7 @@
 	}
 	function tabOf(id: string | undefined): FlowSettingsTab {
 		if (id === 'settings-runtime' || (id && id in RUNTIME_ROW_OF_SELECTION)) return 'runtime'
+		if (id === 'settings-permissions') return 'permissions'
 		return 'metadata'
 	}
 	// Follows the selection, and a click on a tab overrides it until the next one.
