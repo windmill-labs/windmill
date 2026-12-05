@@ -1032,6 +1032,44 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
     assert!(unscoped.contains(&"f/allowed/foo".to_string()));
     assert!(unscoped.contains(&"f/private/bar".to_string()));
 
+    // `exists` probes an arbitrary path, so it must enforce the path scope too.
+    for (path, expected) in [("f/allowed/foo", 200), ("f/private/bar", 403)] {
+        let resp = client()
+            .get(format!("{base}/exists/p/{path}"))
+            .header("Authorization", "Bearer SCOPED_TOKEN")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            expected,
+            "exists {path}: {}",
+            resp.text().await?
+        );
+    }
+
+    // App embed and guest tokens hold only `resources:run`, which still reaches resource `exists`.
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
+         (encode(sha256('RUN_TOKEN'::bytea), 'hex'), 'RUN_TOK', 'RUN_TOKEN', 'test@windmill.dev', 'run', true, ARRAY['resources:run'])",
+    )
+    .execute(&db)
+    .await?;
+    let resp = client()
+        .get(format!(
+            "http://localhost:{port}/api/w/test-workspace/resources/exists/f/private/r"
+        ))
+        .header("Authorization", "Bearer RUN_TOKEN")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "resources:run exists: {}",
+        resp.text().await?
+    );
+
     Ok(())
 }
 

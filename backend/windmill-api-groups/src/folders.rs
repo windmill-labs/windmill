@@ -673,9 +673,11 @@ async fn get_folder(
 }
 
 async fn exists_folder(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> JsonResult<bool> {
+    check_scopes(&authed, || format!("folders:read:f/{}", name))?;
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM folder WHERE name = $1 AND workspace_id = $2)",
         name,
