@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { neededByGrantee, neededByRunAs, type NeededAccess, type Needs } from './detectNeeds'
+import {
+	neededByCaller,
+	neededByGrantee,
+	neededByRunAs,
+	sourceRunBy,
+	type NeededAccess,
+	type Needs
+} from './detectNeeds'
 
 const root = { type: 'root' } as const
 const account = (principal: string) => ({ type: 'account', principal }) as const
@@ -62,5 +69,27 @@ describe('neededByRunAs', () => {
 			'script:f/x/helper:read',
 			'variable:f/x/bot_token:read'
 		])
+	})
+})
+
+describe('neededByCaller', () => {
+	it('lists what the item and its frontend read, not what an account reads', () => {
+		expect(rows(neededByCaller(needs({ type: 'caller' })))).toEqual([
+			'variable:f/x/front:read',
+			'resource:f/x/db:write',
+			'script:f/x/helper:read'
+		])
+	})
+})
+
+describe('sourceRunBy', () => {
+	it("names the account in an app's policy, which a new app's lacks", () => {
+		const source = { value: {}, policy: { execution_mode: 'publisher', sandbox: true } }
+		expect(sourceRunBy('app', source, 'u/bot').policy).toEqual({
+			execution_mode: 'publisher',
+			sandbox: true,
+			on_behalf_of: 'u/bot'
+		})
+		expect(sourceRunBy('app', source, undefined).policy).toMatchObject({ execution_mode: 'viewer' })
 	})
 })

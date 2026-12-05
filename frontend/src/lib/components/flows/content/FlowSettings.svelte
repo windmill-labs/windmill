@@ -418,6 +418,11 @@
 									savedPermissionedAs={$savedOnBehalfOfPermissionedAs}
 									targetWorkspace={opWorkspace?.() ?? $operatingWorkspace ?? ''}
 									isNew={newFlow || $initialPathStore == ''}
+									itemPath={$pathStore}
+									needsSource={() => ({
+										value: flowStore.val.value,
+										schema: flowStore.val.schema
+									})}
 								/>
 								<InvisibleRunsSetting
 									kind="flow"

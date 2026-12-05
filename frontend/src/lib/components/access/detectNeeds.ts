@@ -13,7 +13,7 @@ export type RunnableKind = 'script' | 'flow' | 'app'
 export type Needs = AccessReads
 
 /** Unsaved editor content, scanned in place of the saved item. */
-export type NeedsSource = AccessReadsSource & { kind?: RunnableKind }
+export type NeedsSource = AccessReadsSource
 
 /** One place that reaches an item, and what it does with it. */
 export type NeededUse = {
@@ -63,6 +63,25 @@ export async function detectNeeds(
 }
 
 /**
+ * `source` as run by `account`, or by its caller when unset. A new app's policy names no
+ * account until its deploy dialog resolves, and the server reports such an app as having none.
+ */
+export function sourceRunBy(
+	kind: RunnableKind,
+	source: NeedsSource,
+	account: string | undefined
+): NeedsSource {
+	if (kind !== 'app') return { ...source, on_behalf_of: account }
+	const policy = (source.policy ?? {}) as Record<string, unknown>
+	return {
+		...source,
+		policy: account
+			? { ...policy, execution_mode: 'publisher', on_behalf_of: account }
+			: { ...policy, execution_mode: 'viewer' }
+	}
+}
+
+/**
  * What `principal` needs to run the item: what whoever opens it reads, what the item reads when
  * it runs as its caller or as `principal`, and what a runnable it reaches reads as `principal`.
  */
@@ -89,6 +108,14 @@ export function neededByRunAs(needs: Needs, account?: string): NeededAccess {
 			reader.type === 'root' ||
 			(account !== undefined && reader.type === 'account' && reader.principal === account)
 	)
+}
+
+/**
+ * What each caller needs when the item runs as its caller: what it reads, and what its frontend
+ * reads as whoever opens it.
+ */
+export function neededByCaller(needs: Needs): NeededAccess {
+	return select(needs, (reader) => reader.type === 'root' || reader.type === 'viewer')
 }
 
 /** One row per item: a write is needed when any read writes, and running an item takes read. */

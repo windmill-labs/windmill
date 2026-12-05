@@ -2,6 +2,7 @@
 	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 	import DeployOnBehalfOfDialog from '$lib/components/itemSettings/DeployOnBehalfOfDialog.svelte'
+	import { dropStalePending } from '$lib/components/access/serviceAccounts.svelte'
 	import { deployAsksOnBehalfOf } from '$lib/components/itemSettings/onBehalfOf'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
 	import PathMoveNote from '$lib/components/itemSettings/PathMoveNote.svelte'
@@ -276,6 +277,10 @@
 		})
 	}
 	const indicatorPath = $derived(autosavePath ?? userDraftPath)
+	dropStalePending(
+		untrack(() => opWorkspace),
+		script
+	)
 
 	// The shared `workerTags` store caches tags for the navigation workspace. A
 	// session editor deploys to `opWorkspace` (a fork), so it keeps a local list to
@@ -711,7 +716,13 @@
 				runAs: {
 					email: script.on_behalf_of_email,
 					permissionedAs: script.on_behalf_of,
-					targetWorkspace: opWorkspace ?? ''
+					targetWorkspace: opWorkspace ?? '',
+					needsSource: () => ({
+						language: script.language,
+						content: script.content,
+						modules: script.modules,
+						schema: script.schema
+					})
 				}
 			})
 			if (!choice) return
@@ -1585,6 +1596,13 @@
 	folderDefault={folderDefault.value}
 	folderDefaultLoading={folderDefault.loading}
 	targetWorkspace={opWorkspace ?? ''}
+	itemPath={script.path}
+	needsSource={() => ({
+		language: script.language,
+		content: script.content,
+		modules: script.modules,
+		schema: script.schema
+	})}
 	onConfirmed={() => deployScript(deployDialogStay, deployDialogMsg)}
 />
 
@@ -2018,6 +2036,13 @@
 										savedPermissionedAs={savedRunAs?.on_behalf_of}
 										targetWorkspace={opWorkspace ?? ''}
 										isNew={neverDeployed}
+										itemPath={script.path}
+										needsSource={() => ({
+											language: script.language,
+											content: script.content,
+											modules: script.modules,
+											schema: script.schema
+										})}
 									/>
 									<InvisibleRunsSetting
 										kind="script"
