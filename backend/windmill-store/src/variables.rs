@@ -1479,9 +1479,30 @@ async fn update_variable(
 ) -> Result<String> {
     use sql_builder::prelude::*;
 
-    check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
-
     let path = path.to_path();
+    // Only a value write is runtime state: a rename, a secrecy or description change, or an
+    // account unlink is configuration, held to the rules whoever makes it.
+    let only_value = ns.path.as_deref().is_none_or(|p| p == path)
+        && ns.is_secret.is_none()
+        && ns.description.is_none()
+        && ns.labels.is_none()
+        && ns.ws_specific.is_none()
+        && ns.value_valid_until.is_none()
+        && !ns.unlink_account;
+    if only_value {
+        check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
+    } else if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+        &w_id,
+        AuditAuthorable::username(&authed),
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?
+    {
+        return Err(Error::PermissionDenied(msg));
+    }
+
     check_scopes(&authed, || format!("variables:write:{}", path))?;
     // A rename moves the (possibly secret) variable to ns.path, so the
     // destination must also be within the token's write scope, not just the

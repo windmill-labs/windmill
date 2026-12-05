@@ -1300,7 +1300,7 @@ async fn create_resource(
     check_scopes(&authed, || format!("resources:write:{}", resource.path))?;
     check_proper_path(&resource.path)?;
     check_proper_type_name(&resource.resource_type)?;
-    check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
+    let only_as_deployed_job = check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     if *CLOUD_HOSTED {
         let nb_resources = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM resource WHERE workspace_id = $1",
@@ -1332,7 +1332,9 @@ async fn create_resource(
 
     let mut tx = user_db.begin(&authed).await?;
 
-    let update_if_exists = q.update_if_exists.unwrap_or(false);
+    // An upsert over an existing resource rewrites its type and description, which is
+    // configuration: a job past the rules only as deployed code may create, not overwrite.
+    let update_if_exists = q.update_if_exists.unwrap_or(false) && !only_as_deployed_job;
     if !update_if_exists {
         check_path_conflict(&mut tx, &w_id, &resource.path).await?;
     }

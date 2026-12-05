@@ -882,10 +882,12 @@ async fn test_require_sso(db: Pool<Postgres>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A job of `test-user-2` of `kind`, under `parent` when given, and a token for it.
+/// A job of `test-user-2` of `kind` running `runnable` (path, version), under `parent` when
+/// given, and a token for it.
 async fn job_token(
     db: &Pool<Postgres>,
     kind: &str,
+    runnable: (&str, Option<i64>),
     parent: Option<uuid::Uuid>,
 ) -> anyhow::Result<(uuid::Uuid, String)> {
     let id = uuid::Uuid::new_v4();
@@ -898,13 +900,15 @@ async fn job_token(
     .await?;
     sqlx::query(
         "INSERT INTO v2_job (id, workspace_id, created_by, permissioned_as, permissioned_as_email,
-            kind, script_lang, tag, parent_job)
+            kind, script_lang, tag, parent_job, runnable_path, runnable_id)
         VALUES ($1, 'lock-ws', 'test-user-2', 'u/test-user-2', 'test2@windmill.dev',
-            $2::job_kind, 'deno', 'deno', $3)",
+            $2::job_kind, 'deno', 'deno', $3, $4, $5)",
     )
     .bind(id)
     .bind(kind)
     .bind(parent)
+    .bind(runnable.0)
+    .bind(runnable.1)
     .execute(db)
     .await?;
     sqlx::query(
@@ -931,8 +935,8 @@ async fn job_token(
 }
 
 /// The writes `setResource`, `setState` and `setVariable` make pass the deploy rules when the
-/// job's root runs deployed code, and only then. Its own workspace keeps the process-wide rule
-/// cache from mixing with the other tests' `test-workspace` rules.
+/// job and every job above it run deployed code, and only then. Its own workspace keeps the
+/// process-wide rule cache from mixing with the other tests' `test-workspace` rules.
 #[sqlx::test(fixtures("base"))]
 async fn test_deployed_job_writes_values_under_deploy_rules(
     db: Pool<Postgres>,
@@ -967,6 +971,33 @@ async fn test_deployed_job_writes_values_under_deploy_rules(
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN_2",
+    )
+    .json(&new_script("u/test-user-2/writer", "writer"))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let resp = authed(
+        client().post(format!("{base}/flows/create")),
+        "SECRET_TOKEN_2",
+    )
+    .json(&new_flow("u/test-user-2/flow", "flow"))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let script_hash: i64 = sqlx::query_scalar(
+        "SELECT hash FROM script WHERE workspace_id = 'lock-ws' AND path = 'u/test-user-2/writer'",
+    )
+    .fetch_one(&db)
+    .await?;
+    let flow_version: i64 = sqlx::query_scalar(
+        "SELECT id FROM flow_version WHERE workspace_id = 'lock-ws' AND path = 'u/test-user-2/flow'",
+    )
+    .fetch_one(&db)
+    .await?;
+    let writer = ("u/test-user-2/writer", Some(script_hash));
 
     let resp = authed(
         client().post(format!("{base}/workspaces/protection_rules")),
@@ -997,7 +1028,7 @@ async fn test_deployed_job_writes_values_under_deploy_rules(
     let resp = update_value("SECRET_TOKEN_2".to_string()).await?;
     assert_eq!(resp.status(), 403, "the user's own edit stays blocked");
 
-    let (_, script) = job_token(&db, "script", None).await?;
+    let (_, script) = job_token(&db, "script", writer, None).await?;
     let resp = update_value(script.clone()).await?;
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
     let resp = authed(client().post(format!("{base}/resources/create")), &script)
@@ -1005,6 +1036,22 @@ async fn test_deployed_job_writes_values_under_deploy_rules(
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    // An upsert would rewrite the existing resource's type: only a create is a value write.
+    let resp = authed(
+        client().post(format!("{base}/resources/create?update_if_exists=true")),
+        &script,
+    )
+    .json(&json!({"path": "u/test-user-2/record", "value": 2, "resource_type": "state"}))
+    .send()
+    .await?;
+    assert!(!resp.status().is_success(), "{}", resp.text().await?);
+    let record_type: String = sqlx::query_scalar(
+        "SELECT resource_type FROM resource WHERE workspace_id = 'lock-ws'
+            AND path = 'u/test-user-2/record'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(record_type, "any");
     let resp = authed(
         client().post(format!("{base}/variables/update/u/test-user-2/counter")),
         &script,
@@ -1013,19 +1060,30 @@ async fn test_deployed_job_writes_values_under_deploy_rules(
     .send()
     .await?;
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    // Renaming the variable is configuration, not a value write.
+    let resp = authed(
+        client().post(format!("{base}/variables/update/u/test-user-2/counter")),
+        &script,
+    )
+    .json(&json!({"path": "u/test-user-2/moved"}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
 
     // An inline step stored in a deployed flow's value runs as a `preview` job.
-    let (flow, _) = job_token(&db, "flow", None).await?;
-    let (_, inline_step) = job_token(&db, "preview", Some(flow)).await?;
+    let flow_path = "u/test-user-2/flow";
+    let (flow, _) = job_token(&db, "flow", (flow_path, Some(flow_version)), None).await?;
+    let (_, inline_step) =
+        job_token(&db, "preview", ("u/test-user-2/flow/a", None), Some(flow)).await?;
     let resp = update_value(inline_step).await?;
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
 
-    let (_, preview) = job_token(&db, "preview", None).await?;
+    let (_, preview) = job_token(&db, "preview", writer, None).await?;
     let resp = update_value(preview).await?;
     assert_eq!(resp.status(), 403, "{}", resp.text().await?);
 
-    let (flow_preview, _) = job_token(&db, "flowpreview", None).await?;
-    let (_, deployed_step) = job_token(&db, "script", Some(flow_preview)).await?;
+    let (flow_preview, _) = job_token(&db, "flowpreview", (flow_path, None), None).await?;
+    let (_, deployed_step) = job_token(&db, "script", writer, Some(flow_preview)).await?;
     let resp = update_value(deployed_step).await?;
     assert_eq!(resp.status(), 403, "{}", resp.text().await?);
 
