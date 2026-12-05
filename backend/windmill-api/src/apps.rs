@@ -6025,9 +6025,11 @@ async fn upload_s3_file_from_app(
         // backward compatibility (no policy)
         // if no policy but logged in, use the user's auth to get the s3 resource. A guest
         // has no standing of its own to upload with, so without a policy it is refused
-        // exactly as an anonymous caller is.
-        if let Some(authed) = opt_authed
-            .filter(|a| !windmill_api_auth::scopes::has_guest_sentinel(a.scopes.as_deref()))
+        // exactly as an anonymous caller is. A scope-restricted token is refused too: it
+        // would write a key of its choosing with its owner's full S3 perms, which
+        // `job_helpers/*` refuses it.
+        if let Some(authed) =
+            opt_authed.filter(|a| windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref()))
         {
             let file_key = query
                 .file_key
@@ -6363,11 +6365,17 @@ async fn check_if_allowed_to_access_s3_file_from_app(
         }
     }
 
-    if matches!(policy.execution_mode(), ExecutionMode::Viewer) && !is_app_embed {
+    if matches!(policy.execution_mode(), ExecutionMode::Viewer)
+        && opt_authed.as_ref().map_or(true, |a| {
+            windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref())
+        })
+    {
         // Viewer mode: the on-behalf identity IS the viewer, so the downstream
         // get_workspace_s3_resource_and_check_paths already bounds the read by
-        // their own perms — no provenance gate (it would over-restrict). Embed
-        // tokens are excluded (untrusted app JS stays confined below).
+        // their own perms — no provenance gate (it would over-restrict). A
+        // scope-restricted token (embed, guest, `apps:read`/`apps:run`) is not its
+        // owner's full identity: the viewer's perms would exceed its scopes, so it
+        // stays confined by the gate below, as on `job_helpers/*`.
         return Ok(AppS3ReadIdentity::OnBehalf);
     }
 
