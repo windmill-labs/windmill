@@ -1052,6 +1052,22 @@ async fn test_deployed_job_writes_values_under_deploy_rules(
     .fetch_one(&db)
     .await?;
     assert_eq!(record_type, "any");
+    // Marking a resource workspace-specific marks the variables it links too.
+    let resp = authed(client().post(format!("{base}/resources/create")), &script)
+        .json(
+            &json!({"path": "u/test-user-2/linked", "value": "$var:u/test-user-2/counter",
+            "resource_type": "any", "ws_specific": true}),
+        )
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+    let marked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM ws_specific WHERE workspace_id = 'lock-ws'
+            AND path = 'u/test-user-2/counter')",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert!(!marked);
     let resp = authed(
         client().post(format!("{base}/variables/update/u/test-user-2/counter")),
         &script,

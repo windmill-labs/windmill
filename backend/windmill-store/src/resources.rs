@@ -1301,6 +1301,15 @@ async fn create_resource(
     check_proper_path(&resource.path)?;
     check_proper_type_name(&resource.resource_type)?;
     let only_as_deployed_job = check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
+    // Marking a resource workspace-specific also marks the variables its value links: that
+    // changes existing items' configuration.
+    if only_as_deployed_job && resource.ws_specific == Some(true) {
+        return Err(Error::PermissionDenied(
+            "a job may create a resource under the workspace's deploy rules, but not mark it \
+             workspace-specific"
+                .to_string(),
+        ));
+    }
     if *CLOUD_HOSTED {
         let nb_resources = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM resource WHERE workspace_id = $1",
