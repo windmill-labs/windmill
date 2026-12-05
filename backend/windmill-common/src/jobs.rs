@@ -316,14 +316,29 @@ pub async fn script_info_to_payload(
     ))
 }
 
+/// Resolves a workspace path through the root database: for a path read from a deployed row
+/// ([`RunOrigin::Deployed`]). A path a caller named goes through
+/// [`runnable_ref_to_payload_with_rls`].
 pub async fn runnable_ref_to_payload(
     runnable: &RunnableRef,
     origin: RunOrigin<'_>,
     db: &DB,
     w_id: &str,
 ) -> Result<(JobPayload, Option<String>, Option<OnBehalfOf>), Error> {
+    runnable_ref_to_payload_with_rls(runnable, origin, None, db, w_id).await
+}
+
+/// `db_authed`, when given, resolves a workspace path through the caller's row-level security, so
+/// a path they cannot read is refused as `/jobs/run/p` refuses it.
+pub async fn runnable_ref_to_payload_with_rls<'e>(
+    runnable: &RunnableRef,
+    origin: RunOrigin<'_>,
+    db_authed: Option<UserDbWithAuthed<'e, AuthedRef<'e>>>,
+    db: &DB,
+    w_id: &'e str,
+) -> Result<(JobPayload, Option<String>, Option<OnBehalfOf>), Error> {
     let (payload, tag, _, _, _, on_behalf_of) = if !runnable.is_flow() {
-        script_path_to_payload(runnable, origin, None, db.clone(), w_id, Some(true)).await?
+        script_path_to_payload(runnable, origin, db_authed, db.clone(), w_id, Some(true)).await?
     } else {
         check_can_name_runnable(&origin, runnable, db, w_id).await?;
         let path = runnable.path().to_string();
@@ -344,7 +359,7 @@ pub async fn runnable_ref_to_payload(
         } else {
             let FlowVersionInfo {
                 dedicated_worker, tag, version, labels, job_token_scopes, ..
-            } = get_latest_flow_version_info_for_path(None, &db, w_id, &path, true).await?;
+            } = get_latest_flow_version_info_for_path(db_authed, &db, w_id, &path, true).await?;
             (
                 JobPayload::Flow {
                     path,
