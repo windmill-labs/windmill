@@ -1098,6 +1098,10 @@ async fn test_deployed_job_writes_values_under_deploy_rules(
     let resp = update_value(preview).await?;
     assert_eq!(resp.status(), 403, "{}", resp.text().await?);
 
+    let (_, hub) = job_token(&db, "script_hub", ("hub/1/setter", None), None).await?;
+    let resp = update_value(hub).await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+
     let (flow_preview, _) = job_token(&db, "flowpreview", (flow_path, None), None).await?;
     let (_, deployed_step) = job_token(&db, "script", writer, Some(flow_preview)).await?;
     let resp = update_value(deployed_step).await?;
