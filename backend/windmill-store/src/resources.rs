@@ -2667,16 +2667,18 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        w_id,
-        AuditAuthorable::username(authed),
-        &authed.groups,
-        authed.is_admin,
-        db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
+    if authed.job_id.is_none() {
+        if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+            w_id,
+            AuditAuthorable::username(authed),
+            &authed.groups,
+            authed.is_admin,
+            db,
+        )
+        .await?
+        {
+            return Err(Error::PermissionDenied(msg));
+        }
     }
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
 
