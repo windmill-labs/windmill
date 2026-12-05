@@ -371,3 +371,85 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
 
     Ok(())
 }
+
+/// The flows depending on a script or linking an agent are listed only within the
+/// token's `flows:read` path scope, not just checked against the input path.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_dependent_flow_paths_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace/flows");
+
+    for folder in ["allowed", "private"] {
+        let resp = authed(client().post(format!(
+            "http://localhost:{port}/api/w/test-workspace/folders/create"
+        )))
+        .json(&json!({ "name": folder }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 200, "create folder: {}", resp.text().await?);
+    }
+    for path in ["f/allowed/inside", "f/private/outside"] {
+        let resp = authed(client().post(format!("{base}/create")))
+            .json(&new_flow(path, "summary"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "create {path}: {}", resp.text().await?);
+    }
+
+    sqlx::query(
+        "INSERT INTO workspace_runnable_dependencies
+            (flow_path, runnable_path, runnable_is_flow, runnable_is_agent, workspace_id)
+         SELECT f, r, false, a, 'test-workspace'
+         FROM unnest(ARRAY['f/allowed/inside', 'f/private/outside']) f,
+              (VALUES ('f/allowed/safe', false), ('f/allowed/agent', true)) v(r, a)",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
+         (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN', 'test@windmill.dev', 'scoped', true,
+          ARRAY['flows:read:script/f/allowed/*,agent/f/allowed/*,f/allowed/*'])",
+    )
+    .execute(&db)
+    .await?;
+
+    for (endpoint, token, expected) in [
+        (
+            "list_paths_from_workspace_runnable/script/f/allowed/safe",
+            "SCOPED_TOKEN",
+            vec!["f/allowed/inside"],
+        ),
+        (
+            "list_paths_linking_agent/f/allowed/agent",
+            "SCOPED_TOKEN",
+            vec!["f/allowed/inside"],
+        ),
+        (
+            "list_paths_from_workspace_runnable/script/f/allowed/safe",
+            "SECRET_TOKEN",
+            vec!["f/allowed/inside", "f/private/outside"],
+        ),
+        (
+            "list_paths_linking_agent/f/allowed/agent",
+            "SECRET_TOKEN",
+            vec!["f/allowed/inside", "f/private/outside"],
+        ),
+    ] {
+        let resp = client()
+            .get(format!("{base}/{endpoint}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{endpoint}: {}", resp.text().await?);
+        let mut paths = resp.json::<Vec<String>>().await?;
+        paths.sort();
+        assert_eq!(paths, expected, "{endpoint} with {token}");
+    }
+
+    Ok(())
+}
