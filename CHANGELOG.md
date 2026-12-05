@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.899.1](https://github.com/windmill-labs/windmill/compare/v1.899.0...v1.899.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* bump node to 24.22.3 in the worker image for the November security release ([#12881](https://github.com/windmill-labs/windmill/issues/12881)) ([fe7d3a3](https://github.com/windmill-labs/windmill/commit/fe7d3a322fb8095b6b4abe49b4d12fa8760b432d))
+* ignore disabled memberships in cross-workspace dev admin checks ([#12880](https://github.com/windmill-labs/windmill/issues/12880)) ([3ac5e82](https://github.com/windmill-labs/windmill/commit/3ac5e822b06b5b840d553db827394f2447d757e8))
+* keep scope-restricted tokens gated on apps_u S3 routes in viewer mode ([#12878](https://github.com/windmill-labs/windmill/issues/12878)) ([eae5c36](https://github.com/windmill-labs/windmill/commit/eae5c361360f7d390bb862dc5a3ff6194ad82955))
+* let deployed jobs write resource and variable values under deploy rules ([#12876](https://github.com/windmill-labs/windmill/issues/12876)) ([1106fee](https://github.com/windmill-labs/windmill/commit/1106fee53040730f99c84aa49a6a99d68d8a2b2b))
+
 ## [1.899.0](https://github.com/windmill-labs/windmill/compare/v1.898.1...v1.899.0) (2026-12-04)
 
 
