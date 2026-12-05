@@ -464,3 +464,47 @@ async fn test_archive_takes_the_pairing_lock_for_a_standalone_workspace(
     );
     Ok(())
 }
+
+/// Disabling a member keeps `is_admin`, so the admin-of-the-other-workspace checks must skip
+/// disabled rows or a member removed from the candidate could still attach it.
+#[sqlx::test(migrations = "../migrations", fixtures("base", "nested_dev_workspace"))]
+async fn test_attach_ignores_a_disabled_admin_membership(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    sqlx::query(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role, disabled) VALUES \
+         ('prod-f', 'test2@windmill.dev', 'test-user-2', true, 'Admin', false), \
+         ('f-mid', 'test2@windmill.dev', 'test-user-2', true, 'Admin', true)",
+    )
+    .execute(&db)
+    .await?;
+
+    let attach_as_test2 = || async {
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://localhost:{port}/api/w/prod-f/workspaces/attach_dev_workspace"
+            ))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .json(&json!({ "dev_workspace_id": "f-mid" }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, resp.text().await.unwrap())
+    };
+
+    let (status, body) = attach_as_test2().await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+
+    sqlx::query("UPDATE usr SET disabled = false WHERE workspace_id = 'f-mid' AND email = 'test2@windmill.dev'")
+        .execute(&db)
+        .await?;
+    let (status, body) = attach_as_test2().await;
+    assert!(
+        status.is_success(),
+        "re-enabled admin attach returned {status}: {body}"
+    );
+    Ok(())
+}
