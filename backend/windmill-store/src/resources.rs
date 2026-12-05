@@ -23,6 +23,7 @@ use windmill_common::ssrf::{
 };
 use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCheckResult};
 
+use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::rename_vault_secret;
 use crate::var_resource_cache::{auth_identity, cache_resource, get_cached_resource};
 use crate::variables::{access_denied_message, folder_perms_of};
@@ -1299,17 +1300,7 @@ async fn create_resource(
     check_scopes(&authed, || format!("resources:write:{}", resource.path))?;
     check_proper_path(&resource.path)?;
     check_proper_type_name(&resource.resource_type)?;
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        &w_id,
-        AuditAuthorable::username(&authed),
-        &authed.groups,
-        authed.is_admin,
-        &db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
-    }
+    check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     if *CLOUD_HOSTED {
         let nb_resources = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM resource WHERE workspace_id = $1",
@@ -2526,6 +2517,7 @@ async fn update_resource_value(
 ) -> Result<String> {
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:write:{}", path))?;
+    check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     set_resource_value(
         &authed,
         &db,
@@ -2656,7 +2648,8 @@ async fn resolve_agent_raw_value(
 
 /// Write a resource's value and run everything that has to follow it: a version row, the audit
 /// entry, deployment metadata, the webhook, and dependent CI tests. Shared with version restore
-/// so a restored value is indistinguishable downstream from any other edit.
+/// so a restored value is indistinguishable downstream from any other edit. The deploy rules are
+/// the callers' to check: a deployed job may update a value under them, but not restore one.
 async fn set_resource_value(
     authed: &ApiAuthed,
     db: &DB,
@@ -2667,17 +2660,6 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        w_id,
-        AuditAuthorable::username(authed),
-        &authed.groups,
-        authed.is_admin,
-        db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
-    }
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
@@ -3045,6 +3027,17 @@ async fn restore_resource_version(
     tx.commit().await?;
 
     check_scopes(&authed, || format!("resources:write:{}", row.path))?;
+    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+        &w_id,
+        AuditAuthorable::username(&authed),
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?
+    {
+        return Err(Error::PermissionDenied(msg));
+    }
 
     // Writes the old value forward as a new version rather than rewinding, so the history stays
     // append-only, the restore is itself attributable, and the restore can be undone in turn.

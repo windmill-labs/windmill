@@ -13,6 +13,7 @@ use windmill_api_auth::{
 use windmill_common::db::{Authable, DB};
 use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCheckResult};
 
+use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::{
     check_external_ref, delete_secret_from_backend, get_secret_value, http_store_rename_error,
     is_external_ref_value, is_http_store_stored_value, is_vault_stored_value, parse_external_ref,
@@ -959,16 +960,21 @@ pub async fn create_variable_with_account(
     let db = db.clone();
     check_scopes(&authed, || format!("variables:write:{}", variable.path))?;
     check_proper_path(&variable.path)?;
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        &w_id,
-        AuditAuthorable::username(&authed),
-        &authed.groups,
-        authed.is_admin,
-        &db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
+    // Linking an OAuth account is configuration, so no job writes it past the rules.
+    if account.is_some() {
+        if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+            &w_id,
+            AuditAuthorable::username(&authed),
+            &authed.groups,
+            authed.is_admin,
+            &db,
+        )
+        .await?
+        {
+            return Err(Error::PermissionDenied(msg));
+        }
+    } else {
+        check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     }
 
     if *CLOUD_HOSTED {
@@ -1473,17 +1479,7 @@ async fn update_variable(
 ) -> Result<String> {
     use sql_builder::prelude::*;
 
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        &w_id,
-        AuditAuthorable::username(&authed),
-        &authed.groups,
-        authed.is_admin,
-        &db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
-    }
+    check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
 
     let path = path.to_path();
     check_scopes(&authed, || format!("variables:write:{}", path))?;

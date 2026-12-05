@@ -10,6 +10,7 @@
 mod oauth_refresh_ee;
 #[cfg(feature = "oauth2")]
 pub mod oauth_refresh_oss;
+mod deploy_rules;
 pub mod resources;
 pub mod secret_backend_ext;
 pub mod var_resource_cache;

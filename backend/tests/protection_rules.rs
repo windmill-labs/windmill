@@ -881,3 +881,167 @@ async fn test_require_sso(db: Pool<Postgres>) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// A job of `test-user-2` of `kind`, under `parent` when given, and a token for it.
+async fn job_token(
+    db: &Pool<Postgres>,
+    kind: &str,
+    parent: Option<uuid::Uuid>,
+) -> anyhow::Result<(uuid::Uuid, String)> {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+            VALUES ($1, 'lock-ws', now() + interval '1 day', false);",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO v2_job (id, workspace_id, created_by, permissioned_as, permissioned_as_email,
+            kind, script_lang, tag, parent_job)
+        VALUES ($1, 'lock-ws', 'test-user-2', 'u/test-user-2', 'test2@windmill.dev',
+            $2::job_kind, 'deno', 'deno', $3)",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(parent)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups,
+            workspace_id)
+        VALUES ($1, 'test2@windmill.dev', 'test-user-2', false, false, '{}', '{}', 'lock-ws')",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    let token = windmill_common::auth::create_token_for_owner(
+        db,
+        "lock-ws",
+        "u/test-user-2",
+        "ephemeral-script",
+        300,
+        "test2@windmill.dev",
+        &id,
+        None,
+        None,
+    )
+    .await?;
+    Ok((id, token))
+}
+
+/// The writes `setResource`, `setState` and `setVariable` make pass the deploy rules when the
+/// job's root runs deployed code, and only then. Its own workspace keeps the process-wide rule
+/// cache from mixing with the other tests' `test-workspace` rules.
+#[sqlx::test(fixtures("base"))]
+async fn test_deployed_job_writes_values_under_deploy_rules(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    set_jwt_secret().await;
+    sqlx::raw_sql(
+        "INSERT INTO workspace (id, name, owner) VALUES ('lock-ws', 'lock-ws', 'test-user');
+         INSERT INTO workspace_settings (workspace_id) VALUES ('lock-ws');
+         INSERT INTO group_ (workspace_id, name, summary, extra_perms) VALUES
+             ('lock-ws', 'all', 'All users', '{}');
+         INSERT INTO usr (workspace_id, email, username, is_admin, role) VALUES
+             ('lock-ws', 'test@windmill.dev', 'test-user', true, 'Admin'),
+             ('lock-ws', 'test2@windmill.dev', 'test-user-2', false, 'User')",
+    )
+    .execute(&db)
+    .await?;
+    invalidate_protection_rules_cache("lock-ws");
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!("http://localhost:{}/api/w/lock-ws", server.addr.port());
+
+    let resp = authed(
+        client().post(format!("{base}/resources/create")),
+        "SECRET_TOKEN_2",
+    )
+    .json(&json!({"path": "u/test-user-2/record", "value": {"n": 0}, "resource_type": "any"}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let resp = authed(client().post(format!("{base}/variables/create")), "SECRET_TOKEN_2")
+        .json(&json!({"path": "u/test-user-2/counter", "value": "0", "is_secret": false, "description": ""}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+
+    let resp = authed(
+        client().post(format!("{base}/workspaces/protection_rules")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({
+        "name": "lock",
+        "rules": ["DisableDirectDeployment"],
+        "bypass_users": [],
+        "bypass_groups": []
+    }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    invalidate_protection_rules_cache("lock-ws");
+
+    let update_value = |token: String| {
+        authed(
+            client().post(format!(
+                "{base}/resources/update_value/u/test-user-2/record"
+            )),
+            &token,
+        )
+        .json(&json!({"value": {"n": 1}}))
+        .send()
+    };
+
+    let resp = update_value("SECRET_TOKEN_2".to_string()).await?;
+    assert_eq!(resp.status(), 403, "the user's own edit stays blocked");
+
+    let (_, script) = job_token(&db, "script", None).await?;
+    let resp = update_value(script.clone()).await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let resp = authed(client().post(format!("{base}/resources/create")), &script)
+        .json(&json!({"path": "u/test-user-2/state", "value": 1, "resource_type": "state"}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let resp = authed(
+        client().post(format!("{base}/variables/update/u/test-user-2/counter")),
+        &script,
+    )
+    .json(&json!({"value": "1"}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    // An inline step stored in a deployed flow's value runs as a `preview` job.
+    let (flow, _) = job_token(&db, "flow", None).await?;
+    let (_, inline_step) = job_token(&db, "preview", Some(flow)).await?;
+    let resp = update_value(inline_step).await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    let (_, preview) = job_token(&db, "preview", None).await?;
+    let resp = update_value(preview).await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+
+    let (flow_preview, _) = job_token(&db, "flowpreview", None).await?;
+    let (_, deployed_step) = job_token(&db, "script", Some(flow_preview)).await?;
+    let resp = update_value(deployed_step).await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+
+    let version: i64 = sqlx::query_scalar(
+        "SELECT min(id) FROM resource_version WHERE workspace_id = 'lock-ws'
+            AND path = 'u/test-user-2/record'",
+    )
+    .fetch_one(&db)
+    .await?;
+    let resp = authed(
+        client().post(format!("{base}/resources/history/restore/v/{version}")),
+        &script,
+    )
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+
+    Ok(())
+}
