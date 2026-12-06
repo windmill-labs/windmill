@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.900.0](https://github.com/windmill-labs/windmill/compare/v1.899.0...v1.900.0) (2026-12-06)
+
+
+### Features
+
+* add a users:provision token scope for account provisioning ([#12774](https://github.com/windmill-labs/windmill/issues/12774)) ([9b97484](https://github.com/windmill-labs/windmill/commit/9b974841bbeba477d2ba00b35a49f28df31c52b7))
+
+
+### Bug Fixes
+
+* apply token path scope to apps that depend on a runnable ([#12828](https://github.com/windmill-labs/windmill/issues/12828)) ([90839c5](https://github.com/windmill-labs/windmill/commit/90839c5b8e12cfbaeb57866d3d49a49432cb9885))
+* bump node to 24.22.3 in the worker image for the November security release ([#12881](https://github.com/windmill-labs/windmill/issues/12881)) ([fe7d3a3](https://github.com/windmill-labs/windmill/commit/fe7d3a322fb8095b6b4abe49b4d12fa8760b432d))
+* check credentials before handling agent worker and http route requests ([#12890](https://github.com/windmill-labs/windmill/issues/12890)) ([d3c1e9f](https://github.com/windmill-labs/windmill/commit/d3c1e9f01f3647a3f96f60bec4b4645ca418a8a4))
+* enforce path-scoped token scopes on exists endpoints ([#12826](https://github.com/windmill-labs/windmill/issues/12826)) ([ed0694b](https://github.com/windmill-labs/windmill/commit/ed0694b7c70efb96d7c4dc15a5b22774a91083d4))
+* enforce scripts:read token scope on deployment_status/h ([#12534](https://github.com/windmill-labs/windmill/issues/12534)) ([8ee25cc](https://github.com/windmill-labs/windmill/commit/8ee25cc1a035eb3628e652fd732c80eb62c60131))
+* enforce token path scopes on scripts dependents listing ([#12827](https://github.com/windmill-labs/windmill/issues/12827)) ([d821f87](https://github.com/windmill-labs/windmill/commit/d821f87b1c93978def74304f0648f05908d71478))
+* enforce token path scopes on scripts/raw/h/{hash} ([#12767](https://github.com/windmill-labs/windmill/issues/12767)) ([725b4a9](https://github.com/windmill-labs/windmill/commit/725b4a99197db26b20193b0b251f444efb205ba8))
+* filter ci test results by the token's scripts:read path scope ([#12792](https://github.com/windmill-labs/windmill/issues/12792)) ([028188b](https://github.com/windmill-labs/windmill/commit/028188b781fe40ee8d8e78c6884ff181bb346fe4))
+* filter script and flow path listings by token path scope ([#12801](https://github.com/windmill-labs/windmill/issues/12801)) ([9618e6f](https://github.com/windmill-labs/windmill/commit/9618e6f528df5d9699da5b18a138e5a4036e14b9))
+* **flows:** apply token path scope to dependency and agent-link flow lookups ([#12793](https://github.com/windmill-labs/windmill/issues/12793)) ([e28d327](https://github.com/windmill-labs/windmill/commit/e28d3270a6b61ddc3156c38e695a813812a0d354))
+* hold batch CI tests until a dependencies push has queued its relocks ([#12889](https://github.com/windmill-labs/windmill/issues/12889)) ([de6a6ad](https://github.com/windmill-labs/windmill/commit/de6a6adc2a36fcfb0606b8efbe61b12a1f2301c7))
+* ignore disabled memberships in cross-workspace dev admin checks ([#12880](https://github.com/windmill-labs/windmill/issues/12880)) ([3ac5e82](https://github.com/windmill-labs/windmill/commit/3ac5e822b06b5b840d553db827394f2447d757e8))
+* keep scope-restricted tokens gated on apps_u S3 routes in viewer mode ([#12878](https://github.com/windmill-labs/windmill/issues/12878)) ([eae5c36](https://github.com/windmill-labs/windmill/commit/eae5c361360f7d390bb862dc5a3ff6194ad82955))
+* let deployed jobs write resource and variable values under deploy rules ([#12876](https://github.com/windmill-labs/windmill/issues/12876)) ([1106fee](https://github.com/windmill-labs/windmill/commit/1106fee53040730f99c84aa49a6a99d68d8a2b2b))
+* read the narrow email columns as text before widening them ([#12651](https://github.com/windmill-labs/windmill/issues/12651)) ([a71940e](https://github.com/windmill-labs/windmill/commit/a71940efc34b3a51282b6ca6c1be26b787ad5055))
+* rerun a CI test when its own lock changes through an import ([#12883](https://github.com/windmill-labs/windmill/issues/12883)) ([7ec223a](https://github.com/windmill-labs/windmill/commit/7ec223aeddf71840f691d8a678352bd68d1393d2))
+* resolve a viewer app's undeclared runnable with the caller's rls ([#12877](https://github.com/windmill-labs/windmill/issues/12877)) ([284cbda](https://github.com/windmill-labs/windmill/commit/284cbda7dfcb4c616ea237a217348335301f6b27))
+
 ## [1.899.0](https://github.com/windmill-labs/windmill/compare/v1.898.1...v1.899.0) (2026-12-04)
 
 
