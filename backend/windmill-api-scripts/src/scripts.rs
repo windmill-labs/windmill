@@ -659,14 +659,26 @@ async fn list_paths_from_workspace_runnable(
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
-    let runnables = sqlx::query_scalar!(
-        r#"SELECT importer_path FROM dependency_map 
-            WHERE workspace_id = $1 AND imported_path = $2"#,
-        w_id,
-        path.to_path(),
+    let script_allowed = build_scope_path_predicate(&authed, "scripts", "read");
+    let flow_allowed = build_scope_path_predicate(&authed, "flows", "read");
+    let app_allowed = build_scope_path_predicate(&authed, "apps", "read");
+    let runnables = sqlx::query_as::<_, (String, String)>(
+        "SELECT importer_path, importer_kind::text FROM dependency_map
+            WHERE workspace_id = $1 AND imported_path = $2",
     )
+    .bind(&w_id)
+    .bind(path.to_path())
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|(p, kind)| match kind.as_str() {
+        "script" => script_allowed(p),
+        "flow" => flow_allowed(p),
+        "app" => app_allowed(p),
+        _ => false,
+    })
+    .map(|(p, _)| p)
+    .collect::<Vec<_>>();
     tx.commit().await?;
     Ok(Json(runnables))
 }
