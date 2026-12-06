@@ -111,9 +111,8 @@ from the member's role (`caller_can_fork`), never through `caller_capabilities`'
 the role, never from `usr.operator` alone. Every gate fast-paths on it (`caller_capabilities`
 returns `FULL` for an unrestricted or admin caller without reading the role), so it must stay
 derived from the role: a stale flag lets a restricted member through. The authentication cache
-holds it for up to 120s. A job token (`jwt_`) carries the flag its job was pushed with, so each
-request re-reads the member's role and can only tighten it; a `jwt_ext_` claim belongs to its
-issuer and is taken as is.
+holds it for up to 120s. A job token's claim is not trusted either: it is re-derived from the
+member's row (`docs/auth-surface.md`).
 
 `ApiAuthed::capabilities` is the role itself, read for each request before its handler runs, so a
 capability check inside a save's transaction, the Hub rule included, never needs a second

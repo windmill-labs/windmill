@@ -42,9 +42,18 @@ fn authed(builder: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuil
 /// Mint a WM_TOKEN: an internally-signed job JWT (note the `job_id` claim) for
 /// `email`, exactly as a running app/flow job is issued.
 async fn wm_token(db: &Pool<Postgres>, email: &str, is_admin: bool) -> String {
+    // A job token is held to its member's row: name the member, when there is one.
+    let username: String = sqlx::query_scalar(
+        "SELECT username FROM usr WHERE workspace_id = 'test-workspace' AND email = $1",
+    )
+    .bind(email)
+    .fetch_optional(db)
+    .await
+    .expect("read wm_token member")
+    .unwrap_or_else(|| "runner".to_string());
     let authed = Authed {
         email: email.to_string(),
-        username: "runner".to_string(),
+        username,
         is_admin,
         is_operator: false,
         groups: vec![],
@@ -809,6 +818,12 @@ async fn test_wm_token_cannot_mint_a_provenance_free_credential(
 
     // 2. Token mint, devops tier: `require_devops_role` rejects this job token, so
     //    minting one that would pass it by email must be refused too.
+    sqlx::query(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role)
+         VALUES ('test-workspace', 'devops@windmill.dev', 'devops', false, 'User')",
+    )
+    .execute(&db)
+    .await?;
     let devops_wm = wm_token(&db, "devops@windmill.dev", false).await;
     let resp = authed(client().post(format!("{base}/tokens/create")), &devops_wm)
         .json(&json!({ "label": "from-script" }))
@@ -1105,20 +1120,17 @@ async fn test_wm_token_gets_no_admin_claim_in_a_foreign_workspace(
     Ok(())
 }
 
-/// A job token's `is_operator` claim is the role its job was pushed with. A member restricted
-/// since must be held to the role, not to the claim; a workspace admin whose token withheld its
-/// admin rights is not restricted, whatever its role.
+/// A job token's admin and role claims are what its job was pushed with, and the token lives as
+/// long as the job: a member demoted or removed since must be held to their current row.
 #[sqlx::test(fixtures("preserve_on_behalf_of"))]
-async fn test_wm_token_follows_a_role_restricted_after_mint(
-    db: Pool<Postgres>,
-) -> anyhow::Result<()> {
+async fn test_wm_token_follows_the_member_after_mint(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     set_jwt_secret().await;
 
     sqlx::query(
         "INSERT INTO usr (workspace_id, email, username, is_admin, operator, role) VALUES
             ('test-workspace', 'demoted@windmill.dev', 'demoted', false, true, 'Operator'),
-            ('test-workspace', 'withheld@windmill.dev', 'withheld', true, true, 'Admin')",
+            ('test-workspace', 'deadmined@windmill.dev', 'deadmined', false, false, 'Developer')",
     )
     .execute(&db)
     .await?;
@@ -1127,12 +1139,17 @@ async fn test_wm_token_follows_a_role_restricted_after_mint(
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api/w/test-workspace");
 
-    for (username, expected) in [("demoted", 403), ("withheld", 201)] {
+    // (username, minted is_admin, expected whoami (is_admin, operator), None when refused)
+    for (username, minted_admin, expected) in [
+        ("demoted", false, Some((false, true))),
+        ("deadmined", true, Some((false, false))),
+        ("removed", false, None),
+    ] {
         let token = create_jwt_token(
             Authed {
                 email: format!("{username}@windmill.dev"),
                 username: username.to_string(),
-                is_admin: false,
+                is_admin: minted_admin,
                 is_operator: false,
                 groups: vec![],
                 folders: vec![],
@@ -1150,22 +1167,18 @@ async fn test_wm_token_follows_a_role_restricted_after_mint(
         )
         .await?;
 
-        let resp = authed(client().post(format!("{base}/scripts/create")), &token)
-            .json(&json!({
-                "path": format!("u/{username}/script"),
-                "summary": "",
-                "description": "",
-                "content": "export async function main() {}",
-                "language": "deno",
-                "schema": { "type": "object", "properties": {} },
-            }))
+        let resp = authed(client().get(format!("{base}/users/whoami")), &token)
             .send()
             .await?;
+        let Some((is_admin, operator)) = expected else {
+            assert_eq!(resp.status(), 401, "job token of removed `{username}`");
+            continue;
+        };
+        let body: serde_json::Value = resp.json().await?;
         assert_eq!(
-            resp.status(),
-            expected,
-            "job token of `{username}` writing code: {}",
-            resp.text().await?
+            (body["is_admin"].as_bool(), body["operator"].as_bool()),
+            (Some(is_admin), Some(operator)),
+            "job token of `{username}`: {body}"
         );
     }
 

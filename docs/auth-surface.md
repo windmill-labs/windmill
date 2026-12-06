@@ -192,6 +192,13 @@ Symbols, not line numbers, are cited: they drift less.
   steps' inputs, up through every enclosing flow. Checking only the root is not enough: an error
   or success handler flow is a child of the job it handles, which has already ended. A test
   minting a job token needs a queued job (`queued_job_id`).
+- **A job token is held to its member as they are now** (`job_token_member_rights`): it lives as
+  long as its job, so its `is_admin` and `is_operator` claims, minted at push, would outlast a
+  demotion. They are re-derived from the `usr` row on each authentication, as for an API token,
+  and the token is refused once the member is removed or disabled. Only a group principal and a
+  superadmin outside the workspace have no row; they keep the claims, a superadmin only while
+  still one. `groups` and `folders` are still the claims'. A `jwt_ext_` token is not re-derived:
+  its claims belong to its issuer.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

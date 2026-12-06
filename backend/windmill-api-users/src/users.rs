@@ -2596,7 +2596,6 @@ pub async fn update_workspace_user_internal(
         )
         .execute(&mut **tx)
         .await?;
-        windmill_common::roles::invalidate_member_role_cache(w_id, username_to_update);
     }
     // A legacy payload granting admin also cleared `operator`; keep that, as the default role.
     let role = match (role, is_admin, operator) {

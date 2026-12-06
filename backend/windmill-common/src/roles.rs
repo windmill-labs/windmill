@@ -701,7 +701,7 @@ pub const ROLE_NAME_SQL: &str =
 lazy_static::lazy_static! {
     static ref INSTANCE_ROLES: Cache<(), (Arc<Vec<RoleDefinition>>, i64)> = Cache::new(1);
     static ref WORKSPACE_ROLES: Cache<String, (Arc<Vec<EffectiveRole>>, i64)> = Cache::new(1000);
-    static ref MEMBER_ROLE: Cache<(String, String), (Option<(String, bool)>, i64)> = Cache::new(10000);
+    static ref MEMBER_ROLE: Cache<(String, String), (Option<String>, i64)> = Cache::new(10000);
 }
 
 const ROLE_CACHE_TTL_SECS: i64 = 60;
@@ -869,50 +869,24 @@ pub async fn member_is_restricted_db(
         .is_restricted())
 }
 
-/// Whether `username` is restricted in `workspace_id` as authentication decides it, `None` for a
-/// non-member. A workspace admin is not, even through a token that withholds its admin rights.
-/// Reads the same caches as [`caller_capabilities`], which role changes clear.
-pub async fn member_is_restricted_by_username(
-    db: &DB,
-    workspace_id: &str,
-    username: &str,
-) -> Result<Option<bool>> {
-    match member(db, workspace_id, username).await? {
-        Some((_, true)) => Ok(Some(false)),
-        Some((role, false)) => Ok(Some(
-            role_capabilities_by_name(db, workspace_id, &role)
-                .await?
-                .is_restricted(),
-        )),
-        None => Ok(None),
-    }
-}
-
 async fn member_role(db: &DB, workspace_id: &str, username: &str) -> Result<Option<String>> {
-    Ok(member(db, workspace_id, username)
-        .await?
-        .map(|(role, _)| role))
-}
-
-/// The member's role name and workspace admin flag.
-async fn member(db: &DB, workspace_id: &str, username: &str) -> Result<Option<(String, bool)>> {
     let now = chrono::Utc::now().timestamp();
     let key = (workspace_id.to_string(), username.to_string());
-    if let Some((member, expiry)) = MEMBER_ROLE.get(&key) {
+    if let Some((role, expiry)) = MEMBER_ROLE.get(&key) {
         if expiry > now {
-            return Ok(member);
+            return Ok(role);
         }
     }
     let row = sqlx::query!(
-        "SELECT workspace_role, operator, is_admin FROM usr WHERE workspace_id = $1 AND username = $2",
+        "SELECT workspace_role, operator FROM usr WHERE workspace_id = $1 AND username = $2",
         workspace_id,
         username
     )
     .fetch_optional(db)
     .await?;
-    let member = row.map(|r| (resolve_role_name(r.workspace_role, r.operator), r.is_admin));
-    MEMBER_ROLE.insert(key, (member.clone(), now + ROLE_CACHE_TTL_SECS));
-    Ok(member)
+    let role = row.map(|r| resolve_role_name(r.workspace_role, r.operator));
+    MEMBER_ROLE.insert(key, (role.clone(), now + ROLE_CACHE_TTL_SECS));
+    Ok(role)
 }
 
 /// What the caller may do in `workspace_id`. An admin, and any caller authentication did not mark
