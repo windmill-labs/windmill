@@ -385,20 +385,16 @@ type ServiceLogIndexReader = windmill_indexer::service_logs_oss::ServiceLogIndex
 #[derive(Clone)]
 pub struct AgentWorkerName(pub String);
 
-/// Middleware for the volume endpoints under the agent_workers path: requires an agent
-/// token, then injects a synthetic `ApiAuthed` and the token's worker name.
+/// Refuses any request under `/w/{workspace_id}/agent_workers` without a valid agent token
+/// and records the token's worker name.
 ///
-/// This router is nested after the API's auth layers, so this is the only check these
-/// routes get: a request without a valid agent token must be refused here. The volume
-/// handlers need `ApiAuthed` to resolve the workspace S3 client, but the agent JWT format
-/// is incompatible with the standard auth extractor.
+/// That router is nested after the API's auth layers, so this is the only check its routes
+/// are guaranteed: a handler there that forgets its own `AgentAuth` extractor stays closed.
 #[cfg(feature = "agent_worker_server")]
-async fn inject_agent_authed(
-    request: axum::extract::Request,
+async fn require_agent_token(
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let mut request = request;
-
     let token = request
         .headers()
         .get(axum::http::header::AUTHORIZATION)
@@ -419,7 +415,23 @@ async fn inject_agent_authed(
     request
         .extensions_mut()
         .insert(AgentWorkerName(worker_name));
+    next.run(request).await
+}
 
+/// Injects a synthetic `ApiAuthed` for the agent volume endpoints, which need one to resolve
+/// the workspace S3 client although the agent JWT format is incompatible with the standard
+/// auth extractor. Only valid behind `require_agent_token`.
+#[cfg(feature = "agent_worker_server")]
+async fn inject_agent_authed(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.extensions().get::<AgentWorkerName>().is_none() {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+        ));
+    }
     request
         .extensions_mut()
         .insert(windmill_api_auth::OptJobAuthed {
@@ -1066,6 +1078,7 @@ pub async fn run_server(
                                 volumes_oss::agent_workspaced_service()
                                     .layer(axum::middleware::from_fn(inject_agent_authed)),
                             )
+                            .layer(axum::middleware::from_fn(require_agent_token))
                             .layer(Extension(agent_cache.clone()))
                     }
                     #[cfg(not(feature = "agent_worker_server"))]
