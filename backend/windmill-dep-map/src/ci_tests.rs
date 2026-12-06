@@ -6,7 +6,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use uuid::Uuid;
+use windmill_common::cache::workspace_dependencies::EXISTS_CACHE_TIMEOUT;
 use windmill_common::error;
+use windmill_common::scripts::ScriptLang;
+use windmill_common::workspace_dependencies::WorkspaceDependencies;
 
 use crate::scoped_dependency_map::ScopedDependencyMap;
 
@@ -84,7 +87,7 @@ pub async fn trigger_ci_tests_for_batch(
     )
     .fetch_all(db)
     .await?;
-    // What a test run reads: the tested item, the test script and everything it imports.
+    // What a test run reads: the tested item, the test script and everything either imports.
     // Any of them still being locked would have the test run on its previous lock.
     let mut watched: BTreeSet<String> = BTreeSet::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
@@ -104,7 +107,12 @@ pub async fn trigger_ci_tests_for_batch(
         if tested.peek().is_none() {
             continue;
         }
-        watched.extend(tested.map(|i| i.path.clone()));
+        for i in tested {
+            watched.insert(i.path.clone());
+            if i.kind == "script" && visited.insert(i.path.clone()) {
+                to_visit.push(i.path.clone());
+            }
+        }
         if visited.insert(r.test_script_path.clone()) {
             to_visit.push(r.test_script_path);
         }
@@ -157,6 +165,24 @@ pub async fn trigger_ci_tests_for_batch(
     )
     .fetch_all(db)
     .await?;
+    // Workspace dependencies queue their dependents' relocks in a task that outlives the push
+    // (after `EXISTS_CACHE_TIMEOUT` for a workspace's first unnamed ones): until it has run,
+    // no queue shows them, so a recent version of one the tests read is pending. Archiving or
+    // deleting one queues them the same way but leaves no row dated by it, so is not covered.
+    let recent_dependencies = sqlx::query!(
+        "SELECT DISTINCT name, language AS \"language: ScriptLang\" FROM workspace_dependencies \
+         WHERE workspace_id = $1 AND created_at > now() - make_interval(secs => $2)",
+        w_id,
+        (*EXISTS_CACHE_TIMEOUT + Duration::from_secs(5)).as_secs_f64()
+    )
+    .fetch_all(db)
+    .await?;
+    let recently_deployed = recently_deployed.into_iter().chain(
+        recent_dependencies
+            .into_iter()
+            .filter_map(|d| WorkspaceDependencies::to_path(&d.name, d.language).ok())
+            .filter(|p| watched.contains(p)),
+    );
     for path in recently_deployed {
         if !pending.contains(&path) {
             pending.push(path);

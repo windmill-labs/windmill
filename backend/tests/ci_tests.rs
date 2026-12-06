@@ -284,4 +284,68 @@ mod ci_tests {
 
         Ok(())
     }
+
+    /// Workspace dependencies queue their dependents' relocks after the push has returned, so
+    /// the batch trigger holds the tests back until then rather than running them on the
+    /// previous locks.
+    #[sqlx::test(fixtures("base", "ci_test_batch_deps"))]
+    async fn test_ci_tests_batch_waits_for_workspace_dependencies(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        const W: &str = "ci-test-batch-deps";
+        let (client, port, _s) = init_client(db.clone()).await;
+        let http = reqwest::Client::new();
+        let api = format!("http://localhost:{port}/api/w/{W}");
+        for (content, path) in [
+            (
+                "// test: script/u/test-user/deps_target\nexport function main() { return true }",
+                "u/test-user/ci_test_for_deps",
+            ),
+            (
+                "export function main() { return 42 }",
+                "u/test-user/deps_target",
+            ),
+        ] {
+            client
+                .create_script(
+                    W,
+                    &NewScript { language: ScriptLang::Bun, ..quick_ns(content, path, None) },
+                )
+                .await
+                .unwrap();
+            let mut completed = listen_for_completed_jobs(&db).await;
+            in_test_worker(&db, completed.next(), port).await;
+        }
+
+        // The first unnamed dependencies of a workspace queue the relocks after a delay.
+        http.post(format!("{api}/workspace_dependencies/create"))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&serde_json::json!({
+                "workspace_id": W, "language": "bun", "content": r#"{"dependencies":{}}"#
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let outcome = http
+            .post(format!("{api}/scripts/trigger_ci_tests_batch"))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&serde_json::json!({
+                "items": [{ "kind": "script", "path": "u/test-user/deps_target" }]
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        assert!(
+            outcome["pending"]
+                .as_array()
+                .is_some_and(|p| p.contains(&serde_json::json!("dependencies/package.json"))),
+            "the dependencies push is not pending: {outcome}"
+        );
+        assert_eq!(outcome["job_ids"], serde_json::json!([]));
+
+        Ok(())
+    }
 }

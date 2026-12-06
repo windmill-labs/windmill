@@ -7667,7 +7667,7 @@ pub async fn get_resume_urls_internal(
 /// whose run lineage claims the suspended job ([`unclaimable_run_lineage`]), may mint one, and
 /// a scoped token also needs run scope on the flow. The job must be in `w_id`, whose key signs
 /// the result.
-async fn require_resume_mint_authority(
+pub(crate) async fn require_resume_mint_authority(
     db: &DB,
     w_id: &str,
     authed: &ApiAuthed,
