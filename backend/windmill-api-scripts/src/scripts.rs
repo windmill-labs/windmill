@@ -4200,10 +4200,11 @@ struct DeploymentStatus {
 async fn get_deployment_status(
     Extension(db): Extension<DB>,
     Path((w_id, hash)): Path<(String, ScriptHash)>,
+    Extension(authed): Extension<ApiAuthed>,
 ) -> JsonResult<DeploymentStatus> {
     let mut tx = db.begin().await?;
     let status_o = sqlx::query!(
-        "SELECT s.lock, s.lock_error_logs, dm.job_id
+        "SELECT s.path, s.lock, s.lock_error_logs, dm.job_id
          FROM script s
          LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND s.workspace_id = dm.workspace_id
          WHERE s.hash = $1 AND s.workspace_id = $2",
@@ -4214,6 +4215,7 @@ async fn get_deployment_status(
     .await?;
 
     let status = not_found_if_none(status_o, "DeploymentStatus", hash.to_string())?;
+    check_scopes(&authed, || format!("scripts:read:{}", status.path))?;
 
     let deployment_status = DeploymentStatus {
         lock: status.lock,
