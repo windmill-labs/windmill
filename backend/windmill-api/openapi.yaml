@@ -568,7 +568,10 @@ paths:
 
       responses:
         "200":
-          description: clear cookies and clear token (if applicable)
+          description: >
+            clear cookies and clear token (if applicable). The body is the instance's
+            LOGOUT_REDIRECT_URL when it sets one (the frontend navigates there), otherwise a
+            plain confirmation
           headers:
             Set-Cookie:
               schema:

@@ -693,7 +693,10 @@ lazy_static::lazy_static! {
     static ref LOGOUT_REDIRECT_URL: Option<String> = std::env::var("LOGOUT_REDIRECT_URL")
         .ok()
         .filter(|u| {
-            let ok = u.starts_with("https://") || u.starts_with("http://");
+            let ok = url::Url::parse(u).is_ok_and(|p| {
+                matches!(p.scheme(), "http" | "https")
+                    && p.host_str().is_some_and(|h| !h.is_empty())
+            });
             if !ok {
                 tracing::warn!("Ignoring LOGOUT_REDIRECT_URL {u:?}: not an http(s) URL");
             }
