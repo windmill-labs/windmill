@@ -1908,8 +1908,9 @@ struct ChangeUserEmail {
 }
 
 /// `workspace.owner`, `workspace_settings.slack_email` and `usage.id` hold an email in a
-/// `varchar(50)`, and `v2_job.permissioned_as` in a `varchar(55)`; every other email column is
-/// `varchar(255)`. The strictest of the two bounds is used for all of them.
+/// `varchar(50)` until `widen_email_columns` has run, and `v2_job.permissioned_as` in a
+/// `varchar(55)`; every other email column is `varchar(255)`. The strictest of the two bounds is
+/// used for all of them.
 const SHORT_EMAIL_COLUMN_MAX_LEN: usize = 50;
 
 /// Move an account to a new email address, in place: the `password` row (and with it the
@@ -2000,20 +2001,28 @@ async fn change_user_email(
     }
 
     if new_email.len() > SHORT_EMAIL_COLUMN_MAX_LEN {
+        let email_columns_narrow =
+            !windmill_common::workspaces::narrow_email_columns(&mut *tx).await?.is_empty();
         let referenced_by_short_column = sqlx::query_scalar!(
             "SELECT EXISTS(
-                SELECT 1 FROM workspace WHERE owner = $1
-                UNION ALL SELECT 1 FROM workspace_settings WHERE slack_email = $1
-                UNION ALL SELECT 1 FROM usage WHERE id = $1 AND NOT is_workspace
+                SELECT 1 FROM workspace WHERE $2 AND owner = $1
+                UNION ALL SELECT 1 FROM workspace_settings WHERE $2 AND slack_email = $1
+                UNION ALL SELECT 1 FROM usage WHERE $2 AND id = $1 AND NOT is_workspace
                 UNION ALL SELECT 1 FROM v2_job WHERE permissioned_as = $1 AND id IN (SELECT id FROM v2_job_queue))",
-            &old_email
+            &old_email,
+            email_columns_narrow
         )
         .fetch_one(&mut *tx)
         .await?
         .unwrap_or(false);
         if referenced_by_short_column {
+            let owned = if email_columns_narrow {
+                "a workspace, a Slack connection, usage counters or a queued job"
+            } else {
+                "a queued job"
+            };
             return Err(Error::BadRequest(format!(
-                "{new_email} is longer than {SHORT_EMAIL_COLUMN_MAX_LEN} characters and this user owns a workspace, a Slack connection, usage counters or a queued job, whose columns cannot hold it"
+                "{new_email} is longer than {SHORT_EMAIL_COLUMN_MAX_LEN} characters and this user owns {owned}, whose columns cannot hold it"
             )));
         }
     }
