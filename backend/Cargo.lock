@@ -12267,7 +12267,7 @@ dependencies = [
 [[package]]
 name = "serde_json"
 version = "1.0.154"
-source = "git+https://github.com/windmill-labs/serde_json?rev=617b2c7137d918697acef6e871592daed2f17798#617b2c7137d918697acef6e871592daed2f17798"
+source = "git+https://github.com/windmill-labs/serde_json?rev=f76094b5a82ef5037e035cfb75d52f874592ff5d#f76094b5a82ef5037e035cfb75d52f874592ff5d"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap 2.14.2",
