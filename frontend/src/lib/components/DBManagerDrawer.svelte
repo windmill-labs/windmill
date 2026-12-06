@@ -334,7 +334,7 @@
 		if (!target) return
 		importLoading = true
 		try {
-			await WorkspaceService.importPgDatabase({
+			const imported = await WorkspaceService.importPgDatabase({
 				workspace: ws,
 				requestBody: {
 					source: toSourceIdentifier(importSource),
@@ -343,6 +343,10 @@
 				}
 			})
 			sendUserToast('Database import completed successfully')
+			// The lines after the first name what the import went without.
+			for (const warning of imported.split('\n').slice(1)) {
+				sendUserToast(warning, 'warning', [], undefined, 20000)
+			}
 			importDrawerOpen = false
 			importSource = undefined
 			dbManagerContent?.refresh()

@@ -93,9 +93,10 @@ pub struct ApiAuthed {
     /// superadmin (`require_super_admin`), GHSA-hfh4-cx4h-3fcr.
     pub job_id: Option<uuid::Uuid>,
     /// When this credential itself expires, if it carries its own expiry rather than a
-    /// token row. Set for a guest JWT (its `exp`): a token minted from it is capped at
-    /// this, since the JWT's expiry is a guest's only revocation and there is no row to
-    /// look the limit up in. `None` for every credential whose limit lives in `token`.
+    /// token row. Set for a guest JWT and an external JWT (`jwt_ext_`), from its `exp`: a
+    /// token minted from either is capped at this, since there is no row to look the limit
+    /// up in, and an app's isolated render refuses to mint for an external JWT without it.
+    /// `None` for every credential whose limit lives in `token`.
     pub credential_expiry: Option<chrono::DateTime<chrono::Utc>>,
     /// The OAuth client of an external issuer acting for this user (`mcp_external_idp`).
     /// Recorded on the runs it starts and handed to their steps as `WM_MCP_CLIENT`.
@@ -635,6 +636,27 @@ pub fn ensure_scopes_within_caller(
     requested_scopes: Option<&[String]>,
 ) -> error::Result<()> {
     ensure_scopes_within(authed.scopes.as_deref(), requested_scopes)
+}
+
+/// Whether scopes mix MCP access with access to the regular API. The job tag fence narrows both.
+pub fn mixes_mcp_scopes(scopes: Option<&[String]>) -> bool {
+    let mut scopes = scopes
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| !s.starts_with("if_jobs:filter_tags:"))
+        .map(|s| s.starts_with("mcp:"));
+    scopes.next().is_some_and(|first| scopes.any(|s| s != first))
+}
+
+/// Refuses giving a token MCP scopes next to regular ones: an MCP token calls tools only, and a
+/// regular scope on it opens routes its MCP access level does not limit.
+pub fn ensure_mcp_scopes_unmixed(scopes: Option<&[String]>) -> error::Result<()> {
+    if mixes_mcp_scopes(scopes) {
+        return Err(Error::BadRequest(
+            "a token cannot mix MCP scopes with other scopes: create a token for each".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a credential holding `holder_scopes` covers `requested_scopes`, by the rules of

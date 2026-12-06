@@ -15,6 +15,7 @@ pub(super) const TOOLS: &[&str] = &[
     "show_deploy_review",
     "show_item",
     LOAD_CARD,
+    LOAD_FILE,
 ];
 
 /// The card's own read of what a show tool shows. Claude hands a card the result's
@@ -23,6 +24,11 @@ pub(super) const TOOLS: &[&str] = &[
 /// every show call. So a show tool's `structuredContent` names only the call, and the card
 /// loads its data through this tool, which no host lists to the model (`visibility: ["app"]`).
 pub(crate) const LOAD_CARD: &str = "load_card";
+/// The bytes of a run's result file, which the card hands the host to save from its Download
+/// button. Hidden from the model as `load_card` is: a whole file would fill its context.
+pub(crate) const LOAD_FILE: &str = "load_file";
+/// The tools only the card calls.
+pub(crate) const APP_ONLY: [&str; 2] = [LOAD_CARD, LOAD_FILE];
 
 /// The last line of each tool's text. The text is all a client that draws no card shows, and
 /// all the model reads in any client: the card's data rides in `_meta`, which neither reads.
@@ -35,15 +41,16 @@ pub(crate) fn allowed(name: &str, access: SessionAccess) -> bool {
 }
 
 pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
-    if name != LOAD_CARD {
-        return show(ctx, name, args).await;
-    }
-    match args.get("tool").and_then(Value::as_str) {
-        Some(tool) if tool != LOAD_CARD && TOOLS.contains(&tool) => {
-            let arguments = args.get("arguments").cloned().unwrap_or(Value::Null);
-            show(ctx, tool, &arguments).await
-        }
-        _ => Err(format!("{LOAD_CARD} takes the name of a show tool.")),
+    match name {
+        LOAD_FILE => runs::load_file(ctx, args).await,
+        LOAD_CARD => match args.get("tool").and_then(Value::as_str) {
+            Some(tool) if !APP_ONLY.contains(&tool) && TOOLS.contains(&tool) => {
+                let arguments = args.get("arguments").cloned().unwrap_or(Value::Null);
+                show(ctx, tool, &arguments).await
+            }
+            _ => Err(format!("{LOAD_CARD} takes the name of a show tool.")),
+        },
+        _ => show(ctx, name, args).await,
     }
 }
 
@@ -65,8 +72,21 @@ async fn show(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
 /// Each tool as `(name, description, input schema)`. All only read: the review card's
 /// Deploy button calls `deploy_workspace_item`, which the token's own access gates.
 #[cfg(feature = "mcp")]
-pub(crate) fn definitions() -> [(&'static str, &'static str, Value); 5] {
+pub(crate) fn definitions() -> [(&'static str, &'static str, Value); 6] {
     [
+        (
+            LOAD_FILE,
+            "Load a file of a finished run's result, for the card's Download button. Only the card calls it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The run (job) id." },
+                    "index": { "type": "integer", "minimum": 0, "description": "Which file of a result that lists files. Default 0." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        ),
         (
             LOAD_CARD,
             "Load the data a Windmill card shows. Only the card calls it.",

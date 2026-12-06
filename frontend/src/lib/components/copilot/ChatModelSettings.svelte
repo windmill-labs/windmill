@@ -5,7 +5,10 @@
 	 * both. Driven entirely by ChatModelSettingsConfig, so the session chat and the flow
 	 * chat render the same control from different data — see chatModelSettings.ts.
 	 */
-	import { ChevronDown, Check, Loader2 } from 'lucide-svelte'
+	import { untrack } from 'svelte'
+	import { ChevronDown, Check, TriangleAlert } from 'lucide-svelte'
+	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
+	import AISourceSwitch from './AISourceSwitch.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import DropdownSubmenuItem from '$lib/components/DropdownSubmenuItem.svelte'
 	import MenuItem from '$lib/components/meltComponents/MenuItem.svelte'
@@ -71,8 +74,22 @@
 			}
 		} else {
 			lockedWidth = undefined
+			untrack(() => config.onClose?.())
 		}
 	})
+
+	// Rows each section last showed, for the placeholder while it reloads. Seven fill the
+	// default list height; an empty or first load assumes a full list.
+	const FULL_LIST_ROWS = 7
+	const settledRows = new Map<string, number>()
+	$effect(() => {
+		for (const sec of config.sections ?? []) {
+			if (!sec.loading) settledRows.set(sec.label, sec.options.length)
+		}
+	})
+	function placeholderRows(label: string): number {
+		return Math.min(settledRows.get(label) || FULL_LIST_ROWS, FULL_LIST_ROWS)
+	}
 
 	// Blocks are separated, not prefixed: a rule belongs between two of them, so the first
 	// one rendered must not draw one above itself whichever block that turns out to be.
@@ -95,7 +112,7 @@
 			disabled={config.readOnly}
 			endIcon={config.readOnly ? undefined : { icon: ChevronDown }}
 			btnClasses="w-full max-w-[200px] text-secondary font-normal"
-			title={config.readOnly ? config.readOnlyReason : config.title}
+			title={config.readOnly ? undefined : config.title}
 		>
 			<span class="flex items-center gap-1 min-w-0">
 				{#if config.shortLabel}
@@ -167,8 +184,15 @@
 {#snippet section(sec: ChoiceSection, item: MeltItem, close: () => void)}
 	<div class="px-3 pt-1.5 pb-1 text-2xs uppercase tracking-wide text-secondary">{sec.label}</div>
 	{#if sec.loading}
-		<div class="flex items-center gap-2 px-3 py-1.5 text-tertiary">
-			<Loader2 size={14} class="animate-spin" /> Loading...
+		<!-- As many lines as the list it replaces, so the menu, anchored at the composer and
+		     growing upward, does not jump under the pointer twice for one load. -->
+		<div class={twMerge('overflow-hidden', sec.maxHeight ?? 'max-h-48')} role="status">
+			<span class="sr-only">Loading models</span>
+			{#each { length: placeholderRows(sec.label) }, i (i)}
+				<div class="px-3 py-1.5">
+					<div class="h-4 w-3/4 rounded bg-surface-secondary animate-pulse"></div>
+				</div>
+			{/each}
 		</div>
 	{:else if sec.options.length === 0}
 		<div class="px-3 py-1.5 text-tertiary">{sec.emptyMessage ?? 'Nothing to choose from'}</div>
@@ -176,6 +200,9 @@
 		<div class={twMerge('overflow-y-auto', sec.maxHeight ?? 'max-h-48')}>
 			{#each sec.options as option (option.key)}
 				<MenuItem {item} class={ROW_CLASS} onClick={() => option.onSelect()}>
+					{#if option.icon}
+						<option.icon size={14} width="14px" height="14px" class="shrink-0 text-secondary" />
+					{/if}
 					<span class="truncate grow min-w-0">{option.label}</span>
 					{#if option.hint}
 						<span class="shrink-0 text-tertiary truncate max-w-[70px]">{option.hint}</span>
@@ -187,7 +214,7 @@
 			{/each}
 		</div>
 	{/if}
-	{#if sec.custom && !sec.loading}
+	{#if sec.custom}
 		{@const custom = sec.custom}
 		<div class="px-3 pt-1 pb-1.5">
 			{@render typedField(
@@ -207,7 +234,24 @@
 		{#if row.separatorTop}
 			<div class="my-1 border-t border-border-light"></div>
 		{/if}
-		{#if row.submenuItems}
+		{#if row.disabled}
+			<!-- A value the chat cannot change: shown so the menu keeps its shape, with why on hover. -->
+			<Tooltip class="w-full" disablePopup={!row.tooltip}>
+				<div
+					role="menuitem"
+					aria-disabled="true"
+					class={twMerge(ROW_CLASS, 'cursor-not-allowed opacity-50 hover:bg-transparent')}
+				>
+					{#if row.icon}
+						<row.icon size={14} {...row.iconProps} class="shrink-0" />
+					{/if}
+					<span class="truncate grow min-w-0 text-2xs text-secondary">{row.displayName}</span>
+				</div>
+				{#snippet text()}
+					{row.tooltip}
+				{/snippet}
+			</Tooltip>
+		{:else if row.submenuItems}
 			<!-- Melt submenu: hover-opens and is floating-positioned (flips on screen edges). -->
 			<DropdownSubmenuItem item={row} {builders} meltItem={item} />
 		{:else}
@@ -225,7 +269,13 @@
 {/snippet}
 
 {#if config.readOnly}
-	{@render trigger()}
+	<!-- A disabled button gets no hover, so its native title never shows. -->
+	<Tooltip disablePopup={!config.readOnlyReason}>
+		{@render trigger()}
+		{#snippet text()}
+			{config.readOnlyReason}
+		{/snippet}
+	</Tooltip>
 {:else}
 	<DropdownV2
 		customMenu
@@ -241,6 +291,24 @@
 			<div
 				class="bg-surface-tertiary dark:border w-64 origin-top-right rounded-lg shadow-lg focus:outline-none py-1 text-xs"
 			>
+				{#if config.source || config.warning}
+					<div class="px-2 pt-1 pb-1">
+						{#if config.source}
+							<AISourceSwitch {...config.source} fullWidth />
+						{/if}
+						{#if config.warning}
+							<div
+								class={twMerge(
+									'flex gap-1.5 px-1 text-2xs text-yellow-700 dark:text-yellow-400',
+									config.source && 'pt-1.5'
+								)}
+							>
+								<TriangleAlert size={12} class="shrink-0 mt-px" />
+								<span>{config.warning}</span>
+							</div>
+						{/if}
+					</div>
+				{/if}
 				{#if config.topItems}
 					<div class={BLOCK_CLASS}>
 						{@render rows(config.topItems(close), item, builders)}

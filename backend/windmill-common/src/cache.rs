@@ -500,13 +500,13 @@ pub mod flow {
     use super::*;
 
     make_static! {
-        /// Flow node cache.
+        /// Flow node cache ((workspace id, node id) => node).
         /// FIXME: Use `Arc<Node>` for cheap cloning.
-        static ref NODES: { FlowNodeId => RawData } in "flow_2" <= 1000;
-        /// Flow version value cache (version id => value).
-        static ref FLOWS: { i64 => Entry<FlowData> } in "flows_2" <= 1000;
-        /// Flow version lite value cache (version id => value).
-        static ref FLOWS_LITE: { i64 => Entry<FlowData> } in "flowslite" <= 1000;
+        static ref NODES: { (String, FlowNodeId) => RawData } in "flow_2" <= 1000;
+        /// Flow version value cache ((version id, workspace id) => value).
+        static ref FLOWS: { (i64, String) => Entry<FlowData> } in "flows_2" <= 1000;
+        /// Flow version lite value cache ((version id, workspace id) => value).
+        static ref FLOWS_LITE: { (i64, String) => Entry<FlowData> } in "flowslite" <= 1000;
     }
 
     /// Clear the flow cache.
@@ -523,9 +523,10 @@ pub mod flow {
     #[track_caller]
     pub fn fetch_script<'c>(
         conn: &'c Connection,
+        w_id: &'c str,
         node: FlowNodeId,
     ) -> impl Future<Output = error::Result<Arc<ScriptData>>> + 'c {
-        let fetch_node = fetch_node(conn, node);
+        let fetch_node = fetch_node(conn, w_id, node);
         async move {
             fetch_node.await.and_then(|data| match data {
                 RawData::Script(data) => Ok(data),
@@ -544,11 +545,12 @@ pub mod flow {
     #[track_caller]
     pub fn fetch_flow<'c>(
         db: &'c DB,
+        w_id: &'c str,
         node: FlowNodeId,
     ) -> impl Future<Output = error::Result<Arc<FlowData>>> + 'c {
         async move {
             let conn = Connection::Sql(db.clone());
-            let fetch_node = fetch_node(&conn, node);
+            let fetch_node = fetch_node(&conn, w_id, node);
             fetch_node.await.and_then(|data| match data {
                 RawData::Flow(data) => Ok(data),
                 RawData::Script(_) => Err(error::Error::internal_err(format!(
@@ -566,18 +568,23 @@ pub mod flow {
     #[track_caller]
     pub(super) fn fetch_node<'c>(
         conn: &'c Connection,
+        w_id: &'c str,
         node: FlowNodeId,
     ) -> impl Future<Output = error::Result<RawData>> + 'c {
         let loc = Location::caller();
         // If not present, `get_or_insert_async` will lock the key until the future completes,
         // so only one thread will be able to fetch the data from the database and write it to
         // the file system and cache, hence no race on the file system.
-        NODES.get_or_insert_async(node, async move {
+        NODES.get_or_insert_async((w_id.to_string(), node), async move {
             match conn {
-                Connection::Sql(db) => fetch_flow_node_query(db, node.0, loc).await,
+                Connection::Sql(db) => fetch_flow_node_query(db, w_id, node.0, loc).await,
                 Connection::Http(client) => {
                     let r = client
-                        .get::<RawNodeApi>(&format!("/api/agent_workers/flow_script/{}", node.0))
+                        .get::<RawNodeApi>(&format!(
+                            "/api/agent_workers/flow_script/{}?workspace_id={}",
+                            node.0,
+                            urlencoding::encode(w_id)
+                        ))
                         .await?;
                     Ok(r.into())
                 }
@@ -588,14 +595,17 @@ pub mod flow {
     #[track_caller]
     pub fn fetch_version<'c>(
         e: impl PgExecutor<'c>,
+        w_id: &str,
         id: i64,
     ) -> impl Future<Output = error::Result<Arc<FlowData>>> {
         let loc = Location::caller();
-        let fut = FLOWS.get_or_insert_async(id, async move {
+        let w_id = w_id.to_string();
+        let fut = FLOWS.get_or_insert_async((id, w_id.clone()), async move {
             sqlx::query_scalar!(
                 "SELECT value AS \"value!: Json<Box<RawValue>>\"
-                FROM flow_version WHERE id = $1 LIMIT 1",
+                FROM flow_version WHERE id = $1 AND workspace_id = $2 LIMIT 1",
                 id,
+                w_id,
             )
             .fetch_optional(e)
             .await
@@ -609,14 +619,18 @@ pub mod flow {
     #[track_caller]
     pub fn fetch_version_lite<'c>(
         e: impl PgExecutor<'c>,
+        w_id: &str,
         id: i64,
     ) -> impl Future<Output = error::Result<Arc<FlowData>>> {
         let loc = Location::caller();
-        let fut = FLOWS_LITE.get_or_insert_async(id, async move {
+        let w_id = w_id.to_string();
+        let fut = FLOWS_LITE.get_or_insert_async((id, w_id.clone()), async move {
             sqlx::query_scalar!(
-                "SELECT value AS \"value!: Json<Box<RawValue>>\"
-                FROM flow_version_lite WHERE id = $1 LIMIT 1",
+                "SELECT l.value AS \"value!: Json<Box<RawValue>>\"
+                FROM flow_version_lite l JOIN flow_version v ON v.id = l.id
+                WHERE l.id = $1 AND v.workspace_id = $2 LIMIT 1",
                 id,
+                w_id,
             )
             .fetch_optional(e)
             .await
@@ -874,12 +888,13 @@ pub mod job {
     #[track_caller]
     pub fn fetch_flow_or_preview<'a>(
         db: &'a DB,
+        w_id: &'a str,
         kind: &JobKind,
         hash: Option<ScriptHash>,
         job: &'a Uuid,
         raw_flow: Option<Json<Box<RawValue>>>,
     ) -> impl Future<Output = error::Result<Arc<FlowData>>> + 'a {
-        let fetch_flow = fetch_flow(db, kind, hash);
+        let fetch_flow = fetch_flow(db, w_id, kind, hash);
         async move {
             let err = match fetch_flow.await {
                 Ok(data) => return Ok(data),
@@ -963,18 +978,19 @@ pub mod job {
     }
 
     #[track_caller]
-    pub fn fetch_script(
+    pub fn fetch_script<'c>(
         db: DB,
+        w_id: &'c str,
         kind: &JobKind,
         hash: Option<ScriptHash>,
-    ) -> impl Future<Output = error::Result<Arc<ScriptData>>> {
+    ) -> impl Future<Output = error::Result<Arc<ScriptData>>> + 'c {
         use JobKind::*;
         let loc = Location::caller();
         let kind = kind.clone();
         async move {
             match (kind, hash.map(|ScriptHash(id)| id)) {
                 (FlowScript, Some(id)) => {
-                    flow::fetch_script(&Connection::Sql(db.clone()), FlowNodeId(id)).await
+                    flow::fetch_script(&Connection::Sql(db.clone()), w_id, FlowNodeId(id)).await
                 }
                 (Script | Dependencies, Some(hash)) => script::fetch(&db.into(), ScriptHash(hash))
                     .await
@@ -994,6 +1010,7 @@ pub mod job {
     #[track_caller]
     pub fn fetch_flow<'c>(
         db: &'c DB,
+        w_id: &'c str,
         kind: &JobKind,
         hash: Option<ScriptHash>,
     ) -> impl Future<Output = error::Result<Arc<FlowData>>> + 'c {
@@ -1002,12 +1019,12 @@ pub mod job {
         let kind = kind.clone();
         async move {
             match (kind, hash.map(|ScriptHash(id)| id)) {
-                (FlowDependencies, Some(id)) => flow::fetch_version(db, id).await,
-                (FlowNode, Some(id)) => flow::fetch_flow(db, FlowNodeId(id)).await,
+                (FlowDependencies, Some(id)) => flow::fetch_version(db, w_id, id).await,
+                (FlowNode, Some(id)) => flow::fetch_flow(db, w_id, FlowNodeId(id)).await,
                 (Flow, Some(id)) | (SingleStepFlow, Some(id)) => {
-                    match flow::fetch_version_lite(db, id).await {
+                    match flow::fetch_version_lite(db, w_id, id).await {
                         Ok(raw_flow) => Ok(raw_flow),
-                        Err(_) => flow::fetch_version(db, id)
+                        Err(_) => flow::fetch_version(db, w_id, id)
                             .await
                             .and_then(flow::as_run_version),
                     }
@@ -1344,7 +1361,7 @@ const _: () = {
         (Uuid, |x| format!("{:032x}", x.as_u128())),
         (ScriptHash, |x| format!("{:016x}", x.0)),
         ((u8, ScriptHash), |x| format!("{:02x}-{:016x}", x.0, x.1.0)),
-        (FlowNodeId, |x| format!("{:016x}", x.0)),
+        ((String, FlowNodeId), |x| format!("{}-{:016x}", x.0, x.1.0)),
         (AppScriptId, |x| format!("{:016x}", x.0)),
         ((i64, String), |x| format!("{}-{}", x.1, x.0)),
         (String, |x| x.as_str())

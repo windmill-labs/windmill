@@ -8,7 +8,7 @@ name: Build windmill:main
 on:
   push:
     branches: [main]
-    tags: ["*"]
+    tags: ["v*"]
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
@@ -405,10 +405,12 @@ jobs:
 
   # Scans the digests this run built, never a tag: :main and :latest race with concurrent main
   # builds. Release artifacts are uploaded before the gate so a failing gate still publishes them.
+  # Runs even if a build failed (build_ee_full fails on flaky downloads), so the images that were
+  # published still get scanned; the entry of an image that was not built fails on its digest.
   scan_release_images:
     runs-on: ubicloud
-    needs: [build, build_ee, build_slim, build_ee_slim]
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: [build, build_ee, build_slim, build_ee_slim, build_ee_full]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
     strategy:
       fail-fast: false
       matrix:
@@ -425,6 +427,9 @@ jobs:
           - image: windmill-ee-slim
             suffix: "-ee-slim"
             digest: ${{ needs.build_ee_slim.outputs.digest }}
+          - image: windmill-ee-full
+            suffix: "-ee-full"
+            digest: ${{ needs.build_ee_full.outputs.digest }}
     env:
       # 0.69.3, pinned by digest so a republished tag cannot change what runs with release credentials.
       TRIVY_IMAGE: aquasec/trivy@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
@@ -439,7 +444,14 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Image reference
-        run: echo "IMAGE_REF=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.suffix }}@${{ matrix.digest }}" >> "$GITHUB_ENV"
+        env:
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          if [ -z "$DIGEST" ]; then
+            echo "::error::no digest for ${{ matrix.image }}: its build job did not push an image in this run"
+            exit 1
+          fi
+          echo "IMAGE_REF=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.suffix }}@$DIGEST" >> "$GITHUB_ENV"
 
       # The VEX must be built from an unfiltered scan: a statement covers only the CVEs listed in it.
       # amd64 only: both arches install the same package versions from the same sources.
@@ -447,12 +459,12 @@ jobs:
         run: |
           mkdir -p scan
           trivy() { docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" -v "$PWD/scan:/out" "$TRIVY_IMAGE" "$@"; }
-          trivy image -q --platform linux/amd64 \
+          trivy image -q --platform linux/amd64 --timeout 15m \
             --scanners vuln --format json -o /out/full.json "$IMAGE_REF"
           .github/scripts/image-vex.sh \
             "https://github.com/windmill-labs/windmill/releases/tag/${GITHUB_REF_NAME}#${{ matrix.image }}" \
             scan/full.json > "scan/${{ matrix.image }}.openvex.json"
-          trivy image -q --platform linux/amd64 \
+          trivy image -q --platform linux/amd64 --timeout 15m \
             --scanners vuln --vex "/out/${{ matrix.image }}.openvex.json" \
             --format json -o "/out/${{ matrix.image }}.trivy.json" "$IMAGE_REF"
           trivy convert --format table \
@@ -792,6 +804,8 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     needs: [build_ee]
     runs-on: ubicloud
+    outputs:
+      digest: ${{ steps.docker_build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4.4.0
 

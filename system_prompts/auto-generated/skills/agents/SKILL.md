@@ -51,7 +51,9 @@ The agent's own settings are plain values, not the `input_transforms` an agent s
 each is fixed when the agent is saved. Only a tool's arguments keep `input_transforms` (see Tools). `$res:` and `$var:` references inside it are resolved at run time.
 
 - `provider` (required): `{ "kind", "resource": "$res:<path>", "model" }`, plus an optional
-  `reasoning_effort`. `resource` names the workspace's AI provider resource of that kind
+  `reasoning_effort`. `resource` names the workspace's AI provider resource of that kind, or is
+  `"$ai_settings"` to run on a model enabled in the workspace AI settings (not for `googleai` or
+  `aws_bedrock`, and refused while the AI settings turn workspace models off for flows and agents)
 - `system_prompt`: how the agent behaves. Write it for the agent's job: who it serves, what it may
   do with its tools, and what it should refuse or hand back
 - `memory`: what lets the agent see earlier turns. `{ "kind": "compaction" }` keeps the whole

@@ -31,7 +31,7 @@ impl ExecutingIsolate {
 }
 
 pub struct PrewarmedIsolate {
-    args_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    args_tx: Option<tokio::sync::oneshot::Sender<(String, Option<String>)>>,
     result_rx: Option<tokio::sync::oneshot::Receiver<PrewarmedResult>>,
     ready_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
@@ -58,7 +58,7 @@ impl PrewarmedIsolate {
         arg_names: Vec<String>,
         entrypoint: Option<String>,
     ) -> Self {
-        let (args_tx, args_rx) = tokio::sync::oneshot::channel::<String>();
+        let (args_tx, args_rx) = tokio::sync::oneshot::channel::<(String, Option<String>)>();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<PrewarmedResult>();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -76,10 +76,20 @@ impl PrewarmedIsolate {
 
                 let _ = ready_tx.send(());
 
-                let args_json = match args_rx.await {
+                let (args_json, job_env) = match args_rx.await {
                     Ok(a) => a,
                     Err(_) => return Ok(()),
                 };
+
+                if let Some(job_env) = job_env {
+                    let set = js_runtime
+                        .execute_script("<job_env>", format!("globalThis.__wmJobEnv = {job_env};"));
+                    if set.is_err() {
+                        let result = Err("could not set the job's variables".to_string());
+                        let _ = result_tx.send(PrewarmedResult { result, logs: String::new() });
+                        return Ok(());
+                    }
+                }
 
                 let positional = args_to_positional(&args_json, &arg_names);
                 {
@@ -145,9 +155,19 @@ impl PrewarmedIsolate {
     /// Send args and start execution. Returns an `ExecutingIsolate` that
     /// can be awaited independently, allowing the caller to pre-warm
     /// the next isolate in parallel.
-    pub fn start_execution(mut self, args: String) -> ExecutingIsolate {
+    pub fn start_execution(self, args: String) -> ExecutingIsolate {
+        self.start(args, None)
+    }
+
+    /// [`Self::start_execution`] with variables only this job has, as a JSON object. `env_code`
+    /// reads them from `globalThis.__wmJobEnv`: the modules are loaded but not yet evaluated.
+    pub fn start_execution_with_env(self, args: String, job_env: &str) -> ExecutingIsolate {
+        self.start(args, Some(job_env.to_string()))
+    }
+
+    fn start(mut self, args: String, job_env: Option<String>) -> ExecutingIsolate {
         let args_tx = self.args_tx.take().expect("start_execution called twice");
-        let _ = args_tx.send(args);
+        let _ = args_tx.send((args, job_env));
         ExecutingIsolate {
             result_rx: self.result_rx.take().expect("result_rx missing"),
             handle: self.handle.take().expect("handle missing"),

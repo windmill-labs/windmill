@@ -110,7 +110,7 @@ async fn test_preview_on_behalf_of(db: Pool<Postgres>) -> anyhow::Result<()> {
         },
         "test-workspace",
         3600,
-        Some(Uuid::new_v4()),
+        Some(queued_job_id(&db).await),
         Some("ephemeral-script".to_string()),
         None,
         None,

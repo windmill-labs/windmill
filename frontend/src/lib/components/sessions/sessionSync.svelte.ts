@@ -18,6 +18,8 @@ const CHANNEL_BASE = 'windmill-sessions-sync'
 const HEARTBEAT_MS = 3_000
 const STALE_MS = 90_000
 const PRUNE_MS = 2_000
+/** How long a take-over waits for the driver to stop before unlocking anyway. */
+const TAKE_OVER_GRACE_MS = 2_000
 
 // `from` identifies the driving tab: two drivers racing on one session (the
 // documented advisory race) hold separate slots, so one's turn-end can never
@@ -25,6 +27,7 @@ const PRUNE_MS = 2_000
 export type SyncMsg =
 	| { kind: 'run-heartbeat'; sessionId: string; from: string }
 	| { kind: 'turn-end'; sessionId: string; chatId: string; from: string }
+	| { kind: 'take-over'; sessionId: string; from: string }
 
 /** This tab's identity on the channel (a tab never receives its own posts). */
 const TAB_ID = randomUUID()
@@ -33,7 +36,7 @@ const TAB_ID = randomUUID()
 // The value is a fresh object per message: turn-end's deferred cleanup asks
 // "is this slot still mine?" by identity — a timestamp can't, since a same-
 // millisecond follow-up heartbeat would compare equal and be deleted.
-const remoteRuns = new SvelteMap<string, { at: number }>()
+const remoteRuns = new SvelteMap<string, { at: number; ending?: true }>()
 
 function runKey(sessionId: string, from: string): string {
 	return sessionId + ':' + from
@@ -98,7 +101,7 @@ function receive(msg: SyncMsg): void {
 			// settles — unless the driver's next turn replaced it meanwhile (object
 			// identity, see remoteRuns). The pruner caps a wedged reload at STALE_MS.
 			const key = runKey(msg.sessionId, msg.from)
-			const hold = { at: Date.now() }
+			const hold = { at: Date.now(), ending: true as const }
 			remoteRuns.set(key, hold)
 			ensurePruner()
 			Promise.resolve()
@@ -109,7 +112,40 @@ function receive(msg: SyncMsg): void {
 				})
 			break
 		}
+		case 'take-over':
+			// Only a turn of this tab's can be what the requester sees as held. The
+			// heartbeat answers first, so the requester keeps its lock until our
+			// turn-end, through a slow stop or a move that cannot be stopped at all.
+			if (heartbeats.has(msg.sessionId)) {
+				post({ kind: 'run-heartbeat', sessionId: msg.sessionId, from: TAB_ID })
+				takeOverHandler?.(msg.sessionId)
+			}
+			break
 	}
+}
+
+let takeOverHandler: ((sessionId: string) => void) | undefined
+
+/** Registered by sessionRuntimeRegistry: stop this tab's turn on the session. */
+export function onTakeOverRequest(fn: (sessionId: string) => void): void {
+	takeOverHandler = fn
+}
+
+/** Ask the tab driving `sessionId` to stop its turn. Its turn-end unlocks this tab
+ *  through the usual catch-up; a driver that has not answered within the grace
+ *  period (frozen, killed) is dropped then instead of at STALE_MS. A frozen one
+ *  still gets the message when it resumes and stops then, so it cannot keep the
+ *  session. */
+export function takeOver(sessionId: string): void {
+	const asked = Date.now()
+	post({ kind: 'take-over', sessionId, from: TAB_ID })
+	setTimeout(() => {
+		const prefix = sessionId + ':'
+		for (const [key, entry] of remoteRuns) {
+			// A slot already ending holds only until its catch-up settles.
+			if (key.startsWith(prefix) && !entry.ending && entry.at < asked) remoteRuns.delete(key)
+		}
+	}, TAKE_OVER_GRACE_MS)
 }
 
 function post(msg: SyncMsg): void {
@@ -203,4 +239,5 @@ export function __resetForTest(): void {
 	for (const entry of heartbeats.values()) clearInterval(entry.timer)
 	heartbeats.clear()
 	remoteTurnEnd = undefined
+	takeOverHandler = undefined
 }
