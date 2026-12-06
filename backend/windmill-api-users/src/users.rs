@@ -693,15 +693,18 @@ lazy_static::lazy_static! {
     static ref LOGOUT_REDIRECT_URL: Option<String> = std::env::var("LOGOUT_REDIRECT_URL")
         .ok()
         .filter(|u| {
-            let ok = url::Url::parse(u).is_ok_and(|p| {
-                matches!(p.scheme(), "http" | "https")
-                    && p.host_str().is_some_and(|h| !h.is_empty())
-            });
+            let ok = is_http_url_with_host(u);
             if !ok {
                 tracing::warn!("Ignoring LOGOUT_REDIRECT_URL {u:?}: not an http(s) URL");
             }
             ok
         });
+}
+
+fn is_http_url_with_host(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|p| {
+        matches!(p.scheme(), "http" | "https") && p.host_str().is_some_and(|h| !h.is_empty())
+    })
 }
 
 #[derive(Deserialize)]
@@ -3870,6 +3873,17 @@ mod same_origin_rd_tests {
         assert!(!ok("JAVASCRIPT://app.windmill.dev/%0aalert(1)").await);
         assert!(!ok("data://windmill.dev/x").await);
         assert!(!ok("https://app.windmill.dev/\r\nSet-Cookie: a=b").await);
+    }
+
+    #[test]
+    fn logout_redirect_url_must_be_http_with_a_host() {
+        use super::is_http_url_with_host as ok;
+        assert!(ok("https://idp.example/logout?client_id=w"));
+        assert!(ok("http://localhost:8080/logout"));
+        assert!(!ok("https://"));
+        assert!(!ok("idp.example/logout"));
+        assert!(!ok("javascript:alert(1)"));
+        assert!(!ok("javascript://idp.example/%0aalert(1)"));
     }
 }
 
