@@ -226,7 +226,7 @@ fn build_run_flow(
         }));
     }
 
-    Ok(serde_json::from_value(serde_json::json!({
+    let flow: windmill_common::flows::FlowValue = serde_json::from_value(serde_json::json!({
         "modules": [
             {
                 "id": CASES_NODE_ID,
@@ -243,7 +243,9 @@ fn build_run_flow(
             // After the loop, so every case has both answered and been scored by the time it runs.
             collect_module(experiment_id),
         ]
-    }))?)
+    }))?;
+    windmill_common::flows::check_no_flow_node_refs(&flow)?;
+    Ok(flow)
 }
 
 /// The agent step, reading its case from the iteration rather than from the flow's arguments.
@@ -580,6 +582,28 @@ pub async fn run_experiment(
             "Eval dataset {} has no case to run",
             payload.dataset
         )));
+    }
+
+    // Cases are written by anyone who can write the dataset, and the run resolves their values
+    // with the launcher's token.
+    for (index, case) in cases.iter().enumerate() {
+        let interpolates =
+            |json: &str| windmill_common::variables::untrusted_arg_interpolates(json);
+        if interpolates(&serde_json::to_string(&case.input)?)
+            || case
+                .expected
+                .as_ref()
+                .is_some_and(|e| interpolates(e.get()))
+        {
+            return Err(Error::BadRequest(format!(
+                "Case {} of eval dataset {} holds $var:, $jsonvar:, $res: or $encrypted: \
+                 references or a $WM_* variable name, which an eval run does not resolve. Put \
+                 the value itself in the case, or read the variable inside the script being \
+                 evaluated.",
+                index + 1,
+                payload.dataset
+            )));
+        }
     }
 
     let case_count = cases.len();

@@ -232,6 +232,81 @@ async fn test_deployed_app_s3_viewer_union(db: Pool<Postgres>) -> anyhow::Result
     Ok(())
 }
 
+/// Viewer mode reads as the caller, which for a scope-restricted token would be its
+/// owner's full S3 perms. Such a token stays behind the allowlist/provenance gate, both
+/// on a viewer-mode app and on a path holding no app (which reads as viewer mode), and
+/// cannot upload a key of its choosing to a path with no app policy.
+#[sqlx::test(fixtures("base"))]
+async fn test_scoped_token_gated_in_viewer_mode(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+    const VIEWER_APP: &str = "u/test-user/s3viewer";
+    const NO_APP: &str = "u/test-user/no_such_app";
+
+    let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
+        .json(&json!({
+            "path": VIEWER_APP,
+            "summary": "s3 viewer-mode scope test",
+            "value": {},
+            "policy": { "execution_mode": "viewer", "triggerables": {} }
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "app create: {}", resp.text().await?);
+
+    let denied = |body: &str| body.contains("is not accessible from this app");
+    for path in [VIEWER_APP, NO_APP] {
+        let url = format!("{ws}/apps_u/download_s3_file/{path}?s3={NON_PROVENANCE}");
+        for scope in [format!("apps:read:{path}"), format!("apps:run:{path}")] {
+            let token = mint_scoped_token(port, vec![scope.as_str()]).await?;
+            let body = authed(client().get(&url), &token)
+                .send()
+                .await?
+                .text()
+                .await?;
+            assert!(denied(&body), "{scope} must stay gated on {path}: {body}");
+        }
+        let body = authed(client().get(&url), ADMIN_TOKEN)
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert!(
+            !denied(&body),
+            "unscoped session must read as itself on {path}: {body}"
+        );
+    }
+
+    let upload = format!("{ws}/apps_u/upload_s3_file/{NO_APP}?file_key={NON_PROVENANCE}");
+    let scope = format!("apps:run:{NO_APP}");
+    let token = mint_scoped_token(port, vec![scope.as_str()]).await?;
+    let body = authed(client().post(&upload), &token)
+        .body("x")
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        body.contains("Missing s3 policy"),
+        "scoped upload with no app policy: {body}"
+    );
+    let body = authed(client().post(&upload), ADMIN_TOKEN)
+        .body("x")
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        !body.contains("Missing s3 policy"),
+        "unscoped upload keeps the fallback: {body}"
+    );
+
+    Ok(())
+}
+
 /// Mint a presigned bearer (`exp=..&sig=..`) exactly as `sign_s3_objects` does:
 /// `HMAC-SHA256(workspace_key, "file_key={s3}&exp={exp}")` (no storage param, since
 /// these routes send none). `validate_s3_signature` is `private`-gated, so this test
@@ -360,7 +435,7 @@ async fn test_deployed_app_s3_presigned_bypasses_gate(db: Pool<Postgres>) -> any
     Ok(())
 }
 
-/// Seed a completed job whose result carries an s3 object. `app_trigger` sets the
+/// Seed a completed job with `result`, which carries s3 objects. `app_trigger` sets the
 /// app-origination marker exactly as `execute_component` stamps it: `Some(app_path)`
 /// => `trigger_kind = 'app'` + `trigger = <app_path>` (an app-launched run);
 /// `None` => an ordinary direct `/jobs/run` (no app marker). `created_by` is the user
@@ -369,9 +444,8 @@ async fn seed_completed_job(
     db: &Pool<Postgres>,
     created_by: &str,
     app_trigger: Option<&str>,
-    s3_key: &str,
+    result: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let result = format!(r#"{{"s3":"{s3_key}"}}"#);
     sqlx::query(
         r#"
         WITH j AS (
@@ -437,10 +511,33 @@ async fn test_deployed_app_s3_onbehalf_flow_script_provenance(
 
     // Seed the produced-file jobs (all within the 3h window). The gate's `created_by`
     // filter uses "anonymous" for an unauthenticated caller.
-    seed_completed_job(&db, "anonymous", Some(FS_APP), OWN_KEY).await?;
-    seed_completed_job(&db, "test-user-2", Some(FS_APP), OTHER_CALLER_KEY).await?;
-    seed_completed_job(&db, "anonymous", Some(OTHER_APP), OTHER_APP_KEY).await?;
-    seed_completed_job(&db, "anonymous", None, FORGED_KEY).await?;
+    // A result that is a list of S3 objects, one of them in a secondary storage.
+    const LISTED_KEY: &str = "results/listed.csv";
+    const SECONDARY_KEY: &str = "results/secondary.csv";
+
+    seed_completed_job(&db, "anonymous", Some(FS_APP), json!({ "s3": OWN_KEY })).await?;
+    seed_completed_job(
+        &db,
+        "test-user-2",
+        Some(FS_APP),
+        json!({ "s3": OTHER_CALLER_KEY }),
+    )
+    .await?;
+    seed_completed_job(
+        &db,
+        "anonymous",
+        Some(OTHER_APP),
+        json!({ "s3": OTHER_APP_KEY }),
+    )
+    .await?;
+    seed_completed_job(&db, "anonymous", None, json!({ "s3": FORGED_KEY })).await?;
+    seed_completed_job(
+        &db,
+        "anonymous",
+        Some(FS_APP),
+        json!([{ "s3": LISTED_KEY }, { "s3": SECONDARY_KEY, "storage": "secondary" }]),
+    )
+    .await?;
 
     let denied = |body: &str| body.contains("is not accessible from this app");
     // Anonymous GET (borrows `ws`, reusable across calls: the URL is built before the
@@ -489,6 +586,26 @@ async fn test_deployed_app_s3_onbehalf_flow_script_provenance(
     assert!(
         denied(&body),
         "key produced by a different app must stay denied: {body}"
+    );
+
+    // Each object of a list result clears the gate, in the storage the result names only.
+    let body = anon_body(format!("download_s3_file/{FS_APP}?s3={LISTED_KEY}")).await;
+    assert!(
+        !denied(&body),
+        "a key from a list result must clear the gate: {body}"
+    );
+    let body = anon_body(format!(
+        "download_s3_file/{FS_APP}?s3={SECONDARY_KEY}&storage=secondary"
+    ))
+    .await;
+    assert!(
+        !denied(&body),
+        "a key in its own storage must clear the gate: {body}"
+    );
+    let body = anon_body(format!("download_s3_file/{FS_APP}?s3={SECONDARY_KEY}")).await;
+    assert!(
+        denied(&body),
+        "a key requested from another storage than its result's must stay denied: {body}"
     );
 
     Ok(())

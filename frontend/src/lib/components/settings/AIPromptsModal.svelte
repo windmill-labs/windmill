@@ -130,17 +130,18 @@
 				<div class="text-xs text-secondary mb-6">
 					{#if scope === 'workspace'}
 						{#if singleMode}
-							Customize the workspace system prompt. It applies to all workspace members.
+							Customize the workspace system prompt. It applies to all workspace members, after any
+							instance-level prompt.
 						{:else}
 							Customize the system prompts for each AI mode. These prompts apply to all workspace
-							members.
+							members, after any instance-level prompts.
 						{/if}
 					{:else if scope === 'instance'}
 						{#if singleMode}
-							Customize the system prompt. It applies to workspaces using instance AI defaults.
+							Customize the system prompt. It applies in every workspace, before its own prompt.
 						{:else}
-							Customize the system prompts for each AI mode. These prompts apply to workspaces using
-							instance AI defaults.
+							Customize the system prompts for each AI mode. These prompts apply in every workspace,
+							before its own prompts.
 						{/if}
 					{:else if singleMode}
 						Customize your system prompt. It is stored locally in your browser and applies in

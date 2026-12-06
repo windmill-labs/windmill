@@ -4,9 +4,9 @@
 
 import { colors } from "@cliffy/ansi/colors";
 import * as log from "../core/log.ts";
-import { sep as SEP } from "node:path";
+import nodePath, { sep as SEP } from "node:path";
 import crypto from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { fetchVersion } from "../core/context.ts";
 import { updateGlobalVersions } from "../commands/sync/global.ts";
@@ -176,9 +176,50 @@ export function readTextFileSync(path: string | URL): string {
   return decodeBufferAsUtf8(readFileSync(path), path);
 }
 
-export function readInlinePathSync(path: string): string {
+function isWithin(base: string, target: string): boolean {
+  const rel = nodePath.relative(base, target);
+  return (
+    rel !== "" &&
+    rel !== ".." &&
+    !rel.startsWith(".." + SEP) &&
+    !nodePath.isAbsolute(rel)
+  );
+}
+
+/**
+ * Resolve an `!inline` reference against `root` (the sync root by default) and
+ * refuse one that lands outside it, directly or through a symlink. References
+ * are tracked data a pull can write verbatim, so following one must never read
+ * a file the checkout does not hold.
+ */
+export function inlinePathWithin(ref: string, root: string = "."): string {
+  const base = nodePath.resolve(root);
+  const target = nodePath.resolve(base, ref.replaceAll("/", SEP));
+  let inside = isWithin(base, target);
+  if (inside) {
+    let realBase: string;
+    let realTarget: string;
+    try {
+      realBase = realpathSync(base);
+      realTarget = realpathSync(target);
+    } catch {
+      // Nothing to follow yet: the caller's read reports the missing file.
+      return target;
+    }
+    inside = isWithin(realBase, realTarget);
+  }
+  if (!inside) {
+    throw new Error(
+      `'!inline ${ref}' refers to a file outside ${base}; inline references must stay within it`,
+    );
+  }
+  return target;
+}
+
+export function readInlinePathSync(path: string, root: string = "."): string {
+  const target = inlinePathWithin(path, root);
   try {
-    return readTextFileSync(path.replaceAll("/", SEP));
+    return readTextFileSync(target);
   } catch (error) {
     log.warn(`Error reading inline path: ${path}, ${error}`);
     return "";
@@ -332,7 +373,7 @@ export function writeIfChanged(path: string, content: string): boolean {
 export async function fetchRemoteVersion(
   workspace: Workspace
 ): Promise<string> {
-  const version = await fetchVersion(workspace.remote);
+  const version = await fetchVersion(workspace.remote, workspace.token);
   if (version) {
     updateGlobalVersions(version);
   }
@@ -353,6 +394,26 @@ export function capitalize(str: string): string {
 export function formatTimestamp(ts: string): string {
   return new Date(ts).toISOString().replace("T", " ").substring(0, 19);
 }
+
+/** Whether the server refused the request's credential (HTTP 401). */
+export function isUnauthorized(e: unknown): boolean {
+  return (
+    !!e &&
+    typeof e === "object" &&
+    "name" in e &&
+    e.name === "ApiError" &&
+    (e as { status?: number }).status === 401
+  );
+}
+
+/**
+ * The server does not say why it refused a token, so this only names the likely cause for a
+ * token that worked before: one bound to a single workspace is refused everywhere else.
+ */
+export const BOUND_TOKEN_HINT =
+  "If this token was created for a single workspace, other workspaces and instance-level " +
+  "commands refuse it: log in again and pick 'All workspaces' on the login page, or create " +
+  "one with `wmill token create --all-workspaces`.";
 
 /**
  * "<status text>: <body>" for an error thrown by the generated API client,

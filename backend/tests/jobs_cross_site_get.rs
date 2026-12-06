@@ -14,12 +14,15 @@
 //! exempting the parameter would let `?token=junk` reinstate the vector.
 //!
 //! This test pins down:
-//!   - both endpoints refuse a cross-site cookie GET to a Hub script (the core fix), whether
-//!     `Sec-Fetch-Site` says so or, with no such header (plain http), a cross-host `Referer`,
+//!   - both endpoints refuse a cookie GET to a Hub script from another site, same-site
+//!     included, whether `Sec-Fetch-Site` says so or, with no such header (plain http), a
+//!     cross-host `Referer`,
 //!   - a junk `token` query parameter does not buy a pass,
 //!   - the scope: the same request to a workspace script is not refused,
+//!   - a POST from another site does not authenticate on the cookie, but does on its own
+//!     `?token=`,
 //!   - a Hub-script request with its own credential (bearer, or `?token=` and no cookie), or
-//!     sent as a POST, gets through.
+//!     sent as a same-origin POST, gets through.
 //!
 //! No runnable exists and no Hub is contacted. A request that gets past the guard fails as
 //! not-found on a workspace path, and for a Hub path on fetching it from a Hub pointed at a
@@ -69,6 +72,11 @@ async fn test_cross_site_get_cannot_run_hub_scripts(db: Pool<Postgres>) -> anyho
                 "Sec-Fetch-Site: cross-site",
                 cookie_get(path).header("Sec-Fetch-Site", "cross-site"),
             ),
+            // A sibling subdomain gets the `SameSite=Lax` cookie on every request.
+            (
+                "Sec-Fetch-Site: same-site",
+                cookie_get(path).header("Sec-Fetch-Site", "same-site"),
+            ),
             // Plain http gets no `Sec-Fetch-*` at all, so `Referer` is the only signal left.
             (
                 "cross-host Referer with no Sec-Fetch-Site",
@@ -113,8 +121,32 @@ async fn test_cross_site_get_cannot_run_hub_scripts(db: Pool<Postgres>) -> anyho
         );
     }
 
-    // ---- A Hub-script request that carries its own credential, or is a POST, gets through.
+    // ---- A POST from another site does not authenticate on the cookie.
     let hub = HUB_GETS[1];
+    for (name, headers) in [
+        ("same-site", &[("Sec-Fetch-Site", "same-site")][..]),
+        (
+            "Origin on another host",
+            &[("Origin", "http://sibling.localhost")][..],
+        ),
+    ] {
+        let mut req = client
+            .post(format!("{base}/{hub}"))
+            .header("Cookie", "token=SECRET_TOKEN")
+            .json(&serde_json::json!({}));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let (status, body) = send(req).await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "POST [{name}] must not use the cookie: {body}"
+        );
+    }
+
+    // ---- A Hub-script request that carries its own credential, or is a same-origin POST,
+    // gets through.
     let allowed = [
         (
             "cross-origin bearer token",
@@ -130,11 +162,19 @@ async fn test_cross_site_get_cannot_run_hub_scripts(db: Pool<Postgres>) -> anyho
                 .header("Sec-Fetch-Site", "cross-site"),
         ),
         (
-            "POST with the cookie",
+            "same-origin POST with the cookie",
             client
                 .post(format!("{base}/{hub}"))
                 .header("Cookie", "token=SECRET_TOKEN")
-                .header("Sec-Fetch-Site", "cross-site")
+                .header("Sec-Fetch-Site", "same-origin")
+                .json(&serde_json::json!({})),
+        ),
+        (
+            "same-site POST with ?token= next to the cookie",
+            client
+                .post(format!("{base}/{hub}?token=SECRET_TOKEN"))
+                .header("Cookie", "token=junk")
+                .header("Sec-Fetch-Site", "same-site")
                 .json(&serde_json::json!({})),
         ),
     ];

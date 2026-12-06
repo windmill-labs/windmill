@@ -140,6 +140,9 @@ async fn test_view_only_role_lists_no_runnable_tools(db: Pool<Postgres>) -> anyh
     )
     .await?;
     let msg = run["error"]["message"].as_str().unwrap_or_default();
-    assert!(msg.contains("read-only"), "run must stay refused: {run}");
+    assert!(
+        msg.contains("in workspace test-workspace this session can only read"),
+        "run must stay refused: {run}"
+    );
     Ok(())
 }

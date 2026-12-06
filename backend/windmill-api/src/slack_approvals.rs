@@ -203,11 +203,10 @@ async fn verify_slack_callback_signature(
 /// whether or not a Slack signing secret is set.
 type SlackPayloadHmac = Hmac<Sha256>;
 
-/// Domain-separation tag prepended to every Slack-payload MAC. The workspace key is also used
-/// for resume-secret signatures (`create_signature` in `jobs.rs`), and those secrets are
-/// distributed to approvers in resume URLs — so a fixed, scheme-specific prefix makes the two
-/// MAC families non-interchangeable by construction rather than relying on their byte layouts
-/// happening to differ. Bump the version suffix if the signed layout ever changes.
+/// Domain-separation tag prepended to every Slack-payload MAC, as the workspace key also signs
+/// job tokens, S3 objects and OAuth states. A prefix only separates it from message layouts that
+/// cannot start with it, so a layout whose leading bytes a caller picks (as resume URLs have)
+/// must use a key of its own. Bump the version suffix if the signed layout ever changes.
 const SLACK_PAYLOAD_HMAC_DOMAIN: &[u8] = b"slack_payload_v1\0";
 
 /// Sign the security-sensitive fields of a Slack callback payload with the workspace key.

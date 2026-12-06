@@ -13,6 +13,8 @@ import {
 	type AiAgentProviderCatalog,
 	type AiAgentProviderOption
 } from './aiAgentProviders'
+import { RESOURCE_ONLY_KINDS } from '../../workspaceModels'
+import { stripLegacyThinkingSuffix } from '../../reasoningRegistry'
 
 // Read lazily: evaluating this at module scope makes `AI_PROVIDERS` a load-time requirement
 // for everything that reaches this module, the whole global chat included. Decision kinds are
@@ -145,6 +147,7 @@ export async function getAiAgentProviderCatalogForRefs(
 
 async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 	let listedAllResources = true
+	let configRead = true
 	const [resources, aiConfig] = await Promise.all([
 		ResourceService.listResource({
 			workspace,
@@ -160,7 +163,10 @@ async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 		}),
 		// Read the config for this workspace rather than the copilotInfo store, which
 		// tracks the navigated workspace and can lag behind a session's own.
-		WorkspaceService.getCopilotInfo({ workspace }).catch(() => ({}) as AIConfig)
+		WorkspaceService.getCopilotInfo({ workspace }).catch(() => {
+			configRead = false
+			return {} as AIConfig
+		})
 	])
 
 	const configuredByPath = new Map<string, { kind: AIProvider; models: string[] }>()
@@ -207,12 +213,34 @@ async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 				option.modelsAreLive &&
 				option.models.ids.includes(defaultModel.model)
 		)
+	// The workspace models path never serves the free tier, so its config offers none. The proxy
+	// serves a legacy `x/thinking` entry as `x`.
+	const workspaceModelsDisabled = aiConfig.workspace_models_in_flows_disabled === true
+	const workspaceModels =
+		aiConfig.free_tier || workspaceModelsDisabled
+			? []
+			: Object.entries(aiConfig.providers ?? {}).flatMap(([kind, providerConfig]) =>
+					[
+						...new Set(
+							(providerConfig.models ?? []).filter(isModelId).map(stripLegacyThinkingSuffix)
+						)
+					].map((model) => ({ kind: kind as AIProvider, model }))
+				)
+	const workspaceDefault = workspaceModels.find(
+		(m) =>
+			m.kind === defaultModel?.provider &&
+			m.model === stripLegacyThinkingSuffix(defaultModel.model) &&
+			!RESOURCE_ONLY_KINDS.includes(m.kind)
+	)
 	return {
 		options,
 		resourcesAreComplete: listedAllResources && kept.length === candidates.length,
 		defaultModel: servesDefault
 			? { kind: defaultModel!.provider, model: defaultModel!.model }
-			: undefined
+			: undefined,
+		workspaceModels: configRead ? workspaceModels : undefined,
+		workspaceDefault: configRead ? workspaceDefault : undefined,
+		workspaceModelsDisabled
 	}
 }
 

@@ -119,7 +119,13 @@ waits that long for the result, then the call continues in the background.
   what the model must not choose, such as a resource, a table name or a limit
 - `provider` is an object, not a bare resource string: `{ "kind": <provider kind>,
   "resource": "$res:<path>", "model": <model id> }`. Required unless the module links to a saved
-  agent through `value.agent`. Static is right for a flow run from a form; a chat flow wires its
+  agent through `value.agent`. `"resource": "$ai_settings"` instead runs the step on the models
+  enabled in the workspace AI settings, with no resource of its own: the model must be one enabled
+  there for that kind, and the kind cannot be `googleai` or `aws_bedrock`. Such a step needs no AI
+  resource, the workspace's output limits apply to it, and anyone who can run the flow can use it,
+  but a flow whose `job_token_scopes` restrict its token must include `ai:write`. It is refused
+  while the AI settings turn workspace models off for flows and agents.
+  Static is right for a flow run from a form; a chat flow wires its
   fields to flow inputs instead — see below
 
 ### Chat-Mode Flows
@@ -244,7 +250,8 @@ is faster, cheaper, and its answers have a fixed shape.
 - `provider.kind` is `typesafe` (`model` `jev-latest` unless a version is pinned), `cloudflare`
   (`model` `clef`, or `clef-flash` for faster answers), `openai` (`model` `gpt-6-luna`, never a
   chat model) or `googleai` (`model` `gemini-decision-1`, never a chat model); the resource is of
-  that same type
+  that same type. On `"resource": "$ai_settings"`, only `openai` with `gpt-6-luna`, when the
+  workspace AI settings enable it; as for an agent, a restricted job token must include `ai:write`
 - `state` is the content to evaluate: usually a text, such as the message to classify. To combine
   several values, pass an object with descriptive keys holding only what the questions need
   (`({ message: flow_input.message, plan: results.get_account.plan })`); an array of strings also works
@@ -320,6 +327,7 @@ can call one, not an agent used as a tool.
 ## Loop Structure Rules
 
 - A `forloopflow` runs its `modules` once per element of `iterator`, a javascript expression returning an array (e.g. `results.get_items`); `parallel: true` runs the iterations concurrently, and `skip_failures: true` carries on past a failed iteration
+- To carry on past failed iterations only up to a budget (e.g. a rollout over many targets), set `skip_failures: true` with `failure_threshold` on the `forloopflow` or `whileloopflow` value: the loop fails with `{ error: { name: "FailureThresholdReached", message } }` once that many iterations have failed. It takes a whole number of at least 1, or an input transform evaluated once when the loop starts that returns one, e.g. `{ type: "javascript", expr: "Math.ceil(flow_input.targets.length * 0.1)" }` for 10%. A parallel loop then cancels the iterations no worker has picked up yet, including those held back by `parallelism`, while iterations already picked up finish, so set `parallelism` to bound how many are in flight when the threshold is reached
 - When iterations are items a user will look for in a run (customers, files, ids), set `iteration_label` on the `forloopflow` value to a javascript expression naming each one, e.g. `flow_input.iter.value.name`; it only labels iterations in the run viewer and never changes what runs
 - For `whileloopflow`, break the loop with a module-level `stop_after_if`: on the loop module itself, or on an inner step (required when that step carries state via its own `results` — see below)
 - `stop_after_if` is always a sibling of `id` and `value` on a flow module — never a direct key of the loop's `value` object

@@ -1,22 +1,44 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte'
-	import { superadmin, userWorkspaces, usersWorkspaceStore, type UserWorkspace } from '$lib/stores'
-	import { Button, Skeleton } from '../common'
+	import { resource } from 'runed'
+	import {
+		enterpriseLicense,
+		superadmin,
+		userStore,
+		userWorkspaces,
+		usersWorkspaceStore,
+		type UserWorkspace
+	} from '$lib/stores'
+	import { Alert, Button, Skeleton } from '../common'
 	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Toggle from '../Toggle.svelte'
-	import { SettingService, UserService, type NewToken } from '$lib/gen'
+	import {
+		McpOauthService,
+		SettingService,
+		SettingsService,
+		UserService,
+		type NewToken
+	} from '$lib/gen'
 	import { listEveryWorkspace, mcpTokenUrlDisabled } from '$lib/mcpAuth'
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 	import TokenDisplay from './TokenDisplay.svelte'
+	import TokenInspector from './TokenInspector.svelte'
+	import CollapseLink from '../CollapseLink.svelte'
 	import ScopesPicker from './ScopesPicker.svelte'
+	import AdminRelianceNotice from './AdminRelianceNotice.svelte'
 	import { parseMaxTokenExpirationDays } from '$lib/tokenExpiration'
 
 	import TextInput from '../text_input/TextInput.svelte'
 	import Select from '../select/Select.svelte'
 	import Section from '../Section.svelte'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
+	import { servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
+	import McpNotIncludedCard from '../mcp/McpNotIncludedCard.svelte'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
+	import McpAccessLine from '../mcp/McpAccessLine.svelte'
 	import MultiSelect from '../select/MultiSelect.svelte'
+	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import ToggleButton from '../common/toggleButton-v2/ToggleButton.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -48,14 +70,26 @@
 	}: Props = $props()
 
 	let newToken = $state<string | undefined>(undefined)
+	let newTokenTestWorkspace = $state<string | undefined>(undefined)
+	let newTokenTestOpen = $state(false)
 	let newMcpToken = $state<string | undefined>(undefined)
 	let newMcpTokenUrl = $state('')
+	let newMcpWorkspaceTokenUrl = $state('')
 	// What an MCP token may do, as the access picker sets it.
 	let mcpAccess = $state<McpAccess>('full')
 	let mcpScopes = $state<string[]>(['mcp:all'])
 	// What the user picked; `newTokenExpiration` is that pick held within the ceiling.
 	let pickedExpiration = $state<number | undefined>(undefined)
-	let newTokenWorkspace = $state<string | undefined>(untrack(() => defaultNewTokenWorkspace))
+	// A token is bound to one workspace unless the user picks all of them: a bound token reaches
+	// only that workspace's routes, none of the instance-level ones.
+	const initialTokenWorkspace = () => defaultNewTokenWorkspace ?? $operatingWorkspace
+	let newTokenWorkspace = $state<string | undefined>(untrack(initialTokenWorkspace))
+	let newTokenReach = $state<'workspace' | 'all'>(
+		untrack(initialTokenWorkspace) ? 'workspace' : 'all'
+	)
+	// The owner's admin and superadmin rights are carried only when asked for.
+	let carryAdmin = $state(false)
+	let carrySuperAdmin = $state(false)
 	// The workspaces an MCP token reaches. One binds the token to it; several leave it unbound
 	// and are listed in its scopes; all of them leaves it unbound with no list, so it also
 	// reaches the workspaces its owner joins later.
@@ -70,6 +104,35 @@
 
 	let pickedScopes = $state<string[] | null>(null)
 	let readOnly = $state(false)
+	let allowedIpsText = $state('')
+	let allowedIps = $derived(
+		allowedIpsText
+			.split(/[\s,]+/)
+			.map((s) => s.trim())
+			.filter((s) => s.length > 0)
+	)
+	// The address this browser calls from, as the server's IP checks resolve it.
+	let clientIp = $state<string | undefined>(undefined)
+	let clientIpRequested = false
+	// While a whole private range is trusted, any host there is believed when it names a client:
+	// an allowlist then holds only against callers outside the instance's network.
+	let privateRangesTrusted = $state<boolean | undefined>(undefined)
+	$effect(() => {
+		if ($enterpriseLicense && !clientIpRequested) {
+			clientIpRequested = true
+			SettingsService.getClientIp()
+				.then((ip) => (clientIp = ip.trim() || undefined))
+				.catch(() => {})
+			SettingService.getClientIpTrust()
+				.then((t) => (privateRangesTrusted = t.private_ranges_trusted))
+				.catch(() => {})
+		}
+	})
+	function addClientIp() {
+		if (clientIp && !allowedIps.includes(clientIp)) {
+			allowedIpsText = [...allowedIps, clientIp].join(', ')
+		}
+	}
 	// How this instance lets an MCP client in. `oauth` means it refuses `?token=`, so a
 	// generated token would not get a client in and the URL is handed over bare instead.
 	// A failed read lands on `oauth`: the bare URL works whichever way the setting is,
@@ -146,7 +209,6 @@
 		mcpCreationMode = true
 		void loadMcpUrlPolicy()
 		resetExpirationOnModeChange()
-		mcpAllWorkspaces = false
 		const current = defaultNewTokenWorkspace ?? $operatingWorkspace
 		// A token locked to a workspace the superadmin is not a member of works only with their rights.
 		mcpSuperAdmin =
@@ -154,6 +216,9 @@
 			!!$superadmin &&
 			!!current &&
 			!($usersWorkspaceStore?.workspaces ?? []).some((w) => w.id === current)
+		// Every workspace by default, as a sign-in does, with the current one kept picked for
+		// narrowing; but superadmin rights stay confined to the workspace that needs them.
+		mcpAllWorkspaces = !mcpSuperAdmin
 		mcpWorkspaces =
 			current && (lockWorkspace || mcpWorkspaceItems.some((w) => w.value === current))
 				? [current]
@@ -171,7 +236,8 @@
 	function exitMcpMode() {
 		mcpCreationMode = false
 		resetExpirationOnModeChange()
-		newTokenWorkspace = defaultNewTokenWorkspace
+		newTokenWorkspace = initialTokenWorkspace()
+		newTokenReach = newTokenWorkspace ? 'workspace' : 'all'
 		newMcpToken = undefined
 		readOnly = false
 		if (mcpLabelAutofilled) {
@@ -194,10 +260,8 @@
 		if (on) {
 			everyWorkspace = await listEveryWorkspace()
 		}
-		if (!lockWorkspace) {
-			const offered = new Set(mcpWorkspaceItems.map((w) => w.value))
-			mcpWorkspaces = mcpWorkspaces.filter((w) => offered.has(w))
-		}
+		const offered = new Set(mcpWorkspaceItems.map((w) => w.value))
+		mcpWorkspaces = mcpWorkspaces.filter((w) => offered.has(w))
 	}
 
 	async function createToken(mcpMode: boolean = false): Promise<void> {
@@ -218,17 +282,30 @@
 					scopes: tokenScopes,
 					workspace_id: tokenWorkspaceId,
 					read_only: mcpMode ? false : readOnly,
-					super_admin: mcpMode && mcpSuperAdmin
+					super_admin: mcpMode ? mcpSuperAdmin : carrySuperAdmin,
+					admin: carryAdmin,
+					allowed_ips:
+						$enterpriseLicense && !mcpMode && allowedIps.length > 0 ? allowedIps : undefined
 				} as NewToken
 			})
 
 			if (mcpMode) {
 				newToken = undefined
 				newMcpToken = `${createdToken}`
-				newMcpTokenUrl = `${mcpUrl}?token=${createdToken}`
+				newMcpTokenUrl = `${urlFor(mcpBoundWorkspace)}?token=${createdToken}`
+				// The token reaches the home workspace's own URL too when it covers that workspace.
+				newMcpWorkspaceTokenUrl =
+					workspaceUrlOffered &&
+					homeWorkspace &&
+					mcpBoundWorkspace !== homeWorkspace &&
+					(mcpAllWorkspaces || mcpWorkspaces.includes(homeWorkspace))
+						? `${workspaceMcpUrl(homeWorkspace)}?token=${createdToken}`
+						: ''
 			} else {
 				newMcpToken = undefined
 				newToken = `${createdToken}`
+				newTokenTestWorkspace = tokenWorkspaceId ?? $operatingWorkspace
+				newTokenTestOpen = false
 			}
 
 			onTokenCreated(`${createdToken}`)
@@ -255,7 +332,14 @@
 		!mcpAllWorkspaces && mcpWorkspaces.length === 1 ? mcpWorkspaces[0] : undefined
 	)
 	const mcpReachesWorkspaces = $derived(mcpAllWorkspaces || mcpWorkspaces.length > 0)
-	const tokenWorkspaceId = $derived(mcpCreationMode ? mcpBoundWorkspace : newTokenWorkspace)
+	const tokenWorkspaceId = $derived(
+		mcpCreationMode ? mcpBoundWorkspace : newTokenReach === 'all' ? undefined : newTokenWorkspace
+	)
+	// Offered to who holds admin rights here; the server holds the token within the owner's
+	// rights in each workspace, so this only hides a switch that would do nothing.
+	const canCarryAdmin = $derived(!!$userStore?.is_admin || !!$superadmin)
+	const standardScopes = $derived(scopes ?? pickedScopes ?? undefined)
+	const tokenWorkspaceItems = $derived(workspaces.map((w) => ({ label: w.name, value: w.id })))
 	const workspacesScope = $derived(
 		mcpCreationMode && !mcpAllWorkspaces && mcpWorkspaces.length > 1
 			? `mcp:workspaces:${mcpWorkspaces.join(',')}`
@@ -295,13 +379,45 @@
 	// The workspace used to browse scripts/flows/endpoints in the scope picker: the first
 	// picked one, or the current one for a token reaching all of them.
 	const scopeWorkspaceId = $derived(
-		(mcpCreationMode && !mcpAllWorkspaces ? mcpWorkspaces[0] : newTokenWorkspace) ||
+		(mcpCreationMode && !mcpAllWorkspaces ? mcpWorkspaces[0] : tokenWorkspaceId) ||
 			$operatingWorkspace ||
 			''
 	)
 	// The server builds this URL's OAuth metadata from the same API base url, and a client
-	// rejects a mismatch. One URL whatever the access: the token's scopes decide which tools it gets.
-	const mcpUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
+	// rejects a mismatch. One URL whatever the access, as the token's scopes decide which tools it
+	// gets, but for a workspace whose role offers scripts and flows as tools: those are served to a
+	// connection to that workspace alone, which its own URL makes of any sign-in.
+	const mcpWorkspaceAccess = resource(
+		() => [mcpCreationMode, mcpSuperAdmin, carryAdmin] as const,
+		async ([on, superAdmin, admin]) =>
+			on ? await McpOauthService.listMcpWorkspaceAccess({ superAdmin, admin }).catch(() => []) : []
+	)
+	const asTools = (id: string | undefined) =>
+		!!id && !!mcpWorkspaceAccess.current?.some((w) => w.id === id && w.access === 'runnables')
+	// The home page's tab is about its own workspace, whatever the token form picks.
+	const homeWorkspace = $derived(
+		lockWorkspace ? (defaultNewTokenWorkspace ?? $operatingWorkspace) : undefined
+	)
+	const signInWorkspace = $derived(homeWorkspace ?? mcpBoundWorkspace)
+	const mcpAsTools = $derived(asTools(signInWorkspace))
+	// Shown only where a workspace gives other than the picked access.
+	const mcpCovered = $derived(
+		(mcpWorkspaceAccess.current ?? []).filter(
+			(w) => mcpAllWorkspaces || mcpWorkspaces.includes(w.id)
+		)
+	)
+	const mcpServed = $derived(servedOn(mcpCovered, mcpAllWorkspaces, mcpAccess))
+	// Left out of a token reaching several workspaces, as on the consent page.
+	const mcpLeftOut = $derived(
+		mcpAccess === 'selected'
+			? []
+			: mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
+	)
+	// The home page's tab also offers the workspace's own URL where `/api/mcp` is the main one.
+	const workspaceUrlOffered = $derived(!!homeWorkspace && !mcpAsTools)
+	const urlFor = (id: string | undefined) =>
+		id && asTools(id) ? workspaceMcpUrl(id) : `${apiBaseUrl('mcp')}/api/mcp`
+	const mcpUrl = $derived(urlFor(signInWorkspace))
 
 	$effect(() => {
 		const requestedMcpMode = mcpOnly || openWithMcpMode
@@ -327,21 +443,35 @@
 
 {#snippet mcpTokenForm()}
 	<div class="flex flex-col gap-3">
-		{#if !lockWorkspace}
-			{@render mcpWorkspacePicker()}
+		{@render mcpWorkspacePicker()}
+		{#if mcpLeftOut.length > 0}
+			<McpNotIncludedCard
+				workspaces={mcpLeftOut}
+				readOnly={mcpAccess === 'read'}
+				onSelect={(id) => {
+					mcpAllWorkspaces = false
+					mcpWorkspaces = [id]
+				}}
+			/>
 		{/if}
 		<McpAccessPicker
 			workspaceId={scopeWorkspaceId}
-			workspaces={mcpAllWorkspaces
-				? ($usersWorkspaceStore?.workspaces ?? []).map((w) => w.id)
-				: mcpWorkspaces}
 			bind:scopes={mcpScopes}
 			bind:access={() => mcpAccess, setMcpAccess}
+			showTools
+			served={mcpServed}
 		>
+			{#snippet belowAccess()}
+				<div class="mt-1"><McpAccessLine workspaces={mcpServed} access={mcpAccess} /></div>
+			{/snippet}
 			{#snippet afterAccess()}
+				{#if canCarryAdmin}
+					{@render adminToggle(mcpSuperAdmin)}
+				{/if}
 				{#if $superadmin}
 					<Toggle
 						bind:checked={() => mcpSuperAdmin, setMcpSuperAdmin}
+						disabled={mcpWorkspaceAccess.loading}
 						options={{
 							right: 'Superadmin rights',
 							rightTooltip:
@@ -349,6 +479,9 @@
 						}}
 						size="xs"
 					/>
+				{/if}
+				{#if carryAdmin || mcpSuperAdmin}
+					{@render scopesBoundRights(true, true)}
 				{/if}
 			{/snippet}
 		</McpAccessPicker>
@@ -374,6 +507,12 @@
 				>
 			</div>
 		{/if}
+		{#if canCarryAdmin && !carryAdmin && !mcpSuperAdmin}
+			<AdminRelianceNotice
+				workspaceIds={mcpAllWorkspaces ? undefined : mcpWorkspaces}
+				scopes={mcpScopes}
+			/>
+		{/if}
 		<div class="flex">
 			<Button
 				onclick={() => createToken(true)}
@@ -385,6 +524,46 @@
 			</Button>
 		</div>
 	</div>
+{/snippet}
+
+{#snippet adminToggle(inSuperadmin: boolean)}
+	{#if inSuperadmin}
+		<Toggle
+			checked
+			disabled
+			options={{
+				right: 'Workspace admin rights',
+				rightTooltip:
+					'Included in superadmin rights: the token is admin in every workspace it reaches.'
+			}}
+			size="xs"
+		/>
+	{:else}
+		<Toggle
+			bind:checked={carryAdmin}
+			options={{
+				right: 'Workspace admin rights',
+				rightTooltip:
+					'The token carries your admin rights in the workspaces it reaches, within its scopes. Off, it acts as a regular member there.'
+			}}
+			size="xs"
+		/>
+	{/if}
+{/snippet}
+
+{#snippet scopesBoundRights(scoped: boolean, mcp: boolean)}
+	<p class="text-2xs text-hint">
+		{#if mcp}
+			Its access above still applies: these rights reach items you are not a member of, only through
+			the tools that access allows.
+		{:else if scoped}
+			Its scopes still apply: these rights reach items you are not a member of, only for what the
+			scopes allow. They add nothing the scopes leave out.
+		{:else}
+			With no scopes, the token can do everything these rights let you do. Pick scopes below to
+			bound it.
+		{/if}
+	</p>
 {/snippet}
 
 {#snippet mcpWorkspacePicker()}
@@ -470,14 +649,30 @@
 		{:else if mcpCreationMode}
 			<div class="flex flex-col gap-6">
 				<div class="flex flex-col gap-1">
-					<span class="text-xs font-semibold text-emphasis">MCP URL</span>
+					<span class="text-xs font-semibold text-emphasis"
+						>{workspaceUrlOffered ? 'Global MCP URL' : 'MCP URL'}</span
+					>
 					<ClipboardPanel content={mcpUrl} size="sm" />
 					<p class="text-2xs text-secondary">
-						Add it to your client as a remote MCP server. It opens a Windmill page where you sign in
-						and choose the workspaces and what the client may do: build and run, read and run, read
-						only, or only the scripts and flows you pick.
+						Add it to your client as a remote MCP server.
+						{#if mcpAsTools}
+							It opens a Windmill page where you sign in, and gives the client the scripts and flows
+							your role offers in this workspace as tools.
+						{:else}
+							It opens a Windmill page where you sign in and choose the workspaces. You can limit
+							what the client may do there.
+						{/if}
 					</p>
 				</div>
+				{#if workspaceUrlOffered && homeWorkspace}
+					<div class="flex flex-col gap-1">
+						<span class="text-xs font-semibold text-emphasis">{homeWorkspace} MCP URL</span>
+						<ClipboardPanel content={workspaceMcpUrl(homeWorkspace)} size="sm" />
+						<p class="text-2xs text-secondary">
+							The sign-in skips the workspace choice, and the client reaches no other workspace.
+						</p>
+					</div>
+				{/if}
 
 				{#if mcpUrlPolicy === 'token'}
 					<Section label="Use a token instead of signing in" small collapsable collapsed>
@@ -543,13 +738,109 @@
 				</div>
 			</div>
 
+			{#if !lockWorkspace}
+				<div class="mt-4 flex flex-col gap-1">
+					<span class="text-xs font-semibold text-emphasis">Works in</span>
+					<div class="flex flex-row flex-wrap items-center gap-2">
+						<ToggleButtonGroup bind:selected={newTokenReach} allowEmpty={false}>
+							{#snippet children({ item })}
+								<ToggleButton {item} value="workspace" label="One workspace" />
+								<ToggleButton {item} value="all" label="All workspaces (instance-wide)" />
+							{/snippet}
+						</ToggleButtonGroup>
+						{#if newTokenReach === 'workspace'}
+							<div class="min-w-48">
+								<Select
+									bind:value={newTokenWorkspace}
+									placeholder="Pick a workspace"
+									inputClass="w-full"
+									items={tokenWorkspaceItems}
+								/>
+							</div>
+						{/if}
+					</div>
+					<p class="text-2xs text-hint">
+						{#if newTokenReach === 'all'}
+							Works in every workspace you are a member of, and on instance-level endpoints. The CLI
+							needs this.
+						{:else}
+							Works only in this workspace. Other workspaces and instance-level endpoints refuse it.
+						{/if}
+					</p>
+				</div>
+			{/if}
+
+			{#if canCarryAdmin || $superadmin}
+				<div class="mt-4 flex flex-col gap-2">
+					{#if canCarryAdmin}
+						{@render adminToggle(carrySuperAdmin)}
+					{/if}
+					{#if $superadmin}
+						<Toggle
+							bind:checked={carrySuperAdmin}
+							options={{
+								right: 'Superadmin rights',
+								rightTooltip:
+									'The token carries your superadmin rights: admin in every workspace it reaches, including ones you are not a member of. Instance settings also need All workspaces. Off, it acts with your membership in each workspace only.'
+							}}
+							size="xs"
+						/>
+					{/if}
+					{#if carryAdmin || carrySuperAdmin}
+						{@render scopesBoundRights((standardScopes?.length ?? 0) > 0, false)}
+					{/if}
+				</div>
+			{/if}
+
+			{#if $enterpriseLicense}
+				<div class="mt-4 flex flex-col gap-1">
+					<span class="text-xs font-semibold text-emphasis">
+						Allowed IPs <span class="font-normal text-secondary">(optional)</span>
+					</span>
+					<TextInput
+						inputProps={{ type: 'text', placeholder: '203.0.113.4, 10.0.0.0/8' }}
+						bind:value={allowedIpsText}
+						class="w-full"
+					/>
+					<p class="text-2xs text-hint">
+						IP addresses or CIDR ranges, separated by commas. Requests from any other address are
+						refused. Leave empty to allow any.
+					</p>
+					{#if privateRangesTrusted && allowedIps.length > 0}
+						<Alert type="warning" size="xs" title="Insiders can claim an allowed address">
+							This instance trusts a whole private range as proxies, so a host on its private
+							network, a job included, can name its own client address. The allowlist holds against
+							callers outside that network only. An instance admin can list the reverse proxies on
+							the Client IP instance settings page.
+						</Alert>
+					{/if}
+					{#if clientIp}
+						<div class="flex items-center gap-2 text-2xs text-secondary">
+							<span>Windmill sees this browser's IP as <code>{clientIp}</code></span>
+							{#if !allowedIps.includes(clientIp)}
+								<Button variant="subtle" unifiedSize="2xs" onclick={addClientIp}>Add</Button>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{:else}
+				<p class="mt-4 text-2xs text-hint">
+					Restricting a token to IP ranges requires Enterprise Edition.
+				</p>
+			{/if}
+
 			{#if !scopes || scopes.length === 0}
 				<div class="mt-4">
-					<ScopesPicker
-						mode="standard"
-						workspaceId={scopeWorkspaceId}
-						bind:value={pickedScopes}
-						bind:readOnly
+					<ScopesPicker workspaceId={scopeWorkspaceId} bind:value={pickedScopes} bind:readOnly />
+				</div>
+			{/if}
+
+			{#if canCarryAdmin && !carryAdmin && !carrySuperAdmin}
+				<div class="mt-4">
+					<AdminRelianceNotice
+						workspaceIds={tokenWorkspaceId ? [tokenWorkspaceId] : undefined}
+						scopes={standardScopes}
+						{readOnly}
 					/>
 				</div>
 			{/if}
@@ -565,16 +856,32 @@
 						Cancel
 					</Button>
 				{/if}
-				<Button on:click={() => createToken()} variant="accent">New token</Button>
+				<Button
+					on:click={() => createToken()}
+					disabled={!lockWorkspace && newTokenReach === 'workspace' && !newTokenWorkspace}
+					variant="accent">New token</Button
+				>
 			</div>
 		{/if}
 	</div>
 
 	{#if newToken && displayCreateToken}
 		<TokenDisplay token={newToken} />
+		<div class="-mt-4 mb-6">
+			<CollapseLink text="Check what this token can do" bind:open={newTokenTestOpen}>
+				{#key newToken}
+					<TokenInspector token={newToken} workspace={newTokenTestWorkspace} />
+				{/key}
+			</CollapseLink>
+		</div>
 	{/if}
 
 	{#if newMcpToken && displayCreateToken}
-		<TokenDisplay token={newMcpToken} mcpUrl={newMcpTokenUrl} />
+		<TokenDisplay
+			token={newMcpToken}
+			mcpUrl={newMcpTokenUrl}
+			workspaceMcpUrl={newMcpWorkspaceTokenUrl || undefined}
+			workspace={homeWorkspace}
+		/>
 	{/if}
 </div>

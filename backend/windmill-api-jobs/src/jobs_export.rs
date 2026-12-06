@@ -22,7 +22,7 @@ use windmill_common::{
     worker::CLOUD_HOSTED,
 };
 
-use windmill_api_auth::ApiAuthed;
+use windmill_api_auth::{check_scopes, ApiAuthed};
 
 #[derive(Serialize, Deserialize)]
 pub struct ExportableCompletedJob {
@@ -36,6 +36,9 @@ pub struct ExportableCompletedJob {
     pub permissioned_as: String,
     pub permissioned_as_email: String,
     pub kind: JobKind,
+    /// Exported for reference only: an id names a row of the exporting workspace, so an import
+    /// never stores one.
+    #[serde(skip_deserializing)]
     pub runnable_id: Option<i64>,
     pub runnable_path: Option<String>,
     pub parent_job: Option<Uuid>,
@@ -440,6 +443,8 @@ pub async fn import_queued_jobs(
     Json(jobs): Json<Vec<ExportableQueuedJob>>,
 ) -> error::Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
+    // Imported rows carry their own code and run as soon as a worker picks them up.
+    check_scopes(&authed, || "jobs:run".to_string())?;
 
     // Self-hosted migration/restore tool. It writes queue rows straight to the DB, bypassing the
     // push path and every admission check that lives there, so it has no place on multi-tenant
@@ -797,6 +802,15 @@ pub async fn delete_jobs(
     .await?
     .rows_affected();
 
+    let token_deleted = sqlx::query!(
+        "DELETE FROM job_token WHERE workspace_id = $1 AND job_id = ANY($2)",
+        &w_id,
+        &job_ids
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
     let jobs_deleted = sqlx::query!(
         "DELETE FROM v2_job WHERE workspace_id = $1 AND id = ANY($2)",
         &w_id,
@@ -823,6 +837,7 @@ pub async fn delete_jobs(
         + memory_deleted
         + conversation_deleted
         + resolution_deleted
+        + token_deleted
         + jobs_deleted;
 
     tracing::info!(

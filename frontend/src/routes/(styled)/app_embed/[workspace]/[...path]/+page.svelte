@@ -9,6 +9,7 @@
 	 * or the workspace chrome. `/apps/get` embeds this route in an opaque iframe.
 	 */
 	import { BROWSER } from 'esm-env'
+	import { encodePathParam } from '$lib/apiPathParams'
 	import { AppService, OpenAPI } from '$lib/gen'
 	import { userStore, workspaceStore } from '$lib/stores'
 	import { setLicense } from '$lib/enterpriseUtils'
@@ -35,9 +36,8 @@
 			headers['Authorization'] = `Bearer ${OpenAPI.TOKEN}`
 		}
 		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		const res = await fetch(`${OpenAPI.BASE}/w/${workspace}/apps/embed_token/p/${path}${consent}`, {
-			headers
-		})
+		const url = `${OpenAPI.BASE}/w/${encodePathParam('workspace', workspace)}/apps/embed_token/p/${encodePathParam('path', path)}${consent}`
+		const res = await fetch(url, { headers })
 		if (!res.ok) {
 			const err: any = new Error('Failed to fetch embed token')
 			err.status = res.status

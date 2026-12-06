@@ -14,7 +14,7 @@ use crate::{
         is_context_length_error, BuildRequestArgs, ParsedResponse, QueryBuilder, StreamEventSink,
     },
     types::{OpenAIMessage, OutputType, StreamingEvent, TokenUsage},
-    utils::pinned_ai_client_for,
+    utils::ai_client_for,
 };
 
 pub struct OneShotRequest<'a> {
@@ -120,9 +120,7 @@ async fn send_http(
     let credentials = request.credentials;
     let base_url = &credentials.base_url;
     let api_key = credentials.api_key.as_deref().unwrap_or("");
-    // `endpoint` derives from the user-controlled provider base_url, so DNS is pinned to
-    // the SSRF-validated address.
-    let client = pinned_ai_client_for(base_url).await?;
+    let client = ai_client_for(credentials).await?;
 
     // Azure serves the Responses API for only some models and regions, so a deployment
     // that rejects the route is asked again on `/chat/completions`, as the agent step does.
@@ -198,7 +196,7 @@ async fn send_http(
         }
 
         if route_absent {
-            remember_chat_completions_only(base_url, request.model);
+            remember_chat_completions_only(&credentials.provider, base_url, request.model);
         }
         return query_builder
             .parse_streaming_response(resp, Box::new(DiscardEvents))

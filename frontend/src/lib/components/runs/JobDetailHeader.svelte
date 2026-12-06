@@ -10,7 +10,6 @@
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import ScheduleEditor from '$lib/components/triggers/schedules/ScheduleEditor.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
 	import { enterpriseLicense, userStore } from '$lib/stores'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
@@ -48,10 +47,15 @@
 
 	interface Props {
 		job: Job
-		scheduleEditor?: ScheduleEditor
 		displayPersistentScriptDefinition?: boolean
 		openPersistentScriptDrawer?: () => void
 		concurrencyKey?: string
+		/** When the job was first due, if its concurrency limit held it back. */
+		concurrencyDeferredFrom?: string
+		/** When its concurrency limit let in the job it had held back. */
+		concurrencyReleasedAt?: string
+		/** Why the step the flow is at has not started. */
+		stepWaiting?: 'sleep' | 'concurrency'
 		compact?: boolean
 		extraCompact?: boolean
 		onFilterByConcurrencyKey?: (key: string) => void
@@ -63,10 +67,12 @@
 
 	let {
 		job,
-		scheduleEditor,
 		displayPersistentScriptDefinition = false,
 		openPersistentScriptDrawer,
 		concurrencyKey,
+		concurrencyDeferredFrom,
+		concurrencyReleasedAt,
+		stepWaiting,
 		compact = false,
 		extraCompact = false,
 		onFilterByConcurrencyKey,
@@ -74,6 +80,8 @@
 		showScriptHashInBadges = false,
 		onResolutionChanged
 	}: Props = $props()
+
+	let heldByConcurrency = $derived(!!concurrencyDeferredFrom && !concurrencyReleasedAt)
 
 	let togglingResolution = $state(false)
 
@@ -170,8 +178,6 @@
 				return isFlowVersionHash(job) ? fullValue.toString() : truncateHash(fullValue.toString())
 			case 'parent_job':
 				return truncateRev(fullValue, 6)
-			case 'schedule_path':
-				return truncateRev(fullValue, 20)
 			case 'memory_peak':
 				// For memory, only show the display part (before the |)
 				return fullValue.split('|')[0] || fullValue
@@ -284,6 +290,19 @@
 				</Tooltip>
 			{/if}
 		</span>
+	{:else if config.field === 'token' && href && job.token_owner}
+		<Tooltip small>
+			{#snippet text()}Owned by {job.token_owner}{/snippet}
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+			>
+				<span class="truncate flex-shrink min-w-0">{displayValue}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
+		</Tooltip>
 	{:else if config.field === 'memory_peak'}
 		{@const memoryParts = fullValue.split('|')}
 		{@const displayMem = memoryParts[0] || fullValue}
@@ -292,16 +311,6 @@
 			{#snippet text()}{tooltipMem}{/snippet}
 			<span>{displayMem}</span>
 		</Tooltip>
-	{:else if config.field === 'schedule_path' && job.schedule_path}
-		<span class="whitespace-nowrap" title={fullValue}>
-			<button
-				onclick={() => scheduleEditor?.openEdit?.(job.schedule_path ?? '', job.job_kind == 'flow')}
-				class="flex items-center gap-1 font-normal"
-			>
-				{displayValue}
-				<ExternalLink size={12} class="flex-shrink-0" />
-			</button>
-		</span>
 	{:else if config.field === 'parent_job' && job.parent_job}
 		<span class="whitespace-nowrap flex items-center gap-1" title={fullValue}>
 			{#if job.is_flow_step}
@@ -355,7 +364,25 @@
 	{:else if config.field === 'trigger_info'}
 		{@const triggerInfoText =
 			displayValue + (triggerInfo()?.detail ? `: ${triggerInfo()?.detail}` : '')}
-		<span title={triggerInfoText}>{triggerInfoText}</span>
+		{@const TriggerIcon = triggerInfo()?.icon}
+		{#if href}
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+				title={triggerInfoText}
+			>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate flex-shrink min-w-0">{triggerInfo()?.detail ?? displayValue}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
+		{:else}
+			<span class="flex items-center gap-1 min-w-0" title={triggerInfoText}>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate">{triggerInfo()?.detail ?? displayValue}</span>
+			</span>
+		{/if}
 	{:else if href}
 		<a
 			{href}
@@ -386,7 +413,7 @@
 		<div class="flex flex-row flex-wrap justify-between items-center gap-x-4 py-2 px-3">
 			<div class="flex flex-row flex-wrap gap-2 items-center flex-1">
 				{#if job}
-					<JobStatus {job} />
+					<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 					<div class="flex items-baseline gap-1 text-xs">
 						<span class="text-secondary flex-shrink-0">Job ID</span>
 						<span class="text-primary">
@@ -473,7 +500,7 @@
 				<div class="flex flex-wrap items-center gap-3 min-w-0 grow">
 					<!-- Status icon -->
 					<div class="flex-shrink-0">
-						<JobStatusIcon {job} roundedFull />
+						<JobStatusIcon {job} roundedFull {heldByConcurrency} {stepWaiting} />
 					</div>
 
 					<!-- Two-row section: title on top, badges on bottom -->
@@ -511,13 +538,15 @@
 
 						<!-- Job Status -->
 						<div class="flex items-baseline flex-wrap gap-x-2 gap-y-1">
-							<JobStatus {job} />
+							<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 
 							<RunBadges
 								{job}
 								{displayPersistentScriptDefinition}
 								{openPersistentScriptDrawer}
 								{concurrencyKey}
+								{concurrencyDeferredFrom}
+								{concurrencyReleasedAt}
 								{onFilterByConcurrencyKey}
 								showScriptHash={showScriptHashInBadges}
 								large={false}

@@ -28,13 +28,13 @@ use windmill_common::workspaces::{
 use windmill_common::{PgDatabase, DB};
 
 use crate::datatable_acl::connect_with_notices;
+use crate::datatable_extensions::{read_extension_plan, ExtensionPlan};
 use crate::datatable_migrations::{
     lock_migration_runs_on, read_applied_migrations, write_applied_migrations, AppliedMigrations,
 };
 use crate::datatable_permissions::ensure_reaches_governing_datatable;
 use crate::workspaces::{
-    copy_database_settings, create_database_on_server, ensure_datatable_is_clonable,
-    pg_dump_database, pg_import_dump, DumpFile, PgDumpOptions,
+    copy_database_settings, create_database_on_server, ensure_datatable_is_clonable, DumpFile,
 };
 
 /// A database this request created and filled for the data tables of the fork on one source
@@ -52,6 +52,11 @@ pub(crate) struct MadeCopy {
     pub(crate) replayed: bool,
     /// For a resource-backed copy, the resource and variables its connection was resolved from.
     pub(crate) connection: Option<ConnectionSnapshot>,
+    /// What the copy goes without, for the user who forked.
+    pub(crate) warnings: Vec<String>,
+    /// The source's `schema_only_tables` the copy was made with, which the fork's entry takes: a
+    /// save to the source's while it was copied must not leave the two disagreeing.
+    pub(crate) schema_only_tables: Vec<String>,
 }
 
 /// What a resource-backed data table's connection is resolved from: its resource, and every
@@ -280,7 +285,13 @@ pub(crate) async fn authorize_copies(
             .iter()
             .find(|(_, earlier)| same_source(earlier, &governing))
         {
-            ensure_shares_copy(first.name, first.behavior, request)?;
+            ensure_shares_copy(
+                first.name,
+                first.behavior,
+                &first_governing.datatable.schema_only_tables,
+                request,
+                &governing,
+            )?;
             if first_governing.datatable.permissions.is_some() != under_roles {
                 return Err(Error::BadRequest(format!(
                     "Data tables '{}' and '{}' use the same database, which the fork copies once, \
@@ -304,16 +315,30 @@ fn same_source(a: &GoverningDatatable, b: &GoverningDatatable) -> bool {
                 .is_some_and(|d| d.resource_type.is_windmill_managed()))
 }
 
+fn pattern_set(patterns: &[String]) -> BTreeSet<&str> {
+    patterns.iter().map(String::as_str).collect()
+}
+
 /// Data tables on one database get one copy, made as the first of them asks.
 fn ensure_shares_copy(
     first: &str,
     behavior: DataTableForkBehavior,
+    first_tables: &[String],
     request: &CopyRequest<'_>,
+    governing: &GoverningDatatable,
 ) -> Result<()> {
     if behavior != request.behavior {
         return Err(Error::BadRequest(format!(
             "Data tables '{}' and '{}' use the same database, which the fork copies once: fork \
              them with the same behavior",
+            first, request.name
+        )));
+    }
+    // Even for a schema-only copy: the fork's entries all take the list the copy was made with.
+    if pattern_set(first_tables) != pattern_set(&governing.datatable.schema_only_tables) {
+        return Err(Error::BadRequest(format!(
+            "Data tables '{}' and '{}' use the same database, which the fork copies once, but \
+             name different tables to copy without rows: give them the same list",
             first, request.name
         )));
     }
@@ -340,7 +365,14 @@ pub(crate) async fn make_copies(
         };
         let shared = sources.iter().position(|s| same_source(s, &governing));
         if let Some(c) = shared {
-            if let Err(e) = ensure_shares_copy(&copies[c].names[0], copies[c].behavior, request) {
+            if let Err(e) = ensure_shares_copy(
+                &copies[c].names[0],
+                copies[c].behavior,
+                // What the copy was made with, which a save since the first read may have changed.
+                &copies[c].schema_only_tables,
+                request,
+                &governing,
+            ) {
                 return Err(drop_copies_after(db, copies, e).await);
             }
             copies[c].names.push(request.name.to_string());
@@ -468,16 +500,22 @@ async fn make_copy(
     // Ownership never carries over: the restore runs as the target's connection user. Grants do,
     // except on a cluster Windmill manages, which plants its own and where the replay below is what
     // reproduces the roles'.
-    let dump = pg_dump_database(
+    let extensions = read_extension_plan(
+        db,
         &server,
-        PgDumpOptions { schema_only, no_owner: true, no_acl: managed, ..Default::default() },
+        schema_only,
+        &governing.datatable.schema_only_tables,
     )
     .await?;
+    let dump = extensions.dump(db, &server, schema_only, managed).await?;
     let applied = match migrations_lock {
         Some(client) => Some(read_applied_migrations(&client).await?),
         None => None,
     };
 
+    // On a cluster Windmill manages, its administrator creates the copy's extensions with the
+    // database, before the copy's role may write to it. On a server of the workspace's own, the
+    // role creates them itself when the dump is restored.
     match source_database.resource_type {
         DataTableCatalogResourceType::Instance => {
             windmill_common::create_custom_instance_database(
@@ -485,6 +523,7 @@ async fn make_copy(
                 request.dbname,
                 "datatable",
                 Some(parent_w_id),
+                &extensions.database_extensions(),
             )
             .await?
         }
@@ -496,6 +535,7 @@ async fn make_copy(
                 request.dbname,
                 "datatable",
                 Some(parent_w_id),
+                &extensions.database_extensions(),
             )
             .await?;
             tx.commit().await?;
@@ -515,6 +555,7 @@ async fn make_copy(
         &server,
         &target,
         &dump,
+        &extensions,
         applied.as_ref(),
     )
     .await;
@@ -526,6 +567,12 @@ async fn make_copy(
             source_database,
             replayed,
             connection,
+            warnings: extensions
+                .warnings()
+                .into_iter()
+                .map(|w| format!("Data table '{}': {w}", request.name))
+                .collect(),
+            schema_only_tables: governing.datatable.schema_only_tables.clone(),
         }),
         Err(e) => {
             if let Err(drop_err) = drop_copy(db, &source_database, request.dbname).await {
@@ -556,9 +603,10 @@ async fn fill(
     source: &PgDatabase,
     target: &PgDatabase,
     dump: &DumpFile,
+    extensions: &ExtensionPlan,
     applied: Option<&AppliedMigrations>,
 ) -> Result<bool> {
-    pg_import_dump(target, dump).await?;
+    extensions.restore(db, dump, target).await?;
     if let Some(applied) = applied {
         write_applied_migrations(db, target, applied).await?;
     }

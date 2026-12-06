@@ -83,6 +83,8 @@ COPY /backend/windmill-api/build_openapi.sh /backend/windmill-api/build_openapi.
 COPY /system_prompts/auto-generated /system_prompts/auto-generated
 # The flow chat imports the chat SDK's source (svelte.config.js alias `windmill-chat`).
 COPY /chat-sdk/src /chat-sdk/src
+# Shared with the CLI (svelte.config.js alias `windmill-utils-internal`).
+COPY /cli/windmill-utils-internal/src /cli/windmill-utils-internal/src
 
 RUN cd /backend/windmill-api && . ./build_openapi.sh
 COPY /backend/parsers/windmill-parser-wasm/pkg/ /backend/parsers/windmill-parser-wasm/pkg/
@@ -154,7 +156,7 @@ ARG HELM_VERSION=3.22.1
 ARG GO_VERSION
 # Pinned to the patch: an unpinned install is cached by the image build and stops picking up
 # security releases.
-ARG NODE_VERSION=24.22.1
+ARG NODE_VERSION=24.22.3
 ARG APP=/usr/src/app
 ARG WITH_POWERSHELL=true
 ARG WITH_KUBECTL=true

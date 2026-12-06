@@ -42,13 +42,13 @@ write a secret you were not given: keep the placeholder.
 | `git_sync` | `{ repositories: [...] }`, each with `git_repo_resource_path`, `script_path` and `settings` (include/exclude paths and types). Server-owned fields (webhook secrets, sync state, credentials) are never read nor written. |
 | `datatable` | `{ datatables: { <name>: { database: { resource_type, resource_path } } } }`, both required: `resource_type: postgresql` with `resource_path` a Postgres resource's path, or `instance`, or `external_instance` (Enterprise only), with `resource_path` the name of a database a superadmin set up. A fork's entry can instead be `{ reference: { workspace_id, datatable } }`, pointing at its parent's data table; keep it as is. `main` is the one scripts use by default. Role permissions are `datatable_permissions`. |
 | `datatable_permissions` | `{ <data table>: { default_role, roles: { <role>: [tenants] } } }`: who may connect to each data table as which role. Tenants are `u/<user>`, `g/<group>`, `f/<folder>` or `*`; `admin` is always a role, and `default_role: null` means no default. A data table the value omits is no longer under roles. Only a data table on a cluster Windmill manages can be. |
-| `protection_rules` | `{ <rule name>: { rules: [...], bypass_groups: [...], bypass_users: [...], fork_role_mapping?: { <role here>: <role in its forks> } } }`, rules among `DisableDirectDeployment`, `DisableWorkspaceForking`, `RestrictDeployToDeployers`, `RestrictAnonymousAppDeployment`, `RestrictPublicRunSharing`, `RestrictGuestAppDeployment`, `RequireIsolatedForks`. A rule the value omits is deleted. The dev workspace lock is not listed and cannot be set here. |
+| `protection_rules` | `{ <rule name>: { rules: [...], bypass_groups: [...], bypass_users: [...], fork_role_mapping?: { <role here>: <role in its forks> } } }`, rules among `DisableDirectDeployment`, `DisableWorkspaceForking`, `RestrictDeployToDeployers`, `RestrictAnonymousAppDeployment`, `RestrictPublicRunSharing`, `RestrictGuestAppDeployment`, `RequireIsolatedForks`, `RequireSso` (an account signing in with a password, other than a bypasser, cannot join, and no member can be switched to a password login; members already signing in with a password are not removed). A rule the value omits is deleted. The dev workspace lock is not listed and cannot be set here. |
 | `ducklake` | `{ ducklakes: { <name>: { catalog, storage, ... } } }`. |
 | `dbt_warehouses` | dbt warehouse connections. |
 | `default_app` | Path of the app shown as the workspace home. |
 | `default_scripts` | `{ order?, hidden?, default_script_content? }` for the script language picker. |
 | `deploy_ui` | `{ include_path?, include_type? }`: what the deploy-to-workspace UI offers. |
-| `role_overrides` | `{ <role>: { label?, capabilities, workspace_only? } }`: the workspace's overrides of the instance's roles, and with `workspace_only: true` a role of this workspace only (Enterprise). A role the value omits loses its override. Overriding a role the instance does not define is refused. Edit operator rights in `role_overrides.operator`. |
+| `role_overrides` | `{ <role>: { label?, capabilities, mcp?, workspace_only? } }`: the workspace's overrides of the instance's roles, and with `workspace_only: true` a role of this workspace only (Enterprise). A role the value omits loses its override. Overriding a role the instance does not define is refused. Edit operator rights in `role_overrides.operator`. `mcp` caps what the role's members may do through MCP: `{ access: follow_role \| read_run \| read_only \| runnables \| off, scripts?, flows?, instructions? }`, the paths and `instructions` only with `runnables`. `instructions` (at most 2000 characters) are appended to the server instructions the member's AI client receives. |
 | `operator_settings` | Legacy view of the `operator` role, kept for older servers: page visibility flags (`runs`, `schedules`, `resources`, `variables`, `assets`, `audit_logs`, `groups`, `folders`, `workers`, `triggers`) and write rights (`manage_schedules`, `manage_triggers`, `builder_flows`, `builder_apps`). Not applied when the document also states `role_overrides`. |
 | `mute_critical_alerts` | Mute the workspace's critical alerts. |
 | `slack_team_id`, `slack_name` | Read only: set by connecting Slack on the settings page. |
@@ -57,6 +57,7 @@ write a secret you were not given: keep the placeholder.
 | `public_app_execution_limit_per_minute` | Rate limit for public apps, `null` for none. |
 | `guest_jwt_public_key`, `guest_jwt_jwks_url` | The key that signs guest JWTs for apps set to Guests. |
 | `add_admins_and_developers_to_forks` | Add the workspace's admins and developers to each fork. |
+| `post_fork_script` | `script/<path>` or `flow/<path>` each new fork runs in itself, with no arguments, as the group `g/post_fork_script`, once its data tables are copied. |
 | `color` | Workspace color, `#rrggbb`. |
 <!-- cli-only -->
 
@@ -75,8 +76,8 @@ With `includeSettings: true` in `wmill.yaml`, `wmill sync pull` writes the docum
 document: a setting the file omits is cleared, except `operator_settings`, `role_overrides`, `color`, the auto-invite
 instance groups, and the keys `ducklake`, `dbt_warehouses`, `deploy_ui`, `teams_command_script`,
 `public_app_execution_limit_per_minute`, `guest_jwt_public_key`, `guest_jwt_jwks_url`,
-`error_handler_fallback_to_instance_alerts` and
-`add_admins_and_developers_to_forks`, which are managed only when the file states them.
+`error_handler_fallback_to_instance_alerts`, `add_admins_and_developers_to_forks` and
+`post_fork_script`, which are managed only when the file states them.
 `datatable_permissions` is pushed only with `includeDatatablePermissions: true` (or
 `--include-datatable-permissions`). A push ignores `protection_rules`: `protection-rules.yaml` and
 `wmill protection-rules push` sync them.

@@ -1,3 +1,4 @@
+import { createCodeSelection } from '../context'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('monaco-editor', () => ({
@@ -356,6 +357,12 @@ vi.mock('$lib/components/secretArgUtils', () => ({
 	processSecretArgs: vi.fn(async (args: Record<string, any>) => args)
 }))
 
+// jsdom has no canvas to decode an image on.
+vi.mock('../imageUtils', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../imageUtils')>()),
+	normalizeImageDataUrl: vi.fn(async (dataUrl: string) => ({ dataUrl, mediaType: 'image/png' }))
+}))
+
 vi.mock('./rawAppBundlerBridge', () => ({
 	bundleRawAppDraft: vi.fn(async () => ({
 		js: 'bundled js',
@@ -376,6 +383,7 @@ import { quickjsReady } from '$lib/utils/quickjsEval.svelte'
 import { buildRunsFilterSearchbarSchema } from '$lib/components/runs/runsFilter'
 import {
 	buildOpenPageUrl,
+	describeScreenshotArea,
 	globalTools,
 	globalToolsFor,
 	prepareGlobalSystemMessage,
@@ -387,7 +395,8 @@ import {
 	setGetRuntimeLogsHandler,
 	setGetDomHandler,
 	setListAppRunsHandler,
-	setOpenPreviewHandler
+	setOpenPreviewHandler,
+	setScreenshotHandler
 } from './core'
 import { UserDraft, __resetUserDraftForTesting } from '$lib/userDraft.svelte'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
@@ -586,6 +595,44 @@ describe('global AI tools', () => {
 		expect(names).toContain('test_run_step')
 		expect(names).toContain('get_run')
 		expect(names).toContain('list_runs')
+	})
+
+	it("hands get_run's result images to a model that reads them, and asks none for one that cannot", async () => {
+		const contexts: any[] = []
+		stubSessionTools(({ context }) => {
+			contexts.push(context)
+			return {
+				text: '{"result": "PNG image", "result_image": "attached"}',
+				is_error: false,
+				effects: [],
+				images: context.reads_images ? [{ data: 'iVBORw0KGgo=', mime_type: 'image/png' }] : []
+			}
+		})
+		const attachToolImage = vi.fn()
+		const model = (name: string) => ({
+			sessionAi: () => ({ model: { provider: 'openai', model: name } })
+		})
+
+		await callGlobalTool(
+			'get_run',
+			{ id: 'j' },
+			{ ...toolCallbacks, attachToolImage },
+			model('gpt-4o')
+		)
+		expect(contexts[0].reads_images).toBe(true)
+		expect(attachToolImage).toHaveBeenCalledExactlyOnceWith('test-get_run', {
+			image: { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mediaType: 'image/png' },
+			caption: 'Image(s) from run j:'
+		})
+
+		await callGlobalTool(
+			'get_run',
+			{ id: 'j' },
+			{ ...toolCallbacks, attachToolImage },
+			model('o1-mini')
+		)
+		expect(contexts[1].reads_images).toBe(false)
+		expect(attachToolImage).toHaveBeenCalledOnce()
 	})
 
 	it('keeps the trigger config schemas out of the tool definitions', async () => {
@@ -3685,6 +3732,19 @@ describe('session-only preview tools gating', () => {
 		expect(content).toContain('search_dom')
 	})
 
+	it('carries selected code, naming the item it belongs to', () => {
+		const content = prepareGlobalUserMessage('Simplify', [
+			createCodeSelection(
+				{ kind: 'flow', path: 'f/shop/sync', part: 'a' },
+				{ content: 'const s = `x`\n// ```', startLine: 3, endLine: 4, lang: 'bun' }
+			)
+		]).content as string
+		expect(content).toContain('## SELECTED CODE')
+		expect(content).toContain(
+			'- type: flow, path: f/shop/sync, step: a, lines 3-4:\n````bun\nconst s = `x`\n// ```\n````'
+		)
+	})
+
 	// The instruction headers are matched by their distinctive parenthetical so the
 	// guidance bullet (which references both block names) doesn't false-positive.
 	const WS_HEADER = 'WORKSPACE INSTRUCTIONS (configured by a workspace admin'
@@ -4258,5 +4318,52 @@ describe('global prompt identity', () => {
 			folders: ['team_etl', 'analytics']
 		})
 		expect(get(userStore)?.folders).toEqual(['alice_stuff'])
+	})
+})
+
+describe('take_screenshot targets', () => {
+	afterEach(() => setScreenshotHandler(undefined))
+
+	it('rejects more than one of selector, region and full_page before capturing', async () => {
+		const handler = vi.fn()
+		setScreenshotHandler(handler)
+		const result = await callGlobalTool('take_screenshot', { selector: 'header', full_page: true })
+		expect(result).toBe('Pass at most one of selector, region and full_page.')
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	it('forwards the chosen target to the preview', async () => {
+		const handler = vi.fn(async () => ({ error: 'stop here' }))
+		setScreenshotHandler(handler)
+		await callGlobalTool('take_screenshot', { region: [0, 100, 300, 400] })
+		expect(handler).toHaveBeenCalledWith({
+			sessionId: undefined,
+			target: { selector: undefined, region: [0, 100, 300, 400], fullPage: undefined }
+		})
+	})
+
+	it('treats an empty selector as no target', async () => {
+		const handler = vi.fn(async () => ({ error: 'stop here' }))
+		setScreenshotHandler(handler)
+		await callGlobalTool('take_screenshot', { selector: ' ', full_page: true })
+		expect(handler).toHaveBeenCalledWith({
+			sessionId: undefined,
+			target: { selector: undefined, region: undefined, fullPage: true }
+		})
+	})
+
+	it('describes the captured area in page CSS px', () => {
+		expect(
+			describeScreenshotArea({
+				dataUrl: 'data:,',
+				rect: { x: 0, y: 700, width: 681, height: 881 },
+				page: { width: 681, height: 2154 },
+				scale: 1.7797956,
+				matchCount: 3
+			})
+		).toBe(
+			'It shows x 0–681, y 700–1581 in CSS px of a 681×2154 page, at 1.78 image px per CSS px. The selector matched 3 elements; this is the first.'
+		)
+		expect(describeScreenshotArea({ dataUrl: 'data:,' })).toBe('')
 	})
 })

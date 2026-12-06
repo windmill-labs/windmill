@@ -103,6 +103,7 @@ export function useJobsLoader(args: () => UseJobLoaderArgs) {
 	let resultFilter = $derived(filters?.result)
 	let jobTriggerKind = $derived(filters?.job_trigger_kind ?? null)
 	let schedulePath = $derived(filters?.schedule_path ?? null)
+	let triggerPath = $derived(filters?.trigger_path ?? null)
 	let jobKindsCat = $derived(filters?.job_kinds ?? null)
 	let allWorkspaces = $derived(filters?.all_workspaces ?? false)
 	let allowWildcards = $derived(_allowWildcards(filters))
@@ -467,6 +468,7 @@ export function useJobsLoader(args: () => UseJobLoaderArgs) {
 					? (completedAfter ?? createdAfterQueue)
 					: createdAfterQueue,
 			schedulePath: schedulePath ?? undefined,
+			triggerPath: triggerPath ?? undefined,
 			scriptPathExact,
 			createdBy: user == null || user === '' ? undefined : user,
 			scriptPathStart: scriptPathStart,
@@ -535,6 +537,7 @@ export function useJobsLoader(args: () => UseJobLoaderArgs) {
 			// createdOrStartedAfter: startedAfter,
 			// createdOrStartedAfterCompletedJobs: startedAfterCompletedJobs,
 			schedulePath: schedulePath ?? undefined,
+			triggerPath: triggerPath ?? undefined,
 			scriptPathExact: path == null || path === '' ? undefined : path,
 			createdBy: user == null || user === '' ? undefined : user,
 			scriptPathStart: folder == null || folder === '' ? undefined : `f/${folder}/`,
