@@ -5054,7 +5054,7 @@ impl From<CiTestResultWithPattern> for CiTestResult {
 }
 
 async fn get_ci_test_results(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, kind, path)): Path<(String, String, StripPath)>,
 ) -> JsonResult<Vec<CiTestResult>> {
@@ -5123,10 +5123,17 @@ async fn get_ci_test_results(
     .fetch_all(&db)
     .await?;
 
-    let mut results = exact;
+    // The route scope check covers only domain and action, so a path-scoped token's
+    // scripts:read paths are applied to the test scripts here.
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
+    let mut results: Vec<CiTestResult> = exact
+        .into_iter()
+        .filter(|r| allowed(&r.test_script_path))
+        .collect();
     results.extend(
         wildcard
             .into_iter()
+            .filter(|r| allowed(&r.test_script_path))
             .filter(|r| windmill_common::schema::ci_test_path_matches(path, &r.tested_item_path))
             .map(CiTestResult::from),
     );
@@ -5203,7 +5210,7 @@ async fn trigger_ci_tests_batch(
 }
 
 async fn get_ci_test_results_batch(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
     Json(req): Json<CiTestBatchRequest>,
@@ -5213,6 +5220,8 @@ async fn get_ci_test_results_batch(
             "too many items in batch request (max 200)".to_string(),
         ));
     }
+
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
 
     // Initialize every requested key with an empty vec so the response shape matches input.
     let mut result_map: HashMap<String, Vec<CiTestResult>> = req
@@ -5265,7 +5274,7 @@ async fn get_ci_test_results_batch(
         .fetch_all(&db)
         .await?;
 
-        for row in exact {
+        for row in exact.into_iter().filter(|r| allowed(&r.test_script_path)) {
             let key = format!("{}:{}", kind, row.tested_item_path);
             if let Some(bucket) = result_map.get_mut(&key) {
                 bucket.push(row.into());
@@ -5305,10 +5314,12 @@ async fn get_ci_test_results_batch(
         .await?;
 
         for row in wildcard {
-            if windmill_common::schema::ci_test_path_matches(
-                &row.requested_path,
-                &row.tested_item_path,
-            ) {
+            if allowed(&row.test_script_path)
+                && windmill_common::schema::ci_test_path_matches(
+                    &row.requested_path,
+                    &row.tested_item_path,
+                )
+            {
                 let key = format!("{}:{}", kind, row.requested_path);
                 if let Some(bucket) = result_map.get_mut(&key) {
                     bucket.push(CiTestResult {
