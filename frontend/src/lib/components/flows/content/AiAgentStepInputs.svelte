@@ -48,6 +48,8 @@
 	import { AlertTriangle, Plus, X } from 'lucide-svelte'
 	import { resource } from 'runed'
 	import { aiProviderDetails, fetchAvailableModels } from '$lib/components/copilot/lib'
+	import { isWorkspaceModels, workspaceModels } from '$lib/components/copilot/workspaceModels'
+	import { getWorkspaceCopilotInfo, loadWorkspaceCopilotInfo } from '$lib/aiStore'
 	import {
 		explicitOffToken,
 		getReasoningCapability
@@ -236,6 +238,14 @@
 		}),
 		async ({ ws, kind, path, shown }, _prev, { onCleanup }) => {
 			if (!shown || !ws || !kind || !path) return []
+			// On workspace models an override keeps the provider, so it picks among that
+			// provider's models the workspace enables.
+			if (isWorkspaceModels(path)) {
+				const info = await loadWorkspaceCopilotInfo(ws).catch(() => undefined)
+				return workspaceModels(info)
+					.filter((m) => m.provider === kind && !m.unavailable)
+					.map((m) => m.model)
+			}
 			const controller = new AbortController()
 			onCleanup(() => controller.abort())
 			try {
@@ -289,6 +299,26 @@
 	let overrideFieldSchema = $derived({
 		...schema,
 		properties: { ...schemaProperties, ...overrideProperties }
+	})
+
+	// On workspace models the AI settings cap the model's output, silently lowering a larger ask.
+	let workspaceOutputCap = $derived.by(() => {
+		const transform = args?.provider
+		const provider = (transform?.type === 'static' ? transform.value : savedProvider) as
+			| { kind?: string; resource?: string; model?: string }
+			| undefined
+		if (!ws || !provider || !isWorkspaceModels(provider.resource)) return undefined
+		const own = args?.model?.type === 'static' ? args.model.value : undefined
+		const model = (typeof own === 'string' && own.trim()) || provider.model
+		const info = getWorkspaceCopilotInfo(ws)
+		return info?.workspaceModelsDisabled
+			? undefined
+			: info?.maxTokensPerModel?.[`${provider.kind}:${model}`]
+	})
+	let maxTokensAboveCap = $derived.by(() => {
+		const transform = args?.max_completion_tokens
+		const asked = transform?.type === 'static' ? Number(transform.value) : NaN
+		return workspaceOutputCap !== undefined && asked > workspaceOutputCap
 	})
 
 	function overrideHint(spec: AgentFieldSpec): string | undefined {
@@ -720,6 +750,14 @@
 														? legacyMemoryNote
 														: `Ignored while managed memory is ${memoryMode === 'managed' ? 'on' : 'off'}.`}
 												</p>
+											{/if}
+											{#if spec.key === 'max_completion_tokens' && maxTokensAboveCap}
+												<div
+													class="mt-1 flex items-center gap-1 text-2xs text-yellow-600 dark:text-yellow-400"
+												>
+													<AlertTriangle size={12} />
+													Capped at {workspaceOutputCap?.toLocaleString('en-US')} by the AI settings.
+												</div>
 											{/if}
 											{#if spec.key === 'enabled_tools' && noToolsEnabled}
 												<div

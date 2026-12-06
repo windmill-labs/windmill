@@ -124,9 +124,9 @@ pub fn workspaced_service() -> Router {
         .route("/delete/p/{*path}", post(delete_script_by_path))
         .route("/delete_bulk", delete(delete_scripts_bulk))
         // By hash, a script is read without the folder/path ACL that `/get/p` and `/raw/p`
-        // apply (`get/h` only does with `?authed=true`), and `raw/h` also skips the token-scope
-        // check. Ideally these would be authorized too, but the hash acts as the secret: a member
-        // reaching one (e.g. via a flow they can read) is by design, not a vulnerability.
+        // apply (`get/h` only does with `?authed=true`); both still enforce the token's
+        // `scripts:read:<path>` scope. Ideally the ACL would apply too, but the hash acts as the
+        // secret: a member reaching one (e.g. via a flow they can read) is by design.
         .route("/get/h/{hash}", get(get_script_by_hash))
         .route("/raw/h/{hash}", get(raw_script_by_hash))
         .route("/deployment_status/h/{hash}", get(get_deployment_status))
@@ -659,14 +659,26 @@ async fn list_paths_from_workspace_runnable(
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
-    let runnables = sqlx::query_scalar!(
-        r#"SELECT importer_path FROM dependency_map 
-            WHERE workspace_id = $1 AND imported_path = $2"#,
-        w_id,
-        path.to_path(),
+    let script_allowed = build_scope_path_predicate(&authed, "scripts", "read");
+    let flow_allowed = build_scope_path_predicate(&authed, "flows", "read");
+    let app_allowed = build_scope_path_predicate(&authed, "apps", "read");
+    let runnables = sqlx::query_as::<_, (String, String)>(
+        "SELECT importer_path, importer_kind::text FROM dependency_map
+            WHERE workspace_id = $1 AND imported_path = $2",
     )
+    .bind(&w_id)
+    .bind(path.to_path())
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|(p, kind)| match kind.as_str() {
+        "script" => script_allowed(p),
+        "flow" => flow_allowed(p),
+        "app" => app_allowed(p),
+        _ => false,
+    })
+    .map(|(p, _)| p)
+    .collect::<Vec<_>>();
     tx.commit().await?;
     Ok(Json(runnables))
 }
@@ -1382,6 +1394,46 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
+    if !authed.is_admin {
+        let mut paths = vec![ns.path.clone()];
+        paths.extend(supersede_head_at.clone());
+        if let Some(parent) = &ns.parent_hash {
+            paths.extend(
+                sqlx::query_scalar!(
+                    "SELECT path FROM script WHERE hash = $1 AND workspace_id = $2",
+                    parent.0,
+                    &w_id
+                )
+                .fetch_optional(&db)
+                .await?,
+            );
+        }
+        // The process of a dedicated script starts with a workspace admin token.
+        let runs_dedicated = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM (
+                SELECT DISTINCT ON (path) dedicated_worker FROM script
+                WHERE workspace_id = $1 AND path = ANY($2) AND archived = false
+                ORDER BY path, created_at DESC
+            ) s WHERE s.dedicated_worker IS TRUE) AS "e!""#,
+            &w_id,
+            &paths
+        )
+        .fetch_one(&db)
+        .await?;
+        let reason = if ns.dedicated_worker == Some(true) {
+            "it would run on dedicated workers"
+        } else if runs_dedicated {
+            "it runs on dedicated workers"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
+            return Err(Error::PermissionDenied(format!(
+                "only workspace admins can deploy {}: {reason}. Ask a workspace admin to deploy it.",
+                ns.path
+            )));
+        }
+    }
 
     // Normalize positive-only settings so a `<= 0` value (e.g. a CLI-pushed `0`) persists as
     // disabled rather than as a zero-slot concurrency cap or a 0-second timeout. Deserialization
@@ -1681,7 +1733,14 @@ async fn create_script_internal<'c>(
     // it carries a first deploy's lineage, so redeploying content the path has held
     // before collides with that archived version instead of superseding it. The
     // folder-derived `on_behalf_of` set further up is likewise covered by the hash.
-    let hash = ScriptHash(hash_script(&ns));
+    // The resolved identity and the deployer are hashed too: script info is cached by
+    // (workspace id, hash) with no expiry, and a workspace id can be reused after deletion,
+    // so the same request deployed there by someone else must not land on the old entry.
+    let hash = ScriptHash(hash_script((
+        &ns,
+        resolved_on_behalf_of.as_deref(),
+        &authed.username,
+    )));
     if sqlx::query_scalar!(
         "SELECT 1 FROM script WHERE hash = $1 AND workspace_id = $2",
         hash.0,
@@ -1692,8 +1751,8 @@ async fn create_script_internal<'c>(
     .is_some()
     {
         return Err(Error::BadRequest(
-            "A script with same hash (hence same path, description, summary, content) already \
-             exists!"
+            "A version with the same hash (same content, settings, run-as identity and deployer) \
+             already exists for this path."
                 .to_owned(),
         ));
     };
@@ -1738,8 +1797,8 @@ async fn create_script_internal<'c>(
             if let Some(clashing_hash) = clashing_hash_o {
                 // Named only when the caller could already read it. The probe above has to be
                 // unscoped to be correct, but a hash alone reads a script's content back
-                // through `raw/h/{hash}`, which authorizes nothing per script — so echoing one
-                // the caller cannot see hands them a way to fetch it.
+                // through `raw/h/{hash}`, which applies no folder/path ACL, so echoing one the
+                // caller cannot see hands them a way to fetch it.
                 let visible_to_caller = sqlx::query_scalar!(
                     "SELECT 1 FROM script WHERE hash = $1 AND workspace_id = $2",
                     clashing_hash,
@@ -2674,7 +2733,7 @@ async fn create_script_internal<'c>(
         .await?;
 
         let schedule = sqlx::query_as::<_, Schedule>(
-            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
+            "UPDATE schedule SET path = $1, script_path = $1 WHERE path = $2 AND script_path = $2 AND workspace_id = $3 AND is_flow IS false RETURNING *")
             .bind(&ns.path)
             .bind(&p_path)
             .bind(&w_id)
@@ -3555,12 +3614,16 @@ async fn list_paths(
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
 
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
     let scripts = sqlx::query_scalar!(
         "SELECT distinct(path) FROM script WHERE  workspace_id = $1",
         w_id
     )
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|p| allowed(p))
+    .collect::<Vec<_>>();
     tx.commit().await?;
 
     Ok(Json(scripts))
@@ -3666,6 +3729,7 @@ async fn toggle_workspace_error_handler(
 }
 
 async fn get_tokened_raw_script_by_path(
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
     Extension(user_db): Extension<UserDB>,
     Extension(db): Extension<DB>,
     Extension(cache): Extension<Arc<AuthCache>>,
@@ -3673,7 +3737,7 @@ async fn get_tokened_raw_script_by_path(
     Query(query): Query<RawScriptByPathQuery>,
 ) -> Result<StringWithLength> {
     let authed = cache
-        .get_authed(Some(w_id.clone()), &token)
+        .get_authed(Some(w_id.clone()), &token, client_ip)
         .await
         .ok_or_else(|| Error::NotAuthorized("Invalid token".to_string()))?;
     return raw_script_by_path(
@@ -3825,9 +3889,10 @@ async fn raw_script_by_path_internal(
         && !path.ends_with(".ts")
         && !path.ends_with(".go")
         && !path.ends_with(".sh")
+        && !path.ends_with(".r")
     {
         return Err(Error::BadRequest(format!(
-            "Path must ends with a .py, .ts, .go. or .sh extension: {}",
+            "Path must ends with a .py, .ts, .go, .sh or .r extension: {}",
             path
         )));
     }
@@ -3837,7 +3902,8 @@ async fn raw_script_by_path_internal(
         .trim_end_matches(".deno.ts")
         .trim_end_matches(".ts")
         .trim_end_matches(".go")
-        .trim_end_matches(".sh");
+        .trim_end_matches(".sh")
+        .trim_end_matches(".r");
 
     // Content cache is keyed by the IMPORTED script's own latest hash, not by the
     // importer's runnable hash (`query.cache_key`). The importer hash never moves
@@ -4011,10 +4077,12 @@ async fn raw_script_by_path_internal(
 }
 
 async fn exists_script_by_path(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("scripts:read:{}", path))?;
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM script WHERE path = $1 AND workspace_id = $2 AND archived = false ORDER BY created_at DESC LIMIT 1)",
@@ -4108,6 +4176,7 @@ async fn get_script_by_hash(
 
 async fn raw_script_by_hash(
     Extension(db): Extension<DB>,
+    Extension(authed): Extension<ApiAuthed>,
     Path((w_id, hash_str)): Path<(String, String)>,
 ) -> Result<String> {
     let mut tx = db.begin().await?;
@@ -4116,6 +4185,8 @@ async fn raw_script_by_hash(
     })?)?);
     let r = get_script_by_hash_internal(&mut tx, &w_id, &hash, None).await?;
     tx.commit().await?;
+
+    check_scopes(&authed, || format!("scripts:read:{}", &r.script.path))?;
 
     Ok(r.script.content)
 }
@@ -4821,8 +4892,10 @@ async fn list_dedicated_with_deps(
 
     tx.commit().await?;
 
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
     let result = rows
         .into_iter()
+        .filter(|row| allowed(&row.path))
         .map(|row| {
             let dep_names =
                 windmill_common::scripts::extract_workspace_dependencies_annotated_refs(
@@ -4996,7 +5069,7 @@ impl From<CiTestResultWithPattern> for CiTestResult {
 }
 
 async fn get_ci_test_results(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, kind, path)): Path<(String, String, StripPath)>,
 ) -> JsonResult<Vec<CiTestResult>> {
@@ -5065,10 +5138,17 @@ async fn get_ci_test_results(
     .fetch_all(&db)
     .await?;
 
-    let mut results = exact;
+    // The route scope check covers only domain and action, so a path-scoped token's
+    // scripts:read paths are applied to the test scripts here.
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
+    let mut results: Vec<CiTestResult> = exact
+        .into_iter()
+        .filter(|r| allowed(&r.test_script_path))
+        .collect();
     results.extend(
         wildcard
             .into_iter()
+            .filter(|r| allowed(&r.test_script_path))
             .filter(|r| windmill_common::schema::ci_test_path_matches(path, &r.tested_item_path))
             .map(CiTestResult::from),
     );
@@ -5145,7 +5225,7 @@ async fn trigger_ci_tests_batch(
 }
 
 async fn get_ci_test_results_batch(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
     Json(req): Json<CiTestBatchRequest>,
@@ -5155,6 +5235,8 @@ async fn get_ci_test_results_batch(
             "too many items in batch request (max 200)".to_string(),
         ));
     }
+
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
 
     // Initialize every requested key with an empty vec so the response shape matches input.
     let mut result_map: HashMap<String, Vec<CiTestResult>> = req
@@ -5207,7 +5289,7 @@ async fn get_ci_test_results_batch(
         .fetch_all(&db)
         .await?;
 
-        for row in exact {
+        for row in exact.into_iter().filter(|r| allowed(&r.test_script_path)) {
             let key = format!("{}:{}", kind, row.tested_item_path);
             if let Some(bucket) = result_map.get_mut(&key) {
                 bucket.push(row.into());
@@ -5247,10 +5329,12 @@ async fn get_ci_test_results_batch(
         .await?;
 
         for row in wildcard {
-            if windmill_common::schema::ci_test_path_matches(
-                &row.requested_path,
-                &row.tested_item_path,
-            ) {
+            if allowed(&row.test_script_path)
+                && windmill_common::schema::ci_test_path_matches(
+                    &row.requested_path,
+                    &row.tested_item_path,
+                )
+            {
                 let key = format!("{}:{}", kind, row.requested_path);
                 if let Some(bucket) = result_map.get_mut(&key) {
                     bucket.push(CiTestResult {

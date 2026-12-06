@@ -22,7 +22,8 @@ import { nextId } from './flowModuleNextId'
 import { findNextAvailablePath } from '$lib/path'
 import type { ExtendedOpenFlow } from './types'
 import { emptySchema, type StateStore } from '$lib/utils'
-import { loadStoredConfig } from '../aiProviderStorage'
+import { newAgentProvider } from '../copilot/workspaceModels'
+import { loadWorkspaceCopilotInfo } from '$lib/aiStore'
 import { stepSettingDefaults } from './flowStepSettings'
 import type { InlineScript, InsertKind } from '$lib/components/graph/graphBuilder.svelte'
 import {
@@ -199,13 +200,20 @@ export async function createBranchAll(id: string): Promise<[FlowModule, FlowModu
 	return [branchesFlowModules, flowModuleState]
 }
 
+/** The provider a new agent starts on in `workspace`, from its AI settings when they load. */
+async function newWorkspaceAgentProvider(workspace: string | undefined) {
+	const ws = workspace ?? get(workspaceStore)
+	const info = ws ? await loadWorkspaceCopilotInfo(ws).catch(() => undefined) : undefined
+	return newAgentProvider(info)
+}
+
 export async function createAiAgent(
 	id: string,
 	agentPath?: string,
-	chatInputEnabled = false
+	chatInputEnabled = false,
+	workspace?: string
 ): Promise<[FlowModule, FlowModuleState]> {
-	const storedConfig = loadStoredConfig()
-	const providerValue = storedConfig ?? { kind: 'openai', resource: '', model: '' }
+	const providerValue = agentPath ? undefined : await newWorkspaceAgentProvider(workspace)
 
 	// A step linked to a saved agent reads its brain and tools from the resource, so it carries only
 	// the flow-local inputs: seeding `provider` would leave a transform it never reads.
@@ -216,7 +224,7 @@ export async function createAiAgent(
 			...(agentPath ? { agent: agentPath } : {}),
 			tools: [],
 			input_transforms: {
-				...(agentPath
+				...(!providerValue
 					? {}
 					: {
 							provider: { type: 'static', value: providerValue },
@@ -522,7 +530,8 @@ export async function createNewModule(
 		;[module, state] = await createAiAgent(
 			module.id,
 			agentPath,
-			flowStore.val.value?.chat_input_enabled ?? false
+			flowStore.val.value?.chat_input_enabled ?? false,
+			workspace
 		)
 	} else if (inlineScript) {
 		const { language, kind, subkind, summary } = inlineScript
@@ -592,7 +601,7 @@ export async function insertNewModuleAtIndex(
 		return modules as AgentTool[]
 	} else if (toolKind === 'aiAgentTool') {
 		// Create AI Agent tool (nested agent)
-		const aiAgentTool = createAiAgentTool(module.id)
+		const aiAgentTool = createAiAgentTool(module.id, await newWorkspaceAgentProvider(workspace))
 		flowStateStore.val[module.id] = await loadFlowModuleState(
 			agentToolToFlowModule(aiAgentTool),
 			workspace

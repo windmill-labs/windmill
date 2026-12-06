@@ -221,7 +221,7 @@ async function create(
       `Workspace already has datatable(s): ${existing
         .map((d) => d.name)
         .join(", ")}. Re-run with --force to add '${dtName}' ` +
-        "(note: fork metadata on existing datatables is not preserved)",
+        "(note: fork metadata and settings such as tables forked without rows are not preserved on existing datatables)",
     );
   }
 

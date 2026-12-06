@@ -52,11 +52,17 @@ pub const MIN_VERSION_SUPPORTS_LEASE_FREE_VOLUMES: VC = vc(1, 872, 0, "Lease-fre
 // worker that predates it rejects that status and fails the restart. Must name the release
 // this ships in.
 pub const MIN_VERSION_SUPPORTS_FAILED_ONLY_RESTART: VC =
-    vc(1, 883, 0, "Rerun only failed iterations");
+    vc(1, 884, 0, "Rerun only failed iterations");
 // A worker that predates `FlowStatus::test_subflows` ignores it and runs the deployed subflow,
 // so a step the test mocks would run for real. Must name the release this ships in.
 pub const MIN_VERSION_SUPPORTS_FLOW_TEST_SUBFLOWS: VC =
     vc(1, 879, 0, "Overriding steps inside subflows in flow tests");
+// A dedicated worker that predates per-job tokens uses one `token` row for as long as it runs,
+// so the rows left behind are only deleted once no such worker is live. Must name the release
+// this ships in or a later one. When the keep-alive minimum passes it, the deletion can become
+// a migration.
+pub const MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS: VC =
+    vc(1, 897, 0, "Per-job tokens on dedicated workers");
 // A worker before this release decodes `trigger_kind` strictly and cannot read `ui`, so a job
 // stamped with it would fail on every pull of that worker.
 pub const MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND: VC = vc(1, 776, 0, "ui trigger kind");

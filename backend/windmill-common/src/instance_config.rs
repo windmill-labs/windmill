@@ -276,6 +276,8 @@ pub struct GlobalSettings {
     pub auto_build_binary_on_deploy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_sessions_instance_storage_fallback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_cloudflare: Option<bool>,
 
     // String settings
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -292,6 +294,10 @@ pub struct GlobalSettings {
     pub api_base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_base_url_applies_to: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_proxies: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip_header: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email_domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,6 +338,8 @@ pub struct GlobalSettings {
     pub maven_repos: Option<StringOrSecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruby_repos: Option<StringOrSecretRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cran_repo_url: Option<StringOrSecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub powershell_repo_url: Option<StringOrSecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -590,8 +598,6 @@ pub struct OAuthClient {
     pub login_config: Option<OAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with_workspaces: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant_types: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1212,6 +1218,7 @@ const SENSITIVE_SETTINGS: &[&str] = &[
     "npmrc",
     "maven_repos",
     "ruby_repos",
+    "cran_repo_url",
     "powershell_repo_pat",
     "workspace_registries",
     "sandbox_registry_auth",
@@ -1740,6 +1747,15 @@ pub async fn sync_global_settings_declarative(
         crate::roles::validate_instance_roles_write(db, desired.get(roles_key))
             .await
             .map_err(|e| anyhow::anyhow!("{roles_key}: {e}"))?;
+    }
+    // No request here to check a lockout against: a list written from config is the
+    // operator's to keep reachable.
+    let ip_allowlist_written = crate::instance_ip_allowlist::take_concerned(&mut diff);
+    crate::instance_ip_allowlist::write_checked(db, &ip_allowlist_written, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for (key, value) in &ip_allowlist_written {
+        observer.setting_written(key, value.as_ref()).await?;
     }
     crate::external_instance_pg::write_external_instance_pg_from_diff(db, &mut diff, observer)
         .await?;
@@ -3358,7 +3374,6 @@ mod tests {
                         connect_config: None,
                         login_config: None,
                         tenant: None,
-                        share_with_workspaces: None,
                         grant_types: vec![],
                         pkce: None,
                         extra: BTreeMap::new(),

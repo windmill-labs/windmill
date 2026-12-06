@@ -220,7 +220,7 @@ pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30453/sync-script-to-git-repo
 /// ignores the slug, so the slug is kept free of characters that would be
 /// percent-encoded into the run URL (a `:` becomes `%3A`, which some hardened
 /// reverse proxies reject as double-encoding when the client re-encodes it).
-pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30451/git-sync-init-repository-windmill";
+pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30627/git-sync-init-repository-windmill";
 
 /// Hub script that reviews a pull request with the workspace's AI (`ai_review_prs`): clones
 /// the base branch, fetches the pull request's head and runs `wmill review --json` from the
@@ -850,6 +850,10 @@ pub async fn fork_subtree_height(db: &crate::DB, w_id: &str) -> Result<i64> {
 /// a narrow membership right over the fork; the callers own the exact bounds of that grant (see
 /// `add_user` in `windmill-api-workspaces`).
 ///
+/// The grant holds only while the creator is still an enabled developer (or admin) of the fork,
+/// read from the database rather than the session: a creator whom an admin of the fork restricted,
+/// or who left it, must not be able to seat developers, themselves included.
+///
 /// Unauthenticated helper: reads workspace hierarchy for any `w_id`, so callers must already be
 /// authorized for that workspace (or run in trusted server-side code). Takes any executor so that a
 /// caller can run it inside the transaction whose writes the grant authorizes.
@@ -858,16 +862,22 @@ pub async fn fork_owned_by<'e, E: sqlx::Executor<'e, Database = sqlx::Postgres>>
     w_id: &str,
     email: &str,
 ) -> Result<Option<String>> {
-    let parent = sqlx::query_scalar!(
-        "SELECT parent_workspace_id FROM workspace
-         WHERE id = $1 AND owner = $2 AND parent_workspace_id IS NOT NULL AND NOT deleted",
-        w_id,
-        email
+    let row = sqlx::query_as::<_, (Option<String>, bool, Option<String>, bool)>(
+        "SELECT w.parent_workspace_id, u.is_admin, u.workspace_role, u.operator
+         FROM workspace w
+         JOIN usr u ON u.workspace_id = w.id AND u.email = w.owner AND NOT u.disabled
+         WHERE w.id = $1 AND w.owner = $2 AND w.parent_workspace_id IS NOT NULL AND NOT w.deleted",
     )
+    .bind(w_id)
+    .bind(email)
     .fetch_optional(db)
     .await
     .map_err(|e| Error::internal_err(format!("checking fork ownership of {w_id}: {e:#}")))?;
-    Ok(parent.flatten())
+    let Some((parent, is_admin, workspace_role, operator)) = row else {
+        return Ok(None);
+    };
+    let role = crate::roles::resolve_role_name(workspace_role, operator);
+    Ok(parent.filter(|_| is_admin || role == crate::roles::DEVELOPER_ROLE))
 }
 
 /// Ids of every fork/dev workspace anywhere under `w_id` (excludes `w_id` itself), including live
@@ -1647,13 +1657,11 @@ pub async fn check_password_login_allowed(
 ) -> Result<()> {
     let memberships = sqlx::query!(
         r#"SELECT u.workspace_id, u.username,
-                  COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
+                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS "groups!"
            FROM usr u
-           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.email = $1 AND NOT u.is_service_account
              AND EXISTS (SELECT 1 FROM workspace_protection_rule r
-                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)
-           GROUP BY u.workspace_id, u.username"#,
+                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)"#,
         email,
         ProtectionRules::REQUIRE_SSO.bits(),
     )
@@ -1763,6 +1771,26 @@ pub struct DataTable {
     /// makes repo write access a second door onto the access decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<DataTablePermissions>,
+    /// Tables a copy with data copies without their rows, as `[schema.]name` patterns where `*`
+    /// matches any characters and an unqualified name matches in every schema. Read from the entry
+    /// that owns the database, when a fork copies it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_only_tables: Vec<String>,
+}
+
+/// A `schema_only_tables` pattern as the `LIKE` patterns its schema and name match: `*` is any
+/// characters, and the rest is taken literally.
+pub fn schema_only_table_like(pattern: &str) -> (String, String) {
+    let like = |part: &str| {
+        part.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+            .replace('*', "%")
+    };
+    match pattern.split_once('.') {
+        Some((schema, name)) => (like(schema), like(name)),
+        None => ("%".to_string(), like(pattern)),
+    }
 }
 
 /// A pointer at another workspace's data table entry.
@@ -1810,6 +1838,15 @@ const DATATABLE_REFERENCE_MAX_DEPTH: usize = 20;
 /// `permissions` beside it. Called wherever an entry is persisted, so nothing downstream has to
 /// handle an entry that is both or neither, or a clone with a decision of its own.
 pub fn validate_datatable_shape(name: &str, dt: &DataTable) -> Result<()> {
+    for pattern in &dt.schema_only_tables {
+        let parts: Vec<&str> = pattern.split('.').collect();
+        if parts.len() > 2 || parts.iter().any(|p| p.is_empty() || p.trim() != *p) {
+            return Err(Error::BadRequest(format!(
+                "Data table '{name}': schema-only table pattern '{pattern}' must be a table name or \
+                 schema.table, where * matches any characters"
+            )));
+        }
+    }
     if dt.governed_by.is_some() && (dt.database.is_none() || dt.permissions.is_some()) {
         return Err(Error::BadRequest(format!(
             "Data table '{name}' is a clone, which owns a database and takes its roles from the \
@@ -4333,6 +4370,17 @@ mod tests {
     }
 
     #[test]
+    fn schema_only_table_patterns_take_only_star_as_a_wildcard() {
+        let like = |p: &str| {
+            let (schema, name) = schema_only_table_like(p);
+            format!("{schema}|{name}")
+        };
+        assert_eq!(like("history_*"), "%|history\\_%");
+        assert_eq!(like("archive.*"), "archive|%");
+        assert_eq!(like("a%b\\c"), "%|a\\%b\\\\c");
+    }
+
+    #[test]
     fn an_entry_owns_a_database_or_points_at_one_but_never_both() {
         let terminal = DataTable {
             database: Some(DataTableDatabase {
@@ -4344,6 +4392,7 @@ mod tests {
             forked_from: None,
             migrations_enabled: None,
             permissions: None,
+            schema_only_tables: vec![],
         };
         assert!(validate_datatable_shape("main", &terminal).is_ok());
 

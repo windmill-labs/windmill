@@ -23,7 +23,13 @@ import {
   ScriptLanguage,
   workspaceDependenciesLanguages,
 } from "../../utils/script_common.ts";
-import { generateHash, getHeaders, readTextFile, writeIfChanged } from "../../utils/utils.ts";
+import {
+  generateHash,
+  getHeaders,
+  inlinePathWithin,
+  readTextFile,
+  writeIfChanged,
+} from "../../utils/utils.ts";
 import { detectAuthGatewayChallenge } from "../../utils/http_guards.ts";
 import { exts } from "../script/script.ts";
 import { FSFSElement, yamlOptions, yamlSortedEntries } from "../sync/sync.ts";
@@ -227,9 +233,10 @@ export async function generateAppLocksInternal(
         let content = inlineScript.content;
         // Resolve !inline references
         if (typeof content === "string" && content.startsWith("!inline ")) {
-          const filePath = appFolder + SEP + content.replace("!inline ", "");
           try {
-            content = await readTextFile(filePath);
+            content = await readTextFile(
+              inlinePathWithin(content.replace("!inline ", ""), appFolder),
+            );
           } catch {
             return inlineScript;
           }

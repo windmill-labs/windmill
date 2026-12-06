@@ -754,6 +754,8 @@ use crate::{dedicated_worker_oss::handle_dedicated_process, JobCompletedSender};
 /// and preprocessor logic. Uses the `execd:<args>` protocol (single-script, no path needed).
 #[cfg(any(feature = "private", test))]
 pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> {
+    use crate::common::JOB_ENV_JS;
+
     let args = windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)?.args;
     let dates = args
         .iter()
@@ -819,7 +821,7 @@ pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> 
         r#"
 import {{ main }} from "./main.ts";
 {preprocessor_import}
-
+{JOB_ENV_JS}
 BigInt.prototype.toJSON = function () {{
     return this.toString();
 }};
@@ -839,6 +841,10 @@ for await (const chunk of Deno.stdin.readable) {{
         if (line === "end") {{
             exit = true;
             break;
+        }}
+        if (line.startsWith("env:")) {{
+            _wmSetJobEnv(line.slice("env:".length));
+            continue;
         }}
         {preprocessor_logic}
         if (line.startsWith("execd:")) {{
@@ -882,7 +888,6 @@ pub async fn start_worker(
     jobs_rx: &mut Receiver<DedicatedWorkerJob>,
     killpill_rx: tokio::sync::broadcast::Receiver<()>,
     db: &sqlx::Pool<sqlx::Postgres>,
-    client: windmill_common::client::AuthedClient,
     concurrency_semaphore: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<()> {
     use windmill_common::variables;
@@ -948,13 +953,12 @@ pub async fn start_worker(
         deno_args,
         killpill_rx,
         job_completed_tx,
-        token,
+        base_internal_url,
         jobs_rx,
         worker_name,
         db,
         script_path,
         "deno",
-        client,
         false,
         concurrency_semaphore,
     )

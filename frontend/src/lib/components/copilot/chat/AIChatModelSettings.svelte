@@ -94,18 +94,7 @@
 	let activeMode = $state(aiChatManager.mode)
 
 	let isAdmin = $derived(Boolean(actingUser?.is_admin || actingUser?.is_super_admin))
-	// True when the workspace has no AI providers of its own (it uses instance defaults).
-	// In that case the backend never makes workspace custom_prompts effective, so a saved
-	// workspace prompt would be dead config — mirror the settings page and surface it read-only.
-	let workspaceMissingProviders = $state(false)
-	let modalReadOnly = $derived(
-		modalScope === 'workspace' && (!isAdmin || workspaceMissingProviders)
-	)
-	let readOnlyReason = $derived(
-		modalScope === 'workspace' && isAdmin && workspaceMissingProviders
-			? 'This workspace uses instance AI defaults, so a workspace prompt would have no effect. Configure workspace AI providers in AI settings first.'
-			: undefined
-	)
+	let modalReadOnly = $derived(modalScope === 'workspace' && !isAdmin)
 	let hasChanges = $derived((customPrompts[activeMode] ?? '') !== initialPrompt)
 
 	function openUserPrompt() {
@@ -116,25 +105,23 @@
 		modalOpen = true
 	}
 
-	// Seed from the same source save() writes to (the raw workspace ai_config) and detect
-	// whether the workspace has its own providers in the same fetch. Non-admins can't read
-	// raw settings, so they see the effective prompt (read-only).
+	// Seed from the same source save() writes to (the raw workspace ai_config). Non-admins
+	// can't read raw settings, so they see the effective prompt (read-only).
 	async function openWorkspacePrompt() {
 		activeMode = mode
 		modalScope = 'workspace'
-		workspaceMissingProviders = false
 		if (!isAdmin) {
 			initialPrompt = chatHost.aiInfo?.customPrompts?.[activeMode] ?? ''
 		} else {
 			const workspace = $operatingWorkspace
 			try {
 				const settings = workspace ? await WorkspaceService.getSettings({ workspace }) : undefined
-				const providers = settings?.ai_config?.providers ?? {}
-				workspaceMissingProviders = Object.keys(providers).length === 0
 				initialPrompt = settings?.ai_config?.custom_prompts?.[activeMode] ?? ''
 			} catch (err) {
+				// The effective prompt may hold the instance's too, so it must not seed an editor
+				// that saves to the workspace.
 				sendUserToast(`Failed to load workspace AI prompt: ${err}`, true)
-				initialPrompt = chatHost.aiInfo?.customPrompts?.[activeMode] ?? ''
+				return
 			}
 		}
 		customPrompts = { [activeMode]: initialPrompt }
@@ -288,7 +275,6 @@
 			scope={modalScope}
 			modes={[activeMode]}
 			readOnly={modalReadOnly}
-			{readOnlyReason}
 			onSave={modalReadOnly ? undefined : save}
 			onReset={reset}
 			{hasChanges}

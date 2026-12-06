@@ -22,13 +22,13 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use windmill_api_auth::{check_scopes, get_scope_tags, ApiAuthed};
+use windmill_api_auth::{check_scopes, get_scope_tags, is_effectively_unscoped, ApiAuthed};
 use windmill_audit::{
     audit_oss::{audit_log_many, AuditAuthorable},
     ActionKind,
 };
 use windmill_common::{
-    db::{UserDB, UserDbWithAuthed},
+    db::{DbWithOptAuthed, UserDB, UserDbWithAuthed},
     error::{self, Error},
     flow_conversations::{
         add_message_to_conversation_tx, message_attachments, MessageExtras, MessageType,
@@ -37,11 +37,16 @@ use windmill_common::{
     get_latest_flow_version_info_for_path,
     jobs::{
         check_tag_available_for_workspace_internal, format_result, script_path_to_payload,
-        ChosenBy, JobPayload,
+        ChosenBy, JobPayload, OnBehalfOf,
     },
     runnable_ref::RunnableRef,
     triggers::TriggerMetadata,
     users::username_to_permissioned_as,
+    variables::{
+        build_crypt_with_key_suffix, encrypt, omit_untrusted_interpolation,
+        untrusted_arg_interpolates, UNRESOLVED_RESOURCE,
+    },
+    worker::to_raw_value,
     FlowVersionInfo, DB,
 };
 use windmill_queue::{
@@ -243,6 +248,231 @@ pub async fn unclaimable_run_lineage(
     };
     referenced.retain(|id| !in_workspace.contains(id));
     Ok(referenced)
+}
+
+/// The runnable whose schema says which inputs take a resource, and of which type.
+pub enum RunSchema {
+    Script(i64),
+    Flow(i64),
+}
+
+impl RunSchema {
+    pub fn of(payload: &JobPayload) -> Option<Self> {
+        match payload {
+            JobPayload::ScriptHash { hash, .. } => Some(Self::Script(hash.0)),
+            _ => None,
+        }
+    }
+}
+
+/// The args of a run started through a `/jobs/run*` route, with the references the worker would
+/// resolve omitted when it would resolve them with more than the caller holds: the run executes
+/// as an `on_behalf_of` identity other than the caller's, or the caller is
+/// [`restricted_caller`]. The references the caller can read are resolved here instead, as the
+/// caller and within its scopes, and passed encrypted. A restricted caller also gets a plain
+/// `$res:` in an input the schema declares as a resource of the type it names. An argument the
+/// caller may not resolve this way is omitted.
+pub async fn caller_run_args(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    run_as: Option<&OnBehalfOf>,
+    schema: Option<RunSchema>,
+    run_query: &mut RunJobQuery,
+    args: PushArgsOwned,
+) -> error::Result<PushArgsOwned> {
+    if !omits_references(authed, run_as) {
+        return Ok(args);
+    }
+    let PushArgsOwned { mut args, extra } = args;
+    let mut resolved = vec![];
+    // The worker decrypts with the key of the job's root, which is this job's own id only when
+    // it is pushed without a parent.
+    if run_query.parent_job.is_none() && run_query.root_job.is_none() {
+        let restricted = restricted_caller(authed);
+        // An `mcp:all` token reads everything its user can, which the walker's scope check does
+        // not know. A scoped token and a job token keep the scopes that bound what they may read.
+        let caller = if restricted || authed.job_id.is_some() {
+            authed.clone()
+        } else {
+            ApiAuthed { scopes: None, ..authed.clone() }
+        };
+        let db_with_authed =
+            DbWithOptAuthed::from_authed(&caller, db.clone(), Some(user_db.clone()));
+        let types = match schema {
+            Some(schema)
+                if restricted && args.values().any(|v| v.get().starts_with("\"$res:")) =>
+            {
+                resource_inputs(db, w_id, &schema).await?
+            }
+            _ => HashMap::new(),
+        };
+        let job_id = run_query.job_id.unwrap_or_else(|| ulid::Ulid::new().into());
+        let picked: Vec<String> = args
+            .iter()
+            .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in picked {
+            let typed = types.get(&k).and_then(|rt| {
+                let path = serde_json::from_str::<String>(args[&k].get()).ok()?;
+                Some((path.strip_prefix("$res:")?.to_string(), rt))
+            });
+            let value = match typed {
+                Some((path, rt)) => {
+                    resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id).await
+                }
+                None => async {
+                    let value = serde_json::from_str(args[&k].get())
+                        .map_err(|e| Error::BadRequest(e.to_string()))?;
+                    let value = windmill_store::resources::transform_json_value(
+                        &db_with_authed,
+                        w_id,
+                        value,
+                        &None,
+                        None,
+                        0,
+                    )
+                    .await?;
+                    encrypted_for_job(db, w_id, job_id, &value).await
+                }
+                .await,
+            };
+            match value {
+                Ok(value) => {
+                    args.remove(&k);
+                    resolved.push((k, value));
+                }
+                Err(
+                    Error::NotFound(_)
+                    | Error::NotAuthorized(_)
+                    | Error::PermissionDenied(_)
+                    | Error::RequireAdmin(_)
+                    | Error::BadRequest(_),
+                ) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        if !resolved.is_empty() {
+            run_query.job_id = Some(job_id);
+        }
+    }
+    let mut args = PushArgsOwned { args, extra }.omit_untrusted_interpolation();
+    args.args.extend(resolved);
+    Ok(args)
+}
+
+/// The top-level inputs of `schema` declared as a resource (`format: resource-<type>`), by type.
+async fn resource_inputs(
+    db: &DB,
+    w_id: &str,
+    schema: &RunSchema,
+) -> error::Result<HashMap<String, String>> {
+    let schema = match schema {
+        RunSchema::Script(hash) => sqlx::query_scalar!(
+            "SELECT schema::jsonb FROM script WHERE hash = $1 AND workspace_id = $2",
+            hash,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten(),
+        RunSchema::Flow(version) => sqlx::query_scalar!(
+            "SELECT schema::jsonb FROM flow_version WHERE id = $1 AND workspace_id = $2",
+            version,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten(),
+    };
+    Ok(schema
+        .as_ref()
+        .and_then(|s| s.get("properties")?.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, p)| {
+            let rt = p.get("format")?.as_str()?.strip_prefix("resource-")?;
+            Some((k.clone(), rt.to_string()))
+        })
+        .collect())
+}
+
+/// Resource `path` as `authed` reads it, as an `$encrypted:` arg only the job whose root is
+/// `job_id` can decrypt, so the stored args never hold its value. With `resource_type`, the
+/// resource must be of that type.
+pub async fn resource_for_job(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    path: &str,
+    resource_type: Option<&str>,
+    job_id: Uuid,
+) -> error::Result<Box<RawValue>> {
+    if let Some(resource_type) = resource_type {
+        let mut tx = user_db.clone().begin(authed).await?;
+        let actual = sqlx::query_scalar!(
+            "SELECT resource_type FROM resource WHERE path = $1 AND workspace_id = $2",
+            path,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if actual.as_deref() != Some(resource_type) {
+            return Err(Error::BadRequest(format!(
+                "Resource {path} is not a {resource_type} resource you can read"
+            )));
+        }
+    }
+    let db_with_authed = DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
+    let value = windmill_store::resources::get_resource_value_interpolated_internal(
+        &db_with_authed,
+        w_id,
+        path,
+        None,
+        None,
+        false,
+    )
+    .await?
+    .ok_or_else(|| Error::BadRequest(format!("Resource {path} not found or not allowed")))?;
+    encrypted_for_job(db, w_id, job_id, &value).await
+}
+
+/// `value` as an `$encrypted:` arg only the job whose root is `job_id` can decrypt. Reference
+/// text inside it is omitted: a flow step could move it into an argument the worker resolves.
+async fn encrypted_for_job(
+    db: &DB,
+    w_id: &str,
+    job_id: Uuid,
+    value: &serde_json::Value,
+) -> error::Result<Box<RawValue>> {
+    let value = omit_untrusted_interpolation(
+        HashMap::from([(String::new(), to_raw_value(value))]),
+        UNRESOLVED_RESOURCE,
+    )
+    .remove("")
+    .ok_or_else(|| Error::internal_err("an encrypted argument was dropped"))?;
+    let mc = build_crypt_with_key_suffix(db, w_id, &job_id.to_string()).await?;
+    let encrypted = encrypt(&mc, value.get());
+    Ok(to_raw_value(&format!("$encrypted:{encrypted}")))
+}
+
+/// Whether a run's args lose their references, by the rule of [`caller_run_args`].
+pub fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
+    run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username))
+        || restricted_caller(authed)
+}
+
+/// Whether `authed` is a token restricted by scopes the job it starts does not inherit, so the
+/// references in its args must not resolve with its owner's full rights.
+pub fn restricted_caller(authed: &ApiAuthed) -> bool {
+    let scopes = authed.scopes.as_deref();
+    authed.job_id.is_none()
+        && !is_effectively_unscoped(scopes)
+        && !scopes.is_some_and(|s| s.iter().any(|s| s == "mcp:all"))
 }
 
 /// `WM_END_USER_EMAIL` of a run started through a `/jobs/run*` route. `WM_EMAIL` names the
@@ -1441,6 +1671,17 @@ pub async fn run_flow<'c>(
     drop_unclaimable_run_lineage(db, w_id, &mut run_query, authed).await?;
     take_over_memory_turn(db, authed, w_id, flow_path, &run_query).await?;
     let on_behalf_of = flow_version_info.on_behalf_of(w_id, &db).await?;
+    let args = caller_run_args(
+        db,
+        &user_db,
+        authed,
+        w_id,
+        on_behalf_of.as_ref().filter(|_| tx_o.is_none()),
+        Some(RunSchema::Flow(flow_version_info.version)),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let FlowVersionInfo {
         version,
         tag,
@@ -1704,6 +1945,17 @@ pub async fn push_script_job_by_path_into_queue<'c>(
     let resolved_delete_secs = resolve_delete_after_secs(delete_after_use, delete_after_secs);
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
 
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_of.as_ref().filter(|_| tx_o.is_none()),
+        RunSchema::of(&job_payload),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
@@ -2011,5 +2263,41 @@ mod result_to_response_tests {
             msg.contains("\"content-type: image/svg+xml\"") && msg.contains("image/png"),
             "error must name the refused key and value and suggest a fix: {msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod caller_run_args_tests {
+    use super::*;
+
+    fn resolves(authed: &ApiAuthed, run_as: Option<&str>) -> bool {
+        let run_as = run_as.map(|p| OnBehalfOf { email: String::new(), permissioned_as: p.into() });
+        !omits_references(authed, run_as.as_ref())
+    }
+
+    #[test]
+    fn omits_only_for_another_identity_or_a_scoped_token() {
+        let alice = ApiAuthed { username: "alice".into(), ..Default::default() };
+        assert!(resolves(&alice, None));
+        assert!(resolves(&alice, Some("u/alice")));
+        assert!(!resolves(&alice, Some("u/bob")));
+
+        let scoped = ApiAuthed {
+            username: "alice".into(),
+            scopes: Some(vec!["jobs:run:scripts:u/alice/s".into()]),
+            ..Default::default()
+        };
+        assert!(!resolves(&scoped, None));
+        let tag_filter_only =
+            ApiAuthed { scopes: Some(vec!["if_jobs:filter_tags:t".into()]), ..scoped.clone() };
+        assert!(resolves(&tag_filter_only, None));
+        let mcp_all = ApiAuthed { scopes: Some(vec!["mcp:all".into()]), ..scoped.clone() };
+        assert!(resolves(&mcp_all, None));
+        assert!(!resolves(&mcp_all, Some("u/bob")));
+        let mcp_selection =
+            ApiAuthed { scopes: Some(vec!["mcp:scripts:u/alice/s".into()]), ..scoped.clone() };
+        assert!(!resolves(&mcp_selection, None));
+        let job = ApiAuthed { job_id: Some(Uuid::nil()), ..scoped };
+        assert!(resolves(&job, None));
     }
 }

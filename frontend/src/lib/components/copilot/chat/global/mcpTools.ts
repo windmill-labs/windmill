@@ -3,11 +3,11 @@ import { ResourceService, type GetMcpToolsResponse } from '$lib/gen'
 import { createToolDef } from '../shared'
 import { NONE, type SessionTool } from '../sessionCapabilities'
 import { enabledMcpPaths } from '$lib/components/mcp/enabledServers'
-import { isOwnOrSharedMcpPath, MCP_LIST_PER_PAGE, mcpViewer } from '$lib/components/mcp/ownServers'
+import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
+import { mcpUnavailableMessage } from './mcpUnavailable'
 import { MAX_ATTACHED_IMAGES, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
 import { modelSupportsVision } from '../../modelConfig'
-import { tryGetCurrentModel } from '$lib/aiStore'
-import type { GlobalToolHelpers } from './core'
+import { sessionModel } from './sessionModel'
 
 /**
  * Access to the MCP servers the user has connected (resources of type `mcp`)
@@ -100,19 +100,7 @@ export async function loadMcpServers(workspace: string): Promise<McpServer[]> {
 	const enabled = enabledMcpPaths(workspace)
 	if (enabled.length === 0) return []
 	try {
-		const [resources, viewer] = await Promise.all([
-			ResourceService.listResource({
-				workspace,
-				resourceType: 'mcp',
-				perPage: MCP_LIST_PER_PAGE
-			}),
-			mcpViewer(workspace)
-		])
-		return resources
-			.filter(
-				(r) => enabled.includes(r.path) && isOwnOrSharedMcpPath(r.path, r.extra_perms, viewer)
-			)
-			.map((r) => ({ path: r.path, editedAt: r.edited_at }))
+		return (await listVisibleMcpServers(workspace)).filter((s) => enabled.includes(s.path))
 	} catch (e) {
 		console.error('Failed to load MCP servers', e)
 		return []
@@ -178,9 +166,7 @@ async function resolveTool(
 ): Promise<{ server: McpServer; tool: McpToolDef } | { error: string }> {
 	const server = servers.find((s) => s.path === serverPath)
 	if (!server) {
-		return {
-			error: `Unknown MCP server "${serverPath}". Connected servers: ${servers.map((s) => s.path).join(', ')}`
-		}
+		return { error: await mcpUnavailableMessage(workspace, serverPath) }
 	}
 	const tools = await loadServerTools(workspace, server.path, server.editedAt)
 	const tool = tools.find((t) => t.name === toolName)
@@ -484,9 +470,7 @@ function createCallTool(servers: McpServer[], mode: 'read' | 'write'): SessionTo
 				return bounded({ success: false, error })
 			}
 			toolCallbacks.setToolStatus(toolId, { content: `Calling ${parsed.tool}...` })
-			// Re-read per call: the session's model can change between turns.
-			const sessionAi = (helpers as GlobalToolHelpers | undefined)?.sessionAi
-			const model = sessionAi ? sessionAi().model : tryGetCurrentModel()
+			const model = sessionModel(helpers)
 			const { result, images } = await executeTool(
 				workspace,
 				resolved.server,

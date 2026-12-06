@@ -23,9 +23,10 @@ use windmill_common::ssrf::{
 };
 use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCheckResult};
 
+use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::rename_vault_secret;
 use crate::var_resource_cache::{auth_identity, cache_resource, get_cached_resource};
-use crate::variables::{describe_authed, describe_extra_perms};
+use crate::variables::{access_denied_message, folder_perms_of};
 use windmill_common::utils::{
     check_proper_path, check_proper_type_name, escape_ilike_pattern, sanitize_db_error,
     BulkDeleteRequest,
@@ -194,6 +195,14 @@ pub struct ListableResource {
     /// The OAuth scopes the linked account was connected with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
+    /// The OAuth client the linked account refreshes through, which a reconnect goes through
+    /// again (a `_sandbox` client included).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// The linked account came through the workspace's own OAuth app, which a reconnect uses
+    /// again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_workspace_integration: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
     /// Labels inherited from the parent folder, computed at read time.
@@ -379,6 +388,8 @@ async fn list_resources(
             "account.refresh_error",
             "account.grant_type",
             "account.scopes",
+            "account.client",
+            "account.is_workspace_integration",
             "resource.created_by",
             "resource.edited_at",
             "resource.labels",
@@ -582,6 +593,8 @@ async fn list_resources(
                 refresh_error: None,
                 account: None,
                 scopes: None,
+                client: None,
+                is_workspace_integration: None,
                 labels,
                 // No deployed row to inherit folder labels from.
                 inherited_labels: None,
@@ -616,7 +629,8 @@ async fn get_resource(
         resource.labels,
         folder_labels(resource.workspace_id, resource.path) as \"inherited_labels?\",
         (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,
-        account.refresh_error, account.scopes as \"scopes?\",
+        account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",
+        account.is_workspace_integration as \"is_workspace_integration?\",
         variable.path IS NOT NULL as is_linked,
         variable.is_oauth as \"is_oauth?\",
         variable.account,
@@ -661,10 +675,16 @@ async fn get_resource(
 }
 
 async fn exists_resource(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
+    // App embed and guest tokens carry only `resources:run`, which grants resource
+    // metadata (this route included) but never values; see `resource_metadata_route_allowed`.
+    if let Err(e) = check_scopes(&authed, || format!("resources:read:{}", path)) {
+        check_scopes(&authed, || format!("resources:run:{}", path)).map_err(|_| e)?;
+    }
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
@@ -724,33 +744,14 @@ pub async fn explain_resource_perm_error(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Resource {} not found", path)))?;
-    if path.starts_with("f/") {
-        let folder = path.split("/").nth(1).ok_or_else(|| {
-            Error::BadRequest(format!(
-                "path {} should have at least 2 components separated by /",
-                path
-            ))
-        })?;
-        let folder_extra_perms = sqlx::query_scalar!(
-            "SELECT extra_perms from folder WHERE name = $1 AND workspace_id = $2",
-            folder,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?;
-        return Err(Error::NotAuthorized(format!(
-            "Resource exists but you don't have access to it:\nresource perms: {}\nfolder perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_extra_perms(folder_extra_perms.as_ref()),
-            describe_authed(Some(authed))
-        )));
-    } else {
-        return Err(Error::NotAuthorized(format!(
-            "Resource exists but you don't have access to it:\nresource perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_authed(Some(authed))
-        )));
-    }
+    let folder_perms = folder_perms_of(path, w_id, db).await?;
+    Err(Error::NotAuthorized(access_denied_message(
+        "resource",
+        path,
+        &extra_perms,
+        folder_perms.as_ref().map(Option::as_ref),
+        Some(authed),
+    )))
 }
 
 async fn custom_component(
@@ -790,6 +791,11 @@ async fn get_resource_value_interpolated(
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:read:{}", path))?;
 
+    if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+        return custom_instance_db_value(&authed, &db, dbname)
+            .await
+            .map(|v| Json(Some(v)));
+    }
     let db_with_opt_authed =
         DbWithOptAuthed::from_authed(&authed, db.clone(), Some(user_db.clone()));
     get_resource_value_interpolated_internal(
@@ -804,6 +810,47 @@ async fn get_resource_value_interpolated(
     .map(|success| Json(success))
 }
 
+/// The instance database's own credentials for `CUSTOM_INSTANCE_DB/<dbname>`. Only reachable from
+/// a route where the caller names that path in their own request: a lookup made on someone's
+/// behalf (an app's inputs resolved as its viewer, a resource value's references) must never
+/// reach it, so `get_resource_value_interpolated_internal` does not serve it.
+pub async fn custom_instance_db_value(
+    authed: &ApiAuthed,
+    db: &DB,
+    dbname: &str,
+) -> Result<serde_json::Value> {
+    // A job's WM_TOKEN must never reach this superadmin-only path even if it runs on behalf of a
+    // superadmin. Read the job provenance from the *authenticated* identity, never a
+    // caller-supplied `job_id` param.
+    if authed.job_id.is_some() {
+        return Err(Error::NotAuthorized(
+            "CUSTOM_INSTANCE_DB cannot be resolved from a job token ($WM_TOKEN)".to_string(),
+        ));
+    }
+    if authed.super_admin_withheld {
+        return Err(Error::NotAuthorized(
+            "CUSTOM_INSTANCE_DB requires a token carrying superadmin rights".to_string(),
+        ));
+    }
+    require_super_admin_email(db, &authed.email).await?;
+    let mut pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
+    pg_creds.dbname = dbname.to_string();
+    serde_json::to_value(&pg_creds)
+        .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))
+}
+
+/// Refuses `CUSTOM_INSTANCE_DB/<db>` on a lookup that is not the caller's own request for it.
+fn refuse_custom_instance_db(path: &str) -> Result<()> {
+    match path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+        Some(dbname) => Err(Error::BadRequest(format!(
+            "CUSTOM_INSTANCE_DB/{dbname} is resolved only when a superadmin requests it directly. \
+             It cannot be an app input or be referenced from another resource; create a \
+             postgresql resource with those credentials instead."
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub async fn get_resource_value_interpolated_internal<'a>(
     db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
     workspace: &str,
@@ -812,25 +859,7 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     token_for_context: Option<&str>,
     allow_cache: bool,
 ) -> Result<Option<serde_json::Value>> {
-    // This is a special syntax to help debugging custom instance databases
-    if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
-        // A job's WM_TOKEN must never reach this superadmin-only path even if it
-        // runs on behalf of a superadmin (GHSA-hfh4-cx4h-3fcr). Read the job
-        // provenance from the *authenticated* identity, never the caller-supplied
-        // `job_id` param (which comes from an untrusted query string).
-        if db_with_opt_authed.authed().and_then(|a| a.job_id).is_some() {
-            return Err(Error::NotAuthorized(
-                "CUSTOM_INSTANCE_DB cannot be resolved from a job token ($WM_TOKEN)".to_string(),
-            ));
-        }
-        require_super_admin_email(db_with_opt_authed.db(), &db_with_opt_authed.email()).await?;
-        let mut pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
-        pg_creds.dbname = dbname.to_string();
-        let pg_creds = serde_json::to_value(&pg_creds)
-            .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))?;
-        return Ok(Some(pg_creds));
-    }
-
+    refuse_custom_instance_db(path)?;
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
@@ -1032,6 +1061,7 @@ pub async fn transform_json_value_tracked(
                     "Invalid resource path: {path}"
                 )));
             }
+            refuse_custom_instance_db(path)?;
             check_interpolation_scope(db_with_opt_authed, "resources", path, None)?;
             let mut tx: Transaction<'_, Postgres> = db_with_opt_authed.begin().await?;
             let v = sqlx::query_scalar!(
@@ -1276,16 +1306,15 @@ async fn create_resource(
     check_scopes(&authed, || format!("resources:write:{}", resource.path))?;
     check_proper_path(&resource.path)?;
     check_proper_type_name(&resource.resource_type)?;
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        &w_id,
-        AuditAuthorable::username(&authed),
-        &authed.groups,
-        authed.is_admin,
-        &db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
+    let only_as_deployed_job = check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
+    // Marking a resource workspace-specific also marks the variables its value links: that
+    // changes existing items' configuration.
+    if only_as_deployed_job && resource.ws_specific == Some(true) {
+        return Err(Error::PermissionDenied(
+            "a job may create a resource under the workspace's deploy rules, but not mark it \
+             workspace-specific"
+                .to_string(),
+        ));
     }
     if *CLOUD_HOSTED {
         let nb_resources = sqlx::query_scalar!(
@@ -1318,7 +1347,9 @@ async fn create_resource(
 
     let mut tx = user_db.begin(&authed).await?;
 
-    let update_if_exists = q.update_if_exists.unwrap_or(false);
+    // An upsert over an existing resource rewrites its type and description, which is
+    // configuration: a job past the rules only as deployed code may create, not overwrite.
+    let update_if_exists = q.update_if_exists.unwrap_or(false) && !only_as_deployed_job;
     if !update_if_exists {
         check_path_conflict(&mut tx, &w_id, &resource.path).await?;
     }
@@ -2223,6 +2254,10 @@ async fn update_resource(
             .await?;
 
             if let Some(var) = linked_var {
+                // The variable moves with the resource, so a scoped token needs write access to it
+                // at both paths.
+                check_scopes(&authed, || format!("variables:write:{}", path))?;
+                check_scopes(&authed, || format!("variables:write:{}", npath))?;
                 if var.is_secret {
                     // Check if this is a Vault-stored secret and rename it
                     if let Some(new_value) =
@@ -2499,6 +2534,7 @@ async fn update_resource_value(
 ) -> Result<String> {
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:write:{}", path))?;
+    check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     set_resource_value(
         &authed,
         &db,
@@ -2593,17 +2629,21 @@ async fn resolve_agent_on_behalf_of(
 }
 
 /// Held until the write commits: whether a value is resolved as an agent's depends on the type
-/// read after this, and a concurrent retype into an agent must not land between the two.
+/// read after this, and a concurrent retype into an agent must not land between the two. A
+/// missing row is refused rather than passed over: nothing would be locked, and a resource
+/// created meanwhile would take a write judged against no type at all.
 async fn lock_resource_row(
     tx: &mut Transaction<'_, Postgres>,
     w_id: &str,
     path: &str,
 ) -> Result<()> {
-    sqlx::query("SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE")
-        .bind(w_id)
-        .bind(path)
-        .execute(&mut **tx)
-        .await?;
+    let locked =
+        sqlx::query("SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE")
+            .bind(w_id)
+            .bind(path)
+            .fetch_optional(&mut **tx)
+            .await?;
+    not_found_if_none(locked, "Resource", path)?;
     Ok(())
 }
 
@@ -2625,7 +2665,8 @@ async fn resolve_agent_raw_value(
 
 /// Write a resource's value and run everything that has to follow it: a version row, the audit
 /// entry, deployment metadata, the webhook, and dependent CI tests. Shared with version restore
-/// so a restored value is indistinguishable downstream from any other edit.
+/// so a restored value is indistinguishable downstream from any other edit. The deploy rules are
+/// the callers' to check: a deployed job may update a value under them, but not restore one.
 async fn set_resource_value(
     authed: &ApiAuthed,
     db: &DB,
@@ -2636,17 +2677,6 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        w_id,
-        AuditAuthorable::username(authed),
-        &authed.groups,
-        authed.is_admin,
-        db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
-    }
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
@@ -3014,6 +3044,17 @@ async fn restore_resource_version(
     tx.commit().await?;
 
     check_scopes(&authed, || format!("resources:write:{}", row.path))?;
+    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+        &w_id,
+        AuditAuthorable::username(&authed),
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?
+    {
+        return Err(Error::PermissionDenied(msg));
+    }
 
     // Writes the old value forward as a new version rather than rewinding, so the history stays
     // append-only, the restore is itself attributable, and the restore can be undone in turn.
@@ -3509,6 +3550,8 @@ async fn create_resource_type(
     Path(w_id): Path<String>,
     Json(resource_type): Json<CreateResourceType>,
 ) -> Result<(StatusCode, String)> {
+    // Resource types are shared by the whole workspace, so a path-scoped token cannot write them.
+    check_scopes(&authed, || "resources:write".to_string())?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -3620,6 +3663,7 @@ async fn delete_resource_type(
     Path((w_id, name)): Path<(String, String)>,
 ) -> Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
+    check_scopes(&authed, || "resources:write".to_string())?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -3684,6 +3728,7 @@ async fn update_resource_type(
     Path((w_id, name)): Path<(String, String)>,
     Json(ns): Json<EditResourceType>,
 ) -> Result<String> {
+    check_scopes(&authed, || "resources:write".to_string())?;
     use sql_builder::prelude::*;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,

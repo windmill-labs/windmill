@@ -8,8 +8,9 @@
 use anyhow::Context;
 use monitor::{
     flush_pending_log_files_to_object_store, load_base_url, load_otel,
-    reload_critical_alerts_on_db_oversize, reload_delete_logs_periodically_setting,
-    reload_indexer_config, reload_instance_python_version_setting, reload_maven_repos_setting,
+    reload_cran_repo_url_setting, reload_critical_alerts_on_db_oversize,
+    reload_delete_logs_periodically_setting, reload_indexer_config,
+    reload_instance_python_version_setting, reload_maven_repos_setting,
     reload_maven_settings_xml_setting, reload_no_default_maven_setting,
     reload_nuget_config_setting, reload_powershell_repo_pat_setting,
     reload_powershell_repo_url_setting, reload_ruby_repos_setting,
@@ -61,14 +62,15 @@ use windmill_common::{
         OAUTH_SETTING, OTEL_SETTING, OTEL_TRACES_RETENTION_SECS_SETTING,
         OTEL_TRACING_PROXY_SETTING, PIP_INDEX_URL_SETTING, POWERSHELL_REPO_PAT_SETTING,
         POWERSHELL_REPO_URL_SETTING, PREVIEW_TAGS_OVERRIDE_SETTING, REQUEST_SIZE_LIMIT_SETTING,
-        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, RESTART_COORDINATION_SETTING,
-        RETENTION_PERIOD_SECS_OVERRIDES_SETTING, RETENTION_PERIOD_SECS_SETTING, RUBY_REPOS_SETTING,
-        SAML_METADATA_SETTING, SANDBOX_IMAGE_CACHE_MAX_MB_SETTING,
-        SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING, SANDBOX_IMAGE_MAX_SIZE_MB_SETTING,
-        SANDBOX_IMAGE_PULL_POLICY_SETTING, SANDBOX_REGISTRY_AUTH_SETTING, SCIM_TOKEN_SETTING,
-        SERVICE_LOG_RETENTION_SECS_SETTING, SMTP_SETTING, STORE_AUDIT_LOGS_S3_SETTING,
-        SYNC_HUB_RESOURCE_TYPES_DAILY_SETTING, TEAMS_SETTING, TIMEOUT_WAIT_RESULT_SETTING,
-        UV_EXCLUDE_NEWER_SETTING, UV_INDEX_STRATEGY_SETTING, UV_PYTHON_INSTALL_MIRROR_SETTING,
+        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, REQUIRE_TOTP_SETTING,
+        RESTART_COORDINATION_SETTING, RETENTION_PERIOD_SECS_OVERRIDES_SETTING,
+        RETENTION_PERIOD_SECS_SETTING, RUBY_REPOS_SETTING, SAML_METADATA_SETTING,
+        SANDBOX_IMAGE_CACHE_MAX_MB_SETTING, SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING,
+        SANDBOX_IMAGE_MAX_SIZE_MB_SETTING, SANDBOX_IMAGE_PULL_POLICY_SETTING,
+        SANDBOX_REGISTRY_AUTH_SETTING, SCIM_TOKEN_SETTING, SERVICE_LOG_RETENTION_SECS_SETTING,
+        SMTP_SETTING, STORE_AUDIT_LOGS_S3_SETTING, SYNC_HUB_RESOURCE_TYPES_DAILY_SETTING,
+        TEAMS_SETTING, TIMEOUT_WAIT_RESULT_SETTING, UV_EXCLUDE_NEWER_SETTING,
+        UV_INDEX_STRATEGY_SETTING, UV_PYTHON_INSTALL_MIRROR_SETTING,
         WORKSPACE_FAIRNESS_DURATION_SECS_SETTING, WORKSPACE_FAIRNESS_ENABLED_SETTING,
         WORKSPACE_FAIRNESS_MAX_PERCENT_SETTING, WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING,
         WORKSPACE_MAX_QUEUED_JOBS_SETTING, WORKSPACE_REGISTRIES_SETTING,
@@ -136,14 +138,15 @@ use crate::monitor::{
     load_dev_workspace_isolation_skip_non_dev_forks, load_dev_workspace_tag_suffix,
     load_disable_password_login, load_fork_workspace_tag_append_fork_suffix, load_keep_job_dir,
     load_mcp_disable_token_query_param, load_metrics_debug_enabled, load_preview_tags_override,
-    load_require_preexisting_user, load_retention_period_overrides, load_tag_per_workspace_enabled,
-    load_tag_per_workspace_workspaces, load_workspace_fairness_duration_secs,
-    load_workspace_fairness_enabled, load_workspace_fairness_max_percent,
-    load_workspace_fairness_min_total, load_workspace_max_queued_jobs, monitor_db,
-    reload_app_workspaced_route_setting, reload_audit_log_retention_days_setting,
-    reload_base_url_setting, reload_bun_install_min_release_age_setting,
-    reload_bunfig_install_scopes_setting, reload_cargo_registries_setting,
-    reload_critical_alert_mute_ui_setting, reload_critical_alert_mute_zombie_job_restart_setting,
+    load_require_preexisting_user, load_require_totp, load_retention_period_overrides,
+    load_tag_per_workspace_enabled, load_tag_per_workspace_workspaces,
+    load_workspace_fairness_duration_secs, load_workspace_fairness_enabled,
+    load_workspace_fairness_max_percent, load_workspace_fairness_min_total,
+    load_workspace_max_queued_jobs, monitor_db, reload_app_workspaced_route_setting,
+    reload_audit_log_retention_days_setting, reload_base_url_setting,
+    reload_bun_install_min_release_age_setting, reload_bunfig_install_scopes_setting,
+    reload_cargo_registries_setting, reload_critical_alert_mute_ui_setting,
+    reload_critical_alert_mute_zombie_job_restart_setting,
     reload_critical_alerts_on_token_expiry_setting, reload_critical_error_channels_setting,
     reload_extra_pip_index_url_setting, reload_http_route_default_allowed_origins_setting,
     reload_http_route_workspaced_route_setting, reload_hub_api_secret_setting,
@@ -534,7 +537,9 @@ async fn windmill_main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("RUST_LOG", "info") }
     }
 
-    if let Err(_e) = rustls::crypto::ring::default_provider().install_default() {
+    // aws-lc-rs, not ring: it is the provider that offers the hybrid post-quantum key exchange
+    // (X25519MLKEM768), and every rustls client that does not pick its own provider uses this one.
+    if let Err(_e) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
         println!("Failed to install rustls crypto provider");
     }
 
@@ -1260,6 +1265,9 @@ Windmill Community Edition {GIT_VERSION}
         #[cfg(all(feature = "private", feature = "enterprise"))]
         let otel_killpill_rx = killpill_rx.resubscribe();
 
+        if !(server_mode || mcp_mode || indexer_mode) {
+            windmill_common::client_ip::serve_local_jobs_only();
+        }
         let server_f = async {
             if !is_agent {
                 if let Some(db) = conn.as_sql() {
@@ -1614,6 +1622,23 @@ Windmill Community Edition {GIT_VERSION}
         // internal url so the workers get past that oneshot before it builds its router.
         // Ordering `server_f` first makes them wait out the whole build instead.
         if mcp_mode {
+            // No monitor loop delivers setting changes here, and the MCP server enforces token IP
+            // allowlists too: a proxy the main API stopped trusting must not stay trusted here.
+            if let Some(db) = conn.as_sql() {
+                let db = db.clone();
+                let mut killpill_rx = killpill_tx.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = killpill_rx.recv() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(*LISTEN_NEW_EVENTS_INTERVAL_SEC)) => {
+                                windmill_common::client_ip::reload(&db).await;
+                                windmill_common::instance_ip_allowlist::reload(&db).await;
+                            }
+                        }
+                    }
+                });
+            }
             futures::try_join!(workers_f, server_f)?;
         } else {
             futures::try_join!(
@@ -1839,6 +1864,10 @@ async fn process_notify_event(
             );
             windmill_api::auth::invalidate_token_from_cache(payload);
         }
+        "notify_workspace_auth_reset" => {
+            tracing::info!("Workspace id {payload} freed, dropping its cached identities");
+            windmill_api::auth::invalidate_workspace_from_cache(payload);
+        }
         "notify_user_email_change" => {
             // `<workspace_id>:<username>`, or `*:<username>` from a `password` change, which
             // knows the name but no workspace. Workspace ids can't contain ':'.
@@ -2044,6 +2073,9 @@ async fn process_notify_event(
                 MAVEN_SETTINGS_XML_SETTING => reload_maven_settings_xml_setting(conn).await,
                 NO_DEFAULT_MAVEN_SETTING => reload_no_default_maven_setting(conn).await,
                 RUBY_REPOS_SETTING => reload_ruby_repos_setting(conn).await,
+                windmill_common::global_settings::CRAN_REPO_URL_SETTING => {
+                    reload_cran_repo_url_setting(conn).await
+                }
                 CARGO_REGISTRIES_SETTING => reload_cargo_registries_setting(conn).await,
                 WORKSPACE_REGISTRIES_SETTING => reload_workspace_registries_setting(conn).await,
                 HUB_API_SECRET_SETTING => reload_hub_api_secret_setting(conn).await,
@@ -2070,6 +2102,12 @@ async fn process_notify_event(
                 DISABLE_PASSWORD_LOGIN_SETTING => {
                     load_disable_password_login(db).await;
                 }
+                REQUIRE_TOTP_SETTING => {
+                    load_require_totp(db).await;
+                }
+                k if windmill_common::client_ip::SETTING_KEYS.contains(&k) => {
+                    windmill_common::client_ip::reload(db).await;
+                }
                 windmill_common::global_settings::WORKSPACE_ROLES_SETTING => {
                     windmill_common::roles::invalidate_all_roles_cache();
                 }
@@ -2078,6 +2116,9 @@ async fn process_notify_event(
                 }
                 windmill_common::global_settings::MCP_EXTERNAL_IDP_SETTING => {
                     crate::monitor::load_mcp_external_idp(db).await;
+                }
+                windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING => {
+                    windmill_common::instance_ip_allowlist::reload(db).await;
                 }
                 API_BASE_URL_SETTING => {
                     load_api_base_url(db).await;

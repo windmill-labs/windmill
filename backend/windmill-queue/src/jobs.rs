@@ -771,7 +771,8 @@ where
 /// Carries the authority of the deploy, which every caller has authorized: it cancels and pushes
 /// runs at `script_path` without an `Authed` of its own. A replacement runs as the deployed
 /// version's identity when it names one and otherwise as the identity of the run it replaces, and
-/// a run only moves to a tag that identity may use.
+/// a run only moves to a tag that identity may use. A run that has its identity from its own
+/// version's `on_behalf_of` only moves when the deploy names one too or comes from that identity.
 ///
 /// Errors are logged, never returned: a deploy stands whatever happens to the runs of its earlier
 /// versions.
@@ -856,7 +857,7 @@ async fn restart_perpetual_runs_at_path(
         "SELECT q.id AS \"id!\", j.created_by, j.permissioned_as, j.permissioned_as_email, \
          j.trigger, j.trigger_kind AS \"trigger_kind: TriggerKindLabel\", j.preprocessed, \
          j.args AS \"args: sqlx::types::Json<HashMap<String, Box<RawValue>>>\", \
-         p.job_token_scopes AS \"job_token_scopes?\" \
+         p.job_token_scopes AS \"job_token_scopes?\", s.on_behalf_of AS version_on_behalf_of \
          FROM v2_job_queue q JOIN v2_job j USING (id) \
          JOIN script s ON s.workspace_id = j.workspace_id AND s.hash = j.runnable_id \
          LEFT JOIN job_perms p ON p.job_id = q.id \
@@ -925,6 +926,8 @@ struct PerpetualRunToRestart {
     args: Option<sqlx::types::Json<HashMap<String, Box<RawValue>>>>,
     /// Its effective token scopes: the replacement never holds a wider token.
     job_token_scopes: Option<Vec<String>>,
+    /// The identity its own version runs as, if that version names one.
+    version_on_behalf_of: Option<String>,
 }
 
 /// What every run at the path moves to.
@@ -947,10 +950,36 @@ async fn restart_perpetual_run(
     let RestartOnVersion { payload, tag, timeout, dedicated_worker, on_behalf_of } = version;
     let (email, permissioned_as) = match on_behalf_of {
         Some(obo) => (obo.email.clone(), obo.permissioned_as.clone()),
-        None => (
-            run.permissioned_as_email.clone(),
-            run.permissioned_as.clone(),
-        ),
+        None => {
+            // That identity belongs to the code of the run's own version: another deployer's
+            // code must not inherit it.
+            if let Some(obo) = run.version_on_behalf_of.as_deref().filter(|obo| {
+                *obo != windmill_common::users::username_to_permissioned_as(deployed_by)
+            }) {
+                tracing::warn!(
+                    "Perpetual run {} stays on its version: it runs as its version's \
+                     on_behalf_of and the deployed version of {script_path} names none",
+                    run.id
+                );
+                append_logs(
+                    &run.id,
+                    w_id,
+                    format!(
+                        "\nThis perpetual run keeps its current version: that version runs as \
+                         {obo}, and the version deployed by {deployed_by} sets no run on behalf \
+                         of. Redeploy with run on behalf of {obo}, have {obo} deploy it, or \
+                         cancel and restart the run.\n"
+                    ),
+                    &Connection::from(db.clone()),
+                )
+                .await;
+                return Ok(());
+            }
+            (
+                run.permissioned_as_email.clone(),
+                run.permissioned_as.clone(),
+            )
+        }
     };
     let args = run.args.clone().map(|args| args.0).unwrap_or_default();
     // The run's own tag was checked when the loop started; the deployed version's has not
@@ -3720,7 +3749,7 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
     // `$res:` references, which is how the handler gets its token.
     let mut extra = omit_untrusted_interpolation(
         serde_json::from_value(serde_json::to_value(expiring)?)?,
-        "The following resource has been omitted for security reasons: ",
+        windmill_common::variables::UNRESOLVED_RESOURCE,
     );
 
     if let Some(args_v) = extra_args {
@@ -3881,10 +3910,7 @@ fn sanitize_result<T: Serialize + Send + Sync>(result: Json<&T>) -> HashMap<Stri
     let as_str = serde_json::to_string(result.0).unwrap_or_else(|_| "{}".to_string());
     let args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
         .unwrap_or_else(|_| [("error".to_string(), RawValue::from_string(as_str).unwrap())].into());
-    omit_untrusted_interpolation(
-        args,
-        "The following resource has been omitted for security reasons: ",
-    )
+    omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
 }
 
 // #[derive(Serialize)]
@@ -6598,10 +6624,7 @@ impl PushArgsOwned {
     /// some trigger pushes carry args their author wrote, whose references must resolve.
     pub fn omit_untrusted_interpolation(self) -> Self {
         let omit = |args| {
-            omit_untrusted_interpolation(
-                args,
-                "The following resource has been omitted for security reasons: ",
-            )
+            omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
         };
         PushArgsOwned { args: omit(self.args), extra: self.extra.map(omit) }
     }
@@ -6791,6 +6814,7 @@ pub async fn push<'c, 'd>(
 async fn fetch_pushed_flow_version(
     tx: &mut PushIsolationLevel<'_>,
     db: &Pool<Postgres>,
+    workspace_id: &str,
     version: i64,
 ) -> error::Result<Arc<FlowData>> {
     // Do not use the lite version unless all workers are updated.
@@ -6802,12 +6826,16 @@ async fn fetch_pushed_flow_version(
     macro_rules! fetch {
         ($e:expr) => {
             if lite {
-                match cache::flow::fetch_version_lite($e, version).await {
+                match cache::flow::fetch_version_lite($e, workspace_id, version).await {
                     Ok(data) => Ok(data),
-                    Err(_) => cache::flow::fetch_version($e, version).await,
+                    Err(_) => cache::flow::fetch_version($e, workspace_id, version)
+                        .await
+                        .and_then(cache::flow::as_run_version),
                 }
             } else {
-                cache::flow::fetch_version($e, version).await
+                cache::flow::fetch_version($e, workspace_id, version)
+                    .await
+                    .and_then(cache::flow::as_run_version)
             }
         };
     }
@@ -7266,7 +7294,7 @@ async fn push_inner<'c, 'd>(
             ..Default::default()
         },
         JobPayload::FlowNode { id, path, no_inherited_flow_env } => {
-            let data = cache::flow::fetch_flow(db, id).await?;
+            let data = cache::flow::fetch_flow(db, workspace_id, id).await?;
             let value = data.value();
             let status = Some(FlowStatus { no_inherited_flow_env, ..FlowStatus::new(value) });
             // Keep inserting `value` if not all workers are updated.
@@ -7433,7 +7461,7 @@ async fn push_inner<'c, 'd>(
             let value_o = if !MIN_VERSION_IS_AT_LEAST_1_440.met().await && !skip_compat {
                 let mut ntx = tx.into_tx().await?;
                 // The version has been inserted only within the transaction.
-                let data = cache::flow::fetch_version(&mut *ntx, version).await?;
+                let data = cache::flow::fetch_version(&mut *ntx, workspace_id, version).await?;
                 tx = PushIsolationLevel::Transaction(ntx);
                 Some(data.value().clone())
             } else {
@@ -7798,7 +7826,7 @@ async fn push_inner<'c, 'd>(
             labels,
             job_token_scopes,
         } => {
-            let data = fetch_pushed_flow_version(&mut tx, db, version).await?;
+            let data = fetch_pushed_flow_version(&mut tx, db, workspace_id, version).await?;
 
             let mut value = data.value().clone();
             refuse_step_scopes_on_outdated_workers(&value).await?;
@@ -8445,6 +8473,11 @@ async fn push_inner<'c, 'd>(
             INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
             values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
             ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
+        ),
+        inserted_job_token AS (
+            INSERT INTO job_token (job_id, workspace_id, token_prefix)
+            SELECT $1, $2, $49::varchar WHERE EXISTS (SELECT 1 FROM token WHERE token_prefix = $49::varchar)
+            ON CONFLICT (job_id) DO NOTHING
         )
         INSERT INTO v2_job_queue
             (workspace_id, id, running, scheduled_for, started_at, tag, priority, cache_ignore_s3_path, runnable_settings_handle)
@@ -8505,6 +8538,10 @@ async fn push_inner<'c, 'd>(
         // From the pusher's identity, not `job_authed`: a run on behalf of another identity
         // re-fetches its permissions, but was still started through the same client.
         authed.and_then(|a| a.mcp_client.as_deref()),
+        // Recorded only when a token row has this prefix (the statement checks): a guest JWT
+        // carries the JWT's own first characters, the same for every guest. The length check
+        // spares that lookup to the `job-span-<id>` of the steps workers push.
+        token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -9013,6 +9050,7 @@ fn create_restarted_module(
                     index: branch_or_iteration_n - 1,
                     itered: None,
                     itered_len: None,
+                    failure_threshold: None,
                 }),
                 flow_jobs: Some(new_flow_jobs),
                 flow_jobs_success: new_flow_jobs_success,
@@ -9133,7 +9171,9 @@ pub async fn fetch_restart_flow_version(
             "flow version {version} is not a version of flow {flow_path} in workspace {workspace_id}"
         )));
     }
-    cache::flow::fetch_version(db, version).await
+    cache::flow::fetch_version(db, workspace_id, version)
+        .await
+        .and_then(cache::flow::as_run_version)
 }
 
 // A restart copies the steps before the restart step as completed, and the worker only gates the
@@ -9231,6 +9271,7 @@ async fn restarted_flows_resolution(
     } else {
         cache::job::fetch_flow_or_preview(
             db,
+            workspace_id,
             &row.job_kind,
             row.script_hash,
             &completed_flow_id,
@@ -9439,6 +9480,8 @@ async fn restarted_flows_resolution(
 // Wrapper struct to send both job and optional flow_runners to dedicated workers
 pub struct DedicatedWorkerJob {
     pub job: Arc<MiniPulledJob>,
+    /// The job's own token.
+    pub token: String,
     pub flow_runners: Option<Arc<FlowRunners>>,
     pub done_tx: Option<oneshot::Sender<()>>,
 }
@@ -9448,6 +9491,22 @@ pub struct FlowRunners {
     pub runners: HashMap<String, Sender<DedicatedWorkerJob>>,
     pub handles: Vec<JoinHandle<()>>,
     pub job_id: Uuid,
+    /// What the jobs of the flow's own steps have as `flow_innermost_root_job`.
+    pub root_job: Uuid,
+    pub permissioned_as: String,
+}
+
+impl FlowRunners {
+    /// The runner of a job's step. Step ids are unique within a flow only, and the jobs of a
+    /// flow the loop calls also come with the loop's runners.
+    pub fn for_job(&self, job: &MiniPulledJob) -> Option<&Sender<DedicatedWorkerJob>> {
+        if job.flow_innermost_root_job != Some(self.root_job)
+            || job.permissioned_as != self.permissioned_as
+        {
+            return None;
+        }
+        self.runners.get(job.flow_step_id.as_ref()?)
+    }
 }
 
 impl Drop for FlowRunners {

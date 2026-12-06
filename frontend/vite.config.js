@@ -253,7 +253,13 @@ function assertAiEngineFreeAppShell() {
 		generateBundle(_options, bundle) {
 			if (!isClientBuild(bundle)) return
 			for (const entry of entries) {
-				assertStaticClosureExcludes(this, bundle, entry, forbidden, 'sessionRuntimeRegistry.svelte.ts')
+				assertStaticClosureExcludes(
+					this,
+					bundle,
+					entry,
+					forbidden,
+					'sessionRuntimeRegistry.svelte.ts'
+				)
 			}
 		}
 	}
@@ -323,6 +329,21 @@ const cookieDomain = isolateDevAuth ? '' : 'localhost'
 // The readable hint the backend mirrors from the session cookie (session_hint.rs), renamed
 // with it so that one worktree's login does not stand for another's session.
 const sessionHintCookie = isolateDevAuth ? `${authCookie}_hint` : 'wm_session'
+
+// `changeOrigin` rewrites Host to the backend's, so pass on the host the browser addressed:
+// over plain http to a LAN or Tailscale address there is no Sec-Fetch-Site, and the backend's
+// cross-site check (request_site.rs) then matches Origin against the hosts it can see.
+function forwardHost(proxy) {
+	proxy.on('proxyReq', (proxyReq, req) => {
+		if (req.headers.host && !req.headers['x-forwarded-host'])
+			proxyReq.setHeader('x-forwarded-host', req.headers.host)
+	})
+}
+
+function configureApiProxy(proxy) {
+	forwardHost(proxy)
+	isolateAuthCookie(proxy)
+}
 
 function isolateAuthCookie(proxy) {
 	if (!isolateDevAuth) return
@@ -434,11 +455,13 @@ const config = {
 			]
 		},
 		cors: { origin: '*' },
-		// `windmill-chat` (svelte.config.js alias) lives outside the frontend root.
+		// The `windmill-chat` and `windmill-utils-internal` aliases (svelte.config.js) live
+		// outside the frontend root.
 		fs: {
 			allow: [
 				searchForWorkspaceRoot(process.cwd()),
-				fileURLToPath(new URL('../chat-sdk', import.meta.url))
+				fileURLToPath(new URL('../chat-sdk', import.meta.url)),
+				fileURLToPath(new URL('../cli/windmill-utils-internal', import.meta.url))
 			]
 		},
 		proxy: {
@@ -446,7 +469,7 @@ const config = {
 				target: remoteUrl,
 				changeOrigin: true,
 				cookieDomainRewrite: cookieDomain,
-				configure: isolateAuthCookie
+				configure: configureApiProxy
 			},
 			'^/api/w/[^/]+/s3_proxy/.*': {
 				target: remoteUrl,
@@ -466,7 +489,7 @@ const config = {
 				target: remoteUrl,
 				changeOrigin: true,
 				cookieDomainRewrite: cookieDomain,
-				configure: isolateAuthCookie
+				configure: configureApiProxy
 			},
 			'^/ws/.*': {
 				target: process.env.REMOTE_LSP ?? process.env.REMOTE_EXTRA ?? 'https://app.windmill.dev',
@@ -556,6 +579,13 @@ const config = {
 						{
 							name: 'gen-config',
 							test: /[\\/]src[\\/]lib[\\/]gen[\\/]core[\\/]OpenAPI\.ts$/,
+							priority: 1
+						},
+						// Imported by the generated client and by the public app routes alike, and
+						// importing nothing: left alone they land in a chunk those routes may not load.
+						{
+							name: 'url-helpers',
+							test: /[\\/]src[\\/]lib[\\/](apiPathParams|navigationTarget)\.ts$/,
 							priority: 1
 						},
 						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/ }

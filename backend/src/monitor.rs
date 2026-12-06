@@ -75,8 +75,8 @@ use windmill_common::{
         OTEL_SETTING, OTEL_TRACES_RETENTION_SECS_SETTING, OTEL_TRACING_PROXY_SETTING,
         PIP_INDEX_URL_SETTING, POWERSHELL_REPO_PAT_SETTING, POWERSHELL_REPO_URL_SETTING,
         PREVIEW_TAGS_OVERRIDE_SETTING, REQUEST_SIZE_LIMIT_SETTING,
-        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, RETENTION_PERIOD_SECS_SETTING,
-        SAML_METADATA_SETTING, SANDBOX_IMAGE_CACHE_MAX_MB_SETTING,
+        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, REQUIRE_TOTP, REQUIRE_TOTP_SETTING,
+        RETENTION_PERIOD_SECS_SETTING, SAML_METADATA_SETTING, SANDBOX_IMAGE_CACHE_MAX_MB_SETTING,
         SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING, SANDBOX_IMAGE_MAX_SIZE_MB_SETTING,
         SANDBOX_IMAGE_PULL_POLICY_SETTING, SANDBOX_REGISTRY_AUTH_SETTING, SCIM_TOKEN_SETTING,
         SERVICE_LOG_RETENTION_SECS_SETTING, SMTP_SETTING, STORE_AUDIT_LOGS_S3_SETTING,
@@ -317,6 +317,14 @@ pub async fn initial_load(
             false,
             |v| async move { apply_mcp_external_idp(v) },
         );
+        // Every mode: a worker's API is served too, and the trust must be in place before the
+        // server accepts requests.
+        pass.action(windmill_common::client_ip::reload(db));
+        pass.setting(
+            windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
+            false,
+            |v| async move { windmill_common::instance_ip_allowlist::apply_setting(v.as_ref()) },
+        );
         pass.setting(API_BASE_URL_SETTING, false, |v| async move {
             apply_api_base_url(v)
         });
@@ -407,6 +415,9 @@ pub async fn initial_load(
             );
             pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
                 apply_disable_password_login(v)
+            });
+            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+                apply_require_totp(v)
             });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
@@ -776,6 +787,11 @@ pub async fn initial_load(
             gs::RUBY_REPOS_SETTING,
             "RUBY_REPOS",
             windmill_worker::RUBY_REPOS.clone(),
+        );
+        pass.option_setting(
+            gs::CRAN_REPO_URL_SETTING,
+            "CRAN_REPO_URL",
+            windmill_worker::CRAN_REPO_URL.clone(),
         );
         pass.option_setting(
             gs::CARGO_REGISTRIES_SETTING,
@@ -1790,6 +1806,21 @@ pub async fn load_disable_password_login(db: &DB) {
     };
 }
 
+pub async fn load_require_totp(db: &DB) {
+    match load_value_from_global_settings(db, REQUIRE_TOTP_SETTING).await {
+        Ok(v) => apply_require_totp(v),
+        Err(e) => tracing::error!("Error loading require_totp setting: {e:#}"),
+    };
+}
+
+pub fn apply_require_totp(value: Option<serde_json::Value>) {
+    match value {
+        Some(serde_json::Value::Bool(t)) => REQUIRE_TOTP.store(t, Ordering::Relaxed),
+        None => REQUIRE_TOTP.store(false, Ordering::Relaxed),
+        _ => (),
+    };
+}
+
 pub fn apply_disable_password_login(value: Option<serde_json::Value>) {
     match value {
         Some(serde_json::Value::Bool(t)) => DISABLE_PASSWORD_LOGIN.store(t, Ordering::Relaxed),
@@ -2020,6 +2051,10 @@ async fn delete_expired_otel_traces(db: &DB, retention_secs: i64) -> u64 {
     }
     deleted
 }
+
+/// Set once no token is left for the cleanup to delete.
+static DEDICATED_WORKER_TOKENS_DELETED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub async fn delete_expired_items(db: &DB) -> () {
     let expired_tokens_r = sqlx::query_as!(
@@ -3250,6 +3285,16 @@ pub async fn reload_ruby_repos_setting(conn: &Connection) {
     .await;
 }
 
+pub async fn reload_cran_repo_url_setting(conn: &Connection) {
+    reload_option_setting_with_tracing(
+        conn,
+        windmill_common::global_settings::CRAN_REPO_URL_SETTING,
+        "CRAN_REPO_URL",
+        windmill_worker::CRAN_REPO_URL.clone(),
+    )
+    .await;
+}
+
 pub async fn reload_workspace_registries_setting(conn: &Connection) {
     match load_value_from_global_settings_with_conn(
         conn,
@@ -4452,6 +4497,32 @@ pub async fn monitor_db(
         }
     };
 
+    // run every 40 minutes or more: 240 iterations of at least 10s
+    let dedicated_worker_tokens_f = async {
+        if server_mode
+            && !DEDICATED_WORKER_TOKENS_DELETED.load(std::sync::atomic::Ordering::Relaxed)
+            && iteration.is_some()
+            && iteration.as_ref().unwrap().should_run(240)
+            && windmill_common::min_version::MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS
+                .met_conservatively()
+        {
+            if let Some(db) = conn.as_sql() {
+                match windmill_worker::delete_dedicated_worker_tokens(db).await {
+                    Ok((deleted, left)) => {
+                        if deleted > 0 {
+                            tracing::info!("deleted {deleted} unused dedicated worker tokens");
+                        }
+                        if !left {
+                            DEDICATED_WORKER_TOKENS_DELETED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) => tracing::error!("Error deleting dedicated worker tokens: {e:#}"),
+                }
+            }
+        }
+    };
+
     // Not gated on server_mode: feature-usage counters accumulate wherever an
     // instrumented call site runs, and a worker that never flushed would lose
     // its counts on shutdown.
@@ -4861,6 +4932,7 @@ pub async fn monitor_db(
 
     join!(
         expired_items_f,
+        dedicated_worker_tokens_f,
         feature_usage_f,
         zombie_jobs_f,
         stale_jobs_f,
