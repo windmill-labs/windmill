@@ -19,7 +19,9 @@ use crate::{
     JobCompletedSender, PreviousResult, SameWorkerSender, SendResultPayload, StepFailureKind,
     UpdateFlow, KEEP_JOB_DIR,
 };
-use windmill_common::variables::{build_crypt_with_key_suffix, encrypt, WorkspaceCrypt};
+use windmill_common::variables::{
+    build_crypt_with_key_suffix, encrypt, ReferenceSources, WorkspaceCrypt,
+};
 
 use anyhow::Context;
 use async_once_cell::Lazy;
@@ -3311,6 +3313,30 @@ impl FlowEnvSecrets {
     }
 }
 
+/// Refuses what `expr` computed when it holds a reference the job it feeds would resolve as the
+/// flow's identity, unless the expression spells it out or the flow's own inputs hold it: the
+/// expression may have built it from a step result or a resume payload.
+pub(crate) fn check_built_reference(
+    sources: &ReferenceSources<'_>,
+    produced: &RawValue,
+    expr: &str,
+    target: impl FnOnce() -> String,
+) -> error::Result<()> {
+    match sources.built_reference(produced.get(), Some(expr)) {
+        None => Ok(()),
+        Some(r) => Err(Error::ExecutionErr(format!(
+            "{}: {}",
+            target(),
+            r.describe(
+                "the expression produced",
+                "neither written in the expression nor passed as a flow input",
+                "Write it literally (at least up to its folder or user, as in \
+                 `$res:f/folder/${...}`), pass it as a flow input, or "
+            )
+        ))),
+    }
+}
+
 /// resumes should be in order of timestamp ascending, so that more recent are at the end
 #[instrument(level = "trace", skip_all)]
 async fn transform_input(
@@ -3326,8 +3352,10 @@ async fn transform_input(
     failure_context: Option<FailureContext>,
     by_id: &IdContext,
     client: &AuthedClient,
+    step_id: &str,
 ) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
     let mut mapped = HashMap::new();
+    let sources = ReferenceSources::new(&flow_args);
 
     let mut env = HashMap::new();
 
@@ -3385,6 +3413,9 @@ async fn transform_input(
                     Error::ExecutionErr(format!(
                         "Error during isolated evaluation of expression `{expr}`:\n{e:#}"
                     ))
+                })?;
+                check_built_reference(&sources, &v, expr, || {
+                    format!("Step `{step_id}`, input `{key}`")
                 })?;
                 let secrets = match env_refs {
                     Some(r) => Some(r.secrets().await?),
@@ -4901,6 +4932,7 @@ async fn push_next_flow_job(
                     failure_context,
                     by_id,
                     client,
+                    &module.id,
                 )
                 .warn_after_seconds(3)
                 .await
@@ -5262,6 +5294,7 @@ async fn push_next_flow_job(
                         None,
                         &ctx,
                         client,
+                        &module.id,
                     )
                     .warn_after_seconds(3)
                     .await
@@ -5321,6 +5354,7 @@ async fn push_next_flow_job(
                             None,
                             &ctx,
                             client,
+                            &module.id,
                         )
                         .warn_after_seconds(3)
                         .await
@@ -6650,6 +6684,7 @@ async fn compute_next_flow_transform(
                     client,
                     &parallel,
                     db,
+                    &module.id,
                 )
                 .await?
             };
@@ -7233,6 +7268,7 @@ async fn next_forloop_status(
     client: &AuthedClient,
     parallel: &bool,
     db: &DB,
+    step_id: &str,
 ) -> Result<ForLoopStatus, Error> {
     let next_loop_status = match status_module {
         FlowStatusModule::WaitingForPriorSteps { .. }
@@ -7259,16 +7295,23 @@ async fn next_forloop_status(
                     context.insert("resume".to_string(), resume);
                     context.insert("approvers".to_string(), approvers);
 
-                    eval_timeout(
+                    let itered = eval_timeout(
                         expr.to_string(),
                         context,
-                        Some(arc_flow_job_args),
+                        Some(arc_flow_job_args.clone()),
                         flow_env,
                         Some(client),
                         Some(&by_id),
                         None,
                     )
-                    .await?
+                    .await?;
+                    check_built_reference(
+                        &ReferenceSources::new(&arc_flow_job_args),
+                        &itered,
+                        expr,
+                        || format!("Step `{step_id}`, iterator"),
+                    )?;
+                    itered
                 }
             };
             let itered = serde_json::from_str::<Vec<Box<RawValue>>>(itered_raw.get()).map_err(
@@ -7331,16 +7374,23 @@ async fn next_forloop_status(
                         context.insert("resume".to_string(), resume);
                         context.insert("approvers".to_string(), approvers);
 
-                        eval_timeout(
+                        let itered = eval_timeout(
                             expr.to_string(),
                             context,
-                            Some(arc_flow_job_args),
+                            Some(arc_flow_job_args.clone()),
                             flow_env,
                             Some(client),
                             Some(&by_id),
                             None,
                         )
-                        .await?
+                        .await?;
+                        check_built_reference(
+                            &ReferenceSources::new(&arc_flow_job_args),
+                            &itered,
+                            expr,
+                            || format!("Step `{step_id}`, iterator"),
+                        )?;
+                        itered
                     }
                     InputTransform::Ai => {
                         return Err(Error::ExecutionErr(format!(
