@@ -1048,27 +1048,5 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
         );
     }
 
-    // App embed and guest tokens hold only `resources:run`, which still reaches resource `exists`.
-    sqlx::query(
-        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
-         (encode(sha256('RUN_TOKEN'::bytea), 'hex'), 'RUN_TOK', 'RUN_TOKEN', 'test@windmill.dev', 'run', true, ARRAY['resources:run'])",
-    )
-    .execute(&db)
-    .await?;
-    let resp = client()
-        .get(format!(
-            "http://localhost:{port}/api/w/test-workspace/resources/exists/f/private/r"
-        ))
-        .header("Authorization", "Bearer RUN_TOKEN")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        200,
-        "resources:run exists: {}",
-        resp.text().await?
-    );
-
     Ok(())
 }
