@@ -19,6 +19,7 @@
 	import { userStore, workspaceStore, roleCapabilities, usedTriggerKinds } from '$lib/stores'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import { Button, Alert, EmptyState, Skeleton } from '$lib/components/common'
 	import { LoaderCircle, Plus, Webhook } from 'lucide-svelte'
 	import GithubIcon from '$lib/components/icons/GithubIcon.svelte'
@@ -43,6 +44,7 @@
 
 	let triggers: TriggerW[] = $state([])
 	let loading = $state(true)
+	let canDirectDeploy = $state(false)
 	let serviceAvailable: boolean | undefined = $state(undefined)
 	let serviceSupported = $state(true)
 	let editor: NativeTriggerEditor | undefined = $state()
@@ -246,12 +248,13 @@
 				variant="accent"
 				startIcon={{ icon: Plus }}
 				on:click={() => editor?.openNew()}
-				disabled={!serviceAvailable || !!$triggerLock}
+				disabled={!serviceAvailable || !!$triggerLock || !canDirectDeploy}
 				title={$triggerLock}
 			>
 				New&nbsp;{serviceConfig?.serviceDisplayName || serviceName} trigger
 			</Button>
 		</PageHeader>
+		<NoDirectDeployAlert kind="trigger" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
 
 		{#if serviceAvailable === false}
 			<Alert
@@ -305,7 +308,7 @@
 							label: `Add a ${serviceConfig?.serviceDisplayName || serviceName} trigger`,
 							icon: Plus,
 							onClick: () => editor?.openNew(),
-							disabled: !!$triggerLock,
+							disabled: !!$triggerLock || !canDirectDeploy,
 							title: $triggerLock,
 							aiId: 'native-triggers-empty-add',
 							aiDescription: 'Add integration trigger'

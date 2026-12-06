@@ -1123,3 +1123,156 @@ async fn test_deployed_job_writes_values_under_deploy_rules(
 
     Ok(())
 }
+
+/// Schedules and triggers are deployed items: the deploy rules hold their writes, except turning
+/// one off.
+#[sqlx::test(fixtures("base"))]
+async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::raw_sql(
+        "INSERT INTO workspace (id, name, owner) VALUES ('sched-lock-ws', 'sched-lock-ws', 'test-user');
+         INSERT INTO workspace_settings (workspace_id) VALUES ('sched-lock-ws');
+         INSERT INTO group_ (workspace_id, name, summary, extra_perms) VALUES
+             ('sched-lock-ws', 'all', 'All users', '{}');
+         INSERT INTO usr (workspace_id, email, username, is_admin, role) VALUES
+             ('sched-lock-ws', 'test@windmill.dev', 'test-user', true, 'Admin'),
+             ('sched-lock-ws', 'test2@windmill.dev', 'test-user-2', false, 'User')",
+    )
+    .execute(&db)
+    .await?;
+    invalidate_protection_rules_cache("sched-lock-ws");
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/sched-lock-ws",
+        server.addr.port()
+    );
+    let send = |method: reqwest::Method, route: &str, body: Option<serde_json::Value>| {
+        let mut req = authed(
+            client().request(method, format!("{base}/{route}")),
+            "SECRET_TOKEN_2",
+        );
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        async move {
+            let resp = req.send().await.unwrap();
+            (resp.status().as_u16(), resp.text().await.unwrap())
+        }
+    };
+    let schedule = |path: &str| {
+        json!({"path": path, "schedule": "0 0 0 * * *", "timezone": "UTC",
+               "script_path": "u/test-user-2/s", "is_flow": false, "enabled": true})
+    };
+    let post = reqwest::Method::POST;
+    let delete = reqwest::Method::DELETE;
+
+    let (s, b) = send(
+        post.clone(),
+        "scripts/create",
+        Some(new_script("u/test-user-2/s", "s")),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    let (s, b) = send(
+        post.clone(),
+        "schedules/create",
+        Some(schedule("u/test-user-2/sched")),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    #[cfg(feature = "http_trigger")]
+    let route = |path: &str, route_path: &str| {
+        json!({
+            "path": path, "script_path": "u/test-user-2/s", "is_flow": false,
+            "mode": "enabled", "route_path": route_path, "request_type": "async",
+            "authentication_method": "none", "http_method": "post", "is_static_website": false,
+            "workspaced_route": true, "wrap_body": false, "raw_string": false,
+        })
+    };
+    #[cfg(feature = "http_trigger")]
+    {
+        let body = route("u/test-user-2/route", "open_route");
+        let (s, b) = send(post.clone(), "http_triggers/create", Some(body)).await;
+        assert_eq!(s, 201, "{b}");
+    }
+
+    let resp = authed(
+        client().post(format!("{base}/workspaces/protection_rules")),
+        "SECRET_TOKEN",
+    )
+    .json(
+        &json!({"name": "lock", "rules": ["DisableDirectDeployment"],
+                  "bypass_users": [], "bypass_groups": []}),
+    )
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    invalidate_protection_rules_cache("sched-lock-ws");
+
+    let (s, b) = send(
+        post.clone(),
+        "schedules/create",
+        Some(schedule("u/test-user-2/new")),
+    )
+    .await;
+    assert_eq!(s, 403, "create: {b}");
+    let (s, b) = send(
+        post.clone(),
+        "schedules/update/u/test-user-2/sched",
+        Some(json!({"schedule": "0 0 1 * * *", "timezone": "UTC"})),
+    )
+    .await;
+    assert_eq!(s, 403, "update: {b}");
+    let (s, b) = send(delete.clone(), "schedules/delete/u/test-user-2/sched", None).await;
+    assert_eq!(s, 403, "delete: {b}");
+    let set_enabled = |enabled: bool| {
+        send(
+            post.clone(),
+            "schedules/setenabled/u/test-user-2/sched",
+            Some(json!({"enabled": enabled})),
+        )
+    };
+    let (s, b) = set_enabled(false).await;
+    assert_eq!(s, 200, "disable: {b}");
+    let (s, b) = set_enabled(true).await;
+    assert_eq!(s, 403, "enable: {b}");
+
+    #[cfg(feature = "http_trigger")]
+    {
+        let new_route = route("u/test-user-2/new_route", "locked_route");
+        let (s, b) = send(
+            post.clone(),
+            "http_triggers/create",
+            Some(new_route.clone()),
+        )
+        .await;
+        assert_eq!(s, 403, "http trigger create: {b}");
+        let (s, b) = send(
+            post.clone(),
+            "http_triggers/create_many",
+            Some(json!([new_route])),
+        )
+        .await;
+        assert_eq!(s, 403, "http trigger create_many: {b}");
+        let set_mode = |mode: &str| {
+            send(
+                post.clone(),
+                "http_triggers/setmode/u/test-user-2/route",
+                Some(json!({"mode": mode})),
+            )
+        };
+        let (s, b) = set_mode("disabled").await;
+        assert_eq!(s, 200, "http trigger disable: {b}");
+        let (s, b) = set_mode("enabled").await;
+        assert_eq!(s, 403, "http trigger enable: {b}");
+        let (s, b) = send(
+            delete.clone(),
+            "http_triggers/delete/u/test-user-2/route",
+            None,
+        )
+        .await;
+        assert_eq!(s, 403, "http trigger delete: {b}");
+    }
+
+    Ok(())
+}

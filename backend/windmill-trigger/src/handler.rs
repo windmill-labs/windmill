@@ -28,6 +28,7 @@ use windmill_common::{
     },
     utils::{check_proper_path, paginate, Pagination, StripPath},
     worker::CLOUD_HOSTED,
+    workspaces::require_deploy_allowed,
     DB,
 };
 use windmill_git_sync::DeployedObject;
@@ -581,6 +582,14 @@ async fn create_trigger<T: TriggerCrud>(
         )
     })?;
     check_proper_path(&new_trigger.base.path)?;
+    require_deploy_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
 
     if *CLOUD_HOSTED && !T::IS_ALLOWED_ON_CLOUD {
         return Err(Error::BadRequest(format!(
@@ -861,6 +870,14 @@ async fn update_trigger<T: TriggerCrud>(
             &edit_trigger.base.path
         )
     })?;
+    require_deploy_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     if edit_trigger.base.path != path {
         check_proper_path(&edit_trigger.base.path)?;
     }
@@ -1033,6 +1050,14 @@ async fn delete_trigger<T: TriggerCrud>(
     check_scopes(&authed, || {
         format!("{}:write:{}", T::scope_domain_name(), &path)
     })?;
+    require_deploy_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1174,6 +1199,17 @@ async fn set_trigger_mode<T: TriggerCrud>(
 ) -> Result<String> {
     let path = path.to_path();
     check_scopes(&authed, || format!("{}:write", T::scope_domain_name()))?;
+    // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
+    if payload.mode != TriggerMode::Disabled {
+        require_deploy_allowed(
+            &workspace_id,
+            &authed.username,
+            &authed.groups,
+            authed.is_admin,
+            &db,
+        )
+        .await?;
+    }
 
     let mut tx = user_db.begin(&authed).await?;
 
