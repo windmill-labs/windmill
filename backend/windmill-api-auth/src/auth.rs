@@ -1012,8 +1012,10 @@ lazy_static::lazy_static! {
 
 /// A job token's `(is_admin, is_operator)` from its member's current row, or `None` once the
 /// member is gone: the token lives as long as its job, so the rights minted at push would
-/// otherwise outlast a demotion or a removal. A group principal or a superadmin outside the
-/// workspace has no row and keeps the minted rights; a superadmin keeps them only while one.
+/// otherwise outlast a demotion or a removal. `is_admin` can only drop: a job token carries no
+/// `admin_withheld`, so a minted `false` may be the cap of the credential that pushed the job.
+/// A group principal or a superadmin outside the workspace has no row and keeps the minted
+/// rights; a superadmin keeps them only while one.
 async fn job_token_member_rights(db: &DB, w_id: &str, authed: &ApiAuthed) -> Option<(bool, bool)> {
     let row = sqlx::query!(
         "SELECT is_admin, operator, workspace_role FROM usr where username = $1 AND workspace_id = $2 AND disabled = false",
@@ -1033,7 +1035,7 @@ async fn job_token_member_rights(db: &DB, w_id: &str, authed: &ApiAuthed) -> Opt
     match row {
         Some(r) => {
             if super_admin().await {
-                return Some((!authed.admin_withheld, false));
+                return Some((authed.is_admin, false));
             }
             // Fails closed, as the API-token path does.
             let restricted = windmill_common::roles::member_is_restricted_db(
@@ -1044,10 +1046,7 @@ async fn job_token_member_rights(db: &DB, w_id: &str, authed: &ApiAuthed) -> Opt
             )
             .await
             .unwrap_or(true);
-            Some((
-                r.is_admin && !authed.admin_withheld,
-                restricted && !r.is_admin,
-            ))
+            Some((authed.is_admin && r.is_admin, restricted && !r.is_admin))
         }
         None if authed
             .username

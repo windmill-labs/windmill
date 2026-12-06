@@ -1121,7 +1121,8 @@ async fn test_wm_token_gets_no_admin_claim_in_a_foreign_workspace(
 }
 
 /// A job token's admin and role claims are what its job was pushed with, and the token lives as
-/// long as the job: a member demoted or removed since must be held to their current row.
+/// long as the job: a member demoted or removed since must be held to their current row, and
+/// an admin cap minted from the pushing credential must survive it.
 #[sqlx::test(fixtures("preserve_on_behalf_of"))]
 async fn test_wm_token_follows_the_member_after_mint(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -1130,7 +1131,8 @@ async fn test_wm_token_follows_the_member_after_mint(db: Pool<Postgres>) -> anyh
     sqlx::query(
         "INSERT INTO usr (workspace_id, email, username, is_admin, operator, role) VALUES
             ('test-workspace', 'demoted@windmill.dev', 'demoted', false, true, 'Operator'),
-            ('test-workspace', 'deadmined@windmill.dev', 'deadmined', false, false, 'Developer')",
+            ('test-workspace', 'deadmined@windmill.dev', 'deadmined', false, false, 'Developer'),
+            ('test-workspace', 'withheld@windmill.dev', 'withheld', true, true, 'Admin')",
     )
     .execute(&db)
     .await?;
@@ -1143,6 +1145,8 @@ async fn test_wm_token_follows_the_member_after_mint(db: Pool<Postgres>) -> anyh
     for (username, minted_admin, expected) in [
         ("demoted", false, Some((false, true))),
         ("deadmined", true, Some((false, false))),
+        // Pushed through a token withholding admin: the row must not hand it back.
+        ("withheld", false, Some((false, false))),
         ("removed", false, None),
     ] {
         let token = create_jwt_token(

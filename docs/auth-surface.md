@@ -195,7 +195,8 @@ Symbols, not line numbers, are cited: they drift less.
 - **A job token is held to its member as they are now** (`job_token_member_rights`): it lives as
   long as its job, so its `is_admin` and `is_operator` claims, minted at push, would outlast a
   demotion. They are re-derived from the `usr` row on each authentication, as for an API token,
-  and the token is refused once the member is removed or disabled. Only a group principal and a
+  and the token is refused once the member is removed or disabled. `is_admin` can only drop: a
+  job token carries no `admin_withheld`, so a minted `false` may be the pushing token's cap. Only a group principal and a
   superadmin outside the workspace have no row; they keep the claims, a superadmin only while
   still one. `groups` and `folders` are still the claims'. A `jwt_ext_` token is not re-derived:
   its claims belong to its issuer.
