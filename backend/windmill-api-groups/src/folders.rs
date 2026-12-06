@@ -286,6 +286,7 @@ async fn create_folder(
         return Err(Error::PermissionDenied(msg));
     }
 
+    crate::refuse_name_with_leftovers(&authed, &db, &w_id, &format!("f/{}", ng.name)).await?;
     let mut tx = user_db.clone().begin(&authed).await?;
 
     if !VALID_FOLDER_NAME.is_match(&ng.name) {

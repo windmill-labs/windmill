@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { workspaceStore } from '$lib/stores'
 	import { Button, Drawer, DrawerContent, Tab, TabContent, Tabs } from '$lib/components/common'
+	import McpUpgradeNotice from '$lib/components/mcp/McpUpgradeNotice.svelte'
 	import CreateToken from '$lib/components/settings/CreateToken.svelte'
 	import CopyableCodeBlock from '$lib/components/details/CopyableCodeBlock.svelte'
 	import { Bot, ExternalLink, Terminal } from 'lucide-svelte'
@@ -120,6 +121,7 @@ wmill sync pull`)
 										</div>
 
 										{#key openVersion}
+											<McpUpgradeNotice />
 											<CreateToken
 												mcpOnly
 												lockWorkspace

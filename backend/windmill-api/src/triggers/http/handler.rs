@@ -469,7 +469,7 @@ async fn get_http_route_trigger(
                 }
             };
             if exists {
-                Some(authed.display_username().to_owned())
+                Some((authed.display_username().to_owned(), authed.token_prefix))
             } else {
                 return Err(Error::NotAuthorized("Unauthorized".to_string()));
             }
@@ -486,7 +486,8 @@ async fn get_http_route_trigger(
         db,
     )
     .await?;
-    let authed = windmill_api_auth::fetch_api_authed_from_permissioned_as(
+    let (username_override, caller_token_prefix) = username_override.unzip();
+    let mut authed = windmill_api_auth::fetch_api_authed_from_permissioned_as(
         trigger.permissioned_as.clone(),
         email,
         &trigger.workspace_id,
@@ -494,6 +495,8 @@ async fn get_http_route_trigger(
         Some(username_override.unwrap_or(format!("HTTP-{}", trigger.path))),
     )
     .await?;
+    // The run executes as the route's owner, but the caller's token is what started it.
+    authed.token_prefix = caller_token_prefix.flatten();
 
     Ok((trigger.clone(), route_path.to_string(), params, authed))
 }

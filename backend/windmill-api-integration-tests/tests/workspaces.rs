@@ -898,7 +898,8 @@ async fn test_get_copilot_info_ignores_empty_instance_ai_row(
 }
 
 /// A workspace with no provider of its own is served the instance config, but the
-/// `copilot_disabled` flag must still come from the workspace's own row.
+/// `copilot_disabled` flag must still come from the workspace's own row. Its prompts apply
+/// after the instance's, whichever providers serve it.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fallback(
     db: Pool<Postgres>,
@@ -909,7 +910,10 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
     let base = format!("http://localhost:{port}/api/w/test-workspace/workspaces");
 
     sqlx::query("UPDATE workspace_settings SET ai_config = $1 WHERE workspace_id = $2")
-        .bind(json!({ "copilot_disabled": true }))
+        .bind(json!({
+            "copilot_disabled": true,
+            "custom_prompts": { "global": "W", "script": "S" }
+        }))
         .bind("test-workspace")
         .execute(&db)
         .await?;
@@ -924,7 +928,8 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
                 "resource_path": "u/test-user/openai_instance",
                 "models": ["gpt-4o-mini"]
             }
-        }
+        },
+        "custom_prompts": { "global": "I" }
     }))
     .execute(&db)
     .await?;
@@ -940,6 +945,31 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
         "instance providers are still served"
     );
     assert_eq!(settings["copilot_disabled"], true);
+    assert_eq!(settings["custom_prompts"]["global"], "I\n\nW");
+    assert_eq!(settings["custom_prompts"]["script"], "S");
+
+    sqlx::query("UPDATE workspace_settings SET ai_config = $1 WHERE workspace_id = $2")
+        .bind(json!({
+            "providers": {
+                "anthropic": {
+                    "resource_path": "u/test-user/anthropic",
+                    "models": ["claude-sonnet-4-6"]
+                }
+            },
+            "custom_prompts": { "global": "W" }
+        }))
+        .bind("test-workspace")
+        .execute(&db)
+        .await?;
+    let settings = authed(client().get(format!("{base}/get_copilot_info")))
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?;
+    assert_eq!(
+        settings["custom_prompts"]["global"], "I\n\nW",
+        "the instance's prompts apply on the workspace's own providers too"
+    );
 
     Ok(())
 }
@@ -1360,5 +1390,59 @@ async fn archiving_a_workspace_makes_its_public_apps_private(
             ("u/test-user/public".to_string(), "publisher".to_string()),
         ]
     );
+    Ok(())
+}
+
+/// A deleted workspace's id can be created again at once. What a token was resolved to in the
+/// deleted workspace must not apply to the new one.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn recreated_workspace_id_does_not_inherit_cached_identity(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::query("UPDATE password SET username = 'test-user-2' WHERE email = 'test2@windmill.dev'")
+        .execute(&db)
+        .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!("http://localhost:{}/api", server.addr.port());
+    let w_id = "reused-id-auth-cache";
+    let create_with_member = |is_admin: bool| {
+        let api = api.clone();
+        async move {
+            let resp = authed(client().post(format!("{api}/workspaces/create")))
+                .json(&json!({"id": w_id, "name": w_id}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+            let resp = authed(client().post(format!("{api}/w/{w_id}/workspaces/add_user")))
+                .json(&json!({"email": "test2@windmill.dev", "is_admin": is_admin, "operator": false}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+            anyhow::Ok(())
+        }
+    };
+    let member_is_admin = || async {
+        let whoami: serde_json::Value = client()
+            .get(format!("{api}/w/{w_id}/users/whoami"))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        anyhow::Ok(whoami["is_admin"].as_bool().unwrap())
+    };
+
+    create_with_member(true).await?;
+    assert!(member_is_admin().await?);
+
+    let resp = authed(client().delete(format!("{api}/workspaces/delete/{w_id}")))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    create_with_member(false).await?;
+
+    assert!(!member_is_admin().await?);
     Ok(())
 }

@@ -6814,6 +6814,7 @@ pub async fn push<'c, 'd>(
 async fn fetch_pushed_flow_version(
     tx: &mut PushIsolationLevel<'_>,
     db: &Pool<Postgres>,
+    workspace_id: &str,
     version: i64,
 ) -> error::Result<Arc<FlowData>> {
     // Do not use the lite version unless all workers are updated.
@@ -6825,14 +6826,14 @@ async fn fetch_pushed_flow_version(
     macro_rules! fetch {
         ($e:expr) => {
             if lite {
-                match cache::flow::fetch_version_lite($e, version).await {
+                match cache::flow::fetch_version_lite($e, workspace_id, version).await {
                     Ok(data) => Ok(data),
-                    Err(_) => cache::flow::fetch_version($e, version)
+                    Err(_) => cache::flow::fetch_version($e, workspace_id, version)
                         .await
                         .and_then(cache::flow::as_run_version),
                 }
             } else {
-                cache::flow::fetch_version($e, version)
+                cache::flow::fetch_version($e, workspace_id, version)
                     .await
                     .and_then(cache::flow::as_run_version)
             }
@@ -7293,7 +7294,7 @@ async fn push_inner<'c, 'd>(
             ..Default::default()
         },
         JobPayload::FlowNode { id, path, no_inherited_flow_env } => {
-            let data = cache::flow::fetch_flow(db, id).await?;
+            let data = cache::flow::fetch_flow(db, workspace_id, id).await?;
             let value = data.value();
             let status = Some(FlowStatus { no_inherited_flow_env, ..FlowStatus::new(value) });
             // Keep inserting `value` if not all workers are updated.
@@ -7460,7 +7461,7 @@ async fn push_inner<'c, 'd>(
             let value_o = if !MIN_VERSION_IS_AT_LEAST_1_440.met().await && !skip_compat {
                 let mut ntx = tx.into_tx().await?;
                 // The version has been inserted only within the transaction.
-                let data = cache::flow::fetch_version(&mut *ntx, version).await?;
+                let data = cache::flow::fetch_version(&mut *ntx, workspace_id, version).await?;
                 tx = PushIsolationLevel::Transaction(ntx);
                 Some(data.value().clone())
             } else {
@@ -7825,7 +7826,7 @@ async fn push_inner<'c, 'd>(
             labels,
             job_token_scopes,
         } => {
-            let data = fetch_pushed_flow_version(&mut tx, db, version).await?;
+            let data = fetch_pushed_flow_version(&mut tx, db, workspace_id, version).await?;
 
             let mut value = data.value().clone();
             refuse_step_scopes_on_outdated_workers(&value).await?;
@@ -8472,6 +8473,11 @@ async fn push_inner<'c, 'd>(
             INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
             values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
             ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
+        ),
+        inserted_job_token AS (
+            INSERT INTO job_token (job_id, workspace_id, token_prefix)
+            SELECT $1, $2, $49::varchar WHERE EXISTS (SELECT 1 FROM token WHERE token_prefix = $49::varchar)
+            ON CONFLICT (job_id) DO NOTHING
         )
         INSERT INTO v2_job_queue
             (workspace_id, id, running, scheduled_for, started_at, tag, priority, cache_ignore_s3_path, runnable_settings_handle)
@@ -8532,6 +8538,10 @@ async fn push_inner<'c, 'd>(
         // From the pusher's identity, not `job_authed`: a run on behalf of another identity
         // re-fetches its permissions, but was still started through the same client.
         authed.and_then(|a| a.mcp_client.as_deref()),
+        // Recorded only when a token row has this prefix (the statement checks): a guest JWT
+        // carries the JWT's own first characters, the same for every guest. The length check
+        // spares that lookup to the `job-span-<id>` of the steps workers push.
+        token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -9161,7 +9171,7 @@ pub async fn fetch_restart_flow_version(
             "flow version {version} is not a version of flow {flow_path} in workspace {workspace_id}"
         )));
     }
-    cache::flow::fetch_version(db, version)
+    cache::flow::fetch_version(db, workspace_id, version)
         .await
         .and_then(cache::flow::as_run_version)
 }
@@ -9261,6 +9271,7 @@ async fn restarted_flows_resolution(
     } else {
         cache::job::fetch_flow_or_preview(
             db,
+            workspace_id,
             &row.job_kind,
             row.script_hash,
             &completed_flow_id,
@@ -9469,6 +9480,8 @@ async fn restarted_flows_resolution(
 // Wrapper struct to send both job and optional flow_runners to dedicated workers
 pub struct DedicatedWorkerJob {
     pub job: Arc<MiniPulledJob>,
+    /// The job's own token.
+    pub token: String,
     pub flow_runners: Option<Arc<FlowRunners>>,
     pub done_tx: Option<oneshot::Sender<()>>,
 }
@@ -9478,6 +9491,22 @@ pub struct FlowRunners {
     pub runners: HashMap<String, Sender<DedicatedWorkerJob>>,
     pub handles: Vec<JoinHandle<()>>,
     pub job_id: Uuid,
+    /// What the jobs of the flow's own steps have as `flow_innermost_root_job`.
+    pub root_job: Uuid,
+    pub permissioned_as: String,
+}
+
+impl FlowRunners {
+    /// The runner of a job's step. Step ids are unique within a flow only, and the jobs of a
+    /// flow the loop calls also come with the loop's runners.
+    pub fn for_job(&self, job: &MiniPulledJob) -> Option<&Sender<DedicatedWorkerJob>> {
+        if job.flow_innermost_root_job != Some(self.root_job)
+            || job.permissioned_as != self.permissioned_as
+        {
+            return None;
+        }
+        self.runners.get(job.flow_step_id.as_ref()?)
+    }
 }
 
 impl Drop for FlowRunners {

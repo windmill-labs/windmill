@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte'
+	import { MediaQuery } from 'svelte/reactivity'
 	import { page } from '$app/stores'
 	import {
 		AzureTriggerService,
@@ -34,6 +35,7 @@
 		Database,
 		Eye,
 		FileUp,
+		List,
 		Mail,
 		Pause,
 		Pen,
@@ -95,6 +97,13 @@
 	const hosted = useHostedPage()
 
 	const config = $derived(TRIGGER_LIST_CONFIG[triggerKind])
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
+	// The runnable's path is what lets the runs query use an index: `trigger` has none, so a
+	// trigger with no runs would otherwise scan every job of the workspace. The cost: runs made
+	// before the trigger was pointed at its current script or flow are not listed.
+	const runsHref = (path: string, runnablePath: string) =>
+		`/runs?trigger_path=${encodeURIComponent(path)}&job_trigger_kind=${triggerKind}&path=${encodeURIComponent(runnablePath)}`
 	const isAdmin = $derived(
 		!!(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
 	)
@@ -802,7 +811,16 @@
 			</div>
 
 			<div class="flex gap-2 items-center justify-end shrink-0">
-				<!-- Below md these two live only in the dropdown, which has both. -->
+				<Button
+					href={runsHref(path, script_path)}
+					disabled={draft_only}
+					unifiedSize="md"
+					startIcon={{ icon: List }}
+					variant="subtle"
+					wrapperClasses="max-md:hidden"
+				>
+					Runs
+				</Button>
 				{#if copy}
 					<Button
 						on:click={() => copyToClipboard(copy.value)}
@@ -835,6 +853,7 @@
 									{
 										displayName: copy.label,
 										icon: ClipboardCopy,
+										hide: wide.current,
 										action: () => copyToClipboard(copy.value)
 									}
 								]
@@ -853,7 +872,15 @@
 						{
 							displayName: canEdit ? 'Edit' : 'View',
 							icon: canEdit ? Pen : Eye,
+							hide: wide.current,
 							action: () => openEdit(path, is_flow)
+						},
+						{
+							displayName: 'View runs',
+							icon: List,
+							disabled: draft_only,
+							hide: wide.current,
+							href: runsHref(path, script_path)
 						},
 						...(isDeployable('trigger', path, deployUiSettings)
 							? [

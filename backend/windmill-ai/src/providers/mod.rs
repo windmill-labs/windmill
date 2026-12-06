@@ -254,9 +254,18 @@ pub fn create_query_builder(
             credentials.platform.clone(),
         )),
         AIProvider::OpenRouter => Box::new(OpenRouterQueryBuilder::new()),
-        AIProvider::AzureFoundry if AIProvider::is_anthropic_model(model) => Box::new(
-            AnthropicQueryBuilder::new(AIProvider::AzureFoundry, AIPlatform::Standard),
-        ),
+        // Through Windmill's AI proxy the request takes Anthropic's own path, since the proxy
+        // adds Foundry's `/anthropic/v1/` prefix when it forwards; adding it here too doubles it.
+        AIProvider::AzureFoundry if AIProvider::is_anthropic_model(model) => {
+            Box::new(AnthropicQueryBuilder::new(
+                if credentials.windmill_ai_proxy {
+                    AIProvider::Anthropic
+                } else {
+                    AIProvider::AzureFoundry
+                },
+                AIPlatform::Standard,
+            ))
+        }
         // Foundry serves its OpenAI models on `/openai/v1/responses` too. `/chat/completions`
         // takes function tools from these only with reasoning off, which gpt-6.1-sol and
         // gpt-6-astra cannot do at all.
@@ -285,27 +294,31 @@ pub fn create_chat_completions_query_builder(
 lazy_static::lazy_static! {
     /// Deployments that turned out not to serve the endpoint their provider prefers,
     /// so the steps after the one that found out start on `/chat/completions` rather
-    /// than paying a rejected call each to learn the same thing. Keyed by endpoint and
-    /// deployment name, because Azure's Responses API support varies by both.
+    /// than paying a rejected call each to learn the same thing. Keyed by provider,
+    /// endpoint and deployment name: Azure's Responses API support varies by deployment,
+    /// and every provider of the workspace AI settings shares the proxy's one endpoint.
     ///
     /// Only rejections are remembered: a surface that answers costs nothing to keep
     /// using. The entry expires because a deployment can gain Responses support
     /// (Azure rolls it out per model and region) without anything here changing.
-    static ref CHAT_COMPLETIONS_ONLY: Cache<(String, String), Instant> = Cache::new(500);
+    static ref CHAT_COMPLETIONS_ONLY: Cache<(AIProvider, String, String), Instant> = Cache::new(500);
 }
 
 const CHAT_COMPLETIONS_ONLY_TTL: Duration = Duration::from_secs(3600);
 
 /// Whether this deployment is known not to serve the endpoint its provider prefers.
-pub fn is_chat_completions_only(base_url: &str, model: &str) -> bool {
+pub fn is_chat_completions_only(provider: &AIProvider, base_url: &str, model: &str) -> bool {
     CHAT_COMPLETIONS_ONLY
-        .get(&(base_url.to_string(), model.to_string()))
+        .get(&(provider.clone(), base_url.to_string(), model.to_string()))
         .is_some_and(|learned_at| learned_at.elapsed() < CHAT_COMPLETIONS_ONLY_TTL)
 }
 
 /// Record that this deployment rejected the endpoint its provider prefers.
-pub fn remember_chat_completions_only(base_url: &str, model: &str) {
-    CHAT_COMPLETIONS_ONLY.insert((base_url.to_string(), model.to_string()), Instant::now());
+pub fn remember_chat_completions_only(provider: &AIProvider, base_url: &str, model: &str) {
+    CHAT_COMPLETIONS_ONLY.insert(
+        (provider.clone(), base_url.to_string(), model.to_string()),
+        Instant::now(),
+    );
 }
 
 #[cfg(test)]
@@ -422,14 +435,44 @@ mod chat_completions_only_tests {
     #[test]
     fn a_rejection_is_remembered_per_deployment() {
         let base_url = "https://rejection-per-deployment.openai.azure.com/openai";
+        let azure = AIProvider::AzureOpenAI;
 
-        remember_chat_completions_only(base_url, "legacy-deployment");
+        remember_chat_completions_only(&azure, base_url, "legacy-deployment");
 
-        assert!(is_chat_completions_only(base_url, "legacy-deployment"));
-        assert!(!is_chat_completions_only(base_url, "gpt-5-deployment"));
+        assert!(is_chat_completions_only(
+            &azure,
+            base_url,
+            "legacy-deployment"
+        ));
         assert!(!is_chat_completions_only(
+            &azure,
+            base_url,
+            "gpt-5-deployment"
+        ));
+        assert!(!is_chat_completions_only(
+            &azure,
             "https://other.openai.azure.com/openai",
             "legacy-deployment"
+        ));
+    }
+
+    /// Every provider of the workspace AI settings is reached at the same proxy address, so
+    /// what one provider's deployment rejected says nothing about another's of the same name.
+    #[test]
+    fn a_rejection_through_the_proxy_stays_with_its_provider() {
+        let proxy = "http://localhost:8000/api/w/rejection-per-provider/ai/proxy";
+
+        remember_chat_completions_only(&AIProvider::AzureFoundry, proxy, "gpt-5");
+
+        assert!(is_chat_completions_only(
+            &AIProvider::AzureFoundry,
+            proxy,
+            "gpt-5"
+        ));
+        assert!(!is_chat_completions_only(
+            &AIProvider::AzureOpenAI,
+            proxy,
+            "gpt-5"
         ));
     }
 }
@@ -483,6 +526,7 @@ mod parity_tests {
             vertex_workload_identity: None,
             platform: kase.platform.clone(),
             custom_headers: HashMap::new(),
+            windmill_ai_proxy: false,
         }
     }
 

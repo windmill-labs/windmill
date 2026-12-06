@@ -44,6 +44,10 @@ pub struct ProviderCredentials {
     pub vertex_workload_identity: Option<VertexWorkloadIdentity>,
     pub platform: AIPlatform,
     pub custom_headers: HashMap<String, String>,
+    /// The base URL is this instance's own AI proxy, built from the worker's configured API
+    /// address rather than from anything a user typed, so it skips the private-address check
+    /// that guards provider URLs.
+    pub windmill_ai_proxy: bool,
 }
 
 /// The identifiers a Claude Console federation rule needs in a token exchange.

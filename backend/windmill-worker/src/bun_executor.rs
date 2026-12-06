@@ -212,9 +212,12 @@ pub struct TsScriptEntry<'a> {
 ///   execd_preprocess:<json_args>    -> preprocess + execute the single registered script
 ///   exec:<path>:<json_args>         -> execute script by path (runner groups with multiple scripts)
 ///   exec_preprocess:<path>:<json>   -> preprocess + execute script by path
+///   env:<json_env>                  -> set the variables of the next job, or clear the last one's
 ///   end                             -> exit
 #[cfg(any(feature = "private", test))]
 pub fn generate_multi_script_wrapper(scripts: &[TsScriptEntry<'_>], ext: &str) -> String {
+    use crate::common::JOB_ENV_JS;
+
     let is_debug = std::env::var("RUST_LOG").is_ok_and(|x| x == "windmill=debug");
     let print_lines = if is_debug {
         r#"console.log("[debug] " + line);"#
@@ -279,7 +282,7 @@ function getPreArgs_{i}(line) {{
         r#"
 {imports}
 import * as Readline from "node:readline"
-
+{JOB_ENV_JS}
 BigInt.prototype.toJSON = function () {{
     return this.toString();
 }};
@@ -307,6 +310,11 @@ const scripts = new Map();
 console.log('start');
 
 for await (const line of Readline.createInterface({{ input: process.stdin }})) {{
+    if (line.startsWith("env:")) {{
+        _wmSetJobEnv(line.slice("env:".length));
+        continue;
+    }}
+
     {print_lines}
 
     if (line === "end") {{
@@ -4361,13 +4369,8 @@ pub async fn handle_wac_v2_output(
                 windmill_common::variables::approval_token_from_key(&wkey, job.id)?;
 
             let (resume_url, cancel_url, approval_page_url) = {
-                use hmac::{Hmac, Mac};
-                use sha2::Sha256;
-                let mut mac = Hmac::<Sha256>::new_from_slice(wkey.as_bytes())
-                    .map_err(|e| error::Error::internal_err(format!("HMAC key error: {e}")))?;
-                mac.update(job.id.as_bytes());
-                mac.update(resume_id.to_be_bytes().as_ref());
-                let signature = hex::encode(mac.finalize().into_bytes());
+                let signature =
+                    windmill_common::variables::resume_signature(&wkey, job.id, resume_id, None)?;
 
                 let base_url = (**windmill_common::BASE_URL.load()).clone();
                 let w_id = &job.workspace_id;
@@ -4792,7 +4795,7 @@ async fn handle_dedicated_bunnative(
     inner_content: &str,
     js_code: &str,
     env_code: &str,
-    token: &str,
+    base_internal_url: &str,
     worker_name: &str,
     _w_id: &str,
     script_path: &str,
@@ -4800,7 +4803,6 @@ async fn handle_dedicated_bunnative(
     jobs_rx: &mut Receiver<DedicatedWorkerJob>,
     killpill_rx: tokio::sync::broadcast::Receiver<()>,
     job_completed_tx: JobCompletedSender,
-    client: &windmill_common::client::AuthedClient,
 ) -> Result<()> {
     #[cfg(not(feature = "deno_core"))]
     {
@@ -4808,14 +4810,13 @@ async fn handle_dedicated_bunnative(
             inner_content,
             js_code,
             env_code,
-            token,
+            base_internal_url,
             worker_name,
             script_path,
             db,
             jobs_rx,
             killpill_rx,
             job_completed_tx,
-            client,
         );
         return Err(error::Error::internal_err(
             "deno_core feature is not activated but native dedicated worker was started"
@@ -4827,7 +4828,6 @@ async fn handle_dedicated_bunnative(
     {
         use std::sync::Arc;
 
-        use crate::common::transform_json;
         use windmill_common::worker::to_raw_value;
         use windmill_queue::{append_logs, JobCompleted, MiniCompletedJob};
         use windmill_runtime_nativets::PrewarmedIsolate;
@@ -4837,7 +4837,7 @@ async fn handle_dedicated_bunnative(
             windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)?.args;
         let arg_names: Vec<String> = parsed_args.into_iter().map(|x| x.name).collect();
 
-        let env_code = env_code.to_string();
+        let env_code = format!("{env_code}{}", crate::common::JOB_ENV_NATIVE_JS);
         let js_code = js_code.to_string();
 
         let pre_arg_names: Option<Vec<String>> = windmill_parser_ts::parse_deno_signature(
@@ -4891,29 +4891,34 @@ async fn handle_dedicated_bunnative(
                     break;
                 },
                 job = jobs_rx.recv(), if alive => {
-                    if let Some(DedicatedWorkerJob { job, flow_runners, done_tx }) = job {
+                    if let Some(DedicatedWorkerJob { job, token, flow_runners, done_tx }) = job {
                         let id = job.id;
+                        let _masks = crate::worker::RunningJobMasks::register(id, &token);
+                        let mut masker = windmill_common::sensitive_log_masks::JobMasker::new(id);
                         tracing::info!(
                             "received job on nativets dedicated worker for {script_path}: {id}"
                         );
 
-                        let args = if let Some(args) = job.args.as_ref() {
-                            if let Some(x) = transform_json(
-                                client, &job.workspace_id, &args.0, &job, &db.into(),
-                            ).await? {
-                                serde_json::to_string(&x)
-                                    .unwrap_or_else(|_| "{}".to_string())
-                            } else {
-                                serde_json::to_string(&args)
-                                    .unwrap_or_else(|_| "{}".to_string())
-                            }
-                        } else {
-                            "{}".to_string()
-                        };
+                        let args = crate::common::dedicated_job_args(
+                            &job, &token, base_internal_url, db,
+                        ).await;
+                        let mut job_env = crate::common::dedicated_job_env(&job, &token, flow_runners.is_some(), db).await;
+                        if ann.no_network {
+                            job_env.remove("WM_TOKEN");
+                        }
+                        let job_env = serde_json::to_string(&job_env)
+                            .unwrap_or_else(|_| "{}".to_string());
 
                         // Run the job: preprocess if needed, then execute main.
                         // Uses a labeled block to unify error handling with a single JobCompleted send.
                         let (result, success, preprocessed_args, logs) = 'job: {
+                            let args = match args {
+                                Ok(args) => args,
+                                Err(e) => break 'job (
+                                    Arc::new(to_raw_value(&serde_json::json!({"message": e.to_string(), "name": "Error"}))),
+                                    false, None, init_log.clone(),
+                                ),
+                            };
                             let ready = match init_err.take() {
                                 Some(e) => Err(e),
                                 None => warm.wait_ready().await,
@@ -4951,7 +4956,7 @@ async fn handle_dedicated_bunnative(
                                     );
                                 }
 
-                                let pre_executing = pre_isolate.start_execution(args.clone());
+                                let pre_executing = pre_isolate.start_execution_with_env(args.clone(), &job_env);
                                 // Pipeline: start pre-warming the next preprocessor isolate
                                 pre_warm = Some(PrewarmedIsolate::spawn(
                                     env_code.clone(),
@@ -4969,7 +4974,7 @@ async fn handle_dedicated_bunnative(
                                     ),
                                 };
                                 if !pre_result.logs.is_empty() {
-                                    append_logs(&id, &job.workspace_id, pre_result.logs, &db.into()).await;
+                                    append_logs(&id, &job.workspace_id, masker.mask(&pre_result.logs).into_owned(), &db.into()).await;
                                 }
                                 let raw = match pre_result.result {
                                     Ok(r) => r,
@@ -4993,7 +4998,7 @@ async fn handle_dedicated_bunnative(
                                 (args, None)
                             };
 
-                            let executing = warm.start_execution(main_args);
+                            let executing = warm.start_execution_with_env(main_args, &job_env);
                             // Pipeline: start pre-warming the next main isolate
                             warm = PrewarmedIsolate::spawn(
                                 env_code.clone(),
@@ -5049,7 +5054,7 @@ async fn handle_dedicated_bunnative(
                             .unwrap_or(result)
                         };
 
-                        append_logs(&id, &job.workspace_id, logs, &db.into()).await;
+                        append_logs(&id, &job.workspace_id, masker.mask(&logs).into_owned(), &db.into()).await;
                         job_completed_tx.send_job(JobCompleted {
                             job: MiniCompletedJob::from(job),
                             result,
@@ -5059,7 +5064,7 @@ async fn handle_dedicated_bunnative(
                             canceled_by: None,
                             success,
                             cached_res_path: None,
-                            token: token.to_string(),
+                            token,
                             duration: None,
                             preprocessed_args,
                             has_stream: Some(false),
@@ -5095,7 +5100,6 @@ pub async fn start_worker(
     job_completed_tx: JobCompletedSender,
     jobs_rx: &mut Receiver<DedicatedWorkerJob>,
     killpill_rx: tokio::sync::broadcast::Receiver<()>,
-    client: windmill_common::client::AuthedClient,
     concurrency_semaphore: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<()> {
     let mut logs = "".to_string();
@@ -5202,7 +5206,7 @@ pub async fn start_worker(
             inner_content,
             &js_code,
             &env_code,
-            token,
+            base_internal_url,
             worker_name,
             w_id,
             script_path,
@@ -5210,7 +5214,6 @@ pub async fn start_worker(
             jobs_rx,
             killpill_rx,
             job_completed_tx,
-            &client,
         )
         .await;
     }
@@ -5361,13 +5364,12 @@ pub async fn start_worker(
             vec![&wrapper_path],
             killpill_rx,
             job_completed_tx,
-            token,
+            base_internal_url,
             jobs_rx,
             worker_name,
             db,
             script_path,
             "nodejs",
-            client,
             false,
             concurrency_semaphore,
         )
@@ -5391,13 +5393,12 @@ pub async fn start_worker(
             ],
             killpill_rx,
             job_completed_tx,
-            token,
+            base_internal_url,
             jobs_rx,
             worker_name,
             db,
             script_path,
             "bun",
-            client,
             false,
             concurrency_semaphore,
         )
