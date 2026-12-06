@@ -1814,6 +1814,24 @@ async fn delete_user(
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
     let mut tx = db.begin().await?;
 
+    if windmill_api_auth::scopes::is_provision_token(&authed) {
+        // A missing row locks nothing: an account created at that address meanwhile would be
+        // deleted unchecked, so only an existing, locked account goes further.
+        let privileged = sqlx::query_scalar!(
+            "SELECT super_admin OR devops FROM password WHERE email = $1 FOR UPDATE",
+            &email_to_delete
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("no account for {email_to_delete}")))?
+        .unwrap_or(false);
+        if privileged {
+            return Err(Error::PermissionDenied(
+                "this token cannot delete superadmin or devops accounts".to_string(),
+            ));
+        }
+    }
+
     revoke_mcp_oauth_grants(&mut *tx, &email_to_delete, None).await?;
     sqlx::query!("DELETE FROM token WHERE email = $1", &email_to_delete)
         .execute(&mut *tx)
