@@ -244,14 +244,14 @@ EOF
   fi
 }
 
-# Register the merge driver that backend/.gitattributes maps ee-repo-ref.txt to, so a
-# conflict on that single-SHA file auto-resolves to the current side (the rebase base,
-# which carries the automatic bump) instead of stopping for a hand edit. `true` leaves
-# the current version in place. merge.* is shared config, so one call covers every
-# worktree; it is idempotent.
+# Register the merge driver that backend/.gitattributes maps ee-repo-ref.txt to, so a plain
+# forward bump of that single-SHA file auto-resolves (scripts/ee-ref-merge.sh keeps the
+# newer windmill-ee-private commit) while a genuine divergence still stops for a human. The
+# driver command must be registered in git config; .gitattributes alone does not run it.
+# merge.* is shared config, so one call covers every worktree; it is idempotent.
 wm_register_ee_ref_merge_driver() {
   local repo_root=$1
-  git -C "$repo_root" config merge.ours.driver true 2>/dev/null \
+  git -C "$repo_root" config merge.ee-ref.driver 'sh scripts/ee-ref-merge.sh %O %A %B' 2>/dev/null \
     || echo "WARNING: could not register the ee-repo-ref merge driver" >&2
 }
 
