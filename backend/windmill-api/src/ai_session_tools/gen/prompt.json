@@ -994,7 +994,7 @@
 		"full:00:0:compose:compose:01": "48fd52f95e7fc135245b7028c527552a435a8999abcea57d97d2e8fa55382486",
 		"full:00:0:compose:compose:00": "36166430066476c6763bd29ab0efddf044d17627c4fd2d690b96aea15db843c6"
 	},
-	"skills_header": "\n\nSkills:\n- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with the tools above.\n",
+	"skills_header": "\n\nSkills:\n- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with your tools.\n",
 	"skill_line": "- {{skill_path}}: {{skill_description}}",
 	"workspace_instructions": "\n\nWORKSPACE INSTRUCTIONS (configured by a workspace admin, shared by everyone in this workspace — you cannot modify these):\n{{workspace_instructions}}"
 }

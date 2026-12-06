@@ -580,6 +580,7 @@
 												on:filterBySchedule
 												on:filterByWorker
 												on:filterByTriggerKind
+												on:filterByTriggerPath
 												{containerWidth}
 											/>
 										</div>

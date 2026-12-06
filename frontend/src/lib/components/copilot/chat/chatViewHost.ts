@@ -14,7 +14,7 @@ import type { ScopeDecision } from './workingScope'
 import type { GroupingTools } from './toolGroups'
 import type { AttachedFilesStore } from './files/attachedFiles.svelte'
 import type { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
-import type { ArtifactVersionTarget } from '$lib/components/sessions/previewRouter'
+import type { ArtifactVersionTarget, ImageSource } from '$lib/components/sessions/previewRouter'
 import type { FlowAIChatHelpers } from './flow/core'
 import type { AppAIChatHelpers } from './app/core'
 import type AIChatInput from './AIChatInput.svelte'
@@ -26,13 +26,10 @@ export type ChatSendRequestOptions = {
 	files?: AttachedTextFile[]
 	blobs?: AttachedBlob[]
 	/** Selected-context snapshot for this turn, in place of the live selection. Set
-	 * whenever a send settles its context ahead of the turn. A host with no context
+	 * whenever a send settles its context ahead of the turn, and the sender's to take out
+	 * of the live selection, which the send leaves alone. A host with no context
 	 * of its own ignores it. */
 	contextOverride?: ContextElement[]
-	/** Where `contextOverride` came from. 'pinned': chips picked for THIS message, so
-	 * they are consumed from the live selection on send. 'replay': an edit or retry
-	 * resending an older message's context, already consumed long ago. */
-	contextOverrideOrigin?: 'pinned' | 'replay'
 }
 
 /**
@@ -205,6 +202,9 @@ export interface ChatViewHost {
 	attachedFiles: AttachedFilesStore
 	artifacts: SessionArtifactsStore
 	openArtifact?: (artifactId: string, name: string, version?: ArtifactVersionTarget) => void
+	/** Opens an image in a preview panel beside the chat. Undefined where there is none, and
+	 * a message image then expands in place. */
+	openImage?: (source: ImageSource, label: string) => void
 	flowAiChatHelpers?: FlowAIChatHelpers
 	appAiChatHelpers?: AppAIChatHelpers
 }

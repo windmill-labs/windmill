@@ -32,12 +32,14 @@ app related commands
   - `--host <host:string>` - Host to bind the dev server to
   - `--entry <entry:string>` - Entry point file (default: index.ts for Svelte, index.tsx otherwise)
   - `--no-open` - Don't automatically open the browser
+  - `--run-install-scripts` - Run the dependencies' lifecycle scripts when installing node_modules
   - `--recording` - Frame the app in a shell with a Record button, to capture a replayable session recording of the app under development
 - `app lint [app_folder:string]` - Lint a raw app folder to validate structure and buildability
   - `--fix` - Attempt to fix common issues (not implemented yet)
 - `app bundle [app_folder:string]` - Bundle a raw app folder to js/css without deploying it
   - `--out <dir:string>` - Directory to write bundle.js and bundle.css into (default: <app_folder>/dist)
   - `--no-minify` - Skip minification
+  - `--run-install-scripts` - Run the dependencies' lifecycle scripts when installing node_modules
 - `app new` - create a new raw app from a template
   - `--summary <summary:string>` - App summary (short description). Skips the prompt when provided. Triggers non-interactive mode.
   - `--path <path:string>` - App path (e.g., f/folder/my_app or u/username/my_app). Skips the prompt when provided. Triggers non-interactive mode.
@@ -125,6 +127,7 @@ Watch local file changes and live-reload the dev page for preview. Does NOT depl
 - `--proxy-port <port:number>` - Port for a localhost reverse proxy to the remote Windmill server
 - `--path <path:string>` - Watch a specific windmill path (e.g., u/admin/my_script or f/my_flow)
 - `--no-open` - Do not open the browser automatically
+- `--host <host:string>` - Address to bind the dev server to: a loopback address or 0.0.0.0 for every interface (default: 127.0.0.1, this machine only)
 
 ### digest
 
@@ -325,6 +328,7 @@ sync local with a remote instance or the opposite (push or pull)
   - `--dry-run` - Perform a dry run without making changes
   - `--skip-users` - Skip pulling users
   - `--skip-settings` - Skip pulling settings
+  - `--show-secrets` - Pull secrets (license key, passwords, tokens) in clear instead of redacted
   - `--skip-configs` - Skip pulling configs (worker groups)
   - `--skip-groups` - Skip pulling instance groups
   - `--include-workspaces` - Also pull workspaces
@@ -347,7 +351,7 @@ sync local with a remote instance or the opposite (push or pull)
 - `instance whoami` - Display information about the currently logged-in user
 - `instance get-config` - Dump the current instance config (global settings + worker configs) as YAML
   - `-o, --output-file <file:string>` - Write YAML to a file instead of stdout
-  - `--show-secrets` - Include sensitive fields (license key, JWT secret) without prompting
+  - `--show-secrets` - Include secrets (license key, passwords, tokens) in clear without prompting
   - `--instance <instance:string>` - Name of the instance, override the active instance
 - `instance connect-slack` - Non-interactively connect Slack at the instance level using a pre-minted bot token (xoxb-...). Produces the same artifacts as the UI OAuth flow: global_settings 'slack' row + encrypted f/slack_bot/global_bot_token variable and resource in the admins workspace.
   - `--bot-token <bot_token:string>` - Slack bot token (xoxb-...)
@@ -700,6 +704,13 @@ Manage API tokens
 - `token create` - Create a new API token
   - `--label <label:string>` - Token label
   - `--expiration <expiration:string>` - Token expiration (ISO 8601 timestamp)
+  - `--all-workspaces` - Do not bind the token to the current workspace: it then reaches every workspace you are a member of and instance-level endpoints
+  - `--admin` - Carry your workspace admin rights (off by default)
+  - `--superadmin` - Carry your superadmin rights (off by default)
+  - `--scope <scope:string>` - Restrict the token to this scope (e.g. jobs:run, scripts:read:f/folder/*). Repeatable. Omit for no scope restriction.
+- `token update-scopes <token_prefix:string>` - Replace the scopes of one of your tokens, by its prefix
+  - `--scope <scope:string>` - Scope the token is restricted to (e.g. jobs:run, scripts:read:f/folder/*). Repeatable; replaces all existing scopes.
+  - `--clear` - Remove every scope restriction (the token keeps its workspace binding and admin/superadmin rights)
 - `token delete <token_prefix:string>` - Delete a token by its prefix
 
 ### trash
@@ -759,6 +770,8 @@ user related commands
 - `user create-token` - Create a new API token for the authenticated user
   - `--email <email:string>` - Specify credentials to use for authentication. This will not be stored. It will only be used to exchange for a token with the API server, which will not be stored either.
   - `--password <password:string>` - Specify credentials to use for authentication. This will not be stored. It will only be used to exchange for a token with the API server, which will not be stored either.
+  - `--admin` - Carry your workspace admin rights (off by default)
+  - `--superadmin` - Carry your superadmin rights (off by default)
 
 ### variable
 

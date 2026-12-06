@@ -6,6 +6,7 @@ use sqlx::types::Json;
 use tokio::process::Command;
 use windmill_common::client::AuthedClient;
 use windmill_common::error::Error;
+use windmill_common::jobs::{PS_DEBUG_ARG, PS_ERROR_ACTION_ARG, PS_VERBOSE_ARG};
 use windmill_common::scripts::ScriptLang;
 use windmill_common::worker::{to_raw_value, write_file, Connection};
 use windmill_common::workspace_dependencies::clean_lock_from_annotations;
@@ -37,6 +38,22 @@ use crate::{
     POWERSHELL_REPO_URL, TZ_ENV,
 };
 
+/// Escape a value for interpolation into a single-quoted PowerShell string literal.
+///
+/// PowerShell treats U+2018, U+2019, U+201A and U+201B as single quotes too, and any
+/// of them closes a literal opened by an ASCII `'`, so all five must be doubled (same
+/// as PowerShell's own `CodeGeneration.EscapeSingleQuotedStringContent`).
+fn escape_pwsh_single_quoted(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            escaped.push(c);
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 fn val_to_pwsh_param(v: serde_json::Value) -> String {
     match v {
         serde_json::Value::Array(x) => format!(
@@ -48,13 +65,13 @@ fn val_to_pwsh_param(v: serde_json::Value) -> String {
         ),
         serde_json::Value::Object(x) => {
             let str = serde_json::to_string(&x).unwrap_or_else(|_| "{}".to_string());
-            let escaped = str.replace("'", "''");
+            let escaped = escape_pwsh_single_quoted(&str);
             format!("(ConvertFrom-Json '{escaped}')")
         }
         serde_json::Value::Null => "$null".to_string(),
         serde_json::Value::Bool(x) => format!("${x}"),
         serde_json::Value::String(x) => {
-            let escaped = x.replace("'", "''");
+            let escaped = escape_pwsh_single_quoted(&x);
             format!("'{escaped}'")
         }
         serde_json::Value::Number(x) => x.to_string(),
@@ -415,17 +432,17 @@ pub async fn handle_powershell_job(
         // (not CLI args) so they only affect user code, not module loading.
         let mut preference_lines: Vec<String> = Vec::new();
         if let Some(args_map) = job_args {
-            if let Some(v) = args_map.get("_wm_ps_verbose") {
+            if let Some(v) = args_map.get(PS_VERBOSE_ARG) {
                 if serde_json::from_str::<bool>(v.get()).unwrap_or(false) {
                     preference_lines.push("$VerbosePreference = 'Continue'".to_string());
                 }
             }
-            if let Some(v) = args_map.get("_wm_ps_debug") {
+            if let Some(v) = args_map.get(PS_DEBUG_ARG) {
                 if serde_json::from_str::<bool>(v.get()).unwrap_or(false) {
                     preference_lines.push("$DebugPreference = 'Continue'".to_string());
                 }
             }
-            if let Some(v) = args_map.get("_wm_ps_error_action") {
+            if let Some(v) = args_map.get(PS_ERROR_ACTION_ARG) {
                 if let Ok(action) = serde_json::from_str::<String>(v.get()) {
                     if matches!(action.as_str(), "Stop" | "Continue" | "SilentlyContinue") {
                         preference_lines.push(format!("$ErrorActionPreference = '{action}'"));
@@ -536,9 +553,9 @@ pub async fn handle_powershell_job(
                 // Defense-in-depth: escape single quotes so a name/version can never
                 // break out of the PowerShell string literal, even if validation is
                 // bypassed. Mirrors val_to_pwsh_param.
-                let name = module_req.name.replace("'", "''");
+                let name = escape_pwsh_single_quoted(&module_req.name);
                 if let Some(version) = &module_req.version {
-                    let version = version.replace("'", "''");
+                    let version = escape_pwsh_single_quoted(version);
                     format!("@{{ Name = '{}'; Version = '{}' }}", name, version)
                 } else {
                     format!("@{{ Name = '{}'; Version = $null }}", name)
@@ -558,11 +575,11 @@ pub async fn handle_powershell_job(
             // break out of the literal (same sink as the module names above).
             .replace(
                 "{private_repo_url}",
-                &powershell_repo_url.unwrap_or_default().replace("'", "''"),
+                &escape_pwsh_single_quoted(&powershell_repo_url.unwrap_or_default()),
             )
             .replace(
                 "{private_repo_pat}",
-                &powershell_repo_pat.unwrap_or_default().replace("'", "''"),
+                &escape_pwsh_single_quoted(&powershell_repo_pat.unwrap_or_default()),
             )
             .replace("{modules}", &modules_list);
         let mut cmd = Command::new(POWERSHELL_PATH.as_str());
@@ -1227,5 +1244,23 @@ Write-Host "Hello""#;
         let modules = parse_script_imports(code);
         assert_eq!(modules.len(), 1);
         assert_eq!(modules[0].name, "PSWriteColor");
+    }
+
+    #[test]
+    fn test_raw_to_pwsh_param_typographic_quotes() {
+        for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            assert_eq!(
+                raw_to_pwsh_param(&format!("\"it{q}s\"")),
+                format!("'it{q}{q}s'")
+            );
+        }
+        assert_eq!(
+            raw_to_pwsh_param("[\"it\u{2019}s\"]"),
+            "@('it\u{2019}\u{2019}s')"
+        );
+        assert_eq!(
+            raw_to_pwsh_param("{\"a\":\"it\u{2019}s\"}"),
+            "(ConvertFrom-Json '{\"a\":\"it\u{2019}\u{2019}s\"}')"
+        );
     }
 }

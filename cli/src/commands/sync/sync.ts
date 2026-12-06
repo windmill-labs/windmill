@@ -1169,6 +1169,30 @@ export function rawAppPathWithinFolder(
   return resolved;
 }
 
+/**
+ * Join a fileset key or script module name under `baseFolder`. Both are remote
+ * data written to disk on pull and read back with `/` joins on push, so only a
+ * plain relative `/`-separated path round-trips; anything else is refused.
+ */
+export function remoteKeyWithinFolder(
+  baseFolder: string,
+  key: string,
+): string {
+  const segments = key.split("/");
+  if (
+    key.includes("\0") ||
+    key.includes("\\") ||
+    key.startsWith("/") ||
+    /^[A-Za-z]:/.test(key) ||
+    segments.some((s) => s === "" || s === "." || s === "..")
+  ) {
+    throw new Error(
+      `path ${JSON.stringify(key)} must be a relative path inside ${baseFolder}`,
+    );
+  }
+  return rawAppPathWithinFolder(baseFolder, key);
+}
+
 export function ZipFSElement(
   zip: JSZip,
   useYaml: boolean,
@@ -1819,7 +1843,7 @@ export function ZipFSElement(
               // Yield the module content file
               yield {
                 isDirectory: false,
-                path: path.join(moduleFolderPath, relPath),
+                path: remoteKeyWithinFolder(moduleFolderPath, relPath),
                 async *getChildren() {},
                 async getContentText() {
                   return mod.content;
@@ -1831,7 +1855,10 @@ export function ZipFSElement(
                 const baseName = relPath.replace(/\.[^.]+$/, "");
                 yield {
                   isDirectory: false,
-                  path: path.join(moduleFolderPath, baseName + ".lock"),
+                  path: remoteKeyWithinFolder(
+                    moduleFolderPath,
+                    baseName + ".lock",
+                  ),
                   async *getChildren() {},
                   async getContentText() {
                     return mod.lock!;
@@ -1877,7 +1904,7 @@ export function ZipFSElement(
               if (typeof fileContent === "string") {
                 yield {
                   isDirectory: false,
-                  path: path.join(filesetBasePath, relPath),
+                  path: remoteKeyWithinFolder(filesetBasePath, relPath),
                   async *getChildren() {},
                   async getContentText() {
                     return fileContent;
@@ -6327,8 +6354,11 @@ export async function push(
                   // A `.lock` is the script's generated lockfile — except inside
                   // a dbt bundle, where the project may author one (`uv.lock`).
                   // Skipping it there would report the add on every push and
-                  // never apply it, because no state file is written either.
-                  (change.path.endsWith(".lock") && !isDbtModulePath(change.path)) ||
+                  // never apply it, because no state file is written either. An R
+                  // workspace dependencies file is also an authored `renv.lock`.
+                  (change.path.endsWith(".lock") &&
+                    !isDbtModulePath(change.path) &&
+                    !isWorkspaceDependencies(change.path)) ||
                   isFileResource(change.path))
               ) {
                 continue;
@@ -6413,11 +6443,13 @@ export async function push(
               // Same as the added branch: a dbt project's own `.lock` is one of
               // its files, so deleting it has to reach the parent script. A raw
               // app's `.lock` is part of its bundle, and a raw-app group is
-              // collapsed to one change, so skipping it drops the whole app.
+              // collapsed to one change, so skipping it drops the whole app. An R
+              // workspace dependencies file is an `renv.lock`, authored, not generated.
               if (
                 !isRawAppFile(change.path) &&
                 change.path.endsWith(".lock") &&
-                !isDbtModulePath(change.path)
+                !isDbtModulePath(change.path) &&
+                !isWorkspaceDependencies(change.path)
               ) {
                 continue;
               }

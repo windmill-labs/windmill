@@ -163,6 +163,9 @@ pub struct ApprovalForm {
     /// The token carries the approver's superadmin rights: every workspace, members or not.
     #[serde(default)]
     pub super_admin: bool,
+    /// The token carries the approver's workspace admin rights. Off, it acts as a regular member.
+    #[serde(default)]
+    pub admin: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +214,7 @@ struct AuthorizationCode {
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
     super_admin: bool,
+    admin: bool,
 }
 
 #[allow(dead_code)]
@@ -229,6 +233,7 @@ struct RefreshTokenRow {
     used_at: Option<chrono::DateTime<chrono::Utc>>,
     revoked: bool,
     super_admin: bool,
+    admin: bool,
 }
 
 /// The scopes that grant access. A protected resource advertises only these: MCP clients
@@ -250,6 +255,21 @@ fn supported_scopes() -> Vec<String> {
     let mut scopes = granting_scopes();
     scopes.extend(["mcp:read_only", "mcp:read_run", "mcp:runnables_as_tools"].map(String::from));
     scopes
+}
+
+/// Splits a requested scope into its scope tokens (RFC 6749 §3.3: separated by spaces).
+/// The consent page shows the scopes split on spaces alone, so any other separator or control
+/// character is refused: Rust's `split_whitespace` also splits on U+0085 and tabs, which would
+/// grant scope tokens the page displayed as part of another one.
+fn parse_scope_param(scope: &str) -> std::result::Result<Vec<String>, &'static str> {
+    if scope.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+        return Err("scope may only hold printable ASCII scope tokens separated by spaces");
+    }
+    Ok(scope
+        .split(' ')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// GET /.well-known/oauth-authorization-server/api/w/:workspace_id/mcp/oauth/server
@@ -461,7 +481,7 @@ async fn handle_authorization_code_grant(
         "DELETE FROM mcp_oauth_server_code
          WHERE code = $1 AND expires_at > now()
          RETURNING code, client_id, user_email, workspace_id, scopes, redirect_uri,
-                   code_challenge, code_challenge_method, super_admin",
+                   code_challenge, code_challenge_method, super_admin, admin",
         req.code
     )
     .fetch_optional(&mut *tx)
@@ -523,9 +543,9 @@ async fn handle_authorization_code_grant(
 
     // Create access token (rejects archived workspaces inline)
     let rows = sqlx::query!(
-        "INSERT INTO token (token_hash, token_prefix, token, email, label, expiration, scopes, workspace_id, super_admin)
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, expiration, scopes, workspace_id, super_admin, admin)
          SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar, now() + ($6 || ' seconds')::interval, $7::text[], $8::varchar,
-             $9::bool AND COALESCE((SELECT super_admin FROM password WHERE email = $4), false)
+             $9::bool AND COALESCE((SELECT super_admin FROM password WHERE email = $4), false), $10::bool
          WHERE NOT EXISTS(SELECT 1 FROM workspace WHERE id = $8 AND deleted = true)",
         access_token_hash,
         access_token_prefix,
@@ -536,6 +556,7 @@ async fn handle_authorization_code_grant(
         &scopes,
         auth_code.workspace_id,
         auth_code.super_admin,
+        auth_code.admin,
     )
     .execute(&mut *tx)
     .await
@@ -552,8 +573,8 @@ async fn handle_authorization_code_grant(
     // Create refresh token — store the hash of the access token so we can delete it later
     sqlx::query!(
         "INSERT INTO mcp_oauth_refresh_token
-         (refresh_token, access_token_hash, client_id, user_email, workspace_id, scopes, token_family, expires_at, super_admin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 || ' seconds')::interval, $9)",
+         (refresh_token, access_token_hash, client_id, user_email, workspace_id, scopes, token_family, expires_at, super_admin, admin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 || ' seconds')::interval, $9, $10)",
         refresh_token,
         access_token_hash,
         auth_code.client_id,
@@ -563,6 +584,7 @@ async fn handle_authorization_code_grant(
         token_family,
         MCP_OAUTH_REFRESH_TOKEN_EXPIRATION_SECS.to_string(),
         auth_code.super_admin,
+        auth_code.admin,
     )
     .execute(&mut *tx)
     .await
@@ -620,7 +642,7 @@ async fn handle_refresh_token_grant(
            AND NOT revoked
            AND expires_at > now()
          RETURNING id, refresh_token, access_token_hash, client_id, user_email, workspace_id,
-                   scopes, token_family, created_at, expires_at, used_at, revoked, super_admin",
+                   scopes, token_family, created_at, expires_at, used_at, revoked, super_admin, admin",
         refresh_token_value,
         req.client_id
     )
@@ -678,15 +700,15 @@ async fn handle_refresh_token_grant(
         Some(&new_access_token)
     };
     let new_refresh_token = rd_string(32);
-    // Re-issues the already-approved (hence already-contained) scopes verbatim;
-    // containment is enforced once at approval time, so no re-check here.
+    // Re-issues the grant's scopes verbatim: containment is enforced where they are written, at
+    // approval and by `update_token_scopes`, so no re-check here.
     let scopes = token_row.scopes;
 
     // Create new access token (rejects archived workspaces inline)
     let rows = sqlx::query!(
-        "INSERT INTO token (token_hash, token_prefix, token, email, label, expiration, scopes, workspace_id, super_admin)
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, expiration, scopes, workspace_id, super_admin, admin)
          SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar, now() + ($6 || ' seconds')::interval, $7::text[], $8::varchar,
-             $9::bool AND COALESCE((SELECT super_admin FROM password WHERE email = $4), false)
+             $9::bool AND COALESCE((SELECT super_admin FROM password WHERE email = $4), false), $10::bool
          WHERE NOT EXISTS(SELECT 1 FROM workspace WHERE id = $8 AND deleted = true)",
         new_access_token_hash,
         new_access_token_prefix,
@@ -697,6 +719,7 @@ async fn handle_refresh_token_grant(
         &scopes,
         token_row.workspace_id,
         token_row.super_admin,
+        token_row.admin,
     )
     .execute(&mut *tx)
     .await
@@ -713,8 +736,8 @@ async fn handle_refresh_token_grant(
     // Create new refresh token (same token family for tracking) — store hash of access token
     sqlx::query!(
         "INSERT INTO mcp_oauth_refresh_token
-         (refresh_token, access_token_hash, client_id, user_email, workspace_id, scopes, token_family, expires_at, super_admin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 || ' seconds')::interval, $9)",
+         (refresh_token, access_token_hash, client_id, user_email, workspace_id, scopes, token_family, expires_at, super_admin, admin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 || ' seconds')::interval, $9, $10)",
         new_refresh_token,
         new_access_token_hash,
         token_row.client_id,
@@ -724,6 +747,7 @@ async fn handle_refresh_token_grant(
         token_row.token_family,
         MCP_OAUTH_REFRESH_TOKEN_EXPIRATION_SECS.to_string(),
         token_row.super_admin,
+        token_row.admin,
     )
     .execute(&mut *tx)
     .await
@@ -786,6 +810,16 @@ async fn oauth_authorize_inner(
         .into_response();
     }
 
+    if let Err(e) = parse_scope_param(params.scope.as_deref().unwrap_or_default()) {
+        return OAuthErrorRedirect::new(
+            &params.redirect_uri,
+            "invalid_scope",
+            Some(e),
+            params.state.as_deref(),
+        )
+        .into_response();
+    }
+
     let code_challenge = match &params.code_challenge {
         Some(challenge) if !challenge.is_empty() => challenge.as_str(),
         _ => {
@@ -837,7 +871,6 @@ async fn oauth_authorize_inner(
         serde_urlencoded::to_string(&[
             (mode_key, mode_value),
             ("client_id", params.client_id.as_str()),
-            ("client_name", client.client_name.as_str()),
             ("redirect_uri", params.redirect_uri.as_str()),
             ("scope", params.scope.as_deref().unwrap_or("mcp:all")),
             ("state", params.state.as_deref().unwrap_or("")),
@@ -885,6 +918,19 @@ async fn oauth_approve_inner(
     // (GHSA-hfh4-cx4h-3fcr). Guarded at the shared inner fn: both the workspaced and
     // the gateway approve route reach the exchange through here.
     forbid_elevated_job_token(db, &authed.email, authed.job_id).await?;
+    // The exchanged token carries no IP restriction, so approving would lift the caller's.
+    if authed.allowed_ips.is_some() {
+        return Err(Error::NotAuthorized(
+            "A token restricted to IP addresses cannot approve an MCP client".to_string(),
+        ));
+    }
+    // A server that predates the `admin` column mints every sign-in with admin rights, so during an
+    // upgrade one approved here without them could still get them.
+    if authed.admin_withheld {
+        return Err(Error::NotAuthorized(
+            "A token without its owner's admin rights cannot approve an MCP client".to_string(),
+        ));
+    }
 
     let caller_restricted = authed
         .scopes
@@ -940,14 +986,12 @@ async fn oauth_approve_inner(
 
     let code = format!("mcp-code-{}", rd_string(32));
 
-    let mut scopes: Vec<String> = form
-        .scope
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
+    let mut scopes =
+        parse_scope_param(&form.scope).map_err(|e| Error::BadRequest(e.to_string()))?;
     if scopes.iter().any(|s| s == "mcp:all") && !scopes.iter().any(|s| s == SESSION_SCOPE) {
         scopes.push(SESSION_SCOPE.to_string());
     }
+    windmill_api_auth::ensure_mcp_scopes_unmixed(Some(&scopes))?;
 
     // The approver's own token bounds what it may grant: a scope-restricted MCP
     // token must not approve a broader one (e.g. mcp:scripts:f/x -> mcp:all). An
@@ -981,8 +1025,8 @@ async fn oauth_approve_inner(
 
     sqlx::query!(
         "INSERT INTO mcp_oauth_server_code
-         (code, client_id, user_email, workspace_id, scopes, redirect_uri, code_challenge, code_challenge_method, super_admin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         (code, client_id, user_email, workspace_id, scopes, redirect_uri, code_challenge, code_challenge_method, super_admin, admin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         code,
         form.client_id,
         authed.email,
@@ -992,6 +1036,7 @@ async fn oauth_approve_inner(
         &form.code_challenge,
         &form.code_challenge_method,
         form.super_admin,
+        form.admin,
     )
     .execute(db)
     .await
@@ -1134,8 +1179,8 @@ pub async fn gateway_oauth_approve(
         workspace_ids.extend(form.workspace_id);
     }
     // A selection of scripts and flows names paths, which only mean something in one workspace.
-    if !scope.split_whitespace().any(|s| s == "mcp:all")
-        && (form.all_workspaces || workspace_ids.len() > 1)
+    let requested = parse_scope_param(&scope).map_err(|e| Error::BadRequest(e.to_string()))?;
+    if !requested.iter().any(|s| s == "mcp:all") && (form.all_workspaces || workspace_ids.len() > 1)
     {
         return Err(Error::BadRequest(
             "Selected scripts and flows come from one workspace: pick one".to_string(),
@@ -1174,9 +1219,37 @@ pub async fn gateway_oauth_approve(
             code_challenge: form.code_challenge,
             code_challenge_method: form.code_challenge_method,
             super_admin: form.super_admin,
+            admin: form.admin,
         },
     )
     .await
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegisteredClient {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// GET /api/mcp/gateway/oauth/server/client/:client_id — what the consent page shows: the
+/// authorization URL's own copy of the client name is the client's to choose.
+pub async fn get_registered_client(
+    Extension(db): Extension<DB>,
+    _authed: ApiAuthed,
+    Path(client_id): Path<String>,
+) -> Result<Json<RegisteredClient>> {
+    let client = sqlx::query_as!(
+        RegisteredClient,
+        "SELECT client_id, client_name, redirect_uris, created_at FROM mcp_oauth_server_client
+         WHERE client_id = $1",
+        client_id
+    )
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::NotFound("Unknown client_id".to_string()))?;
+    Ok(Json(client))
 }
 
 /// Gateway approval form — same as ApprovalForm, plus the workspaces the token reaches:
@@ -1199,6 +1272,8 @@ pub struct GatewayApprovalForm {
     pub all_workspaces: bool,
     #[serde(default)]
     pub super_admin: bool,
+    #[serde(default)]
+    pub admin: bool,
 }
 
 // ── Router constructors ──
@@ -1233,12 +1308,39 @@ pub fn gateway_unauthed_service() -> Router {
 /// Gateway OAuth endpoints that require authentication
 /// Mounted at /api/mcp/gateway/oauth/server (inside authenticated section)
 pub fn gateway_authed_service() -> Router {
-    Router::new().route("/approve", post(gateway_oauth_approve))
+    Router::new()
+        .route("/approve", post(gateway_oauth_approve))
+        .route("/client/{client_id}", get(get_registered_client))
+        .route(
+            "/workspace_access",
+            get(super::role_access::list_workspace_access),
+        )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_oauth_metadata, validate_redirect_uri};
+    use super::{build_oauth_metadata, parse_scope_param, validate_redirect_uri};
+
+    #[test]
+    fn scope_param_splits_on_spaces_only() {
+        assert_eq!(
+            parse_scope_param(" mcp:scripts:f/x/*  mcp:runnables_as_tools ").unwrap(),
+            vec!["mcp:scripts:f/x/*", "mcp:runnables_as_tools"]
+        );
+        assert_eq!(parse_scope_param("").unwrap(), Vec::<String>::new());
+        for scope in [
+            "mcp:scripts:f/x/*\u{85}mcp:all",
+            "mcp:scripts:f/x/*\tmcp:all",
+            "mcp:scripts:f/x/*\nmcp:all",
+            "mcp:scripts:f/x/*\u{a0}mcp:all",
+            "mcp:scripts:f/x/*\u{2028}mcp:all",
+        ] {
+            assert!(
+                parse_scope_param(scope).is_err(),
+                "expected {scope:?} to be refused"
+            );
+        }
+    }
 
     #[test]
     fn authorization_endpoint_stays_on_base_url() {

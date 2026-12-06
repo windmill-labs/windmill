@@ -21,7 +21,10 @@
 //    `chat-sdk/src/index.ts`, which escapes the package root the same way.
 //    Compile that entry point into the package and rewrite those imports.
 //
-// 4. `$lib/utils` from inside `utils/`: svelte-package turns it into `./`,
+// 4. Utils: the `windmill-utils-internal` alias points at
+//    `cli/windmill-utils-internal/src`, handled like the chat SDK.
+//
+// 5. `$lib/utils` from inside `utils/`: svelte-package turns it into `./`,
 //    which is the `utils/` directory (no index) rather than `utils.js`.
 //    Point a directory specifier with no index at its sibling module.
 //
@@ -45,32 +48,46 @@ copyFileSync(oauthConnectSrc, oauthConnectDest)
 const chatSdkSrc = resolve(__dirname, '..', '..', 'chat-sdk', 'src', 'index.ts')
 const chatSdkDest = join(packageDir, 'chat-sdk')
 
+const utilsSrc = resolve(__dirname, '..', '..', 'cli', 'windmill-utils-internal', 'src')
+const utilsDest = join(packageDir, 'utils-internal')
+const utilsModules = ['deploy', 'parse/parse-schema']
+
 // File arguments make tsc ignore every tsconfig and emit only what the entry
 // point reaches, which leaves out the React and AI SDK adapters.
-execFileSync(
-	'npx',
-	[
-		'tsc',
-		chatSdkSrc,
-		'--outDir',
-		chatSdkDest,
-		'--rootDir',
-		dirname(chatSdkSrc),
-		'--declaration',
-		'--target',
-		'ES2021',
-		'--module',
-		'ESNext',
-		'--moduleResolution',
-		'bundler',
-		'--skipLibCheck'
-	],
-	{ stdio: 'inherit', cwd: resolve(__dirname, '..') }
+function compile(entries, outDir, rootDir) {
+	execFileSync(
+		'npx',
+		[
+			'tsc',
+			...entries,
+			'--outDir',
+			outDir,
+			'--rootDir',
+			rootDir,
+			'--declaration',
+			'--target',
+			'ES2021',
+			'--module',
+			'ESNext',
+			'--moduleResolution',
+			'bundler',
+			'--skipLibCheck'
+		],
+		{ stdio: 'inherit', cwd: resolve(__dirname, '..') }
+	)
+}
+
+compile([chatSdkSrc], chatSdkDest, dirname(chatSdkSrc))
+compile(
+	utilsModules.map((m) => join(utilsSrc, `${m}.ts`)),
+	utilsDest,
+	utilsSrc
 )
 
 const IMPORT_SPECIFIER_RE = /(\bfrom\s*|\bimport\s*\(?\s*)(['"])(\.\.?(?:\/[^'"]*)?)\2/g
 const OAUTH_CONNECT_RE = /^(\.\.\/)+backend\/oauth_connect\.json$/
 const CHAT_SDK_RE = /^(\.\.\/)+chat-sdk\/src\/index\.ts$/
+const UTILS_RE = /^(?:\.\.\/)+cli\/windmill-utils-internal\/src\/(.+?)(?:\.ts)?$/
 const DIRECTORY_RE = /(^|\/)\.\.?$|\/$/
 const ALIASED_GLOB_RE = /import\.meta\.glob(?:<[^>]*>)?\(\s*\[?\s*['"]\$/
 
@@ -110,6 +127,12 @@ for (const file of walk(packageDir)) {
 			changed = true
 			rewrittenImports++
 			return `${prefix}${quote}${relativeSpecifier(file, join(chatSdkDest, 'index.js'))}${quote}`
+		}
+		const utilsModule = specifier.match(UTILS_RE)?.[1]
+		if (utilsModules.includes(utilsModule)) {
+			changed = true
+			rewrittenImports++
+			return `${prefix}${quote}${relativeSpecifier(file, join(utilsDest, `${utilsModule}.js`))}${quote}`
 		}
 		const target = resolve(dirname(file), specifier)
 		// Test files ride along in the output but no consumer imports them, so an escaping

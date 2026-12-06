@@ -240,55 +240,8 @@ pub async fn script_path_to_payload<'e>(
             )
         } else {
             let script_info =
-                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path)
-                    .await?
-                    .prefetch_cached(&db)
-                    .await?;
-            let on_behalf_of = script_info.on_behalf_of(w_id, &db).await?;
-            let ScriptHashInfo {
-                hash,
-                tag,
-                runnable_settings:
-                    super::scripts::ScriptRunnableSettingsInline {
-                        concurrency_settings,
-                        debouncing_settings,
-                    },
-                cache_ttl,
-                cache_ignore_s3_path,
-                language,
-                dedicated_worker,
-                priority,
-                delete_after_use,
-                delete_after_secs,
-                timeout,
-                has_preprocessor,
-                labels,
-                job_token_scopes,
-                ..
-            } = script_info;
-
-            (
-                JobPayload::ScriptHash {
-                    hash: ScriptHash(hash),
-                    path: script_path.to_owned(),
-                    cache_ttl,
-                    cache_ignore_s3_path,
-                    language,
-                    dedicated_worker,
-                    priority,
-                    apply_preprocessor: !skip_preprocessor.unwrap_or(false)
-                        && has_preprocessor.unwrap_or(false),
-                    debouncing_settings,
-                    concurrency_settings,
-                    labels,
-                    job_token_scopes,
-                },
-                tag,
-                delete_after_use,
-                delete_after_secs,
-                timeout,
-                on_behalf_of,
-            )
+                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path).await?;
+            script_info_to_payload(script_info, script_path, &db, w_id, skip_preprocessor).await?
         };
     Ok((
         job_payload,
@@ -300,14 +253,92 @@ pub async fn script_path_to_payload<'e>(
     ))
 }
 
+/// The payload, tag, retention, timeout and identity a run of one script version gets.
+///
+/// Reads through `db` and authorizes nothing: callers must already have authorized the caller
+/// for `w_id` and for the version `script_info` was read from, as the run routes do.
+pub async fn script_info_to_payload(
+    script_info: ScriptHashInfo<super::scripts::ScriptRunnableSettingsHandle>,
+    script_path: &str,
+    db: &DB,
+    w_id: &str,
+    skip_preprocessor: Option<bool>,
+) -> error::Result<(
+    JobPayload,
+    Option<Tag>,
+    Option<bool>,
+    Option<i32>,
+    Option<i32>,
+    Option<OnBehalfOf>,
+)> {
+    let script_info = script_info.prefetch_cached(db).await?;
+    let on_behalf_of = script_info.on_behalf_of(w_id, db).await?;
+    let ScriptHashInfo {
+        hash,
+        tag,
+        runnable_settings:
+            super::scripts::ScriptRunnableSettingsInline { concurrency_settings, debouncing_settings },
+        cache_ttl,
+        cache_ignore_s3_path,
+        language,
+        dedicated_worker,
+        priority,
+        delete_after_use,
+        delete_after_secs,
+        timeout,
+        has_preprocessor,
+        labels,
+        job_token_scopes,
+        ..
+    } = script_info;
+
+    Ok((
+        JobPayload::ScriptHash {
+            hash: ScriptHash(hash),
+            path: script_path.to_owned(),
+            cache_ttl,
+            cache_ignore_s3_path,
+            language,
+            dedicated_worker,
+            priority,
+            apply_preprocessor: !skip_preprocessor.unwrap_or(false)
+                && has_preprocessor.unwrap_or(false),
+            debouncing_settings,
+            concurrency_settings,
+            labels,
+            job_token_scopes,
+        },
+        tag,
+        delete_after_use,
+        delete_after_secs,
+        timeout,
+        on_behalf_of,
+    ))
+}
+
+/// Resolves a workspace path through the root database: for a path read from a deployed row
+/// ([`RunOrigin::Deployed`]). A path a caller named goes through
+/// [`runnable_ref_to_payload_with_rls`].
 pub async fn runnable_ref_to_payload(
     runnable: &RunnableRef,
     origin: RunOrigin<'_>,
     db: &DB,
     w_id: &str,
 ) -> Result<(JobPayload, Option<String>, Option<OnBehalfOf>), Error> {
+    runnable_ref_to_payload_with_rls(runnable, origin, None, db, w_id).await
+}
+
+/// `db_authed`, when given, resolves a workspace path through the caller's row-level security, so
+/// a path they cannot read is refused as `/jobs/run/p` refuses it.
+pub async fn runnable_ref_to_payload_with_rls<'e>(
+    runnable: &RunnableRef,
+    origin: RunOrigin<'_>,
+    db_authed: Option<UserDbWithAuthed<'e, AuthedRef<'e>>>,
+    db: &DB,
+    w_id: &'e str,
+) -> Result<(JobPayload, Option<String>, Option<OnBehalfOf>), Error> {
     let (payload, tag, _, _, _, on_behalf_of) = if !runnable.is_flow() {
-        script_path_to_payload(runnable, origin, None, db.clone(), w_id, Some(true)).await?
+        script_path_to_payload(runnable, origin, db_authed, db.clone(), w_id, Some(true)).await?
     } else {
         check_can_name_runnable(&origin, runnable, db, w_id).await?;
         let path = runnable.path().to_string();
@@ -328,7 +359,7 @@ pub async fn runnable_ref_to_payload(
         } else {
             let FlowVersionInfo {
                 dedicated_worker, tag, version, labels, job_token_scopes, ..
-            } = get_latest_flow_version_info_for_path(None, &db, w_id, &path, true).await?;
+            } = get_latest_flow_version_info_for_path(db_authed, &db, w_id, &path, true).await?;
             (
                 JobPayload::Flow {
                     path,
@@ -745,6 +776,9 @@ pub async fn delete_jobs(conn: &mut sqlx::PgConnection, ids: &[uuid::Uuid]) -> e
         .execute(&mut *conn)
         .await?;
     sqlx::query!("DELETE FROM job_resolution WHERE job_id = ANY($1)", ids)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query!("DELETE FROM job_token WHERE job_id = ANY($1)", ids)
         .execute(&mut *conn)
         .await?;
     // A job deleted while it waited on a concurrency limit must leave its key's line. Only an

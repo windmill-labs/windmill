@@ -288,6 +288,20 @@ pub async fn get_item_paths(
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
+/// How many tools `get_items` would list, its cap included, without fetching them.
+pub async fn count_items(
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+    item_type: &str,
+    path_filter: Option<PathFilter<'_>>,
+) -> Result<usize, ErrorData> {
+    let mut sqlb = items_query(authed, workspace_id, "all", item_type, path_filter);
+    sqlb.distinct().field("o.path").limit(ITEMS_FETCH_MAX_LIMIT);
+    let rows: Vec<(String,)> = fetch_items(user_db, authed, &sqlb, item_type).await?;
+    Ok(rows.len())
+}
+
 /// Get scripts from the Hub
 pub async fn get_scripts_from_hub(
     db: &DB,
@@ -426,6 +440,14 @@ pub fn substitute_path_params(
     args_map: &serde_json::Map<String, Value>,
     path_schema: &Option<Value>,
 ) -> BackendResult<String> {
+    // Global tools carry no workspace, and multi-workspace mode passes an empty one.
+    if path.contains("{workspace}") && !crate::ai_session_tools::is_plain_workspace_id(workspace_id)
+    {
+        return Err(ErrorData::invalid_params(
+            "Invalid workspace_id: only letters, digits, '_' and '-' are allowed".to_string(),
+            None,
+        ));
+    }
     let mut path_template = path.replace("{workspace}", workspace_id);
 
     if let Some(schema) = path_schema {
@@ -718,7 +740,7 @@ pub async fn send_as_caller(
     body_json: Option<Value>,
     scopes: Option<Vec<String>>,
 ) -> BackendResult<reqwest::Response> {
-    let client = &HTTP_CLIENT;
+    let client = &crate::ai_session_tools::CALLER_HTTP_CLIENT;
     let mut request_builder = match method {
         "GET" => client.get(url),
         "POST" => client.post(url),
@@ -1321,6 +1343,20 @@ mod tests {
             result.is_err(),
             "traversal payload must be rejected before URL substitution"
         );
+
+        args.insert("path".to_string(), json!("x"));
+        for workspace in ["x/../../settings/global/jwt_secret?", "a%2F..", "a.b", ""] {
+            assert!(
+                substitute_path_params(
+                    "/w/{workspace}/resources/get/{path}",
+                    workspace,
+                    &args,
+                    &path_schema,
+                )
+                .is_err(),
+                "workspace {workspace:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -1467,6 +1503,9 @@ mod tests {
             credential_expiry: None,
             mcp_client: None,
             capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+            allowed_ips: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
         }
     }
 

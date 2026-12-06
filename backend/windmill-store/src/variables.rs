@@ -13,6 +13,7 @@ use windmill_api_auth::{
 use windmill_common::db::{Authable, DB};
 use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCheckResult};
 
+use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::{
     check_external_ref, delete_secret_from_backend, get_secret_value, http_store_rename_error,
     is_external_ref_value, is_http_store_stored_value, is_vault_stored_value, parse_external_ref,
@@ -85,9 +86,13 @@ pub fn workspaced_service() -> Router {
 
 async fn list_contextual_variables(
     Path(w_id): Path<String>,
-    ApiAuthed { username, email, .. }: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Vec<ContextualVariable>> {
+    // The list carries the workspace's environment variables with their values, which
+    // belong to no single path.
+    check_scopes(&authed, || "variables:read".to_string())?;
+    let ApiAuthed { username, email, .. } = authed;
     Ok(Json(
         get_reserved_variables(
             &db.into(),
@@ -480,27 +485,46 @@ async fn get_value(
 /// The grants alone can't explain a denial: a job started on behalf of another
 /// user is authorized as that user, so the error has to name who was actually
 /// asking or it reads as a grant bug.
-pub(crate) fn describe_authed(authed: Option<&(impl Authable + Sync)>) -> String {
-    match authed {
-        Some(authed) => format!(
-            "username: {}, email: {}, groups: {:?}, folders: {:?}",
-            authed.username(),
-            authed.email(),
-            authed.groups(),
-            authed.folders()
-        ),
-        None => "unauthenticated".to_string(),
-    }
+fn describe_authed(authed: Option<&(impl Authable + Sync)>) -> String {
+    let Some(authed) = authed else {
+        return "You are not signed in.".to_string();
+    };
+    let groups = if authed.groups().is_empty() {
+        "none".to_string()
+    } else {
+        authed.groups().join(", ")
+    };
+    let folders = if authed.folders().is_empty() {
+        "none".to_string()
+    } else {
+        authed
+            .folders()
+            .iter()
+            .map(|(name, write, owner)| {
+                let level = if *owner {
+                    "owner"
+                } else if *write {
+                    "read & write"
+                } else {
+                    "read only"
+                };
+                format!("f/{name} ({level})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "You are acting as {} ({}).\n- your groups: {groups}\n- your folders: {folders}",
+        authed.username(),
+        authed.email(),
+    )
 }
 
 /// `extra_perms` maps a `u/<user>` or `g/<group>` to whether it may write; the raw `true` /
 /// `false` reads as allowed / denied, so name the access level instead.
-pub(crate) fn describe_extra_perms(perms: Option<&Value>) -> String {
-    let Some(perms) = perms else {
-        return "folder not found".to_string();
-    };
+fn describe_extra_perms(perms: &Value) -> String {
     let Some(map) = perms.as_object().filter(|m| !m.is_empty()) else {
-        return "none".to_string();
+        return "nobody".to_string();
     };
     map.iter()
         .map(|(grantee, can_write)| match can_write.as_bool() {
@@ -510,6 +534,51 @@ pub(crate) fn describe_extra_perms(perms: Option<&Value>) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Why the caller cannot read an item that exists: who holds access to it, who the caller
+/// acted as, and whom to ask. `kind` is `resource` or `variable`; `folder_perms` is read only
+/// for an `f/` path, `None` inside it when the folder does not exist.
+pub(crate) fn access_denied_message(
+    kind: &str,
+    path: &str,
+    item_perms: &Value,
+    folder_perms: Option<Option<&Value>>,
+    authed: Option<&(impl Authable + Sync)>,
+) -> String {
+    let mut parts = path.splitn(3, '/');
+    let (space, name) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    let mut who = format!(
+        "- shared on the {kind}: {}",
+        describe_extra_perms(item_perms)
+    );
+    let ask = if space == "f" {
+        match folder_perms.flatten() {
+            Some(perms) => {
+                who.push_str(&format!(
+                    "\n- on folder f/{name}: {}",
+                    describe_extra_perms(perms)
+                ));
+                format!("an owner of folder f/{name} or a workspace admin")
+            }
+            None => {
+                who.push_str(&format!("\n- folder f/{name} does not exist"));
+                "a workspace admin".to_string()
+            }
+        }
+    } else {
+        who.push_str(&format!("\n- its owner: u/{name}"));
+        format!("u/{name} or a workspace admin")
+    };
+    format!(
+        "you cannot read the {kind} {path}. It exists, but nothing grants you access to it.\n\n\
+         Who has access:\n{who}\n\n{}\n\n\
+         To get access, ask {ask} to share it with you or with a group you are in.",
+        describe_authed(authed)
+    )
 }
 
 /// Including the variable's and its folder's `extra_perms` in the error is intended, not a
@@ -529,40 +598,45 @@ async fn explain_variable_perm_error(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Variable {} not found", path)))?;
-    if path.starts_with("f/") {
-        let folder = path.split("/").nth(1).ok_or_else(|| {
-            Error::BadRequest(format!(
-                "path {} should have at least 2 components separated by /",
-                path
-            ))
-        })?;
-        let folder_extra_perms = sqlx::query_scalar!(
+    let folder_perms = folder_perms_of(path, w_id, db).await?;
+    Err(Error::NotAuthorized(access_denied_message(
+        "variable",
+        path,
+        &extra_perms,
+        folder_perms.as_ref().map(Option::as_ref),
+        authed,
+    )))
+}
+
+/// For an `f/` path, its folder's `extra_perms` (`None` inside when the folder is gone);
+/// `None` for any other path.
+pub(crate) async fn folder_perms_of(
+    path: &str,
+    w_id: &str,
+    db: &sqlx::Pool<Postgres>,
+) -> windmill_common::error::Result<Option<Option<Value>>> {
+    let Some(rest) = path.strip_prefix("f/") else {
+        return Ok(None);
+    };
+    let folder = rest.split('/').next().unwrap_or_default();
+    Ok(Some(
+        sqlx::query_scalar!(
             "SELECT extra_perms from folder WHERE name = $1 AND workspace_id = $2",
             folder,
             w_id
         )
         .fetch_optional(db)
-        .await?;
-        return Err(Error::NotAuthorized(format!(
-            "Variable exists but you don't have access to it:\nvariable perms: {}\nfolder perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_extra_perms(folder_extra_perms.as_ref()),
-            describe_authed(authed)
-        )));
-    } else {
-        return Err(Error::NotAuthorized(format!(
-            "Variable exists but you don't have access to it:\nvariable perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_authed(authed)
-        )));
-    }
+        .await?,
+    ))
 }
 
 async fn exists_variable(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("variables:read:{}", path))?;
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
@@ -724,6 +798,151 @@ pub struct NewOAuthAccount {
     pub cc_token_url: Option<String>,
     pub mcp_server_url: Option<String>,
     pub scopes: Option<Vec<String>>,
+    /// Issued by the workspace's own OAuth app for the service named by `client`, which is then
+    /// what refreshes it. A wrong flag only breaks this account's refresh: a refresh token works
+    /// with the client that issued it alone.
+    pub is_workspace_integration: bool,
+}
+
+async fn insert_account(
+    tx: &mut sqlx::PgConnection,
+    w_id: &str,
+    a: NewOAuthAccount,
+) -> Result<i32> {
+    Ok(sqlx::query_scalar!(
+        "INSERT INTO account (workspace_id, client, expires_at, refresh_token, grant_type, cc_client_id, cc_client_secret, cc_token_url, mcp_server_url, scopes, is_workspace_integration) VALUES ($1, $2, now() + ($3 || ' seconds')::interval, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        w_id,
+        a.client,
+        a.expires_in.to_string(),
+        a.refresh_token,
+        a.grant_type,
+        a.cc_client_id,
+        a.cc_client_secret,
+        a.cc_token_url,
+        a.mcp_server_url,
+        a.scopes.as_deref(),
+        a.is_workspace_integration
+    )
+    .fetch_one(&mut *tx)
+    .await?)
+}
+
+/// Delete an account once no variable links it any more. Any variable can link any account, so
+/// another one may still hold it; the check needs `db`, since a caller's own transaction does not
+/// see variables it cannot read.
+pub async fn delete_unlinked_account(db: &DB, workspace_id: &str, account_id: Option<i32>) {
+    let Some(account_id) = account_id else {
+        return;
+    };
+    if let Err(e) = sqlx::query!(
+        "DELETE FROM account WHERE workspace_id = $1 AND id = $2
+         AND NOT EXISTS (SELECT 1 FROM variable WHERE workspace_id = $1 AND account = $2)",
+        workspace_id,
+        account_id,
+    )
+    .execute(db)
+    .await
+    {
+        tracing::error!("Failed to delete account {account_id} in {workspace_id}: {e}");
+    }
+}
+
+/// Swaps the token and account of the OAuth variable at `path` in place: its sharing and
+/// description, and the resources and triggers pointing at it, stay as they are. The account it
+/// held is deleted unless another variable still uses it. Returns the new account's id.
+pub async fn replace_variable_account(
+    authed: ApiAuthed,
+    db: &DB,
+    user_db: UserDB,
+    webhook: &WebhookShared,
+    w_id: String,
+    path: String,
+    value: String,
+    account: NewOAuthAccount,
+) -> Result<i32> {
+    check_scopes(&authed, || format!("variables:write:{path}"))?;
+    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+        &w_id,
+        AuditAuthorable::username(&authed),
+        &authed.groups,
+        authed.is_admin,
+        db,
+    )
+    .await?
+    {
+        return Err(Error::PermissionDenied(msg));
+    }
+    let authed = maybe_refresh_folders(&path, &w_id, authed, db).await;
+
+    let mut tx = user_db.begin(&authed).await?;
+    // Locked before the secret is written, which an external backend does by path: a refresh of
+    // the old account writes there under the same lock, so it lands either before this token or
+    // not at all. Row-level security hides a variable the caller may not write.
+    let old = sqlx::query!(
+        "SELECT value::text AS \"value!\", account FROM variable
+         WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+        path,
+        w_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::NotAuthorized(format!("You cannot write the variable at {path}")))?;
+    let old_ref = is_external_ref_value(&old.value).then_some(old.value.as_str());
+    let value = secret_value_to_store(
+        db,
+        &w_id,
+        &path,
+        value,
+        false,
+        "update",
+        authed.is_admin,
+        old_ref,
+        true,
+    )
+    .await?;
+
+    let account_id = insert_account(&mut tx, &w_id, account).await?;
+    sqlx::query!(
+        "UPDATE variable SET value = $3, account = $4, edited_by = $5, edited_at = now()
+         WHERE workspace_id = $1 AND path = $2",
+        w_id,
+        path,
+        value,
+        account_id,
+        authed.username,
+    )
+    .execute(&mut *tx)
+    .await?;
+    audit_log(
+        &mut *tx,
+        &authed,
+        "variables.update",
+        ActionKind::Update,
+        &w_id,
+        Some(&path),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    delete_unlinked_account(db, &w_id, old.account).await;
+
+    handle_deployment_metadata(
+        &authed.email,
+        &authed.username,
+        db,
+        &w_id,
+        DeployedObject::Variable { path: path.clone(), parent_path: None },
+        Some(format!("Variable '{path}' reconnected")),
+        true,
+        None,
+    )
+    .await?;
+    webhook.send_message(
+        w_id.clone(),
+        WebhookMessage::UpdateVariable { workspace: w_id, old_path: path.clone(), new_path: path },
+    );
+
+    Ok(account_id)
 }
 
 /// Creates a variable and, given `account`, the OAuth account it refreshes through, linked in the
@@ -743,16 +962,21 @@ pub async fn create_variable_with_account(
     let db = db.clone();
     check_scopes(&authed, || format!("variables:write:{}", variable.path))?;
     check_proper_path(&variable.path)?;
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        &w_id,
-        AuditAuthorable::username(&authed),
-        &authed.groups,
-        authed.is_admin,
-        &db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
+    // Linking an OAuth account is configuration, so no job writes it past the rules.
+    if account.is_some() {
+        if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+            &w_id,
+            AuditAuthorable::username(&authed),
+            &authed.groups,
+            authed.is_admin,
+            &db,
+        )
+        .await?
+        {
+            return Err(Error::PermissionDenied(msg));
+        }
+    } else {
+        check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     }
 
     if *CLOUD_HOSTED {
@@ -793,23 +1017,7 @@ pub async fn create_variable_with_account(
     let mut tx = user_db.begin(&authed).await?;
 
     let account_id = match account {
-        Some(a) => Some(
-            sqlx::query_scalar!(
-                "INSERT INTO account (workspace_id, client, expires_at, refresh_token, grant_type, cc_client_id, cc_client_secret, cc_token_url, mcp_server_url, scopes) VALUES ($1, $2, now() + ($3 || ' seconds')::interval, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
-                &w_id,
-                a.client,
-                a.expires_in.to_string(),
-                a.refresh_token,
-                a.grant_type,
-                a.cc_client_id,
-                a.cc_client_secret,
-                a.cc_token_url,
-                a.mcp_server_url,
-                a.scopes.as_deref()
-            )
-            .fetch_one(&mut *tx)
-            .await?,
-        ),
+        Some(a) => Some(insert_account(&mut tx, &w_id, a).await?),
         None => None,
     };
 
@@ -974,6 +1182,11 @@ async fn delete_variable(
     )
     .fetch_optional(&mut *tx)
     .await?;
+    // The resource at the same path goes with the variable, so a scoped token needs write access
+    // to it too. Erroring rolls the whole delete back.
+    if deleted_linked_resource.is_some() {
+        check_scopes(&authed, || format!("resources:write:{}", path))?;
+    }
 
     if let Some(var_data) = trash_var {
         let mut trash_data = serde_json::json!({"row": var_data});
@@ -1164,6 +1377,9 @@ async fn delete_variables_bulk(
     )
     .fetch_all(&mut *tx)
     .await?;
+    for rpath in &deleted_resource_paths {
+        check_scopes(&authed, || format!("resources:write:{}", rpath))?;
+    }
 
     sqlx::query!(
         "DELETE FROM ws_specific WHERE workspace_id = $1 AND item_kind = 'variable' AND path = ANY($2)",
@@ -1243,6 +1459,10 @@ struct EditVariable {
         deserialize_with = "windmill_common::more_serde::double_option"
     )]
     value_valid_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Detaches the OAuth account the variable refreshes through, for a token that no longer
+    /// comes from it.
+    #[serde(default)]
+    unlink_account: bool,
 }
 
 #[derive(Deserialize)]
@@ -1261,7 +1481,19 @@ async fn update_variable(
 ) -> Result<String> {
     use sql_builder::prelude::*;
 
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+    let path = path.to_path();
+    // Only a value write is runtime state: a rename, a secrecy or description change, or an
+    // account unlink is configuration, held to the rules whoever makes it.
+    let only_value = ns.path.as_deref().is_none_or(|p| p == path)
+        && ns.is_secret.is_none()
+        && ns.description.is_none()
+        && ns.labels.is_none()
+        && ns.ws_specific.is_none()
+        && ns.value_valid_until.is_none()
+        && !ns.unlink_account;
+    if only_value {
+        check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
+    } else if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
         &authed.groups,
@@ -1273,7 +1505,6 @@ async fn update_variable(
         return Err(Error::PermissionDenied(msg));
     }
 
-    let path = path.to_path();
     check_scopes(&authed, || format!("variables:write:{}", path))?;
     // A rename moves the (possibly secret) variable to ns.path, so the
     // destination must also be within the token's write scope, not just the
@@ -1292,6 +1523,18 @@ async fn update_variable(
     if let Some(npath) = &ns.path {
         sqlb.set_str("path", npath);
         has_sql_updates = true;
+    }
+    let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
+    // A reconnect locks the row before writing the secret, so a refresh of the account it
+    // unlinks cannot land its token after this one (see `replace_variable_account`).
+    if ns.unlink_account {
+        sqlx::query_scalar!(
+            "SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+            path,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
     }
     let ns_value_is_none = ns.value.is_none();
     // Determine the target path for storing secrets (use new path if provided)
@@ -1367,14 +1610,11 @@ async fn update_variable(
         has_sql_updates = true;
     }
 
-    let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
-
     if let Some(npath) = ns.path.clone() {
         if npath != path {
             check_path_conflict(&db, &w_id, &npath).await?;
             require_owner_of_path(&authed, path)?;
 
-            // Handle Vault secret rename if the variable is a secret stored in Vault
             let current_var = sqlx::query!(
                 "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
                 path,
@@ -1383,6 +1623,22 @@ async fn update_variable(
             .fetch_optional(&mut *tx)
             .await?;
 
+            // Locked so the value written back below is the one stored now, not one a concurrent
+            // resource write has since replaced.
+            let linked_resource = sqlx::query_scalar!(
+                "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+                path,
+                w_id
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            // The resource at the same path moves with the variable.
+            if linked_resource.is_some() {
+                check_scopes(&authed, || format!("resources:write:{}", path))?;
+                check_scopes(&authed, || format!("resources:write:{}", npath))?;
+            }
+
+            // Handle Vault secret rename if the variable is a secret stored in Vault
             if let Some(var) = current_var {
                 if var.is_secret && is_http_store_stored_value(&var.value) {
                     return Err(http_store_rename_error(path));
@@ -1405,32 +1661,20 @@ async fn update_variable(
                 }
             }
 
-            let mut v = sqlx::query_scalar!(
-                "SELECT value FROM resource  WHERE path = $1 AND workspace_id = $2",
-                path,
-                w_id
-            )
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
-
-            if let Some(old_v) = v {
-                v = Some(replace_path(
-                    old_v,
-                    &format!("$var:{path}"),
-                    &format!("$var:{npath}"),
-                ))
+            if let Some(v) = linked_resource {
+                let v = v.map(|old_v| {
+                    replace_path(old_v, &format!("$var:{path}"), &format!("$var:{npath}"))
+                });
+                sqlx::query!(
+                    "UPDATE resource SET path = $1, value = $2, edited_at = now() WHERE path = $3 AND workspace_id = $4",
+                    npath,
+                    v,
+                    path,
+                    w_id
+                )
+                .execute(&mut *tx)
+                .await?;
             }
-
-            sqlx::query!(
-                "UPDATE resource SET path = $1, value = $2, edited_at = now() WHERE path = $3 AND workspace_id = $4",
-                npath,
-                v,
-                path,
-                w_id
-            )
-            .execute(&mut *tx)
-            .await?;
 
             sqlx::query!(
                 "UPDATE native_trigger SET connection_path = $1 WHERE workspace_id = $2 AND connection_path = $3",
@@ -1541,6 +1785,21 @@ async fn update_variable(
         }
     }
 
+    let mut unlinked_account = None;
+    if ns.unlink_account {
+        unlinked_account = sqlx::query_scalar!(
+            "UPDATE variable v SET account = NULL FROM variable o
+             WHERE o.workspace_id = v.workspace_id AND o.path = v.path
+               AND v.workspace_id = $1 AND v.path = $2 AND v.account IS NOT NULL
+             RETURNING o.account",
+            w_id,
+            &npath,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+    }
+
     audit_log(
         &mut *tx,
         &authed,
@@ -1553,6 +1812,7 @@ async fn update_variable(
     .await?;
 
     tx.commit().await?;
+    delete_unlinked_account(&db, &w_id, unlinked_account).await;
 
     // Detect if this was a rename operation
     let old_path_if_renamed = if npath != path { Some(path) } else { None };

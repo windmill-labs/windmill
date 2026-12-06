@@ -8,9 +8,7 @@ use windmill_mcp::server::{
 
 use crate::ai_session_tools::{self as tools, CallRefused};
 
-pub(super) use tools::{
-    generic_session_instructions, prompt_profile, session_instructions, workspace_context, Ctx,
-};
+pub(super) use tools::{generic_session_instructions, prompt_profile, session_instructions, Ctx};
 
 pub(super) fn access(access: SessionAccess) -> tools::SessionAccess {
     match access {
@@ -52,10 +50,10 @@ fn tool_title(name: &str) -> String {
 }
 
 /// The MCP Apps view a client that renders them draws these tools' results in. It draws
-/// what the tool put in its result's `_meta` (`Ctx::view`), and acts by calling tools.
-/// Hosts cache a view by its URI: bump the version when a change breaks the `_meta` shape
-/// the deployed card reads.
-pub(super) const CARD_URI: &str = "ui://windmill/card-v1";
+/// what the tool put in its result's `_meta` (`Ctx::view`), or loads it with `load_card`
+/// from the call named in `structuredContent`, and acts by calling tools. Hosts cache a
+/// view by its URI: bump the version when a change breaks what the deployed card reads.
+pub(super) const CARD_URI: &str = "ui://windmill/card-v5";
 const CARD_HTML: &str = include_str!("card.html");
 
 /// The `ui://` views the session's tools render in, as `(uri, html)`.
@@ -89,8 +87,18 @@ pub(super) fn session_tools(session_access: SessionAccess) -> Vec<Tool> {
                 .filter(|(name, ..)| tools::view_allowed(name, access))
                 .map(|(name, description, schema)| {
                     let mut meta = result_size_meta();
-                    meta.0
-                        .insert("ui".into(), json!({ "resourceUri": CARD_URI }));
+                    // A file's base64, which no model reads: up to 40M characters, and 53.3M
+                    // for an inline SVG, whose 40M characters of markup it encodes.
+                    if name == tools::LOAD_FILE {
+                        meta.0
+                            .insert("anthropic/maxResultSizeChars".into(), 60_000_000.into());
+                    }
+                    let ui = if tools::APP_ONLY.contains(&name) {
+                        json!({ "resourceUri": CARD_URI, "visibility": ["app"] })
+                    } else {
+                        json!({ "resourceUri": CARD_URI })
+                    };
+                    meta.0.insert("ui".into(), ui);
                     let Value::Object(schema) = schema else {
                         unreachable!("a view tool's schema is an object")
                     };
@@ -114,6 +122,7 @@ pub(super) async fn call_session_tool(
     name: &str,
     args: Value,
 ) -> BackendResult<CallToolResult> {
+    let call = json!({ "tool": name, "workspace_id": ctx.w_id, "arguments": args.clone() });
     let outcome =
         tools::call_session_tool(ctx, name, args)
             .await
@@ -124,16 +133,38 @@ pub(super) async fn call_session_tool(
                 }
             })?;
     windmill_common::feature_usage::log_feature_usage("mcp_workspace", "tool_call", name);
-    let content = vec![ContentBlock::text(outcome.text)];
+    let mut content = vec![ContentBlock::text(outcome.text)];
+    if !outcome.is_error {
+        let images = std::mem::take(&mut *ctx.images.lock().unwrap());
+        content.extend(
+            images
+                .into_iter()
+                .map(|image| ContentBlock::image(image.data, image.mime_type)),
+        );
+    }
     let mut result = if outcome.is_error {
         CallToolResult::error(content)
     } else {
         CallToolResult::success(content)
     };
     if let Some((key, view)) = ctx.view.lock().unwrap().take() {
-        result.meta = Some(MetaObject(Map::from_iter([(key.to_string(), view)])));
+        result.structured_content = Some(structured_content(name, call, key, &view));
+        // A file's bytes, up to 53.3M characters, ride once.
+        if name != tools::LOAD_FILE {
+            result.meta = Some(MetaObject(Map::from_iter([(key.to_string(), view)])));
+        }
     }
     Ok(result)
+}
+
+/// Codex's and ChatGPT's models read `structuredContent`, so a show tool's names only its
+/// call. An app-only tool's holds its data: only the card calls it.
+fn structured_content(name: &str, call: Value, key: &str, view: &Value) -> Value {
+    if tools::APP_ONLY.contains(&name) {
+        json!({ key: view })
+    } else {
+        call
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +186,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The card loads its data through `load_card` and files through `load_file`; a model
+    /// that could call them would read every card's data and whole files, which the show
+    /// tools keep out of its context.
+    #[test]
+    fn only_the_card_loaders_are_hidden_from_the_model() {
+        let app_only: Vec<String> = session_tools(SessionAccess::Full)
+            .into_iter()
+            .filter(|tool| {
+                let ui = tool.meta.as_ref().and_then(|m| m.0.get("ui"));
+                ui.and_then(|ui| ui.get("visibility")) == Some(&json!(["app"]))
+            })
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert_eq!(app_only, ["load_file", "load_card"]);
+    }
+
+    #[test]
+    fn only_the_card_loaders_put_their_data_in_structured_content() {
+        let call = json!({ "tool": "show_run", "workspace_id": "w", "arguments": { "id": "1" } });
+        let view = json!({ "status": "success", "logs": "tick" });
+        assert_eq!(
+            structured_content("show_run", call.clone(), "windmill/run", &view),
+            call
+        );
+        assert_eq!(
+            structured_content("load_card", call, "windmill/run", &view),
+            json!({ "windmill/run": view })
+        );
     }
 
     /// The ChatGPT directory wants every hint explicit, and Claude's a title on every tool.

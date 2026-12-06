@@ -55,6 +55,8 @@ use sqlx::{types::Uuid, FromRow};
 use std::str;
 use windmill_audit::audit_oss::{audit_log, AuditAuthorable};
 use windmill_audit::ActionKind;
+#[cfg(feature = "parquet")]
+use windmill_common::db::DbWithOptAuthed;
 use windmill_common::roles::{caller_capabilities, AuthorLevel};
 use windmill_common::{
     apps::{
@@ -63,10 +65,10 @@ use windmill_common::{
     },
     auth::{APP_EMBED_TOKEN_LABEL_PREFIX, RAW_APP_SDK_TOKEN_LABEL_PREFIX, TOKEN_PREFIX_LEN},
     cache,
-    db::{DbWithOptAuthed, UserDB},
+    db::{UserDB, UserDbWithAuthed},
     error::{to_anyhow, Error, JsonResult, Result},
     jobs::{
-        normalize_nul_in_args, resolve_delete_after_secs, runnable_ref_to_payload,
+        normalize_nul_in_args, resolve_delete_after_secs, runnable_ref_to_payload_with_rls,
         sanitize_untrusted_args, schedule_job_deletion, JobPayload, JobTriggerKind, RawCode,
         RunOrigin,
     },
@@ -89,7 +91,6 @@ use windmill_common::{
 };
 #[cfg(feature = "parquet")]
 use windmill_object_store::object_store_reexports::{Attribute, Attributes};
-use windmill_store::resources::get_resource_value_interpolated_internal;
 
 use windmill_api_auth::{
     create_token_internal, ensure_scopes_within_caller, forbid_elevated_job_token, NewToken,
@@ -1030,7 +1031,8 @@ async fn get_raw_app_data(
 
 /// HTML wrapper that hosts a raw-app bundle inside a sandboxed, opaque-origin
 /// iframe. Served by [`get_raw_app_data`] for the `.html` "file type". It loads
-/// the bundle `.js`/`.css` as same-path subresources, shims web storage (which
+/// the bundle `.js`/`.css` as same-path subresources (from the embedder when those
+/// requests are refused), shims web storage (which
 /// an opaque origin disallows), and waits for the embedder's handshake before
 /// evaluating the bundle, so `window.ctx` — and `window.process.env` when the
 /// viewer approved SDK scopes — is set synchronously when it runs. That token is
@@ -1040,7 +1042,7 @@ fn raw_app_wrapper_html(secret: &str) -> String {
 <html>
 <head>
 <meta charset="UTF-8" />
-<link rel="stylesheet" href="./__SECRET__.css" />
+<link id="__wm_css" rel="stylesheet" href="./__SECRET__.css" onerror="this.wmFailed = true" />
 <script>
 (function () {
   // Storage shim: an opaque-origin (sandboxed) document has no localStorage and
@@ -1107,11 +1109,54 @@ fn raw_app_wrapper_html(secret: &str) -> String {
   // synchronously when the bundle runs. The bundle <script> is injected only
   // after this, never inline, so it always observes a ready context.
   var loaded = false;
+  var hs;
+  try { hs = new URLSearchParams(window.location.search).get('wm_hs') || undefined; } catch (_) {}
+
+  // Requests from an opaque origin are cross-site, so a cookie-authenticated proxy
+  // can refuse the .js/.css below. The embedder's own requests carry the cookie, so
+  // it is asked for what failed. Never the first choice: a bundle run from a blob:
+  // URL cannot resolve URLs against document.currentScript.src.
+  function askEmbedder(ext) {
+    return new Promise(function (resolve) {
+      if (!hs) return resolve();
+      var ch = new MessageChannel();
+      ch.port1.onmessage = function (e) { resolve(e.data); };
+      window.parent.postMessage({ type: 'windmill:asset', ext: ext, nonce: hs }, '*', [ch.port2]);
+    });
+  }
+  var cssRecovery;
+  function recoverCss() {
+    cssRecovery = askEmbedder('css').then(function (css) {
+      if (typeof css !== 'string') return;
+      var st = document.createElement('style');
+      st.textContent = css;
+      link.replaceWith(st);
+    });
+  }
+  var link = document.getElementById('__wm_css');
+  // The stylesheet can fail before this script runs.
+  if (link.wmFailed) recoverCss(); else link.onerror = recoverCss;
+
+  function runScript(src) {
+    var s = document.createElement('script');
+    s.src = src;
+    document.body.appendChild(s);
+    return s;
+  }
+  function loadByUrl() { return runScript('./__SECRET__.js'); }
+  function recoverBundle(otherwise) {
+    Promise.all([askEmbedder('js'), cssRecovery]).then(function (r) {
+      if (typeof r[0] !== 'string') return otherwise && otherwise();
+      var url = URL.createObjectURL(new Blob([r[0]], { type: 'text/javascript' }));
+      runScript(url).onload = function () { URL.revokeObjectURL(url); };
+    });
+  }
   function loadBundle() {
     if (loaded) return; loaded = true;
-    var s = document.createElement('script');
-    s.src = './__SECRET__.js';
-    document.body.appendChild(s);
+    // A refused stylesheet means the script is refused too, and WebKit fires `load`,
+    // not `error`, on a script answered with a login page lacking `nosniff`.
+    if (cssRecovery) recoverBundle(loadByUrl);
+    else loadByUrl().onerror = function () { recoverBundle(); };
   }
   function applyCtx(d) {
     if (!d || d.type !== 'windmill:ctx') return;
@@ -1136,7 +1181,6 @@ fn raw_app_wrapper_html(secret: &str) -> String {
   // read it), and our own port says the answer reaches only this document
   // (replacing the document discards the port).
   try {
-    var hs = new URLSearchParams(window.location.search).get('wm_hs') || undefined;
     var ch = new MessageChannel();
     ch.port1.onmessage = function (e) { applyCtx(e.data); };
     window.parent.postMessage({ type: 'windmill:ready', nonce: hs }, '*', [ch.port2]);
@@ -1599,13 +1643,14 @@ async fn mint_raw_app_sdk_token(
     w_id: &str,
     app_path: &str,
     authed: &ApiAuthed,
+    viewer_token: Option<&str>,
     scopes: &[String],
     job_id: Option<uuid::Uuid>,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
     // This credential outlives the request, so an ephemeral job token must not be
     // able to launder itself into one — the reason `users/tokens/create` refuses.
-    // The minted scopes do not contain it: `users/tokens/update_scopes` can widen
-    // any token of the same email.
+    // The minted scopes do not contain it: they only bound what the token reaches,
+    // not the identity it carries without the job's provenance.
     forbid_elevated_job_token(db, &authed.email, job_id).await?;
     // An embed token represents untrusted app JS; it must not bootstrap a
     // broader SDK credential (same guard as `mint_app_embed_token`).
@@ -1644,10 +1689,98 @@ async fn mint_raw_app_sdk_token(
         // session lacks.
         Some(authed.read_only),
     );
+    mint_viewer_derived_token(db, w_id, authed, viewer_token, token_config, job_id).await
+}
+
+/// Mints an app's embed or SDK token from the viewer's credential. A row in `token`
+/// resolves its owner through `usr`, which an external-JWT viewer usually lacks, so
+/// such a viewer gets a JWT the instance signs over its own claims instead: same
+/// scopes, workspace and label, expiring no later than the viewer's JWT. A guest keeps
+/// the row, which its label resolves without `usr`.
+async fn mint_viewer_derived_token(
+    db: &DB,
+    w_id: &str,
+    authed: &ApiAuthed,
+    viewer_token: Option<&str>,
+    token_config: NewToken,
+    job_id: Option<uuid::Uuid>,
+) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
+    let requested_exp = token_config
+        .expiration
+        .ok_or_else(|| Error::internal_err("viewer-derived token without expiry".to_string()))?;
+    if !is_ext_jwt_bearer(viewer_token)
+        || windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
+    {
+        let mut tx = db.begin().await?;
+        let token = create_token_internal(&mut *tx, db, authed, token_config).await?;
+        tx.commit().await?;
+        return Ok((token, requested_exp));
+    }
+    // A JWT cannot carry these; an external-JWT viewer never holds them either.
+    if token_config.read_only == Some(true) || authed.allowed_ips.is_some() {
+        return Err(Error::internal_err(
+            "an external-JWT viewer cannot be held read-only or to networks".to_string(),
+        ));
+    }
+    let viewer_exp = authed.credential_expiry.ok_or_else(|| {
+        Error::NotAuthorized("the external JWT carries no expiry to cap on".to_string())
+    })?;
+    let archived: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace WHERE id = $1 AND deleted)")
+            .bind(w_id)
+            .fetch_one(db)
+            .await?;
+    if archived {
+        return Err(Error::BadRequest(
+            "Cannot create a token for an archived workspace".to_string(),
+        ));
+    }
+    let expiration = requested_exp.min(viewer_exp);
+    let expires_in = (expiration - chrono::Utc::now()).num_seconds();
+    if expires_in <= 0 {
+        return Err(Error::NotAuthorized(
+            "the external JWT has expired".to_string(),
+        ));
+    }
+    let token = windmill_common::auth::create_jwt_token_withholding(
+        windmill_common::db::Authed::from(authed.clone()),
+        w_id,
+        expires_in as u64,
+        job_id,
+        token_config.label.clone(),
+        None,
+        token_config.scopes.clone(),
+        (authed.admin_withheld, authed.super_admin_withheld),
+    )
+    .await?;
+    let grant = windmill_api_auth::TokenAuditGrant {
+        label: token_config.label.as_deref(),
+        expiration: Some(expiration),
+        scopes: token_config.scopes.as_deref(),
+        workspace_id: Some(w_id),
+        read_only: false,
+        allowed_ips: None,
+        admin: authed.is_admin && !authed.admin_withheld,
+        super_admin: false,
+    }
+    .params();
     let mut tx = db.begin().await?;
-    let token = create_token_internal(&mut *tx, db, authed, token_config).await?;
+    audit_log(
+        &mut *tx,
+        authed,
+        "users.token.create",
+        ActionKind::Create,
+        &"global",
+        token_config.label.as_deref(),
+        Some(windmill_api_auth::audit_params(&grant)),
+    )
+    .await?;
     tx.commit().await?;
     Ok((token, expiration))
+}
+
+fn is_ext_jwt_bearer(viewer_token: Option<&str>) -> bool {
+    viewer_token.is_some_and(|t| t.starts_with("jwt_ext_"))
 }
 
 /// Label and expiry a token minted *by* a guest session must carry, or `None` for a
@@ -1700,9 +1833,12 @@ pub async fn build_embed_token_response(
     raw_app: bool,
     policy: &EmbedPolicyView,
     opt_authed: Option<&ApiAuthed>,
+    viewer_token: Option<&str>,
     sdk_consent: bool,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
+    let sandbox =
+        policy.sandbox || !viewer_is_workspace_member(db, w_id, opt_authed, viewer_token).await?;
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
     // visitor has no identity to mint against.
@@ -1736,14 +1872,23 @@ pub async fn build_embed_token_response(
     let (token, expiration) = if raw_app {
         match (&sdk_scopes, opt_authed) {
             (Some(scopes), Some(authed)) if sdk_consent => {
-                let (t, e) =
-                    mint_raw_app_sdk_token(db, w_id, app_path, authed, scopes, job_id).await?;
+                let (t, e) = mint_raw_app_sdk_token(
+                    db,
+                    w_id,
+                    app_path,
+                    authed,
+                    viewer_token,
+                    scopes,
+                    job_id,
+                )
+                .await?;
                 (Some(t), Some(e))
             }
             _ => (None, None),
         }
-    } else if policy.sandbox {
-        let resp = mint_app_embed_token(db, w_id, app_path, opt_authed, job_id).await?;
+    } else if sandbox {
+        let resp =
+            mint_app_embed_token(db, w_id, app_path, opt_authed, viewer_token, job_id).await?;
         (resp.token, resp.expiration)
     } else {
         (None, None)
@@ -1756,12 +1901,44 @@ pub async fn build_embed_token_response(
         token,
         expiration,
         raw_app,
-        sandbox: policy.sandbox,
+        sandbox,
         app_path: Some(app_path.to_string()),
         workspace_id: Some(w_id.to_string()),
         sdk_scopes,
         viewer_email,
     })
+}
+
+/// Whether the viewer belongs to the app's workspace, the only audience for whom an
+/// author's `sandbox: false` holds. Anyone else (anonymous, a guest, a superadmin of
+/// another workspace) holds a session the author has no business running code with,
+/// so the app renders isolated for them whatever its policy says.
+///
+/// An external JWT (`jwt_ext_`) is a member without a `usr` row: the issuer vouches
+/// for it in this workspace, and its auth already refused it for any other.
+async fn viewer_is_workspace_member(
+    db: &DB,
+    w_id: &str,
+    opt_authed: Option<&ApiAuthed>,
+    viewer_token: Option<&str>,
+) -> Result<bool> {
+    let Some(authed) = opt_authed else {
+        return Ok(false);
+    };
+    if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
+        return Ok(false);
+    }
+    if is_ext_jwt_bearer(viewer_token) {
+        return Ok(true);
+    }
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled)",
+    )
+    .bind(w_id)
+    .bind(&authed.email)
+    .fetch_one(db)
+    .await?;
+    Ok(member)
 }
 
 #[derive(Deserialize)]
@@ -1793,14 +1970,23 @@ async fn require_full_apps(db: &DB, w_id: &str, authed: &ApiAuthed, action: &str
 async fn mint_preview_sdk_token(
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    OptTokened { token: viewer_token }: OptTokened,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
     Json(req): Json<PreviewSdkTokenRequest>,
 ) -> Result<String> {
     check_operator_can_build(&db, &w_id, &authed, BuilderKind::Apps, "preview raw apps").await?;
     check_scopes(&authed, || format!("apps:write:{}", req.path))?;
-    let (token, _expiration) =
-        mint_raw_app_sdk_token(&db, &w_id, &req.path, &authed, &req.scopes, job_id).await?;
+    let (token, _expiration) = mint_raw_app_sdk_token(
+        &db,
+        &w_id,
+        &req.path,
+        &authed,
+        viewer_token.as_deref(),
+        &req.scopes,
+        job_id,
+    )
+    .await?;
     Ok(token)
 }
 
@@ -1825,9 +2011,9 @@ pub struct EmbedTokenResponse {
     /// and the embed token entirely — it loads the app with the page credential.
     #[serde(default)]
     pub raw_app: bool,
-    /// WIN-2006: publisher opted this app into sandbox isolation. When false the
-    /// viewer runs the app same-origin with its full session (the default,
-    /// pre-isolation behavior).
+    /// Whether the viewer must render the app isolated: the publisher opted in, or
+    /// the viewer is not a member of the app's workspace. When false the viewer runs
+    /// the app same-origin with its full session.
     #[serde(default)]
     pub sandbox: bool,
     /// WIN-2006: the resolved app path. The embedder uses it (together with
@@ -1874,12 +2060,13 @@ pub async fn mint_app_embed_token(
     w_id: &str,
     app_path: &str,
     opt_authed: Option<&ApiAuthed>,
+    viewer_token: Option<&str>,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
     let token_and_exp = if let Some(authed) = opt_authed {
-        // This credential outlives the request and its narrow scopes are not the
-        // boundary — `users/tokens/update_scopes` can widen any same-email token —
-        // so an elevated job token must not mint one (GHSA-hfh4-cx4h-3fcr).
+        // This credential outlives the request and carries the job's identity without
+        // the job's provenance, so an elevated job token must not mint one, whatever
+        // its scopes (GHSA-hfh4-cx4h-3fcr).
         forbid_elevated_job_token(db, &authed.email, job_id).await?;
         // An app embed token represents untrusted app JS in the sandboxed iframe; it
         // must never reach this mint path to renew itself. The 12h expiry is the
@@ -1936,10 +2123,7 @@ pub async fn mint_app_embed_token(
             // session lacks.
             Some(authed.read_only),
         );
-        let mut tx = db.begin().await?;
-        let token = create_token_internal(&mut *tx, db, authed, token_config).await?;
-        tx.commit().await?;
-        Some((token, expiration))
+        Some(mint_viewer_derived_token(db, w_id, authed, viewer_token, token_config, job_id).await?)
     } else {
         None
     };
@@ -1999,6 +2183,7 @@ async fn get_app_embed_token(
     // Resolved from the token when there is one: this endpoint serves anonymous
     // viewers too, so it cannot take an extractor that requires auth.
     OptTokened { token }: OptTokened,
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
     Extension(cache): Extension<Arc<AuthCache>>,
     Extension(user_db): Extension<UserDB>,
     Extension(db): Extension<DB>,
@@ -2007,7 +2192,7 @@ async fn get_app_embed_token(
 ) -> JsonResult<EmbedTokenResponse> {
     let job_id = match token.as_deref() {
         Some(t) => cache
-            .get_opt_job_authed(Some(w_id.clone()), t)
+            .get_opt_job_authed(Some(w_id.clone()), t, client_ip)
             .await
             .and_then(|x| x.job_id),
         None => None,
@@ -2056,6 +2241,7 @@ async fn get_app_embed_token(
         raw_app,
         &policy,
         authed_for_token.as_ref(),
+        token.as_deref(),
         sdk_query.sdk_consent,
         job_id,
     )
@@ -2107,6 +2293,7 @@ pub fn parse_embed_policy(policy_str: &str) -> Result<EmbedPolicyView> {
 async fn get_app_embed_token_for_path(
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    OptTokened { token }: OptTokened,
     Extension(user_db): Extension<UserDB>,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
@@ -2141,6 +2328,7 @@ async fn get_app_embed_token_for_path(
         raw_app,
         &policy,
         Some(&authed),
+        token.as_deref(),
         sdk_query.sdk_consent,
         job_id,
     )
@@ -2520,6 +2708,43 @@ fn policy_runs_as_another(policy: &Policy, authed: &ApiAuthed) -> bool {
             .is_some_and(|e| e != authed.email)
 }
 
+/// A value deployed without a policy keeps whoever the app runs as, and the value is not inert
+/// under that identity: the policy pins an inline script by the hash of its own code, while the
+/// modules and lock it runs with, and a source deploy's pins, come from the value. So only
+/// someone who may keep another's identity deploys a value alone; anyone else sends the policy,
+/// which rebinds the app to them. An unreadable policy counts as another's.
+fn refuse_value_without_policy(
+    path: &str,
+    deployed: Option<serde_json::Value>,
+    authed: &ApiAuthed,
+) -> Result<()> {
+    let Some(deployed) = deployed else {
+        return Ok(());
+    };
+    if windmill_common::can_preserve_on_behalf_of(authed) {
+        return Ok(());
+    }
+    let deployed = serde_json::from_value::<Policy>(deployed).ok();
+    if deployed
+        .as_ref()
+        .is_some_and(|p| !policy_runs_as_another(p, authed))
+    {
+        return Ok(());
+    }
+    let runs_as = deployed
+        .as_ref()
+        .and_then(|p| {
+            p.on_behalf_of_email
+                .as_deref()
+                .or(p.on_behalf_of.as_deref())
+        })
+        .unwrap_or("another user");
+    Err(Error::PermissionDenied(format!(
+        "app {path} runs as {runs_as}: only admins and members of wm_deployers can deploy it \
+         without its policy, and a deploy with its policy makes it run as you"
+    )))
+}
+
 async fn require_runnables_readable(
     authed: &ApiAuthed,
     db: &DB,
@@ -2709,7 +2934,7 @@ async fn list_paths_from_workspace_runnable(
     Path((w_id, runnable_kind, path)): Path<(String, RunnableKind, StripPath)>,
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
-    let runnables = sqlx::query_scalar!(
+    let mut runnables = sqlx::query_scalar!(
         r#"SELECT a.path
             FROM workspace_runnable_dependencies wru 
             JOIN app a
@@ -2722,6 +2947,8 @@ async fn list_paths_from_workspace_runnable(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    let allowed = build_scope_path_predicate(&authed, "apps", "read");
+    runnables.retain(|p| allowed(p));
     Ok(Json(runnables))
 }
 
@@ -3475,6 +3702,19 @@ async fn update_app_raw_source(
     if !ns.allow_kind_change.unwrap_or(false) {
         reject_kind_change(path, true, Some(deployed_raw_app))?;
     }
+    // Also before the compile; the binding check runs again under the row lock.
+    if ns.policy.is_none() && !windmill_common::can_preserve_on_behalf_of(&authed) {
+        let mut tx = user_db.clone().begin(&authed).await?;
+        let deployed = sqlx::query_scalar!(
+            "SELECT policy FROM app WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+            path,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        refuse_value_without_policy(path, deployed, &authed)?;
+    }
 
     let bundled = apps_raw_bundle::bundle_raw_app_sources(
         &db,
@@ -3874,8 +4114,8 @@ async fn update_app_internal<'a>(
     // Resolved on the (non-RLS) pool before the RLS transaction opens, for the reason
     // `create_app` states, with the same known, accepted rename race (see
     // `resolve_on_behalf_of`). Submitting a policy is how a deployer claims the app's execution
-    // identity; a source deploy that sent none claims nothing, so whoever the app already runs as
-    // stays.
+    // identity; a deploy that sent none claims nothing, so whoever the app already runs as
+    // stays, which `refuse_value_without_policy` allows only to who may keep it.
     let mut preserved_on_behalf_of: Option<String> = None;
     if let Some(npolicy) = ns.policy.as_mut() {
         let should_preserve = ns.preserve_on_behalf_of.unwrap_or(false)
@@ -3932,6 +4172,22 @@ async fn update_app_internal<'a>(
             None => None,
         };
         reject_kind_change(path, raw_app, deployed_raw_app)?;
+    }
+
+    // Under the row lock, so a policy naming someone else cannot land between this check and
+    // the version appended below.
+    if ns.value.is_some()
+        && ns.policy.is_none()
+        && !windmill_common::can_preserve_on_behalf_of(&authed)
+    {
+        let deployed = sqlx::query_scalar!(
+            "SELECT policy FROM app WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+            path,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        refuse_value_without_policy(path, deployed, &authed)?;
     }
 
     let npath = if ns.policy.is_some()
@@ -4795,8 +5051,9 @@ async fn execute_component(
 
             // The policy key covers only an inline script's own code, not the lock and modules
             // its `app_script` row runs with, so it cannot tell the deployed row from an older
-            // one (or from id-less code, which runs with neither). Once the deployed version has
-            // its lite value, a deployed row's code runs only through that row, and id-less code
+            // one (or from id-less code, which runs with neither). A row runs only if the deployed
+            // version names it, in its lite value or, until that exists, its full value. Once the
+            // lite value exists, a deployed row's code runs only through that row, and id-less code
             // only as the database studio's runtime-built queries, which have no row. Those are
             // limited to the languages it emits: the pin covers content, not language, and the
             // policy also pins frontend scripts, which must never run as e.g. bash.
@@ -4821,11 +5078,13 @@ async fn execute_component(
                             WHERE s.app = a.id AND s.code_sha256 = $4::text
                                 AND jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',
                                     jsonb_build_object('id', s.id)))
-                        ELSE coalesce(jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',
+                        ELSE coalesce(jsonb_path_exists(coalesce(l.value, v.value::jsonb),
+                            '$.**.inlineScript.id ? (@ == $id)',
                             jsonb_build_object('id', $3::bigint)), false)
                         END as \"may_run!\"
                     FROM app a
                     LEFT JOIN app_version_lite l ON l.id = a.versions[array_upper(a.versions, 1)]
+                    LEFT JOIN app_version v ON v.id = a.versions[array_upper(a.versions, 1)]
                     WHERE a.path = $1 AND a.workspace_id = $2",
                     path,
                     &w_id,
@@ -4835,10 +5094,21 @@ async fn execute_component(
                 .fetch_optional(&db)
                 .await?;
                 let may_run = payload.id.is_some() || id_less_sql;
-                if deployed.is_some_and(|d| d.has_lite && !(may_run && d.may_run)) {
-                    return Err(Error::NotAuthorized(format!(
-                        "This runnable is not part of the deployed version of app {path}, reload the app"
-                    )));
+                let refused = deployed.is_some_and(|d| {
+                    if d.has_lite {
+                        !(may_run && d.may_run)
+                    } else {
+                        payload.id.is_some() && !d.may_run
+                    }
+                });
+                if refused {
+                    return Err(Error::Generic(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "This runnable is not part of the deployed version of app {path} \
+                             (the app was redeployed since this page loaded). Reload the app."
+                        ),
+                    ));
                 }
             }
 
@@ -5157,16 +5427,25 @@ async fn execute_component(
             }
             // flow or script:
             (Some(runnable), None, None) => {
-                let origin = match opt_authed.as_ref() {
-                    Some(viewer) if caller_named_path => RunOrigin::NamedBy(viewer.to_authed_ref()),
+                let viewer = match opt_authed.as_ref() {
+                    Some(viewer) if caller_named_path => Some(viewer.to_authed_ref()),
                     None if caller_named_path => {
                         return Err(Error::NotAuthorized(
                             "Required to be authed in viewer mode".to_string(),
                         ))
                     }
-                    _ => RunOrigin::Deployed,
+                    _ => None,
                 };
-                runnable_ref_to_payload(&runnable, origin, &db, &w_id).await?
+                // A path the caller named is read through their RLS, as `/jobs/run/p` reads it:
+                // the app's policy vouches only for the runnables it declares.
+                let (origin, db_authed) = match viewer.as_ref() {
+                    Some(viewer) => (
+                        RunOrigin::NamedBy(viewer.clone()),
+                        Some(UserDbWithAuthed { db: user_db.clone(), authed: viewer }),
+                    ),
+                    None => (RunOrigin::Deployed, None),
+                };
+                runnable_ref_to_payload_with_rls(&runnable, origin, db_authed, &db, &w_id).await?
             }
             // inline script: "preview" mode, or run mode without an entry in the
             // `app_script` table (legacy `rawscript/<sha>`-keyed triggerables).
@@ -5757,9 +6036,11 @@ async fn upload_s3_file_from_app(
         // backward compatibility (no policy)
         // if no policy but logged in, use the user's auth to get the s3 resource. A guest
         // has no standing of its own to upload with, so without a policy it is refused
-        // exactly as an anonymous caller is.
-        if let Some(authed) = opt_authed
-            .filter(|a| !windmill_api_auth::scopes::has_guest_sentinel(a.scopes.as_deref()))
+        // exactly as an anonymous caller is. A scope-restricted token is refused too: it
+        // would write a key of its choosing with its owner's full S3 perms, which
+        // `job_helpers/*` refuses it.
+        if let Some(authed) =
+            opt_authed.filter(|a| windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref()))
         {
             let file_key = query
                 .file_key
@@ -6095,11 +6376,17 @@ async fn check_if_allowed_to_access_s3_file_from_app(
         }
     }
 
-    if matches!(policy.execution_mode(), ExecutionMode::Viewer) && !is_app_embed {
+    if matches!(policy.execution_mode(), ExecutionMode::Viewer)
+        && opt_authed.as_ref().map_or(true, |a| {
+            windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref())
+        })
+    {
         // Viewer mode: the on-behalf identity IS the viewer, so the downstream
         // get_workspace_s3_resource_and_check_paths already bounds the read by
-        // their own perms — no provenance gate (it would over-restrict). Embed
-        // tokens are excluded (untrusted app JS stays confined below).
+        // their own perms — no provenance gate (it would over-restrict). A
+        // scope-restricted token (embed, guest, `apps:read`/`apps:run`) is not its
+        // owner's full identity: the viewer's perms would exceed its scopes, so it
+        // stays confined by the gate below, as on `job_helpers/*`.
         return Ok(AppS3ReadIdentity::OnBehalf);
     }
 
@@ -6117,20 +6404,27 @@ async fn check_if_allowed_to_access_s3_file_from_app(
         keys.iter()
             .any(|key| key.s3_path == file_query.s3 && key.storage == file_query.storage)
     }) || {
+        // The result is the S3 object itself or a list of them. The storage is matched with
+        // the key: the read goes to the requested storage as the author.
         sqlx::query_scalar!(
             r#"SELECT EXISTS (
                 SELECT 1 FROM v2_job_completed c JOIN v2_job j USING (id)
                 WHERE j.workspace_id = $2
                     AND c.started_at > now() - interval '3 hours'
-                    AND c.result @> ('{"s3":"' || $1 ||  '"}')::jsonb
                     AND j.trigger_kind = 'app'
                     AND j.trigger = $3
                     AND j.created_by = $4
+                    AND EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(CASE jsonb_typeof(c.result)
+                            WHEN 'array' THEN c.result ELSE jsonb_build_array(c.result) END) o
+                        WHERE o->>'s3' = $1 AND o->>'storage' IS NOT DISTINCT FROM $5
+                    )
             )"#,
             file_query.s3,
             w_id,
             path,
             creator,
+            file_query.storage,
         )
         .fetch_one(db)
         .await?
@@ -6330,6 +6624,9 @@ struct AppLoadCountQuery {
     search_col: Option<String>,
     search_term: Option<String>,
     storage: Option<String>,
+    csv_separator: Option<String>,
+    csv_has_header: Option<bool>,
+    filters: Option<String>,
 }
 
 #[cfg(feature = "parquet")]
@@ -6342,9 +6639,9 @@ impl AppLoadCountQuery {
                 search_term: self.search_term,
                 storage: self.storage,
                 s3_resource_path: None,
-                csv_separator: None,
-                csv_has_header: None,
-                filters: None,
+                csv_separator: self.csv_separator,
+                csv_has_header: self.csv_has_header,
+                filters: self.filters,
             },
         )
     }
@@ -6362,6 +6659,8 @@ struct AppLoadPreviewQuery {
     search_term: Option<String>,
     storage: Option<String>,
     csv_separator: Option<String>,
+    csv_has_header: Option<bool>,
+    filters: Option<String>,
 }
 
 #[cfg(feature = "parquet")]
@@ -6379,8 +6678,8 @@ impl AppLoadPreviewQuery {
                 storage: self.storage,
                 csv_separator: self.csv_separator,
                 s3_resource_path: None,
-                csv_has_header: None,
-                filters: None,
+                csv_has_header: self.csv_has_header,
+                filters: self.filters,
             },
         )
     }
@@ -6630,12 +6929,15 @@ async fn get_on_behalf_of(policy: &Policy, w_id: &str, db: &DB) -> Result<(Strin
 }
 
 async fn exists_app(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("apps:read:{}", path))?;
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM app WHERE path = $1 AND workspace_id = $2)",
-        path.to_path(),
+        path,
         w_id
     )
     .fetch_one(&db)
@@ -6748,36 +7050,18 @@ async fn build_args(
                 key.and_then(|x| x.clone().strip_prefix("$res:").map(|x| x.to_string()))
             {
                 if let Some(authed) = authed {
-                    let viewer = policy_granted_viewer(authed);
-                    let db_with_opt_authed =
-                        DbWithOptAuthed::from_authed(&viewer, db.clone(), Some(user_db.clone()));
-                    let res = get_resource_value_interpolated_internal(
-                        &db_with_opt_authed,
+                    let job_id = *job_id.get_or_insert_with(|| ulid::Ulid::new().into());
+                    let value = windmill_api_jobs::execution::resource_for_job(
+                        db,
+                        user_db,
+                        &policy_granted_viewer(authed),
                         w_id,
                         &path,
                         None,
-                        None,
-                        false,
+                        job_id,
                     )
                     .await?;
-                    if res.is_none() {
-                        return Err(Error::BadRequest(format!(
-                            "Resource {} not found or not allowed for viewer",
-                            path
-                        )));
-                    }
-                    let job_id = if let Some(job_id) = job_id {
-                        job_id
-                    } else {
-                        job_id = Some(ulid::Ulid::new().into());
-                        job_id.unwrap()
-                    };
-                    let mc = build_crypt_with_key_suffix(&db, &w_id, &job_id.to_string()).await?;
-                    let encrypted = encrypt(&mc, to_raw_value(&res.unwrap()).get());
-                    safe_args.insert(
-                        k.to_string(),
-                        to_raw_value(&format!("$encrypted:{encrypted}")),
-                    );
+                    safe_args.insert(k.to_string(), value);
                 } else {
                     return Err(Error::BadRequest(
                         "User resources are not allowed without being logged in".to_string(),
@@ -6840,12 +7124,11 @@ async fn build_args(
             untrusted.insert(k, v);
         }
     }
-    safe_args.extend(
-        omit_untrusted_interpolation(
-            untrusted,
-            "The following resource has been omitted for security reasons, to allow it, toggle: 'Allow resources from users' on that field input: ",
-        ),
-    );
+    safe_args.extend(omit_untrusted_interpolation(
+        untrusted,
+        "The following resource reference was not resolved; to allow it, toggle 'Allow resources \
+             from users' on that field input: ",
+    ));
     for k in sensitive_inputs {
         let Some(v) = safe_args.get(k) else { continue };
         let raw = v.get();

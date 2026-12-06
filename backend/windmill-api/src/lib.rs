@@ -66,6 +66,7 @@ use windmill_common::{utils::GIT_VERSION, INSTANCE_NAME};
 use crate::scim_oss::has_scim_token;
 use windmill_common::error::AppError;
 
+mod admin_reliance;
 mod ai;
 #[cfg(feature = "private")]
 mod ai_free_tier_ee;
@@ -90,6 +91,7 @@ mod azure_proxy_oss;
 mod capture;
 mod concurrency_groups;
 mod csrf;
+mod explicit_credential;
 mod db;
 mod db_health;
 mod dbt;
@@ -323,6 +325,49 @@ async fn set_request_client(
     windmill_common::trigger_history::scope_client(client, next.run(req)).await
 }
 
+/// Refuses, before routing and authentication, a request from an address the instance IP
+/// allowlist does not admit.
+async fn enforce_instance_ip_allowlist(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(ip) = windmill_common::instance_ip_allowlist::refused(
+        req.uri().path(),
+        req.extensions(),
+        req.headers(),
+    )
+    .await
+    {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::FORBIDDEN,
+            format!(
+                "This Windmill instance does not accept requests from {ip}: it is not in the \
+                 instance IP allowlist."
+            ),
+        ));
+    }
+    next.run(req).await
+}
+
+/// Scope the request in its origin (client address and user agent), recorded on the audit
+/// entries it writes. A request routed in-process has no connect info and keeps the origin
+/// of the request that routed it.
+async fn set_request_origin(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use windmill_common::request_origin::{current, scope, RequestOrigin};
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let origin = match (peer, current()) {
+        (None, Some(outer)) => (*outer).clone(),
+        (peer, _) => RequestOrigin::from_request(peer, req.headers()),
+    };
+    scope(origin, next.run(req)).await
+}
+
 #[cfg(not(feature = "tantivy"))]
 type IndexReader = ();
 
@@ -403,6 +448,9 @@ async fn inject_agent_authed(
                 credential_expiry: None,
                 mcp_client: None,
                 capabilities: None,
+                allowed_ips: None,
+                admin_withheld: false,
+                super_admin_withheld: false,
             },
             job_id: None,
         });
@@ -422,6 +470,8 @@ pub async fn run_server(
     name: Option<String>,
 ) -> anyhow::Result<()> {
     let user_db = UserDB::new(db.clone());
+
+    windmill_common::client_ip::init(killpill_rx.resubscribe()).await;
 
     for x in [&*HUB_CACHE_DIR] {
         DirBuilder::new()
@@ -454,6 +504,7 @@ pub async fn run_server(
         .layer(Extension(auth_cache.clone()))
         .layer(Extension(job_index_reader))
         .layer(Extension(log_index_reader))
+        .layer(axum::middleware::from_fn(admin_reliance::hint_withheld_admin))
         // .layer(Extension(index_writer))
         .layer(axum::middleware::from_fn(session_hint::mirror_session_cookie))
         .layer(CookieManagerLayer::new())
@@ -583,7 +634,7 @@ pub async fn run_server(
         #[cfg(feature = "mcp")]
         if server_mode || mcp_mode {
             use mcp::{
-                add_www_authenticate_header, add_www_authenticate_header_gateway,
+                add_www_authenticate_header, add_www_authenticate_header_gateway, count_mcp_url,
                 extract_workspace_from_token, reject_token_query_param,
             };
             let (mcp_router, session_router, mcp_cancellation_token) = setup_mcp_server(
@@ -598,6 +649,7 @@ pub async fn run_server(
                 || axum::middleware::from_fn(mcp::external_idp::external_idp_auth);
             let workspaced_mcp_router = mcp_router
                 .clone()
+                .route_layer(from_fn_with_state("workspace", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(reject_token_query_param))
@@ -605,6 +657,7 @@ pub async fn run_server(
                 .layer(axum::middleware::from_fn(extract_and_store_workspace_id));
             // Gateway MCP router — resolves workspace from token
             let gateway_mcp_router = mcp_router
+                .route_layer(from_fn_with_state("gateway", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(extract_workspace_from_token))
@@ -614,6 +667,7 @@ pub async fn run_server(
                 ));
             // The workspace server. Its tools name their workspace; the token bounds which.
             let gateway_session_router = session_router
+                .route_layer(from_fn_with_state("global", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(extract_workspace_from_token))
@@ -786,6 +840,15 @@ pub async fn run_server(
                             {
                                 // Only /approve requires authentication (called by frontend)
                                 mcp::oauth_server::workspaced_authed_service()
+                            }
+
+                            #[cfg(not(feature = "mcp"))]
+                            Router::new()
+                        })
+                        .nest("/mcp/runnable_tools", {
+                            #[cfg(feature = "mcp")]
+                            {
+                                mcp::runnable_tools_service()
                             }
 
                             #[cfg(not(feature = "mcp"))]
@@ -1036,11 +1099,13 @@ pub async fn run_server(
                 })
                 .route(
                     "/w/{workspace_id}/jobs/slack_approval/{job_id}",
-                    get(slack_approvals::request_slack_approval),
+                    get(slack_approvals::request_slack_approval)
+                        .route_layer(axum::middleware::from_fn(explicit_credential::require_explicit_credential)),
                 )
                 .route(
                     "/w/{workspace_id}/jobs/teams_approval/{job_id}",
-                    get(teams_approvals_oss::request_teams_approval),
+                    get(teams_approvals_oss::request_teams_approval)
+                        .route_layer(axum::middleware::from_fn(explicit_credential::require_explicit_credential)),
                 )
                 .nest("/w/{workspace_id}/github_app", {
                     #[cfg(feature = "enterprise")]
@@ -1159,10 +1224,11 @@ pub async fn run_server(
                     }
                 })
                 .route("/version", get(git_v))
+                .route("/client_ip", get(client_ip))
                 .nest("/health/status", health::status_service())
                 .route("/min_keep_alive_version", get(min_keep_alive_version))
                 .route("/uptodate", get(is_up_to_date))
-                .route("/ee_license", get(ee_license))
+                .route("/ee_license", get(ee_license).layer(cors.clone()))
                 .route("/openapi.yaml", get(openapi))
                 .route("/openapi.json", get(openapi_json)),
         )
@@ -1246,7 +1312,8 @@ pub async fn run_server(
             }
         })
         .fallback(static_assets::static_handler)
-        .layer(middleware_stack);
+        .layer(middleware_stack)
+        .layer(axum::middleware::from_fn(enforce_instance_ip_allowlist));
 
     let app = if disable_response_logs {
         app
@@ -1292,6 +1359,8 @@ pub async fn run_server(
 
     let app = app.layer(axum::middleware::from_fn(set_request_client));
 
+    let app = app.layer(axum::middleware::from_fn(set_request_origin));
+
     let app = app.layer(CatchPanicLayer::custom(|err| {
         tracing::error!("panic in handler, returning 500: {:?}", err);
         Response::builder()
@@ -1308,7 +1377,10 @@ pub async fn run_server(
     let listener = listener.tap_io(move |tcp_stream| {
         let _ = tcp_stream.set_nodelay(!server_mode);
     });
-    let server = axum::serve(listener, app.into_make_service());
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
 
     tracing::info!(
         instance = %*INSTANCE_NAME,
@@ -1363,7 +1435,7 @@ pub async fn run_server(
     Ok(())
 }
 
-async fn is_up_to_date() -> Result<String, AppError> {
+async fn is_up_to_date(_authed: ApiAuthed) -> Result<String, AppError> {
     let error_reading_version = || anyhow::anyhow!("Error reading latest released version");
     let version = HTTP_CLIENT
         .get("https://api.github.com/repos/windmill-labs/windmill/releases/latest")
@@ -1391,13 +1463,27 @@ async fn is_up_to_date() -> Result<String, AppError> {
 }
 
 #[cfg(feature = "enterprise")]
-async fn git_v() -> String {
-    format!("EE {GIT_VERSION}")
+const EDITION: &str = "EE";
+#[cfg(not(feature = "enterprise"))]
+const EDITION: &str = "CE";
+
+/// Load balancers and k8s probes call this without credentials, so it must keep answering 200
+/// to them; the exact version is kept for authenticated callers.
+async fn git_v(authed: Option<ApiAuthed>) -> String {
+    if authed.is_some() {
+        format!("{EDITION} {GIT_VERSION}")
+    } else {
+        EDITION.to_string()
+    }
 }
 
-#[cfg(not(feature = "enterprise"))]
-async fn git_v() -> String {
-    format!("CE {GIT_VERSION}")
+/// The caller's address as token IP allowlists see it, so a device can learn what to put in a
+/// token's allowed IPs, and an admin can tell a proxy missing from `TRUSTED_PROXIES` (its own
+/// address comes back). Unauthenticated: it tells the caller only where it is calling from.
+async fn client_ip(
+    windmill_common::client_ip::ClientIp(ip): windmill_common::client_ip::ClientIp,
+) -> String {
+    ip.map(|ip| ip.to_string()).unwrap_or_default()
 }
 
 async fn min_keep_alive_version() -> Json<serde_json::Value> {
@@ -1446,17 +1532,49 @@ async fn ee_license() -> String {
     }
 }
 
-async fn openapi() -> Response {
+const OPENAPI_YAML: &str = include_str!("../openapi-deref.yaml");
+const OPENAPI_JSON: &str = include_str!("../openapi-deref.json");
+
+// The spec stays public (the API docs page, SDK generation), but release builds stamp the exact
+// version into `info.version`, which a logged-out caller must not read: it gets the edition.
+static OPENAPI_YAML_ANON: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hide_spec_version(OPENAPI_YAML, "\n  version: ", "\n"));
+static OPENAPI_JSON_ANON: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hide_spec_version(OPENAPI_JSON, "\"version\": \"", "\""));
+
+/// Replaces the value after the first `key` with the edition: `info` is the first block carrying
+/// a `version` key in both generated files.
+fn hide_spec_version(spec: &str, key: &str, end: &str) -> String {
+    let Some(start) = spec.find(key).map(|i| i + key.len()) else {
+        return spec.to_string();
+    };
+    let Some(len) = spec[start..].find(end) else {
+        return spec.to_string();
+    };
+    format!("{}{EDITION}{}", &spec[..start], &spec[start + len..])
+}
+
+async fn openapi(authed: Option<ApiAuthed>) -> Response {
+    let spec = if authed.is_some() {
+        OPENAPI_YAML
+    } else {
+        OPENAPI_YAML_ANON.as_str()
+    };
     Response::builder()
         .header("content-type", "application/yaml")
-        .body(Body::from(include_str!("../openapi-deref.yaml")))
+        .body(Body::from(spec))
         .unwrap()
 }
 
-async fn openapi_json() -> Response {
+async fn openapi_json(authed: Option<ApiAuthed>) -> Response {
+    let spec = if authed.is_some() {
+        OPENAPI_JSON
+    } else {
+        OPENAPI_JSON_ANON.as_str()
+    };
     Response::builder()
         .header("content-type", "application/json")
-        .body(Body::from(include_str!("../openapi-deref.json")))
+        .body(Body::from(spec))
         .unwrap()
 }
 
@@ -1558,4 +1676,35 @@ pub async fn cleanup_stale_server_heartbeats(db: &DB) -> anyhow::Result<u64> {
     .execute(db)
     .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod openapi_version_tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_spec_carries_the_edition_only() {
+        for (anon, full, expected) in [
+            (
+                OPENAPI_YAML_ANON.as_str(),
+                OPENAPI_YAML,
+                format!("  version: {EDITION}"),
+            ),
+            (
+                OPENAPI_JSON_ANON.as_str(),
+                OPENAPI_JSON,
+                format!("    \"version\": \"{EDITION}\","),
+            ),
+        ] {
+            let changed: Vec<&str> = anon
+                .lines()
+                .zip(full.lines())
+                .filter(|(a, f)| a != f)
+                .map(|(a, _)| a)
+                .collect();
+            assert_eq!(anon.lines().count(), full.lines().count());
+            assert_eq!(changed.len(), 1, "only info.version may differ");
+            assert_eq!(changed[0], expected);
+        }
+    }
 }

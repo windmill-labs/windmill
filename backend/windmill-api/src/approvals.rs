@@ -348,7 +348,7 @@ async fn fetch_approval_step(
         ));
     };
     let flow_data =
-        cache::job::fetch_flow_or_preview(db, &job_kind, script_hash, flow_job_id, raw_flow)
+        cache::job::fetch_flow_or_preview(db, w_id, &job_kind, script_hash, flow_job_id, raw_flow)
             .await?;
 
     let flow_value = flow_data.value();

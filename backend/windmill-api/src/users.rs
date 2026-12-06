@@ -86,6 +86,20 @@ async fn create_user(
     Json(nu): Json<NewUser>,
 ) -> Result<(StatusCode, String)> {
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    if windmill_api_auth::scopes::is_provision_token(&authed) {
+        // An instance group can name an address before its account exists, and promotes the
+        // account on its next recompute: a role pending there is as privileged as the flag.
+        let pending_role = windmill_api_groups::groups::compute_effective_instance_role(
+            &nu.email.to_lowercase(),
+            &mut db.begin().await?,
+        )
+        .await?;
+        if nu.super_admin || pending_role.is_some() {
+            return Err(Error::PermissionDenied(
+                "this token cannot create superadmin or devops accounts".to_string(),
+            ));
+        }
+    }
     crate::users_oss::create_user(authed, db, webhook, argon2, nu).await
 }
 
@@ -553,6 +567,18 @@ pub(crate) async fn move_handler_paths(
         .execute(&mut **tx)
         .await?;
     }
+
+    sqlx::query(&format!(
+        "UPDATE workspace_settings SET post_fork_script = {}
+         WHERE workspace_id = $3 AND {}",
+        moved_kind("post_fork_script"),
+        names_old("post_fork_script"),
+    ))
+    .bind(old_prefix)
+    .bind(new_prefix)
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
 
     // The command scripts are read with `RunnableRef::from_setting`, which takes a bare script
     // path as well as a prefixed one, so both forms are moved.

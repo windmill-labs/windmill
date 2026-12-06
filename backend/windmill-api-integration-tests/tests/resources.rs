@@ -946,25 +946,35 @@ async fn test_mcp_tools(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
+    let list_tools = |path: &'static str| async move {
+        authed(client().post(resource_url(port, "mcp_tools", path)))
+            .send()
+            .await
+            .unwrap()
+    };
 
     // unauthenticated -> 401
     let resp = client()
-        .get(resource_url(port, "mcp_tools", "u/test-user/mcp_valid"))
+        .post(resource_url(port, "mcp_tools", "u/test-user/mcp_valid"))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 401);
 
+    // A link or redirect to the route must not connect to the resource's server.
+    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_valid").await;
+    assert_eq!(resp.status(), 405);
+
     // not found -> 404
-    let resp = authed_get(port, "mcp_tools", "u/test-user/nonexistent").await;
+    let resp = list_tools("u/test-user/nonexistent").await;
     assert_eq!(resp.status(), 404);
 
     // null value -> 400
-    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_null").await;
+    let resp = list_tools("u/test-user/mcp_null").await;
     assert_eq!(resp.status(), 400);
 
     // invalid format -> 400 with parse error message
-    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_invalid_format").await;
+    let resp = list_tools("u/test-user/mcp_invalid_format").await;
     assert_eq!(resp.status(), 400);
     let body = resp.text().await?;
     assert!(
@@ -973,7 +983,7 @@ async fn test_mcp_tools(db: Pool<Postgres>) -> anyhow::Result<()> {
     );
 
     // valid MCP resource but unreachable server -> 500
-    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_valid").await;
+    let resp = list_tools("u/test-user/mcp_valid").await;
     assert_eq!(resp.status(), 500);
     let body = resp.text().await?;
     assert!(
