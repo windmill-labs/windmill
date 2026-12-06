@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT j.workspace_id, j.parent_job, j.flow_innermost_root_job\n         FROM v2_job j JOIN v2_job_queue q ON q.id = j.id\n         WHERE j.id = $1 AND ((q.running AND q.worker = $2)\n            OR (j.workspace_id = 'admins' AND j.created_by = $2 AND j.tag = ANY($3)))",
+  "query": "SELECT j.workspace_id, j.parent_job, j.flow_innermost_root_job\n         FROM v2_job j JOIN v2_job_queue q ON q.id = j.id\n         WHERE j.id = $1 AND ((q.running AND q.worker = $2 AND j.tag = ANY($4))\n            OR (j.workspace_id = 'admins' AND j.created_by = $2 AND j.tag = ANY($3)))",
   "describe": {
     "columns": [
       {
@@ -23,6 +23,7 @@
       "Left": [
         "Uuid",
         "Text",
+        "TextArray",
         "TextArray"
       ]
     },
@@ -32,5 +33,5 @@
       true
     ]
   },
-  "hash": "484a23a586c62e34901a7b3335f77bb1b9e3efcfa858aeb94a8a9e450fcf49b8"
+  "hash": "313203011e45ea2f75792395121637abfb8f5d3d27bdea3f42cca8d2dc0370ef"
 }
