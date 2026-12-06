@@ -63,7 +63,7 @@ jobs:
             })
 
       - name: Checkout repository
-        uses: actions/checkout@v3.7.0
+        uses: actions/checkout@v7.0.1
         with:
           token: ${{ steps.app.outputs.token }}
           ref: ${{ github.event.issue.pull_request.head.ref }}
@@ -85,7 +85,7 @@ jobs:
 
       # The PR's own build code runs below, so the EE token must not stay in .git/config.
       - name: Checkout windmill-ee-private
-        uses: actions/checkout@v3.7.0
+        uses: actions/checkout@v7.0.1
         with:
           repository: windmill-labs/windmill-ee-private
           path: windmill-ee-private
@@ -191,14 +191,14 @@ jobs:
             })
 
       - name: Checkout repository
-        uses: actions/checkout@v3.7.0
+        uses: actions/checkout@v7.0.1
         with:
           token: ${{ steps.app.outputs.token }}
           ref: ${{ github.event.issue.pull_request.head.ref }}
           fetch-depth: 0
 
       - name: Checkout windmill-ee-private
-        uses: actions/checkout@v3.7.0
+        uses: actions/checkout@v7.0.1
         with:
           repository: windmill-labs/windmill-ee-private
           path: windmill-ee-private
