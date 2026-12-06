@@ -1106,7 +1106,8 @@ async fn test_wm_token_gets_no_admin_claim_in_a_foreign_workspace(
 }
 
 /// A job token's `is_operator` claim is the role its job was pushed with. A member restricted
-/// since must be held to the role, not to the claim.
+/// since must be held to the role, not to the claim; a workspace admin whose token withheld its
+/// admin rights is not restricted, whatever its role.
 #[sqlx::test(fixtures("preserve_on_behalf_of"))]
 async fn test_wm_token_follows_a_role_restricted_after_mint(
     db: Pool<Postgres>,
@@ -1116,7 +1117,8 @@ async fn test_wm_token_follows_a_role_restricted_after_mint(
 
     sqlx::query(
         "INSERT INTO usr (workspace_id, email, username, is_admin, operator, role) VALUES
-            ('test-workspace', 'demoted@windmill.dev', 'demoted', false, true, 'Operator')",
+            ('test-workspace', 'demoted@windmill.dev', 'demoted', false, true, 'Operator'),
+            ('test-workspace', 'withheld@windmill.dev', 'withheld', true, true, 'Admin')",
     )
     .execute(&db)
     .await?;
@@ -1125,45 +1127,47 @@ async fn test_wm_token_follows_a_role_restricted_after_mint(
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api/w/test-workspace");
 
-    let token = create_jwt_token(
-        Authed {
-            email: "demoted@windmill.dev".to_string(),
-            username: "demoted".to_string(),
-            is_admin: false,
-            is_operator: false,
-            groups: vec![],
-            folders: vec![],
-            scopes: None,
-            token_prefix: None,
-            mcp_client: None,
-            capabilities: None,
-        },
-        "test-workspace",
-        3600,
-        Some(queued_job_id(&db).await),
-        None,
-        None,
-        None,
-    )
-    .await?;
-
-    let resp = authed(client().post(format!("{base}/scripts/create")), &token)
-        .json(&json!({
-            "path": "u/demoted/script",
-            "summary": "",
-            "description": "",
-            "content": "export async function main() {}",
-            "language": "deno",
-            "schema": { "type": "object", "properties": {} },
-        }))
-        .send()
+    for (username, expected) in [("demoted", 403), ("withheld", 201)] {
+        let token = create_jwt_token(
+            Authed {
+                email: format!("{username}@windmill.dev"),
+                username: username.to_string(),
+                is_admin: false,
+                is_operator: false,
+                groups: vec![],
+                folders: vec![],
+                scopes: None,
+                token_prefix: None,
+                mcp_client: None,
+                capabilities: None,
+            },
+            "test-workspace",
+            3600,
+            Some(queued_job_id(&db).await),
+            None,
+            None,
+            None,
+        )
         .await?;
-    assert_eq!(
-        resp.status(),
-        403,
-        "a job token must not write code once its member's role is restricted: {}",
-        resp.text().await?
-    );
+
+        let resp = authed(client().post(format!("{base}/scripts/create")), &token)
+            .json(&json!({
+                "path": format!("u/{username}/script"),
+                "summary": "",
+                "description": "",
+                "content": "export async function main() {}",
+                "language": "deno",
+                "schema": { "type": "object", "properties": {} },
+            }))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            expected,
+            "job token of `{username}` writing code: {}",
+            resp.text().await?
+        );
+    }
 
     Ok(())
 }
