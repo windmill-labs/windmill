@@ -1140,7 +1140,6 @@ async fn offboard_user_from_workspace<'c>(
         r#"WITH updated AS (
             UPDATE schedule SET
                 path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1'),
-                script_path = REGEXP_REPLACE(script_path, 'u/' || $2 || '/(.*)', $1 || '/\1'),
                 permissioned_as = $4
             WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
@@ -1175,7 +1174,6 @@ async fn offboard_user_from_workspace<'c>(
             "WITH updated AS ( \
                 UPDATE {table} SET \
                     path = REGEXP_REPLACE(path, 'u/' || $1 || '/(.*)', $2 || '/\\1'), \
-                    script_path = REGEXP_REPLACE(script_path, 'u/' || $1 || '/(.*)', $2 || '/\\1'), \
                     permissioned_as = $4 \
                 WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $3 \
                 RETURNING 1 \
