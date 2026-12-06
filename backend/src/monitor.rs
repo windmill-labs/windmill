@@ -4856,7 +4856,6 @@ pub async fn monitor_db(
         }
     };
 
-    // Delete the AI session backups older than their workspace's retention. Every ~40 min
     // Tried every iteration until done: a user whose email is longer than the narrow columns
     // cannot create a workspace, and their cloud usage is not counted, before it is.
     let widen_email_columns_f = async {
@@ -4872,6 +4871,7 @@ pub async fn monitor_db(
         }
     };
 
+    // Delete the AI session backups older than their workspace's retention. Every ~40 min
     // (240 iterations at the default 10 s, the most a u8 `should_run` counts): the retention
     // counts in days. Spawned for the same reason as the credential maintenance above, a
     // sweep of many sessions outlasting the join's deadline; the sweep's own advisory lock
