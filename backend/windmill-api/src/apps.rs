@@ -2934,7 +2934,7 @@ async fn list_paths_from_workspace_runnable(
     Path((w_id, runnable_kind, path)): Path<(String, RunnableKind, StripPath)>,
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
-    let runnables = sqlx::query_scalar!(
+    let mut runnables = sqlx::query_scalar!(
         r#"SELECT a.path
             FROM workspace_runnable_dependencies wru 
             JOIN app a
@@ -2947,6 +2947,8 @@ async fn list_paths_from_workspace_runnable(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    let allowed = build_scope_path_predicate(&authed, "apps", "read");
+    runnables.retain(|p| allowed(p));
     Ok(Json(runnables))
 }
 
