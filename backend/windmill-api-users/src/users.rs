@@ -692,7 +692,13 @@ lazy_static::lazy_static! {
     // out of Windmill signs out of the provider too (OIDC RP-initiated logout).
     static ref LOGOUT_REDIRECT_URL: Option<String> = std::env::var("LOGOUT_REDIRECT_URL")
         .ok()
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+        .filter(|u| {
+            let ok = u.starts_with("https://") || u.starts_with("http://");
+            if !ok {
+                tracing::warn!("Ignoring LOGOUT_REDIRECT_URL {u:?}: not an http(s) URL");
+            }
+            ok
+        });
 }
 
 #[derive(Deserialize)]
