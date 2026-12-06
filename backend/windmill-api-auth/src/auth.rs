@@ -277,6 +277,26 @@ impl AuthCache {
         // from a job's WM_TOKEN, even on an AUTH_CACHE hit whose cached authed
         // predates this field.
         opt_job_authed.authed.job_id = opt_job_authed.job_id;
+        // A `jwt_` token carries the restriction its job was pushed with and lives as long as
+        // the job, so a role narrowed since must still reach it. It can only tighten: the
+        // external issuer of a `jwt_ext_` token owns its claim, and a non-member keeps it.
+        if let Some(w_id) = w_id.as_deref() {
+            let authed = &mut opt_job_authed.authed;
+            if token.starts_with("jwt_")
+                && !token.starts_with("jwt_ext_")
+                && !authed.is_admin
+                && !authed.is_operator
+            {
+                authed.is_operator = windmill_common::roles::member_is_restricted_by_username(
+                    &self.db,
+                    w_id,
+                    &authed.username,
+                )
+                .await
+                .unwrap_or(Some(true))
+                .unwrap_or(false);
+            }
+        }
         // Read for each request, before any handler opens a transaction, so a check inside one
         // never needs a second connection. Never cached with the login: the role caches it reads
         // are the ones role changes clear. An unreadable role stays `None`, read again later.

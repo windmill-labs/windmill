@@ -869,6 +869,23 @@ pub async fn member_is_restricted_db(
         .is_restricted())
 }
 
+/// Whether `username`'s current role in `workspace_id` is restricted, `None` for a non-member.
+/// Reads the same caches as [`caller_capabilities`], which role changes clear.
+pub async fn member_is_restricted_by_username(
+    db: &DB,
+    workspace_id: &str,
+    username: &str,
+) -> Result<Option<bool>> {
+    match member_role(db, workspace_id, username).await? {
+        Some(role) => Ok(Some(
+            role_capabilities_by_name(db, workspace_id, &role)
+                .await?
+                .is_restricted(),
+        )),
+        None => Ok(None),
+    }
+}
+
 async fn member_role(db: &DB, workspace_id: &str, username: &str) -> Result<Option<String>> {
     let now = chrono::Utc::now().timestamp();
     let key = (workspace_id.to_string(), username.to_string());

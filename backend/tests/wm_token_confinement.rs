@@ -1105,6 +1105,69 @@ async fn test_wm_token_gets_no_admin_claim_in_a_foreign_workspace(
     Ok(())
 }
 
+/// A job token's `is_operator` claim is the role its job was pushed with. A member restricted
+/// since must be held to the role, not to the claim.
+#[sqlx::test(fixtures("preserve_on_behalf_of"))]
+async fn test_wm_token_follows_a_role_restricted_after_mint(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    set_jwt_secret().await;
+
+    sqlx::query(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, operator, role) VALUES
+            ('test-workspace', 'demoted@windmill.dev', 'demoted', false, true, 'Operator')",
+    )
+    .execute(&db)
+    .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace");
+
+    let token = create_jwt_token(
+        Authed {
+            email: "demoted@windmill.dev".to_string(),
+            username: "demoted".to_string(),
+            is_admin: false,
+            is_operator: false,
+            groups: vec![],
+            folders: vec![],
+            scopes: None,
+            token_prefix: None,
+            mcp_client: None,
+            capabilities: None,
+        },
+        "test-workspace",
+        3600,
+        Some(queued_job_id(&db).await),
+        None,
+        None,
+        None,
+    )
+    .await?;
+
+    let resp = authed(client().post(format!("{base}/scripts/create")), &token)
+        .json(&json!({
+            "path": "u/demoted/script",
+            "summary": "",
+            "description": "",
+            "content": "export async function main() {}",
+            "language": "deno",
+            "schema": { "type": "object", "properties": {} },
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "a job token must not write code once its member's role is restricted: {}",
+        resp.text().await?
+    );
+
+    Ok(())
+}
+
 /// The guards below cap a job token on routes that name no workspace, which confinement
 /// now answers first — so no request can reach them and no HTTP case would notice if they
 /// stopped capping. They are called directly for that reason; deleting them because the
