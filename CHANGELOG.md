@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.901.0](https://github.com/windmill-labs/windmill/compare/v1.900.0...v1.901.0) (2026-12-06)
+
+
+### Features
+
+* per-model request body overrides for custom ai providers ([#12004](https://github.com/windmill-labs/windmill/issues/12004)) ([23c96c7](https://github.com/windmill-labs/windmill/commit/23c96c789c189ea773b4472cfca32dbb0211aa8d))
+
+
+### Bug Fixes
+
+* **docs:** keep the embedded docs corpus to /docs/ pages ([#12902](https://github.com/windmill-labs/windmill/issues/12902)) ([7ad8d17](https://github.com/windmill-labs/windmill/commit/7ad8d1767188aec53bffb52ebdcbecfefc15822f))
+* frontend/package.json & frontend/package-lock.json to reduce vulnerabilities ([#12891](https://github.com/windmill-labs/windmill/issues/12891)) ([e5ffec2](https://github.com/windmill-labs/windmill/commit/e5ffec2c0b81791274f8196563f62ee25a61b8a0))
+* normalize agent worker worker-name suffix ([#12898](https://github.com/windmill-labs/windmill/issues/12898)) ([efb3f12](https://github.com/windmill-labs/windmill/commit/efb3f12cba85309ce4be581b3168c49bbfe1a258))
+* rebuild agent job completion state server-side ([#12896](https://github.com/windmill-labs/windmill/issues/12896)) ([1e675f5](https://github.com/windmill-labs/windmill/commit/1e675f57b466ab9a72647033816f51c4455a298a))
+* resolve only written or input references in values computed during a flow run ([#12887](https://github.com/windmill-labs/windmill/issues/12887)) ([ef5342e](https://github.com/windmill-labs/windmill/commit/ef5342e80e0520850ec2e7b32d37f8df5ad4b28f))
+* scope agent worker and approval requests to their own jobs ([#12892](https://github.com/windmill-labs/windmill/issues/12892)) ([882e557](https://github.com/windmill-labs/windmill/commit/882e557e08972b2656b9fb74bf2571f535e38bbf))
+* signed state for the github enterprise install flow ([#12899](https://github.com/windmill-labs/windmill/issues/12899)) ([60acf43](https://github.com/windmill-labs/windmill/commit/60acf4355466eac4e118b73ac154bc331f5b7b94))
+
 ## [1.900.0](https://github.com/windmill-labs/windmill/compare/v1.899.0...v1.900.0) (2026-12-06)
 
 
