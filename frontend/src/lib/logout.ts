@@ -25,7 +25,8 @@ function clearCredentialsFromStorage(): void {
 	}
 }
 
-export async function clearUser() {
+// Returns the backend's answer: LOGOUT_REDIRECT_URL when the instance sets one.
+export async function clearUser(): Promise<string | undefined> {
 	try {
 		// Before clearStores: the cache is found by the email it clears.
 		await clearPersistedCache()
@@ -35,6 +36,6 @@ export async function clearUser() {
 		accountSetup.reset()
 		clearStores()
 		clearCredentialsFromStorage()
-		await UserService.logout()
+		return await UserService.logout()
 	} catch (error) {}
 }

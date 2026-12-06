@@ -688,6 +688,11 @@ lazy_static::lazy_static! {
         .unwrap_or("false".to_string())
         .parse::<bool>()
         .unwrap_or(false);
+    // Where the browser goes after signing out, e.g. the SSO provider's logout, so signing
+    // out of Windmill signs out of the provider too (OIDC RP-initiated logout).
+    static ref LOGOUT_REDIRECT_URL: Option<String> = std::env::var("LOGOUT_REDIRECT_URL")
+        .ok()
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
 }
 
 #[derive(Deserialize)]
@@ -764,6 +769,9 @@ async fn logout(
             tracing::warn!("Blocked logout redirect to non-whitelisted URL: {}", rd);
             Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
         }
+    } else if let Some(url) = LOGOUT_REDIRECT_URL.as_ref() {
+        // The frontend's sign out navigates to it (logoutKit.logout).
+        Ok((StatusCode::OK, url.clone()).into_response())
     } else {
         Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
     }
