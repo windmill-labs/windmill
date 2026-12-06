@@ -180,6 +180,10 @@ pub async fn trigger_ci_tests_for_batch(
 /// imports (`relocked_by_import`), the script's own runs as a test script. A run is pinned to
 /// the test script's version when queued, so a run queued when the tested item landed used the
 /// test's previous lock if the test was still being relocked: its relock queues it again.
+///
+/// Queues the runs as `email`/`username` without checking them: the caller is the dependency
+/// job, which passes the identity its lock was generated for, as a deploy runs its tests as the
+/// deployer.
 #[cfg(not(feature = "private"))]
 pub async fn trigger_ci_tests_after_lock(
     _db: &sqlx::Pool<sqlx::Postgres>,
