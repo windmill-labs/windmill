@@ -1,7 +1,9 @@
 sqlx-data.json -diff
 
-# A one-line pointer to a windmill-ee-private commit, bumped automatically. There is
-# nothing to merge in a single SHA, so auto-resolve conflicts to the current (rebase
-# base) side instead of stopping to hand-edit it. Needs `merge.ours.driver=true` in git
-# config; scripts/worktree-common.sh registers it, or run it once per clone.
-ee-repo-ref.txt merge=ours
+# A one-line pointer to a windmill-ee-private commit, usually bumped automatically. The
+# ee-ref driver (scripts/ee-ref-merge.sh) auto-resolves a plain forward bump — one SHA an
+# ancestor of the other — and leaves a normal conflict when the pins have genuinely
+# diverged (e.g. an [ee] PR's companion pin). Needs the driver registered in git config;
+# scripts/worktree-common.sh does it, or run it once per clone:
+#   git config merge.ee-ref.driver 'sh scripts/ee-ref-merge.sh %O %A %B'
+ee-repo-ref.txt merge=ee-ref
