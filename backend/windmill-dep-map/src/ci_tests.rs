@@ -175,6 +175,23 @@ pub async fn trigger_ci_tests_for_batch(
     Ok(CiTestBatchOutcome { pending, job_ids })
 }
 
+/// Queue the CI tests a script's new lock affects, once its dependency job has committed it:
+/// the tests of the script, and, when the lock is a relock caused by something the script
+/// imports (`relocked_by_import`), the script's own runs as a test script. A run is pinned to
+/// the test script's version when queued, so a run queued when the tested item landed used the
+/// test's previous lock if the test was still being relocked: its relock queues it again.
+#[cfg(not(feature = "private"))]
+pub async fn trigger_ci_tests_after_lock(
+    _db: &sqlx::Pool<sqlx::Postgres>,
+    _w_id: &str,
+    _script_path: &str,
+    _relocked_by_import: bool,
+    _email: &str,
+    _username: &str,
+) -> error::Result<Vec<Uuid>> {
+    Ok(vec![])
+}
+
 #[cfg(not(feature = "private"))]
 pub async fn trigger_ci_tests_for_item(
     _db: &sqlx::Pool<sqlx::Postgres>,
