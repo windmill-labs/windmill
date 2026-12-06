@@ -1,1 +1,7 @@
 sqlx-data.json -diff
+
+# A one-line pointer to a windmill-ee-private commit, bumped automatically. There is
+# nothing to merge in a single SHA, so auto-resolve conflicts to the current (rebase
+# base) side instead of stopping to hand-edit it. Needs `merge.ours.driver=true` in git
+# config; scripts/worktree-common.sh registers it, or run it once per clone.
+ee-repo-ref.txt merge=ours

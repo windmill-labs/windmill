@@ -244,11 +244,23 @@ EOF
   fi
 }
 
+# Register the merge driver that backend/.gitattributes maps ee-repo-ref.txt to, so a
+# conflict on that single-SHA file auto-resolves to the current side (the rebase base,
+# which carries the automatic bump) instead of stopping for a hand edit. `true` leaves
+# the current version in place. merge.* is shared config, so one call covers every
+# worktree; it is idempotent.
+wm_register_ee_ref_merge_driver() {
+  local repo_root=$1
+  git -C "$repo_root" config merge.ours.driver true 2>/dev/null \
+    || echo "WARNING: could not register the ee-repo-ref merge driver" >&2
+}
+
 wm_shared_post_create() {
   local repo_root=$1
   local main_repo_root
 
   main_repo_root="$(wm_main_repo_root "$repo_root")"
+  wm_register_ee_ref_merge_driver "$repo_root"
   wm_allow_direnv "$repo_root"
   wm_setup_database "$repo_root" "${repo_root}/.env.local"
   wm_copy_dependencies "$repo_root" "$main_repo_root"
