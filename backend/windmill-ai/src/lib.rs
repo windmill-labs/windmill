@@ -12,6 +12,7 @@ pub mod one_shot;
 pub mod providers;
 pub mod proxy;
 pub mod query_builder;
+pub mod request_overrides;
 pub mod retry;
 pub mod sse;
 pub mod types;

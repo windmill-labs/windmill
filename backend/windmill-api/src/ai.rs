@@ -45,6 +45,9 @@ use windmill_ai::proxy::{
     fim::maybe_transform_fim_request, proxy_execution_mode, validate_proxy_path, ProxyBuildArgs,
     ProxyExecutionMode, ProxyRequest, AI_SETTINGS_ONLY_HEADER,
 };
+use windmill_ai::request_overrides::{
+    apply_request_overrides_to_proxied_body, parse_request_overrides,
+};
 use windmill_ai::retry::{send_error, send_with_retries};
 use windmill_ai::types::{OpenAIContent, OpenAIMessage};
 use windmill_ai::vertex_workload_identity::{
@@ -272,6 +275,8 @@ struct AIStandardResource {
     /// The account of a `cloudflare` resource, which its Workers AI URL is built from.
     #[serde(default, deserialize_with = "empty_string_as_none")]
     account_id: Option<String>,
+    #[serde(default)]
+    request_overrides: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -461,6 +466,11 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity,
                 platform,
                 custom_headers,
+                request_overrides: if *provider == AIProvider::CustomAI {
+                    parse_request_overrides(resource.request_overrides.as_ref())?
+                } else {
+                    Default::default()
+                },
                 windmill_ai_proxy: false,
             })
         }
@@ -502,6 +512,7 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity: None,
                 platform: AIPlatform::Standard,
                 custom_headers: HashMap::new(),
+                request_overrides: Default::default(),
                 windmill_ai_proxy: false,
             })
         }
@@ -530,6 +541,7 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity: None,
                 platform: AIPlatform::Standard,
                 custom_headers: HashMap::new(),
+                request_overrides: Default::default(),
                 windmill_ai_proxy: false,
             })
         }
@@ -1998,6 +2010,7 @@ async fn global_proxy(
         vertex_workload_identity: None,
         platform: AIPlatform::Standard,
         custom_headers: HashMap::new(),
+        request_overrides: Default::default(),
         windmill_ai_proxy: false,
     };
 
@@ -2261,6 +2274,15 @@ async fn proxy(
     resolve_anthropic_federated_credentials(&db, &w_id, &authed, &mut credentials).await?;
     resolve_vertex_workload_identity_credentials(&db, &w_id, &authed, &mut credentials).await?;
 
+    // Before the limits below, so an override cannot lift them.
+    if let Some(patched) = apply_request_overrides_to_proxied_body(
+        &method,
+        &ai_path,
+        &body,
+        &credentials.request_overrides,
+    )? {
+        body = Bytes::from(patched);
+    }
     // Free tier: pin the model and clamp max_tokens server-side before forwarding,
     // since the request body is otherwise client-controlled.
     if free_lease.is_some() {
@@ -2450,6 +2472,7 @@ mod tests {
             vertex_workload_identity: None,
             platform: AIPlatform::Standard,
             custom_headers: HashMap::new(),
+            request_overrides: Default::default(),
             windmill_ai_proxy: false,
         }
     }
