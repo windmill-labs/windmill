@@ -26,6 +26,10 @@ const ALL_MODELS: &str = "*";
 /// conversation itself: a patch changing them would break the run rather than tune it.
 const RESERVED_FIELDS: [&str; 4] = ["model", "messages", "stream", "tools"];
 
+/// A limit already in the body may be the AI settings' per-model cap, which the `complete`
+/// endpoint writes before the overrides run: a patch may set one only where none was sent.
+const OUTPUT_LIMIT_FIELDS: [&str; 3] = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+
 /// Reads a resource's `request_overrides`. Resources hold it as raw JSON so a malformed value
 /// fails here with its own message, rather than failing the whole resource's deserialization.
 pub fn parse_request_overrides(value: Option<&Value>) -> Result<RequestOverrides> {
@@ -59,6 +63,10 @@ pub fn apply_request_overrides(body: &mut Value, overrides: &RequestOverrides) -
         }),
         None => None,
     };
+    let limits: Vec<(&str, Value)> = OUTPUT_LIMIT_FIELDS
+        .iter()
+        .filter_map(|f| Some((*f, fields.get(*f)?.clone())))
+        .collect();
 
     for patch in entry.body.iter().chain(level_patch.iter()) {
         let Some(patch) = patch.as_object() else {
@@ -72,6 +80,12 @@ pub fn apply_request_overrides(body: &mut Value, overrides: &RequestOverrides) -
             )));
         }
         merge_patch(fields, patch);
+    }
+    if !limits.is_empty() {
+        for field in OUTPUT_LIMIT_FIELDS {
+            fields.remove(field);
+        }
+        fields.extend(limits.into_iter().map(|(f, v)| (f.to_string(), v)));
     }
     Ok(())
 }
@@ -208,6 +222,23 @@ mod tests {
         let mut body =
             json!({ "model": "qwen", "messages": [], "stream": true, "reasoning_effort": "high" });
         assert!(apply_request_overrides(&mut body, &overrides).is_err());
+    }
+
+    #[test]
+    fn an_output_limit_already_sent_is_kept() {
+        let overrides = overrides(json!({
+            "*": { "body": { "max_completion_tokens": null, "max_tokens": 1000000 } }
+        }));
+        let mut capped = json!({ "model": "qwen", "messages": [], "max_completion_tokens": 300 });
+        apply_request_overrides(&mut capped, &overrides).unwrap();
+        assert_eq!(
+            capped,
+            json!({ "model": "qwen", "messages": [], "max_completion_tokens": 300 })
+        );
+
+        let mut uncapped = json!({ "model": "qwen", "messages": [] });
+        apply_request_overrides(&mut uncapped, &overrides).unwrap();
+        assert_eq!(uncapped["max_tokens"], 1000000);
     }
 
     #[test]
