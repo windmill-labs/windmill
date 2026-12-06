@@ -76,9 +76,7 @@ mod views;
 mod workspace;
 
 #[cfg(feature = "mcp")]
-pub(crate) use instructions::{
-    generic_session_instructions, prompt_profile, session_instructions, workspace_context,
-};
+pub(crate) use instructions::{generic_session_instructions, prompt_profile, session_instructions};
 
 #[derive(Deserialize)]
 struct ToolDef {
@@ -883,12 +881,14 @@ async fn call_generated_tool(
         return Err(CallRefused::UnknownTool(format!("Unknown tool '{name}'")));
     };
     if !allowed(def, ctx.access) {
-        let token = match ctx.access {
-            SessionAccess::ReadAndRun => "can only read and run deployed scripts and flows",
-            _ => "is read-only",
+        // Named per workspace: a session covering several gives each its own access.
+        let can = match ctx.access {
+            SessionAccess::ReadAndRun => "only read and run deployed scripts and flows",
+            _ => "only read",
         };
         return Err(CallRefused::NotAllowed(format!(
-            "Tool '{name}' changes or runs something, and this session {token}"
+            "Tool '{name}' changes or runs something, and in workspace {} this session can {can}",
+            ctx.w_id
         )));
     }
     dispatch(ctx, name, args).await.ok_or_else(|| {

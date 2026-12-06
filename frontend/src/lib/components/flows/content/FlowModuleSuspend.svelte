@@ -276,7 +276,7 @@
 							<div class="flex items-center justify-between gap-2">
 								<span class="text-xs font-bold"
 									>Require approvers to be members of one of the following user groups (leave empty
-									for any)
+									for anyone signed in who has the approval link or can see the run)
 								</span>
 								<ManageGroupsLink onReturn={loadGroups} />
 							</div>

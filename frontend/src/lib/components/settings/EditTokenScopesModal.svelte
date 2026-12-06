@@ -1,6 +1,10 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
-	import { UserService } from '$lib/gen'
+	import { McpOauthService, UserService } from '$lib/gen'
+	import { resource } from 'runed'
+	import McpAccessLine from '$lib/components/mcp/McpAccessLine.svelte'
+	import { servedOn } from '$lib/components/mcp/workspaceAccess'
+	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import Button from '../common/button/Button.svelte'
 	import Modal from '../common/modal/Modal.svelte'
@@ -29,6 +33,10 @@
 		tokenWorkspaceId?: string
 		initialExpiration?: string
 		initialAllowedIps?: string[]
+		/** The token carries its owner's admin rights, which the access it is shown depends on. */
+		tokenAdmin?: boolean
+		/** It carries its owner's superadmin rights: every workspace, admin in each. */
+		tokenSuperAdmin?: boolean
 		onSaved?: () => void
 	}
 
@@ -41,6 +49,8 @@
 		tokenWorkspaceId,
 		initialExpiration,
 		initialAllowedIps,
+		tokenAdmin = false,
+		tokenSuperAdmin = false,
 		onSaved
 	}: Props = $props()
 
@@ -101,6 +111,21 @@
 		[MCP_SESSION, RUNNABLES_AS_TOOLS, 'mcp:read_only', 'mcp:read_run'].includes(s)
 	const warnsFor = $derived(
 		mcpEdited || (initialScopes ?? []).some(describedByPicker) ? mcpReached : []
+	)
+	const mcpWorkspaceAccess = resource(
+		() => [isMcp, tokenAdmin, tokenSuperAdmin] as const,
+		async ([on, admin, superAdmin]) =>
+			on ? await McpOauthService.listMcpWorkspaceAccess({ admin, superAdmin }).catch(() => []) : []
+	)
+	const mcpAccess = $derived(mcpAccessOf(mcpScopes))
+	const mcpCovered = $derived(
+		(mcpWorkspaceAccess.current ?? []).filter((w) => warnsFor.includes(w.id))
+	)
+	const mcpServed = $derived(servedOn(mcpCovered, false, mcpAccess))
+	const mcpLeftOut = $derived(
+		mcpAccess === 'selected'
+			? []
+			: mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
 	)
 	// Carried over as is, the picker knowing nothing of them: dropping the workspace list
 	// would widen the token to every workspace, dropping `mcp:session` would move a sign-in
@@ -249,10 +274,18 @@
 					>
 						<McpAccessPicker
 							workspaceId={mcpWorkspaceId}
-							workspaces={warnsFor}
 							initialScopes={(initialScopes ?? []).filter((s) => !isWorkspaceList(s))}
 							bind:scopes={mcpScopes}
-						/>
+						>
+							{#snippet belowAccess()}
+								<div class="mt-1"><McpAccessLine workspaces={mcpServed} access={mcpAccess} /></div>
+								{#if mcpLeftOut.length > 0}
+									<div class="mt-2">
+										<McpNotIncludedCard workspaces={mcpLeftOut} readOnly={mcpAccess === 'read'} />
+									</div>
+								{/if}
+							{/snippet}
+						</McpAccessPicker>
 					</div>
 				{:else}
 					<ScopesPicker workspaceId={mcpWorkspaceId} {initialScopes} bind:value={pickedScopes} />

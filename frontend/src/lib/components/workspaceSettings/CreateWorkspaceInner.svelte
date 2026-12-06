@@ -208,12 +208,21 @@
 			if (!ws) return undefined
 			const settings = await WorkspaceService.getPublicSettings({ workspace: ws })
 			if (signal.aborted) throw new DOMException('superseded', 'AbortError')
-			return { ws, adds: settings.add_admins_and_developers_to_forks }
+			return {
+				ws,
+				adds: settings.add_admins_and_developers_to_forks,
+				postForkScript: settings.post_fork_script
+			}
 		}
 	)
 	let baseAddsAdminsAndDevelopers = $derived(
 		baseForkMembersResource.current?.ws === baseWorkspaceId &&
 			!!baseForkMembersResource.current?.adds
+	)
+	let basePostForkScript = $derived(
+		baseForkMembersResource.current?.ws === baseWorkspaceId
+			? baseForkMembersResource.current?.postForkScript
+			: undefined
 	)
 	// Ask the server whether a dev already exists: the caller may not be a member of this prod's dev,
 	// so the client workspace list can't see it and would offer an invalid "create dev" action.
@@ -1139,6 +1148,12 @@
 					<Alert type="info" size="xs" title="Admins and developers join this fork">
 						{baseWorkspaceId} adds its admins and developers to every new fork, with the role they have
 						there.
+					</Alert>
+				{/if}
+				{#if basePostForkScript}
+					<Alert type="info" size="xs" title="This fork runs {basePostForkScript}">
+						{baseWorkspaceId} runs <code>{basePostForkScript}</code> in each new fork once its data
+						tables are copied, as the group g/post_fork_script. Its run shows in the fork's runs.
 					</Alert>
 				{/if}
 				{#if baseWorkspaceId && createAsDevWorkspace}

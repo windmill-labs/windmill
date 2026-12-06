@@ -220,7 +220,7 @@ pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30453/sync-script-to-git-repo
 /// ignores the slug, so the slug is kept free of characters that would be
 /// percent-encoded into the run URL (a `:` becomes `%3A`, which some hardened
 /// reverse proxies reject as double-encoding when the client re-encodes it).
-pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30451/git-sync-init-repository-windmill";
+pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30627/git-sync-init-repository-windmill";
 
 /// Hub script that reviews a pull request with the workspace's AI (`ai_review_prs`): clones
 /// the base branch, fetches the pull request's head and runs `wmill review --json` from the
@@ -1657,13 +1657,11 @@ pub async fn check_password_login_allowed(
 ) -> Result<()> {
     let memberships = sqlx::query!(
         r#"SELECT u.workspace_id, u.username,
-                  COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
+                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS "groups!"
            FROM usr u
-           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.email = $1 AND NOT u.is_service_account
              AND EXISTS (SELECT 1 FROM workspace_protection_rule r
-                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)
-           GROUP BY u.workspace_id, u.username"#,
+                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)"#,
         email,
         ProtectionRules::REQUIRE_SSO.bits(),
     )
