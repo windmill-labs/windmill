@@ -557,9 +557,10 @@ async fn list_paths_from_workspace_runnable(
         .fetch_all(&mut *tx)
         .await?
     };
-
     tx.commit().await?;
-    Ok(Json(runnables))
+
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
+    Ok(Json(runnables.into_iter().filter(|p| allowed(p)).collect()))
 }
 
 /// Flows with a step linked to the `ai_agent` resource at `path`, as of their last deploy.
@@ -583,7 +584,9 @@ async fn list_paths_linking_agent(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(flows))
+
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
+    Ok(Json(flows.into_iter().filter(|p| allowed(p)).collect()))
 }
 
 async fn validate_flow(
