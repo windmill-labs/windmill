@@ -167,7 +167,8 @@ pub async fn trigger_ci_tests_for_batch(
     .await?;
     // Workspace dependencies queue their dependents' relocks in a task that outlives the push
     // (after `EXISTS_CACHE_TIMEOUT` for a workspace's first unnamed ones): until it has run,
-    // no queue shows them, so a recent version of one the tests read is pending.
+    // no queue shows them, so a recent version of one the tests read is pending. Archiving or
+    // deleting one queues them the same way but leaves no row dated by it, so is not covered.
     let recent_dependencies = sqlx::query!(
         "SELECT DISTINCT name, language AS \"language: ScriptLang\" FROM workspace_dependencies \
          WHERE workspace_id = $1 AND created_at > now() - make_interval(secs => $2)",
