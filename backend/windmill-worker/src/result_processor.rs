@@ -1826,7 +1826,7 @@ pub async fn process_completed_job(
         let result = if job.flow_step_id.as_deref() == Some("preprocessor")
             && untrusted_arg_interpolates(result.get())
         {
-            let omitted = "The following resource has been omitted for security reasons: ";
+            let omitted = windmill_common::variables::UNRESOLVED_RESOURCE;
             Arc::new(
                 match serde_json::from_str::<HashMap<String, Box<RawValue>>>(result.get()) {
                     Ok(args) => to_raw_value(&omit_untrusted_interpolation(args, omitted)),

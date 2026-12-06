@@ -3732,7 +3732,7 @@ pub async fn handle_wac_v2_output(
                 // workflow on these args, resolving their references as its identity.
                 let pre = &windmill_common::variables::omit_untrusted_interpolation(
                     pre.clone(),
-                    "The following resource has been omitted for security reasons: ",
+                    windmill_common::variables::UNRESOLVED_RESOURCE,
                 );
                 // Single pass: parse each raw value into a serde_json::Value for
                 // checkpoint.input_args, and clone the Box<RawValue> for the
