@@ -306,6 +306,9 @@ pub struct ProviderResource {
     /// The account of a `cloudflare` resource, which its Workers AI URL is built from.
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub account_id: Option<String>,
+    /// See [`crate::request_overrides::RequestOverrides`].
+    #[serde(default)]
+    pub request_overrides: Option<serde_json::Value>,
     /// Set when the step names [`AI_SETTINGS_MARKER`] instead of a resource: every other
     /// field is then empty, and the calls go through the API's AI proxy.
     #[serde(skip)]
@@ -429,6 +432,13 @@ impl ProviderWithResource {
             vertex_workload_identity,
             platform,
             custom_headers: self.resource.headers.clone(),
+            request_overrides: if self.kind == AIProvider::CustomAI {
+                crate::request_overrides::parse_request_overrides(
+                    self.resource.request_overrides.as_ref(),
+                )?
+            } else {
+                Default::default()
+            },
             windmill_ai_proxy: false,
         })
     }
@@ -477,6 +487,8 @@ impl ProviderWithResource {
                 ),
                 (AI_SETTINGS_ONLY_HEADER.to_string(), "true".to_string()),
             ]),
+            // The proxy applies the configured resource's overrides.
+            request_overrides: Default::default(),
             windmill_ai_proxy: true,
         })
     }

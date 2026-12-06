@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ai_providers::{AIPlatform, AIProvider};
+use crate::request_overrides::RequestOverrides;
 use crate::vertex_workload_identity::VertexWorkloadIdentity;
 
 /// Resolved provider credentials shared by API proxy and worker execution.
@@ -44,6 +45,8 @@ pub struct ProviderCredentials {
     pub vertex_workload_identity: Option<VertexWorkloadIdentity>,
     pub platform: AIPlatform,
     pub custom_headers: HashMap<String, String>,
+    /// Set only for Custom AI, whose OpenAI-compatible endpoints differ in body fields.
+    pub request_overrides: RequestOverrides,
     /// The base URL is this instance's own AI proxy, built from the worker's configured API
     /// address rather than from anything a user typed, so it skips the private-address check
     /// that guards provider URLs.
