@@ -2008,9 +2008,10 @@ async fn change_user_email(
                 SELECT 1 FROM workspace WHERE $2 AND owner = $1
                 UNION ALL SELECT 1 FROM workspace_settings WHERE $2 AND slack_email = $1
                 UNION ALL SELECT 1 FROM usage WHERE $2 AND id = $1 AND NOT is_workspace
-                UNION ALL SELECT 1 FROM v2_job WHERE permissioned_as = $1 AND id IN (SELECT id FROM v2_job_queue))",
+                UNION ALL SELECT 1 FROM v2_job WHERE permissioned_as = $3 AND id IN (SELECT id FROM v2_job_queue))",
             &old_email,
-            email_columns_narrow
+            email_columns_narrow,
+            username_to_permissioned_as(&old_email)
         )
         .fetch_one(&mut *tx)
         .await?
@@ -2491,13 +2492,18 @@ async fn change_user_email(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        "UPDATE v2_job SET permissioned_as = $1 WHERE permissioned_as = $2 AND id IN (SELECT id FROM v2_job_queue)",
-        &new_principal,
-        &old_principal
-    )
-    .execute(&mut *tx)
-    .await?;
+    // Postgres checks a value against the column's width when planning, so too long a principal
+    // fails this statement even with no row to update. No queued job carries the old one then:
+    // that was refused above.
+    if new_principal.chars().count() <= PERMISSIONED_AS_MAX_LEN {
+        sqlx::query!(
+            "UPDATE v2_job SET permissioned_as = $1 WHERE permissioned_as = $2 AND id IN (SELECT id FROM v2_job_queue)",
+            &new_principal,
+            &old_principal
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
 
     sqlx::query!(
         "UPDATE job_perms SET email = $1 WHERE email = $2 AND job_id IN (SELECT id FROM v2_job_queue)",
