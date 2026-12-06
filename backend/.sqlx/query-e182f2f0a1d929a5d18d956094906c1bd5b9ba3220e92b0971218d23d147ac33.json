@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT workspace_id, slack_command_script, slack_email FROM workspace_settings\n         WHERE slack_team_id = $1 AND slack_command_script IS NOT NULL\n           AND workspace_id = ANY($2)\n         ORDER BY workspace_id = ANY($3) DESC LIMIT 1",
+  "query": "SELECT workspace_id, slack_command_script, slack_email::text AS \"slack_email!\" FROM workspace_settings\n         WHERE slack_team_id = $1 AND slack_command_script IS NOT NULL\n           AND workspace_id = ANY($2)\n         ORDER BY workspace_id = ANY($3) DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -15,8 +15,8 @@
       },
       {
         "ordinal": 2,
-        "name": "slack_email",
-        "type_info": "Varchar"
+        "name": "slack_email!",
+        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -29,8 +29,8 @@
     "nullable": [
       false,
       true,
-      false
+      null
     ]
   },
-  "hash": "8b8b605d656d88e1fe77f936500cec9cb3388b7232a96bfc287f751d1e0092da"
+  "hash": "e182f2f0a1d929a5d18d956094906c1bd5b9ba3220e92b0971218d23d147ac33"
 }
