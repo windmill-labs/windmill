@@ -1210,7 +1210,7 @@ async fn get_settings(
             slack_name,
             slack_command_script,
             teams_command_script,
-            slack_email,
+            slack_email::text AS "slack_email!",
             slack_oauth_client_id,
             slack_oauth_client_secret,
             customer_id,
