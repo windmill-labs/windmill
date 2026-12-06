@@ -537,7 +537,9 @@ async fn windmill_main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("RUST_LOG", "info") }
     }
 
-    if let Err(_e) = rustls::crypto::ring::default_provider().install_default() {
+    // aws-lc-rs, not ring: it is the provider that offers the hybrid post-quantum key exchange
+    // (X25519MLKEM768), and every rustls client that does not pick its own provider uses this one.
+    if let Err(_e) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
         println!("Failed to install rustls crypto provider");
     }
 
@@ -1861,6 +1863,10 @@ async fn process_notify_event(
                 payload.get(..8).unwrap_or(payload)
             );
             windmill_api::auth::invalidate_token_from_cache(payload);
+        }
+        "notify_workspace_auth_reset" => {
+            tracing::info!("Workspace id {payload} freed, dropping its cached identities");
+            windmill_api::auth::invalidate_workspace_from_cache(payload);
         }
         "notify_user_email_change" => {
             // `<workspace_id>:<username>`, or `*:<username>` from a `password` change, which

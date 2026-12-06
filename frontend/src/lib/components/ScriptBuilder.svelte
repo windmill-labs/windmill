@@ -138,6 +138,7 @@
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import RunOnBehalfOfSetting from './itemSettings/RunOnBehalfOfSetting.svelte'
 	import ScriptRuntimeSettings from './itemSettings/ScriptRuntimeSettings.svelte'
+	import { importsWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import InvisibleRunsSetting from './itemSettings/InvisibleRunsSetting.svelte'
 	import SettingIcons from './itemSettings/SettingIcons.svelte'
 	import ActiveSettingChips, { revealSetting } from './itemSettings/ActiveSettingChips.svelte'
@@ -1039,6 +1040,13 @@
 			// included: read the version just written.
 			void deployedItem.refetch()
 			deployButton?.clearMessage()
+			if (script.dedicated_worker) {
+				warnAfterDedicatedDeploy(
+					'script',
+					script.path,
+					importsWorkspaceScripts(script.language, script.content)
+				)
+			}
 			// Always notify on a successful deploy; the consumer decides whether to
 			// navigate (route) or stay + sync the preview (session). Previously the
 			// stay/lib branch skipped onDeploy, so session previews didn't sync after
@@ -1985,6 +1993,9 @@
 								<div class="p-4 pb-8">
 									<ScriptRuntimeSettings
 										bind:script
+										usesWorkspaceScripts={script.dedicated_worker
+											? importsWorkspaceScripts(script.language, script.content)
+											: undefined}
 										tagPlaceholder={customUi?.tagSelectPlaceholder}
 										defaultTimeout={customUi?.defaultTimeout}
 									/>

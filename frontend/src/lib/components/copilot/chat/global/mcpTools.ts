@@ -7,8 +7,7 @@ import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
 import { mcpUnavailableMessage } from './mcpUnavailable'
 import { MAX_ATTACHED_IMAGES, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
 import { modelSupportsVision } from '../../modelConfig'
-import { tryGetCurrentModel } from '$lib/aiStore'
-import type { GlobalToolHelpers } from './core'
+import { sessionModel } from './sessionModel'
 
 /**
  * Access to the MCP servers the user has connected (resources of type `mcp`)
@@ -471,9 +470,7 @@ function createCallTool(servers: McpServer[], mode: 'read' | 'write'): SessionTo
 				return bounded({ success: false, error })
 			}
 			toolCallbacks.setToolStatus(toolId, { content: `Calling ${parsed.tool}...` })
-			// Re-read per call: the session's model can change between turns.
-			const sessionAi = (helpers as GlobalToolHelpers | undefined)?.sessionAi
-			const model = sessionAi ? sessionAi().model : tryGetCurrentModel()
+			const model = sessionModel(helpers)
 			const { result, images } = await executeTool(
 				workspace,
 				resolved.server,

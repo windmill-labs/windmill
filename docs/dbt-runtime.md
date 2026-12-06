@@ -126,10 +126,16 @@ through dbt stricter than reaching it natively, which is backwards.
 Those two are *recognized* (for the gate and for the pip package the 1.x
 engine's venv needs), but no Windmill connection resource translates into them:
 an `oracledb` resource is `{user, password, database}` with no
-host/protocol/service, and dbt-sqlserver needs an ODBC `driver` the images do not
-install. They reach their warehouse through a `dbt_profile` resource or the
+host/protocol/service, and an `ms_sql_server` resource does not say which
+dbt-sqlserver `backend` to use. They reach their warehouse through a `dbt_profile` resource or the
 project's own `profiles.yml`, which is also how duckdb, clickhouse and salesforce
 work.
+
+dbt-sqlserver is installed with both of its optional drivers (`[mssql,pyodbc]`);
+since 1.12 the bare package has neither and fails every run. `backend:
+mssql-python` bundles Microsoft's driver and needs only `libgssapi-krb5-2`,
+which the EE images carry through `krb5-user`. `backend: pyodbc`, the adapter's
+default, also needs `msodbcsql18`, which no image installs.
 
 Recognition is what the gate keys on, and it survives the open adapter set: a
 `dbt_profile` stating `sqlserver`, `mssql` or `oracle` resolves to the same

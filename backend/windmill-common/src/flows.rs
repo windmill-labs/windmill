@@ -143,7 +143,7 @@ pub async fn resolve_module(
             let (lock, content) = if !with_code {
                 (Some("...".to_string()), "...".to_string())
             } else {
-                cache::flow::fetch_script(&Connection::Sql(db.clone()), id)
+                cache::flow::fetch_script(&Connection::Sql(db.clone()), workspace_id, id)
                     .await
                     .map(|data| (data.lock.clone(), data.code.clone()))?
             };
@@ -202,7 +202,7 @@ pub async fn resolve_modules(
 ) -> Result<(), Error> {
     // Replace the `modules_node` with the actual modules.
     if let Some(id) = modules_node {
-        *modules = cache::flow::fetch_flow(e, id)
+        *modules = cache::flow::fetch_flow(e, workspace_id, id)
             .await
             .map(|data| data.value().modules.clone())?;
     }
@@ -214,6 +214,18 @@ pub async fn resolve_modules(
             with_code,
         ))
         .await?;
+    }
+    Ok(())
+}
+
+/// Only the dependency job writes `flow_node` references, when it stores a deployed flow; the API
+/// expands them before a flow value leaves the server, so a value a request submits carries its
+/// steps' code inline and one with a reference is refused.
+pub fn check_no_flow_node_refs(value: &FlowValue) -> Result<(), Error> {
+    if crate::item_digest::flow_value_references_flow_nodes(value) {
+        return Err(Error::BadRequest(
+            "The flow references stored step code by id: send each step's code inline".to_string(),
+        ));
     }
     Ok(())
 }
@@ -539,6 +551,33 @@ mod tests {
         .unwrap();
         assert_eq!(refs.agents[0].path, "f/x/agent");
         assert_eq!(refs.agents[0].bound_inputs, vec![("t".to_string(), vec![])]);
+    }
+
+    #[test]
+    fn stored_step_references_are_refused_at_any_depth() {
+        let step = |value: serde_json::Value| {
+            check_no_flow_node_refs(&flow(
+                serde_json::json!({"modules": [{"id": "a", "value": value}]}),
+            ))
+        };
+        let inline = serde_json::json!({"type": "rawscript", "content": "x", "language": "bun",
+            "input_transforms": {}});
+        let stored = serde_json::json!({"type": "flowscript", "id": 1, "language": "bun",
+            "input_transforms": {}});
+        let iterator = serde_json::json!({"type": "javascript", "expr": "[1]"});
+        assert!(step(inline).is_ok());
+        for value in [
+            stored.clone(),
+            serde_json::json!({"type": "forloopflow", "iterator": iterator, "skip_failures": false,
+                "modules": [], "modules_node": 1}),
+            serde_json::json!({"type": "forloopflow", "iterator": iterator, "skip_failures": false,
+                "modules": [{"id": "b", "value": stored}]}),
+            serde_json::json!({"type": "aiagent", "input_transforms": {}, "tools": [{"id": "t",
+                "value": {"tool_type": "flowmodule", "type": "flowscript", "id": 1,
+                    "language": "bun", "input_transforms": {}}}]}),
+        ] {
+            assert!(step(value).is_err());
+        }
     }
 
     #[test]

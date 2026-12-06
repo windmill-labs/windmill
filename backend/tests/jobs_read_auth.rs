@@ -55,6 +55,14 @@ const APP_INLINE_JOB: &str = "16161616-1616-1616-1616-161616161616";
 // Queued sub-flow test-user-3 can see (folder `shared`), whose parent top flow they
 // cannot. Force cancel walks up to that parent.
 const QUEUED_VISIBLE_MID: &str = "55555555-5555-5555-5555-555555555555";
+// A run of test-user-2's flow waiting on an approval step with no conditions.
+const APPROVAL_FLOW: &str = "9a9a9a9a-9a9a-9a9a-9a9a-9a9a9a9a9a9a";
+// Same, on a step requiring a login without naming groups of approvers.
+const LOGIN_APPROVAL_FLOW: &str = "9c9c9c9c-9c9c-9c9c-9c9c-9c9c9c9c9c9c";
+// Same step, on a run the viewer launched through an app running test-user-2's flow.
+const LAUNCHED_APPROVAL_FLOW: &str = "9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e";
+// Same step, in a sub-flow the viewer can read under a root flow they can't.
+const SHARED_SUBFLOW_APPROVAL: &str = "8e8e8e8e-8e8e-8e8e-8e8e-8e8e8e8e8e8e";
 
 // Secrets that must never leak to an unauthorized viewer.
 const RESULT_SECRET: &str = "RESULT_SECRET";
@@ -191,6 +199,128 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
     assert!(
         body.to_lowercase().contains("share"),
         "403 body should guide the user to request a share link: {body}"
+    );
+
+    // ---- APPROVAL PAGE: a step that sets no approval conditions is open to whoever holds
+    //      its link, and without the link only to those who can read the run. Neither the
+    //      page nor its run link (`view_token`) goes to any other member.
+    //      Requiring a login without naming groups doesn't widen that.
+    for job in [VICTIM, APPROVAL_FLOW, LOGIN_APPROVAL_FLOW] {
+        let (status, body) = get(
+            &base,
+            &format!("flow/approval_info/{job}"),
+            Some("SECRET_TOKEN_3"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NOT_FOUND,
+            "viewer must not get the approval page of {job} (got {status}): {body}"
+        );
+    }
+    for job in [APPROVAL_FLOW, LOGIN_APPROVAL_FLOW] {
+        let (status, body) = post_json(
+            &format!("{base}/flow/resume_suspended/{job}"),
+            Some("SECRET_TOKEN_3"),
+            serde_json::json!({ "approved": true }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NOT_FOUND,
+            "viewer must not answer the approval of {job} without its link (got {status}): {body}"
+        );
+        let approved: i64 = sqlx::query_scalar("SELECT count(*) FROM resume_job WHERE flow = $1")
+            .bind(uuid::Uuid::parse_str(job)?)
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(
+            approved, 0,
+            "the refused resume of {job} must not be recorded"
+        );
+    }
+    let (status, body) = get(
+        &base,
+        &format!("flow/approval_info/{LOGIN_APPROVAL_FLOW}"),
+        Some("SECRET_TOKEN_2"),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "owner, login step (got {status}): {body}"
+    );
+    // Home lists the same: not the run the viewer can't read, but the one they launched and
+    // the sub-flow they can read under a root they can't.
+    let (status, body) = get(&authed_base, "approvals/waiting", Some("SECRET_TOKEN_3")).await;
+    assert!(
+        status.is_success(),
+        "approvals/waiting (got {status}): {body}"
+    );
+    assert!(
+        !body.contains(LOGIN_APPROVAL_FLOW)
+            && body.contains(LAUNCHED_APPROVAL_FLOW)
+            && body.contains(SHARED_SUBFLOW_APPROVAL),
+        "viewer's Home approvals: {body}"
+    );
+
+    let approval_info = |body: &str| -> serde_json::Value {
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("approval_info body: {body}"))
+    };
+    let (status, body) = get(
+        &base,
+        &format!("flow/approval_info/{APPROVAL_FLOW}"),
+        Some("SECRET_TOKEN_2"),
+    )
+    .await;
+    assert!(status.is_success(), "owner (got {status}): {body}");
+    assert!(approval_info(&body)["view_token"].is_string(), "{body}");
+
+    let (status, urls) = get(
+        &authed_base,
+        &format!("resume_urls/{APPROVAL_FLOW}/0"),
+        Some("SECRET_TOKEN"),
+    )
+    .await;
+    assert!(status.is_success(), "resume_urls (got {status}): {urls}");
+    let page: String = approval_info(&urls)["approvalPage"]
+        .as_str()
+        .expect("approvalPage")
+        .to_string();
+    let approval_token = page.split("token=").nth(1).expect("token in approvalPage");
+    for token in [Some("SECRET_TOKEN_3"), None] {
+        let (status, body) = get(
+            &base,
+            &format!("flow/approval_info/{APPROVAL_FLOW}?token={approval_token}"),
+            token,
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "the link must open the page (caller {token:?}, got {status}): {body}"
+        );
+        assert!(approval_info(&body)["view_token"].is_string(), "{body}");
+    }
+    // The run link the page hands out is enough to answer from the run page, which sends it
+    // but not the approval token.
+    let (_, body) = get(
+        &base,
+        &format!("flow/approval_info/{APPROVAL_FLOW}?token={approval_token}"),
+        Some("SECRET_TOKEN_3"),
+    )
+    .await;
+    let view_token = approval_info(&body)["view_token"]
+        .as_str()
+        .expect("view_token")
+        .to_string();
+    let (status, body) = post_json(
+        &format!("{base}/flow/resume_suspended/{APPROVAL_FLOW}?view_token={view_token}"),
+        Some("SECRET_TOKEN_3"),
+        serde_json::json!({ "approved": true }),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "the run link must let its holder answer (got {status}): {body}"
     );
 
     // A genuinely non-existent job is a 404, not a 403 — existence is only disclosed

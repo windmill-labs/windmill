@@ -45,6 +45,18 @@ pub struct JobExtended<T: JobCommon> {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate_wait_time_ms: Option<i64>,
+
+    // The token whose request pushed the run (`job_token`), and its label while the token
+    // still exists. Only the single-job GET fills them, for a caller with read access.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_prefix: Option<String>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_owner: Option<String>,
 }
 
 pub trait JobCommon {
@@ -77,6 +89,9 @@ impl<T: JobCommon> JobExtended<T> {
             worker: None,
             self_wait_time_ms,
             aggregate_wait_time_ms,
+            token_prefix: None,
+            token_label: None,
+            token_owner: None,
         }
     }
 }
@@ -248,6 +263,38 @@ impl Job {
             Job::CompletedJob(job) => {
                 job.self_wait_time_ms = self_wait_time;
                 job.aggregate_wait_time_ms = aggregate_wait_time;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills the token that started the run. Reads through `db` with no check of its own: the
+    /// caller MUST have verified the requester's read access to this job first, and must not
+    /// call it for a caller reaching the job only through an approval link or a public share.
+    pub async fn fetch_token_origin(
+        &mut self,
+        db: &sqlx::Pool<sqlx::Postgres>,
+    ) -> Result<(), sqlx::Error> {
+        let r = sqlx::query!(
+            "SELECT jt.token_prefix, t.label, u.username AS \"owner?\"
+             FROM job_token jt
+             LEFT JOIN token t ON t.token_prefix = jt.token_prefix
+             LEFT JOIN usr u ON u.workspace_id = jt.workspace_id AND u.email = t.email
+             WHERE jt.job_id = $1
+             LIMIT 1",
+            self.id()
+        )
+        .fetch_optional(db)
+        .await?;
+        let (prefix, label, owner) = r
+            .map(|x| (Some(x.token_prefix), x.label, x.owner))
+            .unwrap_or_default();
+        match self {
+            Job::QueuedJob(job) => {
+                (job.token_prefix, job.token_label, job.token_owner) = (prefix, label, owner)
+            }
+            Job::CompletedJob(job) => {
+                (job.token_prefix, job.token_label, job.token_owner) = (prefix, label, owner)
             }
         }
         Ok(())

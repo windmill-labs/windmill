@@ -152,6 +152,16 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
     );
 }
 
+/// Drops every identity resolved under `w_id`, in this process. Call it when the id is freed:
+/// an entry describes the caller in the workspace that held the id, and must not carry over to
+/// the next workspace created under it. `notify_workspace_auth_reset` reaches the other servers.
+pub fn invalidate_workspace_from_cache(w_id: &str) {
+    AUTH_CACHE.retain(|(workspace_id, _), _| workspace_id != w_id);
+    crate::API_AUTHED_CACHE.retain(|(workspace_id, _, _), _| workspace_id != w_id);
+    // Keyed by job id alone, so all of it goes: no job of the freed workspace may stay live.
+    JOB_LIVE_CACHE.clear();
+}
+
 #[derive(Clone)]
 pub struct ExpiringAuthCache {
     pub authed: ApiAuthed,
@@ -206,8 +216,12 @@ impl AuthCache {
         }
     }
 
-    pub async fn invalidate(&self, w_id: &str, token: String) {
-        AUTH_CACHE.remove(&(w_id.to_string(), token));
+    /// Drops every cached identity of `email`, whatever token it was resolved from. A change
+    /// to what the user can reach must reach all of them: the AI session tools act through a
+    /// JWT minted from the caller's cached identity, so the token presenting the change is
+    /// not the one that will present the next request.
+    pub fn invalidate_user(&self, email: &str) {
+        AUTH_CACHE.retain(|_, cached| cached.authed.email != email);
     }
 
     /// `client_ip` is the address of the request presenting `token` (`ClientIp`), `None` outside
@@ -517,14 +531,17 @@ impl AuthCache {
                             },
                             None => None,
                         };
+                        let mut expiry =
+                            chrono::Utc.timestamp_nanos(claims.exp as i64 * 1_000_000_000);
+                        if let Some(job_id) = job_id {
+                            if !job_token_job_live(&self.db, job_id).await {
+                                return None;
+                            }
+                            expiry = expiry.min(chrono::Utc::now() + JOB_LIVE_TTL);
+                        }
                         AUTH_CACHE.insert(
                             key,
-                            ExpiringAuthCache {
-                                authed: authed.clone(),
-                                expiry: chrono::Utc
-                                    .timestamp_nanos(claims.exp as i64 * 1_000_000_000),
-                                job_id,
-                            },
+                            ExpiringAuthCache { authed: authed.clone(), expiry, job_id },
                         );
 
                         Some(OptJobAuthed { authed, job_id })
@@ -972,6 +989,49 @@ impl AuthCache {
                     None
                 }
             }
+        }
+    }
+}
+
+/// How long a job token outlives its job at most: the auth cache entry and the liveness answer
+/// are each held this long.
+const JOB_LIVE_TTL: chrono::Duration = chrono::Duration::seconds(30);
+
+lazy_static::lazy_static! {
+    static ref JOB_LIVE_CACHE: Cache<uuid::Uuid, (bool, chrono::DateTime<chrono::Utc>)> =
+        Cache::new(10_000);
+}
+
+/// A job token is valid while its job, or any job up its `parent_job` chain, is queued or running.
+/// The ancestors are needed: the worker keeps a finished step's token to fetch earlier results for
+/// the next steps' inputs, up through every enclosing flow. The root alone is not enough: an error
+/// or success handler flow is a child of the job that already finished.
+async fn job_token_job_live(db: &DB, job_id: uuid::Uuid) -> bool {
+    if let Some((live, at)) = JOB_LIVE_CACHE.get(&job_id) {
+        if chrono::Utc::now() < at + JOB_LIVE_TTL {
+            return live;
+        }
+    }
+    match sqlx::query_scalar!(
+        "WITH RECURSIVE up AS (
+            SELECT $1::uuid AS id, (SELECT parent_job FROM v2_job WHERE id = $1) AS parent_job
+            UNION
+            SELECT j.id, j.parent_job FROM v2_job j JOIN up ON j.id = up.parent_job
+        )
+        SELECT EXISTS(SELECT 1 FROM v2_job_queue q JOIN up ON q.id = up.id)",
+        job_id
+    )
+    .fetch_one(db)
+    .await
+    {
+        Ok(live) => {
+            let live = live.unwrap_or(false);
+            JOB_LIVE_CACHE.insert(job_id, (live, chrono::Utc::now()));
+            live
+        }
+        Err(e) => {
+            tracing::error!("Could not check whether job {job_id} is still queued: {e:#}");
+            false
         }
     }
 }

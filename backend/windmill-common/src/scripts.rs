@@ -82,6 +82,20 @@ pub fn extract_workspace_dependencies_annotated_refs(
             None,
             runnable_path,
         ),
+        // A workspace renv.lock is used whole, so R takes no inline content: the regex matches
+        // nothing, which keeps a `# pin:` or `#r:` line after the annotation out of it.
+        Rlang => {
+            lazy_static::lazy_static! {
+                static ref NO_INLINE: regex::Regex = regex::Regex::new(r"[^\s\S]").unwrap();
+            }
+            WorkspaceDependenciesAnnotatedRefs::parse(
+                "#",
+                "renv_lock",
+                code,
+                Some(&NO_INLINE),
+                runnable_path,
+            )
+        }
         _ => return None,
     }
 }
@@ -500,5 +514,14 @@ mod tests {
         assert_eq!(id("hub/28102/../19862/x"), Some(28102));
         assert_eq!(id("hub/../19862/x"), None);
         assert_eq!(id("hub/flows/76"), None);
+    }
+
+    #[test]
+    fn r_workspace_lock_takes_no_inline_content() {
+        let code = "# renv_lock: legacy\n# pin: glue@1.6.0\n#r: 3.6\nlibrary(glue)\n";
+        let refs = extract_workspace_dependencies_annotated_refs(&ScriptLang::Rlang, code, "f/x/y")
+            .unwrap();
+        assert_eq!(refs.external, vec!["legacy".to_owned()]);
+        assert!(refs.inline.is_none());
     }
 }

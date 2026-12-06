@@ -36,6 +36,9 @@ pub struct ExportableCompletedJob {
     pub permissioned_as: String,
     pub permissioned_as_email: String,
     pub kind: JobKind,
+    /// Exported for reference only: an id names a row of the exporting workspace, so an import
+    /// never stores one.
+    #[serde(skip_deserializing)]
     pub runnable_id: Option<i64>,
     pub runnable_path: Option<String>,
     pub parent_job: Option<Uuid>,
@@ -799,6 +802,15 @@ pub async fn delete_jobs(
     .await?
     .rows_affected();
 
+    let token_deleted = sqlx::query!(
+        "DELETE FROM job_token WHERE workspace_id = $1 AND job_id = ANY($2)",
+        &w_id,
+        &job_ids
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
     let jobs_deleted = sqlx::query!(
         "DELETE FROM v2_job WHERE workspace_id = $1 AND id = ANY($2)",
         &w_id,
@@ -825,6 +837,7 @@ pub async fn delete_jobs(
         + memory_deleted
         + conversation_deleted
         + resolution_deleted
+        + token_deleted
         + jobs_deleted;
 
     tracing::info!(

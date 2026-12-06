@@ -1192,6 +1192,16 @@ pub fn runs_no_network_in_jail(language: Option<ScriptLang>, content: &str) -> b
     }
 }
 
+/// Whether a script asks to be jailed wherever it runs.
+pub fn asks_for_sandbox(language: Option<ScriptLang>, content: &str) -> bool {
+    match language {
+        Some(ScriptLang::Python3) => {
+            windmill_common::worker::PythonAnnotations::parse(content).sandbox
+        }
+        _ => windmill_common::worker::TypeScriptAnnotations::parse(content).sandbox,
+    }
+}
+
 /// Refuses a `no_network` job that imports another workspace script its run step would fetch
 /// from the API, which it cannot reach. Without this the fetch fails inside the script, where
 /// Python's loader falls back to an empty namespace module and the error names something else.
@@ -4090,9 +4100,8 @@ pub async fn run_worker(
                     // dispatch by path and return before that check, so a job sent down them
                     // would run with whatever arguments survived the failure.
                     let fails_before_running = job.pre_run_error.is_some();
-                    // A dedicated worker or flow runner runs every job it gets with its own
-                    // unscoped worker token, so a job with a restricted token runs here, with the
-                    // token minted for it, whichever tag brought it.
+                    // A dedicated worker or flow runner shares its process between jobs, so a job
+                    // with a restricted token runs here, in its own, whichever tag brought it.
                     let restricted = job.job_token_scopes.is_some();
 
                     if !dedicated_workers.is_empty() && !fails_before_running && !restricted {
@@ -4124,8 +4133,11 @@ pub async fn run_worker(
                             });
                         if let Some(dedicated_worker_tx) = dedicated_worker_tx {
                             let job_id = job.id;
+                            let JobAndPerms { job, token, .. } =
+                                extract_job_and_perms(job, &conn).await;
                             let dedicated_job = DedicatedWorkerJob {
-                                job: Arc::new(job.job()),
+                                job: Arc::new(job),
+                                token,
                                 flow_runners: None,
                                 done_tx: None,
                             };
@@ -4163,71 +4175,92 @@ pub async fn run_worker(
                     if let Some(flow_runners) =
                         flow_runners.filter(|_| !fails_before_running && !restricted)
                     {
-                        let key_o = job.flow_step_id.as_ref().map(|x| x.to_string());
-                        if let Some(key) = key_o {
-                            if let Some(flow_runner_tx) = flow_runners.runners.get(&key) {
-                                tracing::info!(
-                                    "sending job {} to flow runner step {}",
-                                    job.id,
-                                    key
-                                );
-                                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-                                let flow_runners = flow_runners.clone();
+                        if let Some(flow_runner_tx) = flow_runners.for_job(&job) {
+                            tracing::info!(
+                                "sending job {} to flow runner step {}",
+                                job.id,
+                                job.flow_step_id.as_deref().unwrap_or_default()
+                            );
+                            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                            let flow_runners = flow_runners.clone();
 
-                                let job = job.job();
+                            let JobAndPerms { job, token, .. } =
+                                extract_job_and_perms(job, &conn).await;
 
-                                let dedicated_job = DedicatedWorkerJob {
-                                    job: Arc::new(job.clone()),
-                                    flow_runners: Some(flow_runners),
-                                    done_tx: Some(done_tx),
-                                };
+                            let dedicated_job = DedicatedWorkerJob {
+                                job: Arc::new(job.clone()),
+                                token: token.clone(),
+                                flow_runners: Some(flow_runners),
+                                done_tx: Some(done_tx),
+                            };
 
-                                if let Err(e) = flow_runner_tx.send(dedicated_job).await {
-                                    let token = match &conn {
-                                        Connection::Sql(db) => {
-                                            windmill_queue::jobs::create_token(db, &job, None).await
-                                        }
-                                        _ => "".to_string(),
-                                    };
-                                    handle_all_job_kind_error(
-                                        &conn,
-                                        &AuthedClient::new(
-                                            base_internal_url.to_owned(),
-                                            job.workspace_id.clone(),
-                                            token,
-                                            None,
-                                        ),
-                                        MiniCompletedJob::from(job),
-                                        error::Error::InternalErr(format!(
-                                            "failed to send jobs to flow runners: {e:?}"
-                                        )),
-                                        false,
-                                        Some(&same_worker_tx),
-                                        &worker_dir,
-                                        &worker_name,
-                                        job_completed_tx.clone(),
-                                        &killpill_rx,
-                                        #[cfg(feature = "benchmark")]
-                                        &mut bench,
-                                    )
-                                    .await;
-                                } else {
-                                    if let Err(err) = done_rx.await {
-                                        tracing::error!("Flow runner done channel has been dropped without being received: {err:?}");
+                            if let Err(e) = flow_runner_tx.send(dedicated_job).await {
+                                handle_all_job_kind_error(
+                                    &conn,
+                                    &AuthedClient::new(
+                                        base_internal_url.to_owned(),
+                                        job.workspace_id.clone(),
+                                        token,
+                                        None,
+                                    ),
+                                    MiniCompletedJob::from(job),
+                                    error::Error::InternalErr(format!(
+                                        "failed to send jobs to flow runners: {e:?}"
+                                    )),
+                                    false,
+                                    Some(&same_worker_tx),
+                                    &worker_dir,
+                                    &worker_name,
+                                    job_completed_tx.clone(),
+                                    &killpill_rx,
+                                    #[cfg(feature = "benchmark")]
+                                    &mut bench,
+                                )
+                                .await;
+                            } else {
+                                if let Err(err) = done_rx.await {
+                                    tracing::error!("Flow runner done channel has been dropped without being received: {err:?}");
+                                    // Nothing restarts a flow runner. On shutdown the job is
+                                    // left for another worker to recover.
+                                    let stopping = killed_but_draining_same_worker_jobs
+                                        || !killpill_rx.is_empty();
+                                    if !stopping && is_running(&conn, &job.id).await {
+                                        handle_all_job_kind_error(
+                                            &conn,
+                                            &AuthedClient::new(
+                                                base_internal_url.to_owned(),
+                                                job.workspace_id.clone(),
+                                                token,
+                                                None,
+                                            ),
+                                            MiniCompletedJob::from(job),
+                                            error::Error::ExecutionErr(
+                                                "the process of this step exited before completing the job".to_string(),
+                                            ),
+                                            false,
+                                            Some(&same_worker_tx),
+                                            &worker_dir,
+                                            &worker_name,
+                                            job_completed_tx.clone(),
+                                            &killpill_rx,
+                                            #[cfg(feature = "benchmark")]
+                                            &mut bench,
+                                        )
+                                        .await;
                                     }
                                 }
-
-                                #[cfg(feature = "benchmark")]
-                                {
-                                    add_time!(bench, "sent to flow runner");
-                                    if let Some(db) = conn.as_sql() {
-                                        infos.sample_pool(db.size(), db.num_idle() as u32);
-                                    }
-                                    infos.add_iter(bench, bench_job_id, is_top_level_job);
-                                }
-
-                                continue;
                             }
+
+                            #[cfg(feature = "benchmark")]
+                            {
+                                add_time!(bench, "sent to flow runner");
+                                if let Some(db) = conn.as_sql() {
+                                    infos.sample_pool(db.size(), db.num_idle() as u32);
+                                }
+                                infos.add_iter(bench, bench_job_id, is_top_level_job);
+                            }
+
+                            continue;
                         }
                     }
                 }
@@ -5026,6 +5059,20 @@ pub struct PreviousResult<'a> {
     pub previous_result: Option<&'a RawValue>,
 }
 
+async fn is_running(conn: &Connection, job_id: &Uuid) -> bool {
+    let Connection::Sql(db) = conn else {
+        return false;
+    };
+    sqlx::query_scalar!("SELECT running FROM v2_job_queue WHERE id = $1", job_id)
+        .fetch_optional(db)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("Error reading whether job {job_id} is running: {e:#}");
+            None
+        })
+        .unwrap_or(false)
+}
+
 /// Detects and stores runtime assets from job arguments.
 /// This function is called when a job starts executing to track which assets
 /// are passed as inputs to the job at runtime.
@@ -5069,10 +5116,10 @@ async fn detect_and_store_runtime_assets_from_job_args(
 /// Lives here rather than at the call sites so that every way of running a job —
 /// the poller, the interactive worker shell, an inline AI agent tool — is covered
 /// by construction.
-struct RunningJobMasks(Uuid);
+pub(crate) struct RunningJobMasks(Uuid);
 
 impl RunningJobMasks {
-    fn register(job_id: Uuid, token: &str) -> Self {
+    pub(crate) fn register(job_id: Uuid, token: &str) -> Self {
         windmill_common::sensitive_log_masks::register_running_job(job_id);
         windmill_common::sensitive_log_masks::register_secret_for_job(job_id, token);
         RunningJobMasks(job_id)
@@ -5296,7 +5343,10 @@ pub async fn handle_queued_job(
             let flow_data = match preview_data {
                 Some(RawData::Flow(data)) => data,
                 // Not a preview: fetch from the cache or the database.
-                _ => cache::job::fetch_flow(db, &job.kind, job.runnable_id).await?,
+                _ => {
+                    cache::job::fetch_flow(db, &job.workspace_id, &job.kind, job.runnable_id)
+                        .await?
+                }
             };
             Box::pin(handle_flow(
                 job,
@@ -6022,6 +6072,7 @@ async fn handle_code_execution_job(
         JobKind::FlowScript => {
             arc_data = Box::pin(cache::flow::fetch_script(
                 conn,
+                &job.workspace_id,
                 FlowNodeId(script_hash()?.0),
             ))
             .await?;
@@ -7569,7 +7620,21 @@ mount {{
                         "Inline execution is not yet supported for this language".to_string(),
                     ));
                 }
+                let workspace_lock = match lock {
+                    Some(_) => None,
+                    None => WorkspaceDependenciesPrefetched::extract(
+                        &code,
+                        language,
+                        &job.workspace_id,
+                        &None,
+                        job.runnable_path(),
+                        conn.clone(),
+                    )
+                    .await?
+                    .get_r()?,
+                };
                 Box::pin(handle_r_job(JobHandlerInputRlang {
+                    workspace_lock,
                     mem_peak,
                     canceled_by,
                     job,
@@ -7761,7 +7826,7 @@ pub async fn parse_sig_of_lang(
 /// resolves to `/`, shared by every concurrent run and unwritable to a non-root server.
 /// Removed on drop: no job loop owns it, and the run's future is dropped mid-await when the
 /// HTTP client disconnects.
-struct InlineJobDir(String);
+pub(crate) struct InlineJobDir(pub(crate) String);
 
 impl Drop for InlineJobDir {
     fn drop(&mut self) {

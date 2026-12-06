@@ -119,7 +119,13 @@ waits that long for the result, then the call continues in the background.
   what the model must not choose, such as a resource, a table name or a limit
 - `provider` is an object, not a bare resource string: `{ "kind": <provider kind>,
   "resource": "$res:<path>", "model": <model id> }`. Required unless the module links to a saved
-  agent through `value.agent`. Static is right for a flow run from a form; a chat flow wires its
+  agent through `value.agent`. `"resource": "$ai_settings"` instead runs the step on the models
+  enabled in the workspace AI settings, with no resource of its own: the model must be one enabled
+  there for that kind, and the kind cannot be `googleai` or `aws_bedrock`. Such a step needs no AI
+  resource, the workspace's output limits apply to it, and anyone who can run the flow can use it,
+  but a flow whose `job_token_scopes` restrict its token must include `ai:write`. It is refused
+  while the AI settings turn workspace models off for flows and agents.
+  Static is right for a flow run from a form; a chat flow wires its
   fields to flow inputs instead — see below
 
 ### Chat-Mode Flows
@@ -244,7 +250,8 @@ is faster, cheaper, and its answers have a fixed shape.
 - `provider.kind` is `typesafe` (`model` `jev-latest` unless a version is pinned), `cloudflare`
   (`model` `clef`, or `clef-flash` for faster answers), `openai` (`model` `gpt-6-luna`, never a
   chat model) or `googleai` (`model` `gemini-decision-1`, never a chat model); the resource is of
-  that same type
+  that same type. On `"resource": "$ai_settings"`, only `openai` with `gpt-6-luna`, when the
+  workspace AI settings enable it; as for an agent, a restricted job token must include `ai:write`
 - `state` is the content to evaluate: usually a text, such as the message to classify. To combine
   several values, pass an object with descriptive keys holding only what the questions need
   (`({ message: flow_input.message, plan: results.get_account.plan })`); an array of strings also works
