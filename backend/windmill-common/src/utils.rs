@@ -1709,13 +1709,14 @@ pub fn strip_json_nul(serialized: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(out).expect("removing a NUL escape preserves valid UTF-8"))
 }
 
-/// The key serde_json's `raw_value` feature reserves: read as a `Value`, an object holding it
-/// first is replaced by the JSON text in its string, parsed again with a fresh nesting limit.
+/// The key serde_json's `raw_value` feature reserves. Upstream serde_json reads an object holding
+/// it as the JSON text in its string, parsed again with a fresh nesting limit; our patched copy
+/// does not, but code built against upstream (a user's Rust script) still does.
 const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
-/// A `serde_json::Value` read from a request body. Unlike `Value`, it refuses
-/// [`RAW_VALUE_TOKEN`] as a key at any depth, so the value read is the one jsonb stores, and
-/// texts nested in texts stay under serde_json's nesting limit.
+/// A `serde_json::Value` read from a request body. It refuses [`RAW_VALUE_TOKEN`] as a key at
+/// any depth, so a reader built against upstream serde_json reads the value jsonb stores, and
+/// texts nested in texts stay under its nesting limit.
 #[derive(Debug, Clone)]
 pub struct PlainValue(pub serde_json::Value);
 

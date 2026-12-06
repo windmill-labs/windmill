@@ -44,8 +44,8 @@ pub fn untrusted_arg_interpolates(arg: &str) -> bool {
 
 /// `args`, which an untrusted user controls on a job that runs as someone else, with every one the
 /// worker would interpolate rewritten so it no longer is. The others keep their exact text, but
-/// one named like serde_json's raw value key is dropped: a flow reading `flow_input` as a `Value`
-/// would get the JSON text in it in place of the args.
+/// one named like serde_json's raw value key is dropped: a reader built against upstream
+/// serde_json would read the JSON text in it in place of the args.
 pub fn omit_untrusted_interpolation(
     args: HashMap<String, Box<RawValue>>,
     resource_omitted: &str,
@@ -89,7 +89,7 @@ fn may_reference(arg: &str) -> bool {
 
 /// `arg` as its jsonb column will hold it: the NUL stripped as `push` strips it, escapes decoded,
 /// the last copy of a duplicate key kept. `None` for what serde_json cannot read, which jsonb may
-/// still store (`1e400`), and for what a later read as a `Value` would replace ([`PlainValue`]).
+/// still store (`1e400`), and for what an upstream serde_json `Value` would replace ([`PlainValue`]).
 fn decoded(arg: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<PlainValue>(&strip_json_nul(arg))
         .ok()
@@ -1259,7 +1259,7 @@ mod tests {
         }
         assert!(omit(r#"{"n": 1e400, "r": "$var:x"}"#).contains("could not be checked"));
         assert_eq!(omit(r#"{"n": 1e400}"#), r#"{"n": 1e400}"#);
-        // serde_json reads this as the array in the string, NUL still to be stripped.
+        // Upstream serde_json reads this as the array in the string, NUL still to be stripped.
         for raw_value in [
             r#"{"$serde_json::private::RawValue": "[\"$va\\u0000r:x\", \"$var:\"]"}"#,
             r#"[{"a": 1, "$serde_json::private::Raw\u0000Value": "1"}]"#,
