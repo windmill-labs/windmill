@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT ws.teams_team_id AS \"teams_team_id!\" FROM usr u\n         JOIN workspace_settings ws ON ws.workspace_id = u.workspace_id\n         WHERE u.email = $1 AND NOT u.disabled AND ws.teams_team_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "teams_team_id!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "d15d86da9cf01452c51a2b357b8bfe0d0ee2aec5e725fb02b408f9ee2bce035a"
+}
