@@ -538,23 +538,15 @@ async fn route_job(
         .into_response());
     }
 
-    let args = args
-        .process_args(
-            &authed,
-            &db,
-            &trigger.workspace_id,
-            match trigger.authentication_method {
-                AuthenticationMethod::CustomScript | AuthenticationMethod::Signature => true,
-                _ => trigger.raw_string,
-            },
-        )
-        .await
-        .map_err(|e| e.into_response())?;
+    let use_raw = match trigger.authentication_method {
+        AuthenticationMethod::CustomScript | AuthenticationMethod::Signature => true,
+        _ => trigger.raw_string,
+    };
 
-    match trigger.authentication_method {
+    let authentication_method = match trigger.authentication_method {
         AuthenticationMethod::None
         | AuthenticationMethod::Windmill
-        | AuthenticationMethod::CustomScript => {}
+        | AuthenticationMethod::CustomScript => None,
         _ => {
             let resource_path = match trigger.authentication_resource_path {
                 Some(resource_path) => resource_path,
@@ -600,16 +592,42 @@ async fn route_job(
                     auth_method
                 }
             };
+            Some(authentication_method)
+        }
+    };
 
-            let raw_payload = args.0.metadata.raw_string.as_ref();
-
-            let response = authentication_method
-                .authenticate_http_request(&headers, raw_payload)
-                .map_err(|e| e.into_response())?;
-
-            if let Some(response) = response {
-                return Ok(response);
+    // Processing a multipart body writes its files to workspace storage, so the route's
+    // credentials are checked first. Only a signature needs the body, and a multipart body
+    // has no raw form to verify one against.
+    use super::http_trigger_auth::AuthenticationMethod as RouteAuth;
+    let signature_auth = match authentication_method {
+        Some(auth @ RouteAuth::Signature(_)) => {
+            if matches!(args.0.body, crate::args::RawBody::Multipart(_)) {
+                return Err(
+                    super::http_trigger_auth::AuthenticationError::InvalidPayload.into_response(),
+                );
             }
+            Some(auth)
+        }
+        Some(auth) => {
+            auth.authenticate_http_request(&headers, None)
+                .map_err(|e| e.into_response())?;
+            None
+        }
+        None => None,
+    };
+
+    let args = args
+        .process_args(&authed, &db, &trigger.workspace_id, use_raw)
+        .await
+        .map_err(|e| e.into_response())?;
+
+    if let Some(auth) = signature_auth {
+        let response = auth
+            .authenticate_http_request(&headers, args.0.metadata.raw_string.as_ref())
+            .map_err(|e| e.into_response())?;
+        if let Some(response) = response {
+            return Ok(response);
         }
     }
 
