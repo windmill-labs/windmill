@@ -602,7 +602,7 @@
 						{
 							displayName: `Duplicate schedule`,
 							icon: Copy,
-							disabled: !!$scheduleLock,
+							disabled: !!$scheduleLock || !canDirectDeploy,
 							tooltip: $scheduleLock,
 							action: () => {
 								scheduleEditor?.openNew(is_flow, script_path, path)
@@ -748,7 +748,7 @@
 				</Button>
 			{/if}
 		</PageHeader>
-		<NoDirectDeployAlert onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
+		<NoDirectDeployAlert kind="schedule" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
 		<div class="w-full h-full flex flex-col">
 			<div class="flex flex-row flex-wrap items-center justify-end gap-x-4 gap-y-2 pb-4">
 				<TreeViewControls {tree} forceExpanded={treeForceExpanded} class="mr-auto" />

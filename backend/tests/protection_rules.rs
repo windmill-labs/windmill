@@ -1180,6 +1180,21 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
     )
     .await;
     assert_eq!(s, 200, "{b}");
+    #[cfg(feature = "http_trigger")]
+    let route = |path: &str, route_path: &str| {
+        json!({
+            "path": path, "script_path": "u/test-user-2/s", "is_flow": false,
+            "mode": "enabled", "route_path": route_path, "request_type": "async",
+            "authentication_method": "none", "http_method": "post", "is_static_website": false,
+            "workspaced_route": true, "wrap_body": false, "raw_string": false,
+        })
+    };
+    #[cfg(feature = "http_trigger")]
+    {
+        let body = route("u/test-user-2/route", "open_route");
+        let (s, b) = send(post.clone(), "http_triggers/create", Some(body)).await;
+        assert_eq!(s, 201, "{b}");
+    }
 
     let resp = authed(
         client().post(format!("{base}/workspaces/protection_rules")),
@@ -1224,21 +1239,39 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
 
     #[cfg(feature = "http_trigger")]
     {
-        let route = json!({
-            "path": "u/test-user-2/route", "script_path": "u/test-user-2/s", "is_flow": false,
-            "mode": "enabled", "route_path": "locked_route", "request_type": "async",
-            "authentication_method": "none", "http_method": "post", "is_static_website": false,
-            "workspaced_route": true, "wrap_body": false, "raw_string": false,
-        });
-        let (s, b) = send(post.clone(), "http_triggers/create", Some(route.clone())).await;
+        let new_route = route("u/test-user-2/new_route", "locked_route");
+        let (s, b) = send(
+            post.clone(),
+            "http_triggers/create",
+            Some(new_route.clone()),
+        )
+        .await;
         assert_eq!(s, 403, "http trigger create: {b}");
         let (s, b) = send(
             post.clone(),
             "http_triggers/create_many",
-            Some(json!([route])),
+            Some(json!([new_route])),
         )
         .await;
         assert_eq!(s, 403, "http trigger create_many: {b}");
+        let set_mode = |mode: &str| {
+            send(
+                post.clone(),
+                "http_triggers/setmode/u/test-user-2/route",
+                Some(json!({"mode": mode})),
+            )
+        };
+        let (s, b) = set_mode("disabled").await;
+        assert_eq!(s, 200, "http trigger disable: {b}");
+        let (s, b) = set_mode("enabled").await;
+        assert_eq!(s, 403, "http trigger enable: {b}");
+        let (s, b) = send(
+            delete.clone(),
+            "http_triggers/delete/u/test-user-2/route",
+            None,
+        )
+        .await;
+        assert_eq!(s, 403, "http trigger delete: {b}");
     }
 
     Ok(())
