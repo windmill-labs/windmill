@@ -3330,7 +3330,8 @@ pub(crate) fn check_built_reference(
             r.describe(
                 "the expression produced",
                 "neither written in the expression nor passed as a flow input",
-                "Write it literally, pass it as a flow input, or "
+                "Write it literally (at least up to its folder or user, as in \
+                 `$res:f/folder/${...}`), pass it as a flow input, or "
             )
         ))),
     }

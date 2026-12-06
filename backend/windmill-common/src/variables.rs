@@ -306,16 +306,35 @@ impl<'a> ReferenceSources<'a> {
     }
 }
 
-/// Whether `expr` holds `r` as a whole string literal: a reference assembled from parts, or
-/// sliced out of a longer literal, is built at runtime.
+/// Whether `expr` holds `r` as a whole string literal, or opens a literal with `r`'s kind and
+/// owner (`$res:f/<folder>/`, `$var:u/<user>/`): the author then chose the namespace and the
+/// run only the rest of the path. The kind and owner may never come from the run's data.
 fn written_in(expr: &str, r: &str) -> bool {
-    expr.match_indices(r).any(|(i, _)| {
-        // A template literal spells its `$` as `\$`.
-        let open = expr[..i].strip_suffix('\\').unwrap_or(&expr[..i]);
-        let quote = open.chars().next_back();
-        quote.is_some_and(|q| matches!(q, '"' | '\'' | '`'))
-            && expr[i + r.len()..].chars().next() == quote
-    })
+    fn opens_literal<'a>(expr: &'a str, s: &'a str) -> impl Iterator<Item = (usize, char)> + 'a {
+        expr.match_indices(s).filter_map(move |(i, _)| {
+            // A template literal spells its `$` as `\$`.
+            let open = expr[..i].strip_suffix('\\').unwrap_or(&expr[..i]);
+            open.chars()
+                .next_back()
+                .filter(|q| matches!(q, '"' | '\'' | '`'))
+                .map(|q| (i + s.len(), q))
+        })
+    }
+    opens_literal(expr, r).any(|(end, q)| expr[end..].starts_with(q))
+        || owner_prefix(r).is_some_and(|p| opens_literal(expr, p).next().is_some())
+}
+
+/// `$var:f/x/` for `$var:f/x/key`: the kind and the folder or user that owns the path.
+fn owner_prefix(r: &str) -> Option<&str> {
+    let kind = ["$var:", "$jsonvar:", "$res:"]
+        .into_iter()
+        .find(|k| r.starts_with(k))?;
+    let path = &r[kind.len()..];
+    if !(path.starts_with("f/") || path.starts_with("u/")) {
+        return None;
+    }
+    let owner = path[2..].find('/').filter(|&n| n > 0)?;
+    Some(&r[..kind.len() + 2 + owner + 1])
 }
 
 /// Escape a string so it can be safely embedded inside a single-quoted JS
@@ -1474,10 +1493,26 @@ mod tests {
             built(r#"["$var:f/x/key"]"#, "Object.values(flow_input.cfg)"),
             None
         );
+        // A literal naming the kind and owner leaves only the rest of the path to the run.
+        for (produced, expr) in [
+            (r#""$res:f/x/db""#, "`$res:f/x/${flow_input.env}`"),
+            (r#""$res:f/x/db""#, "`~$res:f/x/d${flow_input.env}`"),
+            (r#""$var:u/a/b/c""#, "'$var:u/a/' + flow_input.p"),
+        ] {
+            assert_eq!(
+                built(produced, &expr.replace('~', "\\")),
+                None,
+                "{produced} from {expr}"
+            );
+        }
         for (produced, expr) in [
             (r#""$var:f/x/other""#, "flow_input.v.toLowerCase()"),
-            (r#""$res:f/x/db""#, "`$res:f/x/${flow_input.env}`"),
-            (r#""$var:f/x/k""#, "'$var:f/x/key'.slice(0, -2)"),
+            (r#""$res:f/x/db""#, "`$res:f/${flow_input.folder}/db`"),
+            (r#""$res:f/x/db""#, "'$res:f/' + flow_input.p"),
+            (r#""$res:f/x/db""#, "'$res:f/xy/' + flow_input.p"),
+            (r#""$var:f/x/db""#, "'$res:f/x/' + flow_input.p"),
+            (r#""$var:f/x/db""#, "'$var:' + flow_input.p"),
+            (r#""$var:f/x/k""#, "'$VAR:F/X/K'.toLowerCase()"),
             (r#"{"a": "~u0024va~u0000r:f/x/other"}"#, "results.a"),
             (r#"["$~u0057M_TOKEN"]"#, "results.a.split(',')"),
         ] {
