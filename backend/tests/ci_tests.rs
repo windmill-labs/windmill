@@ -191,4 +191,97 @@ mod ci_tests {
 
         Ok(())
     }
+
+    /// A test script relocked because something it imports changed runs again on its new
+    /// version: a run queued when the tested item's relock landed is pinned to the test's
+    /// previous lock. The tested item is a resource so that the dependencies change relocks
+    /// the test script alone, and nothing but its own relock can queue the run.
+    #[sqlx::test(fixtures("base", "ci_test_relock"))]
+    async fn test_ci_test_reruns_after_its_own_relock(db: Pool<Postgres>) -> anyhow::Result<()> {
+        const W: &str = "ci-test-relock";
+        let (client, port, _s) = init_client(db.clone()).await;
+        let http = reqwest::Client::new();
+        let set_deps = |content: &'static str| {
+            let http = http.clone();
+            async move {
+                http.post(format!(
+                    "http://localhost:{port}/api/w/{W}/workspace_dependencies/create"
+                ))
+                .bearer_auth("SECRET_TOKEN")
+                .json(&serde_json::json!({
+                    "workspace_id": W, "language": "bun", "content": content
+                }))
+                .send()
+                .await?
+                .error_for_status()
+            }
+        };
+        let bun_ns = |content: &str, path: &str| NewScript {
+            language: ScriptLang::Bun,
+            ..quick_ns(content, path, None)
+        };
+        let test_path = "u/test-user/ci_test_relocked";
+        let latest_test_hash = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT hash FROM script WHERE workspace_id = $1 AND path = $2 \
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(W)
+            .bind(test_path)
+            .fetch_one(&db)
+        };
+
+        set_deps(r#"{"dependencies":{}}"#).await?;
+        client
+            .create_script(
+                W,
+                &bun_ns(
+                    "// test: resource/u/test-user/relock_target\nexport function main() { return true }",
+                    test_path,
+                ),
+            )
+            .await
+            .unwrap();
+        let mut completed = listen_for_completed_jobs(&db).await;
+        in_test_worker(&db, completed.next(), port).await;
+        let before = latest_test_hash().await?;
+
+        set_deps(r#"{"dependencies":{},"private":true}"#).await?;
+        let relocked = async {
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let queued = sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM v2_job_queue q JOIN v2_job j ON j.id = q.id \
+                     WHERE q.workspace_id = $1 AND j.kind = 'dependencies'",
+                )
+                .bind(W)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                if queued == 0 && latest_test_hash().await.unwrap() != before {
+                    return;
+                }
+            }
+        };
+        in_test_worker(&db, relocked, port).await;
+        let after = latest_test_hash().await?;
+        assert_ne!(after, before, "the test script was not relocked");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        let runs_on_new_version = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM v2_job WHERE workspace_id = $1 \
+             AND trigger_kind = 'ci_test' AND runnable_path = $2 AND runnable_id = $3",
+        )
+        .bind(W)
+        .bind(test_path)
+        .bind(after)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(
+            runs_on_new_version, 1,
+            "no CI test run on the relocked test"
+        );
+
+        Ok(())
+    }
 }
