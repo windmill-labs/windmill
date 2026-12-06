@@ -385,16 +385,13 @@ type ServiceLogIndexReader = windmill_indexer::service_logs_oss::ServiceLogIndex
 #[derive(Clone)]
 pub struct AgentWorkerName(pub String);
 
-/// Middleware that injects a synthetic `ApiAuthed` and JWT-derived worker name
-/// into request extensions.
+/// Middleware for the volume endpoints under the agent_workers path: requires an agent
+/// token, then injects a synthetic `ApiAuthed` and the token's worker name.
 ///
-/// Used for volume proxy endpoints under the agent_workers path, where the
-/// agent JWT auth layer has already validated the request. The volume handlers
-/// need `ApiAuthed` to resolve the workspace S3 client, but the agent JWT
-/// format is incompatible with the standard auth extractor.
-///
-/// The worker name is extracted from the JWT claims rather than trusting
-/// self-reported values in request bodies/query params.
+/// This router is nested after the API's auth layers, so this is the only check these
+/// routes get: a request without a valid agent token must be refused here. The volume
+/// handlers need `ApiAuthed` to resolve the workspace S3 client, but the agent JWT format
+/// is incompatible with the standard auth extractor.
 #[cfg(feature = "agent_worker_server")]
 async fn inject_agent_authed(
     request: axum::extract::Request,
@@ -402,31 +399,26 @@ async fn inject_agent_authed(
 ) -> Response {
     let mut request = request;
 
-    // Extract worker name from agent JWT via AgentCache
-    // (OSS returns None; EE decodes the JWT and returns the worker name)
-    {
-        let extracted = {
-            let token = request
-                .headers()
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer ").map(|t| t.to_string()));
-            let cache = request.extensions().get::<Arc<AgentCache>>().cloned();
-            let db = request.extensions().get::<DB>().cloned();
-            match (token, cache, db) {
-                (Some(token), Some(cache), Some(db)) => Some((token, cache, db)),
-                _ => None,
-            }
-        };
-
-        if let Some((token, cache, db)) = extracted {
-            if let Some(worker_name) = cache.extract_worker_name(&token, &db).await {
-                request
-                    .extensions_mut()
-                    .insert(AgentWorkerName(worker_name));
-            }
-        }
-    }
+    let token = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").map(|t| t.to_string()));
+    let cache = request.extensions().get::<Arc<AgentCache>>().cloned();
+    let db = request.extensions().get::<DB>().cloned();
+    let worker_name = match (token, cache, db) {
+        (Some(token), Some(cache), Some(db)) => cache.extract_worker_name(&token, &db).await,
+        _ => None,
+    };
+    let Some(worker_name) = worker_name else {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+        ));
+    };
+    request
+        .extensions_mut()
+        .insert(AgentWorkerName(worker_name));
 
     request
         .extensions_mut()
