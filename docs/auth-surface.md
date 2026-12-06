@@ -194,12 +194,12 @@ Symbols, not line numbers, are cited: they drift less.
   minting a job token needs a queued job (`queued_job_id`).
 - **A job token is held to its member as they are now** (`job_token_member_rights`): it lives as
   long as its job, so its `is_admin` and `is_operator` claims, minted at push, would outlast a
-  demotion. They are re-derived from the `usr` row on each authentication, as for an API token,
-  and the token is refused once the member is removed or disabled. `is_admin` can only drop: a
-  job token carries no `admin_withheld`, so a minted `false` may be the pushing token's cap. Only a group principal and a
-  superadmin outside the workspace have no row; they keep the claims, a superadmin only while
-  still one. `groups` and `folders` are still the claims'. A `jwt_ext_` token is not re-derived:
-  its claims belong to its issuer.
+  demotion. On each authentication they are tightened by the `usr` row, never widened: the minted
+  claims may carry the cap of the credential that pushed the job (a token without `admin` or
+  `super_admin`), which no row or job token flag records. The token is refused once the member is
+  removed or disabled; a superadmin, or a group principal with no row, keeps the minted claims.
+  `groups` and `folders` are still the claims'. A `jwt_ext_` token is not re-derived: its claims
+  belong to its issuer.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

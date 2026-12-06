@@ -1132,7 +1132,14 @@ async fn test_wm_token_follows_the_member_after_mint(db: Pool<Postgres>) -> anyh
         "INSERT INTO usr (workspace_id, email, username, is_admin, operator, role) VALUES
             ('test-workspace', 'demoted@windmill.dev', 'demoted', false, true, 'Operator'),
             ('test-workspace', 'deadmined@windmill.dev', 'deadmined', false, false, 'Developer'),
-            ('test-workspace', 'withheld@windmill.dev', 'withheld', true, true, 'Admin')",
+            ('test-workspace', 'withheld@windmill.dev', 'withheld', true, true, 'Admin'),
+            ('test-workspace', 'sa-operator@windmill.dev', 'sa-operator', false, true, 'Operator')",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO password (email, password_hash, login_type, super_admin, verified)
+         VALUES ('sa-operator@windmill.dev', 'not-a-real-hash', 'password', true, true)",
     )
     .execute(&db)
     .await?;
@@ -1141,20 +1148,22 @@ async fn test_wm_token_follows_the_member_after_mint(db: Pool<Postgres>) -> anyh
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api/w/test-workspace");
 
-    // (username, minted is_admin, expected whoami (is_admin, operator), None when refused)
-    for (username, minted_admin, expected) in [
-        ("demoted", false, Some((false, true))),
-        ("deadmined", true, Some((false, false))),
-        // Pushed through a token withholding admin: the row must not hand it back.
-        ("withheld", false, Some((false, false))),
-        ("removed", false, None),
+    // (username, minted (is_admin, is_operator), expected whoami (is_admin, operator), None
+    // when refused). The last two were pushed through a credential capping them below their row,
+    // which the row must not lift.
+    for (username, (minted_admin, minted_operator), expected) in [
+        ("demoted", (false, false), Some((false, true))),
+        ("deadmined", (true, false), Some((false, false))),
+        ("removed", (false, false), None),
+        ("withheld", (false, false), Some((false, false))),
+        ("sa-operator", (false, true), Some((false, true))),
     ] {
         let token = create_jwt_token(
             Authed {
                 email: format!("{username}@windmill.dev"),
                 username: username.to_string(),
                 is_admin: minted_admin,
-                is_operator: false,
+                is_operator: minted_operator,
                 groups: vec![],
                 folders: vec![],
                 scopes: None,

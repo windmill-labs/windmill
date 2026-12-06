@@ -1010,12 +1010,11 @@ lazy_static::lazy_static! {
         Cache::new(10_000);
 }
 
-/// A job token's `(is_admin, is_operator)` from its member's current row, or `None` once the
-/// member is gone: the token lives as long as its job, so the rights minted at push would
-/// otherwise outlast a demotion or a removal. `is_admin` can only drop: a job token carries no
-/// `admin_withheld`, so a minted `false` may be the cap of the credential that pushed the job.
-/// A group principal or a superadmin outside the workspace has no row and keeps the minted
-/// rights; a superadmin keeps them only while one.
+/// A job token's `(is_admin, is_operator)` tightened by its member's current row, or `None` once
+/// the member is gone: the token lives as long as its job, so the rights minted at push would
+/// otherwise outlast a demotion or a removal. Only ever tightened: the minted claims may carry a
+/// cap of the credential that pushed the job (no admin, no superadmin), which no row records.
+/// A superadmin, or a group principal with no row, keeps the minted claims.
 async fn job_token_member_rights(db: &DB, w_id: &str, authed: &ApiAuthed) -> Option<(bool, bool)> {
     let row = sqlx::query!(
         "SELECT is_admin, operator, workspace_role FROM usr where username = $1 AND workspace_id = $2 AND disabled = false",
@@ -1025,18 +1024,15 @@ async fn job_token_member_rights(db: &DB, w_id: &str, authed: &ApiAuthed) -> Opt
     .fetch_optional(db)
     .await
     .ok()?;
-    let super_admin = || async {
-        authed.email == SUPERADMIN_SYNC_EMAIL
-            || authed.username == SUPERADMIN_SYNC_EMAIL
-            || windmill_common::auth::is_super_admin_email(db, &authed.email)
-                .await
-                .unwrap_or(false)
-    };
+    let minted = Some((authed.is_admin, authed.is_operator));
+    let super_admin = authed.email == SUPERADMIN_SYNC_EMAIL
+        || authed.username == SUPERADMIN_SYNC_EMAIL
+        || windmill_common::auth::is_super_admin_email(db, &authed.email)
+            .await
+            .unwrap_or(false);
     match row {
+        _ if super_admin => minted,
         Some(r) => {
-            if super_admin().await {
-                return Some((authed.is_admin, false));
-            }
             // Fails closed, as the API-token path does.
             let restricted = windmill_common::roles::member_is_restricted_db(
                 db,
@@ -1046,16 +1042,16 @@ async fn job_token_member_rights(db: &DB, w_id: &str, authed: &ApiAuthed) -> Opt
             )
             .await
             .unwrap_or(true);
-            Some((authed.is_admin && r.is_admin, restricted && !r.is_admin))
+            Some((
+                authed.is_admin && r.is_admin,
+                authed.is_operator || (restricted && !r.is_admin),
+            ))
         }
         None if authed
             .username
             .starts_with(windmill_common::users::USERNAME_GROUP_PREFIX) =>
         {
-            Some((authed.is_admin, authed.is_operator))
-        }
-        None if super_admin().await => {
-            Some((authed.is_admin, authed.is_operator))
+            minted
         }
         None => None,
     }
