@@ -720,6 +720,34 @@ fn extract_delegate_to_git_repo_details(value: &Yaml) -> Option<DelegateToGitRep
     return None;
 }
 
+/// A clone `target` must name a plain subdirectory of the job directory. Reject an empty or
+/// `.`-only target (which would resolve to the job directory itself) and any `.git` path
+/// component (any case), which would give the cloned subtree the shape of a git directory. The
+/// worker re-checks this before each clone, so parsing and execution agree on what is allowed.
+fn validate_git_repo_target(target: &str) -> anyhow::Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("git repo `target` must not be empty"));
+    }
+    let mut has_normal = false;
+    for component in std::path::Path::new(trimmed).components() {
+        if let std::path::Component::Normal(c) = component {
+            has_normal = true;
+            if c.to_string_lossy().eq_ignore_ascii_case(".git") {
+                return Err(anyhow!(
+                    "git repo `target` `{target}` must not contain a `.git` path component"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(anyhow!(
+            "git repo `target` `{target}` must name a subdirectory of the job directory"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_git_repo(r: &Yaml) -> anyhow::Result<GitRepo> {
     let Yaml::Hash(repo) = r else {
         return Err(anyhow!("Should be a Map"));
@@ -738,6 +766,7 @@ fn parse_git_repo(r: &Yaml) -> anyhow::Result<GitRepo> {
         .ok_or(anyhow!(
             "Expected `target` field (target directory for cloning the repo)"
         ))?;
+    validate_git_repo_target(&target_path)?;
 
     let branch = repo
         .get(&Yaml::String("branch".to_string()))
@@ -1055,6 +1084,29 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn git_repo_target_must_be_a_plain_subdirectory() {
+        for target in [
+            ".git",
+            "a/.git",
+            "a/.GIT/b",
+            "sub/.git/hooks",
+            "",
+            ".",
+            "./",
+        ] {
+            assert!(validate_git_repo_target(target).is_err(), "{target:?}");
+        }
+        for target in ["repo", "a/b", "my.gitignore", ".github/x", "a/gitdir"] {
+            assert!(validate_git_repo_target(target).is_ok(), "{target:?}");
+        }
+        let script = |target: &str| {
+            format!("---\ngit_repos:\n  - url: https://example.com/r.git\n    target: '{target}'\n---\n- hosts: all\n")
+        };
+        assert!(parse_ansible_reqs(&script(".git")).is_err());
+        assert!(parse_ansible_reqs(&script("repo")).is_ok());
     }
 
     #[test]
