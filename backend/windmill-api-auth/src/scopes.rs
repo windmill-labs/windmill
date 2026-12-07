@@ -15,6 +15,16 @@ pub fn check_route_access(
     route_path: &str,
     http_method: &str,
 ) -> Result<()> {
+    if is_version_route(route_path) {
+        return if is_app_surface_token(token_scopes) {
+            Err(Error::PermissionDenied(format!(
+                "Access denied. An app token cannot access {route_path}"
+            )))
+        } else {
+            Ok(())
+        };
+    }
+
     if has_provision_scope(Some(token_scopes)) {
         return if provision_route_allowed(route_path, http_method) {
             Ok(())
@@ -530,6 +540,24 @@ pub fn has_raw_app_sdk_sentinel(scopes: Option<&[String]>) -> bool {
     scopes.is_some_and(|s| s.iter().any(|x| x == RAW_APP_SDK_SENTINEL))
 }
 
+/// Routes that show the exact server version to an authenticated caller and only the edition
+/// to anyone else. They belong to no scope domain, so without this exemption every scoped
+/// token falls back to the logged-out answer. The extractor on these routes is optional, so
+/// a refusal here is silent: the caller just gets the edition.
+fn is_version_route(route_path: &str) -> bool {
+    matches!(
+        route_path,
+        "/api/version" | "/api/openapi.yaml" | "/api/openapi.json"
+    )
+}
+
+/// Tokens that stand for an app's viewer, who may be no member of the workspace at all.
+/// They see what a logged-out caller sees on routes outside the app surface.
+fn is_app_surface_token(token_scopes: &[String]) -> bool {
+    let scopes = Some(token_scopes);
+    has_app_embed_sentinel(scopes) || has_guest_sentinel(scopes) || has_raw_app_sdk_sentinel(scopes)
+}
+
 /// Endpoints that run code the caller supplies or names by job id (the latter
 /// with no ownership check). Their jobs get an unscoped credential as the viewer,
 /// so reaching one would make a captured SDK token a full account takeover.
@@ -1022,7 +1050,8 @@ fn is_global_read_open_to_job_token(route_path: &str) -> bool {
             | "/api/docs/search"
             | "/api/docs/page"
             | "/api/embeddings/query_hub_scripts"
-    ) || route_path.starts_with("/api/integrations/hub/")
+    ) || is_version_route(route_path)
+        || route_path.starts_with("/api/integrations/hub/")
         || route_path.starts_with("/api/scripts/hub/")
         || route_path.starts_with("/api/flows/hub/")
         || route_path.starts_with("/api/apps/hub/")
@@ -1377,6 +1406,27 @@ mod tests {
         assert!(
             check_read_only_for_route("/api/mcp/gateway/oauth/server/approve", "POST").is_err()
         );
+    }
+
+    #[test]
+    fn version_routes_open_to_scoped_tokens_but_not_app_tokens() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for route in ["/api/version", "/api/openapi.yaml", "/api/openapi.json"] {
+            for scopes in [s(&["scripts:write"]), s(&["users:provision"])] {
+                assert!(check_route_access(&scopes, route, "GET").is_ok(), "{route}");
+            }
+            assert!(
+                check_job_token_for_global_route(route, "GET").is_ok(),
+                "{route}"
+            );
+            for sentinel in [APP_EMBED_SENTINEL, GUEST_SENTINEL, RAW_APP_SDK_SENTINEL] {
+                let scopes = s(&[sentinel, "users:read"]);
+                assert!(
+                    check_route_access(&scopes, route, "GET").is_err(),
+                    "{route}"
+                );
+            }
+        }
     }
 
     #[test]
