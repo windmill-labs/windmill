@@ -2243,6 +2243,8 @@ async fn update_resource(
             check_path_conflict(&mut tx, &w_id, &npath).await?;
 
             require_owner_of_path(&authed, path)?;
+            windmill_api_auth::require_rename_destination_writer(&authed, &npath, &w_id, &mut *tx)
+                .await?;
 
             // A linked secret is moved in the secret backend before the rows, so both rows are
             // locked through the caller's transaction first: that applies the UPDATE policies,

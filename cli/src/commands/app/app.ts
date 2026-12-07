@@ -9,7 +9,7 @@ import { stat } from "node:fs/promises";
 import * as windmillUtils from "@windmill-labs/shared-utils";
 import { yamlParseFile } from "../../utils/yaml.ts";
 import * as wmill from "../../../gen/services.gen.ts";
-import { ListableApp, Policy } from "../../../gen/types.gen.ts";
+import { AppIcon, ListableApp, Policy } from "../../../gen/types.gen.ts";
 
 import { GlobalOptions, isSuperset } from "../../types.ts";
 import {
@@ -37,6 +37,7 @@ export interface AppFile {
   custom_path?: string;
   summary: string;
   policy: Policy;
+  icon?: AppIcon;
   // Mirrors granular ACLs on the app path. Omitted from app.yaml when no
   // perms are set. The CLI applies diffs through /acls/add and /acls/remove
   // (see applyExtraPermsDiff) — never through update_app — so a perm-only
@@ -122,6 +123,20 @@ export function stripEditorState(app: any) {
     delete app.value.parent_version;
   }
 }
+/** The icon an update sends. The file is the app's source, so an icon removed from it is sent as
+ *  `null`, which clears the deployed one; an absent field would keep it. */
+export function iconForUpdate(local: AppIcon | undefined): AppIcon | null {
+  return local ?? null;
+}
+
+/** `isSuperset` reads only the keys the file has, so it misses an icon removed from the file. */
+export function iconUpToDate(
+  local: AppIcon | undefined,
+  deployed: { icon?: AppIcon } | undefined,
+): boolean {
+  return deepEqual(local ?? null, deployed?.icon ?? null);
+}
+
 /** The backend requires admin for any update that carries `custom_path`, even
  * an unchanged one, so a value read from a checkout must only be sent when it
  * differs from the deployed one or a non-admin can no longer deploy the app. */
@@ -389,6 +404,7 @@ export async function pushApp(
     const { policy: localPolicy, ...localTracked } = localAppBody;
     if (
       isSuperset(localTracked, app) &&
+      iconUpToDate(localApp.icon, app) &&
       policyUpToDate(localPolicy, deployedPolicy) &&
       changedCustomPath(customPath, app) === undefined &&
       isolationUpToDate(isolation, deployedPolicy, false)
@@ -402,6 +418,7 @@ export async function pushApp(
         requestBody: {
           deployment_message: message,
           ...localAppBody,
+          icon: iconForUpdate(localApp.icon),
           custom_path: changedCustomPath(customPath, app),
           ...preserveFields,
           // Preserve any user draft at this path (see backend skip_draft_deletion).

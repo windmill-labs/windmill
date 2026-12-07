@@ -121,10 +121,8 @@ substitutes it.
 
 The credential-bearing files (`.npmrc`, `bunfig.toml`) are written under
 `/var/tmp/windmill-debug-registry`, not into the directory the install runs in, and are deleted
-when the install ends. That directory is not private to the install: a session resolves its
-`node_modules` symlink back into it, and `nsjail.debug.config.proto` bind-mounts the whole of
-`/tmp` into every session, so credentials left there would be readable by a concurrent session.
-`/var/tmp` is a tmpfs in that same config, one instance per jail, so a session sees an empty one
+when the install ends. The install directory is handed to the session that runs the script, which
+must not read them. `/var/tmp` is a tmpfs in `nsjail.debug.config.proto`, one instance per jail, so a session sees an empty one
 and a jailed install's credentials go away with the jail even when it is killed (the service kills
 an install with SIGKILL, which no cleanup in the installer can survive). An install running
 unjailed writes to the host's `/var/tmp` instead, where a directory a kill left behind is removed
@@ -192,6 +190,41 @@ how the settings above reach it — so replacing that with an allowlist would ha
 registry and CA variables in explicitly. It also runs in its own process group, because `uv` and
 `bun` are grandchildren: signalling only the installer reparents them to init and they keep
 downloading, which would make the timeout and the cancel-on-disconnect half-measures.
+
+### Session directories and control channels
+
+Each launch gets its own directory, `/tmp/windmill_debug_*`, created 0700 by the service and
+removed when the session ends:
+
+| Path | Written by | In the debuggee's jail | In the installer's jail |
+|------|------------|------------------------|-------------------------|
+| the directory itself | the debuggee (its working directory) | writable | absent |
+| `script.py` / `script.ts` | the service, 0400 | read-only | absent |
+| `deps/` | `windmill prepare-deps` (`deps_dir`), package cache included | writable | writable |
+| `run/` | the debuggee's control socket | writable | absent |
+| `tmp/` | either | writable, as `/tmp` | writable, as `/tmp` |
+
+`nsjail.debug.config.proto` mounts no `/tmp` of its own: the service binds the session's `tmp/`
+there and then only the paths above, so a session reaches neither another session's files nor a
+package cache another session's installer wrote. Installs therefore start from an empty cache.
+`tmp/` is on disk, like the job directory a worker gives a job, so a large temporary file uses
+the container's ephemeral storage rather than its memory.
+
+Neither debuggee serves on a TCP port. The Python server listens on `run/dap.sock` and refuses a
+connection whose first message is not `{"type": "auth", "secret": ...}` with the secret the service
+put in its environment (`WM_DAP_SESSION_SECRET`, removed from the environment before the script
+runs). Bun's inspector listens on `run/inspector.sock` (`--inspect-wait=ws+unix://...`).
+
+The jails keep the container's network namespace: the debugged script needs the Windmill API at
+`WM_BASE_URL` and whatever else it calls, and the installer its registry, and the nsjail build in
+the image has no user-mode networking to give a private namespace egress. A session can therefore
+still connect to TCP services listening on the container's loopback.
+
+Without `--nsjail` every session runs as the service's user in the host filesystem, so it can read
+another session's directory and processes and connect to its inspector socket. The Python server's
+secret still holds, and so does the script's 0400 for a non-root user, but file modes protect
+nothing when that user is root, which is the Helm chart's default for this container.
+Sandboxing is what isolates sessions from each other.
 
 ### Frontend Integration
 

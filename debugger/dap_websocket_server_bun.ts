@@ -22,10 +22,10 @@
  */
 
 import { spawn, type Subprocess } from 'bun'
-import { readFileSync } from 'node:fs'
-import { mkdtemp, writeFile, unlink, rmdir, symlink } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { sessionEnv } from './env_passthrough'
 import { fetchRegistryConfig, type RegistryConfig } from './registry_config'
 
@@ -563,8 +563,17 @@ export interface NsjailConfig {
  * Wrap a command so nsjail runs it, or return it unchanged when sandboxing is off.
  * The environment is not filtered here: the config sets `keep_env`, so the jailed process
  * receives whatever the spawning call gives it.
+ *
+ * `mounts` are applied after the config's own, in argv order: `tmp` at /tmp, then `rw` and
+ * last `ro`, each at its own path. The order is what lets a read-only file sit inside a
+ * writable directory, and these are the only parts of the session's directory the jail sees.
  */
-export function nsjailWrap(cmd: string[], nsjail: NsjailConfig | undefined, cwd?: string): string[] {
+export function nsjailWrap(
+	cmd: string[],
+	nsjail: NsjailConfig | undefined,
+	cwd?: string,
+	mounts?: JailMounts
+): string[] {
 	if (!nsjail?.enabled) {
 		return cmd
 	}
@@ -575,11 +584,115 @@ export function nsjailWrap(cmd: string[], nsjail: NsjailConfig | undefined, cwd?
 	if (nsjail.extraArgs) {
 		wrapped.push(...nsjail.extraArgs)
 	}
+	if (mounts?.tmp) {
+		wrapped.push('--bindmount', `${mounts.tmp}:/tmp`)
+	}
+	for (const path of mounts?.rw ?? []) {
+		wrapped.push('--bindmount', path)
+	}
+	for (const path of mounts?.ro ?? []) {
+		wrapped.push('--bindmount_ro', path)
+	}
 	if (cwd) {
 		wrapped.push('--cwd', cwd)
 	}
 	wrapped.push('--', ...cmd)
 	return wrapped
+}
+
+export interface JailMounts {
+	/** Bound at /tmp */
+	tmp?: string
+	rw?: string[]
+	ro?: string[]
+}
+
+/**
+ * One session's directory, 0700 and owned by the service:
+ * - `root` is the debuggee's working directory, writable in its jail except for the script
+ * - `deps` is where the session's installer writes, its package cache included
+ * - `run` holds the debuggee's control socket
+ * - `tmp` is /tmp in both of the session's jails
+ * A jail is given only these, so a session reaches neither another session's files nor a
+ * cache another session's installer wrote.
+ */
+export interface SessionDir {
+	root: string
+	deps: string
+	run: string
+	tmp: string
+}
+
+export async function createSessionDir(): Promise<SessionDir> {
+	const root = await mkdtemp(join(tmpdir(), 'windmill_debug_'))
+	const dir = { root, deps: join(root, 'deps'), run: join(root, 'run'), tmp: join(root, 'tmp') }
+	await mkdir(dir.deps, { mode: 0o700 })
+	await mkdir(dir.run, { mode: 0o700 })
+	await mkdir(dir.tmp, { mode: 0o700 })
+	return dir
+}
+
+export function installerMounts(dir: SessionDir): JailMounts {
+	return { tmp: dir.tmp, rw: [dir.deps] }
+}
+
+/**
+ * The debuggee may write anywhere in its session directory, as a job can in its job directory,
+ * but not to the script: that file is what the signature was checked against.
+ */
+export function debuggeeMounts(dir: SessionDir, scriptPath: string): JailMounts {
+	return {
+		tmp: dir.tmp,
+		rw: [dir.root],
+		ro: [isInSessionDir(dir, scriptPath) ? scriptPath : dirname(scriptPath)]
+	}
+}
+
+export async function removeSessionDir(dir: SessionDir | null): Promise<void> {
+	if (!dir) {
+		return
+	}
+	try {
+		await rm(dir.root, { recursive: true, force: true })
+	} catch (error) {
+		logger.warn(`Failed to remove ${dir.root}: ${error}`)
+	}
+}
+
+/** Written read-only: nothing is meant to change the script between its check and its run. */
+export async function writeSessionScript(dir: SessionDir, name: string, code: string): Promise<string> {
+	const path = join(dir.root, name)
+	await writeFile(path, code, { mode: 0o400 })
+	return path
+}
+
+/**
+ * Whether a path the installer reported lies in the session's own `deps` directory. A
+ * `windmill` binary that predates `deps_dir` installs elsewhere, under a /tmp that is private
+ * to its jail and gone once it exits.
+ */
+export function isInSessionDeps(dir: SessionDir, path: string): boolean {
+	return path === dir.deps || path.startsWith(dir.deps + '/')
+}
+
+export function isInSessionDir(dir: SessionDir, path: string): boolean {
+	return path.startsWith(dir.root + '/')
+}
+
+/**
+ * Wait for a debuggee to create its control socket, failing early if it exits first.
+ */
+export async function waitForSocket(path: string, proc: Subprocess, timeoutMs = 10_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs
+	while (!existsSync(path)) {
+		if (proc.exitCode !== null || proc.signalCode !== null) {
+			throw new Error(`Debuggee exited before serving ${path}`)
+		}
+		if (Date.now() > deadline) {
+			throw new Error(`Timeout waiting for ${path}`)
+		}
+		await new Promise((resolve) => setTimeout(resolve, 50))
+	}
 }
 
 /**
@@ -762,8 +875,7 @@ export class DebugSession {
 
 	// Script and breakpoint tracking
 	private scriptPath: string | null = null
-	private tempDir: string | null = null
-	private tempFile: string | null = null
+	private sessionDir: SessionDir | null = null
 	private breakpoints = new Map<string, number[]>() // file -> line numbers
 	private breakpointIds = new Map<string, string[]>() // file -> V8 breakpoint IDs
 
@@ -1556,6 +1668,17 @@ export class DebugSession {
 			return
 		}
 
+		try {
+			this.sessionDir = await createSessionDir()
+		} catch (error) {
+			this.sendResponse(request, false, {}, `Failed to create the session directory: ${error}`)
+			return
+		}
+		if (this.disposed) {
+			await this.cleanup()
+			return
+		}
+
 		// Prepare dependencies using the original code (before any modifications)
 		// This analyzes imports and installs required npm packages
 		if (code) {
@@ -1611,26 +1734,18 @@ export class DebugSession {
 			logger.info(`Added main() call with args: ${argsValues}`)
 		}
 
-		// Write code to temp file if provided
-		if (code && !this.scriptPath) {
+		// Write code to the session directory if provided
+		if (code && !this.scriptPath && this.sessionDir) {
 			try {
-				this.tempDir = await mkdtemp(join(tmpdir(), 'windmill_debug_'))
-				this.tempFile = join(this.tempDir, 'script.ts')
-				await writeFile(this.tempFile, code)
-				this.scriptPath = this.tempFile
-				// Use temp directory as cwd so bun can find the script and node_modules
-				cwd = this.tempDir
-				logger.info(`Wrote code to ${this.tempFile}, cwd=${cwd}`)
-				// Log lines around breakpoint for debugging
-				const lines = code.split('\n')
-				for (let i = 24; i < Math.min(30, lines.length); i++) {
-					logger.info(`  Line ${i} (0-idx) / ${i+1} (1-idx): ${lines[i]?.substring(0, 80)}`)
-				}
+				this.scriptPath = await writeSessionScript(this.sessionDir, 'script.ts', code)
+				// Use the session directory as cwd so bun can find the script and node_modules
+				cwd = this.sessionDir.root
+				logger.info(`Wrote code to ${this.scriptPath}, cwd=${cwd}`)
 
-				// If we have installed node_modules, symlink them into the temp directory
+				// If we have installed node_modules, symlink them into the session directory
 				// so Bun can find them when running the script
 				if (this.nodeModulesPath) {
-					const targetPath = join(this.tempDir, 'node_modules')
+					const targetPath = join(this.sessionDir.root, 'node_modules')
 					try {
 						await symlink(this.nodeModulesPath, targetPath)
 						logger.info(`Symlinked ${this.nodeModulesPath} -> ${targetPath}`)
@@ -1640,7 +1755,7 @@ export class DebugSession {
 					}
 				}
 			} catch (error) {
-				this.sendResponse(request, false, {}, `Failed to create temp file: ${error}`)
+				this.sendResponse(request, false, {}, `Failed to write the script: ${error}`)
 				return
 			}
 		}
@@ -1664,10 +1779,6 @@ export class DebugSession {
 			await this.cleanup()
 		}
 	}
-
-	// Store the inspector WebSocket URL when parsed from stderr
-	private inspectorWsUrl: string | null = null
-	private inspectorWsUrlPromise: { resolve: (url: string) => void; reject: (error: Error) => void } | null = null
 
 	/**
 	 * Prepare dependencies by calling the windmill CLI's prepare-deps command.
@@ -1710,14 +1821,21 @@ export class DebugSession {
 		let timedOut = false
 
 		try {
-			const input = JSON.stringify({ code, language, registry }) + '\n'
+			const depsDir = this.sessionDir?.deps
+			const input = JSON.stringify({ code, language, registry, deps_dir: depsDir }) + '\n'
 			logger.info(`prepare-deps input length: ${input.length}`)
 
 			// Spawn the windmill binary with prepare-deps command. Its environment is inherited
 			// rather than filtered, which is what gives prepare-deps the container's index and
 			// certificate settings; the allowlist above is what keeps them from the debugged
-			// script, and the jail keeps them across its own boundary.
-			const cmd = nsjailWrap([this.windmillPath, 'prepare-deps'], this.nsjailConfig)
+			// script, and the jail keeps them across its own boundary. The jail can write to the
+			// session's deps directory and nothing else that outlives it.
+			const cmd = nsjailWrap(
+				[this.windmillPath, 'prepare-deps'],
+				this.nsjailConfig,
+				undefined,
+				this.sessionDir ? installerMounts(this.sessionDir) : undefined
+			)
 			logger.info(`Spawning${this.nsjailConfig?.enabled ? ' with nsjail' : ''}: ${cmd.join(' ')}`)
 			const proc = spawn({
 				cmd,
@@ -1792,6 +1910,20 @@ export class DebugSession {
 				return null
 			}
 
+			if (
+				response.node_modules_path &&
+				this.sessionDir &&
+				!isInSessionDeps(this.sessionDir, response.node_modules_path)
+			) {
+				const errorMsg = `the windmill binary installed to ${response.node_modules_path}, outside this session's directory; it is likely older than the debugger`
+				logger.error(`prepare-deps: ${errorMsg}`)
+				this.sendEvent('output', {
+					category: 'console',
+					output: `Warning: Failed to prepare dependencies: ${errorMsg}\n`
+				})
+				return null
+			}
+
 			if (response.node_modules_path) {
 				logger.info(`Dependencies installed at: ${response.node_modules_path}`)
 				this.sendEvent('output', {
@@ -1828,33 +1960,25 @@ export class DebugSession {
 			throw new Error('No script path')
 		}
 
-		const inspectPort = 9229 + Math.floor(Math.random() * 1000)
-		const inspectUrl = `127.0.0.1:${inspectPort}`
+		if (!this.sessionDir) {
+			throw new Error('No session directory')
+		}
 
-		// Build the command - optionally wrapped with nsjail
+		// The inspector serves a unix socket in the session's own directory rather than a
+		// loopback port, which every process sharing the container's network could connect to.
+		const inspectorSocket = join(this.sessionDir.run, 'inspector.sock')
 		const cmd = nsjailWrap(
-			[this.bunPath, `--inspect-wait=${inspectUrl}`, this.scriptPath],
+			[this.bunPath, `--inspect-wait=ws+unix://${inspectorSocket}`, this.scriptPath],
 			this.nsjailConfig,
-			cwd
+			cwd,
+			debuggeeMounts(this.sessionDir, this.scriptPath)
 		)
 
 		if (this.nsjailConfig?.enabled) {
 			logger.info(`Starting Bun with nsjail: ${cmd.join(' ')}`)
 		} else {
-			logger.info(`Starting Bun with --inspect-wait=${inspectUrl}`)
+			logger.info(`Starting Bun with --inspect-wait on ${inspectorSocket}`)
 		}
-
-		// Create a promise to wait for the WebSocket URL
-		const wsUrlPromise = new Promise<string>((resolve, reject) => {
-			this.inspectorWsUrlPromise = { resolve, reject }
-			// Timeout after 10 seconds
-			setTimeout(() => {
-				if (this.inspectorWsUrlPromise) {
-					reject(new Error('Timeout waiting for inspector WebSocket URL'))
-					this.inspectorWsUrlPromise = null
-				}
-			}, 10000)
-		})
 
 		// Only include essential env vars + the network-config allowlist + client-provided ones.
 		// Don't inherit all of process.env to keep debugger environment clean
@@ -1889,15 +2013,10 @@ export class DebugSession {
 		// from the WebKit inspector handle console.log output. Reading stdout
 		// would cause duplicate output.
 
-		// Handle stderr (look for inspector URL and forward non-inspector output)
-		this.readStderrForInspectorUrl(this.process.stderr)
+		this.forwardStderr(this.process.stderr)
 
-		// Wait for the WebSocket URL to be parsed from stderr
-		const wsUrl = await wsUrlPromise
-		logger.info(`Got inspector WebSocket URL: ${wsUrl}`)
-
-		// Connect to the inspector
-		await this.connectToInspector(wsUrl)
+		await waitForSocket(inspectorSocket, this.process)
+		await this.connectToInspector(`ws+unix://${inspectorSocket}`)
 
 		// Wait for process to exit
 		this.process.exited.then(async (exitCode) => {
@@ -1948,43 +2067,20 @@ export class DebugSession {
 	}
 
 	/**
-	 * Read stderr specifically to extract the inspector WebSocket URL.
+	 * Forward the debuggee's stderr to the client. An inspector on a unix socket prints no
+	 * banner, so everything here is the script's own output.
 	 */
-	private async readStderrForInspectorUrl(stream: ReadableStream<Uint8Array> | null): Promise<void> {
+	private async forwardStderr(stream: ReadableStream<Uint8Array> | null): Promise<void> {
 		if (!stream) return
 
 		const reader = stream.getReader()
 		const decoder = new TextDecoder()
-		let buffer = ''
 
 		try {
 			while (true) {
 				const { done, value } = await reader.read()
 				if (done) break
-
-				const text = decoder.decode(value)
-				buffer += text
-
-				// Look for the WebSocket URL in Bun's inspector banner, e.g.
-				// "  ws://127.0.0.1:9229/848c719d-a52e-4610-8e94-99cd60f34af9".
-				// The token's alphabet is Bun's to change (it became a hyphenated UUID in 1.4), so
-				// take the whole path, and only once whitespace proves it complete: a stderr chunk
-				// can end mid-URL, and connecting to a truncated path gets a 404 from the inspector.
-				const wsMatch = buffer.match(/ws:\/\/[\d.]+:\d+\/\S+(?=\s)/)
-				if (wsMatch && this.inspectorWsUrlPromise) {
-					const wsUrl = wsMatch[0]
-					logger.info(`Found inspector WebSocket URL in stderr: ${wsUrl}`)
-					this.inspectorWsUrl = wsUrl
-					this.inspectorWsUrlPromise.resolve(wsUrl)
-					this.inspectorWsUrlPromise = null
-				}
-
-				// Forward non-inspector output to the client
-				// Skip the Bun Inspector banner
-				if (!text.includes('Bun Inspector') && !text.includes('Listening:') &&
-					!text.includes('ws://') && !text.includes('debug.bun.sh')) {
-					this.sendEvent('output', { category: 'stderr', output: text })
-				}
+				this.sendEvent('output', { category: 'stderr', output: decoder.decode(value) })
 			}
 		} catch (error) {
 			logger.debug('Stderr stream ended:', error)
@@ -2669,24 +2765,9 @@ export class DebugSession {
 			this.process = null
 		}
 
-		// Clean up temp file
-		if (this.tempFile) {
-			try {
-				await unlink(this.tempFile)
-			} catch {
-				// Ignore
-			}
-			this.tempFile = null
-		}
-
-		if (this.tempDir) {
-			try {
-				await rmdir(this.tempDir)
-			} catch {
-				// Ignore
-			}
-			this.tempDir = null
-		}
+		const sessionDir = this.sessionDir
+		this.sessionDir = null
+		await removeSessionDir(sessionDir)
 	}
 
 	/**

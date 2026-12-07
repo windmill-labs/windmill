@@ -1493,6 +1493,7 @@
 					initialPath={fillPath ?? ''}
 					namePlaceholder={resourceType}
 					kind="resource"
+					workspaceOverride={effectiveWorkspace}
 				/>
 			</Label>
 			<LabelsInput bind:labels class="-mt-5" />
@@ -1696,6 +1697,7 @@
 				bind:error={pathError}
 				bind:path
 				kind="resource"
+				workspaceOverride={effectiveWorkspace}
 			/>
 		</Label>
 		<LabelsInput bind:labels class="-mt-5" />

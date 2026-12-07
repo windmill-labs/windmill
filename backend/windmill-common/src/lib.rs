@@ -3521,6 +3521,25 @@ pub async fn get_flow_path_for_version_authed(
     )))
 }
 
+/// [`get_flow_version_info_from_version`] for running `version` itself. The flow's `on_behalf_of`
+/// was set by whoever deployed its latest version, so only that version runs as it.
+/// Reads with `db` unrestricted: callers must first check the caller can run `path`
+/// (as [`get_flow_path_for_version_authed`] and the token's scopes do).
+pub async fn get_flow_version_info_for_run_by_version(
+    db: &DB,
+    version: i64,
+    w_id: &str,
+    path: &str,
+) -> error::Result<FlowVersionInfo> {
+    let mut info = get_flow_version_info_from_version(db, version, w_id, path).await?;
+    if info.on_behalf_of.is_some()
+        && get_latest_flow_version_for_path(db, w_id, path).await? != Some(version)
+    {
+        info.on_behalf_of = None;
+    }
+    Ok(info)
+}
+
 pub async fn get_latest_flow_version_info_for_path<'e>(
     db_authed: Option<UserDbWithAuthed<'e, AuthedRef<'e>>>,
     db: &DB,

@@ -1,5 +1,6 @@
 //! Listing and reading workspace items, and the draft store the write tools share.
 
+use crate::app_icon::{draft_icon, icon_for_model};
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -60,7 +61,7 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
 //   flow              the `Flow` object (`path, summary, description, value, schema`, +
 //                     `version_id` when forked from a deploy)
 //   raw_app           `{summary, files, runnables, data, policy?, custom_path?, labels?,
-//                     parent_version?, draft_path?}` (`normalize_app_draft`)
+//                     icon?, parent_version?, draft_path?}` (`normalize_app_draft`)
 //   trigger_schedule  the schedule request body; `trigger_<kind>` that trigger's body
 //   resource          `{path, description, args, labels, wsSpecific, resource_type}`
 //   variable          `{path, variable: {value, is_secret, description}, labels,
@@ -466,6 +467,7 @@ pub(super) fn normalize_app_draft(value: &Value) -> Value {
         "policy",
         "custom_path",
         "labels",
+        "icon",
         "parent_version",
         "draft_path",
     ] {
@@ -797,6 +799,10 @@ pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -
     put(&mut out, "policy", or_fallback("policy"));
     put(&mut out, "custom_path", or_fallback("custom_path"));
     put(&mut out, "labels", or_fallback("labels"));
+    out.insert(
+        "icon".into(),
+        draft_icon(app.get("icon"), fallback.and_then(|f| f.get("icon"))),
+    );
     // The fork base: the head of a deployed app's versions, or what a draft already pinned.
     let head = app
         .get("versions")
@@ -938,6 +944,11 @@ pub(super) fn serialize_for_read(item: &Value, execution_mode: Option<Value>) ->
         ),
         Some("app") if item.get("value").is_some_and(|v| v.get("files").is_some()) => {
             copy(&mut out, &["type", "path", "summary"]);
+            put(
+                &mut out,
+                "icon",
+                non_null(item["value"].get("icon")).map(icon_for_model),
+            );
             out.insert("value".into(), summarize_app_value(&item["value"]));
             copy(&mut out, &["rawApp"]);
             put(
@@ -1855,6 +1866,11 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 put(&mut item, "summary", value.get("summary").cloned());
                 item.insert("value".into(), summarize_app_value(&value));
             }
+            put(
+                &mut item,
+                "icon",
+                non_null(app.get("icon")).map(icon_for_model),
+            );
             put(&mut item, "rawApp", app.get("raw_app").cloned());
             put(&mut item, "executionMode", mode);
             put(&mut item, "extraPerms", app.get("extra_perms").cloned());
@@ -2350,6 +2366,23 @@ mod tests {
         assert_eq!(
             normalize_app_draft(&draft).get("labels"),
             Some(&json!(["a"]))
+        );
+    }
+
+    #[test]
+    fn app_drafts_keep_a_removed_icon() {
+        // `null` removes the deployed icon; dropping it would bring the deployed one back.
+        let draft = json!({ "files": {}, "icon": null });
+        assert_eq!(normalize_app_draft(&draft).get("icon"), Some(&Value::Null));
+        let deployed =
+            json!({ "icon": { "kind": "lucide", "name": "rocket", "color": "#e11d48" } });
+        assert_eq!(
+            app_source_to_draft_value(&draft, Some(&deployed))["icon"],
+            Value::Null
+        );
+        assert_eq!(
+            app_source_to_draft_value(&json!({ "files": {} }), Some(&deployed))["icon"],
+            deployed["icon"]
         );
     }
 

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::db::ApiAuthed;
 
-use crate::{apps::AppWithLastVersion, db::DB, folders::Folder};
+use crate::{app_icon::WHOLE_ICON_SQL, apps::AppWithLastVersion, db::DB, folders::Folder};
 
 use windmill_api_auth::check_scopes;
 
@@ -1004,10 +1004,14 @@ pub(crate) async fn tarball_workspace(
 
     {
         let apps = sqlx::query_as::<_, AppWithLastVersion>(
-             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
+             const_format::concatcp!(
+            "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
              app.extra_perms, app_version.value,
-             app_version.created_at, app_version.created_by, app_version.raw_app, app.labels from app, app_version
-             WHERE app.workspace_id = $1 AND app_version.id = app.versions[array_upper(app.versions, 1)]",
+             app_version.created_at, app_version.created_by, app_version.raw_app, app.labels,
+            ", WHOLE_ICON_SQL, " AS icon
+             from app, app_version
+             WHERE app.workspace_id = $1 AND app_version.id = app.versions[array_upper(app.versions, 1)]"
+        ),
          )
          .bind(&w_id)
          .fetch_all(&mut *tx)
