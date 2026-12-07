@@ -157,8 +157,10 @@
 
 <!-- The route is what gives the app a height: nothing above it has one (`app.html` wraps the
      body in `display: contents`), and the viewer's own boxes are full-height. Styled
-     inline: a raw app renders here without app.css. -->
-<div style="height: 100vh; width: 100%">
+     inline: a raw app renders here without app.css. `flow-root` keeps a first child's top
+     margin (the sign-in and error screens' `mt-20`) inside this box: collapsed through it, the
+     margin shifts the body down and leaves a blank band above the page. -->
+<div style="height: 100vh; width: 100%; display: flow-root">
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}
