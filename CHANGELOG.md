@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.903.1](https://github.com/windmill-labs/windmill/compare/v1.903.0...v1.903.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* gate unix-only permission calls in sandbox rootfs cleanup ([#12964](https://github.com/windmill-labs/windmill/issues/12964)) ([d257e60](https://github.com/windmill-labs/windmill/commit/d257e6043de2b9ce620cb0a6b03f8bcc6f826e0b))
+* read the cached nativets bundle from the cache file, not the job-dir link ([#12978](https://github.com/windmill-labs/windmill/issues/12978)) ([3ae4830](https://github.com/windmill-labs/windmill/commit/3ae48309d2136feed73da77cc6de917cc284b122))
+
 ## [1.903.0](https://github.com/windmill-labs/windmill/compare/v1.902.5...v1.903.0) (2026-12-07)
 
 
