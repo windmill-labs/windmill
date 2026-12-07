@@ -22,7 +22,8 @@ export async function fetchContextualVariables(workspace: string): Promise<Recor
 			envVars[v.name] = v.value
 		}
 
-		// Create a fresh token with 15-minute expiration for the debugger
+		// The session's WM_TOKEN: bound to this workspace, short-lived, and without the caller's
+		// workspace admin rights, since the debugged script can hand it to anything it calls.
 		try {
 			const expirationDate = new Date(Date.now() + 15 * 60 * 1000)
 			const freshToken = await UserService.createToken({
@@ -30,8 +31,8 @@ export async function fetchContextualVariables(workspace: string): Promise<Recor
 					label: 'debugger-token',
 					expiration: expirationDate.toISOString(),
 					workspace_id: workspace,
-					// Stands in for the job's own WM_TOKEN, which carries the user's admin rights.
-					admin: true,
+					admin: false,
+					// Only a superadmin with no membership here needs it to reach the workspace at all.
 					super_admin: needsSuperAdminFor(workspace)
 				}
 			})
