@@ -172,11 +172,36 @@ pub fn validate_volume_name(name: &str) -> Result<(), String> {
 
 const ALLOWED_ABSOLUTE_PREFIXES: &[&str] = &["/tmp/", "/mnt/", "/opt/", "/home/", "/data/"];
 
+const MAX_VOLUME_TARGET_LEN: usize = 512;
+
+/// A target is held to a plain path: ASCII letters, digits, `.`, `_`, `-` and `/`
+/// separators, with no empty, `.` or `..` segments.
 pub fn validate_volume_target(target: &str) -> Result<(), String> {
-    if target.split('/').any(|seg| seg == "..") {
+    if target.is_empty() || target.len() > MAX_VOLUME_TARGET_LEN {
         return Err(format!(
-            "Volume target '{target}' contains '..' segments which is not allowed"
+            "Volume target must be 1-{MAX_VOLUME_TARGET_LEN} characters long"
         ));
+    }
+    if let Some(c) = target
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
+    {
+        return Err(format!(
+            "Volume target {target:?} contains {c:?}: only ASCII letters, digits, '/', '.', '_' and '-' are allowed"
+        ));
+    }
+    let segments = target.strip_prefix('/').unwrap_or(target).split('/');
+    for seg in segments {
+        if seg == ".." {
+            return Err(format!(
+                "Volume target '{target}' contains '..' segments which is not allowed"
+            ));
+        }
+        if seg.is_empty() || seg == "." {
+            return Err(format!(
+                "Volume target '{target}' must not contain empty or '.' path segments (no '//', './' or trailing '/')"
+            ));
+        }
     }
     if target.starts_with('/')
         && !ALLOWED_ABSOLUTE_PREFIXES
@@ -189,6 +214,27 @@ pub fn validate_volume_target(target: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Quote a string as an nsjail (protobuf text format) string literal, with the same
+/// output as `proto_str` in windmill-worker.
+pub fn nsjail_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for &b in s.as_bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b'{' | b'}' => out.push_str(&format!("\\{b:03o}")),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn validate_volume_mounts(mounts: &[VolumeMount]) -> Result<(), String> {
@@ -707,6 +753,34 @@ mod tests {
         assert!(validate_volume_target("../../etc").is_err());
         assert!(validate_volume_target("data/../../../etc").is_err());
         assert!(validate_volume_target("/tmp/../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn validate_target_accepts_only_plain_paths() {
+        assert!(validate_volume_target("/tmp/my-data_v2.0/cache").is_ok());
+        for target in [
+            "/tmp/a\"b",
+            "/tmp/a}b",
+            "/tmp/a b",
+            "/tmp/a\tb",
+            "/tmp/a\nb",
+            "/tmp/a\\b",
+            "/tmp/é",
+            "/tmp//a",
+            "/tmp/./a",
+            "/tmp/a/",
+            "/tmp/",
+            "",
+        ] {
+            assert!(validate_volume_target(target).is_err(), "{target:?}");
+        }
+        assert!(validate_volume_target(&format!("/tmp/{}", "a".repeat(600))).is_err());
+    }
+
+    #[test]
+    fn nsjail_str_encodes_quotes_braces_and_newlines() {
+        assert_eq!(nsjail_str("/tmp/data"), "\"/tmp/data\"");
+        assert_eq!(nsjail_str("a\"b{c}\n"), "\"a\\\"b\\173c\\175\\n\"");
     }
 
     #[test]
