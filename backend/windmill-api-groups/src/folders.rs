@@ -294,6 +294,7 @@ async fn create_folder(
             "Folder name can only contain alphanumeric characters, underscores, and hyphens"
         )));
     }
+    check_scopes(&authed, || format!("folders:write:f/{}", ng.name))?;
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
     let owner = username_to_permissioned_as(&authed.username);
     let owners = ng.owners.unwrap_or_else(|| vec![owner.clone()]);
@@ -435,6 +436,7 @@ async fn update_folder(
     Json(mut ng): Json<UpdateFolder>,
 ) -> Result<String> {
     use sql_builder::prelude::*;
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -801,6 +803,7 @@ async fn delete_folder(
     Extension(webhook): Extension<WebhookShared>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -880,6 +883,7 @@ async fn add_owner(
     Path((w_id, name)): Path<(String, String)>,
     Json(Owner { owner, .. }): Json<Owner>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
     crate::check_demo_workspace_restriction(&authed, &w_id, "Sharing")?;
     let mut tx = user_db.begin(&authed).await?;
 
@@ -958,6 +962,7 @@ async fn remove_owner(
     Path((w_id, name)): Path<(String, String)>,
     Json(Owner { owner, write }): Json<Owner>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
     // remove_owner with a `write` value is a grant path: it jsonb_set's the owner's
     // permission level into extra_perms (only write=None is a pure revoke), so the
     // demo-workspace sharing restriction must apply when a level is being set.

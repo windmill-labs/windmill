@@ -140,12 +140,10 @@ async fn test_folder_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
     assert_eq!(resp.status(), 200);
 
     // --- is_owner ---
-    let resp = authed(client().get(format!(
-        "{base}/is_owner/f/test_folder"
-    )))
-    .send()
-    .await
-    .unwrap();
+    let resp = authed(client().get(format!("{base}/is_owner/f/test_folder")))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
     resp.json::<bool>().await?;
 
@@ -162,5 +160,72 @@ async fn test_folder_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
         .unwrap();
     assert_eq!(resp.json::<bool>().await?, false);
 
+    Ok(())
+}
+
+/// The folder, ACL and draft routes take the object from the URL, so the token's path scope
+/// must be applied there and not only at the route's `domain:action`.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_folder_acl_draft_routes_follow_token_path_scope(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let w = format!("http://localhost:{port}/api/w/test-workspace");
+
+    for folder in ["allowed", "other"] {
+        let resp = authed(client().post(format!("{w}/folders/create")))
+            .json(&json!({ "name": folder }))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            200,
+            "create {folder}: {}",
+            resp.text().await?
+        );
+        let resp = authed(client().post(format!("{w}/drafts/update/script/f/{folder}/s")))
+            .json(&json!({ "value": { "content": "x" } }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200, "draft {folder}: {}", resp.text().await?);
+    }
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
+         (encode(sha256('PATH_TOKEN'::bytea), 'hex'), 'PATH_TOKE', 'PATH_TOKEN', 'test@windmill.dev', 'path', true,
+          ARRAY['folders:write:f/allowed', 'acls:write:f/allowed/*', 'drafts:read:f/allowed/*'])",
+    )
+    .execute(&db)
+    .await?;
+
+    for (folder, expected) in [("allowed", 200), ("other", 403)] {
+        let requests = [
+            client()
+                .post(folder_url(port, "addowner", folder))
+                .json(&json!({ "owner": "u/test-user-2" })),
+            client()
+                .post(format!("{w}/acls/add/folder/{folder}"))
+                .json(&json!({ "owner": "u/test-user-2", "write": true })),
+            client().get(format!("{w}/drafts/get_own/script/f/{folder}/s")),
+        ];
+        for request in requests {
+            let resp = request
+                .header("Authorization", "Bearer PATH_TOKEN")
+                .send()
+                .await?;
+            let url = resp.url().to_string();
+            assert_eq!(resp.status(), expected, "{url}: {}", resp.text().await?);
+        }
+    }
+    let listed: Vec<serde_json::Value> = client()
+        .get(format!("{w}/drafts/list"))
+        .header("Authorization", "Bearer PATH_TOKEN")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let paths: Vec<&str> = listed.iter().filter_map(|d| d["path"].as_str()).collect();
+    assert_eq!(paths, ["f/allowed/s"]);
     Ok(())
 }

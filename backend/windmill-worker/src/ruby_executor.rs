@@ -23,9 +23,9 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 use crate::{
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables, proto_str,
-        read_regular_file, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
-        script_envars, script_overrides, start_child_process, JobStagingDir, OccupancyMetrics,
-        DEV_CONF_NSJAIL,
+        read_regular_file, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp,
+        resolve_nsjail_tmp_mount_block, script_envars, script_overrides, start_child_process,
+        JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang,
     handle_child::{self},
@@ -665,7 +665,7 @@ async fn install<'a>(
         envs.clone(),
         get_reserved_variables(job, &client.token, conn, parent_runnable_path.clone()).await?,
     );
-    let nsjail_tmp_mount_block = resolve_nsjail_tmp_mount_block(&job_dir).await;
+    let nsjail_tmp = resolve_nsjail_tmp(&job_dir).await;
     par_install_language_dependencies_seq(
         InstallDeps::Flat(deps.clone()),
         "ruby",
@@ -753,7 +753,7 @@ async fn install<'a>(
                         .replace("{TARGET}", &proto_str(&dependency.path))
                         .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                         .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
-                        .replace("{TMP_MOUNT_BLOCK}", &nsjail_tmp_mount_block)
+                        .replace("{TMP_MOUNT_BLOCK}", &nsjail_tmp.mount_block())
                         .replace("#{DEV}", DEV_CONF_NSJAIL)
                         .replace(
                             "{ENVARS}",
