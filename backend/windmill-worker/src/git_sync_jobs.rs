@@ -129,6 +129,13 @@ fn runnable_name(file: &str) -> String {
     if let Some((name, _)) = file.split_once(".inline_script") {
         return name.to_string();
     }
+    // Inline extensions the script layout lacks (`LANGUAGE_EXTENSIONS` in the
+    // CLI's path assigner).
+    for ext in [".native.ts", ".frontend.js", ".playbook.yml", ".dbt.yaml"] {
+        if let Some(name) = file.strip_suffix(ext).filter(|n| !n.is_empty()) {
+            return name.to_string();
+        }
+    }
     script_stem(file)
         .or_else(|| file.rsplit_once('.').map(|(name, _)| name))
         .unwrap_or(file)
@@ -158,12 +165,16 @@ fn script_stem(file: &str) -> Option<&str> {
 /// `inner` is the file's path below the item's folder.
 fn folder_item_part(kind: &str, inner: &[&str]) -> Option<(&'static str, String)> {
     match (kind, inner) {
-        ("flow", [file]) if !file.starts_with("flow.") => Some(("steps", runnable_name(file))),
-        ("app", [file]) if !file.starts_with("app.") => Some(("runnables", runnable_name(file))),
+        ("flow", [file]) if !matches!(*file, "flow.yaml" | "flow.json") => {
+            Some(("steps", runnable_name(file)))
+        }
+        ("app", [file]) if !matches!(*file, "app.yaml" | "app.json") => {
+            Some(("runnables", runnable_name(file)))
+        }
         ("raw app", ["backend", rest @ ..]) if !rest.is_empty() => {
             Some(("backend runnables", runnable_name(&rest.join("/"))))
         }
-        ("raw app", [file]) if file.starts_with("raw_app.") => None,
+        ("raw app", [file]) if matches!(*file, "raw_app.yaml" | "raw_app.json") => None,
         ("raw app", _) => Some(("frontend", inner.join("/"))),
         _ => None,
     }
@@ -564,12 +575,13 @@ mod git_sync_check_tests {
             c("edited", "f/a/etl__flow/load.lock"),
             c("edited", "f/a/sync__flow/notify.lock"),
             c("edited", "f/a/dash__raw_app/raw_app.yaml"),
-            c("edited", "f/a/dash__raw_app/backend/save.ts"),
+            c("edited", "f/a/dash__raw_app/backend/save.native.ts"),
+            c("edited", "f/a/etl__flow/flow.inline_script.ts"),
             c("edited", "f/a/dash__raw_app/backend/save.yaml"),
             c("edited", "f/a/dash__raw_app/src/App.tsx"),
             c("edited", "f/a/dash__raw_app/src/index.css"),
         ]));
-        assert!(out.contains("- edited `f/a/etl` (steps: fetch, load)\n"));
+        assert!(out.contains("- edited `f/a/etl` (steps: fetch, flow, load)\n"));
         assert!(out.contains("- edited `f/a/sync` (lockfile only; steps: notify)\n"));
         assert!(out.contains("- edited `f/a/dash` (backend runnables: save; frontend: 2 files)"));
     }
