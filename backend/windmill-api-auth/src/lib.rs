@@ -1719,6 +1719,50 @@ pub fn get_perm_in_extra_perms_for_authed(
     }
 }
 
+/// Write access granted by the path itself: admin, the owner of `u/<name>` or `f/<folder>`,
+/// or a writer of the folder.
+async fn is_namespace_writer<'e>(
+    authed: &ApiAuthed,
+    path: &str,
+    w_id: &str,
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<bool> {
+    if authed.is_admin || require_owner_of_path(authed, path).is_ok() {
+        return Ok(true);
+    }
+    let mut parts = path.split('/');
+    if let (Some("f"), Some(folder)) = (parts.next(), parts.next()) {
+        let extra_perms = sqlx::query_scalar!(
+            "SELECT extra_perms FROM folder WHERE name = $1 AND workspace_id = $2",
+            folder,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?;
+        if let Some(perms) = extra_perms {
+            return Ok(get_perm_in_extra_perms_for_authed(perms, authed).unwrap_or(false));
+        }
+    }
+    Ok(false)
+}
+
+/// For the path an item is renamed to. The moved row keeps its own `extra_perms`, so whether
+/// the destination may be written is decided from the path alone.
+pub async fn require_rename_destination_writer<'e>(
+    authed: &ApiAuthed,
+    path: &str,
+    w_id: &str,
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<()> {
+    if is_namespace_writer(authed, path, w_id, db).await? {
+        Ok(())
+    } else {
+        Err(Error::NotAuthorized(format!(
+            "You don't have write permission at path {path}"
+        )))
+    }
+}
+
 pub async fn require_is_writer(
     authed: &ApiAuthed,
     path: &str,
@@ -1731,25 +1775,8 @@ pub async fn require_is_writer(
         return Ok(());
     }
     if !path.is_empty() {
-        if require_owner_of_path(authed, path).is_ok() {
+        if is_namespace_writer(authed, path, w_id, &db).await? {
             return Ok(());
-        }
-        if path.starts_with("f/") && path.split('/').count() >= 2 {
-            let folder = path.split('/').nth(1).unwrap();
-            let extra_perms = sqlx::query_scalar!(
-                "SELECT extra_perms FROM folder WHERE name = $1 AND workspace_id = $2",
-                folder,
-                w_id
-            )
-            .fetch_optional(&db)
-            .await?;
-            if let Some(perms) = extra_perms {
-                let is_folder_writer =
-                    get_perm_in_extra_perms_for_authed(perms, authed).unwrap_or(false);
-                if is_folder_writer {
-                    return Ok(());
-                }
-            }
         }
         let extra_perms = sqlx::query_scalar(query)
             .bind(path)

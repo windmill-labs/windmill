@@ -1864,6 +1864,10 @@ async fn create_script_internal<'c>(
                 // and re-registering them under that token's identity.
                 check_scopes(&authed, || format!("scripts:write:{}", ps.path))?;
                 require_owner_of_path(&authed, &ps.path)?;
+                windmill_api_auth::require_rename_destination_writer(
+                    &authed, &ns.path, &w_id, &mut *tx,
+                )
+                .await?;
             }
 
             let ph = {

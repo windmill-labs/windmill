@@ -1607,6 +1607,10 @@ async fn update_flow(
 
         if !authed.is_admin {
             require_owner_of_path(&authed, flow_path)?;
+            windmill_api_auth::require_rename_destination_writer(
+                &authed, &nf.path, &w_id, &mut *tx,
+            )
+            .await?;
         }
     }
 
