@@ -40702,7 +40702,7 @@ components:
           description: Background color, `#rrggbb`.
         src:
           type: string
-          description: Base64 PNG, JPEG or WebP data URL, up to 512 KB.
+          description: Base64 PNG, JPEG or WebP data URL, up to 64 KB.
         hash:
           type: string
       required:

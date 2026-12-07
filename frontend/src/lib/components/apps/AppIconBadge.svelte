@@ -3,6 +3,25 @@
 An app's icon at a given size: its Lucide icon on its color, or its image. Renders `fallback`
 when the icon cannot be drawn, so a caller passes the kind glyph it would show without one.
 -->
+<script module lang="ts">
+	import type { Component } from 'svelte'
+
+	// A glyph already loaded is handed over as a value, not a promise: `{#await}` shows its pending
+	// block for a frame even on a settled promise, which blinks the glyph on every switch.
+	const loadedGlyphs = new Map<string, Component<any> | undefined>()
+	function lucideGlyph(
+		name: string
+	): Component<any> | undefined | Promise<Component<any> | undefined> {
+		if (loadedGlyphs.has(name)) return loadedGlyphs.get(name)
+		return import('./lucideByName')
+			.then((m) => m.loadLucideIcon(name))
+			.then((glyph) => {
+				loadedGlyphs.set(name, glyph)
+				return glyph
+			})
+	}
+</script>
+
 <script lang="ts">
 	import type { Snippet } from 'svelte'
 	import { appIconImageSrc, type AppIcon } from './appIcon'
@@ -21,11 +40,7 @@ when the icon cannot be drawn, so a caller passes the kind glyph it would show w
 		fallback?: Snippet
 	} = $props()
 
-	const lucide = $derived(
-		icon.kind === 'lucide'
-			? import('./lucideByName').then((m) => m.loadLucideIcon(icon.name))
-			: undefined
-	)
+	const lucide = $derived(icon.kind === 'lucide' ? lucideGlyph(icon.name) : undefined)
 	const imageSrc = $derived(
 		icon.kind === 'image' ? appIconImageSrc(icon, workspace, path) : undefined
 	)
@@ -57,6 +72,8 @@ when the icon cannot be drawn, so a caller passes the kind glyph it would show w
 	<img
 		src={imageSrc}
 		alt=""
+		loading="lazy"
+		decoding="async"
 		class="block max-w-none shrink-0 rounded-[22%] object-cover"
 		style="width: {size}px; height: {size}px"
 		onerror={() => (failedSrc = imageSrc)}

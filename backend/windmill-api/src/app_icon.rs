@@ -20,8 +20,9 @@ use crate::{db::ApiAuthed, utils::check_scopes};
 /// SVG is not one: the image is served from the API's own origin, where an SVG opened on its own
 /// runs its scripts.
 const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
-/// The editor uploads a 512 px WebP of a few dozen KB; this bounds what any other client stores.
-const MAX_IMAGE_DATA_URL_LEN: usize = 512 * 1024;
+/// The editor lowers its encoding quality to fit (`MAX_ICON_DATA_URL_LENGTH` in `appIcon.ts`);
+/// this bounds what any other client stores.
+const MAX_IMAGE_DATA_URL_LEN: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]

@@ -7,7 +7,6 @@ transparent margins, for a wide logo.
 <script lang="ts">
 	import { ZoomIn, ZoomOut } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
-	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { appIconFromImage, type AppIcon, type IconSource } from '$lib/components/apps/appIcon'
 
@@ -147,71 +146,64 @@ transparent margins, for a wide logo.
 	</div>
 {/snippet}
 
-<Modal2
-	title="Crop the icon"
-	bind:isOpen={() => true, (open) => !open && onCancel()}
-	fixedWidth="xs"
-	fixedHeight="adaptive"
->
-	<div class="flex flex-col gap-4">
-		<!-- ARIA's `application` role is the one for a surface that handles its own pointer and
+<div class="flex flex-col gap-4">
+	<!-- ARIA's `application` role is the one for a surface that handles its own pointer and
 		     keys, but Svelte does not count it as interactive. -->
-		<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+	<div
+		class="relative mx-auto overflow-hidden rounded-md bg-surface-secondary touch-none select-none outline-none focus-visible:ring-2 focus-visible:ring-accent {drag
+			? 'cursor-grabbing'
+			: 'cursor-grab'}"
+		style="width: {SIDE + 2 * MARGIN}px; height: {SIDE + 2 * MARGIN}px"
+		role="application"
+		aria-label="Icon crop. Drag or use the arrow keys to move the image, scroll or press + and - to zoom."
+		tabindex="0"
+		{onpointerdown}
+		{onpointermove}
+		{onpointerup}
+		onpointercancel={onpointerup}
+		{onwheel}
+		{onkeydown}
+	>
+		<img
+			src={source.src}
+			alt=""
+			draggable="false"
+			class="pointer-events-none absolute max-w-none"
+			style="left: {MARGIN + placed.x}px; top: {MARGIN +
+				placed.y}px; width: {placed.width}px; height: {placed.height}px"
+		/>
+		<!-- The badge's own shape: everything outside it is dimmed, since the icon never shows it. -->
 		<div
-			class="relative mx-auto overflow-hidden rounded-md bg-surface-secondary touch-none select-none outline-none focus-visible:ring-2 focus-visible:ring-accent {drag
-				? 'cursor-grabbing'
-				: 'cursor-grab'}"
-			style="width: {SIDE + 2 * MARGIN}px; height: {SIDE + 2 * MARGIN}px"
-			role="application"
-			aria-label="Icon crop. Drag or use the arrow keys to move the image, scroll or press + and - to zoom."
-			tabindex="0"
-			{onpointerdown}
-			{onpointermove}
-			{onpointerup}
-			onpointercancel={onpointerup}
-			{onwheel}
-			{onkeydown}
-		>
-			<img
-				src={source.src}
-				alt=""
-				draggable="false"
-				class="pointer-events-none absolute max-w-none"
-				style="left: {MARGIN + placed.x}px; top: {MARGIN +
-					placed.y}px; width: {placed.width}px; height: {placed.height}px"
-			/>
-			<!-- The badge's own shape: everything outside it is dimmed, since the icon never shows it. -->
-			<div
-				class="pointer-events-none absolute rounded-[22%] ring-1 ring-white/80"
-				style="left: {MARGIN}px; top: {MARGIN}px; width: {SIDE}px; height: {SIDE}px; box-shadow: 0 0 0 {MARGIN +
-					SIDE}px rgb(0 0 0 / 0.5)"
-			></div>
-		</div>
+			class="pointer-events-none absolute rounded-[22%] ring-1 ring-white/80"
+			style="left: {MARGIN}px; top: {MARGIN}px; width: {SIDE}px; height: {SIDE}px; box-shadow: 0 0 0 {MARGIN +
+				SIDE}px rgb(0 0 0 / 0.5)"
+		></div>
+	</div>
 
-		<div class="flex items-center gap-2 px-6">
-			<ZoomOut size={14} class="shrink-0 text-secondary" />
-			<input
-				type="range"
-				class="grow"
-				aria-label="Zoom"
-				min={minZoom}
-				max={MAX_ZOOM}
-				step="0.01"
-				value={zoom}
-				oninput={(e) => zoomTo(+e.currentTarget.value)}
-			/>
-			<ZoomIn size={14} class="shrink-0 text-secondary" />
-		</div>
+	<div class="flex items-center gap-2 px-6">
+		<ZoomOut size={14} class="shrink-0 text-secondary" />
+		<input
+			type="range"
+			class="grow"
+			aria-label="Zoom"
+			min={minZoom}
+			max={MAX_ZOOM}
+			step="0.01"
+			value={zoom}
+			oninput={(e) => zoomTo(+e.currentTarget.value)}
+		/>
+		<ZoomIn size={14} class="shrink-0 text-secondary" />
+	</div>
 
-		<div class="flex items-center justify-between gap-3">
-			<div class="flex items-end gap-3">
-				{@render preview(48)}
-				{@render preview(18)}
-			</div>
-			<div class="flex gap-2">
-				<Button variant="default" unifiedSize="md" onclick={onCancel}>Cancel</Button>
-				<Button variant="accent" unifiedSize="md" onclick={apply}>Use image</Button>
-			</div>
+	<div class="flex items-center justify-between gap-3">
+		<div class="flex items-end gap-3">
+			{@render preview(48)}
+			{@render preview(18)}
+		</div>
+		<div class="flex gap-2">
+			<Button variant="default" unifiedSize="md" onclick={onCancel}>Cancel</Button>
+			<Button variant="accent" unifiedSize="md" onclick={apply}>Use image</Button>
 		</div>
 	</div>
-</Modal2>
+</div>

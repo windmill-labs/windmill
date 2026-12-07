@@ -133,8 +133,23 @@ export async function loadIconSource(file: File): Promise<IconSource> {
  *  square, which crops it, or leave margins, which stay transparent. */
 export type IconPlacement = { x: number; y: number; width: number; height: number }
 
+/** The server refuses a longer data URL (`MAX_IMAGE_DATA_URL_LEN` in `app_icon.rs`). */
+export const MAX_ICON_DATA_URL_LENGTH = 64 * 1024
+
+const ICON_QUALITIES = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3]
+
+/** The first encoding at a quality that fits under the server's limit, else the smallest tried. */
+function encodeToFit(canvas: HTMLCanvasElement, type: string): string {
+	let src = ''
+	for (const quality of ICON_QUALITIES) {
+		src = canvas.toDataURL(type, quality)
+		if (src.length <= MAX_ICON_DATA_URL_LENGTH) break
+	}
+	return src
+}
+
 /** The icon the app stores: the image placed in a 512 px square, in WebP where the browser
- * encodes it, so it stays a few dozen KB in every whole read of the app. */
+ * encodes it, at the highest quality that fits under the server's limit. */
 export function appIconFromImage(img: HTMLImageElement, at: IconPlacement): AppIcon {
 	const canvas = document.createElement('canvas')
 	canvas.width = canvas.height = ICON_SIDE
@@ -147,13 +162,18 @@ export function appIconFromImage(img: HTMLImageElement, at: IconPlacement): AppI
 		at.width * ICON_SIDE,
 		at.height * ICON_SIDE
 	)
-	const webp = canvas.toDataURL('image/webp', 0.9)
-	// A browser that cannot encode WebP returns a PNG, which runs to hundreds of KB for a photo.
-	if (webp.startsWith('data:image/webp') || webp.length < 200_000) {
+	// A browser that cannot encode WebP returns a PNG, which ignores the quality; a flat logo still
+	// fits that way and keeps its transparency, a photo goes to JPEG.
+	const webp = encodeToFit(canvas, 'image/webp')
+	if (webp.length <= MAX_ICON_DATA_URL_LENGTH) {
 		return { kind: 'image', src: webp }
 	}
 	ctx.globalCompositeOperation = 'destination-over'
 	ctx.fillStyle = '#ffffff'
 	ctx.fillRect(0, 0, ICON_SIDE, ICON_SIDE)
-	return { kind: 'image', src: canvas.toDataURL('image/jpeg', 0.9) }
+	const jpeg = encodeToFit(canvas, 'image/jpeg')
+	if (jpeg.length > MAX_ICON_DATA_URL_LENGTH) {
+		throw new Error('This image is too detailed to fit in an icon')
+	}
+	return { kind: 'image', src: jpeg }
 }

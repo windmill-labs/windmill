@@ -31,6 +31,7 @@
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 	import { onDestroy } from 'svelte'
 	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
+	import AppIconEditButton from './AppIconEditButton.svelte'
 	import { appIconFaviconHref, asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import { resetFavicon, setFavicon } from '$lib/favicon'
 
@@ -107,8 +108,33 @@
 		else if (faviconShown) resetFavicon()
 		faviconShown = !!href
 	}
+	// Saved straight to the deployed app, after a pause: the color input reports every step of a
+	// drag. `skip_draft_deletion` because an update otherwise drops the caller's editor draft.
+	let iconSave: { timer: ReturnType<typeof setTimeout>; next: AppIcon | undefined } | undefined
+	function editIcon(next: AppIcon | undefined) {
+		icon = next
+		void showIconInTab(next)
+		if (iconSave) clearTimeout(iconSave.timer)
+		iconSave = { timer: setTimeout(flushIconSave, 500), next }
+	}
+	async function flushIconSave() {
+		if (!iconSave) return
+		const { timer, next } = iconSave
+		clearTimeout(timer)
+		iconSave = undefined
+		try {
+			await AppService.updateApp({
+				workspace,
+				path,
+				requestBody: { icon: next ?? null, skip_draft_deletion: true }
+			})
+		} catch (e: any) {
+			sendUserToast('Could not save the icon: ' + (e?.body ?? e?.message ?? e), true)
+		}
+	}
 	onDestroy(() => {
 		destroyed = true
+		void flushIconSave()
 		if (faviconShown) resetFavicon()
 	})
 	let editHref = $derived(`/${isRawApp ? 'apps_raw' : 'apps'}/edit/${path}?nodraft=true`)
@@ -328,14 +354,16 @@
 <!-- The band names the app for whoever opened it, write access or not: the route alone registers
      no item, and the breadcrumb would fall back to the section name "Apps". -->
 {#snippet headerIcon(size: number)}
-	{#if icon}
+	{#if showEdit}
+		<AppIconEditButton bind:icon={() => icon, editIcon} {workspace} {path} {size} />
+	{:else if icon}
 		<ItemIcon kind="app" {icon} {workspace} {path} {size} badgeSize={size} />
 	{/if}
 {/snippet}
 
 {#if ownsPageHeader}
 	<PageHeaderContent
-		item={{ kind: 'app', path, summary, icon: icon ? headerIcon : undefined }}
+		item={{ kind: 'app', path, summary, icon: icon || showEdit ? headerIcon : undefined }}
 		actions={(showEdit || showShare) && !menuHidden ? headerActions : undefined}
 		separator="always"
 	/>

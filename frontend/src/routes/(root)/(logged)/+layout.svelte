@@ -833,8 +833,25 @@
 		})
 	})
 
-	async function loadFavorites() {
+	// Home reloads them on each visit, since a deploy elsewhere can change a starred app's icon or
+	// summary; a reload asked for while one is out for the same workspace joins it.
+	let favoritesLoading: { workspace: string; done: Promise<void> } | undefined
+	favoriteManager.reload = () => {
 		const workspace = $workspaceStore ?? ''
+		if (favoritesLoading?.workspace === workspace) return favoritesLoading.done
+		return loadFavorites()
+	}
+
+	function loadFavorites(): Promise<void> {
+		const workspace = $workspaceStore ?? ''
+		const done = loadFavoritesOnce(workspace).finally(() => {
+			if (favoritesLoading?.done === done) favoritesLoading = undefined
+		})
+		favoritesLoading = { workspace, done }
+		return done
+	}
+
+	async function loadFavoritesOnce(workspace: string) {
 		try {
 			await loadFavoritesFor(workspace)
 		} catch (e) {

@@ -75,6 +75,7 @@
 	import LazyModePanel from './contextPanel/LazyModePanel.svelte'
 	import type { DiffDrawerI } from '$lib/components/diff_drawer'
 	import AppSettingsDrawer from './AppSettingsDrawer.svelte'
+	import AppIconEditButton from './AppIconEditButton.svelte'
 	import DeployButton from '$lib/components/DeployButton.svelte'
 	import { updatePolicy } from './appPolicy'
 	import { appDraftSettings, withoutSharedPolicySettings } from './appDraftSettings'
@@ -1126,6 +1127,7 @@
 			path: pathSnapshot ?? (newEditedPath || $appPath || newPath || undefined),
 			summary: $summary,
 			summaryContent: appSummary,
+			icon: appIconTrigger,
 			pathTrigger: appPathTrigger
 		}}
 		actions={appHeaderActions}
@@ -1144,6 +1146,7 @@
 	     min-w-0 (not flex-1) so justify-between still positions the panel-hide
 	     buttons between the identity and the actions. -->
 		<div class="flex flex-row gap-2 items-center min-w-0">
+			{@render appIconTrigger(18)}
 			<div class="min-w-0 overflow-hidden">
 				<EditorHeader
 					bind:summary={$summary}
@@ -1177,6 +1180,10 @@
 		savedPath={$appPath || newPath || undefined}
 		kind="app"
 	/>
+{/snippet}
+
+{#snippet appIconTrigger(size: number)}
+	<AppIconEditButton bind:icon path={$appPath || newEditedPath} {size} />
 {/snippet}
 
 {#snippet appSummary()}
@@ -1335,6 +1342,7 @@
 				{loadedFromDraft}
 				{othersDraftsCount}
 				{onOpenOthersDrafts}
+				reserveLabel
 			/>
 		</div>
 	{/if}

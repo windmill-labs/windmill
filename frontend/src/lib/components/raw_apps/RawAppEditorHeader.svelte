@@ -66,6 +66,7 @@
 	import DropdownV2 from '../DropdownV2.svelte'
 	import { stateSnapshot } from '$lib/svelte5Utils.svelte'
 	import AppSettingsDrawer from '../apps/editor/AppSettingsDrawer.svelte'
+	import AppIconEditButton from '../apps/editor/AppIconEditButton.svelte'
 	import type { AppIcon } from '../apps/appIcon'
 	import DeployButton from '$lib/components/DeployButton.svelte'
 	import type { Runnable } from './RawAppInlineScriptRunnable.svelte'
@@ -1125,6 +1126,7 @@
 			path: pathSnapshot ?? (newEditedPath || appPath || newPath || undefined),
 			summary,
 			summaryContent: appSummary,
+			icon: appIconTrigger,
 			pathTrigger: rawAppPathTrigger
 		}}
 		actions={rawAppHeaderActions}
@@ -1146,6 +1148,7 @@
 	     un-pinned) action group, hiding the autosave cloud. -->
 		<div class="flex flex-row gap-2 items-center min-w-0">
 			{@render sidebarToggle()}
+			{@render appIconTrigger(18)}
 			<div class="min-w-0 overflow-hidden">
 				<EditorHeader
 					bind:summary
@@ -1193,6 +1196,7 @@
 			{othersDraftsCount}
 			{onOpenOthersDrafts}
 			compact={narrowTopbar}
+			reserveLabel
 		/>
 	{/if}
 {/snippet}
@@ -1220,6 +1224,10 @@
 		kind="app"
 		workspaceId={autosaveWorkspace}
 	/>
+{/snippet}
+
+{#snippet appIconTrigger(size: number)}
+	<AppIconEditButton bind:icon path={appPath || newEditedPath} workspace={opWorkspace} {size} />
 {/snippet}
 
 {#snippet appSummary()}

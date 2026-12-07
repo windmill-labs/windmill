@@ -6,9 +6,11 @@
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import IconSelectInput from './settingsPanel/inputEditor/IconSelectInput.svelte'
 	import AppIconBadge from '$lib/components/apps/AppIconBadge.svelte'
+	import WorkspaceItemKindIcon from '$lib/components/WorkspaceItemKindIcon.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import AppIconCropModal from './AppIconCropModal.svelte'
+	import { onDestroy } from 'svelte'
+	import AppIconCrop from './AppIconCrop.svelte'
 	import {
 		defaultIconColor,
 		loadIconSource,
@@ -82,6 +84,8 @@
 		if (cropping) URL.revokeObjectURL(cropping.src)
 		cropping = undefined
 	}
+	// Closing the popover mid-crop unmounts the setting without Cancel.
+	onDestroy(closeCrop)
 
 	function applyCrop(next: AppIcon) {
 		icon = next
@@ -92,57 +96,64 @@
 </script>
 
 <Label label="Icon" tooltip="Shown on the home page, in the app's header and in its browser tab.">
-	<div class="flex items-start gap-3">
-		{#if icon}
-			<AppIconBadge {icon} {workspace} {path} size={48} />
-		{/if}
-		<div class="flex flex-col gap-2 min-w-0 grow">
-			<ToggleButtonGroup selected={kind} onSelected={(v) => choose(v as Kind)} noWFull>
-				{#snippet children({ item })}
-					<ToggleButton value="none" label="None" small {item} />
-					<ToggleButton value="lucide" label="Icon" small {item} />
-					<ToggleButton value="image" label="Image" small {item} />
-				{/snippet}
-			</ToggleButtonGroup>
-			{#if kind === 'lucide'}
-				<div class="flex items-center gap-2">
-					<div class="min-w-0">
-						<IconSelectInput
-							bind:value={() => lucide.name, (v) => v && setLucide({ name: v })}
-							floatingConfig={{ strategy: 'fixed', placement: 'bottom-start' }}
-						/>
-					</div>
-					<input
-						type="color"
-						class="!w-16 h-8 shrink-0 cursor-pointer"
-						aria-label="Icon color"
-						value={lucide.color}
-						oninput={(e) => setLucide({ color: e.currentTarget.value })}
-					/>
-				</div>
-			{:else if kind === 'image'}
-				<div class="flex items-center gap-2">
-					<Button
-						unifiedSize="sm"
-						variant="default"
-						startIcon={{ icon: Upload }}
-						onclick={() => fileInput?.click()}
-						>{icon?.kind === 'image' ? 'Replace image' : 'Upload image'}</Button
-					>
-					<span class="text-2xs text-secondary">PNG, JPG, WebP or SVG</span>
-				</div>
-				<input
-					bind:this={fileInput}
-					type="file"
-					accept="image/png,image/jpeg,image/svg+xml,image/webp"
-					class="hidden no-default-style"
-					onchange={(e) => upload(e.currentTarget)}
-				/>
+	{#if cropping}
+		<AppIconCrop source={cropping} onApply={applyCrop} onCancel={closeCrop} />
+	{:else}<div class="flex items-start gap-3">
+			<!-- Always 48px, so switching kinds never moves the toggle. -->
+			{#if icon}
+				<AppIconBadge {icon} {workspace} {path} size={48}>
+					{#snippet fallback()}<WorkspaceItemKindIcon kind="app" size={48} />{/snippet}
+				</AppIconBadge>
+			{:else}
+				<span
+					class="flex h-12 w-12 shrink-0 items-center justify-center rounded-[22%] bg-surface-secondary"
+				>
+					<WorkspaceItemKindIcon kind="app" size={32} />
+				</span>
 			{/if}
-		</div>
-	</div>
+			<div class="flex flex-col gap-2 min-w-0 grow">
+				<ToggleButtonGroup selected={kind} onSelected={(v) => choose(v as Kind)} noWFull>
+					{#snippet children({ item })}
+						<ToggleButton value="none" label="Default" small {item} />
+						<ToggleButton value="lucide" label="Icon" small {item} />
+						<ToggleButton value="image" label="Image" small {item} />
+					{/snippet}
+				</ToggleButtonGroup>
+				<!-- One fixed height for every kind, Default's empty row included, so the popover
+					keeps its size when the kind changes. -->
+				<div class="flex h-8 items-center gap-2">
+					{#if kind === 'lucide'}
+						<div class="min-w-0">
+							<IconSelectInput
+								bind:value={() => lucide.name, (v) => v && setLucide({ name: v })}
+								floatingConfig={{ strategy: 'fixed', placement: 'bottom-start' }}
+							/>
+						</div>
+						<input
+							type="color"
+							class="!w-16 h-8 shrink-0 cursor-pointer"
+							aria-label="Icon color"
+							value={lucide.color}
+							oninput={(e) => setLucide({ color: e.currentTarget.value })}
+						/>
+					{:else if kind === 'image'}
+						<Button
+							unifiedSize="sm"
+							variant="default"
+							startIcon={{ icon: Upload }}
+							onclick={() => fileInput?.click()}
+							>{icon?.kind === 'image' ? 'Replace image' : 'Upload image'}</Button
+						>
+						<span class="text-2xs text-secondary">PNG, JPG, WebP or SVG</span>
+						<input
+							bind:this={fileInput}
+							type="file"
+							accept="image/png,image/jpeg,image/svg+xml,image/webp"
+							class="hidden no-default-style"
+							onchange={(e) => upload(e.currentTarget)}
+						/>
+					{/if}
+				</div>
+			</div>
+		</div>{/if}
 </Label>
-
-{#if cropping}
-	<AppIconCropModal source={cropping} onApply={applyCrop} onCancel={closeCrop} />
-{/if}
