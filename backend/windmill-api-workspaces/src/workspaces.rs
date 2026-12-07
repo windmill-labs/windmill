@@ -3579,6 +3579,20 @@ fn ensure_cli_password_auth(pg_db: &PgDatabase) -> Result<()> {
     }
 }
 
+/// A Postgres client CLI started with an empty environment but for `PATH` and the system trust
+/// store's location, so only the `PG*` settings the caller sets steer it: none of the server's
+/// own (`PGSERVICE`, `PGPASSFILE`, `PSQLRC`, `PGHOST`, ...) reaches a database a resource names.
+fn pg_cli(program: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.env_clear();
+    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd
+}
+
 /// A pg_dump invocation against `pg_db` writing to `dump_path`, carrying the connection settings
 /// the CLI reads from the environment. The returned file, when there is one, holds the root
 /// certificate the command points at and must outlive it.
@@ -3592,7 +3606,7 @@ fn pg_dump_command(
     let port = pg_db.port.unwrap_or(5432).to_string();
     let user = pg_db.login_name();
 
-    let mut cmd = tokio::process::Command::new("pg_dump");
+    let mut cmd = pg_cli("pg_dump");
     cmd.arg(if opts.archive {
         "--format=custom"
     } else {
@@ -3638,7 +3652,7 @@ fn pg_dump_command(
 
 /// `--filter` is pg_dump 17's: an older client would refuse it as an unknown option.
 async fn ensure_pg_dump_filters() -> Result<()> {
-    let output = tokio::process::Command::new("pg_dump")
+    let output = pg_cli("pg_dump")
         .arg("--version")
         .output()
         .await
@@ -3687,7 +3701,7 @@ pub(crate) async fn pg_dump_database(
 /// What a [`PgDumpOptions::archive`] dump holds, one entry a line as `pg_restore --list` prints
 /// it: `<id>; <catalog oid> <object oid> <type> <schema> <name> <owner>`, `;` starting a comment.
 pub(crate) async fn pg_restore_list(archive: &DumpFile) -> Result<String> {
-    let output = tokio::process::Command::new("pg_restore")
+    let output = pg_cli("pg_restore")
         .arg("--list")
         .arg(&archive.path)
         .output()
@@ -3713,7 +3727,7 @@ pub(crate) async fn pg_restore_script(
     no_acl: bool,
 ) -> Result<DumpFile> {
     let script = DumpFile::new()?;
-    let mut cmd = tokio::process::Command::new("pg_restore");
+    let mut cmd = pg_cli("pg_restore");
     cmd.arg("--file").arg(&script.path);
     if let Some(list) = list {
         cmd.arg("--use-list").arg(list);
@@ -3844,7 +3858,7 @@ async fn comment_out_unsupported_settings(
 /// from the environment.
 fn psql_command(pg_db: &PgDatabase) -> Result<(tokio::process::Command, Option<DumpFile>)> {
     ensure_cli_password_auth(pg_db)?;
-    let mut cmd = tokio::process::Command::new("psql");
+    let mut cmd = pg_cli("psql");
     cmd.arg("--host")
         .arg(&pg_db.host)
         .arg("--port")
@@ -4040,6 +4054,26 @@ mod pg_dbname_env_tests {
     }
 }
 
+#[cfg(test)]
+mod restricted_replay_tests {
+    use super::{dump_opens_restricted, DumpFile};
+
+    async fn opens_restricted(dump: &str) -> bool {
+        let file = DumpFile::new().unwrap();
+        std::fs::write(&file.path, dump).unwrap();
+        dump_opens_restricted(&file).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_dump_opening_with_restrict_is_replayed() {
+        let body = "SET statement_timeout = 0;\n\nCREATE TABLE public.t (id integer);\n";
+        assert!(opens_restricted(&format!("--\n-- dump\n--\n\n\\restrict k1\n\n{body}")).await);
+        assert!(!opens_restricted(&format!("--\n-- dump\n--\n\n{body}")).await);
+        // The line counts only in the preamble, where pg_dump writes it.
+        assert!(!opens_restricted(&format!("{body}\\restrict k1\n")).await);
+    }
+}
+
 /// GUC names the server backing `pg_db` knows about.
 ///
 /// Asked through psql rather than a tokio-postgres connection so the lookup reaches
@@ -4072,6 +4106,64 @@ async fn server_setting_names(pg_db: &PgDatabase) -> Result<HashSet<String>> {
         .collect())
 }
 
+/// The dump's text comes from a server a resource names, so psql must replay it in restricted
+/// mode: pg_dump and pg_restore (17.6, 16.10, 15.14, 14.19, 13.22 and later) open the script with
+/// `\restrict <key>`, and a psql that knows the command then runs no other meta-command before the
+/// matching `\unrestrict`. Both halves are required: an older psql would not honor the line, and a
+/// script without it is not restricted at all.
+async fn ensure_restricted_replay(dump_file: &DumpFile) -> Result<()> {
+    static PSQL_RESTRICTS: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    let psql_restricts = *PSQL_RESTRICTS
+        .get_or_try_init(|| async {
+            let output = pg_cli("psql")
+                .arg("--help=commands")
+                .output()
+                .await
+                .map_err(|e| Error::internal_err(format!("Failed to execute psql: {}", e)))?;
+            Ok::<_, Error>(String::from_utf8_lossy(&output.stdout).contains("\\restrict"))
+        })
+        .await?;
+    if !psql_restricts {
+        return Err(Error::BadRequest(
+            "Importing a database needs a psql supporting \\restrict (17.6, 16.10, 15.14, 14.19, \
+             13.22 or later) on the Windmill server"
+                .to_string(),
+        ));
+    }
+    if !dump_opens_restricted(dump_file).await? {
+        return Err(Error::BadRequest(
+            "The dump does not start with \\restrict: importing a database needs pg_dump and \
+             pg_restore 17.6, 16.10, 15.14, 14.19, 13.22 or later on the Windmill server"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the preamble of `dump_file` holds a `\restrict` line.
+async fn dump_opens_restricted(dump_file: &DumpFile) -> Result<bool> {
+    use tokio::io::AsyncBufReadExt;
+
+    let file = tokio::fs::File::open(&dump_file.path)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to open dump file: {}", e)))?;
+    let mut reader = tokio::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| Error::internal_err(format!("Failed to read dump file: {}", e)))?;
+        if read == 0 || !is_dump_preamble_line(&line) {
+            return Ok(false);
+        }
+        if line.trim_ascii_start().starts_with(b"\\restrict ") {
+            return Ok(true);
+        }
+    }
+}
+
 /// Import a pg_dump file into a target database using psql.
 ///
 /// Left to its defaults psql reports a failed statement, carries on and still exits 0,
@@ -4082,6 +4174,7 @@ async fn server_setting_names(pg_db: &PgDatabase) -> Result<HashSet<String>> {
 /// Authorization: none. Writes into `target_db` with the credentials it carries; callers MUST have
 /// authorized writing to that database.
 pub(crate) async fn pg_import_dump(target_db: &PgDatabase, dump_file: &DumpFile) -> Result<()> {
+    ensure_restricted_replay(dump_file).await?;
     let supported_settings = server_setting_names(target_db).await?;
     comment_out_unsupported_settings(dump_file, &supported_settings).await?;
 
