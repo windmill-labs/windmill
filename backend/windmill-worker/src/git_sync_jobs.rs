@@ -111,20 +111,165 @@ fn job_run_url(base_url: &str, job_id: &uuid::Uuid, workspace_id: &str) -> Optio
     (!base.is_empty()).then(|| format!("{base}/run/{job_id}?workspace={workspace_id}"))
 }
 
-fn format_change_list(changes: &[(String, String)]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (change_type, path) in changes.iter().take(100) {
-        lines.push(format!("- `{}` {}", change_type, path));
+/// One workspace item touched by a diff, however many of its files changed.
+#[derive(Debug, PartialEq)]
+struct ChangedItem {
+    change: String,
+    kind: &'static str,
+    path: String,
+    lockfile_only: bool,
+}
+
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "ts", "py", "go", "sh", "sql", "gql", "ps1", "js", "php", "rs", "cs", "nu", "java", "rb", "r",
+];
+
+/// Maps a file path from the CLI's sync output to `(kind, item path, is a lockfile)`,
+/// following the CLI's repo layout (`getTypeStrFromPath`). A path it does not
+/// recognize stays a file of its own, so nothing in the diff is ever hidden.
+fn item_of_path(path: &str) -> (&'static str, String, bool) {
+    const FOLDER_SUFFIXES: &[(&str, &str)] = &[
+        (".flow", "flow"),
+        ("__flow", "flow"),
+        (".raw_app", "raw app"),
+        ("__raw_app", "raw app"),
+        (".app", "app"),
+        ("__app", "app"),
+        ("__mod", "script"),
+        ("__dbt", "script"),
+        (".fileset", "resource"),
+    ];
+    let path = path.replace('\\', "/");
+    let segments: Vec<&str> = path.split('/').collect();
+    let (base, dir) = segments.split_last().expect("split yields one segment");
+    for (i, seg) in dir.iter().enumerate() {
+        for (suffix, kind) in FOLDER_SUFFIXES {
+            if let Some(name) = seg.strip_suffix(suffix).filter(|n| !n.is_empty()) {
+                let mut item = segments[..i].to_vec();
+                item.push(name);
+                return (kind, item.join("/"), false);
+            }
+        }
     }
-    if changes.len() > 100 {
-        lines.push(format!("- ... and {} more", changes.len() - 100));
+    if path.starts_with("dependencies/") {
+        return ("workspace dependencies", path, false);
     }
-    lines
+    let dir = dir.join("/");
+    let join = |name: &[&str]| {
+        let name = name.join(".");
+        if dir.is_empty() {
+            name
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    let parts: Vec<&str> = base.split('.').collect();
+    let n = parts.len();
+    if n >= 4 && parts[n - 3] == "resource" && parts[n - 2] == "file" {
+        return ("resource", join(&parts[..n - 3]), false);
+    }
+    if n >= 2 && SCRIPT_EXTENSIONS.contains(&parts[n - 1]) {
+        return ("script", join(&parts[..n - 1]), false);
+    }
+    if n >= 3 && matches!(parts[n - 1], "yaml" | "yml" | "json" | "lock") {
+        let is_lock = parts[n - 1] == "lock";
+        let kind = match parts[n - 2] {
+            "meta" if parts[n - 3] == "folder" => return ("folder", dir, false),
+            "script" | "playbook" => "script",
+            "variable" => "variable",
+            "resource" => "resource",
+            "resource-type" => "resource type",
+            "app" => "app",
+            "custom_path" => "custom path",
+            "schedule" => "schedule",
+            "user" => "user",
+            "group" => "group",
+            t if t.ends_with("_trigger") => "trigger",
+            _ => return ("file", path, false),
+        };
+        return (kind, join(&parts[..n - 2]), is_lock);
+    }
+    ("file", path, false)
+}
+
+/// Collapses the per-file changes into one entry per item, sorted by kind then path.
+fn group_changes(changes: &[(String, String)]) -> Vec<ChangedItem> {
+    let mut items: Vec<ChangedItem> = Vec::new();
+    for (change, path) in changes {
+        let (kind, item_path, is_lock) = item_of_path(path);
+        match items
+            .iter_mut()
+            .find(|i| i.kind == kind && i.path == item_path)
+        {
+            Some(item) => {
+                if item.change != *change {
+                    item.change = "edited".to_string();
+                }
+                item.lockfile_only &= is_lock;
+            }
+            None => items.push(ChangedItem {
+                change: change.clone(),
+                kind,
+                path: item_path,
+                lockfile_only: is_lock,
+            }),
+        }
+    }
+    items.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
+    items
+}
+
+/// The first items stay visible; the rest fold into a `<details>` block, which
+/// both GitHub and GitLab render in comments and check summaries.
+fn format_change_list(items: &[ChangedItem]) -> String {
+    const VISIBLE: usize = 15;
+    const MAX: usize = 200;
+    let line = |i: &ChangedItem| {
+        let icon = match i.change.as_str() {
+            "added" => "➕",
+            "deleted" => "🗑️",
+            "edited" => "✏️",
+            other => other,
+        };
+        let note = if i.lockfile_only && i.change == "edited" {
+            " (lockfile only)"
+        } else {
+            ""
+        };
+        format!("- {icon} {} `{}`{note}", i.kind, i.path)
+    };
+    let mut out: Vec<String> = items.iter().take(VISIBLE).map(line).collect();
+    if items.len() > VISIBLE {
+        out.push(format!(
+            "\n<details><summary>and {} more</summary>\n",
+            items.len() - VISIBLE
+        ));
+        out.extend(items.iter().skip(VISIBLE).take(MAX - VISIBLE).map(line));
+        if items.len() > MAX {
+            out.push(format!("- and {} more", items.len() - MAX));
+        }
+        out.push("\n</details>".to_string());
+    }
+    out.join("\n")
+}
+
+/// "3 changes" or, when items span several files each, "3 changes (7 files)".
+fn change_count(items: &[ChangedItem], files: usize) -> String {
+    let n = items.len();
+    let s = if n == 1 { "change" } else { "changes" };
+    if files == n {
+        format!("{n} {s}")
+    } else {
+        format!("{n} {s} ({files} files)")
+    }
 }
 
 #[cfg(test)]
 mod git_sync_check_tests {
-    use super::{format_change_list, job_run_url, parse_git_sync_changes, parse_pr_check_error};
+    use super::{
+        change_count, format_change_list, group_changes, job_run_url, parse_git_sync_changes,
+        parse_pr_check_error,
+    };
 
     #[test]
     fn job_run_url_is_none_without_a_base_url() {
@@ -180,13 +325,52 @@ mod git_sync_check_tests {
     }
 
     #[test]
-    fn format_truncates_over_100() {
-        let changes: Vec<(String, String)> = (0..150)
-            .map(|i| ("edited".to_string(), format!("f/{i}")))
+    fn changes_group_by_item() {
+        let c = |t: &str, p: &str| (t.to_string(), p.to_string());
+        let items = group_changes(&[
+            c("edited", "f/a/charge.ts"),
+            c("edited", "f/a/charge.script.yaml"),
+            c("edited", "f/a/charge.script.lock"),
+            c("edited", "f/a/deps.script.lock"),
+            c("added", "f/a/nightly__flow/flow.yaml"),
+            c("added", "f/a/nightly__flow/step.inline_script.ts"),
+            c("deleted", "f/a/dash.raw_app/index.tsx"),
+            c("added", "f/a/new.py"),
+            c("edited", "f/a/new.script.yaml"),
+            c("edited", "f/a/hook.http_trigger.yaml"),
+            c("edited", "f/a/folder.meta.yaml"),
+            c("edited", "locks/x.lock"),
+        ]);
+        let got: Vec<_> = items
+            .iter()
+            .map(|i| (i.change.as_str(), i.kind, i.path.as_str(), i.lockfile_only))
             .collect();
-        let lines = format_change_list(&changes);
-        assert_eq!(lines.len(), 101);
-        assert_eq!(lines.last().unwrap(), "- ... and 50 more");
+        assert_eq!(
+            got,
+            vec![
+                ("edited", "file", "locks/x.lock", false),
+                ("added", "flow", "f/a/nightly", false),
+                ("edited", "folder", "f/a", false),
+                ("deleted", "raw app", "f/a/dash", false),
+                ("edited", "script", "f/a/charge", false),
+                ("edited", "script", "f/a/deps", true),
+                ("edited", "script", "f/a/new", false),
+                ("edited", "trigger", "f/a/hook", false),
+            ]
+        );
+        assert_eq!(change_count(&items, 12), "8 changes (12 files)");
+    }
+
+    #[test]
+    fn long_lists_fold_past_the_visible_items() {
+        let changes: Vec<(String, String)> = (0..250)
+            .map(|i| ("edited".to_string(), format!("f/a/s{i:03}.ts")))
+            .collect();
+        let out = format_change_list(&group_changes(&changes));
+        let (visible, folded) = out.split_once("<details>").unwrap();
+        assert_eq!(visible.matches("\n- ").count() + 1, 15);
+        assert!(folded.starts_with("<summary>and 235 more</summary>"));
+        assert!(folded.contains("- and 50 more"));
     }
 }
 
@@ -777,18 +961,25 @@ async fn maybe_post_git_sync_check(
                     ),
                 ),
                 Some((changes, settings_changed)) => {
-                    let mut lines = vec![format!(
-                        "Deployed {} change(s) to `{}`:\n",
-                        changes.len(),
-                        workspace_id
-                    )];
-                    lines.extend(format_change_list(&changes));
+                    let items = group_changes(&changes);
+                    let mut lines = vec![
+                        format!(
+                            "Deployed {} to `{}`:\n",
+                            change_count(&items, changes.len()),
+                            workspace_id
+                        ),
+                        format_change_list(&items),
+                    ];
                     if settings_changed {
                         lines.push("\nWorkspace settings also changed.".to_string());
                     }
                     (
                         "success",
-                        format!("Deployed {} change(s) to {}", changes.len(), workspace_id),
+                        format!(
+                            "Deployed {} to {}",
+                            change_count(&items, items.len()),
+                            workspace_id
+                        ),
                         lines.join("\n"),
                     )
                 }
@@ -846,11 +1037,14 @@ async fn maybe_post_git_sync_check(
                     ),
                 ),
                 Some((changes, settings_changed)) => {
-                    let mut lines = vec![format!(
-                        "Merging this branch would apply {} change(s) to the workspace:\n",
-                        changes.len()
-                    )];
-                    lines.extend(format_change_list(&changes));
+                    let items = group_changes(&changes);
+                    let mut lines = vec![
+                        format!(
+                            "Merging this branch would apply {} to the workspace:\n",
+                            change_count(&items, changes.len())
+                        ),
+                        format_change_list(&items),
+                    ];
                     if settings_changed {
                         lines.push(match check.wmill_yaml_changed {
                             Some(true) => "\nThis branch changes wmill.yaml: pulling also applies the updated workspace settings.".to_string(),
@@ -860,7 +1054,7 @@ async fn maybe_post_git_sync_check(
                     }
                     (
                         "neutral",
-                        format!("{} change(s) to deploy", changes.len()),
+                        format!("{} to deploy", change_count(&items, items.len())),
                         lines.join("\n"),
                     )
                 }
@@ -910,7 +1104,7 @@ async fn maybe_post_git_sync_check(
                 .map(|url| format!("\n| **Job** | [See the logs]({url}) |"))
                 .unwrap_or_default();
             let body = format!(
-                "{marker}\n### Windmill deploy preview\n\n| | |\n|---|---|\n| **Workspace** | `{workspace_id}` |\n| **Status** | {title} |\n| **Commit** | `{head}` |{job_row}\n\n<details><summary>Details</summary>\n\n{summary}\n\n</details>"
+                "{marker}\n### Windmill deploy preview\n\n| | |\n|---|---|\n| **Workspace** | `{workspace_id}` |\n| **Status** | {title} |\n| **Commit** | `{head}` |{job_row}\n\n{summary}"
             );
             if let Err(e) = windmill_common::git_sync_ee::upsert_pr_comment(
                 db,
