@@ -41,11 +41,11 @@ pub fn parse_r_signature(code: &str) -> anyhow::Result<MainArgSignature> {
 }
 
 /// Extract the packages R code depends on: `library()`, `require()`, `requireNamespace()`,
-/// `loadNamespace()` and `pkg::fun` / `pkg:::fun`. Returns a newline-separated, sorted list.
+/// `loadNamespace()` (also written `base::library()` and so on) and `pkg::fun` / `pkg:::fun`.
+/// Returns a newline-separated, sorted list.
 ///
-/// The worker keys its resolution cache on this list while renv resolves from its own scan of
-/// the code, so a form renv detects and this misses lets two scripts share a lock that lacks
-/// one of their packages.
+/// This list is the whole input of the worker's resolution: a package loaded any other way is
+/// not installed.
 pub fn parse_r_requirements(code: &str) -> anyhow::Result<String> {
     let mut parser = tree_sitter::Parser::new();
     let language = tree_sitter_r::LANGUAGE;
@@ -81,7 +81,12 @@ fn find_library_calls(node: Node, code: &str, packages: &mut Vec<String>) {
                 ) {
                     // `library` and `require` take a bare name unless `character.only = TRUE`;
                     // the namespace functions take a string.
-                    let bare_name_allowed = match text(func_node) {
+                    let func = text(func_node);
+                    let func = func
+                        .strip_prefix("base:::")
+                        .or_else(|| func.strip_prefix("base::"))
+                        .unwrap_or(func);
+                    let bare_name_allowed = match func {
                         "library" | "require" => !has_character_only(args_node, code),
                         "requireNamespace" | "loadNamespace" => false,
                         _ => {
@@ -571,6 +576,15 @@ requireNamespace(p)
             pkgs,
             vec!["R6", "cli", "crayon", "digest", "dplyr", "tidyr"]
         );
+
+        let code = r#"
+base::library("glue")
+base::require(purrr)
+base:::requireNamespace("withr")
+"#;
+        let reqs = parse_r_requirements(code).unwrap();
+        let pkgs: Vec<&str> = reqs.lines().collect();
+        assert_eq!(pkgs, vec!["glue", "purrr", "withr"]);
     }
 
     #[test]

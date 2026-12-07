@@ -4156,8 +4156,16 @@ pub async fn run_worker(
                     // A dedicated worker or flow runner shares its process between jobs, so a job
                     // with a restricted token runs here, in its own, whichever tag brought it.
                     let restricted = job.job_token_scopes.is_some();
+                    // A dedicated Deno subprocess does not start where Deno is refused, so such a
+                    // job runs here and fails with the reason instead of waiting on it.
+                    let deno_refused = job.script_lang == Some(ScriptLang::Deno)
+                        && windmill_common::worker::check_deno_enabled(&job.workspace_id).is_err();
 
-                    if !dedicated_workers.is_empty() && !fails_before_running && !restricted {
+                    if !dedicated_workers.is_empty()
+                        && !fails_before_running
+                        && !restricted
+                        && !deno_refused
+                    {
                         let dedicated_worker_tx = job
                             .runnable_path
                             .as_ref()
@@ -4225,8 +4233,8 @@ pub async fn run_worker(
                         NextJob::Http(_) => None,
                     };
 
-                    if let Some(flow_runners) =
-                        flow_runners.filter(|_| !fails_before_running && !restricted)
+                    if let Some(flow_runners) = flow_runners
+                        .filter(|_| !fails_before_running && !restricted && !deno_refused)
                     {
                         if let Some(flow_runner_tx) = flow_runners.for_job(&job) {
                             tracing::info!(
