@@ -132,7 +132,7 @@ use windmill_common::{
 };
 
 use windmill_common::{
-    get_flow_path_for_version_authed, get_flow_version_info_from_version,
+    get_flow_path_for_version_authed, get_flow_version_info_for_run_by_version,
     get_latest_deployed_hash_for_path, get_latest_flow_version_info_for_path,
     get_script_info_for_hash, utils::empty_as_none, ScriptHashInfo, BASE_URL,
 };
@@ -8323,7 +8323,7 @@ pub async fn run_flow_by_version_inner(
     check_scopes(&authed, || format!("jobs:run:flows:{flow_path}"))?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (uuid, early_return, has_failure_module, _) = run_flow(
         &authed,
@@ -10068,7 +10068,7 @@ pub async fn run_wait_result_flow_by_version_get(
         .await?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (result, success) = run_flow_and_wait_result(
         &authed,
@@ -10112,7 +10112,7 @@ pub async fn run_wait_result_flow_by_version(
         .await?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (result, success) = run_flow_and_wait_result(
         &authed,
