@@ -989,6 +989,25 @@ pub async fn install_galaxy_collections(
     .await
 }
 
+/// `ansible-galaxy` run in `job_dir` with the worker's settings only. The job dir holds files
+/// the job chose the names of, so the config file is named explicitly rather than looked up
+/// in the working directory, and the paths of the worker's `ansible.cfg` come as variables.
+fn galaxy_command(job_dir: &str) -> Command {
+    let mut cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
+    cmd.current_dir(job_dir)
+        .env_clear()
+        .env(PYTHONUNBUFFERED_ENV, "1")
+        .envs(PROXY_ENVS.clone())
+        .env("PATH", PATH_ENV.as_str())
+        .env("TZ", TZ_ENV.as_str())
+        .env("ANSIBLE_CONFIG", "/dev/null")
+        .env("ANSIBLE_HOME", format!("{job_dir}/.ansible"))
+        .env("ANSIBLE_LOCAL_TEMP", format!("{job_dir}/.ansible/tmp"))
+        .env("ANSIBLE_COLLECTIONS_PATH", job_dir)
+        .env("ANSIBLE_ROLES_PATH", format!("{job_dir}/roles"));
+    cmd
+}
+
 /// Run `ansible-galaxy role install -r <path>` then `ansible-galaxy collection install -r <path>`.
 /// `requirements_path` is relative to `job_dir`.
 async fn run_galaxy_install_from_requirements(
@@ -1003,14 +1022,8 @@ async fn run_galaxy_install_from_requirements(
     occupancy_metrics: &mut OccupancyMetrics,
     git_ssh_cmd: &str,
 ) -> anyhow::Result<()> {
-    let mut galaxy_roles_cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
+    let mut galaxy_roles_cmd = galaxy_command(job_dir);
     galaxy_roles_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .env(PYTHONUNBUFFERED_ENV, "1")
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
         .args(vec![
             "role",
@@ -1042,14 +1055,8 @@ async fn run_galaxy_install_from_requirements(
     )
     .await?;
 
-    let mut galaxy_collections_cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
+    let mut galaxy_collections_cmd = galaxy_command(job_dir);
     galaxy_collections_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .env(PYTHONUNBUFFERED_ENV, "1")
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
         .args(vec![
             "collection",
@@ -1174,11 +1181,8 @@ pub struct AnsibleDependencyLocks {
 pub async fn get_collection_locks(
     job_dir: &str,
 ) -> anyhow::Result<(HashMap<String, String>, String)> {
-    let mut ansible_cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
-
-    ansible_cmd
-        .current_dir(job_dir)
-        .args(["collection", "list", "--format", "json", "-p", "./"]);
+    let mut ansible_cmd = galaxy_command(job_dir);
+    ansible_cmd.args(["collection", "list", "--format", "json", "-p", "./"]);
 
     let output = ansible_cmd.output().await?;
 
@@ -1218,11 +1222,8 @@ pub async fn get_collection_locks(
 }
 
 pub async fn get_role_locks(job_dir: &str) -> anyhow::Result<(HashMap<String, String>, String)> {
-    let mut ansible_cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
-
-    ansible_cmd
-        .current_dir(job_dir)
-        .args(["role", "list", "-p", "./roles"]);
+    let mut ansible_cmd = galaxy_command(job_dir);
+    ansible_cmd.args(["role", "list", "-p", "./roles"]);
 
     let output = ansible_cmd.output().await?;
     let mut ret = HashMap::new();
