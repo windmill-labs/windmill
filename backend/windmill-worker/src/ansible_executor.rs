@@ -2055,6 +2055,7 @@ pub async fn handle_ansible_job(
     envs: HashMap<String, String>,
     occupancy_metrics: &mut OccupancyMetrics,
 ) -> windmill_common::error::Result<Box<RawValue>> {
+    windmill_common::worker::check_ansible_enabled()?;
     check_executor_binary_exists(
         "ansible-playbook",
         ANSIBLE_PLAYBOOK_PATH.as_str(),

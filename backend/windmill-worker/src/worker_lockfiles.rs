@@ -3458,6 +3458,11 @@ async fn capture_dependency_job(
     // Map of script path -> content hash for resolving imports from temp storage (CLI).
     temp_script_refs: &Option<HashMap<String, String>>,
 ) -> error::Result<String> {
+    // Before the requirements are parsed or `git`/`ansible-galaxy` is started, for scripts,
+    // flow steps and app inline scripts alike.
+    if *job_language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     // Check if we can skip relocking:
     // - Must be triggered by relative import
     // - Debug flag must not be set
