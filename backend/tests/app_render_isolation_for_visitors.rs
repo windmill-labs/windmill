@@ -35,8 +35,8 @@ async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyh
 
     // A superadmin of the instance who is not a member of the app's workspace.
     sqlx::query(
-        "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name)
-         VALUES ('outsider@windmill.dev', 'not-a-real-hash', 'password', true, true, 'Outsider')",
+        "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name, username)
+         VALUES ('outsider@windmill.dev', 'not-a-real-hash', 'password', true, true, 'Outsider', 'outsider')",
     )
     .execute(&db)
     .await?;
