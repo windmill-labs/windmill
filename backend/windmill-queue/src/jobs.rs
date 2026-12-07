@@ -5956,12 +5956,13 @@ fn interpolate_args_with(
     workspace_id: &str,
     render: impl Fn(Option<&RawValue>, &str) -> String,
 ) -> String {
-    // Save this value to avoid parsing twice
-    let workspaced = x.as_str().replace("$workspace", workspace_id).to_string();
-    if RE_ARG_TAG.is_match(&workspaced) {
-        let mut interpolated = workspaced.clone();
-        for cap in RE_ARG_TAG.captures_iter(&workspaced) {
-            let arg_name = cap.get(1).unwrap().as_str();
+    // One pass over the template: a rendered value is never scanned again, so a placeholder
+    // inside an argument value, or one formed by the workspace id, stays literal text.
+    RE_KEY_PLACEHOLDER
+        .replace_all(&x, |cap: &regex::Captures| {
+            let Some(arg_name) = cap.get(1).map(|m| m.as_str()) else {
+                return workspace_id.to_string();
+            };
             let (root, rest) = arg_name.split_once('.').unwrap_or((arg_name, ""));
             // `push` strips a caller's `_MODULES` only after a run handler has authorized the
             // tag, so reading it here would let the authorized tag and the queued one differ.
@@ -5972,14 +5973,9 @@ fn interpolate_args_with(
                         .or(args.extra.as_ref().and_then(|x| x.get(root)))
                 })
                 .flatten();
-            let arg_value = render(root_value.map(|x| &**x), rest);
-            interpolated =
-                interpolated.replace(format!("$args[{}]", arg_name).as_str(), &arg_value);
-        }
-        interpolated
-    } else {
-        workspaced
-    }
+            render(root_value.map(|x| &**x), rest)
+        })
+        .into_owned()
 }
 
 /// The queue an explicit `tag` sends a job pushed with `args` to, or `None` when `push` drops the
@@ -6642,6 +6638,8 @@ pub fn empty_result() -> Box<RawValue> {
 
 lazy_static::lazy_static! {
     pub static ref RE_ARG_TAG: Regex = Regex::new(r#"\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
+    static ref RE_KEY_PLACEHOLDER: Regex =
+        Regex::new(r#"\$workspace|\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
     pub static ref RE_FLOW_EXPR_TAG: Regex =
         Regex::new(r#"\$flow_expr\[((?:\w+\.)*\w+)\]"#).unwrap();
 }
@@ -8688,6 +8686,29 @@ async fn push_inner<'c, 'd>(
     Ok((job_id, tx))
 }
 
+/// Keys are shared across workspaces by string. On the managed cloud, workspaces belong to
+/// different owners, so the resolved key, not the template, must carry the workspace: a template
+/// can name `$workspace` and still resolve to another workspace's key through its arguments.
+/// Self-hosted, a template naming `$workspace` keeps the key it resolves to.
+#[cfg(feature = "cloud")]
+fn scope_custom_concurrency_key(
+    interpolated: String,
+    template: &str,
+    workspace_id: &str,
+    cloud_hosted: bool,
+) -> String {
+    let scoped = if cloud_hosted {
+        interpolated.starts_with(&format!("{workspace_id}/"))
+    } else {
+        template.contains("$workspace")
+    };
+    if scoped {
+        interpolated
+    } else {
+        format!("{workspace_id}/{interpolated}")
+    }
+}
+
 fn resolve_concurrency_key<'d>(
     workspace_id: &str,
     args: &PushArgs<'d>,
@@ -8698,15 +8719,9 @@ fn resolve_concurrency_key<'d>(
     custom_concurrency_key
         .map(|x| {
             let interpolated = interpolate_args(x.clone(), args, workspace_id);
-            // In cloud mode, enforce workspace isolation by prefixing with workspace
-            // if the custom key doesn't already specify $workspace
             #[cfg(feature = "cloud")]
             {
-                if !x.contains("$workspace") {
-                    format!("{}/{}", workspace_id, interpolated)
-                } else {
-                    interpolated
-                }
+                scope_custom_concurrency_key(interpolated, &x, workspace_id, *CLOUD_HOSTED)
             }
             #[cfg(not(feature = "cloud"))]
             {
@@ -9885,6 +9900,49 @@ mod render_tag_path_tests {
             interpolate_args("k-$args[r]".to_string(), &push_args, "ws"),
             "k-null"
         );
+    }
+
+    #[test]
+    fn rendered_values_are_not_interpolated_again() {
+        let args = HashMap::from([
+            ("a".to_string(), raw(r#""$args[b]/$workspace""#)),
+            ("b".to_string(), raw(r#""x""#)),
+            ("ws".to_string(), raw(r#""y""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        assert_eq!(
+            interpolate_args("$args[a]-$args[b]".to_string(), &push_args, "ws"),
+            "$args[b]/$workspace-x"
+        );
+        assert_eq!(
+            interpolate_args("$args[$workspace]".to_string(), &push_args, "ws"),
+            "$args[ws]"
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn custom_concurrency_key_resolves_inside_its_workspace() {
+        use super::scope_custom_concurrency_key;
+        let args = HashMap::from([
+            ("ws".to_string(), raw(r#""other/script/f/x""#)),
+            ("k".to_string(), raw(r#""$workspace/$args[ws]""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        let resolve = |key: &str, cloud_hosted: bool| {
+            let interpolated = interpolate_args(key.to_string(), &push_args, "ws");
+            scope_custom_concurrency_key(interpolated, key, "ws", cloud_hosted)
+        };
+        for cloud_hosted in [true, false] {
+            assert_eq!(resolve("foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$workspace/foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$args[ws]", cloud_hosted), "ws/other/script/f/x");
+        }
+        assert_eq!(resolve("$workspace-foo", true), "ws/ws-foo");
+        assert_eq!(resolve("$args[$workspace]", true), "ws/$args[ws]");
+        assert_eq!(resolve("$args[k]", true), "ws/$workspace/$args[ws]");
+        assert_eq!(resolve("$workspace-foo", false), "ws-foo");
+        assert_eq!(resolve("$args[$workspace]", false), "$args[ws]");
     }
 
     fn raw(json: &str) -> Box<RawValue> {
