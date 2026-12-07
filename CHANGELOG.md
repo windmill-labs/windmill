@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.902.5](https://github.com/windmill-labs/windmill/compare/v1.902.4...v1.902.5) (2026-12-07)
+
+
+### Bug Fixes
+
+* render apps isolated for members added by someone else ([#12943](https://github.com/windmill-labs/windmill/issues/12943)) ([bf3c6cb](https://github.com/windmill-labs/windmill/commit/bf3c6cbc4c2893727aab75f39653bbaab8197102))
+* update ee-repo-ref to the latest ee main commit ([#12955](https://github.com/windmill-labs/windmill/issues/12955)) ([58b3153](https://github.com/windmill-labs/windmill/commit/58b31532ee9313c67f472b32df41924a605a3f50))
+
 ## [1.902.4](https://github.com/windmill-labs/windmill/compare/v1.902.3...v1.902.4) (2026-12-07)
 
 
