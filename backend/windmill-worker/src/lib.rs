@@ -49,6 +49,8 @@ mod docker_v2;
 mod duckdb_executor;
 #[cfg(feature = "duckdb")]
 mod duckdb_runner;
+#[cfg(all(feature = "enterprise", feature = "private"))]
+mod git_sync_jobs;
 mod global_cache;
 mod go_executor;
 mod graphql_executor;
