@@ -169,7 +169,7 @@ async fn test_linked_delete_cleanup(db: Pool<Postgres>) -> anyhow::Result<()> {
     )
     .json(&json!({
         "path": "u/test-user/twin",
-        "value": { "x": 1 },
+        "value": { "x": "$var:u/test-user/twin" },
         "resource_type": "object",
         "ws_specific": true
     }))
@@ -667,7 +667,11 @@ async fn test_scoped_token_needs_both_halves_of_a_linked_pair(
         ),
         (
             "resources",
-            json!({ "path": path, "value": { "a": 1 }, "resource_type": "object" }),
+            json!({
+                "path": path,
+                "value": { "a": format!("$var:{path}") },
+                "resource_type": "object"
+            }),
         ),
     ] {
         let resp = authed(
