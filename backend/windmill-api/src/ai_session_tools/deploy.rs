@@ -9,8 +9,8 @@ use serde_json::{json, Map, Value};
 use super::flows::drop_stale_step_locks;
 use super::workspace::{
     api_message, app_source_to_draft_value, delete_draft, deployed_execution_mode,
-    deployed_item_exists, draft_kind, draft_page, get_deployed, get_draft_item, item_exists,
-    item_type_arg, path_enc, service, unified_patch, ITEM_TYPES, TRIGGER_KINDS,
+    deployed_item_exists, draft_kind, draft_page, get_deployed, get_draft, get_draft_item,
+    item_exists, item_type_arg, path_enc, service, unified_patch, ITEM_TYPES, TRIGGER_KINDS,
 };
 use super::{
     array, bool_arg, enc, is_not_found, js_str, matches_glob, non_null, opt_str_arg, pretty,
@@ -538,9 +538,20 @@ async fn deploy_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     }
     let no_draft = || format!("No draft found for {item_type} \"{path}\".");
     let kind = draft_kind(item_type, trigger_kind).ok_or_else(no_draft)?;
-    let (item, draft) = get_draft_item(ctx, item_type, path, trigger_kind)
-        .await?
-        .ok_or_else(no_draft)?;
+    let Some((item, draft)) = get_draft_item(ctx, item_type, path, trigger_kind).await? else {
+        // A low-code app's draft lives under the `app` kind, which this tool does not deploy.
+        if item_type == "app" && get_draft(ctx, "app", path).await?.is_some() {
+            let editor = ctx
+                .link(&format!("/apps/edit/{path}"))
+                .map(|url| format!(" Its editor: {url}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "App \"{path}\" is a low-code app, and deploy_workspace_item deploys full-code apps \
+                 only. Its draft exists: the user deploys it from the app's editor in Windmill.{editor}"
+            ));
+        }
+        return Err(no_draft());
+    };
     let value = item
         .get("value")
         .ok_or_else(|| format!("Draft {item_type} \"{path}\" has no value to deploy."))?;
