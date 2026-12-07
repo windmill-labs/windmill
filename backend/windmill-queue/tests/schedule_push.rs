@@ -1893,7 +1893,7 @@ mod schedule_push {
         .fetch_one(&db)
         .await?;
         assert!(enabled, "reconciliation must never disable a schedule");
-        assert!(error.is_none());
+        assert!(error.is_some(), "the unpushable occurrence is reported on the schedule");
         Ok(())
     }
 
