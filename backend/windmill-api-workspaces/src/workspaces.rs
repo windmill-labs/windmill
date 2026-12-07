@@ -8488,12 +8488,15 @@ async fn copy_workspace_members(
     // reconciliation delete them and their data. The role is written by name even when unmapped:
     // `operator` is recomputed from it, and a NULL role would then read as whatever that flag
     // names. A role the parent no longer defines is carried as is, and resolves to no
-    // capabilities in the fork as it does in the parent.
+    // capabilities in the fork as it does in the parent. A `manual` provenance is kept, so a
+    // member someone else added to the parent is still marked so in the fork.
     sqlx::query!(
         "WITH m AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bool[]) AS m(from_role, to_role, to_operator))
          INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, is_service_account, added_via, workspace_role)
          SELECT $1, u.username, u.email, u.is_admin, u.created_at, COALESCE(m.to_operator, u.operator), u.disabled, u.role,
-                u.is_service_account, CASE WHEN $3 OR $7::text IS NOT NULL THEN NULL ELSE u.added_via END,
+                u.is_service_account,
+                CASE WHEN ($3 OR $7::text IS NOT NULL) AND u.added_via->>'source' IS DISTINCT FROM 'manual'
+                     THEN NULL ELSE u.added_via END,
                 COALESCE(m.to_role, u.workspace_role)
          FROM usr u
          LEFT JOIN m ON m.from_role = COALESCE(u.workspace_role, CASE WHEN u.operator THEN 'operator' ELSE 'developer' END)
@@ -12799,16 +12802,23 @@ async fn add_user(
     windmill_common::workspaces::check_new_member_sso(&mut *tx, &w_id, &nu.email, Some(&username))
         .await?;
 
+    // A membership someone else created is marked `self_joined: false`: an app renders
+    // isolated for such a member (`viewer_gets_unsandboxed_render` in windmill-api's apps.rs)
+    // until they are an admin of the workspace or the app's author.
+    let added_via = (nu.email != authed.email)
+        .then(|| serde_json::json!({ "source": "manual", "self_joined": false }));
+
     sqlx::query!(
         "INSERT INTO usr
-            (workspace_id, email, username, is_admin, operator, workspace_role)
-            VALUES ($1, $2, $3, $4, $5, $6)",
+            (workspace_id, email, username, is_admin, operator, workspace_role, added_via)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)",
         &w_id,
         nu.email,
         username,
         nu.is_admin,
         role_operator,
-        &role
+        &role,
+        added_via
     )
     .execute(&mut *tx)
     .await?;

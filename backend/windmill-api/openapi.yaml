@@ -34781,6 +34781,9 @@ components:
         group:
           type: string
           description: "The instance group name (when source is 'instance_group')"
+        self_joined:
+          type: boolean
+          description: "False when another person added the user (source is 'manual'); apps then render isolated for them unless they are an admin of the workspace or the app's author"
       required:
         - source
 
