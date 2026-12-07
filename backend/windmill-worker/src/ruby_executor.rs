@@ -510,17 +510,9 @@ struct InstallRes {
 }
 
 async fn install<'a>(
-    JobHandlerInput {
-        worker_name,
-        job,
-        conn,
-        job_dir,
-        inner_content,
-        envs,
-        client,
-        parent_runnable_path,
-        ..
-    }: &mut JobHandlerInput<'a>,
+    JobHandlerInput { worker_name, job, conn, job_dir, inner_content, .. }: &mut JobHandlerInput<
+        'a,
+    >,
     lockfile: String,
 ) -> Result<InstallRes, Error> {
     #[derive(Debug, Clone)]
@@ -661,10 +653,11 @@ async fn install<'a>(
     )
     .await
     .unwrap_or_default();
-    let (envs, reserved_variables) = (
-        envs.clone(),
-        get_reserved_variables(job, &client.token, conn, parent_runnable_path.clone()).await?,
-    );
+    // Each `gem install` reads its source from a gemrc here: the URL can carry registry
+    // credentials, so it stays off the command line, and the directory is removed once
+    // every gem is installed, before the run step mounts `job_dir`.
+    let gemrc_dir = JobStagingDir::new(&job_dir, "gemrc").await?;
+    let gemrc_dir_path = gemrc_dir.path.clone();
     let nsjail_tmp = resolve_nsjail_tmp(&job_dir).await;
     par_install_language_dependencies_seq(
         InstallDeps::Flat(deps.clone()),
@@ -718,6 +711,12 @@ async fn install<'a>(
                     .map(Url::to_string)
                     .unwrap_or(source)
             };
+            let gemrc = format!("{gemrc_dir_path}/{}.gemrc", Uuid::new_v4().simple());
+            // A JSON string is a valid YAML double-quoted scalar.
+            std::fs::write(
+                &gemrc,
+                format!(":sources:\n- {}\n", serde_json::to_string(&source)?),
+            )?;
 
             cmd.args(&[
                 "install",
@@ -729,40 +728,23 @@ async fn install<'a>(
                 // Disable transitive dependencies!
                 "--ignore-dependencies",
                 "--no-document",
-                // Do not use default sources
-                "--clear-sources",
-                // Specify the one from lockfile
-                "--source",
-                source.as_str(),
+                // Its `:sources:` replaces the default sources with the lockfile's one
+                "--config-file",
+                gemrc.as_str(),
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-            if !jailed {
-                cmd.envs(&envs);
-            }
-            cmd.envs(&reserved_variables);
             if let Some(nsjail_proto) = &nsjail_proto {
-                let set_before = ["PATH", "HOME"]
-                    .into_iter()
-                    .chain(RUBY_PROXY_ENVS.iter().map(|(k, _)| k.as_str()))
-                    .collect::<Vec<_>>();
                 let _ = write_file(
                     &job_dir,
                     nsjail_proto,
                     &NSJAIL_CONFIG_DOWNLOAD_RUBY_CONTENT
                         .replace("{TARGET}", &proto_str(&dependency.path))
+                        .replace("{GEMRC}", &proto_str(&gemrc))
                         .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                         .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                         .replace("{TMP_MOUNT_BLOCK}", &nsjail_tmp.mount_block())
-                        .replace("#{DEV}", DEV_CONF_NSJAIL)
-                        .replace(
-                            "{ENVARS}",
-                            &script_envars(
-                                &envs,
-                                &cmd,
-                                &script_overrides(&set_before, &reserved_variables),
-                            ),
-                        ),
+                        .replace("#{DEV}", DEV_CONF_NSJAIL),
                 )?;
             }
 
@@ -795,6 +777,9 @@ async fn install<'a>(
         conn,
     )
     .await?;
+    // Removed here rather than by the guard's drop, which does not wait for the removal.
+    fs::remove_dir_all(&gemrc_dir.path).await?;
+    drop(gemrc_dir);
 
     let mut res = InstallRes {
         rubylib: deps
@@ -1043,6 +1028,16 @@ end
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_and_lock_profiles_use_a_fixed_environment() {
+        for profile in [
+            NSJAIL_CONFIG_DOWNLOAD_RUBY_CONTENT,
+            NSJAIL_CONFIG_LOCK_RUBY_CONTENT,
+        ] {
+            assert!(!profile.contains("{ENVARS}"));
+        }
+    }
 
     #[test]
     fn spec_line_keeps_name_and_release_version() {
