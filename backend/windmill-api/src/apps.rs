@@ -2851,7 +2851,9 @@ macro_rules! process_app_multipart {
                     Error::BadRequest(format!("failed to read multipart stream: {e}. Could be due to the request size limit for raw app bundles which is {raw_app_limit_mb}MB (adjustable in instance settings)"))
                 })?;
                 if name == "app" {
-                    let app = serde_json::from_slice(&data).map_err(to_anyhow)?;
+                    let app = serde_json::from_slice(&data).map_err(|e| {
+                        Error::BadRequest(format!("invalid `app` field: {e}"))
+                    })?;
                     let (ntx, npath, nid) = $internal_fn(
                         $authed.clone(),
                         $db.clone(),
@@ -4037,9 +4039,18 @@ async fn update_app_raw<'a>(
         multipart,
         // `/apps/update_raw` carries a whole prebuilt app: its policy comes from
         // the caller (the editor, the CLI), which derived the triggerables itself.
-        |authed, db, user_db, w_id, path, raw_app, app| update_app_internal(
-            authed, db, user_db, w_id, path, raw_app, app, None
-        )
+        |authed, db, user_db, w_id, path, raw_app, app: EditApp| async move {
+            // The js/css parts are stored under the version this update creates; without a
+            // value there is none, and they would overwrite the deployed version's bundle.
+            if app.value.is_none() {
+                return Err(Error::BadRequest(
+                    "a raw app update must carry a `value`: use /apps/update to change only \
+                     the app's metadata"
+                        .to_string(),
+                ));
+            }
+            update_app_internal(authed, db, user_db, w_id, path, raw_app, app, None).await
+        }
     )
     .await?;
     tally_app_rename(&db2, &w_id, &opath, &npath, v_id).await;
@@ -4205,7 +4216,6 @@ async fn update_app_internal<'a>(
         || ns.path.is_some()
         || ns.summary.is_some()
         || ns.custom_path.is_some()
-        || ns.labels.is_some()
         || ns.execution_mode.is_some()
         // A source deploy may send nothing but the value, and its runnables are
         // what the derived grants describe: skipping the UPDATE here would keep
@@ -4456,23 +4466,22 @@ async fn update_app_internal<'a>(
 
         let sql = sqlb.sql().map_err(|e| Error::internal_err(e.to_string()))?;
         let npath_o: Option<String> = sqlx::query_scalar(&sql).fetch_optional(&mut *tx).await?;
-        let npath_val = not_found_if_none(npath_o, "App", path)?;
-
-        if let Some(nlabels) = &ns.labels {
-            sqlx::query!(
-                "UPDATE app SET labels = $1 WHERE path = $2 AND workspace_id = $3",
-                nlabels as &[String],
-                &npath_val,
-                w_id
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        npath_val
+        not_found_if_none(npath_o, "App", path)?
     } else {
         path.to_owned()
     };
+    // Outside the builder above, which needs at least one column of its own to SET.
+    if let Some(nlabels) = &ns.labels {
+        let updated = sqlx::query_scalar!(
+            "UPDATE app SET labels = $1 WHERE path = $2 AND workspace_id = $3 RETURNING path",
+            nlabels as &[String],
+            &npath,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        not_found_if_none(updated, "App", &npath)?;
+    }
     let v_id = if let Some(nvalue) = &ns.value {
         let app_id = sqlx::query_scalar!(
             "SELECT id FROM app WHERE path = $1 AND workspace_id = $2",
