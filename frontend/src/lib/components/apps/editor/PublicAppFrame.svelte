@@ -330,7 +330,9 @@
 	// deployed its live version. "Continue" is remembered per version; "Open isolated" is
 	// not, so reloading asks again and is the way back to the unsandboxed render.
 	let trustPrompt: { version: number; deployed_by: string } | undefined = $state(undefined)
-	let trustedVersion: number | undefined = $state(undefined)
+	// `<viewer email>:<version>`: a sign-in as someone else through this frame must not
+	// inherit the previous viewer's answer.
+	let trusted: string | undefined = $state(undefined)
 	let isolated = false
 	function trustKey(): string {
 		return `wm_app_trust:${viewerEmail}:${workspaceId ?? ''}:${appPath ?? ''}`
@@ -344,7 +346,7 @@
 	}
 	setContext(APP_TRUSTED_CONTEXT_KEY, {
 		get value() {
-			return trustedVersion !== undefined
+			return trusted !== undefined
 		}
 	})
 
@@ -415,14 +417,13 @@
 			viewerEmail = resp.viewer_email ?? ''
 			sdkToken = undefined
 			trustPrompt = resp.trust_prompt ?? undefined
-			if (trustPrompt) {
-				if (trustedVersion !== trustPrompt.version && !hasStoredTrust(trustPrompt.version)) {
-					trustedVersion = undefined
-					status = 'trustPrompt'
-					return
-				}
-				trustedVersion = trustPrompt.version
+			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
+			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt.version)) {
+				trusted = undefined
+				status = 'trustPrompt'
+				return
 			}
+			trusted = answer
 			if (sdkScopes && !sdkTokenless) {
 				if (!hasStoredSdkConsent(viewerEmail, workspaceId ?? '', appPath ?? '', sdkScopes)) {
 					// Ask before the app's code runs: the token is the bundle's only
@@ -544,7 +545,7 @@
 	 * was open must be asked about again. */
 	function onTrustContinue() {
 		if (!trustPrompt) return
-		trustedVersion = trustPrompt.version
+		trusted = `${viewerEmail}:${trustPrompt.version}`
 		try {
 			localStorage.setItem(trustKey(), String(trustPrompt.version))
 		} catch (_) {}
