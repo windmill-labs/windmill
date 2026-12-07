@@ -31,6 +31,7 @@ use crate::{
     sanitized_sql_params::sanitize_and_interpolate_unsafe_sql_args,
 };
 use windmill_common::client::AuthedClient;
+use windmill_common::worker::CLOUD_HOSTED;
 
 #[derive(Deserialize)]
 struct OracleDatabase {
@@ -42,7 +43,8 @@ struct OracleDatabase {
 /// Parses the resource's `database` field as `[tcp://|tcps://]host[:port]/service_name` and
 /// returns the connect string rebuilt from those parts. The client library would also accept
 /// connect descriptors, TNS aliases and `?` parameters, which resolve against the worker's own
-/// files and local sockets, so only a plain network address is passed to it.
+/// files and local sockets: on a cloud-hosted instance, whose workers are shared between
+/// workspaces, only a plain network address is passed to it.
 fn connect_target(target: &str) -> windmill_common::error::Result<String> {
     let invalid = || {
         Error::BadRequest(format!(
@@ -484,7 +486,11 @@ pub async fn do_oracledb(
             .init();
     }
 
-    let connect_string = connect_target(&database.database)?;
+    let connect_string = if *CLOUD_HOSTED {
+        connect_target(&database.database)?
+    } else {
+        database.database.clone()
+    };
     let oracle_conn = tokio::task::spawn_blocking(move || {
         oracle::Connection::connect(database.user, database.password, connect_string)
             .map_err(|e| Error::ExecutionErr(e.to_string()))

@@ -300,12 +300,20 @@ async fn try_delete_nextcloud_webhook(oauth_data: &BasicOAuthData, external_id: 
             }
         }
     };
-    let _ = client
+    match client
         .delete(&url)
         .bearer_auth(&oauth_data.access_token)
         .header("OCS-APIRequest", "true")
         .send()
-        .await;
+        .await
+    {
+        Ok(r) if !r.status().is_success() => tracing::warn!(
+            "Deleting the Nextcloud webhook {external_id} answered {}",
+            r.status()
+        ),
+        Err(e) => tracing::warn!("Could not delete the Nextcloud webhook {external_id}: {e}"),
+        Ok(_) => {}
+    }
 }
 
 #[cfg(feature = "native_trigger")]
@@ -412,6 +420,12 @@ async fn delete_triggers_for_service(
                     trigger.connection_path.as_deref(),
                 )
                 .await
+                .inspect_err(|e| {
+                    tracing::warn!(
+                        "Not deleting the {service_name} webhooks of connection {:?}: {e}",
+                        trigger.connection_path
+                    )
+                })
                 .ok();
                 credentials.insert(trigger.connection_path.clone(), oauth_data);
             }
