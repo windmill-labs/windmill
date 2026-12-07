@@ -117,20 +117,26 @@
 		if (iconSave) clearTimeout(iconSave.timer)
 		iconSave = { timer: setTimeout(flushIconSave, 500), next }
 	}
-	async function flushIconSave() {
-		if (!iconSave) return
+	// Each save waits for the one before it: the server keeps whichever lands last, and a slow
+	// image upload must not land after a later choice.
+	let iconSaving: Promise<void> = Promise.resolve()
+	function flushIconSave(): Promise<void> {
+		if (!iconSave) return iconSaving
 		const { timer, next } = iconSave
 		clearTimeout(timer)
 		iconSave = undefined
-		try {
-			await AppService.updateApp({
-				workspace,
-				path,
-				requestBody: { icon: next ?? null, skip_draft_deletion: true }
-			})
-		} catch (e: any) {
-			sendUserToast('Could not save the icon: ' + (e?.body ?? e?.message ?? e), true)
-		}
+		iconSaving = iconSaving.then(async () => {
+			try {
+				await AppService.updateApp({
+					workspace,
+					path,
+					requestBody: { icon: next ?? null, skip_draft_deletion: true }
+				})
+			} catch (e: any) {
+				sendUserToast('Could not save the icon: ' + (e?.body ?? e?.message ?? e), true)
+			}
+		})
+		return iconSaving
 	}
 	onDestroy(() => {
 		destroyed = true
