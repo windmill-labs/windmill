@@ -16,7 +16,7 @@ use crate::{
     handle_child::handle_child,
     is_sandboxing_enabled, read_ee_registry_with_workspace_override, DENO_CACHE_DIR, DENO_PATH,
     DISABLE_NUSER, HOME_ENV, NPMRC, NPM_CONFIG_REGISTRY, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV,
-    TRACING_PROXY_CA_CERT_PATH, TZ_ENV,
+    PROXY_ENVS, TRACING_PROXY_CA_CERT_PATH, TZ_ENV,
 };
 use windmill_common::client::AuthedClient;
 use windmill_common::worker::TypeScriptAnnotations;
@@ -334,9 +334,26 @@ pub async fn generate_deno_lock(
             }
             None => NPMRC.read().await.clone(),
         };
-        if let Some(npmrc) = npmrc.filter(|s| !s.trim().is_empty()) {
-            write_file(job_dir, ".npmrc", &npmrc)?;
-        }
+        let npmrc_file = match npmrc.filter(|s| !s.trim().is_empty()) {
+            Some(npmrc) => {
+                write_file(job_dir, ".npmrc", &npmrc)?;
+                Some(".npmrc")
+            }
+            None => None,
+        };
+        // As for the other jailed installs: the worker's proxies whether or not jobs get
+        // them, and the operator's WHITELIST_ENVS (CA paths, `.npmrc` `${VAR}` values).
+        let mut lock_envs: HashMap<String, String> = PROXY_ENVS
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        lock_envs.extend(
+            crate::worker::WHITELIST_ENVS
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        lock_envs.extend(deno_envs);
+        deno_envs = lock_envs;
         deno_envs.insert("HOME".to_string(), job_dir.to_string());
         let nsjail_timeout = match db {
             Some(conn) => resolve_nsjail_timeout(conn, w_id, *job_id, None).await,
@@ -348,7 +365,16 @@ pub async fn generate_deno_lock(
             &NSJAIL_CONFIG_LOCK_DENO_CONTENT
                 .replace("{JOB_DIR}", job_dir)
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
-                .replace("{DENO_MOUNTS}", &deno_jail_mounts(w_id).await?)
+                .replace(
+                    "{DENO_MOUNTS}",
+                    &format!(
+                        "{}{}",
+                        deno_jail_mounts(w_id).await?,
+                        crate::bun_executor::install_ca_mounts(
+                            job_dir, npmrc_file, job_dir, &deno_envs
+                        )
+                    ),
+                )
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                 .replace("#{DEV}", DEV_CONF_NSJAIL)
                 .replace(

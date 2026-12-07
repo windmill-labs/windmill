@@ -474,10 +474,13 @@ pub async fn forbid_superadmin_job_token(
 ///
 /// The gates that cap `$WM_TOKEN` key off `ApiAuthed::job_id`, which only a job
 /// token carries. A token minted from one is an ordinary database-backed token with
-/// no such provenance, so it passes every one of those gates by email alone — the
-/// cap would last only until the script exchanged its token for a fresh one
-/// (GHSA-hfh4-cx4h-3fcr). Narrower than rejecting all job tokens: a script running
-/// as an unprivileged identity has nothing to launder and still mints freely.
+/// no such provenance, so it passes every one of those gates by email alone.
+///
+/// This refuses only the instance-level identities, so a job running as anyone else
+/// still mints. Such a token is no longer tied to the job either, so it also passes
+/// the gates that hold every job token to its own workspace
+/// ([`own_membership_in_other_workspace`]) unless it is bound to one. The MCP client
+/// approval, which can produce an unbound token, refuses every job token instead.
 pub async fn forbid_elevated_job_token(
     db: &DB,
     email: &str,

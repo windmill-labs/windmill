@@ -18,7 +18,9 @@ clone_newcgroup: false
 
 skip_setsid: true
 keep_caps: false
-keep_env: true
+# The service copies this profile into a per-command config with that command's variables
+# appended as `envar:` lines; nsjail's own environment is fixed by the service, not carried in.
+keep_env: false
 
 # System directories (read-only)
 mount {
@@ -60,7 +62,7 @@ mount {
 }
 
 # No /tmp here: the service binds each session's own `tmp/` there on the command line, then
-# the parts of the session directory that jail needs (see nsjailWrap), so no other session's
+# the parts of the session directory that jail needs (see jailedCommand), so no other session's
 # directory or cache is reachable. It is on disk rather than a tmpfs on purpose: a tmpfs is
 # charged to the container's memory, and one large temporary file would OOM-kill every service.
 
