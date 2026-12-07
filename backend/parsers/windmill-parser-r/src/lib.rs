@@ -41,8 +41,9 @@ pub fn parse_r_signature(code: &str) -> anyhow::Result<MainArgSignature> {
 }
 
 /// Extract the packages R code depends on: `library()`, `require()`, `requireNamespace()`,
-/// `loadNamespace()` (also written `base::library()` and so on) and `pkg::fun` / `pkg:::fun`.
-/// Returns a newline-separated, sorted list.
+/// `loadNamespace()` (also written `base::library()` and so on), `pkg::fun` / `pkg:::fun`,
+/// `pacman::p_load()` (or `p_load()` with pacman attached) and `box::use()`. Returns a
+/// newline-separated, sorted list.
 ///
 /// This list is the whole input of the worker's resolution: a package loaded any other way is
 /// not installed.
@@ -59,7 +60,12 @@ pub fn parse_r_requirements(code: &str) -> anyhow::Result<String> {
     let root_node = tree.root_node();
 
     let mut packages = vec![];
-    find_library_calls(root_node, code, &mut packages);
+    let mut bare_p_load = vec![];
+    find_library_calls(root_node, code, &mut packages, &mut bare_p_load);
+    // A bare `p_load()` is pacman's only once pacman is attached.
+    if packages.iter().any(|p| p == "pacman") {
+        packages.extend(bare_p_load);
+    }
 
     // Deduplicate and exclude base packages
     packages.sort();
@@ -69,7 +75,13 @@ pub fn parse_r_requirements(code: &str) -> anyhow::Result<String> {
     Ok(packages.join("\n"))
 }
 
-fn find_library_calls(node: Node, code: &str, packages: &mut Vec<String>) {
+/// `bare_p_load` collects the packages of `p_load()` calls not written `pacman::p_load()`.
+fn find_library_calls(
+    node: Node,
+    code: &str,
+    packages: &mut Vec<String>,
+    bare_p_load: &mut Vec<String>,
+) {
     let text = |n: Node| n.utf8_text(code.as_bytes()).unwrap_or("");
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -79,30 +91,36 @@ fn find_library_calls(node: Node, code: &str, packages: &mut Vec<String>) {
                     child.child_by_field_name("function"),
                     child.child_by_field_name("arguments"),
                 ) {
-                    // `library` and `require` take a bare name unless `character.only = TRUE`;
-                    // the namespace functions take a string.
                     let func = text(func_node);
                     let func = func
                         .strip_prefix("base:::")
                         .or_else(|| func.strip_prefix("base::"))
                         .unwrap_or(func);
-                    let bare_name_allowed = match func {
-                        "library" | "require" => !has_character_only(args_node, code),
-                        "requireNamespace" | "loadNamespace" => false,
-                        _ => {
-                            find_library_calls(child, code, packages);
-                            continue;
+                    match func {
+                        // `library` and `require` take a bare name unless
+                        // `character.only = TRUE`; the namespace functions take a string.
+                        "library" | "require" | "requireNamespace" | "loadNamespace" => {
+                            let bare_name_allowed = matches!(func, "library" | "require")
+                                && !has_character_only(args_node, code);
+                            if let Some(value) = package_argument(args_node, code) {
+                                let pkg = match value.kind() {
+                                    "identifier" if bare_name_allowed => Some(text(value)),
+                                    "string" => Some(text(value).trim_matches(['"', '\''])),
+                                    _ => None,
+                                };
+                                if let Some(pkg) = pkg.filter(|p| !p.is_empty()) {
+                                    packages.push(pkg.to_string());
+                                }
+                            }
                         }
-                    };
-                    if let Some(value) = package_argument(args_node, code) {
-                        let pkg = match value.kind() {
-                            "identifier" if bare_name_allowed => Some(text(value)),
-                            "string" => Some(text(value).trim_matches(['"', '\''])),
-                            _ => None,
-                        };
-                        if let Some(pkg) = pkg.filter(|p| !p.is_empty()) {
-                            packages.push(pkg.to_string());
+                        "pacman::p_load" | "pacman:::p_load" => {
+                            packages.extend(p_load_packages(args_node, code))
                         }
+                        "p_load" => bare_p_load.extend(p_load_packages(args_node, code)),
+                        "box::use" | "box:::use" => {
+                            packages.extend(box_use_packages(args_node, code))
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -118,8 +136,54 @@ fn find_library_calls(node: Node, code: &str, packages: &mut Vec<String>) {
             }
             _ => {}
         }
-        find_library_calls(child, code, packages);
+        find_library_calls(child, code, packages, bare_p_load);
     }
+}
+
+/// The packages `p_load(...)` names as bare names or string literals. Named arguments are
+/// options or `char =`, a vector built at run time, and so is every bare name under
+/// `character.only = TRUE`.
+fn p_load_packages(args_node: Node, code: &str) -> Vec<String> {
+    let bare_name_allowed = !has_character_only(args_node, code);
+    let mut cursor = args_node.walk();
+    let packages = args_node
+        .children(&mut cursor)
+        .filter(|arg| arg.kind() == "argument" && arg.child_by_field_name("name").is_none())
+        .filter_map(|arg| arg.child_by_field_name("value"))
+        .filter_map(|value| match value.kind() {
+            "identifier" if bare_name_allowed => value.utf8_text(code.as_bytes()).ok(),
+            "string" => value
+                .utf8_text(code.as_bytes())
+                .ok()
+                .map(|s| s.trim_matches(['"', '\''])),
+            _ => None,
+        })
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    packages
+}
+
+/// The packages `box::use(...)` imports: `pkg`, `pkg[...]` and `alias = pkg`. Module paths
+/// (`./mod`, `prefix/mod`) are not packages.
+fn box_use_packages(args_node: Node, code: &str) -> Vec<String> {
+    let mut cursor = args_node.walk();
+    let packages = args_node
+        .children(&mut cursor)
+        .filter(|arg| arg.kind() == "argument")
+        .filter_map(|arg| arg.child_by_field_name("value"))
+        .filter_map(|value| match value.kind() {
+            "identifier" => Some(value),
+            "subset" => value
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "identifier"),
+            _ => None,
+        })
+        .filter_map(|name| name.utf8_text(code.as_bytes()).ok())
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    packages
 }
 
 /// A `source()` of another Windmill script.
@@ -585,6 +649,35 @@ base:::requireNamespace("withr")
         let reqs = parse_r_requirements(code).unwrap();
         let pkgs: Vec<&str> = reqs.lines().collect();
         assert_eq!(pkgs, vec!["glue", "purrr", "withr"]);
+    }
+
+    #[test]
+    fn test_parse_r_requirements_pacman_and_box() {
+        use super::parse_r_requirements;
+        let pkgs = |code: &str| {
+            parse_r_requirements(code)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        let code = r#"
+pacman::p_load(jsonlite, "digest", install = TRUE)
+pacman::p_load(char = pk)
+pacman::p_load(x, character.only = TRUE)
+box::use(dplyr[filter, mutate], purrr, s = stringr, ./local/mod, app/mod)
+"#;
+        assert_eq!(
+            pkgs(code),
+            ["box", "digest", "dplyr", "jsonlite", "pacman", "purrr", "stringr"]
+        );
+
+        assert_eq!(
+            pkgs("library(pacman)\np_load(glue, \"stringr\")\n"),
+            ["glue", "pacman", "stringr"]
+        );
+        assert!(pkgs("p_load(glue)\n").is_empty());
     }
 
     #[test]
