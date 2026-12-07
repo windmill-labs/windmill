@@ -7579,13 +7579,16 @@ async fn ensure_instance_alert_fallback_allowed<'c>(
 }
 
 /// Ids the code gives a meaning of their own: `global` holds instance-wide log entries,
-/// `instance` the subject of the instance's own identity tokens, and `admins` and
-/// `starter` are special-cased workspaces. Only taking one is refused: a workspace that
-/// already has such an id keeps working.
-const RESERVED_WORKSPACE_IDS: &[&str] = &["admins", "global", "instance", "starter"];
+/// `instance` the subject of the instance's own identity tokens, and `admins` is the instance's
+/// own workspace. Only taking one is refused, in any letter case: a workspace that already has
+/// such an id keeps working.
+const RESERVED_WORKSPACE_IDS: &[&str] = &["admins", "global", "instance"];
 
 fn check_w_id_not_reserved(w_id: &str) -> Result<()> {
-    if RESERVED_WORKSPACE_IDS.contains(&w_id) {
+    if RESERVED_WORKSPACE_IDS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(w_id))
+    {
         return Err(Error::BadRequest(format!(
             "'{w_id}' is reserved and cannot be used as a workspace ID"
         )));

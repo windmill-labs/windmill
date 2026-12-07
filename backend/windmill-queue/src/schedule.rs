@@ -1002,12 +1002,24 @@ pub async fn rearm_schedule(db: &DB, w_id: &str, path: &str) -> Result<RearmOutc
             tx.commit().await?;
             Ok(RearmOutcome::Rearmed)
         }
-        // An occurrence that can never be pushed (runnable gone, quota blown) is
-        // reported, not acted on — see the note above on why this never disables.
+        // An occurrence that can never be pushed (runnable gone, quota blown, arguments that
+        // cannot be resolved) is reported on the schedule, not acted on — see the note above
+        // on why this never disables.
         Err(err @ (error::Error::NotFound(_) | error::Error::QuotaExceeded(_))) => {
             tracing::error!(
                 "Could not re-arm schedule {path} in {w_id}: {err}. Leaving it enabled; it will not run until the cause is fixed."
             );
+            if let Err(e) = sqlx::query!(
+                "UPDATE schedule SET error = $1 WHERE workspace_id = $2 AND path = $3 AND enabled IS TRUE",
+                err.to_string(),
+                w_id,
+                path
+            )
+            .execute(db)
+            .await
+            {
+                tracing::error!("Could not record the error of schedule {path} in {w_id}: {e}");
+            }
             Ok(RearmOutcome::NoOp)
         }
         Err(err) => Err(err),

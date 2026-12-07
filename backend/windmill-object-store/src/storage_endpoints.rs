@@ -151,6 +151,10 @@ fn private_target_message(host: &str) -> String {
     format!("Storage endpoint '{host}' is not a public address{hint}")
 }
 
+fn metadata_target_message(host: &str) -> String {
+    format!("Storage endpoint '{host}' is an instance metadata address, which is never reachable")
+}
+
 /// The check every request of a [`PublicOnlyConnector`] client passes before it connects, where
 /// the port is known. Host names are judged again by [`StorageResolver`] on the addresses the
 /// connect uses.
@@ -162,6 +166,9 @@ fn check_storage_target(
 ) -> Result<(), String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let admitted = match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) if windmill_common::ssrf::is_instance_metadata_ip(&ip) => {
+            return Err(metadata_target_message(host));
+        }
         Ok(ip) => {
             let admitted = allowance.admits_ip(&ip, Some(port));
             if windmill_common::ssrf::is_private_ip(&ip) && !admitted {
@@ -208,13 +215,19 @@ async fn resolve_storage_host(
     proxy_hosts: &[String],
     host: &str,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
-    let trusted = proxy_hosts.iter().any(|p| p.eq_ignore_ascii_case(host))
-        || *allowance == PrivateHostAllowance::All
-        || allowance.names_host(host);
+    let proxy = proxy_hosts.iter().any(|p| p.eq_ignore_ascii_case(host));
+    let trusted = proxy || *allowance == PrivateHostAllowance::All || allowance.names_host(host);
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
         .map_err(|e| format!("failed to resolve '{host}': {e}"))?
         .collect();
+    if !proxy
+        && addrs
+            .iter()
+            .any(|a| windmill_common::ssrf::is_instance_metadata_ip(&a.ip()))
+    {
+        return Err(metadata_target_message(host));
+    }
     if !trusted
         && addrs.iter().any(|a| {
             windmill_common::ssrf::is_private_ip(&a.ip()) && !allowance.admits_ip(&a.ip(), None)
@@ -404,6 +417,17 @@ mod tests {
         assert!(!allowed(&default, "169.254.169.254", 80));
         assert!(!allowed(&default, "[::ffff:169.254.169.254]", 80));
         assert!(!allowed(&default, "[fe80::1]", 80));
+    }
+
+    #[test]
+    fn listed_ranges_never_admit_metadata_addresses() {
+        for setting in ["true", "100.64.0.0/10,fd00::/8,169.254.0.0/16"] {
+            let listed = workspace_storage_allowance_from(Some(setting), false);
+            for host in ["169.254.169.254", "100.100.100.200", "[fd00:ec2::254]"] {
+                assert!(!allowed(&listed, host, 80), "{setting}: {host}");
+            }
+            assert!(allowed(&listed, "100.64.1.1", 9000), "{setting}");
+        }
     }
 
     #[test]

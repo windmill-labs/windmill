@@ -608,6 +608,25 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` is where cloud providers serve instance metadata and credentials: link-local
+/// (169.254.0.0/16 and fe80::/10, used by AWS, GCP, Azure, ECS and others), 100.100.100.200
+/// (Alibaba Cloud) and fd00:ec2::/32 (AWS over IPv6), judged on the address a request is
+/// delivered to. Destinations that admit private networks still refuse these.
+pub fn is_instance_metadata_ip(ip: &IpAddr) -> bool {
+    let v4 = |ip: &Ipv4Addr| ip.is_link_local() || *ip == Ipv4Addr::new(100, 100, 100, 200);
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => {
+            let seg = ip.segments();
+            (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
+                // A site's own NAT64 prefix places its IPv4 where only the site knows.
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                || embedded_ipv4(ip).is_some_and(|e| v4(&e))
+        }
+    }
+}
+
 fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
     ip.is_loopback()              // 127.0.0.0/8
         || ip.is_private()        // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
