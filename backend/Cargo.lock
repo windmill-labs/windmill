@@ -3318,9 +3318,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -3377,7 +3377,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "parquet",
  "rand 0.8.5",
  "regex",
@@ -3412,7 +3412,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tokio",
 ]
 
@@ -3585,7 +3585,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "parquet",
  "rand 0.8.5",
  "tokio",
@@ -3610,7 +3610,7 @@ dependencies = [
  "futures",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.8.5",
  "tempfile",
  "url",
@@ -3746,7 +3746,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-plan",
- "parking_lot",
+ "parking_lot 0.12.5",
  "paste",
 ]
 
@@ -3887,7 +3887,7 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.14.0",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "tokio",
 ]
@@ -3912,7 +3912,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tokio",
 ]
 
@@ -4020,7 +4020,7 @@ dependencies = [
  "inventory",
  "libc",
  "num-bigint",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "pin-project",
  "serde",
@@ -4211,7 +4211,7 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "os_pipe",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "rand 0.8.5",
  "tokio",
@@ -4332,7 +4332,7 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "serde",
  "serde_json",
  "sys_traits",
@@ -4457,7 +4457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6742a724e8becb372a74c650a1aefb8924a5b8107f7d75b3848763ea24b27a87"
 dependencies = [
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tokio",
 ]
 
@@ -5697,8 +5697,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
 dependencies = [
  "futures-core",
- "lock_api",
- "parking_lot",
+ "lock_api 0.4.14",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -6492,7 +6492,7 @@ dependencies = [
  "ipconfig",
  "moka",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.9.5",
  "resolv-conf",
  "serde",
@@ -7740,7 +7740,7 @@ dependencies = [
  "json-patch",
  "k8s-openapi",
  "kube-client",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "serde",
  "serde_json",
@@ -7764,7 +7764,7 @@ dependencies = [
  "flume",
  "futures-core",
  "futures-io",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pinky-swear",
  "reactor-trait",
  "serde",
@@ -7998,6 +7998,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -8421,7 +8430,7 @@ dependencies = [
  "equivalent",
  "event-listener 5.4.2",
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -9015,7 +9024,7 @@ dependencies = [
  "hyper 1.13.0",
  "itertools 0.14.0",
  "md-5 0.10.6",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "quick-xml",
  "rand 0.9.5",
@@ -9610,8 +9619,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -9623,6 +9642,18 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -10001,7 +10032,7 @@ checksum = "b1ea6e230dd3a64d61bcb8b79e597d3ab6b4c94ec7a234ce687dd718b4f2e657"
 dependencies = [
  "doc-comment",
  "flume",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tracing",
 ]
 
@@ -10404,7 +10435,7 @@ dependencies = [
  "fnv",
  "lazy_static",
  "memchr",
- "parking_lot",
+ "parking_lot 0.12.5",
  "thiserror 2.0.21",
 ]
 
@@ -10584,14 +10615,14 @@ dependencies = [
 
 [[package]]
 name = "quick_cache"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "403c1a912fec895cafb223201e368234842acb9220aaf08ab042ae89ba5f135c"
+checksum = "61a4aa7efb13601e9a34f75e34003ebd96843e69c7bd0c6c82a2177b67a2eef5"
 dependencies = [
  "equivalent",
  "foldhash 0.2.0",
  "hashbrown 0.17.2",
- "parking_lot",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
@@ -12446,7 +12477,7 @@ dependencies = [
  "futures-util",
  "log",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "serial_test_derive",
 ]
 
@@ -12790,7 +12821,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -14304,7 +14335,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.5",
@@ -14370,7 +14401,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "phf 0.13.1",
  "pin-project-lite",
@@ -14719,7 +14750,7 @@ dependencies = [
  "cookie",
  "futures-util",
  "http 1.6.0",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "tower-layer",
  "tower-service",
@@ -15602,7 +15633,7 @@ checksum = "c62b7f338e4397a45d054c15a2b36a93d57cccdda7be11a7d7b045d47b5e70ce"
 dependencies = [
  "futures",
  "js-sys",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "slab",
  "wasm-bindgen",
@@ -15766,7 +15797,7 @@ dependencies = [
 
 [[package]]
 name = "windmill"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -15856,7 +15887,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-ai"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -15891,7 +15922,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-alerting"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -15904,7 +15935,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -16048,7 +16079,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-agent-workers"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16072,7 +16103,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-assets"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16089,7 +16120,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-auth"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16117,7 +16148,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-client"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -16127,7 +16158,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-configs"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16144,7 +16175,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-debug"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -16166,7 +16197,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-embeddings"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16189,7 +16220,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-flow-conversations"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16205,7 +16236,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-flows"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16227,7 +16258,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-groups"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16249,7 +16280,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-inputs"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16263,7 +16294,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-integration-tests"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -16300,7 +16331,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-jobs"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16328,7 +16359,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-npm-proxy"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16356,7 +16387,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-openapi"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16378,7 +16409,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-schedule"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16397,7 +16428,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-scripts"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16439,7 +16470,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-settings"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16470,7 +16501,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-sse"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "lazy_static",
  "serde",
@@ -16482,7 +16513,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-users"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "argon2",
  "axum",
@@ -16511,7 +16542,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-workers"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16526,7 +16557,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-workspaces"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16565,7 +16596,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-audit"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "chrono",
  "lazy_static",
@@ -16580,7 +16611,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-autoscaling"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16599,7 +16630,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-common"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -16720,7 +16751,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-dep-map"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "chrono",
  "futures",
@@ -16740,7 +16771,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-git-sync"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "regex",
  "serde",
@@ -16757,7 +16788,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-indexer"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "astral-tokio-tar",
@@ -16784,7 +16815,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-jseval"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -16801,7 +16832,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-macros"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "itertools 0.14.0",
  "lazy_static",
@@ -16817,7 +16848,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-mcp"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -16839,7 +16870,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-native-triggers"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -16871,7 +16902,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-oauth"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -16896,7 +16927,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-object-store"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -16932,7 +16963,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-operator"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -16951,7 +16982,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "convert_case 0.6.0",
  "serde",
@@ -16960,7 +16991,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-bash"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -16972,7 +17003,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-csharp"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -16984,7 +17015,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-go"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "gosyn",
@@ -16996,7 +17027,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-graphql"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17008,7 +17039,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-java"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -17020,7 +17051,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-nu"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "nu-parser",
@@ -17031,7 +17062,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-php"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -17042,7 +17073,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -17054,7 +17085,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py-asset"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "ruff_python_ast",
@@ -17065,7 +17096,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py-imports"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17088,7 +17119,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-r"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -17100,7 +17131,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ruby"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17114,7 +17145,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-rust"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "convert_case 0.6.0",
@@ -17131,7 +17162,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-sql"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17144,7 +17175,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-sql-asset"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -17156,7 +17187,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ts"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17174,7 +17205,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ts-asset"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "serde-wasm-bindgen",
@@ -17190,7 +17221,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-wac"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "ruff_python_ast",
@@ -17207,7 +17238,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-yaml"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17221,7 +17252,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-queue"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17259,7 +17290,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-runtime-nativets"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "const_format",
@@ -17297,7 +17328,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-sql-datatype-parser-wasm"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "getrandom 0.3.4",
  "wasm-bindgen",
@@ -17308,7 +17339,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-store"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17343,7 +17374,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-test-utils"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17367,7 +17398,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17400,7 +17431,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-amqp"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17427,7 +17458,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-azure"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17460,7 +17491,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-email"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17480,7 +17511,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-gcp"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17514,7 +17545,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-http"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17551,7 +17582,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-kafka"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17574,7 +17605,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-mqtt"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17598,7 +17629,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-nats"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -17622,7 +17653,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-postgres"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17657,7 +17688,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-sqs"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17685,7 +17716,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-websocket"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17711,7 +17742,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-types"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -17731,7 +17762,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-worker"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "anyhow",
  "async-once-cell",
@@ -17849,7 +17880,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-worker-volumes"
-version = "1.902.0"
+version = "1.902.1"
 dependencies = [
  "bytes",
  "fs4",
