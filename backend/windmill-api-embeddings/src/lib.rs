@@ -681,7 +681,7 @@ impl EmbeddingsDb {
         Ok(())
     }
 
-    pub async fn query_hub_scripts(
+    pub(crate) async fn query_hub_scripts(
         &self,
         query: &str,
         limit: Option<i64>,
