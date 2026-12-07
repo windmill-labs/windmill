@@ -223,9 +223,11 @@ mod schedule_push {
             s.script_path = "f/system/obo_script".to_string();
             s.path = "f/system/obo_schedule".to_string();
             s.dynamic_skip = Some("f/system/test_script".to_string());
+            s.email = "test2@windmill.dev".to_string();
+            s.permissioned_as = "u/test-user-2".to_string();
             s.args = Some(sqlx::types::Json(
                 serde_json::value::RawValue::from_string(
-                    r#"{"k":"$var:u/obo-user/x","own":"$var:u/test-user/v","plain":"v"}"#
+                    r#"{"k":"$var:u/obo-user/x","own":"$var:u/test-user-2/v","plain":"v"}"#
                         .to_string(),
                 )
                 .unwrap(),
@@ -233,7 +235,8 @@ mod schedule_push {
         });
         sqlx::query(
             "INSERT INTO variable (workspace_id, path, value, is_secret, description)
-             VALUES ('test-workspace', 'u/test-user/v', 'x', false, '')",
+             VALUES ('test-workspace', 'u/test-user-2/v', 'x', false, ''),
+                    ('test-workspace', 'u/obo-user/x', 'x', false, '')",
         )
         .execute(&db)
         .await?;
@@ -247,9 +250,9 @@ mod schedule_push {
         )
         .fetch_one(&db)
         .await?;
-        assert_eq!(permissioned_as, "u/test-user");
+        assert_eq!(permissioned_as, "u/test-user-2");
         assert_eq!(args["plain"], "v");
-        assert_eq!(args["own"], "$var:u/test-user/v");
+        assert_eq!(args["own"], "$var:u/test-user-2/v");
         assert!(!args["k"].as_str().unwrap().starts_with("$var:"), "{args}");
         Ok(())
     }
