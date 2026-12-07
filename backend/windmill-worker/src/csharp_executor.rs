@@ -151,10 +151,14 @@ pub async fn generate_nuget_lockfile(
 }
 
 /// Runs `dotnet restore` in `dir`, which holds only the project file, its lock file and the
-/// registry config, filling the shared package cache. It runs outside any jail: restore
-/// imports no package build logic, and the switches below keep MSBuild from importing the
+/// registry config, filling the shared package cache. The project names only validated
+/// package ids and versions, `dir` is new so no restored package's props or targets exist
+/// yet to be imported, and the switches below keep MSBuild from importing the
 /// `Directory.Build.*`, `.rsp` and `global.json` files it would otherwise look up in the
-/// directories above `dir`, such as module files written to the job dir.
+/// directories above `dir`, such as module files written to the job dir. So no package
+/// logic runs while the cache is writable: what restore adds to it is what NuGet extracts
+/// and hash-checks. With sandboxing on it is also jailed, seeing only `dir` and the package
+/// cache writable, never the job dir or the cached binaries next to the package cache.
 #[cfg(feature = "csharp")]
 async fn restore_cs_proj(
     job_id: &Uuid,
@@ -183,6 +187,8 @@ async fn restore_cs_proj(
     }
     // The host takes the first global.json found walking up from the working directory.
     write_file(dir, "global.json", "{}")?;
+    let nuget_dir = format!("{}/nuget", *CSHARP_CACHE_DIR);
+    std::fs::create_dir_all(&nuget_dir)?;
 
     let mut args = vec![
         "restore",
@@ -193,11 +199,18 @@ async fn restore_cs_proj(
     ];
     args.extend_from_slice(extra_args);
 
-    let mut restore_cmd = Command::new(DOTNET_PATH.as_str());
+    let jailed = is_sandboxing_enabled();
+    let restore_executable = if jailed {
+        NSJAIL_PATH.as_str()
+    } else {
+        DOTNET_PATH.as_str()
+    };
+    let mut restore_cmd = Command::new(restore_executable);
     restore_cmd
         .current_dir(dir)
-        .env("DOTNET_CLI_HOME", &*CSHARP_CACHE_DIR)
-        .env("NUGET_PACKAGES", format!("{}/nuget", *CSHARP_CACHE_DIR))
+        .env_clear()
+        .env("PATH", PATH_ENV.as_str())
+        .env("NUGET_PACKAGES", &nuget_dir)
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "true")
         .env("DOTNET_NOLOGO", "true")
         // The SDK's first run otherwise generates an HTTPS dev certificate and puts the global
@@ -206,9 +219,41 @@ async fn restore_cs_proj(
         .env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
         .env("MSBUILDDISABLENODEREUSE", "1")
         .env("DOTNET_ROOT", DOTNET_ROOT.as_str())
-        .args(args)
+        .envs(PROXY_ENVS.clone())
+        .envs(&*crate::worker::WHITELIST_ENVS)
+        .envs(nuget_feed_envs())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if jailed {
+        let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
+        write_file(
+            dir,
+            "restore.config.proto",
+            &NSJAIL_CONFIG_BUILD_CSHARP_CONTENT
+                .replace("{TIMEOUT}", &nsjail_timeout)
+                .replace("{BUILD_DIR}", dir)
+                .replace("{NUGET_PACKAGES}", &nuget_dir)
+                .replace("{NUGET_PACKAGES_RW}", "true")
+                .replace("{DOTNET_ROOT}", DOTNET_ROOT.as_str())
+                .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                .replace("#{DEV}", DEV_CONF_NSJAIL)
+                .replace(
+                    "{TMP_MOUNT_BLOCK}",
+                    &resolve_nsjail_tmp_mount_block(dir).await,
+                ),
+        )?;
+        let config = format!("{dir}/restore.config.proto");
+        restore_cmd
+            .env("DOTNET_CLI_HOME", "/tmp")
+            .env("DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK", "true")
+            .args(["--config", config.as_str(), "--", DOTNET_PATH.as_str()]);
+    } else {
+        restore_cmd
+            .env("HOME", HOME_ENV.as_str())
+            .env("DOTNET_CLI_HOME", &*CSHARP_CACHE_DIR);
+    }
+    restore_cmd.args(args);
     #[cfg(windows)]
     restore_cmd
         .env("SystemRoot", SYSTEM_ROOT.as_str())
@@ -232,14 +277,14 @@ async fn restore_cs_proj(
                 .unwrap_or_else(|_| format!("{}\\AppData\\Local", HOME_ENV.as_str())),
         );
 
-    let restore_process = start_child_process(restore_cmd, DOTNET_PATH.as_str(), true).await?;
+    let restore_process = start_child_process(restore_cmd, restore_executable, true).await?;
     let res = handle_child(
         job_id,
         conn,
         mem_peak,
         canceled_by,
         restore_process,
-        false,
+        jailed,
         worker_name,
         w_id,
         "dotnet restore",
@@ -260,6 +305,20 @@ async fn restore_cs_proj(
     res.map(|_| ())
 }
 
+/// Worker variables a private feed's credentials can be given through: NuGet's own
+/// (`NuGetPackageSourceCredentials_<source>`, `NUGET_*`) and the Azure Artifacts credential
+/// provider's. `NUGET_PACKAGES` is not taken, the package cache is set by the worker.
+#[cfg(feature = "csharp")]
+fn nuget_feed_envs() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| {
+            k.starts_with("NuGetPackageSourceCredentials_")
+                || k.starts_with("VSS_NUGET_")
+                || (k.starts_with("NUGET_") && k != "NUGET_PACKAGES")
+        })
+        .collect()
+}
+
 #[cfg(not(feature = "csharp"))]
 pub async fn generate_nuget_lockfile(
     _job_id: &Uuid,
@@ -276,15 +335,31 @@ pub async fn generate_nuget_lockfile(
 }
 
 #[cfg(feature = "csharp")]
-fn write_cs_proj(dir: &str, reqs: Vec<(String, Option<String>)>) -> anyhow::Result<()> {
+fn xml_attr_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Writes `Main.csproj` referencing `reqs`, each checked against what NuGet accepts first.
+#[cfg(feature = "csharp")]
+fn write_cs_proj(dir: &str, reqs: Vec<(String, Option<String>)>) -> error::Result<()> {
     let pkgs = reqs
         .into_iter()
-        .map(|(pkg, vrsion_o)| {
-            let version = vrsion_o
-                .map(|v| format!("Version=\"{v}\""))
-                .unwrap_or("".to_string());
-            format!("    <PackageReference Include=\"{pkg}\" {version}/>")
+        .map(|(pkg, version_o)| {
+            let version_o = windmill_parser_csharp::validate_nuget_req(&pkg, version_o.as_deref())
+                .map_err(Error::ExecutionErr)?;
+            let version = version_o
+                .map(|v| format!("Version=\"{}\" ", xml_attr_escape(&v)))
+                .unwrap_or_default();
+            Ok(format!(
+                "    <PackageReference Include=\"{}\" {version}/>",
+                xml_attr_escape(&pkg)
+            ))
         })
+        .collect::<error::Result<Vec<_>>>()?
         .join("\n");
 
     let item_group = if pkgs.is_empty() {
@@ -498,8 +573,6 @@ async fn build_cs_proj(
     if let Some(lock) = lock.filter(|l| !l.is_empty()) {
         write_file(&staging.path, "packages.lock.json", lock)?;
     }
-    let nuget_dir = format!("{}/nuget", *CSHARP_CACHE_DIR);
-    std::fs::create_dir_all(&nuget_dir)?;
     restore_cs_proj(
         job_id,
         mem_peak,
@@ -513,6 +586,7 @@ async fn build_cs_proj(
     )
     .await?;
 
+    let nuget_dir = format!("{}/nuget", *CSHARP_CACHE_DIR);
     write_cs_sources(code, &staging.path, lines_to_remove)?;
     if let Some(modules) = modules {
         crate::worker::write_module_files(&staging.path, modules, None).await?;
@@ -539,6 +613,7 @@ async fn build_cs_proj(
                 .replace("{TIMEOUT}", &nsjail_timeout)
                 .replace("{BUILD_DIR}", &staging.path)
                 .replace("{NUGET_PACKAGES}", &nuget_dir)
+                .replace("{NUGET_PACKAGES_RW}", "false")
                 .replace("{DOTNET_ROOT}", DOTNET_ROOT.as_str())
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)

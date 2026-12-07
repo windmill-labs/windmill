@@ -108,12 +108,13 @@ mount {
     rw: true
 }
 
-# Packages are restored into the shared cache before the build, outside this jail; the
-# build only reads them, as other builds trust what is there.
+# Writable only for the restore, which runs no package logic; the build only reads the
+# packages, as other builds trust what is there.
 mount {
     src: "{NUGET_PACKAGES}"
     dst: "{NUGET_PACKAGES}"
     is_bind: true
+    rw: {NUGET_PACKAGES_RW}
 }
 
 mount {
