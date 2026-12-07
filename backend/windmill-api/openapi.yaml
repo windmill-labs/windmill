@@ -31068,7 +31068,7 @@ components:
         type: integer
     PerPage:
       name: per_page
-      description: number of items to return for a given page (default 30, max 100)
+      description: number of items to return for a given page (default 1000, max 10000 on most listings)
       in: query
       schema:
         type: integer
