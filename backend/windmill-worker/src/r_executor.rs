@@ -58,9 +58,13 @@ lazy_static::lazy_static! {
 const DEFAULT_CRAN_REPO_URL: &str = "https://cloud.r-project.org";
 const R_LIBS_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
-/// A short key for the repository a package is installed from, without credentials, so a
-/// rotated mirror password does not invalidate the cache.
-fn repo_key(url: &str) -> String {
+/// Bumped whenever the shape of an installed-package directory or its instance-cache tarball
+/// changes, so entries written under an earlier layout are never found or reused.
+const CACHE_LAYOUT_VERSION: &str = "v2";
+
+/// A repository URL without its credentials or trailing slash, so a rotated mirror password or
+/// a stray slash does not change the key it feeds.
+fn normalize_repo_url(url: &str) -> String {
     let url = match url::Url::parse(url) {
         Ok(mut parsed) => {
             let _ = parsed.set_username("");
@@ -69,7 +73,23 @@ fn repo_key(url: &str) -> String {
         }
         Err(_) => url.to_string(),
     };
-    calculate_hash(url.trim_end_matches('/'))[..12].to_string()
+    url.trim_end_matches('/').to_string()
+}
+
+/// A short key for the whole set of repositories a package is built against: not only its own,
+/// but every repository named anywhere in the same lock. Every package build runs with all the
+/// lock's other package directories on its library path, so building one package can load code
+/// from any package of the lock; keying each shared directory by the whole set means a directory
+/// is only ever reused by a lock built against the identical set of repositories, and a package
+/// a lock installs from an unusual repository can never land in a directory another lock reuses.
+fn lock_repo_digest(repo_urls: impl IntoIterator<Item = String>) -> String {
+    let mut normalized = repo_urls
+        .into_iter()
+        .map(|url| normalize_repo_url(&url))
+        .collect_vec();
+    normalized.sort();
+    normalized.dedup();
+    calculate_hash(&normalized.join("\n"))[..12].to_string()
 }
 
 /// The CRAN mirror configured for this workspace (or instance), if any.
@@ -1140,7 +1160,12 @@ async fn install<'a>(
     runtime: &RRuntime,
     jailed: bool,
 ) -> Result<Vec<String>, Error> {
-    let lib_root = format!("{}/r_site_library/{}", *R_CACHE_DIR, runtime.minor());
+    let lib_root = format!(
+        "{}/r_site_library/{}/{}",
+        *R_CACHE_DIR,
+        CACHE_LAYOUT_VERSION,
+        runtime.minor()
+    );
     fs::create_dir_all(&lib_root).await?;
 
     let packages = parse_renv_lock(lockfile)?;
@@ -1150,16 +1175,13 @@ async fn install<'a>(
     let custom_repo =
         configured_cran_repo_url(&args.job.id, &args.job.workspace_id, args.conn).await;
     let repo_of = |p: &RenvPackage| custom_repo.clone().unwrap_or_else(|| p.repo_url.clone());
-    // Every workspace shares these directories, and a lock or a workspace setting names the
-    // repository, so a build is only ever reused for the repository it came from.
-    let outer_dir = |p: &RenvPackage| {
-        format!(
-            "{lib_root}/{}/{}_{}_outer",
-            repo_key(&repo_of(p)),
-            p.name,
-            p.version
-        )
-    };
+    // Every workspace shares these directories. A package build loads code from the lock's other
+    // packages, so the directory is keyed by the whole lock's repositories, not just the one the
+    // package itself came from: a lock mixing repositories can never reuse, or write into, a
+    // directory a single-repository lock reuses.
+    let repo_digest = lock_repo_digest(packages.iter().map(|p| repo_of(p)));
+    let outer_dir =
+        |p: &RenvPackage| format!("{lib_root}/{repo_digest}/{}_{}_outer", p.name, p.version);
     let lib_dirs = packages.iter().map(|p| outer_dir(p)).collect_vec();
     if packages.is_empty() {
         return Ok(lib_dirs);
@@ -1178,11 +1200,12 @@ async fn install<'a>(
     let mut graph = DependencyGraph::new();
     for renv_pkg in &packages {
         let handle = format!(
-            "{}-{}-r{}-{}",
+            "{}-{}-r{}-{}-{}",
             renv_pkg.name,
             renv_pkg.version,
             runtime.minor(),
-            repo_key(&repo_of(renv_pkg))
+            CACHE_LAYOUT_VERSION,
+            repo_digest
         );
         // renv uses staged installation: it builds to a temp dir then rename()s onto
         // the target. If the target is a bind mount point, rename fails with
@@ -1530,7 +1553,7 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, parse_renv_lock, requested_r_version,
+        escape_r_double_quoted, lock_repo_digest, parse_renv_lock, requested_r_version,
         restore_dir_write_permissions, rewrite_source_imports, strip_repo_credentials,
         validate_renv_package, version_matches, RDeps,
     };
@@ -1667,6 +1690,32 @@ mod tests {
         let pkgs = parse_renv_lock(lock).unwrap();
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "ggplot2");
+    }
+
+    #[test]
+    fn test_lock_repo_digest_isolates_mixed_repositories() {
+        let cran = || "https://cloud.r-project.org".to_string();
+        let other = || "https://packages.example.com/cran".to_string();
+
+        // A lock whose packages all come from one repository keys the same whichever package
+        // list it is, and regardless of order or duplicates, so ordinary locks keep sharing a
+        // worker's installed-package directories.
+        let single = lock_repo_digest([cran(), cran()]);
+        assert_eq!(single, lock_repo_digest([cran()]));
+
+        // Adding a second repository to the lock changes the key for every package, so a lock
+        // that mixes repositories never reuses, nor writes into, the directory of a lock that
+        // does not name that repository.
+        let mixed = lock_repo_digest([cran(), other()]);
+        assert_ne!(mixed, single);
+        assert_eq!(mixed, lock_repo_digest([other(), cran()]));
+
+        // Credentials and a trailing slash do not change the key: a rotated mirror password
+        // keeps the cache.
+        assert_eq!(
+            lock_repo_digest(["https://user:secret@packages.example.com/cran/".to_string()]),
+            lock_repo_digest([other()]),
+        );
     }
 
     #[test]
