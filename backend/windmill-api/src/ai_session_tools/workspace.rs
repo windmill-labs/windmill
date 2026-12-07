@@ -2041,8 +2041,6 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     Ok(pretty(&item))
 }
 
-/// Who a deployed item is shared with. A draft has no permissions of its own, so a draft
-/// read leaves it out rather than reporting the item unshared.
 /// A read script's settings, which `write_script` takes back under the same name.
 fn with_script_settings(item: &mut Value, script: &Value) {
     if let Some(item) = item.as_object_mut() {
@@ -2050,6 +2048,8 @@ fn with_script_settings(item: &mut Value, script: &Value) {
     }
 }
 
+/// Who a deployed item is shared with. A draft has no permissions of its own, so a draft
+/// read leaves it out rather than reporting the item unshared.
 fn with_extra_perms(mut item: Value, extra_perms: Option<Value>) -> Value {
     if let Some(item) = item.as_object_mut() {
         put(item, "extraPerms", extra_perms);
@@ -2101,21 +2101,6 @@ struct ScriptWrite<'a> {
 
 async fn write_script_draft(ctx: &Ctx<'_>, write: ScriptWrite<'_>) -> ToolResult {
     let ScriptWrite { path, summary, force, .. } = write;
-    // A session builds pipeline nodes into the folder's pipeline draft; a script draft
-    // written here never reaches the pipeline graph, and saving the pipeline drops it.
-    if ctx.in_session()
-        && write.content.is_some_and(|content| {
-            windmill_common::assets::parse_pipeline_annotations(content).in_pipeline
-        })
-    {
-        let folder = path
-            .strip_prefix("f/")
-            .and_then(|rest| rest.split_once('/'))
-            .map_or("<folder>", |(folder, _)| folder);
-        return Err(format!(
-            "\"{path}\" is a data pipeline node (its source starts with the pipeline annotation). In a session, pipeline nodes are not script drafts: call open_preview(kind=\"pipeline\", path=\"{folder}\") if that folder's pipeline editor is not open yet, then use build_pipeline_node (new node) or edit_pipeline_node (existing node). Nothing was written."
-        ));
-    }
     ctx.saving_draft("script", path);
     let base = write_base(ctx, "script", path, None).await?;
     let existed = base.base.is_some();
@@ -2150,6 +2135,19 @@ async fn write_script_draft(ctx: &Ctx<'_>, write: ScriptWrite<'_>) -> ToolResult
     };
     let content = content.as_str();
     let language = language.as_str();
+    // A session builds pipeline nodes into the folder's pipeline draft; a script draft
+    // written here never reaches the pipeline graph, and saving the pipeline drops it.
+    // Checked on the code the draft ends up with, which a settings-only write keeps.
+    if ctx.in_session() && windmill_common::assets::parse_pipeline_annotations(content).in_pipeline
+    {
+        let folder = path
+            .strip_prefix("f/")
+            .and_then(|rest| rest.split_once('/'))
+            .map_or("<folder>", |(folder, _)| folder);
+        return Err(format!(
+            "\"{path}\" is a data pipeline node (its source starts with the pipeline annotation). In a session, pipeline nodes are not script drafts: call open_preview(kind=\"pipeline\", path=\"{folder}\") if that folder's pipeline editor is not open yet, then use build_pipeline_node (new node) or edit_pipeline_node (existing node). Nothing was written."
+        ));
+    }
     let settings_before = base.base.as_ref().and_then(script_settings_of);
     let mut draft = match base.base {
         Some(Value::Object(mut script)) => {

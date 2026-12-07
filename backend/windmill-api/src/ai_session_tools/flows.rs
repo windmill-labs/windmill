@@ -757,11 +757,15 @@ fn validate_editable(
 }
 
 /// The patched view states the flow's whole set of wrapper settings: a key it no longer has
-/// is removed from the flow.
+/// is removed from the flow. Removed labels become `[]`: the flow update keeps the deployed
+/// labels when a deploy sends none.
 fn apply_wrapper_settings(flow: &mut Map<String, Value>, editable: &Map<String, Value>) {
     for key in FLOW_WRAPPER_SETTINGS_KEYS {
         match non_null(editable.get(*key)) {
             Some(setting) => flow.insert((*key).into(), setting.clone()),
+            None if *key == "labels" && non_null(flow.get(*key)).is_some() => {
+                flow.insert((*key).into(), json!([]))
+            }
             None => flow.shift_remove(*key),
         };
     }
@@ -1253,7 +1257,8 @@ mod tests {
         );
 
         apply_wrapper_settings(&mut flow, &view(json!({})).unwrap());
-        assert!(flow.get("tag").is_none() && flow.get("labels").is_none());
+        assert!(flow.get("tag").is_none());
+        assert_eq!(flow["labels"], json!([]));
 
         assert_eq!(
             view(json!({ "tag": 1 })).unwrap_err(),
