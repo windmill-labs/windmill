@@ -4801,6 +4801,41 @@ fn inline_run_path(app_path: &str, component: &str) -> Result<String> {
     Ok(format!("{app_path}/{component}"))
 }
 
+/// The language and cache TTL of a deployed `inlineScript` object. `None` for one that names no
+/// job language (a `frontend` script), which therefore never runs as a job.
+fn deployed_inline_settings(script: &serde_json::Value) -> Option<(ScriptLang, Option<i32>)> {
+    let language = serde_json::from_value(script.get("language")?.clone()).ok()?;
+    let cache_ttl = script
+        .get("cache_ttl")
+        .and_then(|t| t.as_i64())
+        .and_then(|t| i32::try_from(t).ok());
+    Some((language, cache_ttl))
+}
+
+/// The database studio runs its queries under its own component id or that id with one of
+/// these suffixes (`appPolicy.ts` pins them so), as `(component, component id)`.
+fn db_explorer_component_ids(component: &str) -> (String, String) {
+    let base = ["_count", "_insert", "_delete", "_update"]
+        .iter()
+        .find_map(|s| component.strip_suffix(s))
+        .unwrap_or(component);
+    (component.to_string(), base.to_string())
+}
+
+/// The language the database studio builds its queries in for the database type its
+/// component is configured with (`getLanguageByResourceType`).
+fn db_explorer_language(selected: &str) -> Option<ScriptLang> {
+    Some(match selected {
+        "postgresql" | "datatable" => ScriptLang::Postgresql,
+        "mysql" => ScriptLang::Mysql,
+        "ms_sql_server" | "mssql" => ScriptLang::Mssql,
+        "snowflake" | "snowflake_oauth" => ScriptLang::Snowflake,
+        "bigquery" => ScriptLang::Bigquery,
+        "ducklake" | "duckdb" => ScriptLang::DuckDb,
+        _ => return None,
+    })
+}
+
 async fn get_on_behalf_details_from_policy_and_authed(
     policy: &Policy,
     opt_authed: &Option<ApiAuthed>,
@@ -5019,6 +5054,9 @@ async fn execute_component(
     // Whether the caller, rather than the deployed app, chose `payload.path`: always in preview,
     // and in run mode when a Viewer app falls back to a runnable its policy does not declare.
     let mut caller_named_path = is_preview;
+    // Run mode only: the language and cache TTL of the deployed inline script the run resolves
+    // to, which the job takes in place of the request's.
+    let mut deployed_inline: Option<(ScriptLang, Option<i32>)> = None;
 
     // Preview mode runs request-supplied code as a `Viewer`-mode job (the
     // app-editor equivalent of `/jobs/run/preview`), so it enforces the same
@@ -5179,6 +5217,12 @@ async fn execute_component(
                     );
                 let id_less_sha256 = id_less_sql
                     .then(|| format!("{:x}", Sha256::digest(raw_code.content.as_bytes())));
+                let explorer_ids =
+                    id_less_sql.then(|| db_explorer_component_ids(&payload.component));
+                // `deployed_script` is the deployed `inlineScript` the run resolves to: the one
+                // with this `id`, or, before the lite value exists, the one with this content.
+                // `explorer_type` is the database type of the database studio component whose
+                // runtime-built queries an id-less SQL run belongs to.
                 let deployed = sqlx::query!(
                     "SELECT l.id IS NOT NULL as \"has_lite!\",
                         CASE WHEN $3::bigint IS NULL THEN NOT EXISTS (
@@ -5189,7 +5233,23 @@ async fn execute_component(
                         ELSE coalesce(jsonb_path_exists(coalesce(l.value, v.value::jsonb),
                             '$.**.inlineScript.id ? (@ == $id)',
                             jsonb_build_object('id', $3::bigint)), false)
-                        END as \"may_run!\"
+                        END as \"may_run!\",
+                        CASE WHEN $3::bigint IS NOT NULL THEN jsonb_path_query_first(
+                                coalesce(l.value, v.value::jsonb),
+                                '$.**.inlineScript ? (@.id == $id)',
+                                jsonb_build_object('id', $3::bigint))
+                            WHEN l.id IS NULL THEN jsonb_path_query_first(v.value::jsonb,
+                                '$.**.inlineScript ? (@.content == $content
+                                    && @.language != \"frontend\")',
+                                jsonb_build_object('content', $5::text))
+                        END as \"deployed_script: sqlx::types::Json<serde_json::Value>\",
+                        CASE WHEN $6::text IS NOT NULL THEN jsonb_path_query_first(
+                                coalesce(l.value, v.value::jsonb),
+                                '$.** ? (@.id == $id || @.id == $base_id)
+                                    ? (@.data.type == \"dbexplorercomponent\")
+                                    .data.configuration.type.selected',
+                                jsonb_build_object('id', $6::text, 'base_id', $7::text)) #>> '{}'
+                        END as explorer_type
                     FROM app a
                     LEFT JOIN app_version_lite l ON l.id = a.versions[array_upper(a.versions, 1)]
                     LEFT JOIN app_version v ON v.id = a.versions[array_upper(a.versions, 1)]
@@ -5198,16 +5258,29 @@ async fn execute_component(
                     &w_id,
                     payload.id,
                     id_less_sha256,
+                    raw_code.content,
+                    explorer_ids.as_ref().map(|(id, _)| id.as_str()),
+                    explorer_ids.as_ref().map(|(_, base)| base.as_str()),
                 )
                 .fetch_optional(&db)
                 .await?;
                 let may_run = payload.id.is_some() || id_less_sql;
-                let refused = deployed.is_some_and(|d| {
+                let refused = deployed.as_ref().is_some_and(|d| {
                     if d.has_lite {
                         !(may_run && d.may_run)
                     } else {
                         payload.id.is_some() && !d.may_run
                     }
+                });
+                deployed_inline = deployed.and_then(|d| {
+                    d.deployed_script
+                        .and_then(|s| deployed_inline_settings(&s.0))
+                        .or_else(|| {
+                            d.explorer_type
+                                .as_deref()
+                                .and_then(db_explorer_language)
+                                .map(|l| (l, None))
+                        })
                 });
                 if refused {
                     return Err(Error::Generic(
@@ -5475,6 +5548,21 @@ async fn execute_component(
         }
         .filter(|t| !t.is_empty())
     };
+    // Likewise the language and cache TTL: the policy pins an inline script's content only,
+    // so run mode takes them from the deployed version (`deployed_inline`).
+    let resolved_inline_settings =
+        |language: ScriptLang, cache_ttl: Option<i32>| -> Result<(ScriptLang, Option<i32>)> {
+            if is_preview {
+                Ok((language, cache_ttl))
+            } else {
+                deployed_inline.ok_or_else(|| {
+                    Error::BadRequest(format!(
+                        "The language of this runnable could not be resolved from the deployed \
+                         version of app {path}. Reload the app."
+                    ))
+                })
+            }
+        };
     if agent_path.is_some() {
         #[cfg(feature = "enterprise")]
         crate::jobs::check_license_key_valid().await?;
@@ -5569,16 +5657,18 @@ async fn execute_component(
                     // drop this branch once id-less deployed apps are gone.
                     //
                     // Only `content` is pinned (`rawscript/<sha>`), so keep just
-                    // that plus `language`/`cache_ttl`, derive `path` server-side
-                    // (`inline_run_path`), and default the rest: a caller `hash`/
-                    // `lock`/`modules`/`path`/`dedicated_worker` would otherwise run
-                    // or install unpinned code as the app identity. Reconstructing
-                    // (vs nulling) keeps a new field defaulting safe.
+                    // that, take `language`/`cache_ttl` from the deployed version,
+                    // derive `path` server-side (`inline_run_path`), and default the
+                    // rest: a caller `hash`/`lock`/`modules`/`path`/`dedicated_worker`
+                    // would otherwise run or install unpinned code as the app identity.
+                    // Reconstructing (vs nulling) keeps a new field defaulting safe.
+                    let (language, cache_ttl) =
+                        resolved_inline_settings(raw_code.language, raw_code.cache_ttl)?;
                     RawCode {
                         content: raw_code.content,
-                        language: raw_code.language,
+                        language,
                         path: Some(inline_run_path(path, &component)?),
-                        cache_ttl: raw_code.cache_ttl,
+                        cache_ttl,
                         ..Default::default()
                     }
                 };
@@ -5587,16 +5677,19 @@ async fn execute_component(
             // inline script: run mode (deployed app) with an entry in `app_script`.
             // The path is derived like the legacy arm's: job identity (e.g. OIDC `sub`)
             // reads it, so a caller must not choose it.
-            (None, Some(RawCode { language, cache_ttl, tag, .. }), Some(id)) => (
-                JobPayload::AppScript {
-                    id: AppScriptId(id),
-                    cache_ttl,
-                    language,
-                    path: Some(inline_run_path(path, &component)?),
-                },
-                resolved_inline_tag(tag),
-                None,
-            ),
+            (None, Some(RawCode { language, cache_ttl, tag, .. }), Some(id)) => {
+                let (language, cache_ttl) = resolved_inline_settings(language, cache_ttl)?;
+                (
+                    JobPayload::AppScript {
+                        id: AppScriptId(id),
+                        cache_ttl,
+                        language,
+                        path: Some(inline_run_path(path, &component)?),
+                    },
+                    resolved_inline_tag(tag),
+                    None,
+                )
+            }
             _ => unreachable!(),
         };
     // Preview honors the client-supplied inline tag (`resolved_inline_tag`), so

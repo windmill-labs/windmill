@@ -39,6 +39,14 @@ fn rawscript_pin(content: &str) -> String {
     format!("rawscript/{:x}", h.finalize())
 }
 
+/// An app value whose one component runs `content` as a python3 inline script, as a deployed
+/// version records it before its lite value exists.
+fn deployed_value(content: &str) -> serde_json::Value {
+    json!({ "grid": [{ "id": "comp", "data": { "componentInput": { "runnable": {
+        "inlineScript": { "content": content, "language": "python3", "cache_ttl": 60 }
+    } } } }] })
+}
+
 fn inline_raw_code(hash: Option<i64>, dedicated: bool) -> serde_json::Value {
     let mut rc = json!({
         "language": "python3",
@@ -73,6 +81,19 @@ async fn job_fields(
     .await?)
 }
 
+/// `(language, cache_ttl)` an enqueued job runs with.
+async fn job_language(
+    db: &Pool<Postgres>,
+    uuid: uuid::Uuid,
+) -> anyhow::Result<(String, Option<i32>)> {
+    Ok(
+        sqlx::query_as("SELECT script_lang::text, cache_ttl FROM v2_job WHERE id = $1")
+            .bind(uuid)
+            .fetch_one(db)
+            .await?,
+    )
+}
+
 #[sqlx::test(fixtures("base"))]
 async fn test_run_mode_strips_caller_lock_and_modules(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -90,7 +111,7 @@ async fn test_run_mode_strips_caller_lock_and_modules(db: Pool<Postgres>) -> any
         .json(&json!({
             "path": app_path,
             "summary": "",
-            "value": {},
+            "value": deployed_value(CONTENT),
             "policy": {
                 "execution_mode": "viewer",
                 "triggerables_v2": { pin: { "static_inputs": {}, "one_of_inputs": {} } }
@@ -207,7 +228,7 @@ async fn test_run_mode_rejects_traversal_component(db: Pool<Postgres>) -> anyhow
         .json(&json!({
             "path": app_path,
             "summary": "",
-            "value": {},
+            "value": deployed_value(CONTENT),
             "policy": {
                 "execution_mode": "viewer",
                 "triggerables_v2": { rawscript_pin(CONTENT): { "static_inputs": {}, "one_of_inputs": {} } }
@@ -379,11 +400,13 @@ async fn test_run_mode_id_less_code_with_lite(db: Pool<Postgres>) -> anyhow::Res
          SELECT versions[array_upper(versions, 1)], $2 FROM app WHERE path = $1",
     )
     .bind(app_path)
-    .bind(
-        json!({ "grid": [{ "data": { "componentInput": { "runnable": {
-        "inlineScript": { "id": script_id, "language": "postgresql" }
-    } } } }] }),
-    )
+    .bind(json!({ "grid": [
+            { "data": { "componentInput": { "runnable": {
+                "inlineScript": { "id": script_id, "language": "postgresql" }
+            } } } },
+            { "id": "comp", "data": { "type": "dbexplorercomponent",
+                "configuration": { "type": { "selected": "postgresql" } } } }
+        ] }))
     .execute(&db)
     .await?;
 
@@ -409,6 +432,14 @@ async fn test_run_mode_id_less_code_with_lite(db: Pool<Postgres>) -> anyhow::Res
         resp.text().await?
     );
 
+    // Its language is the one the component's database type builds queries in.
+    let resp = run(RUNTIME_CONTENT, "mysql").await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert_eq!(status, 200, "id-less runtime-built code must run: {body}");
+    let uuid = uuid::Uuid::parse_str(body.trim())?;
+    assert_eq!(job_language(&db, uuid).await?.0, "postgresql");
+
     // The pin covers content only (it also pins frontend scripts), so a pinned content
     // must not run id-less in a language the database studio never emits.
     let resp = run(RUNTIME_CONTENT, "bash").await?;
@@ -428,6 +459,96 @@ async fn test_run_mode_id_less_code_with_lite(db: Pool<Postgres>) -> anyhow::Res
         "a deployed row's code must not run id-less: {}",
         resp.text().await?
     );
+
+    Ok(())
+}
+
+/// A deployed inline script runs in the language and with the cache TTL its deployed version
+/// records, whatever the request names; a preview runs in the requested language.
+#[sqlx::test(fixtures("base"))]
+async fn test_inline_script_runs_in_deployed_language(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+
+    let app_path = "u/test-user/deployed_language";
+    let pin = format!("comp:{}", rawscript_pin(CONTENT));
+    let resp = authed(client().post(format!("{ws}/apps/create")), "SECRET_TOKEN")
+        .json(&json!({
+            "path": app_path,
+            "summary": "",
+            "value": deployed_value(CONTENT),
+            "policy": {
+                "execution_mode": "viewer",
+                "triggerables_v2": { pin: { "static_inputs": {}, "one_of_inputs": {} } }
+            }
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "create app: {}", resp.text().await?);
+
+    let run = |body: serde_json::Value| {
+        authed(
+            client().post(format!("{ws}/apps_u/execute_component/{app_path}")),
+            "SECRET_TOKEN_2",
+        )
+        .json(&body)
+        .send()
+    };
+    let job = |resp: reqwest::Response| {
+        let db = db.clone();
+        async move {
+            let status = resp.status();
+            let body = resp.text().await?;
+            assert_eq!(status, 200, "run must be accepted: {body}");
+            job_language(&db, uuid::Uuid::parse_str(body.trim())?).await
+        }
+    };
+    let raw_code = json!({ "language": "bash", "content": CONTENT, "cache_ttl": 5 });
+
+    // Id-less, before the lite value exists: the script with this content.
+    let resp = run(json!({ "args": {}, "component": "comp", "raw_code": raw_code })).await?;
+    assert_eq!(job(resp).await?, ("python3".to_string(), Some(60)));
+
+    // A preview runs what the editor sends.
+    let resp = run(json!({
+        "args": {}, "component": "comp", "raw_code": raw_code, "force_viewer_static_fields": {}
+    }))
+    .await?;
+    assert_eq!(job(resp).await?, ("bash".to_string(), Some(5)));
+
+    // An `app_script` row: the deployed script with this id.
+    let sha = rawscript_pin(CONTENT)
+        .trim_start_matches("rawscript/")
+        .to_string();
+    let script_id: i64 = sqlx::query_scalar(
+        "INSERT INTO app_script (app, hash, code, code_sha256)
+         SELECT id, $2, $3, $2 FROM app WHERE path = $1 RETURNING id",
+    )
+    .bind(app_path)
+    .bind(&sha)
+    .bind(CONTENT)
+    .fetch_one(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO app_version_lite (id, value)
+         SELECT versions[array_upper(versions, 1)], $2 FROM app WHERE path = $1",
+    )
+    .bind(app_path)
+    .bind(
+        json!({ "grid": [{ "id": "comp", "data": { "componentInput": { "runnable": {
+        "inlineScript": { "id": script_id, "language": "python3" }
+    } } } }] }),
+    )
+    .execute(&db)
+    .await?;
+    let resp = run(json!({
+        "args": {}, "component": "comp", "id": script_id,
+        "raw_code": { "language": "bash", "content": "", "cache_ttl": 5 }
+    }))
+    .await?;
+    assert_eq!(job(resp).await?, ("python3".to_string(), None));
 
     Ok(())
 }
