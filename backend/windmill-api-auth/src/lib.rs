@@ -129,7 +129,7 @@ impl ApiAuthed {
             folders: &self.folders,
             scopes: &self.scopes,
             token_prefix: &self.token_prefix,
-            capabilities: self.capabilities.clone(),
+            capabilities: self.capabilities,
         }
     }
 
@@ -242,7 +242,7 @@ impl Authable for ApiAuthed {
     }
 
     fn capabilities(&self) -> Option<RoleCapabilities> {
-        self.capabilities.clone()
+        self.capabilities
     }
 
     fn groups(&self) -> &[String] {

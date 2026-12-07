@@ -22,27 +22,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     db::Authable,
     error::{Error, Result},
-    global_settings::{HUB_ACCESS_SETTING, WORKSPACE_ROLES_SETTING},
+    global_settings::WORKSPACE_ROLES_SETTING,
     DB,
 };
 
 pub const DEVELOPER_ROLE: &str = "developer";
 pub const OPERATOR_ROLE: &str = "operator";
-
-/// How much of a kind of runnable a role may author.
-#[derive(
-    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default, PartialOrd, Ord,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthorLevel {
-    #[default]
-    None,
-    /// Assemble already-deployed runnables, with no code of one's own. A composed flow is checked
-    /// in full server-side; a composed full-code app is forced into sandbox isolation. See
-    /// `docs/operator-builder-rights.md`.
-    Compose,
-    Full,
-}
 
 /// What a role without `code` may do with the Hub scripts of one integration. `Write` implies
 /// `Read`: `Read` allows only the scripts an approver marked read-only. See
@@ -57,71 +42,85 @@ pub enum HubAccess {
 /// Hub integrations, lowercased, whose approved scripts a role without `code` may name.
 pub type HubAccessList = BTreeMap<String, HubAccess>;
 
-/// A [`HubAccessList`] that every role of a workspace shares. Capabilities are cloned several
-/// times per request, so they hold a pointer rather than their own copy of up to every Hub
-/// integration. Reads, compares and serializes as the list itself.
-#[derive(Clone, Debug, Default)]
-pub struct SharedHubAccess(Option<Arc<HubAccessList>>);
-
-impl SharedHubAccess {
-    pub const EMPTY: Self = Self(None);
+/// What members of a role without `code` may use from the Hub: `"all"`, every integration at
+/// `write` (those the Hub adds later included), or a list. A role with none set allows nothing,
+/// so a role definition that predates the setting stays closed. See
+/// [`EffectiveRole::hub_allowance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubAllowance {
+    All,
+    List(HubAccessList),
 }
 
-impl From<HubAccessList> for SharedHubAccess {
-    fn from(list: HubAccessList) -> Self {
-        Self((!list.is_empty()).then(|| Arc::new(list)))
-    }
-}
+impl HubAllowance {
+    pub const NOTHING: Self = Self::List(BTreeMap::new());
 
-impl std::ops::Deref for SharedHubAccess {
-    type Target = HubAccessList;
-    fn deref(&self) -> &HubAccessList {
-        static EMPTY: HubAccessList = BTreeMap::new();
-        self.0.as_deref().unwrap_or(&EMPTY)
-    }
-}
-
-impl PartialEq for SharedHubAccess {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl Eq for SharedHubAccess {}
-
-impl std::hash::Hash for SharedHubAccess {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (**self).hash(state)
-    }
-}
-
-impl Serialize for SharedHubAccess {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        (**self).serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for SharedHubAccess {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        HubAccessList::deserialize(d).map(Self::from)
-    }
-}
-
-/// Parses and normalizes a [`HUB_ACCESS_SETTING`] or `workspace_settings.hub_access` value.
-/// Lowercased, since the Hub holds both `Slack` and `slack`. `/` is refused: it is reserved for
-/// per-script keys, `<integration>/<ask_id>`.
-pub fn parse_hub_access(value: &serde_json::Value) -> Result<HubAccessList> {
-    let raw: BTreeMap<String, HubAccess> = serde_json::from_value(value.clone())
-        .map_err(|e| Error::BadRequest(format!("invalid Hub access list: {e}")))?;
-    let mut out = HubAccessList::new();
-    for (k, v) in raw {
-        if k.is_empty() || k.contains('/') || out.insert(k.to_lowercase(), v).is_some() {
-            return Err(Error::BadRequest(format!(
-                "invalid or repeated Hub integration `{k}`"
-            )));
+    pub fn get(&self, integration: &str) -> Option<HubAccess> {
+        match self {
+            Self::All => Some(HubAccess::Write),
+            Self::List(l) => l.get(integration).copied(),
         }
     }
-    Ok(out)
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::List(l) if l.is_empty())
+    }
+}
+
+impl Serialize for HubAllowance {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::All => s.serialize_str("all"),
+            Self::List(l) => l.serialize(s),
+        }
+    }
+}
+
+/// A list is read lowercased, since the Hub holds both `Slack` and `slack`. `/` is refused: it is
+/// reserved for per-script keys, `<integration>/<ask_id>`.
+impl<'de> Deserialize<'de> for HubAllowance {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Tag(String),
+            List(BTreeMap<String, HubAccess>),
+        }
+        use serde::de::Error as _;
+        match Raw::deserialize(d)? {
+            Raw::Tag(t) if t == "all" => Ok(Self::All),
+            Raw::Tag(t) => Err(D::Error::custom(format!(
+                "invalid Hub access `{t}`: expected \"all\" or a list"
+            ))),
+            Raw::List(raw) => {
+                let mut out = HubAccessList::new();
+                for (k, v) in raw {
+                    if k.is_empty() || k.contains('/') || out.insert(k.to_lowercase(), v).is_some()
+                    {
+                        return Err(D::Error::custom(format!(
+                            "invalid or repeated Hub integration `{k}`"
+                        )));
+                    }
+                }
+                Ok(Self::List(out))
+            }
+        }
+    }
+}
+
+/// How much of a kind of runnable a role may author.
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorLevel {
+    #[default]
+    None,
+    /// Assemble already-deployed runnables, with no code of one's own. A composed flow is checked
+    /// in full server-side; a composed full-code app is forced into sandbox isolation. See
+    /// `docs/operator-builder-rights.md`.
+    Compose,
+    Full,
 }
 
 /// Pages a role sees. Not enforced: hiding a page never stopped an API call, and the enforced
@@ -167,13 +166,13 @@ impl RoleVisibility {
     };
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RoleCapabilities {
     /// Author scripts and run code of one's own on a worker: script previews, dependency jobs,
     /// dynamic selects, resolving a job's code, data table migrations. `Full` flows or apps
     /// require it, since both carry inline code. Previews also need `run`. Also required to name
-    /// a Hub script or flow at run time (preset handlers excepted, and scripts `hub` lists), see
-    /// [`crate::jobs::check_can_name_runnable`].
+    /// a Hub script or flow at run time (preset handlers excepted, and the Hub scripts
+    /// [`EffectiveRole::hub_allowance`] allows), see [`crate::jobs::check_can_name_runnable`].
     pub code: bool,
     pub flows: AuthorLevel,
     pub apps: AuthorLevel,
@@ -188,10 +187,6 @@ pub struct RoleCapabilities {
     /// by every layer, it is granted exactly to an unrestricted role (see [`Self::resolve`]).
     pub fork: bool,
     pub visibility: RoleVisibility,
-    /// The Hub scripts a role without `code` may name. Not a setting of the role: filled in from
-    /// the workspace's [`HubAccessList`] by [`workspace_roles`], and empty on a role with `code`.
-    #[serde(default)]
-    pub hub: SharedHubAccess,
 }
 
 impl RoleCapabilities {
@@ -204,7 +199,6 @@ impl RoleCapabilities {
         run: true,
         fork: true,
         visibility: RoleVisibility::ALL,
-        hub: SharedHubAccess::EMPTY,
     };
 
     /// The `operator` role as it stood before roles were configurable, and the base any other
@@ -218,7 +212,6 @@ impl RoleCapabilities {
         run: true,
         fork: false,
         visibility: RoleVisibility::ALL,
-        hub: SharedHubAccess::EMPTY,
     };
 
     /// For a restricted caller whose role cannot be resolved: a guest, a removed member's job, a
@@ -232,7 +225,6 @@ impl RoleCapabilities {
         run: false,
         fork: false,
         visibility: RoleVisibility::NONE,
-        hub: SharedHubAccess::EMPTY,
     };
 
     /// What a role named `name` holds before any configuration applies.
@@ -249,13 +241,22 @@ impl RoleCapabilities {
     /// left out: it only hides pages, and must not turn a full author into an operator for the
     /// raw `is_operator` checks, job permissions and credential caches keyed on it.
     pub fn is_restricted(&self) -> bool {
-        Self { visibility: RoleVisibility::ALL, fork: true, ..self.clone() } != Self::FULL
+        Self { visibility: RoleVisibility::ALL, fork: true, ..*self } != Self::FULL
     }
 
     /// Whether the role authors deployable artifacts and so costs a full seat rather than half.
     /// Composing counts: there is no half-author.
     pub fn is_author(&self) -> bool {
         self.code || self.flows != AuthorLevel::None || self.apps != AuthorLevel::None
+    }
+
+    /// Whether the role chooses scripts anywhere: composing, or picking schedule and trigger
+    /// handlers. Only there does a role without `code` get Hub scripts.
+    pub fn picks_scripts(&self) -> bool {
+        self.flows != AuthorLevel::None
+            || self.apps != AuthorLevel::None
+            || self.manage_schedules
+            || self.manage_triggers
     }
 
     pub fn has_manage(&self, kind: crate::workspaces::ManageKind) -> bool {
@@ -509,6 +510,9 @@ pub struct RoleDefinition {
     /// Unset falls through to the layer below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRoleSetting>,
+    /// What its members may use from the Hub. Unset falls through to the layer below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubAllowance>,
 }
 
 impl RoleDefinition {
@@ -529,6 +533,9 @@ pub struct RoleOverride {
     /// Unset falls through to the layer below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRoleSetting>,
+    /// What its members may use from the Hub. Unset falls through to the layer below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubAllowance>,
 }
 
 pub type RoleOverrides = HashMap<String, RoleOverride>;
@@ -548,6 +555,9 @@ pub struct EffectiveRole {
     pub capabilities: RoleCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRoleSetting>,
+    /// The role's own Hub list, from the workspace or the instance. See [`Self::hub_allowance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubAllowance>,
     pub source: RoleSource,
     /// Whether the workspace overrides this role.
     pub overridden: bool,
@@ -557,6 +567,16 @@ impl EffectiveRole {
     /// The role's MCP setting when it limits anything.
     pub fn mcp_limit(&self) -> Option<&McpRoleSetting> {
         self.mcp.as_ref().filter(|m| m.limits())
+    }
+
+    /// What its members may use from the Hub while the role lacks `code`: what it sets, and
+    /// nothing unless the role picks scripts, so a setting never applies where the role settings
+    /// do not show it.
+    pub fn hub_allowance(&self) -> HubAllowance {
+        match &self.hub {
+            Some(hub) if self.capabilities.picks_scripts() => hub.clone(),
+            _ => HubAllowance::NOTHING,
+        }
     }
 }
 
@@ -588,12 +608,14 @@ pub fn default_instance_roles() -> Vec<RoleDefinition> {
             label: Some("Developer".to_string()),
             capabilities: RoleCapabilitiesPatch::default(),
             mcp: None,
+            hub: None,
         },
         RoleDefinition {
             name: OPERATOR_ROLE.to_string(),
             label: Some("Operator".to_string()),
             capabilities: RoleCapabilitiesPatch::default(),
             mcp: None,
+            hub: None,
         },
     ]
 }
@@ -664,6 +686,10 @@ pub fn effective_roles(
                 .or(def.mcp.as_ref())
                 .filter(|_| custom_roles_built())
                 .cloned(),
+            hub: ovr
+                .and_then(|o| o.hub.as_ref())
+                .or(def.hub.as_ref())
+                .cloned(),
             source: RoleSource::Instance,
             overridden: ovr.is_some(),
         });
@@ -681,6 +707,7 @@ pub fn effective_roles(
                 label: o.label.clone().unwrap_or_else(|| name.clone()),
                 capabilities: caps,
                 mcp: o.mcp.clone(),
+                hub: o.hub.clone(),
                 source: RoleSource::Workspace,
                 overridden: true,
             });
@@ -850,50 +877,6 @@ pub async fn load_role_overrides<'c, E: sqlx::PgExecutor<'c>>(
     }
 }
 
-/// The Hub access lists that meet in a workspace.
-pub struct HubAccessLists {
-    pub instance: HubAccessList,
-    /// `None` follows the instance; an empty list allows nothing.
-    pub workspace: Option<HubAccessList>,
-}
-
-impl HubAccessLists {
-    pub fn effective(self) -> HubAccessList {
-        self.workspace.unwrap_or(self.instance)
-    }
-}
-
-/// A stored list that does not parse allows nothing. Reads as the server: the caller must already
-/// be a member of `workspace_id`, or act for the server itself.
-pub async fn load_hub_access(
-    conn: &mut sqlx::PgConnection,
-    workspace_id: &str,
-) -> Result<HubAccessLists> {
-    let (instance, workspace): (Option<serde_json::Value>, Option<serde_json::Value>) =
-        sqlx::query_as(
-            "SELECT (SELECT value FROM global_settings WHERE name = $1),
-                    (SELECT hub_access FROM workspace_settings WHERE workspace_id = $2)",
-        )
-        .bind(HUB_ACCESS_SETTING)
-        .bind(workspace_id)
-        .fetch_one(conn)
-        .await?;
-    let parse = |v: Option<serde_json::Value>| {
-        v.filter(|v| !v.is_null()).map(|v| {
-            parse_hub_access(&v).unwrap_or_else(|e| {
-                tracing::error!("ignoring invalid Hub access list: {e:#}");
-                HubAccessList::new()
-            })
-        })
-    };
-    // As for the instance's roles, a CE build has none.
-    let instance = instance.filter(|_| custom_roles_built());
-    Ok(HubAccessLists {
-        instance: parse(instance).unwrap_or_default(),
-        workspace: parse(workspace),
-    })
-}
-
 fn cached_workspace_roles(workspace_id: &str) -> Option<Arc<Vec<EffectiveRole>>> {
     let now = chrono::Utc::now().timestamp();
     WORKSPACE_ROLES
@@ -902,8 +885,8 @@ fn cached_workspace_roles(workspace_id: &str) -> Option<Arc<Vec<EffectiveRole>>>
         .map(|(r, _)| r)
 }
 
-/// The roles of `workspace_id`. Cached 60s; `role_overrides` and `hub_access` writes and the instance
-/// settings drop the entry on every replica.
+/// The roles of `workspace_id`. Cached 60s; `role_overrides` writes and the instance setting drop
+/// the entry on every replica.
 ///
 /// Call it before opening an RLS transaction: on a cache miss it takes a connection from the root
 /// pool, and a second pooled connection held alongside a transaction self-deadlocks on a
@@ -925,12 +908,7 @@ pub async fn workspace_roles_on(
     }
     let instance = instance_roles_on(&mut *conn).await?;
     let overrides = load_role_overrides(&mut *conn, workspace_id).await?;
-    let hub = SharedHubAccess::from(load_hub_access(&mut *conn, workspace_id).await?.effective());
-    let mut roles = effective_roles(&instance, &overrides)?;
-    for role in roles.iter_mut().filter(|r| !r.capabilities.code) {
-        role.capabilities.hub = hub.clone();
-    }
-    let roles = Arc::new(roles);
+    let roles = Arc::new(effective_roles(&instance, &overrides)?);
     WORKSPACE_ROLES.insert(
         workspace_id.to_string(),
         (
@@ -975,7 +953,9 @@ pub async fn member_is_restricted(
         .await?
         .iter()
         .find(|r| r.name == name)
-        .map_or(true, |r| r.capabilities.is_restricted()))
+        .map(|r| r.capabilities)
+        .unwrap_or(RoleCapabilities::NONE)
+        .is_restricted())
 }
 
 /// [`member_is_restricted`] for a caller holding no connection.
@@ -1034,6 +1014,24 @@ pub async fn caller_capabilities<A: Authable + ?Sized>(
         Some(role) => role_capabilities_by_name(db, workspace_id, &role).await,
         None => Ok(RoleCapabilities::NONE),
     }
+}
+
+/// What the caller may use from the Hub in `workspace_id`, read for a caller whose role lacks
+/// `code`. A caller with no membership, or whose role is no longer defined, gets nothing. Reads the
+/// role caches, so call it before opening a transaction, as [`workspace_roles`] says.
+pub async fn caller_hub_allowance<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+) -> Result<HubAllowance> {
+    let Some(name) = member_role(db, workspace_id, authed.username()).await? else {
+        return Ok(HubAllowance::NOTHING);
+    };
+    Ok(workspace_roles(db, workspace_id)
+        .await?
+        .iter()
+        .find(|r| r.name == name)
+        .map_or(HubAllowance::NOTHING, EffectiveRole::hub_allowance))
 }
 
 /// The MCP setting limiting the caller in `workspace_id`, `None` when nothing does. An error means
@@ -1104,8 +1102,8 @@ pub fn invalidate_workspace_roles_cache(workspace_id: &str) {
 pub const ROLE_OVERRIDES_CHANGE_CHANNEL: &str = "notify_role_overrides_change";
 
 /// Tells every replica to drop its cached roles for the workspace. Call it in the transaction
-/// that writes `role_overrides` or `hub_access`: a replica that missed it keeps authorizing whatever
-/// the workspace just withdrew until its entry expires.
+/// that writes `role_overrides`: a replica that missed it keeps authorizing whatever the workspace
+/// just withdrew until its entry expires.
 pub async fn notify_role_overrides_change(
     conn: &mut sqlx::PgConnection,
     workspace_id: &str,
@@ -1267,28 +1265,6 @@ pub async fn validate_instance_roles_write(
         })?;
     }
     Ok(())
-}
-
-/// Checks a write of [`HUB_ACCESS_SETTING`] before it is stored. Every writer of the setting must
-/// call it, the declarative config sync included. Without a license the stored list is frozen:
-/// it can be cleared or written back unchanged.
-pub async fn validate_instance_hub_access_write(db: &DB, value: &serde_json::Value) -> Result<()> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let next = parse_hub_access(value)?;
-    if custom_roles_enabled() {
-        return Ok(());
-    }
-    let current =
-        crate::global_settings::load_value_from_global_settings(db, HUB_ACCESS_SETTING).await?;
-    if next.is_empty() || current.and_then(|v| parse_hub_access(&v).ok()) == Some(next) {
-        return Ok(());
-    }
-    Err(Error::BadRequest(
-        "changing the instance's Hub scripts requires a valid Windmill Enterprise Edition license"
-            .to_string(),
-    ))
 }
 
 /// Counts the MCP settings a role write changes, as `(before, after)` per role.
@@ -1453,24 +1429,28 @@ mod tests {
     }
 
     #[test]
-    fn hub_access_list_is_the_workspaces_own_or_the_instances() {
-        let parse = |v| parse_hub_access(&v);
-        let instance = parse(serde_json::json!({"Slack": "read"})).unwrap();
-        assert_eq!(instance.get("slack"), Some(&HubAccess::Read));
+    fn a_workspace_hub_list_replaces_the_instances() {
+        let instance: Vec<RoleDefinition> = serde_json::from_value(serde_json::json!([
+            {"name": "builder", "capabilities": {"flows": "compose"}, "hub": {"Slack": "read"}},
+        ]))
+        .unwrap();
+        assert_eq!(instance[0].hub.as_ref().unwrap().get("slack"), Some(HubAccess::Read));
+        let overrides: RoleOverrides =
+            serde_json::from_value(serde_json::json!({"builder": {"hub": {}}})).unwrap();
+        let roles = effective_roles(&instance, &overrides).unwrap();
+        assert_eq!(roles[0].hub_allowance(), HubAllowance::NOTHING);
+        let all: RoleOverride = serde_json::from_value(serde_json::json!({"hub": "all"})).unwrap();
+        assert_eq!(all.hub, Some(HubAllowance::All));
         for bad in [
             serde_json::json!({"slack/12": "read"}),
             serde_json::json!({"": "read"}),
             serde_json::json!({"Slack": "read", "slack": "write"}),
             serde_json::json!({"slack": "none"}),
+            serde_json::json!("every"),
         ] {
-            assert!(parse(bad.clone()).is_err(), "{bad}");
+            let o = serde_json::from_value::<RoleOverride>(serde_json::json!({"hub": bad}));
+            assert!(o.is_err(), "{bad}");
         }
-        let effective =
-            |workspace| HubAccessLists { instance: instance.clone(), workspace }.effective();
-        assert_eq!(effective(None), instance);
-        assert_eq!(effective(Some(HubAccessList::new())), HubAccessList::new());
-        let own = parse(serde_json::json!({"gmail": "write"})).unwrap();
-        assert_eq!(effective(Some(own.clone())), own);
     }
 
     #[test]

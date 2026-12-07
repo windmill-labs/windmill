@@ -1,5 +1,5 @@
 //! A Hub path named at run time is refused to a member whose role does not write code, unless
-//! the Hub access list allows that script, on every route that takes one.
+//! its role allows that script, on every route that takes one.
 
 use serde_json::json;
 use sqlx::{Pool, Postgres};
@@ -171,8 +171,8 @@ async fn a_hub_path_named_without_code_is_refused(db: Pool<Postgres>) -> anyhow:
     Ok(())
 }
 
-/// The rule reads the capabilities authentication resolved and queries nothing; only a restricted
-/// caller built without a role lookup reads the role, and is still refused.
+/// The rule reads `code` from the capabilities authentication resolved, so a caller who can write
+/// code queries nothing; a restricted one reads its role's list, and is refused without it.
 #[sqlx::test(fixtures("base"))]
 async fn the_rule_reads_code_from_the_caller(db: Pool<Postgres>) -> anyhow::Result<()> {
     sqlx::raw_sql(
@@ -208,10 +208,7 @@ async fn the_rule_reads_code_from_the_caller(db: Pool<Postgres>) -> anyhow::Resu
         .acquire_timeout(std::time::Duration::from_millis(200))
         .connect_lazy("postgres://nobody@127.0.0.1:1/none")?;
     let refused = check(op(Some(RoleCapabilities::OPERATOR)), dead.clone()).await;
-    assert!(
-        matches!(&refused, Err(e) if e.to_string().contains(REFUSAL)),
-        "{refused:?}"
-    );
+    assert!(refused.is_err(), "{refused:?}");
     let coder = RoleCapabilities { code: true, ..RoleCapabilities::OPERATOR };
     check(op(Some(coder)), dead).await?;
     Ok(())
@@ -261,18 +258,31 @@ async fn a_hub_grant_admits_approved_scripts_of_its_integration(
         .await?;
     assert!(resp.status().is_success(), "{}", resp.text().await?);
 
-    let caps = |hub: serde_json::Value| RoleCapabilities {
-        hub: serde_json::from_value(hub).unwrap(),
-        ..RoleCapabilities::OPERATOR
+    let set_operator = |role: serde_json::Value| {
+        let db = db.clone();
+        async move {
+            sqlx::query(
+                "UPDATE workspace_settings SET role_overrides = jsonb_build_object('operator', $1::jsonb)
+                 WHERE workspace_id = 'hub-grant'",
+            )
+            .bind(role)
+            .execute(&db)
+            .await
+            .unwrap();
+            windmill_common::roles::invalidate_workspace_roles_cache("hub-grant");
+        }
     };
-    let check = |caps: RoleCapabilities, id: i32| {
+    let allow = |hub: serde_json::Value| {
+        set_operator(json!({"capabilities": {"flows": "compose"}, "hub": hub}))
+    };
+    let check = |id: i32| {
         let db = db.clone();
         async move {
             let authed = windmill_api_auth::ApiAuthed {
                 email: "test3@windmill.dev".into(),
                 username: "test-user-3".into(),
                 is_operator: true,
-                capabilities: Some(caps),
+                capabilities: Some(RoleCapabilities::OPERATOR),
                 ..Default::default()
             };
             let hub = RunnableRef::from_path(&format!("hub/{id}/slack/x"), false).unwrap();
@@ -286,7 +296,6 @@ async fn a_hub_grant_admits_approved_scripts_of_its_integration(
             .map_err(|e| e.to_string())
         }
     };
-    let slack_read = || caps(json!({"slack": "read"}));
     for (id, reason) in [
         (
             SLACK_WRITE,
@@ -297,20 +306,35 @@ async fn a_hub_grant_admits_approved_scripts_of_its_integration(
         (GITHUB, "may not use the Hub scripts of `github`"),
         (990000806, "is not on the Hub"),
     ] {
-        let err = check(slack_read(), id).await.unwrap_err();
+        let err = check(id).await.unwrap_err();
         assert!(err.contains(reason), "{id}: {err}");
     }
-    check(caps(json!({"slack": "write"})), SLACK_WRITE)
-        .await
-        .unwrap();
+    allow(json!({"slack": "write"})).await;
+    check(SLACK_WRITE).await.unwrap();
 
+    // `"all"` allows every integration at write; a role that sets nothing gets nothing.
+    allow(json!("all")).await;
+    check(SLACK_WRITE).await.unwrap();
+    check(GITHUB).await.unwrap();
+    set_operator(json!({"capabilities": {"flows": "compose"}})).await;
+    let err = check(SLACK_READ).await.unwrap_err();
+    assert!(err.contains(REFUSAL), "{err}");
+    // A role that picks no script gets nothing, whatever its list says.
+    set_operator(json!({
+        "capabilities": {"manage_schedules": false, "manage_triggers": false},
+        "hub": {"slack": "write"}
+    }))
+    .await;
+    let err = check(SLACK_READ).await.unwrap_err();
+    assert!(err.contains(REFUSAL), "{err}");
+
+    allow(json!({})).await;
     let before = calls.load(std::sync::atomic::Ordering::SeqCst);
-    let err = check(RoleCapabilities::OPERATOR, 990000809)
-        .await
-        .unwrap_err();
+    let err = check(990000809).await.unwrap_err();
     assert!(err.contains(REFUSAL), "{err}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
 
+    allow(json!({"slack": "read"})).await;
     for (url, id, reason) in [
         (
             "http://127.0.0.1:1".to_string(),
@@ -324,67 +348,9 @@ async fn a_hub_grant_admits_approved_scripts_of_its_integration(
         ),
     ] {
         windmill_common::HUB_BASE_URL.store(std::sync::Arc::new(url));
-        let err = check(slack_read(), id).await.unwrap_err();
+        let err = check(id).await.unwrap_err();
         assert!(err.contains(reason), "{id}: {err}");
     }
 
-    Ok(())
-}
-
-/// Only an admin writes the workspace's list. An empty one is not the instance's: it allows nothing.
-/// Its own workspace: roles are cached per workspace id across the tests.
-#[sqlx::test(fixtures("base"))]
-async fn a_workspace_replaces_its_hub_access_list(db: Pool<Postgres>) -> anyhow::Result<()> {
-    initialize_tracing().await;
-    sqlx::raw_sql(
-        "INSERT INTO workspace (id, name, owner) VALUES ('hub-list', 'hub-list', 'test-user');
-         INSERT INTO workspace_key (workspace_id, kind, key) VALUES ('hub-list', 'cloud', 'test-key');
-         INSERT INTO workspace_settings (workspace_id) VALUES ('hub-list');
-         INSERT INTO group_ (workspace_id, name, summary, extra_perms) VALUES ('hub-list', 'all', '', '{}');
-         INSERT INTO usr (workspace_id, email, username, is_admin, operator, role) VALUES
-            ('hub-list', 'test@windmill.dev', 'test-user', true, false, 'Admin'),
-            ('hub-list', 'test2@windmill.dev', 'test-user-2', false, false, 'User');",
-    )
-    .execute(&db)
-    .await?;
-    let server = ApiServer::start(db.clone()).await?;
-    let ws = format!(
-        "http://localhost:{}/api/w/hub-list/workspaces",
-        server.addr.port()
-    );
-    let client = reqwest::Client::new();
-    let write = |token: &'static str, list: serde_json::Value| {
-        client
-            .post(format!("{ws}/hub_access"))
-            .bearer_auth(token)
-            .json(&json!({ "hub_access": list }))
-            .send()
-    };
-    let status = write(DEV, json!({"slack": "write"})).await?.status();
-    assert_eq!(status, 403);
-    for (list, stored) in [
-        (json!({"Slack": "read"}), json!({"slack": "read"})),
-        (json!({}), json!({})),
-        (json!(null), json!(null)),
-    ] {
-        let resp = write("SECRET_TOKEN", list).await?;
-        assert!(resp.status().is_success(), "{}", resp.text().await?);
-        let roles: serde_json::Value = client
-            .get(format!("{ws}/roles"))
-            .bearer_auth("SECRET_TOKEN")
-            .send()
-            .await?
-            .json()
-            .await?;
-        assert_eq!(roles["hub_access"], stored);
-        let operator = roles["roles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["name"] == "operator")
-            .unwrap();
-        let effective = if stored.is_null() { json!({}) } else { stored };
-        assert_eq!(operator["capabilities"]["hub"], effective);
-    }
     Ok(())
 }

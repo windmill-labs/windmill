@@ -2,6 +2,8 @@ import {
 	WorkspaceService,
 	type AuthorLevel,
 	type EffectiveRole,
+	type HubAccessList,
+	type RoleHub,
 	type McpRoleSetting,
 	type RoleCapabilities,
 	type RoleCapabilitiesPatch,
@@ -42,8 +44,19 @@ const ALL_VISIBLE: RoleVisibility = {
 	workers: true
 }
 
-export const HUB_ACCESS_DESCRIPTION =
-	'Members whose role cannot write code may use the approved Hub scripts of these integrations. Read allows only the scripts the Hub marks read-only.'
+/** Mirrors `RoleCapabilities::picks_scripts`: only such a role without code gets Hub scripts. */
+export function picksScripts(caps: RoleCapabilities): boolean {
+	return (
+		caps.flows !== 'none' || caps.apps !== 'none' || caps.manage_schedules || caps.manage_triggers
+	)
+}
+
+/** What a role without code may use from the Hub, as `EffectiveRole::hub_allowance` decides:
+ *  `null` is every integration at Write. */
+export function hubAllowance(caps: RoleCapabilities, hub: RoleHub | undefined): HubAccessList | null {
+	if (!picksScripts(caps) || hub === undefined) return {}
+	return hub === 'all' ? null : hub
+}
 
 // Mirror `RoleCapabilities::FULL` and `RoleCapabilities::OPERATOR` in `windmill_common::roles`.
 export const FULL_CAPABILITIES: RoleCapabilities = {
@@ -196,7 +209,8 @@ export function isDefaultInstanceRoles(roles: RoleDefinition[]): boolean {
 				r.name === DEFAULT_INSTANCE_ROLES[i].name &&
 				(r.label ?? '') === DEFAULT_INSTANCE_ROLES[i].label &&
 				isEmptyPatch(r.capabilities) &&
-				r.mcp == null
+				r.mcp == null &&
+				r.hub == null
 		)
 	)
 }

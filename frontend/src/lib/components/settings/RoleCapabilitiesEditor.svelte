@@ -5,6 +5,7 @@
 	import Toggle from '$lib/components/Toggle.svelte'
 	import type {
 		AuthorLevel,
+		RoleHub,
 		RoleCapabilities,
 		RoleCapabilitiesPatch,
 		RoleVisibility
@@ -16,6 +17,7 @@
 		VISIBILITY_KEYS
 	} from '$lib/workspaceRoles'
 	import { RotateCcw } from 'lucide-svelte'
+	import RoleHubAccess from './RoleHubAccess.svelte'
 
 	interface Props {
 		/** The layer an unset field falls through to. */
@@ -32,6 +34,14 @@
 		inheritedText: string
 		disabled?: boolean
 		onchange?: (patch: RoleCapabilitiesPatch) => void
+		/** The Hub setting this layer sets, edited from the Write code row. */
+		hub?: RoleHub
+		/** `hub` as saved. */
+		savedHub?: RoleHub
+		/** The layer below's Hub setting. */
+		inheritedHub?: RoleHub
+		roleLabel?: string
+		onhubchange?: (hub: RoleHub | undefined) => void
 	}
 
 	let {
@@ -43,7 +53,12 @@
 		setText,
 		inheritedText,
 		disabled = false,
-		onchange
+		onchange,
+		hub,
+		savedHub,
+		inheritedHub,
+		roleLabel = '',
+		onhubchange
 	}: Props = $props()
 
 	const effective = $derived(resolveCapabilities(base, patch, baseSetsFork))
@@ -67,6 +82,11 @@
 	}
 
 	function update(path: string, value: boolean | AuthorLevel | undefined) {
+		// A role that starts composing gets every Hub integration, unless some layer already says
+		// what it gets. Unset allows nothing, so roles stored before the setting stay closed. Read
+		// before `onchange`, which `effective` follows at once.
+		const startsComposing =
+			value === 'compose' && effective.flows === 'none' && effective.apps === 'none'
 		const next: RoleCapabilitiesPatch = structuredClone($state.snapshot(patch))
 		if (path.startsWith('visibility.')) {
 			const vis = { ...(next.visibility ?? {}) }
@@ -81,6 +101,7 @@
 			;(next as Record<string, unknown>)[path] = value
 		}
 		onchange?.(next)
+		if (startsComposing && hub === undefined && inheritedHub === undefined) onhubchange?.('all')
 	}
 
 	function resetAll() {
@@ -157,44 +178,60 @@
 {/snippet}
 
 {#snippet row(label: string, description: string | undefined, path: string)}
-	<div class="flex items-center gap-4 py-1.5">
-		<div class="flex flex-col grow min-w-0">
-			<span class="text-xs font-semibold text-emphasis">{label}</span>
-			{#if description}
-				<span class="text-2xs text-secondary">{description}</span>
-			{/if}
+	<div class="flex flex-col gap-2 py-1.5">
+		<div class="flex items-center gap-4">
+			<div class="flex flex-col grow min-w-0">
+				<span class="text-xs font-semibold text-emphasis">{label}</span>
+				{#if description}
+					<span class="text-2xs text-secondary">{description}</span>
+				{/if}
+			</div>
+			<div class="flex justify-end w-60 shrink-0">
+				{#if path === 'flows' || path === 'apps'}
+					{@const key = path as LevelKey}
+					<ToggleButtonGroup
+						noWFull
+						{disabled}
+						selected={effective[key]}
+						onSelected={(v) => update(key, v as AuthorLevel)}
+					>
+						{#snippet children({ item })}
+							<ToggleButton value="none" label="None" small {item} />
+							<ToggleButton value="compose" label="Compose" small {item} />
+							<ToggleButton
+								value="full"
+								label="Full"
+								small
+								disabled={!effective.code}
+								tooltip={effective.code ? undefined : 'Requires the code capability'}
+								{item}
+							/>
+						{/snippet}
+					</ToggleButtonGroup>
+				{:else}
+					<Toggle
+						size="xs"
+						{disabled}
+						checked={boolValue(path)}
+						on:change={(e) => update(path, e.detail)}
+					/>
+				{/if}
+			</div>
+			{@render status(path)}
 		</div>
-		<div class="flex justify-end w-60 shrink-0">
-			{#if path === 'flows' || path === 'apps'}
-				{@const key = path as LevelKey}
-				<ToggleButtonGroup
-					{disabled}
-					selected={effective[key]}
-					onSelected={(v) => update(key, v as AuthorLevel)}
-				>
-					{#snippet children({ item })}
-						<ToggleButton value="none" label="None" small {item} />
-						<ToggleButton value="compose" label="Compose" small {item} />
-						<ToggleButton
-							value="full"
-							label="Full"
-							small
-							disabled={!effective.code}
-							tooltip={effective.code ? undefined : 'Requires the code capability'}
-							{item}
-						/>
-					{/snippet}
-				</ToggleButtonGroup>
-			{:else}
-				<Toggle
-					size="xs"
-					{disabled}
-					checked={boolValue(path)}
-					on:change={(e) => update(path, e.detail)}
-				/>
-			{/if}
-		</div>
-		{@render status(path)}
+		{#if path === 'code' && onhubchange}
+			<RoleHubAccess
+				caps={effective}
+				{hub}
+				{savedHub}
+				inherited={inheritedHub}
+				{roleLabel}
+				{setText}
+				{inheritedText}
+				{disabled}
+				onchange={onhubchange}
+			/>
+		{/if}
 	</div>
 {/snippet}
 

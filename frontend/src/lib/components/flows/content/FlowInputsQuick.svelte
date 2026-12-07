@@ -302,8 +302,8 @@
 			: []
 	)
 
-	// Whatever its flows level, a role needs code to add any hub path. The Hub access list, which the
-	// server also accepts, is not offered here.
+	// Whatever its flows level, a role needs code to add any hub path. The Hub scripts a role without
+	// code may use, which the server also accepts, are not offered here.
 	let showHub = $derived($roleCaps.code)
 
 	// Every result row lives in one keyboard index space, and hovering a row moves that index, so

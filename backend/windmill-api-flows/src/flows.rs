@@ -650,9 +650,10 @@ pub async fn validate_operator_composed_flow(
     user_db: &UserDB,
     w_id: &str,
 ) -> error::Result<()> {
+    let hub = windmill_api_auth::composed::resolve_flow_hub_naming(value, authed, db, w_id).await?;
     let mut tx = user_db.clone().begin(authed).await?;
     windmill_api_auth::composed::authorize_composed_flow(
-        value, flow_tag, authed, db, &mut tx, w_id,
+        value, flow_tag, authed, db, &mut tx, w_id, &hub,
     )
     .await?;
     tx.commit().await?;

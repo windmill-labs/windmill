@@ -89,7 +89,6 @@ export interface Setting {
 		| 'workspace_roles'
 		/** Drawn by the Client IP page itself, beside what the server reports it trusts. */
 		| 'client_ip'
-		| 'hub_access'
 	storage: SettingStorage
 	advancedToggle?: {
 		label: string
@@ -698,12 +697,6 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting',
 			ee_only: 'Custom workspace roles are only available in the EE version',
 			validate: workspaceRolesErrors
-		},
-		{
-			label: 'Hub scripts',
-			key: 'hub_access',
-			fieldType: 'hub_access',
-			storage: 'setting'
 		}
 	],
 	'Managed Postgres': [

@@ -191,91 +191,157 @@ pub async fn check_can_name_runnable(
 
 /// Refuses a Hub script or flow named by a member whose role cannot write code, preset handlers
 /// excepted. Gated on the path, not `hub_id()`: a flow at `hub/123` has none. A role without code
-/// may still name a Hub script that the workspace's Hub access list allows, as the Hub reports it:
-/// approved, in a listed integration, and read-only unless it is listed at `write`.
+/// may still name a Hub script that its role allows ([`crate::roles::EffectiveRole::hub_allowance`]),
+/// as the Hub reports it: approved, in an allowed integration, and read-only unless that integration
+/// is at `write`.
 ///
 /// The error comes with the runnable it is about, if it is about one. Pass all that one request
-/// names together: the Hub is asked about them at once, and a caller may hold a transaction meanwhile.
+/// names together: the Hub is asked about them at once. A save that decides inside a transaction
+/// uses [`HubNaming`] instead, so that the Hub is not waited on while the transaction is open.
 pub async fn check_can_name_runnables<'r>(
     origin: &RunOrigin<'_>,
     runnables: &'r [RunnableRef],
     db: &DB,
     w_id: &str,
 ) -> std::result::Result<(), (Option<&'r RunnableRef>, Error)> {
-    use crate::roles::HubAccess;
-    let RunOrigin::NamedBy(authed) = origin else {
-        return Ok(());
-    };
-    let named: Vec<&'r RunnableRef> = runnables
+    HubNaming::resolve(origin, runnables, db, w_id)
+        .await
+        .map_err(|e| (None, e))?
+        .check(runnables)
+}
+
+/// What deciding [`check_can_name_runnables`] needs, read before a save opens its transaction:
+/// the caller's role, what it allows from the Hub and the Hub's answer for the paths the save
+/// may name. [`Self::check`] then decides without waiting on anything.
+pub struct HubNaming(Option<RestrictedNaming>);
+
+struct RestrictedNaming {
+    allowance: crate::roles::HubAllowance,
+    /// Kept rather than returned: a save may turn out to add none of the paths it was resolved for.
+    metas: error::Result<std::collections::HashMap<i32, crate::utils::HubScriptMeta>>,
+}
+
+fn named_hub_paths<'r>(runnables: &'r [RunnableRef]) -> impl Iterator<Item = &'r RunnableRef> {
+    runnables
         .iter()
         .filter(|r| r.path().starts_with("hub/") && r.preset_handler().is_none())
-        .collect();
-    if named.is_empty() {
-        return Ok(());
-    }
-    let caps = crate::roles::caller_capabilities(db, w_id, authed)
-        .await
-        .map_err(|e| (None, e))?;
-    if caps.code {
-        return Ok(());
-    }
-    let refuse = |r: &'r RunnableRef, reason: String| Err((Some(r), Error::PermissionDenied(reason)));
-    let mut scripts = Vec::with_capacity(named.len());
-    for r in named {
-        match r.hub_id() {
-            Some(id) if !r.is_flow() && !caps.hub.is_empty() => scripts.push((r, id)),
-            _ => {
-                let reason = if r.is_flow() {
-                    "Hub flows require a role that can write code. Ask a developer to deploy it to the workspace."
-                } else {
-                    "Your role may not use this Hub script. Ask an admin to allow its integration, or a developer to deploy it to the workspace."
-                };
-                return refuse(r, reason.to_string());
-            }
-        }
-    }
-    let mut ids: Vec<i32> = scripts.iter().map(|(_, id)| *id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let metas = match crate::utils::hub_script_meta(&ids).await {
-        Ok(metas) => metas,
-        Err(Error::BadGateway(e)) => {
-            return Err((
-                None,
-                Error::PermissionDenied(format!("Could not check approvals on the Hub: {e}.")),
-            ))
-        }
-        Err(e) => return Err((None, e)),
-    };
-    for (r, id) in scripts {
-        let Some(meta) = metas.get(&id) else {
-            return refuse(r, format!("Hub script version {id} is not on the Hub."));
+}
+
+impl HubNaming {
+    /// Allows every Hub path, for a caller the rule does not apply to.
+    pub const ANY: Self = Self(None);
+
+    /// Resolves the rule for every Hub path among `runnables`.
+    pub async fn resolve(
+        origin: &RunOrigin<'_>,
+        runnables: &[RunnableRef],
+        db: &DB,
+        w_id: &str,
+    ) -> error::Result<Self> {
+        let RunOrigin::NamedBy(authed) = origin else {
+            return Ok(Self::ANY);
         };
-        let app = &meta.app;
-        match caps.hub.get(&app.to_lowercase()) {
-            Some(HubAccess::Write) => {}
-            Some(HubAccess::Read) if meta.read_only => {}
-            Some(HubAccess::Read) => {
-                return refuse(
-                    r,
-                    format!("This Hub script can write to `{app}` and your role may only use its read-only scripts. Ask an admin to allow writing, or a developer to deploy this one to the workspace."),
-                )
-            }
-            _ => {
-                return refuse(
-                    r,
-                    format!("Your role may not use the Hub scripts of `{app}`. Ask an admin to allow them, or a developer to deploy this one to the workspace."),
-                )
-            }
+        let named: Vec<&RunnableRef> = named_hub_paths(runnables).collect();
+        if named.is_empty()
+            || crate::roles::caller_capabilities(db, w_id, authed)
+                .await?
+                .code
+        {
+            return Ok(Self::ANY);
         }
-        if !(meta.script_approved && meta.version_ever_approved) {
-            return refuse(
-                r,
-                format!("Hub script version {id} is not approved on the Hub, so your role cannot use it."),
-            );
-        }
+        let allowance = crate::roles::caller_hub_allowance(db, w_id, authed).await?;
+        let mut ids: Vec<i32> = if allowance.is_empty() {
+            vec![]
+        } else {
+            named
+                .iter()
+                .filter(|r| !r.is_flow())
+                .filter_map(|r| r.hub_id())
+                .collect()
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        let metas = if ids.is_empty() {
+            Ok(Default::default())
+        } else {
+            crate::utils::hub_script_meta(&ids).await
+        };
+        Ok(Self(Some(RestrictedNaming { allowance, metas })))
     }
-    Ok(())
+
+    /// Decides for `runnables`, which must be among those [`Self::resolve`] was given.
+    pub fn check<'r>(
+        &self,
+        runnables: &'r [RunnableRef],
+    ) -> std::result::Result<(), (Option<&'r RunnableRef>, Error)> {
+        use crate::roles::HubAccess;
+        let Some(RestrictedNaming { allowance, metas }) = &self.0 else {
+            return Ok(());
+        };
+        let refuse =
+            |r: &'r RunnableRef, reason: String| Err((Some(r), Error::PermissionDenied(reason)));
+        let mut scripts = vec![];
+        for r in named_hub_paths(runnables) {
+            match r.hub_id() {
+                Some(id) if !r.is_flow() && !allowance.is_empty() => scripts.push((r, id)),
+                _ => {
+                    let reason = if r.is_flow() {
+                        "Hub flows require a role that can write code. Ask a developer to deploy it to the workspace."
+                    } else {
+                        "Your role may not use this Hub script. Ask an admin to allow its integration, or a developer to deploy it to the workspace."
+                    };
+                    return refuse(r, reason.to_string());
+                }
+            }
+        }
+        if scripts.is_empty() {
+            return Ok(());
+        }
+        let metas = match metas {
+            Ok(metas) => metas,
+            Err(Error::BadGateway(e)) => {
+                return Err((
+                    None,
+                    Error::PermissionDenied(format!("Could not check approvals on the Hub: {e}.")),
+                ))
+            }
+            Err(e) => return Err((None, Error::internal_err(e.to_string()))),
+        };
+        for (r, id) in scripts {
+            let Some(meta) = metas.get(&id) else {
+                return refuse(r, format!("Hub script version {id} is not on the Hub."));
+            };
+            let app = &meta.app;
+            match allowance.get(&app.to_lowercase()) {
+                Some(HubAccess::Write) => {}
+                Some(HubAccess::Read) if meta.read_only => {}
+                Some(HubAccess::Read) => {
+                    return refuse(
+                        r,
+                        format!("This Hub script can write to `{app}` and your role may only use its read-only scripts. Ask an admin to allow writing, or a developer to deploy this one to the workspace."),
+                    )
+                }
+                _ => {
+                    return refuse(
+                        r,
+                        format!("Your role may not use the Hub scripts of `{app}`. Ask an admin to allow them, or a developer to deploy this one to the workspace."),
+                    )
+                }
+            }
+            if !(meta.script_approved && meta.version_ever_approved) {
+                return refuse(
+                    r,
+                    format!("Hub script version {id} is not approved on the Hub, so your role cannot use it."),
+                );
+            }
+        }
+        let source = match allowance {
+            crate::roles::HubAllowance::All => "all",
+            crate::roles::HubAllowance::List(_) => "own_list",
+        };
+        crate::feature_usage::log_feature_usage("hub_script", "granted_use", source);
+        Ok(())
+    }
 }
 
 pub async fn script_path_to_payload<'e>(

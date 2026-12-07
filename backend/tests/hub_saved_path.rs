@@ -1,5 +1,5 @@
 //! A Hub path saved into a trigger or a schedule is checked when it is chosen, against the member
-//! saving it: refused without `code` or the Hub access list, and only on the paths the save changes.
+//! saving it: refused without `code` or a role that allows it, and only on the paths the save changes.
 
 use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};

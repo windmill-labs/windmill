@@ -189,7 +189,7 @@ async fn accesses(
                 (None, _) => cfg!(feature = "enterprise").then_some(McpLimit::Off),
             };
             if !m.is_admin && !super_admin {
-                let caps = role.map_or(RoleCapabilities::NONE, |r| r.capabilities.clone());
+                let caps = role.map_or(RoleCapabilities::NONE, |r| r.capabilities);
                 can_run = caps.run;
                 builds = caps.is_author();
                 restricted = !caps.code

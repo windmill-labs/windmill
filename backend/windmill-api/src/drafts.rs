@@ -472,6 +472,13 @@ async fn validate_composed_draft(
             .await?
             .unwrap_or(false);
         if is_agent {
+            let hub = windmill_api_auth::composed::resolve_agent_hub_naming(
+                &draft.args,
+                authed,
+                db,
+                w_id,
+            )
+            .await?;
             let mut tx = user_db.clone().begin(authed).await?;
             windmill_api_auth::composed::validate_operator_agent(
                 &draft.args,
@@ -479,6 +486,7 @@ async fn validate_composed_draft(
                 db,
                 &mut tx,
                 w_id,
+                &hub,
             )
             .await?;
             tx.commit().await?;

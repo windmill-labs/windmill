@@ -695,9 +695,7 @@ const HUB_SCRIPT_META_TTL: std::time::Duration = std::time::Duration::from_secs(
 /// The Hub's metadata of each known version in `ids`; unknown ones are left out. Cached per version
 /// for [`HUB_SCRIPT_META_TTL`], so an unapproval takes up to that long to be seen.
 ///
-/// Takes no pool connection: it runs inside save transactions, where a second one held alongside
-/// self-deadlocks on a one-connection pool. The `X-uid` it sends is read from memory, so a server
-/// that never read its uid yet sends none.
+/// The `X-uid` it sends is read from memory, so a server that never read its uid yet sends none.
 pub async fn hub_script_meta(ids: &[i32]) -> Result<std::collections::HashMap<i32, HubScriptMeta>> {
     let hub = (**crate::HUB_BASE_URL.load()).clone();
     let mut out = std::collections::HashMap::new();

@@ -7,6 +7,7 @@
 	import {
 		WorkspaceService,
 		type EffectiveRole,
+		type RoleHub,
 		type McpRoleSetting,
 		type RoleCapabilities,
 		type RoleOverride,
@@ -26,7 +27,6 @@
 		VISIBILITY_KEYS
 	} from '$lib/workspaceRoles'
 	import { ChevronDown, ChevronRight, Plus, RotateCcw, SaveIcon, Trash2 } from 'lucide-svelte'
-	import { untrack } from 'svelte'
 	import { SvelteMap } from 'svelte/reactivity'
 
 	interface Props {
@@ -40,10 +40,21 @@
 
 	// Maps, not objects: a role name is any slug, `constructor` and `__proto__` included.
 	const draft = new SvelteMap<string, RoleOverride>()
+	let loadedFrom: WorkspaceRoles | undefined = undefined
 	const open = new SvelteMap<string, boolean>()
 	let newRoleName = $state('')
 	let confirmSeatOpen = $state(false)
 	let saving = $state(false)
+
+	$effect(() => {
+		if (data && data !== loadedFrom) {
+			loadedFrom = data
+			draft.clear()
+			for (const [name, o] of Object.entries(data.overrides ?? {})) {
+				draft.set(name, structuredClone($state.snapshot(o)))
+			}
+		}
+	})
 
 	const instanceRoles = $derived((data?.roles ?? []).filter((r) => r.source === 'instance'))
 	const workspaceOnlyNames = $derived(
@@ -115,43 +126,32 @@
 		].join(' · ')
 	}
 
-	/**
-	 * The overrides to store: instance roles left as the instance has them are dropped. Sorted, as
-	 * `dirty` compares them as text and the server lists them in any order.
-	 */
+	/** The overrides to store: instance roles left as the instance has them are dropped. */
 	function cleaned(entries: Iterable<[string, RoleOverride]>): RoleOverrides {
 		const out: [string, RoleOverride][] = []
 		for (const [name, v] of entries) {
 			const label = v.label?.trim() || undefined
 			const isInstance = instanceRoles.some((r) => r.name === name)
-			if (isInstance && !label && isEmptyPatch(v.capabilities) && !v.mcp) continue
+			if (isInstance && !label && isEmptyPatch(v.capabilities) && !v.mcp && !v.hub) continue
 			out.push([
 				name,
 				{
 					...(label ? { label } : {}),
 					capabilities: isEmptyPatch(v.capabilities) ? {} : v.capabilities,
-					...(v.mcp ? { mcp: v.mcp } : {})
+					...(v.mcp ? { mcp: v.mcp } : {}),
+					...(v.hub ? { hub: v.hub } : {})
 				}
 			])
 		}
-		return Object.fromEntries(out.sort(([a], [b]) => (a < b ? -1 : 1)))
+		return Object.fromEntries(out)
 	}
 
 	const cleanedDraft = $derived(cleaned(draft))
 
-	const stored = $derived(data && JSON.stringify(cleaned(Object.entries(data.overrides))))
-	const dirty = $derived(stored !== undefined && JSON.stringify(cleanedDraft) !== stored)
-
-	$effect(() => {
-		// Only when the overrides changed: saving the Hub scripts reloads `data` too.
-		if (stored === undefined) return
-		untrack(() => {
-			draft.clear()
-			for (const [name, o] of Object.entries(data?.overrides ?? {})) {
-				draft.set(name, structuredClone($state.snapshot(o)))
-			}
-		})
-	})
+	const dirty = $derived(
+		data != undefined &&
+			JSON.stringify(cleanedDraft) !== JSON.stringify(cleaned(Object.entries(data.overrides)))
+	)
 
 	const errors = $derived.by(() => {
 		const e: Record<string, string> = Object.create(null)
@@ -180,6 +180,11 @@
 
 	function setPatch(name: string, capabilities: RoleOverride['capabilities']) {
 		draft.set(name, { ...(draft.get(name) ?? {}), capabilities })
+	}
+
+	function setHub(name: string, hub: RoleHub | undefined) {
+		const { hub: _, ...rest } = draft.get(name) ?? {}
+		draft.set(name, hub ? { ...rest, hub } : rest)
 	}
 
 	function setMcp(name: string, mcp: McpRoleSetting | undefined) {
@@ -327,6 +332,11 @@
 					inheritedText={role ? 'From instance' : 'Default'}
 					disabled={frozen}
 					onchange={(p) => setPatch(name, p)}
+					hub={draft.get(name)?.hub}
+					savedHub={data?.overrides[name]?.hub}
+					inheritedHub={role ? data?.instance_hub[name] : undefined}
+					roleLabel={draft.get(name)?.label?.trim() || role?.label || name}
+					onhubchange={(h) => setHub(name, h)}
 				/>
 				{#if data?.custom_roles_enabled || role?.mcp || draft.get(name)?.mcp}
 					<RoleMcpAccessEditor

@@ -16,6 +16,7 @@ use windmill_api_auth::{
     require_super_admin_email, ApiAuthed, Tokened,
 };
 use windmill_common::db::DB;
+use windmill_common::jobs::HubNaming;
 use windmill_common::per_minute_counter::PerMinuteCounter;
 use windmill_common::scopes::ScopeDefinition;
 use windmill_common::ssrf::{
@@ -1338,6 +1339,18 @@ async fn create_resource(
             .as_ref(),
     )
     .await?;
+    let hub = match &resource.value {
+        Some(v) if resource.resource_type == "ai_agent" => {
+            agent_hub_naming(
+                &authed,
+                &db,
+                &w_id,
+                serde_json::from_str(v.get()).ok().as_ref(),
+            )
+            .await?
+        }
+        _ => HubNaming::ANY,
+    };
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1357,6 +1370,7 @@ async fn create_resource(
             &res_value,
             resource.preserve_on_behalf_of.unwrap_or(false),
             true,
+            &hub,
         )
         .await?;
     }
@@ -2227,6 +2241,22 @@ async fn update_resource(
             .as_ref(),
     )
     .await?;
+    // The value an agent write checks: the new one, or the stored one a retype into an agent keeps.
+    let checked = match &ns.value {
+        Some(v) => serde_json::from_str(v.get()).ok(),
+        None if authed.is_operator && ns.resource_type.as_deref() == Some("ai_agent") => {
+            sqlx::query_scalar!(
+                "SELECT value FROM resource WHERE workspace_id = $1 AND path = $2",
+                &w_id,
+                path
+            )
+            .fetch_optional(&db)
+            .await?
+            .flatten()
+        }
+        None => None,
+    };
+    let hub = agent_hub_naming(&authed, &db, &w_id, checked.as_ref()).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2346,7 +2376,20 @@ async fn update_resource(
             .is_some_and(|c| c.resource_type != "ai_agent");
     let nvalue = match &ns.value {
         Some(v) => Some(v.clone()),
-        None if retyped => current.and_then(|c| c.value).map(|v| v.0),
+        None if retyped => {
+            let stored = current.and_then(|c| c.value).map(|v| v.0);
+            // The Hub was asked about the value read before the lock; a value changed since
+            // would be written unchecked.
+            let now = stored
+                .as_ref()
+                .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+            if authed.is_operator && now != checked {
+                return Err(Error::BadRequest(
+                    "The resource changed while it was being retyped. Try again.".to_string(),
+                ));
+            }
+            stored
+        }
         None => None,
     };
     if let Some(nvalue) = nvalue {
@@ -2360,6 +2403,7 @@ async fn update_resource(
                 &nvalue,
                 ns.preserve_on_behalf_of.unwrap_or(false),
                 false,
+                &hub,
             )
             .await?
         } else {
@@ -2557,9 +2601,11 @@ async fn resolve_agent_on_behalf_of(
     value: &mut serde_json::Value,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<()> {
     if authed.is_operator {
-        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id).await?;
+        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id, hub)
+            .await?;
     }
     let Some(obj) = value.as_object_mut() else {
         return Ok(());
@@ -2638,6 +2684,22 @@ async fn lock_resource_row(
     Ok(())
 }
 
+/// What `resolve_agent_on_behalf_of` checks an operator's agent against, resolved before the
+/// write's transaction from the value it will write.
+async fn agent_hub_naming(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<HubNaming> {
+    match value {
+        Some(value) if authed.is_operator => {
+            windmill_api_auth::composed::resolve_agent_hub_naming(value, authed, db, w_id).await
+        }
+        _ => Ok(HubNaming::ANY),
+    }
+}
+
 /// `resolve_agent_on_behalf_of` on a value as the request carried it.
 async fn resolve_agent_raw_value(
     tx: &mut Transaction<'_, Postgres>,
@@ -2648,9 +2710,21 @@ async fn resolve_agent_raw_value(
     value: &RawValue,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<Box<RawValue>> {
     let mut parsed: serde_json::Value = serde_json::from_str(value.get())?;
-    resolve_agent_on_behalf_of(tx, authed, db, w_id, path, &mut parsed, preserve, created).await?;
+    resolve_agent_on_behalf_of(
+        tx,
+        authed,
+        db,
+        w_id,
+        path,
+        &mut parsed,
+        preserve,
+        created,
+        hub,
+    )
+    .await?;
     Ok(serde_json::value::to_raw_value(&parsed)?)
 }
 
@@ -2679,6 +2753,7 @@ async fn set_resource_value(
         return Err(Error::PermissionDenied(msg));
     }
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
+    let hub = agent_hub_naming(authed, db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
 
@@ -2693,7 +2768,8 @@ async fn set_resource_value(
         .fetch_optional(&mut *tx)
         .await?;
         if resource_type.as_deref() == Some("ai_agent") {
-            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false).await?;
+            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false, &hub)
+                .await?;
         }
     }
 

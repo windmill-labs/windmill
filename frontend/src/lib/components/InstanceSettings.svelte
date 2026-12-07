@@ -1217,10 +1217,10 @@
 						{loading}
 						{setting}
 						{values}
-						{initialValues}
 						{markSettingSaved}
 						{version}
 						{oauths}
+						savedValue={initialValues[setting.key]}
 						warning={setting.key === 'base_url' && baseUrlIsFallback
 							? 'Auto-detected from browser — not yet saved'
 							: setting.key === 'nuget_config' &&

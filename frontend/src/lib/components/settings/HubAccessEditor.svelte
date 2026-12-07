@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { Alert, Button, Skeleton } from '$lib/components/common'
 	import Checkbox from '$lib/components/common/checkbox/Checkbox.svelte'
+	import { MultiSelection } from '$lib/components/common/table/multiSelection.svelte'
+	import SelectableIcon from '$lib/components/common/table/SelectableIcon.svelte'
+	import SelectionBar from '$lib/components/common/table/SelectionBar.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
@@ -10,22 +13,23 @@
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { disableHubStore, hubBaseUrlStore } from '$lib/stores'
 	import type { HubAccess, HubAccessList } from '$lib/gen'
-	import { ChevronDown, ExternalLink, SquareCheckBig, X } from 'lucide-svelte'
+	import { ChevronDown, ExternalLink } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { fly } from 'svelte/transition'
+	import { untrack, type Snippet } from 'svelte'
 
 	type Level = HubAccess | 'none'
 
 	interface Props {
-		value: HubAccessList
+		/** `null` is every integration at Write, those the Hub adds later included. */
+		value: HubAccessList | null
 		/** The list as saved, which a row that differs from it shows struck through. */
-		saved: HubAccessList
-		/** Only lists what is allowed, with nothing to change. */
-		readOnly?: boolean
+		saved: HubAccessList | null
 		onchange: (value: HubAccessList) => void
+		/** Buttons at the right end of the search line. */
+		actions?: Snippet
 	}
 
-	let { value, saved, readOnly = false, onchange }: Props = $props()
+	let { value, saved, onchange, actions }: Props = $props()
 
 	/** The Hub's integrations, lowercased as the server reads the list and the Hub's integration
 	 *  page its slug: the Hub can hold both `Slack` and `slack`. */
@@ -44,8 +48,9 @@
 	// A listed integration shows even if the Hub is down or no longer has it. The saved ones come
 	// first, and a row does not move while its level changes.
 	const all = $derived.by(() => {
-		const first = new Set(Object.keys(saved))
-		const names = readOnly ? Object.keys(value) : [...first, ...Object.keys(value), ...hubNames]
+		const first = new Set(Object.keys(saved ?? {}))
+		const listed = Object.keys(value ?? {})
+		const names = [...first, ...listed, ...hubNames]
 		return Array.from(new Set(names))
 			.map((name) => ({ name, label: integrationDisplayName(name) }))
 			.sort(
@@ -54,8 +59,12 @@
 			)
 	})
 
-	const level = (name: string): Level => value[name] ?? 'none'
-	const savedLevel = (name: string): Level => saved[name] ?? 'none'
+	const levelIn = (list: HubAccessList | null, name: string): Level =>
+		list ? (list[name] ?? 'none') : 'write'
+	const level = (name: string): Level => levelIn(value, name)
+	const savedLevel = (name: string): Level => levelIn(saved, name)
+	// Turning "all integrations" into a list needs every integration's name, which only the Hub knows.
+	const locked = $derived(value === null && hubUnavailable)
 	const LEVEL_LABELS: Record<Level, string> = { none: 'None', read: 'Read', write: 'Write' }
 	const LEVEL_TOOLTIPS: Record<Level, string> = {
 		none: 'No script',
@@ -85,8 +94,7 @@
 		}
 	]
 	let viewId = $state('all')
-	// Read-only hides the view menu, so the one left selected must not filter the list.
-	const view = $derived((!readOnly && VIEWS.find((v) => v.id === viewId)) || VIEWS[0])
+	const view = $derived(VIEWS.find((v) => v.id === viewId) ?? VIEWS[0])
 	let search = $state('')
 	const query = $derived(search.trim().toLowerCase())
 	const found = $derived(
@@ -97,48 +105,49 @@
 	)
 	const shown = $derived(found.filter(({ name }) => view.keep(name)))
 
-	// Only what is on screen can be selected, so a bulk change never reaches a hidden row.
-	let selected: string[] = $state([])
-	const selection = $derived(shown.filter((i) => selected.includes(i.name)).map((i) => i.name))
+	let listEl: HTMLElement | undefined = $state()
+	const selection = new MultiSelection<{ key: string }>(() => listEl)
+	$effect(() => {
+		selection.available = !locked
+	})
+	// Follows `shown` alone: registering reads the selection, which must not re-run this.
+	$effect(() => {
+		const keys = shown.map((i) => i.name)
+		untrack(() => {
+			for (const key of keys) selection.register({ key })
+			// Only what is on screen stays selected, so a bulk change never reaches a hidden row.
+			const visible = new Set(keys)
+			const kept = selection.items.filter((i) => visible.has(i.key))
+			if (kept.length < selection.items.length) selection.keepOnly(kept.map((i) => i.key))
+		})
+		return () => untrack(() => keys.forEach((key) => selection.unregister(key)))
+	})
+	const selected = $derived(selection.items.map((i) => i.key))
 	// The level every selected row has, if they all have the same.
 	const selectionLevel = $derived.by(() => {
-		const levels = new Set(selection.map(level))
+		const levels = new Set(selected.map(level))
 		return levels.size === 1 ? [...levels][0] : undefined
 	})
-	let lastToggled: string | undefined = undefined
-	let shiftHeld = false
-
-	function toggleSelected(name: string) {
-		const names = shown.map((i) => i.name)
-		const from = lastToggled === undefined ? -1 : names.indexOf(lastToggled)
-		if (shiftHeld && from >= 0) {
-			const to = names.indexOf(name)
-			const range = names.slice(Math.min(from, to), Math.max(from, to) + 1)
-			selected = Array.from(new Set([...selection, ...range]))
-		} else {
-			selected = selection.includes(name)
-				? selection.filter((n) => n !== name)
-				: [...selection, name]
-		}
-		lastToggled = name
-	}
 
 	function apply(names: string[], to: Level) {
-		const next = { ...value }
+		const copy: HubAccessList = value
+			? { ...value }
+			: Object.fromEntries(all.map(({ name }) => [name, 'write' as const]))
 		for (const n of names) {
-			if (to === 'none') delete next[n]
-			else next[n] = to
+			if (to === 'none') delete copy[n]
+			else copy[n] = to
 		}
-		onchange(next)
+		onchange(copy)
 	}
 
 	const changes = $derived.by(() => {
-		const names = Array.from(new Set([...Object.keys(saved), ...Object.keys(value)]))
-		const count = (f: (n: string) => boolean) => names.filter(f).length
+		const names = all.map(({ name }) => name)
+		const count = (f: (was: Level, now: Level) => boolean) =>
+			names.filter((n) => f(savedLevel(n), level(n))).length
 		return [
-			[count((n) => !saved[n]), 'added'],
-			[count((n) => !!saved[n] && !!value[n] && saved[n] !== value[n]), 'changed'],
-			[count((n) => !value[n]), 'removed']
+			[count((was, now) => was === 'none' && now !== 'none'), 'added'],
+			[count((was, now) => was !== 'none' && now !== 'none' && was !== now), 'changed'],
+			[count((was, now) => was !== 'none' && now === 'none'), 'removed']
 		]
 			.filter(([n]) => n)
 			.map(([n, what]) => `${n} ${what}`)
@@ -146,21 +155,23 @@
 	})
 
 	const summary = $derived.by(() => {
-		const levels = Object.values(value)
+		const levels = value ? Object.values(value) : all.map(({ name }) => level(name))
 		const read = levels.filter((l) => l === 'read').length
 		return levels.length === 0
 			? 'No Hub scripts are allowed'
 			: `${levels.length} allowed: ${read} read, ${levels.length - read} write`
 	})
-	const everyAllowed = $derived(
-		!readOnly && !hubUnavailable && all.every(({ name }) => level(name) !== 'none')
+	// Unlike "all integrations", a list never takes the integrations the Hub adds later.
+	const leavesAll = $derived(
+		value !== null && (saved === null || all.every(({ name }) => level(name) !== 'none'))
 	)
+	const allShownSelected = $derived(shown.length > 0 && selected.length === shown.length)
 </script>
 
 {#snippet icon(name: string)}
 	<!-- The fallback icon ignores its size. -->
-	<div class="shrink-0 [&_svg]:size-[18px]">
-		<IconedResourceType {name} silent height="18px" width="18px" />
+	<div class="shrink-0 [&_svg]:size-4">
+		<IconedResourceType {name} silent height="16px" width="16px" />
 	</div>
 {/snippet}
 
@@ -172,101 +183,104 @@
 			class="w-52 max-w-full"
 			inputProps={{ placeholder: 'Search integrations', 'aria-label': 'Search integrations' }}
 		/>
-		{#if !readOnly}
-			<DropdownV2
-				placement="bottom-start"
-				fixedHeight={false}
-				items={VIEWS.map((v) => ({
-					displayName: v.label,
-					selected: v.id === view.id,
-					action: () => (viewId = v.id)
-				}))}
-			>
-				{#snippet buttonReplacement()}
-					<Button
-						nonCaptureEvent
-						variant="default"
-						unifiedSize="sm"
-						title="Filter the list"
-						endIcon={{ icon: ChevronDown }}
-					>
-						{view.label}
-					</Button>
-				{/snippet}
-			</DropdownV2>
+		<DropdownV2
+			placement="bottom-start"
+			fixedHeight={false}
+			items={VIEWS.map((v) => ({
+				displayName: v.label,
+				selected: v.id === view.id,
+				action: () => (viewId = v.id)
+			}))}
+		>
+			{#snippet buttonReplacement()}
+				<Button
+					nonCaptureEvent
+					variant="default"
+					unifiedSize="sm"
+					title="Filter the list"
+					endIcon={{ icon: ChevronDown }}
+				>
+					{view.label}
+				</Button>
+			{/snippet}
+		</DropdownV2>
+		{#if actions}
+			<div class="ml-auto flex gap-2">{@render actions()}</div>
 		{/if}
 	</div>
 
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
-		class={twMerge(
-			'flex rounded-md border border-border-light overflow-hidden',
-			readOnly ? 'max-h-[320px]' : 'h-[320px]'
-		)}
+		class="flex h-[320px] rounded-md border border-border-light overflow-hidden"
 		onkeydown={(e) => {
-			if (e.key === 'Escape' && selection.length > 0) {
+			if (e.key === 'Escape' && selection.active) {
+				// Kept from a surrounding modal, which would close on the same press.
 				e.preventDefault()
-				selected = []
+				e.stopPropagation()
+				selection.exit()
 			}
 		}}
 	>
 		<div class="relative flex flex-col grow min-w-0 min-h-0 bg-surface-tertiary">
+			{#if !locked && !loading}
+				<label
+					class="flex items-center gap-3 px-3 py-1.5 border-b border-border-light text-xs text-secondary cursor-pointer"
+				>
+					<Checkbox
+						class="w-4 h-4"
+						checked={allShownSelected}
+						indeterminate={selected.length > 0 && !allShownSelected}
+						disabled={shown.length === 0}
+						onChange={() => (allShownSelected ? selection.exit() : selection.selectRendered())}
+					/>
+					Select all {shown.length}
+				</label>
+			{/if}
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
-				class={twMerge('grow min-h-0 overflow-y-auto', selection.length > 0 ? 'pb-14' : '')}
-				tabindex={readOnly ? undefined : 0}
+				bind:this={listEl}
+				class={twMerge('grow min-h-0 overflow-y-auto', selection.active ? 'pb-14' : '')}
+				tabindex={0}
 				aria-label="Integrations"
 				onkeydown={(e) => {
-					if (!readOnly && (e.ctrlKey || e.metaKey) && e.key === 'a') {
+					if (!locked && (e.ctrlKey || e.metaKey) && e.key === 'a') {
 						e.preventDefault()
-						selected = shown.map((i) => i.name)
+						selection.selectRendered()
 					}
 				}}
 			>
-				{#if hubUnavailable && !readOnly}
+				{#if hubUnavailable}
 					<div class="p-3">
-						<Alert type="info" size="xs" title="The Hub is unavailable">
-							Only the integrations already allowed are shown.
+						<Alert type="warning" size="xs" title="Couldn't reach the Hub">
+							The list of integrations can't be loaded. Only the integrations this role names are
+							shown. The role keeps its setting.
 						</Alert>
 					</div>
 				{/if}
-				{#if loading && !readOnly}
+				{#if loading}
 					<div class="p-3"><Skeleton layout={[[2], 0.5, [2], 0.5, [2]]} /></div>
 				{:else}
 					<div class="flex flex-col divide-y divide-border-light">
 						{#each shown as { name, label } (name)}
 							{@const page = hubNames.has(name) && `${$hubBaseUrlStore}/integrations/${name}`}
-							<div class="group/row flex items-center gap-3 px-3 py-1.5 hover:bg-surface-hover">
-								<!-- As on Home: the icon until the row is hovered or anything is selected, then
-								     the checkbox, stacked so nothing shifts. -->
-								<div class="shrink-0 relative size-[18px]">
-									<div
-										class={twMerge(
-											'absolute inset-0',
-											readOnly
-												? ''
-												: selection.length > 0
-													? 'invisible'
-													: 'group-hover/row:invisible'
-										)}
-									>
-										{@render icon(name)}
-									</div>
-									{#if !readOnly}
-										<Checkbox
-											class={twMerge(
-												'absolute inset-px w-4 h-4',
-												selection.length > 0 ? '' : 'invisible group-hover/row:visible'
-											)}
-											checked={selection.includes(name)}
-											title={selection.includes(name)
-												? 'Deselect'
-												: 'Select (shift-click to select a range)'}
-											onClick={(e) => (shiftHeld = e.shiftKey)}
-											onChange={() => toggleSelected(name)}
-										/>
-									{/if}
-								</div>
+							<!-- svelte-ignore a11y_click_events_have_key_events -->
+							<div
+								data-row-selection-key={name}
+								class={twMerge(
+									'group/row flex items-center gap-3 px-3 py-1.5 hover:bg-surface-hover',
+									selection.has(name) ? 'bg-surface-accent-selected' : '',
+									selection.active ? 'cursor-pointer select-none' : ''
+								)}
+								onclick={(e) => {
+									// As on Home: in selection mode the row toggles, but not through its controls.
+									if (!selection.active) return
+									if ((e.target as HTMLElement).closest('a, button, input')) return
+									selection.toggle(name, e.shiftKey)
+								}}
+							>
+								<SelectableIcon rowSelection={selection.rowSelection(name)}>
+									{@render icon(name)}
+								</SelectableIcon>
 								<div class="grow min-w-0 flex flex-wrap items-center gap-x-2">
 									{#if page}
 										<Button
@@ -295,7 +309,7 @@
 									     prop and misses a bulk change. The setter also hears bulk changes. -->
 									<ToggleButtonGroup
 										noWFull
-										disabled={readOnly}
+										disabled={locked}
 										bind:selected={
 											() => level(name), (v) => v !== level(name) && apply([name], v as Level)
 										}
@@ -317,63 +331,40 @@
 				{/if}
 			</div>
 
-			{#if selection.length > 0}
-				<div class="absolute bottom-3 inset-x-0 flex justify-center pointer-events-none">
-					<div
-						transition:fly={{ y: 16, duration: 150 }}
-						class="pointer-events-auto flex items-center gap-2 rounded-md border bg-surface px-2 py-1.5 shadow-lg whitespace-nowrap"
-					>
-						<span class="text-xs font-semibold text-emphasis">
-							{selection.length < shown.length
-								? `${selection.length} selected`
-								: `All ${shown.length} selected`}
-						</span>
-						<div class="h-4 border-l"></div>
-						<span class="text-xs text-secondary">Set to</span>
-						<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
-						<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
-							{#snippet children({ item })}
-								{#each ['none', 'read', 'write'] as const as to (to)}
-									<ToggleButton
-										value={to}
-										label={LEVEL_LABELS[to]}
-										tooltip={LEVEL_TOOLTIPS[to]}
-										small
-										{item}
-										onActivate={() => apply(selection, to)}
-									/>
-								{/each}
-							{/snippet}
-						</ToggleButtonGroup>
-						<div class="h-4 border-l"></div>
-						{#if selection.length < shown.length}
-							<Button
-								variant="subtle"
-								unifiedSize="sm"
-								startIcon={{ icon: SquareCheckBig }}
-								title="Select every integration shown"
-								onclick={() => (selected = shown.map((i) => i.name))}
-							>
-								All
-							</Button>
-						{/if}
-						<Button
-							variant="subtle"
-							unifiedSize="sm"
-							iconOnly
-							startIcon={{ icon: X }}
-							title="Clear selection (Esc)"
-							aria-label="Clear selection"
-							onclick={() => (selected = [])}
-						/>
-					</div>
-				</div>
+			{#if selection.active}
+				<SelectionBar
+					class="absolute bottom-3"
+					label={selected.length < shown.length
+						? `${selected.length} selected`
+						: `All ${shown.length} selected`}
+					onExit={() => selection.exit()}
+				>
+					<span class="text-xs text-secondary">Set to</span>
+					<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
+					<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
+						{#snippet children({ item })}
+							{#each ['none', 'read', 'write'] as const as to (to)}
+								<ToggleButton
+									value={to}
+									label={LEVEL_LABELS[to]}
+									tooltip={LEVEL_TOOLTIPS[to]}
+									small
+									{item}
+									onActivate={() => apply(selected, to)}
+								/>
+							{/each}
+						{/snippet}
+					</ToggleButtonGroup>
+				</SelectionBar>
 			{/if}
 		</div>
 	</div>
 
-	<span class="text-xs text-secondary">
-		{summary}{#if changes !== ''}. <span class="font-semibold text-emphasis">{changes}</span
-			>{#if everyAllowed}. New Hub integrations start at None{/if}{/if}
-	</span>
+	<!-- Without the Hub's list the counts would be wrong, "all" counting as nothing. -->
+	{#if !hubUnavailable}
+		<span class="text-xs text-secondary">
+			{summary}{#if changes !== ''}. <span class="font-semibold text-emphasis">{changes}</span
+				>{#if leavesAll}. New Hub integrations start at None{/if}{/if}
+		</span>
+	{/if}
 </div>
