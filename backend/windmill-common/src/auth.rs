@@ -742,7 +742,9 @@ pub fn job_token_runs_as(token: &str, permissioned_as: &str, email: &str) -> boo
     token
         .strip_prefix("jwt_")
         .and_then(|raw| jwt::decode_without_verify::<JWTAuthClaims>(raw).ok())
-        .is_some_and(|c| c.email == email && permissioned_as == format!("u/{}", c.username))
+        .is_some_and(|c| {
+            c.email == email && c.username == permissioned_as_to_username(permissioned_as)
+        })
 }
 
 /// Label for an ephemeral job token. For a job run on behalf of an end user (its
