@@ -842,6 +842,7 @@ pub struct ExpiringProviderCredentials {
 pub struct ModelPolicy {
     models: std::collections::HashSet<String>,
     max_tokens: HashMap<String, i64>,
+    workspace_models_in_flows_disabled: bool,
 }
 
 /// The fields of a proxied body that [`ModelPolicy::check_body`] reads.
@@ -889,7 +890,11 @@ impl ModelPolicy {
                 Some((key.strip_prefix(&prefix)?.to_string(), i64::from(*limit)))
             })
             .collect();
-        Self { models, max_tokens }
+        Self {
+            models,
+            max_tokens,
+            workspace_models_in_flows_disabled: config.workspace_models_in_flows_disabled,
+        }
     }
 
     /// The output limit to send `model` with: `requested` capped at the configured limit, or
@@ -1212,7 +1217,8 @@ impl AIConfig {
 /// The AI config requests in `w_id` are served from: the workspace's own when it
 /// configures a provider, else the instance's, with the workspace the configured resource
 /// paths live in and, for the instance config, the revision its cache entries are tied to.
-/// `None` when neither configures a provider.
+/// `None` when neither configures a provider. On the instance's config,
+/// `workspace_models_in_flows_disabled` also holds when the workspace turned it on for itself.
 async fn effective_ai_config(
     db: &DB,
     w_id: &str,
@@ -1223,12 +1229,14 @@ async fn effective_ai_config(
     )
     .fetch_one(db)
     .await?;
-    if let Some(config) = workspace_ai_config
-        .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
-        .filter(AIConfig::has_providers)
-    {
-        return Ok(Some((config, w_id.to_string(), None)));
-    }
+    let workspace_ai_config =
+        workspace_ai_config.and_then(|v| serde_json::from_value::<AIConfig>(v).ok());
+    let workspace_flows_disabled = match workspace_ai_config {
+        Some(config) if config.has_providers() => {
+            return Ok(Some((config, w_id.to_string(), None)))
+        }
+        config => config.is_some_and(|c| c.workspace_models_in_flows_disabled),
+    };
     let instance_config =
         sqlx::query_scalar!("SELECT value FROM global_settings WHERE name = 'ai_config'")
             .fetch_optional(db)
@@ -1240,7 +1248,8 @@ async fn effective_ai_config(
     Ok(instance_config
         .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
         .filter(AIConfig::has_providers)
-        .map(|config| {
+        .map(|mut config| {
+            config.workspace_models_in_flows_disabled |= workspace_flows_disabled;
             (
                 config,
                 "admins".to_string(),
@@ -2081,27 +2090,6 @@ async fn global_proxy(
     Ok((status_code, headers, body))
 }
 
-/// The workspace's own switch, which holds even when its providers come from the instance, or
-/// the instance's when they do.
-async fn workspace_models_in_flows_disabled(db: &DB, w_id: &str) -> Result<bool> {
-    let Some((config, _, instance_revision)) = effective_ai_config(db, w_id).await? else {
-        return Ok(false);
-    };
-    // The revision, not the source workspace, marks the instance's config: `admins` runs on it too.
-    if config.workspace_models_in_flows_disabled || instance_revision.is_none() {
-        return Ok(config.workspace_models_in_flows_disabled);
-    }
-    let workspace_ai_config = sqlx::query_scalar!(
-        "SELECT ai_config FROM workspace_settings WHERE workspace_id = $1",
-        w_id
-    )
-    .fetch_one(db)
-    .await?;
-    Ok(workspace_ai_config
-        .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
-        .is_some_and(|c| c.workspace_models_in_flows_disabled))
-}
-
 /// A call made with a job's token names that job, so the audit logs' job filter lists the AI
 /// requests of a run's steps.
 async fn audit_ai_request(db: &DB, authed: &ApiAuthed, w_id: &str, ai_path: &str) -> Result<()> {
@@ -2151,12 +2139,6 @@ async fn proxy(
     {
         return Err(Error::BadRequest(
             "A call that uses the AI settings can't name a resource".to_string(),
-        ));
-    }
-    if settings_only && workspace_models_in_flows_disabled(&db, &w_id).await? {
-        return Err(Error::BadRequest(
-            "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
-                .to_string(),
         ));
     }
 
@@ -2237,6 +2219,12 @@ async fn proxy(
         if let Some((credentials, configured)) =
             configured_credentials(&db, &w_id, &provider).await?
         {
+            if settings_only && configured.workspace_models_in_flows_disabled {
+                return Err(Error::BadRequest(
+                    "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
+                        .to_string(),
+                ));
+            }
             policy = configured
                 .check_body(&method, &body)?
                 .map(|model| (configured, model));
