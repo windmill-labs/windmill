@@ -34,7 +34,7 @@ use windmill_common::{
     error::{Error, JsonResult},
     jwt,
     usernames::get_instance_username_or_fallback_to_email,
-    users::{COOKIE_NAME, SUPERADMIN_SECRET_EMAIL},
+    users::{COOKIE_NAME, SUPERADMIN_SECRET_EMAIL, SUPERADMIN_SYNC_EMAIL},
 };
 
 lazy_static::lazy_static! {
@@ -493,7 +493,8 @@ impl AuthCache {
                         let (username_override, username_override_is_token_label) =
                             username_override_from_label(claims.label);
 
-                        let authed = ApiAuthed {
+                        let workspace_id = claims.workspace_id;
+                        let mut authed = ApiAuthed {
                             email: claims.email,
                             username: claims.username,
                             is_admin: claims.is_admin,
@@ -536,6 +537,13 @@ impl AuthCache {
                         if let Some(job_id) = job_id {
                             if !job_token_job_live(&self.db, job_id).await {
                                 return None;
+                            }
+                            if let Some(workspace_id) = workspace_id.as_deref() {
+                                let (is_admin, is_operator) =
+                                    job_token_member_rights(&self.db, workspace_id, &authed)
+                                        .await?;
+                                authed.is_admin = is_admin;
+                                authed.is_operator = is_operator;
                             }
                             expiry = expiry.min(chrono::Utc::now() + JOB_LIVE_TTL);
                         }
@@ -1007,6 +1015,53 @@ const JOB_LIVE_TTL: chrono::Duration = chrono::Duration::seconds(30);
 lazy_static::lazy_static! {
     static ref JOB_LIVE_CACHE: Cache<uuid::Uuid, (bool, chrono::DateTime<chrono::Utc>)> =
         Cache::new(10_000);
+}
+
+/// A job token's `(is_admin, is_operator)` tightened by its member's current row, or `None` once
+/// the member is gone: the token lives as long as its job, so the rights minted at push would
+/// otherwise outlast a demotion or a removal. Only ever tightened: the minted claims may carry a
+/// cap of the credential that pushed the job (no admin, no superadmin), which no row records.
+/// A superadmin, or a group principal with no row, keeps the minted claims.
+async fn job_token_member_rights(db: &DB, w_id: &str, authed: &ApiAuthed) -> Option<(bool, bool)> {
+    let row = sqlx::query!(
+        "SELECT is_admin, operator, workspace_role FROM usr where username = $1 AND workspace_id = $2 AND disabled = false",
+        authed.username,
+        w_id
+    )
+    .fetch_optional(db)
+    .await
+    .ok()?;
+    let minted = Some((authed.is_admin, authed.is_operator));
+    let super_admin = authed.email == SUPERADMIN_SYNC_EMAIL
+        || authed.username == SUPERADMIN_SYNC_EMAIL
+        || windmill_common::auth::is_super_admin_email(db, &authed.email)
+            .await
+            .unwrap_or(false);
+    match row {
+        _ if super_admin => minted,
+        Some(r) => {
+            // Fails closed, as the API-token path does.
+            let restricted = windmill_common::roles::member_is_restricted_db(
+                db,
+                w_id,
+                r.workspace_role,
+                r.operator,
+            )
+            .await
+            .unwrap_or(true);
+            Some((
+                authed.is_admin && r.is_admin,
+                authed.is_operator || (restricted && !r.is_admin),
+            ))
+        }
+        None if authed
+            .username
+            .starts_with(windmill_common::users::USERNAME_GROUP_PREFIX) =>
+        {
+            minted
+        }
+        None => None,
+    }
 }
 
 /// A job token is valid while its job, or any job up its `parent_job` chain, is queued or running.

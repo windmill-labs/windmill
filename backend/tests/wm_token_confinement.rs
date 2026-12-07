@@ -42,9 +42,18 @@ fn authed(builder: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuil
 /// Mint a WM_TOKEN: an internally-signed job JWT (note the `job_id` claim) for
 /// `email`, exactly as a running app/flow job is issued.
 async fn wm_token(db: &Pool<Postgres>, email: &str, is_admin: bool) -> String {
+    // A job token is held to its member's row: name the member, when there is one.
+    let username: String = sqlx::query_scalar(
+        "SELECT username FROM usr WHERE workspace_id = 'test-workspace' AND email = $1",
+    )
+    .bind(email)
+    .fetch_optional(db)
+    .await
+    .expect("read wm_token member")
+    .unwrap_or_else(|| "runner".to_string());
     let authed = Authed {
         email: email.to_string(),
-        username: "runner".to_string(),
+        username,
         is_admin,
         is_operator: false,
         groups: vec![],
@@ -809,6 +818,12 @@ async fn test_wm_token_cannot_mint_a_provenance_free_credential(
 
     // 2. Token mint, devops tier: `require_devops_role` rejects this job token, so
     //    minting one that would pass it by email must be refused too.
+    sqlx::query(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role)
+         VALUES ('test-workspace', 'devops@windmill.dev', 'devops', false, 'User')",
+    )
+    .execute(&db)
+    .await?;
     let devops_wm = wm_token(&db, "devops@windmill.dev", false).await;
     let resp = authed(client().post(format!("{base}/tokens/create")), &devops_wm)
         .json(&json!({ "label": "from-script" }))
@@ -1101,6 +1116,84 @@ async fn test_wm_token_gets_no_admin_claim_in_a_foreign_workspace(
         "a real superadmin token must still diff across workspaces: {}",
         resp.text().await?
     );
+
+    Ok(())
+}
+
+/// A job token's admin and role claims are what its job was pushed with, and the token lives as
+/// long as the job: a member demoted or removed since must be held to their current row, and
+/// an admin cap minted from the pushing credential must survive it.
+#[sqlx::test(fixtures("preserve_on_behalf_of"))]
+async fn test_wm_token_follows_the_member_after_mint(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    set_jwt_secret().await;
+
+    sqlx::query(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, operator, role) VALUES
+            ('test-workspace', 'demoted@windmill.dev', 'demoted', false, true, 'Operator'),
+            ('test-workspace', 'deadmined@windmill.dev', 'deadmined', false, false, 'Developer'),
+            ('test-workspace', 'withheld@windmill.dev', 'withheld', true, true, 'Admin'),
+            ('test-workspace', 'sa-operator@windmill.dev', 'sa-operator', false, true, 'Operator')",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO password (email, password_hash, login_type, super_admin, verified)
+         VALUES ('sa-operator@windmill.dev', 'not-a-real-hash', 'password', true, true)",
+    )
+    .execute(&db)
+    .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace");
+
+    // (username, minted (is_admin, is_operator), expected whoami (is_admin, operator), None
+    // when refused). The last two were pushed through a credential capping them below their row,
+    // which the row must not lift.
+    for (username, (minted_admin, minted_operator), expected) in [
+        ("demoted", (false, false), Some((false, true))),
+        ("deadmined", (true, false), Some((false, false))),
+        ("removed", (false, false), None),
+        ("withheld", (false, false), Some((false, false))),
+        ("sa-operator", (false, true), Some((false, true))),
+    ] {
+        let token = create_jwt_token(
+            Authed {
+                email: format!("{username}@windmill.dev"),
+                username: username.to_string(),
+                is_admin: minted_admin,
+                is_operator: minted_operator,
+                groups: vec![],
+                folders: vec![],
+                scopes: None,
+                token_prefix: None,
+                mcp_client: None,
+                capabilities: None,
+            },
+            "test-workspace",
+            3600,
+            Some(queued_job_id(&db).await),
+            None,
+            None,
+            None,
+        )
+        .await?;
+
+        let resp = authed(client().get(format!("{base}/users/whoami")), &token)
+            .send()
+            .await?;
+        let Some((is_admin, operator)) = expected else {
+            assert_eq!(resp.status(), 401, "job token of removed `{username}`");
+            continue;
+        };
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(
+            (body["is_admin"].as_bool(), body["operator"].as_bool()),
+            (Some(is_admin), Some(operator)),
+            "job token of `{username}`: {body}"
+        );
+    }
 
     Ok(())
 }
