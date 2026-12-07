@@ -736,17 +736,6 @@ pub fn job_token_remaining_lifetime_secs(token: &str) -> Option<i64> {
     Some(claims.exp as i64 - Utc::now().timestamp())
 }
 
-/// Whether `token` was minted for `permissioned_as` / `email`, read without verifying it: only to
-/// tell whether a job token already runs as that identity.
-pub fn job_token_runs_as(token: &str, permissioned_as: &str, email: &str) -> bool {
-    token
-        .strip_prefix("jwt_")
-        .and_then(|raw| jwt::decode_without_verify::<JWTAuthClaims>(raw).ok())
-        .is_some_and(|c| {
-            c.email == email && c.username == permissioned_as_to_username(permissioned_as)
-        })
-}
-
 /// Label for an ephemeral job token. For a job run on behalf of an end user (its
 /// `permissioned_as` differs from its `created_by`) it encodes that end user so
 /// `username_override_from_label` can recover them; otherwise it is the plain script label.
