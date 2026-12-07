@@ -1285,7 +1285,13 @@ pub(crate) async fn prepare_project(
     // the writing here; a run rewrites the same bytes, which costs nothing next
     // to the dbt invocations that follow.
     if let Some(modules) = modules {
-        write_module_files(job_dir, modules, None).await?;
+        write_module_files(
+            job_dir,
+            modules,
+            None,
+            Some(windmill_common::scripts::ScriptLang::Dbt),
+        )
+        .await?;
     }
     let project_dir = PathBuf::from(job_dir);
     if !project_dir.join("dbt_project.yml").exists() {

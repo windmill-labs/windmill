@@ -186,7 +186,7 @@ async fn handle_build_binary_job(
     // hold what a run's would. Same call, same `base_dir` (only Python takes one), so the
     // compiler sees the layout it sees at run time.
     if let Some(modules) = script_data.modules.as_ref() {
-        crate::worker::write_module_files(job_dir, modules, None).await?;
+        crate::worker::write_module_files(job_dir, modules, None, Some(lang)).await?;
     }
 
     let conn = Connection::from(db.clone());
@@ -3651,7 +3651,7 @@ async fn capture_dependency_job(
                 // The lock has to cover what the modules import, and the loader resolves a
                 // relative import against these files before asking for a deployed script.
                 if let Some(modules) = modules {
-                    crate::worker::write_module_files(job_dir, modules, None).await?;
+                    crate::worker::write_module_files(job_dir, modules, None, Some(*job_language)).await?;
                 }
             }
             if let Some(lock) = gen_bun_lockfile(

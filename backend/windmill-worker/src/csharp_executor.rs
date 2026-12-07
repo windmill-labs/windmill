@@ -589,7 +589,8 @@ async fn build_cs_proj(
     let nuget_dir = format!("{}/nuget", *CSHARP_CACHE_DIR);
     write_cs_sources(code, &staging.path, lines_to_remove)?;
     if let Some(modules) = modules {
-        crate::worker::write_module_files(&staging.path, modules, None).await?;
+        crate::worker::write_module_files(&staging.path, modules, None, Some(ScriptLang::CSharp))
+            .await?;
     }
 
     let out_dir = staging.entry("out");
