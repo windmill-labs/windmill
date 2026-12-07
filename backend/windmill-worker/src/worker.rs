@@ -772,6 +772,21 @@ lazy_static::lazy_static! {
     /// Only forwarded when set; otherwise uv keeps its own default. Lets operators
     /// raise it for slow/contended private registries ("operation timed out").
     pub static ref UV_HTTP_TIMEOUT: Option<String> = non_empty_env("UV_HTTP_TIMEOUT");
+    /// How many times uv retries a failed registry request, with backoff (uv defaults to 3).
+    /// Forwarded like UV_HTTP_TIMEOUT, for registries that fail transiently.
+    pub static ref UV_HTTP_RETRIES: Option<String> = non_empty_env("UV_HTTP_RETRIES");
+    /// bun's counterpart of UV_HTTP_RETRIES (bun defaults to 5). Forwarded to installs only.
+    pub static ref BUN_CONFIG_HTTP_RETRY_COUNT: Option<String> = non_empty_env("BUN_CONFIG_HTTP_RETRY_COUNT");
+}
+
+/// The worker's uv HTTP settings, for uv invocations that run with a cleared environment.
+pub(crate) fn uv_http_envs<'a>() -> impl Iterator<Item = (&'a str, &'a str)> {
+    [
+        ("UV_HTTP_TIMEOUT", UV_HTTP_TIMEOUT.as_deref()),
+        ("UV_HTTP_RETRIES", UV_HTTP_RETRIES.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k, v)))
 }
 
 /// A variable declared but left empty (a common shape in compose/k8s manifests) must not

@@ -161,11 +161,12 @@ use crate::{
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::handle_child,
     is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry,
+    worker::uv_http_envs,
     worker_utils::ping_job_status,
     PyV, DISABLE_NUSER, HOME_ENV, INDEX_CERT, NATIVE_CERT, NSJAIL_AVAILABLE, NSJAIL_PATH,
     NSJAIL_PY_RLIMIT_AS_MB, NSJAIL_RLIMIT_FSIZE_MB, PATH_ENV, PIP_EXTRA_INDEX_URL, PIP_INDEX_URL,
     PROXY_ENVS, PY_INSTALL_DIR, TRACING_PROXY_CA_CERT_PATH, TRUSTED_HOST, TZ_ENV, UV_CACHE_DIR,
-    UV_EXCLUDE_NEWER, UV_HTTP_TIMEOUT, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR,
+    UV_EXCLUDE_NEWER, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR,
 };
 use windmill_common::client::AuthedClient;
 
@@ -432,6 +433,7 @@ pub async fn uv_pip_compile(
                 .env("PATH", PATH_ENV.to_string())
                 .env("UV_PYTHON_INSTALL_DIR", PY_INSTALL_DIR.to_string())
                 .env("UV_INDEX_STRATEGY", uv_index_strategy)
+                .envs(uv_http_envs())
                 .envs(PROXY_ENVS.clone())
                 .args(nsjail_args)
                 .stdout(Stdio::piped())
@@ -446,6 +448,7 @@ pub async fn uv_pip_compile(
                 .env("PATH", PATH_ENV.to_string())
                 .env("UV_PYTHON_INSTALL_DIR", PY_INSTALL_DIR.to_string())
                 .env("UV_INDEX_STRATEGY", uv_index_strategy)
+                .envs(uv_http_envs())
                 .envs(PROXY_ENVS.clone())
                 .args(&args)
                 .stdout(Stdio::piped())
@@ -2427,9 +2430,7 @@ async fn spawn_uv_install(
         if *NATIVE_CERT {
             vars.push(("UV_SYSTEM_CERTS", "true"));
         }
-        if let Some(timeout) = UV_HTTP_TIMEOUT.as_ref() {
-            vars.push(("UV_HTTP_TIMEOUT", timeout.as_str()));
-        }
+        vars.extend(uv_http_envs());
 
         let _owner;
         if let Some(py_path) = py_path.as_ref() {
@@ -2533,9 +2534,7 @@ async fn spawn_uv_install(
         let mut envs = vec![("PATH", PATH_ENV.as_str())];
         envs.push(("HOME", HOME_ENV.as_str()));
         envs.push(("UV_INDEX_STRATEGY", uv_index_strategy));
-        if let Some(timeout) = UV_HTTP_TIMEOUT.as_ref() {
-            envs.push(("UV_HTTP_TIMEOUT", timeout.as_str()));
-        }
+        envs.extend(uv_http_envs());
         if let Some(mirror) = uv_python_install_mirror.as_ref() {
             envs.push(("UV_PYTHON_INSTALL_MIRROR", mirror));
         }
