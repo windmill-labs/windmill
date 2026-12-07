@@ -510,6 +510,20 @@ Either one lets those people run the app's backend runnables, so never open an a
 
 An app's custom URL is not in `raw_app.yaml`: each workspace has its own file next to the app folder, `<app path>.<workspace>.custom_path.yaml` (for example `f/sales/dashboard.prod.custom_path.yaml` holding `custom_path: dashboard`), where `<workspace>` is the workspace's name in `wmill.yaml`, or its id. A push applies only the target workspace's file and leaves the deployed custom URL alone when there is none, so deleting the file does not remove the URL: `custom_path: ''` does. Setting or clearing one takes a workspace admin.
 
+## App icon
+
+An app can have an icon, a Lucide icon on a color or an image, shown in place of the app glyph wherever the app is listed, in its page header and in its browser tab.
+In `raw_app.yaml`, a Lucide icon by its kebab-case name and a `#rrggbb` color:
+
+```yaml
+icon:
+  kind: lucide
+  name: bar-chart-3
+  color: '#2563eb'
+```
+
+or an image, inline as a PNG, JPEG or WebP data URL of at most 64 KB (SVG is refused): `icon: { kind: image, src: 'data:image/webp;base64,...' }`. Remove the `icon` key and the next push clears the deployed icon.
+
 ## Sandbox isolation and frontend API access
 
 New apps are sandboxed: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs. With isolation turned off, the frontend runs with the viewer's full session. The scopes are `jobs:run`, `jobs:read`, `resources:read`, `variables:read`, `flow_conversations:read` and `flow_conversations:write`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in `window.ctx`, and whoami works with any of them.

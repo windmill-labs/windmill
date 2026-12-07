@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels\n         FROM app\n         JOIN app_version\n         ON app_version.id = app.versions[array_upper(app.versions, 1)]\n         WHERE app.workspace_id = $1 AND app.path = $2",
+  "query": "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels, app.icon\n         FROM app\n         JOIN app_version\n         ON app_version.id = app.versions[array_upper(app.versions, 1)]\n         WHERE app.workspace_id = $1 AND app.path = $2",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,11 @@
         "ordinal": 4,
         "name": "labels",
         "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "icon",
+        "type_info": "Jsonb"
       }
     ],
     "parameters": {
@@ -40,8 +45,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "a8f41490f55dea4b7f5497111d925ac5be5518831a9896c3949d32fe3eda0f3e"
+  "hash": "76ab1a300b7b3ea86152277d1f6f820f1be46fca8630d40796c323afda416cdb"
 }

@@ -3,6 +3,7 @@
 	import { goto } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
 	import { UserDraft } from '$lib/userDraft.svelte'
+	import { sameAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import RawAppTemplatePicker, {
 		type RawAppBuildMode,
@@ -394,14 +395,16 @@
 				bind:pendingDraftPath
 				bind:pendingDraftSettings={
 					() => undefined,
-					(s: { labels: string[] } | undefined) => {
-						// The header reports its labels on mount too: only a change reaches the draft.
+					(s: { labels: string[]; icon: AppIcon | null } | undefined) => {
+						// The header reports its settings on mount too: only a change reaches the draft.
 						const v = cell.store.val
 						if (!s || !v) return
 						if ((v.labels ?? []).join('\n') !== s.labels.join('\n')) v.labels = s.labels
+						if (!sameAppIcon(v.icon ?? undefined, s.icon ?? undefined)) v.icon = s.icon
 					}
 				}
 				labels={cell.store.val.labels}
+				icon={cell.store.val.icon ?? undefined}
 				newPath={cell.store.val.draft_path ?? cell.store.val.path}
 				{path}
 				autosaveWorkspace={workspaceId}

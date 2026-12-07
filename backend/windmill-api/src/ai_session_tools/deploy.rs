@@ -1,5 +1,6 @@
 //! Deploying and deleting workspace items, and diffing drafts against what is deployed.
 
+use crate::app_icon::{draft_icon, icon_for_model};
 use std::sync::LazyLock;
 
 use futures::{stream, StreamExt};
@@ -13,7 +14,7 @@ use super::workspace::{
     item_exists, item_type_arg, path_enc, service, unified_patch, ITEM_TYPES, TRIGGER_KINDS,
 };
 use super::{
-    array, bool_arg, enc, is_not_found, js_str, matches_glob, non_null, opt_str_arg, pretty,
+    array, bool_arg, enc, is_not_found, js_str, matches_glob, non_null, opt_str_arg, pretty, put,
     str_arg, truthy, Ctx, Surface, ToolResult,
 };
 
@@ -352,6 +353,17 @@ fn settle_execution_mode(policy: &mut Map<String, Value>, exists: bool) {
     }
 }
 
+/// The `icon` a raw-app deploy sends. An update keeps the deployed icon when the field is
+/// absent and removes it on `null`, so a draft from before icons, which has no key, must send
+/// nothing rather than `null`.
+fn deployed_icon_field(draft: &Value, update: bool) -> Option<Value> {
+    if update {
+        draft.get("icon").cloned()
+    } else {
+        non_null(draft.get("icon")).cloned()
+    }
+}
+
 /// Deploys a raw app draft from its sources: the server bundles them on a worker and
 /// derives the policy's triggerables from the runnables. Returns the note for the result.
 async fn deploy_app(
@@ -445,6 +457,7 @@ async fn deploy_app(
     if let Some(message) = message {
         app.insert("deployment_message".into(), json!(message));
     }
+    put(&mut app, "icon", deployed_icon_field(draft, exists));
     if exists {
         // `custom_path` stays out of an update: the server keeps it when absent, and
         // sending it takes admin rights.
@@ -1199,27 +1212,30 @@ fn canonical_raw_app(source: &Value, path: Option<&Value>) -> Value {
 }
 
 /// A low-code app draft split into its grid and the metadata the editor mirrors into
-/// it: `(value, summary, draft_path)`.
-fn classic_app_parts(json: Option<&Value>) -> (Value, Option<Value>, Option<Value>) {
+/// it: `(value, summary, draft_path, icon)`. The icon is `None` when the draft predates
+/// it, `Some(null)` when the draft removes it.
+fn classic_app_parts(json: Option<&Value>) -> (Value, Option<Value>, Option<Value>, Option<Value>) {
     let Some(Value::Object(obj)) = json else {
-        return (json.cloned().unwrap_or(Value::Null), None, None);
+        return (json.cloned().unwrap_or(Value::Null), None, None, None);
     };
     // A legacy draft wraps the grid; a bare app always carries `grid` at the top.
     let inner = obj.get("value").filter(|v| v.get("grid").is_some());
     if let (false, Some(inner)) = (obj.contains_key("grid"), inner) {
-        let (value, summary, draft_path) = classic_app_parts(Some(inner));
+        let (value, summary, draft_path, icon) = classic_app_parts(Some(inner));
         let outer = |key: &str| obj.get(key).filter(|v| !v.is_null()).cloned();
         return (
             value,
             outer("summary").or(summary),
             outer("draft_path").or(draft_path),
+            icon,
         );
     }
     let mut value = obj.clone();
     value.shift_remove("parent_version");
     let draft_path = value.shift_remove("draft_path").filter(|v| !v.is_null());
     let summary = value.shift_remove("summary").filter(|v| !v.is_null());
-    (Value::Object(value), summary, draft_path)
+    let icon = value.shift_remove("icon");
+    (Value::Object(value), summary, draft_path, icon)
 }
 
 /// A variable, resource, schedule or trigger on one field set, whether it comes as the
@@ -1332,25 +1348,35 @@ fn sides_of_row(kind: &str, row: &Value) -> DraftSides {
             let staged_path = draft
                 .and_then(|d| non_null(d.get("draft_path")))
                 .or(row_path);
-            (
-                canonical_raw_app(row, row_path),
-                canonical_raw_app(draft.unwrap_or(row), staged_path),
-            )
+            let deployed_side = canonical_raw_app(row, row_path);
+            let mut draft_side = canonical_raw_app(draft.unwrap_or(row), staged_path);
+            if let Some(draft) = draft {
+                draft_side["icon"] = draft_icon(draft.get("icon"), row.get("icon"));
+            }
+            (deployed_side, draft_side)
         }
         "app" => {
             let row_summary = non_null(row.get("summary")).cloned().unwrap_or(json!(""));
             let deployed_parts = classic_app_parts(row.get("value"));
             let value = deployed_parts.0.clone();
-            let (draft_value, summary, draft_path) = match draft {
+            let (draft_value, summary, draft_path, drafted_icon) = match draft {
                 Some(draft) => classic_app_parts(Some(draft)),
                 None => deployed_parts,
             };
+            // The icon is a row column the editor mirrors into the grid: compared on its own,
+            // or an icon-only draft reads as equal to the deployed app.
+            let deployed_icon = draft_icon(None, row.get("icon"));
+            let drafted_icon = match draft {
+                Some(_) => draft_icon(drafted_icon.as_ref(), row.get("icon")),
+                None => deployed_icon.clone(),
+            };
             (
-                json!({ "summary": row_summary, "value": value, "path": row.get("path") }),
+                json!({ "summary": row_summary, "value": value, "path": row.get("path"), "icon": deployed_icon }),
                 json!({
                     "summary": summary.unwrap_or(row_summary.clone()),
                     "value": draft_value,
                     "path": draft_path.or_else(|| row.get("path").cloned()),
+                    "icon": drafted_icon,
                 }),
             )
         }
@@ -1359,6 +1385,14 @@ fn sides_of_row(kind: &str, row: &Value) -> DraftSides {
             canonical_drawer_value(kind, draft.unwrap_or(&deployed), true),
         ),
     };
+    let (mut deployed, mut draft) = (deployed, draft);
+    if matches!(kind, "app" | "raw_app") {
+        for side in [&mut deployed, &mut draft] {
+            if let Some(icon) = side.get_mut("icon") {
+                *icon = icon_for_model(icon);
+            }
+        }
+    }
     DraftSides { deployed, draft, has_draft, no_deployed }
 }
 
@@ -2261,6 +2295,27 @@ async fn diff(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raw_app_update_removes_the_icon_only_on_an_explicit_null() {
+        assert_eq!(deployed_icon_field(&json!({ "files": {} }), true), None);
+        assert_eq!(
+            deployed_icon_field(&json!({ "icon": null }), true),
+            Some(Value::Null)
+        );
+        assert_eq!(deployed_icon_field(&json!({ "icon": null }), false), None);
+    }
+
+    #[test]
+    fn a_raw_app_draft_without_an_icon_key_diffs_with_the_deployed_icon() {
+        let icon = json!({ "kind": "lucide", "name": "rocket", "color": "#e11d48" });
+        let row = |draft: Value| json!({ "path": "u/a/app", "raw_app": true, "icon": icon, "value": { "files": {} }, "draft": draft });
+        let sides = sides_of_row("raw_app", &row(json!({ "files": {} })));
+        assert_eq!(sides.draft["icon"], icon);
+        assert_eq!(sides.deployed, sides.draft);
+        let removed = sides_of_row("raw_app", &row(json!({ "files": {}, "icon": null })));
+        assert_eq!(removed.draft["icon"], Value::Null);
+    }
 
     #[test]
     fn a_draft_is_found_by_its_storage_path_before_a_display_name() {

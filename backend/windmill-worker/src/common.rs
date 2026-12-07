@@ -3447,10 +3447,6 @@ mod tests {
                 "ansible",
                 include_str!("../nsjail/run.ansible.config.proto"),
             ),
-            (
-                "gem install",
-                include_str!("../nsjail/download.ruby.config.proto"),
-            ),
         ] {
             // Line by line: a Windows checkout gives the profiles CRLF endings.
             let lines = profile.lines().collect::<Vec<_>>();

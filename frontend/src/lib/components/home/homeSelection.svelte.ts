@@ -8,6 +8,7 @@ import { getContext, setContext } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import { isOwner } from '$lib/utils'
 import { effectivePath } from './treeViewUtils'
+import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import type { UserExt } from '$lib/stores'
 
 /** A raw app is not a kind of its own here: the listing returns it as an `app`
@@ -36,6 +37,7 @@ export type BulkItem = {
 	 * `legacy` delete reaches. */
 	legacyDraft: boolean
 	rawApp: boolean
+	icon?: AppIcon
 }
 
 type RawItem = {
@@ -49,6 +51,7 @@ type RawItem = {
 	is_draft?: boolean
 	draft_users?: { username?: string | null }[] | null
 	raw_app?: boolean
+	icon?: unknown
 }
 
 /** Row identity for selection. Deliberately hash-free: archiving or renaming
@@ -75,7 +78,8 @@ export function toBulkItem(
 		isDraft: !!item.is_draft,
 		legacyDraft:
 			!!item.draft_only && item.draft_users?.length === 1 && item.draft_users[0]?.username == null,
-		rawApp: !!item.raw_app
+		rawApp: !!item.raw_app,
+		icon: asAppIcon(item.icon)
 	}
 }
 

@@ -1563,6 +1563,8 @@ async fn update_variable(
     if let Some(npath) = rename_to {
         check_path_conflict(&db, &w_id, npath).await?;
         require_owner_of_path(&authed, path)?;
+        windmill_api_auth::require_rename_destination_writer(&authed, npath, &w_id, &mut *tx)
+            .await?;
         if old.is_secret && is_http_store_stored_value(&old.value) {
             return Err(http_store_rename_error(path));
         }

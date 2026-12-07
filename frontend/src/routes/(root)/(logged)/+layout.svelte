@@ -81,6 +81,7 @@
 		getFavoriteHref,
 		getFavoriteLabel
 	} from '$lib/components/sidebar/FavoriteMenu.svelte'
+	import { asAppIconRef } from '$lib/components/apps/appIcon'
 	import {
 		parseAccountSettingsHash,
 		parseSuperadminSettingsHash
@@ -817,7 +818,8 @@
 
 	// Home holds its Favorites and Recent shortcuts back until the favorites are in, so they are
 	// painted from the last answer as soon as the user is known: Home's first frame then has them,
-	// as the snapshot of it painted before boot (homeSnapshot.ts) does. Paths and summaries only.
+	// as the snapshot of it painted before boot (homeSnapshot.ts) does. Paths, summaries and app
+	// icons without their image data only.
 	const favoritesCache = persistedValue<typeof favoriteManager.current>('favorites', 1)
 	$effect(() => {
 		const workspace = $workspaceStore
@@ -831,8 +833,25 @@
 		})
 	})
 
-	async function loadFavorites() {
+	// Home reloads them on each visit, since a deploy elsewhere can change a starred app's icon or
+	// summary; a reload asked for while one is out for the same workspace joins it.
+	let favoritesLoading: { workspace: string; done: Promise<void> } | undefined
+	favoriteManager.reload = () => {
 		const workspace = $workspaceStore ?? ''
+		if (favoritesLoading?.workspace === workspace) return favoritesLoading.done
+		return loadFavorites()
+	}
+
+	function loadFavorites(): Promise<void> {
+		const workspace = $workspaceStore ?? ''
+		const done = loadFavoritesOnce(workspace).finally(() => {
+			if (favoritesLoading?.done === done) favoritesLoading = undefined
+		})
+		favoritesLoading = { workspace, done }
+		return done
+	}
+
+	async function loadFavoritesOnce(workspace: string) {
 		try {
 			await loadFavoritesFor(workspace)
 		} catch (e) {
@@ -881,7 +900,8 @@
 				label: f.summary || getFavoriteLabel(f.path, 'app'),
 				path: f.path,
 				href: getFavoriteHref(f.path, 'app'),
-				kind: 'app' as const
+				kind: 'app' as const,
+				icon: asAppIconRef(f.icon)
 			})),
 			...agents.map((a) => ({
 				label: a.description || getFavoriteLabel(a.path, 'agent'),
