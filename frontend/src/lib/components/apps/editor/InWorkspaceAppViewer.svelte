@@ -32,10 +32,12 @@
 	import { onDestroy } from 'svelte'
 	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import AppIconEditButton from './AppIconEditButton.svelte'
+	import { createAppIconSaver } from './appIconSaver'
 	import {
 		appIconFaviconHref,
 		asAppIcon,
 		asAppIconRef,
+		iconField,
 		type AppIcon
 	} from '$lib/components/apps/appIcon'
 	import { resetFavicon, setFavicon } from '$lib/favicon'
@@ -113,48 +115,23 @@
 		else if (faviconShown) resetFavicon()
 		faviconShown = !!href
 	}
-	// Saved straight to the deployed app, after a pause: the color input reports every step of a
-	// drag. `skip_draft_deletion` because an update otherwise drops the caller's editor draft.
-	// The app is taken when the change is made: a queued save is sent after the one before it,
-	// by which time the page may show another app.
-	let iconSave:
-		| {
-				timer: ReturnType<typeof setTimeout>
-				next: AppIcon | undefined
-				workspace: string
-				path: string
-		  }
-		| undefined
+	// `skip_draft_deletion` because an update otherwise drops the caller's editor draft.
+	const iconSaver = createAppIconSaver(
+		(target, next) =>
+			AppService.updateApp({
+				...target,
+				requestBody: { ...iconField(next, true), skip_draft_deletion: true }
+			}),
+		(e: any) => sendUserToast('Could not save the icon: ' + (e?.body ?? e?.message ?? e), true)
+	)
 	function editIcon(next: AppIcon | undefined) {
 		icon = next
 		void showIconInTab(next)
-		if (iconSave) clearTimeout(iconSave.timer)
-		iconSave = { timer: setTimeout(flushIconSave, 500), next, workspace, path }
-	}
-	// Each save waits for the one before it: the server keeps whichever lands last, and a slow
-	// image upload must not land after a later choice.
-	let iconSaving: Promise<void> = Promise.resolve()
-	function flushIconSave(): Promise<void> {
-		if (!iconSave) return iconSaving
-		const { timer, next, workspace: savedWorkspace, path: savedPath } = iconSave
-		clearTimeout(timer)
-		iconSave = undefined
-		iconSaving = iconSaving.then(async () => {
-			try {
-				await AppService.updateApp({
-					workspace: savedWorkspace,
-					path: savedPath,
-					requestBody: { icon: next ?? null, skip_draft_deletion: true }
-				})
-			} catch (e: any) {
-				sendUserToast('Could not save the icon: ' + (e?.body ?? e?.message ?? e), true)
-			}
-		})
-		return iconSaving
+		iconSaver.edit(next, { workspace, path })
 	}
 	onDestroy(() => {
 		destroyed = true
-		void flushIconSave()
+		void iconSaver.flush()
 		if (faviconShown) resetFavicon()
 	})
 	let editHref = $derived(`/${isRawApp ? 'apps_raw' : 'apps'}/edit/${path}?nodraft=true`)
