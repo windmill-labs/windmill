@@ -359,24 +359,29 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
         # Create a writer that formats json messages with the correct LSP headers
         self.writer = streams.JsonRpcStreamWriter(self.proc.stdin)
 
-        # Create a reader for consuming stdout of the language server. We need to
-        # consume this in another thread
+        # Tornado streams are not thread-safe: the thread reading the server's stdout hands each
+        # message to the IOLoop that owns the websocket instead of writing it itself.
+        main_loop = ioloop.IOLoop.current()
+
         def consume():
-            # Start a tornado IOLoop for reading/writing to the process in this thread
             self.loop = ioloop.IOLoop()
             reader = streams.JsonRpcStreamReader(self.proc.stdout)
-
-            def on_listen(msg):
-                try:
-                    self.write_message(json.dumps(self._from_server(msg)))
-                except Exception as e:
-                    log.error("Error writing message", e)
-
-            reader.listen(on_listen)
+            reader.listen(lambda msg: main_loop.add_callback(self._forward_from_server, msg))
+            # The server exited (crash or session time limit): closing the websocket is what
+            # makes the editor reconnect, to a new server.
+            main_loop.add_callback(self.close)
 
         self.thread = threading.Thread(target=consume)
         self.thread.daemon = True
         self.thread.start()
+
+    def _forward_from_server(self, msg):
+        try:
+            self.write_message(json.dumps(self._from_server(msg)))
+        except websocket.WebSocketClosedError:
+            pass
+        except Exception as e:
+            log.error("Error writing message: %s", e)
 
     def on_message(self, message):
         """Forward client->server messages to the endpoint."""
@@ -468,8 +473,12 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
     def on_close(self) -> None:
         log.info("CLOSING: " + str(self.id))
         self.proc.proc.terminate()
-        self.writer.close()
-        self.loop.stop()
+        try:
+            self.writer.close()
+        except OSError:
+            pass  # the server is already gone
+        if self.loop is not None:
+            self.loop.stop()
 
     def check_origin(self, origin):
         return True
