@@ -402,7 +402,7 @@ fn parse_inventories(inventory_yaml: &Yaml) -> anyhow::Result<Vec<AnsibleInvento
                     .and_then(|v| v.as_str())
                     .unwrap_or(name.as_str())
                     .to_string();
-                validate_file_target(&name, "inventory `name`")?;
+                validate_file_path_chars(&name, "inventory `name`")?;
 
                 let pin = inv
                     .get(&Yaml::String("resource".to_string()))
@@ -509,10 +509,11 @@ pub fn install_dir_of(path: &str) -> Option<String> {
         .map(|first| first.to_string())
 }
 
-/// File `target`s and inventory `name`s: a file the worker writes in the job dir and binds
-/// into the run sandbox.
-fn validate_file_target(value: &str, field: &str) -> anyhow::Result<()> {
-    validate_file_path_chars(value, field)?;
+/// A file `target` or inventory `name` the worker writes in the job dir and binds into the
+/// run sandbox, so it must stay out of the install dirs. Without the sandbox the playbook
+/// reads the job dir directly, and a target there (a local role under `roles/`) is the
+/// user's own; the worker applies this check only where the run is sandboxed.
+pub fn check_file_target_install_dir(value: &str, field: &str) -> anyhow::Result<()> {
     if let Some(dir) = install_dir_of(value) {
         return Err(anyhow!(
             "Invalid {field} {value:?}: `{dir}/` is reserved for the roles and collections install, place the file outside it"
@@ -840,7 +841,7 @@ fn parse_file_resource(yaml: &Yaml) -> anyhow::Result<FileResource> {
             .ok_or(anyhow!(
                 "No `target` provided for the file. Please input a target path (only relative paths are allowed) where the ansible playbook can read this file.",
             ))?;
-        validate_file_target(&target_path, "file `target`")?;
+        validate_file_path_chars(&target_path, "file `target`")?;
 
         let mut mode = None;
         if let Some(u) = f.get(&Yaml::String("mode".to_string())) {
@@ -1035,10 +1036,13 @@ mod tests {
             "jail_tmp/f",
             ".wm-galaxy-1/f",
         ] {
+            assert!(
+                check_file_target_install_dir(target, "target").is_err(),
+                "{target}"
+            );
+            // Refused only where the run is sandboxed, which the parser does not know.
             let files = format!("files:\n  - variable: u/a/b\n    target: {target}");
-            assert!(parse_ansible_reqs(&script(&files)).is_err(), "{target}");
-            let inventory = format!("inventory:\n  - name: {target}");
-            assert!(parse_ansible_reqs(&script(&inventory)).is_err(), "{target}");
+            assert!(parse_ansible_reqs(&script(&files)).is_ok(), "{target}");
         }
         for target in [
             "roles.yml",
@@ -1046,8 +1050,10 @@ mod tests {
             "conf/roles/x",
             "ansible_collections.ini",
         ] {
-            let files = format!("files:\n  - variable: u/a/b\n    target: {target}");
-            assert!(parse_ansible_reqs(&script(&files)).is_ok(), "{target}");
+            assert!(
+                check_file_target_install_dir(target, "target").is_ok(),
+                "{target}"
+            );
         }
     }
 
