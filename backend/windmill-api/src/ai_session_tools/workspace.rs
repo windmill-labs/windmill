@@ -746,22 +746,9 @@ pub(super) fn compact_flow(
     (Value::Object(out), scripts)
 }
 
-/// An app icon's own fields, or none for anything that is not an icon (`asAppIcon`).
+/// An app icon's own fields, or none for anything that is not an icon.
 pub(super) fn as_app_icon(icon: &Value) -> Option<Value> {
-    let field = |key: &str| icon.get(key).and_then(Value::as_str);
-    match field("kind")? {
-        "lucide" => {
-            Some(json!({ "kind": "lucide", "name": field("name")?, "color": field("color")? }))
-        }
-        "image" if field("src").is_some() || field("hash").is_some() => {
-            let mut out = Map::new();
-            out.insert("kind".into(), json!("image"));
-            put(&mut out, "src", field("src").map(|s| json!(s)));
-            put(&mut out, "hash", field("hash").map(|h| json!(h)));
-            Some(Value::Object(out))
-        }
-        _ => None,
-    }
+    serde_json::to_value(crate::app_icon::AppIcon::from_value(icon)?).ok()
 }
 
 pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -> Value {

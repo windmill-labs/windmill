@@ -32,7 +32,7 @@ An item's icon in front of its name: an app's own icon when it has one, else its
 	const appIcon = $derived.by(() => {
 		if (glyph.kind !== 'app' && glyph.kind !== 'raw_app') return undefined
 		const parsed = asAppIcon(icon)
-		return parsed?.kind === 'image' && !parsed.src && !workspace ? undefined : parsed
+		return parsed?.kind === 'image' && 'hash' in parsed && !workspace ? undefined : parsed
 	})
 	const size = $derived(glyph.size ?? 16)
 </script>

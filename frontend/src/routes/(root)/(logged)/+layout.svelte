@@ -81,7 +81,7 @@
 		getFavoriteHref,
 		getFavoriteLabel
 	} from '$lib/components/sidebar/FavoriteMenu.svelte'
-	import { storedAppIcon } from '$lib/components/apps/appIcon'
+	import { asAppIconRef } from '$lib/components/apps/appIcon'
 	import {
 		parseAccountSettingsHash,
 		parseSuperadminSettingsHash
@@ -901,7 +901,7 @@
 				path: f.path,
 				href: getFavoriteHref(f.path, 'app'),
 				kind: 'app' as const,
-				icon: storedAppIcon(f.icon)
+				icon: asAppIconRef(f.icon)
 			})),
 			...agents.map((a) => ({
 				label: a.description || getFavoriteLabel(a.path, 'agent'),

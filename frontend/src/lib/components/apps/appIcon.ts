@@ -1,12 +1,15 @@
 // Not the `$lib/gen` barrel: public app pages reach this module, and must not load the client.
 import { OpenAPI } from '$lib/gen/core/OpenAPI'
 
-/** The icon an app's author picks for it. An image is held as `src`, its data URL, wherever the
- * app is read whole (an editor, a draft); the app list and the lite read return its `hash`
- * instead, and the image is then fetched by `appIconUrl`. */
-export type AppIcon =
-	| { kind: 'lucide'; name: string; color: string }
-	| { kind: 'image'; src?: string; hash?: string }
+type LucideIcon = { kind: 'lucide'; name: string; color: string }
+/** An app's icon as a whole read and a draft hold it: an image carries its data URL. */
+export type WholeAppIcon = LucideIcon | { kind: 'image'; src: string }
+/** An app's icon as the app list and the lite read return it: an image carries only its hash,
+ *  which its URL is drawn from. A write naming an image by hash keeps the image the app stores
+ *  under it, a Lucide icon set since included. */
+export type AppIconRef = LucideIcon | { kind: 'image'; hash: string }
+/** The icon an app's author picks for it, in either shape. */
+export type AppIcon = WholeAppIcon | AppIconRef
 
 /** An icon as the API returns it, or `undefined` for none or a shape this client cannot draw. */
 export function asAppIcon(icon: unknown): AppIcon | undefined {
@@ -15,40 +18,35 @@ export function asAppIcon(icon: unknown): AppIcon | undefined {
 	if (i.kind === 'lucide' && typeof i.name === 'string' && typeof i.color === 'string') {
 		return { kind: 'lucide', name: i.name, color: i.color }
 	}
-	if (i.kind === 'image' && (typeof i.src === 'string' || typeof i.hash === 'string')) {
-		return {
-			kind: 'image',
-			...(typeof i.src === 'string' ? { src: i.src } : {}),
-			...(typeof i.hash === 'string' ? { hash: i.hash } : {})
-		}
-	}
+	if (i.kind === 'image' && typeof i.src === 'string') return { kind: 'image', src: i.src }
+	if (i.kind === 'image' && typeof i.hash === 'string') return { kind: 'image', hash: i.hash }
 	return undefined
 }
 
 /** An icon without its image data, for a list kept in browser storage: an image is drawn from
- * the icon endpoint at its hash, and one without a hash (never deployed) is left out. */
-export function storedAppIcon(icon: unknown): AppIcon | undefined {
+ *  the icon endpoint at its hash, and one without a hash (never deployed) is left out. */
+export function asAppIconRef(icon: unknown): AppIconRef | undefined {
 	const parsed = asAppIcon(icon)
-	if (parsed?.kind !== 'image') return parsed
-	return parsed.hash ? { kind: 'image', hash: parsed.hash } : undefined
+	return parsed?.kind === 'image' && 'src' in parsed ? undefined : parsed
 }
 
 export function sameAppIcon(a: AppIcon | undefined, b: AppIcon | undefined): boolean {
 	if (!a || !b) return a === b
 	if (a.kind === 'lucide' && b.kind === 'lucide') return a.name === b.name && a.color === b.color
-	if (a.kind === 'image' && b.kind === 'image') return a.src === b.src && a.hash === b.hash
+	if (a.kind === 'image' && b.kind === 'image') {
+		return 'src' in a && 'src' in b ? a.src === b.src : 'hash' in a && 'hash' in b && a.hash === b.hash
+	}
 	return false
 }
 
-/** Where an image icon is drawn from: its data URL when the app was read whole, else the icon
- * endpoint at the image's hash, which the browser keeps until the image changes. */
+/** Where an image icon is drawn from: its data URL, else the icon endpoint at the image's hash,
+ *  which the browser keeps until the image changes. */
 export function appIconImageSrc(
 	icon: Extract<AppIcon, { kind: 'image' }>,
 	workspace: string,
 	path: string
-): string | undefined {
-	if (icon.src) return icon.src
-	if (!icon.hash) return undefined
+): string {
+	if ('src' in icon) return icon.src
 	return `${OpenAPI.BASE}/w/${encodeURIComponent(workspace)}/apps/icon/${path}?v=${icon.hash}`
 }
 
@@ -59,8 +57,7 @@ export async function appIconFaviconHref(
 	path: string
 ): Promise<string | undefined> {
 	if (icon.kind === 'image') {
-		const src = appIconImageSrc(icon, workspace, path)
-		return src && (await roundedFaviconHref(src).catch(() => undefined))
+		return await roundedFaviconHref(appIconImageSrc(icon, workspace, path)).catch(() => undefined)
 	}
 	const { lucideIconSvg } = await import('./lucideByName')
 	const svg = await lucideIconSvg(icon.name, icon.color)

@@ -32,7 +32,12 @@
 	import { onDestroy } from 'svelte'
 	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import AppIconEditButton from './AppIconEditButton.svelte'
-	import { appIconFaviconHref, asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+	import {
+		appIconFaviconHref,
+		asAppIcon,
+		asAppIconRef,
+		type AppIcon
+	} from '$lib/components/apps/appIcon'
 	import { resetFavicon, setFavicon } from '$lib/favicon'
 
 	let {
@@ -265,7 +270,7 @@
 					kind: isRawApp ? 'raw_app' : 'app',
 					path: appPerms.path,
 					summary,
-					icon,
+					icon: asAppIconRef(lite?.icon),
 					via: 'view'
 				})
 			}

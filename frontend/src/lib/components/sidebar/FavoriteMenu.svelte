@@ -30,7 +30,7 @@
 			href: string
 			kind: FavoriteKind
 			/** An app's icon, without image data. */
-			icon?: AppIcon
+			icon?: AppIconRef
 		}[] = $state([])
 		/** The workspace `current` was last loaded for, so a reader can tell "none yet" from
 		 * "none". */
@@ -60,7 +60,7 @@
 			const label = summary || getFavoriteLabel(path, favorite_kind)
 			this.current = [
 				...this.current,
-				{ href, kind: favorite_kind, label, path, icon: storedAppIcon(icon) }
+				{ href, kind: favorite_kind, label, path, icon: asAppIconRef(icon) }
 			]
 			await FavoriteService.star({
 				workspace: workspaceId ?? get(workspaceStore)!,
@@ -94,7 +94,7 @@
 	import MenuButton from '$lib/components/sidebar/MenuButton.svelte'
 	import type { MenubarBuilders } from '@melt-ui/svelte'
 	import { FavoriteService, type StarData } from '$lib/gen'
-	import { storedAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+	import { asAppIconRef, type AppIconRef } from '$lib/components/apps/appIcon'
 	import { get } from 'svelte/store'
 	import { globalDbManagerDrawer, workspaceStore } from '$lib/stores'
 	import { parseDbInputFromAssetSyntax } from '$lib/utils'

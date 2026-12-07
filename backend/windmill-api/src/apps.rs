@@ -13,7 +13,7 @@ use crate::job_helpers_oss::{
     spawn_storage_usage_recount_floored,
 };
 use crate::{
-    app_icon::{get_app_icon, icon_columns, AppIcon},
+    app_icon::{check_stored_image, get_app_icon, icon_columns, AppIcon, IconImage, WHOLE_ICON_SQL},
     apps_raw_bundle,
     auth::{get_end_user_email, AuthCache, OptTokened},
     db::{ApiAuthed, DB},
@@ -1267,10 +1267,11 @@ async fn get_app(
 
     let app_o = if query.with_starred_info.unwrap_or(false) {
         sqlx::query_as::<_, AppWithLastVersionAndStarred>(
+            const_format::concatcp!(
             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
             app.extra_perms, app_version.value,
             app_version.created_at, app_version.created_by, favorite.path IS NOT NULL as starred, app_version.raw_app, app.labels,
-            CASE WHEN app.icon->>'kind' = 'image' THEN jsonb_build_object('kind', 'image', 'src', app.icon_image) ELSE app.icon END AS icon
+            ", WHOLE_ICON_SQL, " AS icon
             FROM app
             JOIN app_version
             ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -1279,7 +1280,8 @@ async fn get_app(
                 AND favorite.workspace_id = app.workspace_id
                 AND favorite.path = app.path
                 AND favorite.usr = $3
-            WHERE app.path = $1 AND app.workspace_id = $2",
+            WHERE app.path = $1 AND app.workspace_id = $2"
+        ),
         )
         .bind(path.to_owned())
         .bind(&w_id)
@@ -1288,12 +1290,14 @@ async fn get_app(
         .await?
     } else {
         sqlx::query_as::<_, AppWithLastVersionAndStarred>(
+            const_format::concatcp!(
             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
             app.extra_perms, app_version.value,
             app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels,
-            CASE WHEN app.icon->>'kind' = 'image' THEN jsonb_build_object('kind', 'image', 'src', app.icon_image) ELSE app.icon END AS icon
+            ", WHOLE_ICON_SQL, " AS icon
             FROM app, app_version
-            WHERE app.path = $1 AND app.workspace_id = $2 AND app_version.id = app.versions[array_upper(app.versions, 1)]",
+            WHERE app.path = $1 AND app.workspace_id = $2 AND app_version.id = app.versions[array_upper(app.versions, 1)]"
+        ),
         )
         .bind(path.to_owned())
         .bind(&w_id)
@@ -1507,12 +1511,14 @@ async fn get_app_by_id(
     let mut tx = user_db.begin(&authed).await?;
 
     let app_o = sqlx::query_as::<_, AppWithLastVersion>(
-        "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
+        const_format::concatcp!(
+            "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
         app.extra_perms, app_version.value,
         app_version.created_at, app_version.created_by, app_version.raw_app, app.labels,
-        CASE WHEN app.icon->>'kind' = 'image' THEN jsonb_build_object('kind', 'image', 'src', app.icon_image) ELSE app.icon END AS icon
+            ", WHOLE_ICON_SQL, " AS icon
         FROM app, app_version
-        WHERE app_version.id = $1 AND app.id = app_version.app_id AND app.workspace_id = $2",
+        WHERE app_version.id = $1 AND app.id = app_version.app_id AND app.workspace_id = $2"
+        ),
     )
     .bind(&id)
     .bind(&w_id)
@@ -1924,8 +1930,11 @@ pub async fn build_embed_token_response(
     // Whoever may view the app sees its icon, image included: a public page's tab draws it, and
     // a visitor with no workspace access cannot fetch it from the workspace's icon route.
     let icon: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT CASE WHEN icon->>'kind' = 'image' THEN jsonb_build_object('kind', 'image', 'src', icon_image) ELSE icon END
-         FROM app WHERE path = $1 AND workspace_id = $2",
+        const_format::concatcp!(
+            "SELECT ",
+            WHOLE_ICON_SQL,
+            " FROM app WHERE path = $1 AND workspace_id = $2"
+        ),
     )
     .bind(app_path)
     .bind(w_id)
@@ -3107,7 +3116,15 @@ async fn create_app_internal<'a>(
     check_scopes(&authed, || format!("apps:write:{}", &app.path))?;
     check_proper_path(&app.path)?;
     validate_frontend_sdk_scopes(&app.policy)?;
-    let (icon, icon_image) = icon_columns(app.icon.as_ref())?;
+    let (icon, icon_image) = match icon_columns(app.icon.as_ref())? {
+        (icon, IconImage::Set(src)) => (icon, Some(src)),
+        (_, IconImage::Stored(_)) => {
+            return Err(Error::BadRequest(
+                "A new app stores no icon image yet; send the image as src".to_string(),
+            ))
+        }
+        (icon, IconImage::Clear | IconImage::Keep) => (icon, None),
+    };
     if raw_app {
         validate_raw_app_path_keys(&app.value.0)?;
     }
@@ -4315,9 +4332,15 @@ async fn update_app_internal<'a>(
                 None => sqlb.set("icon", "NULL"),
             };
             match icon_image {
-                Some(src) => sqlb.set_str("icon_image", src),
-                None => sqlb.set("icon_image", "NULL"),
-            };
+                IconImage::Set(src) => {
+                    sqlb.set_str("icon_image", src);
+                }
+                IconImage::Clear => {
+                    sqlb.set("icon_image", "NULL");
+                }
+                IconImage::Keep => {}
+                IconImage::Stored(hash) => check_stored_image(&mut *tx, w_id, path, hash).await?,
+            }
         }
 
         if let Some(ncustom_path) = &ns.custom_path {

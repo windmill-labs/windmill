@@ -40689,7 +40689,9 @@ components:
         The icon an app's author picks: a Lucide icon on a color, or an uploaded image.
         An image carries `src` where the image itself is sent or read whole (create, update,
         the full get) and `hash` where it is not (the app list, the lite get): the image is
-        then at `/apps/icon/{path}?v={hash}`.
+        then at `/apps/icon/{path}?v={hash}`. An update may name an image by `hash` alone to
+        set the image the app stores under it: setting a Lucide icon keeps the stored image,
+        and removing the icon (`null`) deletes it.
       properties:
         kind:
           type: string

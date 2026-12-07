@@ -4,7 +4,7 @@ import { cacheIdentity } from '$lib/persistedCache.svelte'
 import { readSessionHint, sameSessionSince } from '$lib/lastSession'
 import { onUserChange, scopedKey } from '$lib/userScopedStorage'
 import { latestRequest } from '$lib/utils/latestRequest'
-import { sameAppIcon, storedAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+import { sameAppIcon, asAppIconRef, type AppIconRef } from '$lib/components/apps/appIcon'
 
 export type RecentKind = 'script' | 'flow' | 'app' | 'raw_app' | 'agent'
 
@@ -21,7 +21,7 @@ export type RecentItem = {
 	 * drop it: it asked about the path the item has just left. */
 	movedAt?: number
 	/** An app's icon as of its page's last visit or the last check, without image data. */
-	icon?: AppIcon
+	icon?: AppIconRef
 }
 
 export type RecentVia = 'edit' | 'view'
@@ -121,7 +121,7 @@ class RecentItems {
 		const next: RecentItem = {
 			...item,
 			summary: item.summary || existing?.summary,
-			icon: 'icon' in item ? storedAppIcon(item.icon) : existing?.icon,
+			icon: 'icon' in item ? asAppIconRef(item.icon) : existing?.icon,
 			at: Date.now()
 		}
 		write(workspace, [next, ...previous.filter((x) => x !== existing)].slice(0, MAX_ITEMS))
@@ -215,7 +215,7 @@ class RecentItems {
 		})
 		const icons = new Map(
 			live.items.flatMap((x) =>
-				itemKind(x.type) === 'app' ? [[itemKey(x.type, x.path), storedAppIcon(x.icon)]] : []
+				itemKind(x.type) === 'app' ? [[itemKey(x.type, x.path), asAppIconRef(x.icon)]] : []
 			)
 		)
 		let changed = kept.length !== items.length

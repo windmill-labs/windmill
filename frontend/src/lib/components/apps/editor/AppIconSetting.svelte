@@ -9,10 +9,9 @@
 	import WorkspaceItemKindIcon from '$lib/components/WorkspaceItemKindIcon.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { onDestroy, untrack } from 'svelte'
+	import { onDestroy } from 'svelte'
 	import AppIconCrop from './AppIconCrop.svelte'
 	import {
-		appIconImageSrc,
 		defaultIconColor,
 		loadIconSource,
 		type AppIcon,
@@ -32,12 +31,15 @@
 	} = $props()
 
 	type Kind = 'none' | 'lucide' | 'image'
+	type ImageIcon = Extract<AppIcon, { kind: 'image' }>
 	// Choosing Image shows the upload before there is an image to set.
 	let awaitingUpload = $state(false)
 	const kind = $derived<Kind>(awaitingUpload ? 'image' : (icon?.kind ?? 'none'))
-	// Remembered across switches, so trying another kind and coming back restores the pick.
+	// Remembered across switches, so trying another kind and coming back restores the pick. An
+	// image read from a list carries only its hash, and setting it back by hash keeps the image the
+	// app stores, which a Lucide icon set in between leaves in place.
 	let lastLucide = $state<{ name: string; color: string } | undefined>()
-	let lastImage = $state<string | undefined>()
+	let lastImage = $state<ImageIcon | undefined>()
 	const lucide = $derived(
 		icon?.kind === 'lucide'
 			? { name: icon.name, color: icon.color }
@@ -45,55 +47,23 @@
 	)
 	let fileInput: HTMLInputElement | undefined = $state()
 
-	// An image read from a list (the app's page) carries only its hash, and the page saves each
-	// choice to the app at once: its data is read now, while it is still the app's icon, so that
-	// coming back to Image restores it after another kind has replaced it on the server.
-	const storedImage = untrack(() =>
-		icon?.kind === 'image' && !icon.src ? readImageData(icon) : undefined
-	)
-	async function readImageData(
-		image: Extract<AppIcon, { kind: 'image' }>
-	): Promise<string | undefined> {
-		const url = appIconImageSrc(image, workspace, path)
-		if (!url) return undefined
-		try {
-			const res = await fetch(url)
-			if (!res.ok) return undefined
-			const blob = await res.blob()
-			return await new Promise((resolve) => {
-				const reader = new FileReader()
-				reader.onload = () => resolve(reader.result as string)
-				reader.onerror = () => resolve(undefined)
-				reader.readAsDataURL(blob)
-			})
-		} catch {
-			return undefined
-		}
-	}
-
-	function useImage(src: string) {
-		lastImage = src
+	function useImage(image: ImageIcon) {
+		lastImage = image
 		awaitingUpload = false
-		icon = { kind: 'image', src }
+		icon = image
 		logFeatureUsage('app_icon', 'set', { key: 'image' })
 	}
 
 	function choose(next: Kind) {
 		if (icon?.kind === 'lucide') lastLucide = { name: icon.name, color: icon.color }
-		if (icon?.kind === 'image' && icon.src) lastImage = icon.src
+		if (icon?.kind === 'image') lastImage = icon
 		awaitingUpload = false
 		if (next === 'none') icon = undefined
 		else if (next === 'lucide') {
 			icon = { kind: 'lucide', ...lucide }
 			logFeatureUsage('app_icon', 'set', { key: 'lucide' })
 		} else if (lastImage) useImage(lastImage)
-		else {
-			awaitingUpload = true
-			void storedImage?.then((src) => {
-				// Only if Image is still waiting: another choice or an upload since then wins.
-				if (src && awaitingUpload && !cropping) useImage(src)
-			})
-		}
+		else awaitingUpload = true
 	}
 
 	function setLucide(change: Partial<{ name: string; color: string }>) {
