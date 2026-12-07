@@ -2379,16 +2379,35 @@ lazy_static::lazy_static! {
         tokio::sync::Mutex::new(std::collections::HashMap::new());
 }
 
-/// Characters a requirement may hold to be its own wheel directory name, as `name==version`
-/// and `name[extra]==version` lines do.
-fn is_plain_requirement_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "._-=+!~<>,[]*".contains(c)
+/// Directory holding the wheel cache entries of one Python version. Entries are named after
+/// lockfile requirements, so they live in a directory of their own: the version directory
+/// also holds `global-site-packages`, which every job of that version loads.
+fn wheel_cache_dir(py_version: &PyV) -> String {
+    format!("{}/wheels", py_version.to_cache_dir(false))
+}
+
+/// A package or extra name as the index compares it (PEP 503): lowercase, with every run of
+/// `-`, `_` and `.` written `-`.
+fn normalize_package_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 /// The wheel cache directory name of one lockfile requirement, after checking it is one: a
 /// package name, then optional extras and either version specifiers, `@ <url>` (http(s) or
-/// git+http(s)/git+ssh) or an environment marker. A plain `name==version` line is its own
-/// name; any other is `<name>@<hash of the line>`, so distinct requirements never share one.
+/// git+http(s)/git+ssh) or an environment marker. A requirement pinned to one version
+/// (`name==version`, `name[extras]==version`) is named after its normalized name, extras and
+/// version, so two spellings of it share one entry; any other is `<name>@<hash of the line>`,
+/// so distinct requirements never share one.
 fn wheel_dir_name(req: &str) -> Result<String, Error> {
     let invalid = || {
         Error::ExecutionErr(format!(
@@ -2406,15 +2425,23 @@ fn wheel_dir_name(req: &str) -> Result<String, Error> {
         return Err(invalid());
     }
     let mut rest = req[name_len..].trim_start();
+    let mut extras: Vec<String> = vec![];
     if rest.starts_with('[') {
         let end = rest.find(']').ok_or_else(invalid)?;
-        let extras = &rest[1..end];
-        if !extras
+        let extras_s = &rest[1..end];
+        if !extras_s
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ',' | ' '))
         {
             return Err(invalid());
         }
+        extras = extras_s
+            .split(',')
+            .map(|e| normalize_package_name(e.trim()))
+            .filter(|e| !e.is_empty())
+            .collect();
+        extras.sort();
+        extras.dedup();
         rest = rest[end + 1..].trim_start();
     }
     if let Some(url) = rest.strip_prefix('@') {
@@ -2434,10 +2461,15 @@ fn wheel_dir_name(req: &str) -> Result<String, Error> {
     } else if !(rest.is_empty() || rest.starts_with(['=', '!', '<', '>', '~', ';'])) {
         return Err(invalid());
     }
-    Ok(if req.chars().all(is_plain_requirement_char) {
-        req.to_owned()
-    } else {
-        format!("{name}@{}", &calculate_hash(req)[..16])
+    let name = normalize_package_name(name);
+    let pinned = rest
+        .strip_prefix("==")
+        .filter(|v| !v.starts_with('='))
+        .and_then(|v| pep440_rs::Version::from_str(v.trim()).ok());
+    Ok(match pinned {
+        Some(version) if extras.is_empty() => format!("{name}=={version}"),
+        Some(version) => format!("{name}[{}]=={version}", extras.join(",")),
+        None => format!("{name}@{}", &calculate_hash(req)[..16]),
     })
 }
 
@@ -2699,31 +2731,41 @@ async fn spawn_uv_install(
     }
 }
 
-/// First field (the path) of a wheel RECORD line. RECORD is CSV (PEP 376 /
-/// RFC 4180): a path containing a comma or a double quote is written quoted,
-/// with inner quotes doubled, so splitting on the first comma turns such an
-/// entry into a name that never exists on disk.
-fn record_first_field(line: &str) -> Option<String> {
-    let Some(quoted) = line.strip_prefix('"') else {
-        return line
-            .split(',')
-            .next()
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned);
-    };
-    let mut field = String::new();
-    let mut chars = quoted.chars();
-    while let Some(c) = chars.next() {
-        if c != '"' {
-            field.push(c);
-        } else if chars.as_str().starts_with('"') {
-            chars.next();
-            field.push('"');
-        } else {
-            return Some(field).filter(|f| !f.is_empty());
+/// Path and size of a wheel RECORD line (`path,hash,size`; the size is empty
+/// for RECORD itself). RECORD is CSV (PEP 376 / RFC 4180): a path containing a
+/// comma or a double quote is written quoted, with inner quotes doubled, so
+/// splitting on the first comma turns such an entry into a name that never
+/// exists on disk.
+fn record_entry(line: &str) -> Option<(String, Option<u64>)> {
+    let (path, rest) = match line.strip_prefix('"') {
+        None => line.split_once(',').unwrap_or((line, "")),
+        Some(quoted) => {
+            let mut field = String::new();
+            let mut chars = quoted.chars();
+            loop {
+                match chars.next()? {
+                    '"' if chars.as_str().starts_with('"') => {
+                        chars.next();
+                        field.push('"');
+                    }
+                    '"' => break,
+                    c => field.push(c),
+                }
+            }
+            let rest = chars.as_str();
+            return Some(field)
+                .filter(|f| !f.is_empty())
+                .map(|f| (f, record_size(rest.strip_prefix(',').unwrap_or(rest))));
         }
-    }
-    None
+    };
+    Some(path)
+        .filter(|p| !p.is_empty())
+        .map(|p| (p.to_owned(), record_size(rest)))
+}
+
+/// Size field of the `hash,size` remainder of a RECORD line.
+fn record_size(hash_and_size: &str) -> Option<u64> {
+    hash_and_size.split(',').nth(1)?.trim().parse().ok()
 }
 
 /// First entry under `root` (or `root` itself) that is neither a directory nor
@@ -2753,7 +2795,7 @@ fn find_non_regular_entry(root: &Path) -> std::io::Result<Option<std::path::Path
 /// `uv pip install`, so a truncated tar or a dropped wheel entry can never
 /// become an authoritative cache entry. Returns Err with a short description
 /// on the first integrity issue (no .dist-info, no RECORD, or any listed
-/// path missing on disk).
+/// path missing on disk or not of the size RECORD gives).
 async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
     // The install jail writes this directory, while the worker reads it outside
     // the jail (RECORD, postinstall merge, piptar upload, the marker). A wheel
@@ -2812,8 +2854,8 @@ async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let rel_path = match record_first_field(trimmed) {
-            Some(p) => p,
+        let (rel_path, size) = match record_entry(trimmed) {
+            Some(e) => e,
             None => continue,
         };
         // Defensive: skip absolute paths or escaping entries — we only
@@ -2822,7 +2864,11 @@ async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
             continue;
         }
         let full = format!("{venv_p}/{rel_path}");
-        if tokio::fs::metadata(&full).await.is_err() {
+        let intact = match tokio::fs::metadata(&full).await {
+            Ok(m) => size.is_none_or(|size| m.len() == size),
+            Err(_) => false,
+        };
+        if !intact {
             missing.push(rel_path);
             // Bound error size in pathological cases (e.g. wholly empty dir).
             if missing.len() >= 10 {
@@ -2836,7 +2882,7 @@ async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "wheel RECORD lists files missing on disk: {}",
+            "wheel RECORD lists files missing on disk or of another size: {}",
             missing.join(", ")
         ))
     }
@@ -2959,10 +3005,8 @@ pub async fn handle_python_reqs(
         let Some(req) = requirement_from_lockfile_line(req) else {
             continue;
         };
-        let py_prefix = &py_version.to_cache_dir(false);
-
         let venv_p = cache_entry_path(
-            py_prefix,
+            &wheel_cache_dir(&py_version),
             &format!("{}{ws_dir_suffix}", wheel_dir_name(req)?),
         )?;
         if metadata(venv_p.clone() + "/.valid.windmill").await.is_ok() {
@@ -3970,6 +4014,51 @@ mod tests {
     }
 
     #[test]
+    fn spellings_of_one_pinned_requirement_share_a_wheel_dir() {
+        for req in [
+            "Typing_Extensions==4.12.2",
+            "typing.extensions == 4.12.2",
+            "typing--extensions==4.12.02",
+        ] {
+            assert_eq!(
+                super::wheel_dir_name(req).unwrap(),
+                "typing-extensions==4.12.2"
+            );
+        }
+        assert_eq!(
+            super::wheel_dir_name("Uvicorn[Standard,dev_extra,standard]==0.30.1").unwrap(),
+            "uvicorn[dev-extra,standard]==0.30.1"
+        );
+    }
+
+    #[test]
+    fn wheel_dir_of_an_unpinned_requirement_is_hashed() {
+        for req in [
+            "global-site-packages",
+            "pkg>=1.0",
+            "pkg==1.*",
+            "pkg===1.0",
+            "pkg[x]",
+        ] {
+            let dir = super::wheel_dir_name(req).unwrap();
+            let name = req.split(['>', '=', '[']).next().unwrap();
+            assert!(dir.starts_with(&format!("{name}@")), "{req} -> {dir}");
+        }
+    }
+
+    #[test]
+    fn wheel_entries_live_in_their_own_directory() {
+        let v = super::PyV(pep440_rs::Version::new([3, 12]));
+        let entry = windmill_common::worker::ROOT_CACHE_DIR.to_string() + "python_3_12/wheels";
+        assert_eq!(super::wheel_cache_dir(&v), entry);
+        assert_ne!(
+            super::wheel_cache_dir(&v),
+            v.to_cache_dir(true),
+            "global-site-packages sits in the version directory"
+        );
+    }
+
+    #[test]
     fn wheel_dirs_of_url_requirements_are_distinct_children() {
         let a = super::wheel_dir_name("pkg @ https://h.example/a/b.whl").unwrap();
         let b = super::wheel_dir_name("pkg @ https://h.example/ab.whl").unwrap();
@@ -4317,21 +4406,47 @@ mod tests {
     }
 
     #[test]
-    fn test_record_first_field_unquotes_rfc4180() {
+    fn test_record_entry_unquotes_rfc4180() {
+        let entry = |p: &str, s: Option<u64>| Some((p.to_owned(), s));
         assert_eq!(
-            record_first_field("pkg/a.py,sha256=x,1").as_deref(),
-            Some("pkg/a.py")
+            record_entry("pkg/a.py,sha256=x,12"),
+            entry("pkg/a.py", Some(12))
         );
         assert_eq!(
-            record_first_field("\"pkg/a.py,cover\",sha256=x,1").as_deref(),
-            Some("pkg/a.py,cover")
+            record_entry("\"pkg/a.py,cover\",sha256=x,1"),
+            entry("pkg/a.py,cover", Some(1))
         );
         assert_eq!(
-            record_first_field("\"pkg/say \"\"hi\"\".py\",sha256=x,1").as_deref(),
-            Some("pkg/say \"hi\".py")
+            record_entry("\"pkg/say \"\"hi\"\".py\",sha256=x,1"),
+            entry("pkg/say \"hi\".py", Some(1))
         );
-        assert_eq!(record_first_field(",,"), None);
-        assert_eq!(record_first_field("\"unterminated,sha256=x,1"), None);
+        assert_eq!(
+            record_entry("pkg-1.0.dist-info/RECORD,,"),
+            entry("pkg-1.0.dist-info/RECORD", None)
+        );
+        assert_eq!(record_entry(",,"), None);
+        assert_eq!(record_entry("\"unterminated,sha256=x,1"), None);
+    }
+
+    #[tokio::test]
+    async fn test_verify_wheel_record_err_when_size_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fake_wheel(
+            dir.path(),
+            &["pkg/__init__.py", "pkg/mod.py"],
+            &[
+                "pkg/__init__.py,sha256=aaa,1",
+                "pkg/mod.py,sha256=bbb,2",
+                "pkg-1.0.0.dist-info/RECORD,,",
+            ],
+        );
+        let err = verify_wheel_record(dir.path().to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("pkg/mod.py") && !err.contains("__init__"),
+            "{err}"
+        );
     }
 
     // Regression tests for the concurrent-install guard. Two jobs installing the
