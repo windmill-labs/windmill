@@ -45,11 +45,22 @@ describe('diagnosticsToLintResult', () => {
 
 	it('drops what lies in the appended declarations', () => {
 		const result = diagnosticsToLintResult(
-			[{ start: code.length + 5, category: 1, code: 2304, messageText: 'x' }],
+			[{ start: code.length + 1, category: 1, code: 2304, messageText: 'x' }],
 			code,
 			[]
 		)
 		expect(result.errorCount).toBe(0)
+	})
+
+	it('keeps an error at the end of the code, where an unterminated string or block is reported', () => {
+		const result = diagnosticsToLintResult(
+			[{ start: code.length, category: 1, code: 1005, messageText: "'}' expected." }],
+			code,
+			[]
+		)
+		expect(result.errors).toEqual([
+			{ startLineNumber: 5, startColumn: 2, message: "'}' expected." }
+		])
 	})
 
 	it('flattens a message chain', () => {

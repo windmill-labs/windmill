@@ -46,8 +46,8 @@ export function diagnosticsToLintResult(
 	const result: CodeLintResult = { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
 	for (const d of diagnostics) {
 		const start = d.start ?? 0
-		// Past the code is the resource-type namespace this lint appended.
-		if (start >= code.length || ignoredCodes.includes(d.code)) continue
+		// Past the code and its end of file is the resource-type namespace this lint appended.
+		if (start > code.length || ignoredCodes.includes(d.code)) continue
 		const issue = { ...lineAndColumn(code, start), message: flatten(d.messageText) }
 		if (d.category === CATEGORY_ERROR) result.errors.push(issue)
 		else if (d.category === CATEGORY_WARNING) result.warnings.push(issue)

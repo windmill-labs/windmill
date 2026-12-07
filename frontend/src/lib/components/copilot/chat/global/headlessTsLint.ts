@@ -74,19 +74,35 @@ async function lint(
 		return { status: 'incomplete', reason: "the imported packages' types did not load in time" }
 	}
 
+	// Syntax errors come from the code alone: an unterminated block or string would otherwise
+	// swallow the appended declarations and be reported past the end of the code. One model at
+	// a time, so the code-only one, which may be a global script, shares no program with the other.
+	const diagnostics = await withDeadline(
+		(async () => [
+			...(await diagnosticsOf(code, 'syntactic')),
+			...(await diagnosticsOf(buildLintSource(code, rtNamespace), 'semantic'))
+		])(),
+		WORKER_DEADLINE_MS
+	)
+	if (!diagnostics) {
+		return { status: 'incomplete', reason: 'the TypeScript worker did not answer in time' }
+	}
+	const ignored = typescriptDefaults.getDiagnosticsOptions().diagnosticCodesToIgnore ?? []
+	return {
+		status: 'done',
+		result: diagnosticsToLintResult(diagnostics, code, ignored),
+		uncheckedImports: imports.filter(isTypescriptRelativePath)
+	}
+}
+
+async function diagnosticsOf(
+	source: string,
+	kind: 'syntactic' | 'semantic'
+): Promise<WorkerDiagnostic[]> {
 	const uri = Uri.parse(`file:///__wmlint__/${randomUUID()}/main.ts`)
-	const model = meditor.createModel(buildLintSource(code, rtNamespace), 'typescript', uri)
+	const model = meditor.createModel(source, 'typescript', uri)
 	try {
-		const diagnostics = await withDeadline(workerDiagnostics(uri), WORKER_DEADLINE_MS)
-		if (!diagnostics) {
-			return { status: 'incomplete', reason: 'the TypeScript worker did not answer in time' }
-		}
-		const ignored = typescriptDefaults.getDiagnosticsOptions().diagnosticCodesToIgnore ?? []
-		return {
-			status: 'done',
-			result: diagnosticsToLintResult(diagnostics, code, ignored),
-			uncheckedImports: imports.filter(isTypescriptRelativePath)
-		}
+		return await workerDiagnostics(uri, kind)
 	} finally {
 		model.dispose()
 	}
@@ -121,7 +137,10 @@ async function acquireTypes(code: string, language: TsLintLanguage): Promise<tru
 	return true
 }
 
-async function workerDiagnostics(uri: Uri): Promise<WorkerDiagnostic[]> {
+async function workerDiagnostics(
+	uri: Uri,
+	kind: 'syntactic' | 'semantic'
+): Promise<WorkerDiagnostic[]> {
 	// The TypeScript mode registers once the first TypeScript model exists, so the worker can be
 	// briefly unavailable on a page that never had an editor.
 	const giveUpAt = Date.now() + WORKER_DEADLINE_MS
@@ -130,11 +149,9 @@ async function workerDiagnostics(uri: Uri): Promise<WorkerDiagnostic[]> {
 			const getWorker = await getTypeScriptWorker()
 			const worker = await getWorker(uri)
 			const file = uri.toString()
-			const [syntactic, semantic] = await Promise.all([
-				worker.getSyntacticDiagnostics(file),
-				worker.getSemanticDiagnostics(file)
-			])
-			return [...syntactic, ...semantic] as WorkerDiagnostic[]
+			return (await (kind === 'syntactic'
+				? worker.getSyntacticDiagnostics(file)
+				: worker.getSemanticDiagnostics(file))) as WorkerDiagnostic[]
 		} catch (e) {
 			if (!String(e).includes('not registered') || Date.now() > giveUpAt) throw e
 			await new Promise((resolve) => setTimeout(resolve, 200))
