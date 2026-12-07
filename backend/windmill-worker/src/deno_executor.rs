@@ -981,6 +981,8 @@ pub(crate) async fn build_import_map(
 }
 
 #[cfg(feature = "private")]
+use crate::dedicated_worker_oss::{dedicated_envars, DedicatedCommand};
+#[cfg(feature = "private")]
 use crate::{dedicated_worker_oss::handle_dedicated_process, JobCompletedSender};
 /// Generate the dedicated worker wrapper for Deno.
 /// Parses the script signature and bakes in arg destructuring, date conversions,
@@ -1174,16 +1176,75 @@ pub async fn start_worker(
     let wrapper = format!("{job_dir}/wrapper.ts");
     let mut deno_args = vec!["run", "--no-check", "--import-map", &import_map, &reload];
     deno_args.extend_from_slice(DENO_UNSTABLE_ARGS);
-    deno_args.extend_from_slice(&["-A", &wrapper]);
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
+    let allow_read = format!(
+        "--allow-read=./,{}/,{}",
+        deno_cache_dir(w_id),
+        DENO_PATH.as_str()
+    );
+    if !jailed {
+        deno_args.push("-A");
+    } else if let Some(deno_flags) = DENO_FLAGS.as_ref() {
+        deno_args.extend(deno_flags.iter().map(String::as_str));
+    } else {
+        deno_args.extend_from_slice(&[
+            "--allow-net",
+            "--allow-sys",
+            &allow_read,
+            "--allow-write=./",
+            "--allow-env",
+            "--allow-import",
+        ]);
+    }
+    deno_args.push(&wrapper);
+    let deno_args = deno_args.into_iter().map(str::to_string).collect();
+
+    let mut common_deno_proc_envs = common_deno_proc_envs;
+    let cmd = if jailed {
+        common_deno_proc_envs.insert("HOME".to_string(), job_dir.to_string());
+        let cmd = DedicatedCommand::jailed(&DENO_PATH, deno_args)?;
+        write_file(
+            job_dir,
+            "run.config.proto",
+            &NSJAIL_CONFIG_RUN_DENO_CONTENT
+                .replace("{JOB_DIR}", job_dir)
+                .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                .replace(
+                    "{UIDGIDMAP}",
+                    if *DISABLE_NUSER {
+                        ""
+                    } else {
+                        DENO_JAIL_UIDGIDMAP
+                    },
+                )
+                .replace("{JOB_MOUNTS}", &deno_job_mounts(job_dir).await?)
+                .replace("{DENO_MOUNTS}", &deno_jail_mounts(w_id).await?)
+                .replace("{SHARED_MOUNT}", "")
+                .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                .replace("#{DEV}", DEV_CONF_NSJAIL)
+                .replace(
+                    "{TMP_MOUNT_BLOCK}",
+                    &resolve_nsjail_tmp_mount_block(job_dir).await,
+                )
+                .replace("{TIMEOUT}", "0")
+                .replace(
+                    "{ENVARS}",
+                    &dedicated_envars(&envs, [&context_envs, &common_deno_proc_envs]),
+                ),
+        )?;
+        cmd
+    } else {
+        DedicatedCommand::direct(&DENO_PATH, deno_args, envs)
+    };
 
     handle_dedicated_process(
-        &*DENO_PATH,
+        &cmd.program,
         job_dir,
         context_envs,
-        envs,
+        cmd.envs.clone(),
         context,
         common_deno_proc_envs,
-        deno_args,
+        cmd.args(),
         killpill_rx,
         job_completed_tx,
         base_internal_url,

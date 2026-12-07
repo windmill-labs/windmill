@@ -3744,7 +3744,98 @@ fn get_result_postprocessor<'a>(skip: bool) -> &'a str {
 #[cfg(feature = "private")]
 use crate::JobCompletedSender;
 #[cfg(feature = "private")]
-use crate::{common::build_envs_map, dedicated_worker_oss::handle_dedicated_process};
+use crate::{
+    common::build_envs_map,
+    dedicated_worker_oss::{
+        dedicated_envars, handle_dedicated_process, touch_job_io_files, DedicatedCommand,
+    },
+};
+
+/// The run profile's per-job CPU budget: a dedicated process accumulates CPU time over
+/// every job it serves.
+#[cfg(feature = "private")]
+const RUN_PROFILE_RLIMIT_CPU: &str = "rlimit_cpu: 1000";
+
+/// The command of a dedicated python process running `wrapper` from `job_dir`, whose
+/// `modules` (paths relative to `job_dir`, the first being the main script) it imports.
+/// Jailed, the run profile binds them under `/tmp`, sets no time or CPU limit, and gives
+/// the process `additional_python_paths` read-only as its `PYTHONPATH`.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_python_command<'a>(
+    job_dir: &str,
+    python_path: &str,
+    py_version: &PyV,
+    modules: &[String],
+    additional_python_paths: &[String],
+    no_network: bool,
+    envs: HashMap<String, String>,
+    launcher_envs: impl IntoIterator<Item = &'a HashMap<String, String>>,
+) -> error::Result<DedicatedCommand> {
+    let args = ["-u", "-m", "wrapper"].map(str::to_string).to_vec();
+    if !(cfg!(unix) && is_sandboxing_enabled()) {
+        return Ok(DedicatedCommand::direct(python_path, args, envs));
+    }
+    let cmd = DedicatedCommand::jailed(python_path, args)?;
+    touch_job_io_files(job_dir)?;
+    let bind = |src: &str, dst: &str| {
+        format!(
+            "mount {{\n    src: {}\n    dst: {}\n    is_bind: true\n}}\n",
+            proto_str(src),
+            proto_str(dst)
+        )
+    };
+    let (main, others) = modules
+        .split_first()
+        .ok_or_else(|| error::Error::internal_err("no module to run".to_string()))?;
+    let module_mounts = others
+        .iter()
+        .map(|m| bind(&format!("{job_dir}/{m}"), &format!("/tmp/{m}")))
+        .collect::<String>();
+    let shared_deps = additional_python_paths
+        .iter()
+        .map(|p| bind(p, p))
+        .collect::<String>();
+    write_file(
+        job_dir,
+        "run.config.proto",
+        &NSJAIL_CONFIG_RUN_PYTHON3_CONTENT
+            .replace(RUN_PROFILE_RLIMIT_CPU, "rlimit_cpu_type: INF")
+            .replace(
+                "{RLIMIT_AS}",
+                &render_nsjail_rlimit_as(NSJAIL_PY_RLIMIT_AS_MB.as_deref(), 4096),
+            )
+            .replace(
+                "{RLIMIT_FSIZE}",
+                &render_nsjail_rlimit_fsize(NSJAIL_RLIMIT_FSIZE_MB.as_deref(), 1000),
+            )
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{PY_INSTALL_DIR}", &*PY_INSTALL_DIR)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{CLONE_NEWNET}", nsjail_clone_newnet(no_network))
+            .replace("{SHARED_MOUNT}", "")
+            .replace("{SHARED_DEPENDENCIES}", &shared_deps)
+            .replace("{MODULE_MOUNTS}", &module_mounts)
+            .replace(
+                "{GLOBAL_SITE_PACKAGES}",
+                &(py_version.to_cache_dir(true) + "/global-site-packages"),
+            )
+            .replace("{MAIN_SRC}", &proto_str(&format!("{job_dir}/{main}")))
+            .replace("{MAIN_DST}", &proto_str(&format!("/tmp/{main}")))
+            .replace(
+                "{PYTHONPATH}",
+                &proto_str(&format!("PYTHONPATH={}", additional_python_paths.join(":"))),
+            )
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(job_dir).await,
+            )
+            .replace("{TIMEOUT}", "0")
+            .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
+    )?;
+    Ok(cmd)
+}
 #[cfg(feature = "private")]
 use windmill_common::variables;
 #[cfg(feature = "private")]
@@ -3897,14 +3988,25 @@ pub async fn start_worker(
         )
         .await?;
 
-    handle_dedicated_process(
+    let cmd = dedicated_python_command(
+        job_dir,
         &python_path,
+        &py_version,
+        &[format!("{}/{}.py", codegen.dirs, codegen.module_name)],
+        &additional_python_paths,
+        annotations.no_network,
+        envs,
+        [&context_envs, &proc_envs],
+    )
+    .await?;
+    handle_dedicated_process(
+        &cmd.program,
         job_dir,
         context_envs,
-        envs,
+        cmd.envs.clone(),
         reserved_variables,
         proc_envs,
-        ["-u", "-m", "wrapper"].to_vec(),
+        cmd.args(),
         killpill_rx,
         job_completed_tx,
         base_internal_url,
@@ -3921,6 +4023,16 @@ pub async fn start_worker(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "private")]
+    #[test]
+    fn dedicated_python_jail_has_no_cpu_budget() {
+        let profile = super::NSJAIL_CONFIG_RUN_PYTHON3_CONTENT;
+        assert_eq!(profile.matches(super::RUN_PROFILE_RLIMIT_CPU).count(), 1);
+        assert!(profile
+            .lines()
+            .any(|l| l.trim() == super::RUN_PROFILE_RLIMIT_CPU));
+    }
+
     #[test]
     fn wheel_dir_of_a_pinned_requirement_is_the_requirement() {
         for req in ["requests==2.32.3", "uvicorn[standard]==0.30.1", "a==1"] {

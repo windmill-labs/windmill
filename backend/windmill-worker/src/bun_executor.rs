@@ -5022,7 +5022,11 @@ pub fn build_nativets_env_code(
 
 #[cfg(feature = "private")]
 use crate::{
-    common::build_envs_map, dedicated_worker_oss::handle_dedicated_process, JobCompletedSender,
+    common::{build_envs_map, proto_str},
+    dedicated_worker_oss::{
+        dedicated_envars, handle_dedicated_process, touch_job_io_files, DedicatedCommand,
+    },
+    JobCompletedSender,
 };
 #[cfg(feature = "private")]
 use tokio::sync::mpsc::Receiver;
@@ -5592,59 +5596,112 @@ pub async fn start_worker(
         .await?;
     }
 
-    if annotation.nodejs {
-        let wrapper_path = format!("{job_dir}/wrapper.mjs");
+    let cmd = dedicated_bun_command(
+        job_dir,
+        annotation.nodejs,
+        annotation.no_network,
+        &[],
+        envs,
+        [&context_envs, &common_bun_proc_envs],
+    )
+    .await?;
+    handle_dedicated_process(
+        &cmd.program,
+        job_dir,
+        context_envs,
+        cmd.envs.clone(),
+        context,
+        common_bun_proc_envs,
+        cmd.args(),
+        killpill_rx,
+        job_completed_tx,
+        base_internal_url,
+        jobs_rx,
+        worker_name,
+        db,
+        script_path,
+        if annotation.nodejs { "nodejs" } else { "bun" },
+        false,
+        concurrency_semaphore,
+    )
+    .await
+}
 
-        handle_dedicated_process(
-            &*NODE_BIN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![&wrapper_path],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "nodejs",
-            false,
-            concurrency_semaphore,
-        )
-        .await
+/// The command of a dedicated bun (or node) process running `wrapper.mjs` from `job_dir`.
+/// Jailed, the run profile binds the job dir's files under `/tmp/<lang>`, plus `extra_files`
+/// (a runner group's scripts), and sets no time limit.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_bun_command<'a>(
+    job_dir: &str,
+    nodejs: bool,
+    no_network: bool,
+    extra_files: &[String],
+    envs: HashMap<String, String>,
+    launcher_envs: impl IntoIterator<Item = &'a HashMap<String, String>>,
+) -> Result<DedicatedCommand> {
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
+    let lang = if nodejs { "nodejs" } else { "bun" };
+    let root = if jailed {
+        format!("/tmp/{lang}")
     } else {
-        handle_dedicated_process(
-            &*BUN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![
+        job_dir.to_string()
+    };
+    let (program, args): (&str, Vec<String>) = if nodejs {
+        (&NODE_BIN_PATH, vec![format!("{root}/wrapper.mjs")])
+    } else {
+        (
+            &BUN_PATH,
+            [
                 "run",
                 "--preserve-symlinks",
                 "-i",
                 "--prefer-offline",
                 "-r",
                 "./loader.bun.js",
-                &format!("{job_dir}/wrapper.mjs"),
-            ],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "bun",
-            false,
-            concurrency_semaphore,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .chain([format!("{root}/wrapper.mjs")])
+            .collect(),
         )
-        .await
+    };
+    if !jailed {
+        return Ok(DedicatedCommand::direct(program, args, envs));
     }
+    let cmd = DedicatedCommand::jailed(program, args)?;
+    touch_job_io_files(job_dir)?;
+    let extra_mounts = extra_files
+        .iter()
+        .map(|f| {
+            format!(
+                "mount {{\n    src: {}\n    dst: {}\n    is_bind: true\n}}\n",
+                proto_str(&format!("{job_dir}/{f}")),
+                proto_str(&format!("{root}/{f}"))
+            )
+        })
+        .collect::<String>();
+    write_file(
+        job_dir,
+        "run.config.proto",
+        &NSJAIL_CONFIG_RUN_BUN_CONTENT
+            .replace("{LANG}", lang)
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{CLONE_NEWNET}", nsjail_clone_newnet(no_network))
+            .replace("{UIDGIDMAP}", if *DISABLE_NUSER { "" } else {
+                "uidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}\n\ngidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}"
+            })
+            .replace("{SHARED_MOUNT}", &extra_mounts)
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(job_dir).await,
+            )
+            .replace("{TIMEOUT}", "0")
+            .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
+    )?;
+    Ok(cmd)
 }
 
 #[cfg(test)]
