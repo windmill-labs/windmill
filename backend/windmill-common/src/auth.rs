@@ -441,6 +441,34 @@ pub async fn is_super_admin_email<'c>(db: impl sqlx::PgExecutor<'c>, email: &str
     Ok(is_admin)
 }
 
+/// Superadmin status of a job's run identity within the job's workspace: an
+/// instance superadmin counts only while an active member of `w_id`. A job can
+/// run as a superadmin who belongs to no `usr` row there, and the tag and quota
+/// exemptions derived from this must not reach past what a member could do.
+pub async fn is_super_admin_in_workspace<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    email: &str,
+    w_id: &str,
+) -> Result<bool> {
+    if email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL {
+        return Ok(true);
+    }
+
+    sqlx::query_scalar!(
+        "SELECT EXISTS (
+            SELECT 1 FROM password p
+            JOIN usr u ON u.email = p.email AND u.workspace_id = $2 AND NOT u.disabled
+            WHERE p.email = $1 AND p.super_admin
+        )",
+        email,
+        w_id
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|e| Error::internal_err(format!("fetching super admin: {e:#}")))
+    .map(|b| b.unwrap_or(false))
+}
+
 /// The three reserved internal identities that grant instance-superadmin at
 /// execution: `superadmin_secret@` / `superadmin_notification@` (matched on the
 /// email) and `superadmin_sync@` (matched on `permissioned_as`). They belong to
@@ -699,7 +727,8 @@ pub async fn get_groups_for_user<'e, E: sqlx::PgExecutor<'e>>(
     )
     .fetch_all(db)
     .await?
-    .into_iter().filter_map(|x| x)
+    .into_iter()
+    .filter_map(|x| x)
     .collect();
     Ok(groups)
 }

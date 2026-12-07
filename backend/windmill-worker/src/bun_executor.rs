@@ -4239,8 +4239,12 @@ pub async fn handle_wac_v2_output(
                     .as_deref()
                     .filter(|t| !t.is_empty() && *t != job.tag.as_str())
                 {
-                    let is_super_admin =
-                        windmill_common::auth::is_super_admin_email(db, &email).await?;
+                    let is_super_admin = windmill_common::auth::is_super_admin_in_workspace(
+                        db,
+                        &email,
+                        &job.workspace_id,
+                    )
+                    .await?;
                     let step_args =
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n            SELECT 1 FROM password p\n            JOIN usr u ON u.email = p.email AND u.workspace_id = $2 AND NOT u.disabled\n            WHERE p.email = $1 AND p.super_admin\n        )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e1bd39defc21ca392b94e4161b84c55e816f0d5697777208a0405f3a2276a714"
+}

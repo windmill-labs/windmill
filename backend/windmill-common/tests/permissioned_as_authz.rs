@@ -79,3 +79,30 @@ async fn test_disabled_member_never_resolves_to_a_same_named_superadmin(db: Pool
         );
     }
 }
+
+/// The tag and quota exemptions a job takes from its run identity being a superadmin hold only
+/// while that superadmin is an active member of the job's workspace.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_super_admin_exemption_requires_workspace_membership(db: Pool<Postgres>) {
+    use windmill_common::auth::is_super_admin_in_workspace;
+
+    sqlx::query("INSERT INTO workspace (id, name, owner) VALUES ('other-ws', 'other-ws', 'x')")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let check = |email: &'static str, w_id: &'static str| {
+        let db = db.clone();
+        async move { is_super_admin_in_workspace(&db, email, w_id).await.unwrap() }
+    };
+
+    assert!(check("test@windmill.dev", "test-workspace").await);
+    assert!(!check("test@windmill.dev", "other-ws").await);
+    assert!(!check("test2@windmill.dev", "test-workspace").await);
+
+    sqlx::query("UPDATE usr SET disabled = true WHERE email = 'test@windmill.dev'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!check("test@windmill.dev", "test-workspace").await);
+}
