@@ -635,27 +635,62 @@ pub fn check_deno_enabled(w_id: &str) -> error::Result<()> {
     Ok(())
 }
 
-/// Whether a flow or app value holds a Deno inline script at any depth. An inline script is an
-/// object carrying a string `content` and its `language`, the shape shared by flow `rawscript`
-/// modules and app inline scripts.
-fn has_deno_inline_script(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Object(o) => {
-            (o.get("language").and_then(|l| l.as_str()) == Some("deno")
-                && o.get("content").is_some_and(|c| c.is_string()))
-                || o.values().any(has_deno_inline_script)
+/// Whether a step, agent tool, failure or preprocessor module of a flow is a Deno inline
+/// script. Walked by type, so a step's argument data is never read as a script.
+fn flow_has_deno_inline_script(value: &crate::flows::FlowValue) -> error::Result<bool> {
+    use crate::flows::{FlowModule, FlowModuleValue};
+    use crate::scripts::ScriptLang;
+    let mut has_deno = false;
+    let mut check = |module: &FlowModule| -> anyhow::Result<()> {
+        if let Ok(FlowModuleValue::RawScript { language: ScriptLang::Deno, .. }) =
+            module.get_value()
+        {
+            has_deno = true;
         }
-        serde_json::Value::Array(a) => a.iter().any(has_deno_inline_script),
+        Ok(())
+    };
+    let extra: Vec<FlowModule> = value
+        .failure_module
+        .iter()
+        .chain(value.preprocessor_module.iter())
+        .map(|m| (**m).clone())
+        .collect();
+    FlowModule::traverse_modules(&value.modules, &mut check)
+        .and_then(|()| FlowModule::traverse_modules(&extra, &mut check))
+        .map_err(|e| error::Error::BadRequest(e.to_string()))?;
+    Ok(has_deno)
+}
+
+/// `check_deno_enabled` for a flow: refuses it when it holds a Deno inline script.
+pub fn check_deno_enabled_in_flow(
+    w_id: &str,
+    value: &crate::flows::FlowValue,
+) -> error::Result<()> {
+    if check_deno_enabled(w_id).is_err() && flow_has_deno_inline_script(value)? {
+        return check_deno_enabled(w_id);
+    }
+    Ok(())
+}
+
+/// Whether an app value holds a Deno inline script: an object stored under an `inlineScript`
+/// key, which is where low-code and raw apps keep their runnables' code.
+fn app_has_deno_inline_script(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| {
+            (k == "inlineScript" && v.get("language").and_then(|l| l.as_str()) == Some("deno"))
+                || app_has_deno_inline_script(v)
+        }),
+        serde_json::Value::Array(a) => a.iter().any(app_has_deno_inline_script),
         _ => false,
     }
 }
 
-/// `check_deno_enabled` for a flow or app value: refuses it when it holds a Deno inline script.
-pub fn check_deno_enabled_in_value(w_id: &str, value: &RawValue) -> error::Result<()> {
+/// `check_deno_enabled` for an app value: refuses it when it holds a Deno inline script.
+pub fn check_deno_enabled_in_app(w_id: &str, value: &RawValue) -> error::Result<()> {
     if check_deno_enabled(w_id).is_err() {
         let parsed: serde_json::Value = serde_json::from_str(value.get())
-            .map_err(|e| error::Error::BadRequest(format!("invalid value: {e}")))?;
-        if has_deno_inline_script(&parsed) {
+            .map_err(|e| error::Error::BadRequest(format!("invalid app value: {e}")))?;
+        if app_has_deno_inline_script(&parsed) {
             return check_deno_enabled(w_id);
         }
     }
@@ -3694,21 +3729,36 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn deno_inline_script_is_found_in_nested_flow_and_app_values() {
-        let flow = json!({"modules": [{"id": "a", "value": {"type": "forloopflow", "modules": [
-            {"id": "b", "value": {"type": "rawscript", "language": "deno", "content": "x"}}
-        ]}}]});
-        assert!(has_deno_inline_script(&flow));
-        let app = json!({"grid": [], "hiddenInlineScripts": [
-            {"inlineScript": {"language": "deno", "content": "x"}}
-        ]});
-        assert!(has_deno_inline_script(&app));
-        let bun_flow = json!({"modules": [{"id": "a", "value":
-            {"type": "rawscript", "language": "bun", "content": "x"}}]});
-        assert!(!has_deno_inline_script(&bun_flow));
-        // A component setting that merely names the language is not a script.
-        let code_display = json!({"configuration": {"language": "deno"}});
-        assert!(!has_deno_inline_script(&code_display));
+    fn deno_inline_script_is_found_only_where_code_runs() {
+        let flow = |v: serde_json::Value| {
+            flow_has_deno_inline_script(&serde_json::from_value(v).unwrap()).unwrap()
+        };
+        let deno_step = json!({"type": "rawscript", "language": "deno", "content": "x",
+            "input_transforms": {}});
+        assert!(flow(
+            json!({"modules": [{"id": "a", "value": {"type": "forloopflow",
+            "iterator": {"type": "javascript", "expr": "[]"}, "skip_failures": false,
+            "modules": [{"id": "b", "value": deno_step}]}}]})
+        ));
+        assert!(flow(
+            json!({"modules": [], "failure_module": {"id": "failure", "value": deno_step}})
+        ));
+        // Argument data shaped like a script runs nothing.
+        assert!(!flow(
+            json!({"modules": [{"id": "a", "value": {"type": "rawscript",
+            "language": "bun", "content": "x", "input_transforms": {"arg": {"type": "static",
+            "value": {"language": "deno", "content": "example"}}}}}]})
+        ));
+
+        assert!(app_has_deno_inline_script(
+            &json!({"grid": [], "hiddenInlineScripts": [
+                {"inlineScript": {"language": "deno", "content": "x"}}
+            ]})
+        ));
+        assert!(!app_has_deno_inline_script(
+            &json!({"grid": [{"data": {"componentInput":
+            {"type": "static", "value": {"language": "deno", "content": "example"}}}}]})
+        ));
     }
 
     #[cfg(unix)]

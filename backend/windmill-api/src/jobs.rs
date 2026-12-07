@@ -11573,11 +11573,7 @@ pub(crate) async fn push_preview_flow_job(
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
     windmill_common::flows::check_no_flow_node_refs(&raw_flow.value)?;
-    if windmill_common::worker::check_deno_enabled(&w_id).is_err() {
-        let value = serde_json::value::to_raw_value(&raw_flow.value)
-            .map_err(|e| Error::internal_err(format!("serializing the flow value: {e}")))?;
-        windmill_common::worker::check_deno_enabled_in_value(&w_id, &value)?;
-    }
+    windmill_common::worker::check_deno_enabled_in_flow(&w_id, &raw_flow.value)?;
     // Step restrictions apply to a preview as they do to a deployed run, so they are checked
     // the same way: an invalid entry or an older worker would leave a step unrestricted.
     if windmill_common::scopes::validate_flow_step_job_token_scopes(&raw_flow.value)? {
