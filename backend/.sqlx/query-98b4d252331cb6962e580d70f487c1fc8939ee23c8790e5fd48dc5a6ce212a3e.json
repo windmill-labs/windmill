@@ -1,10 +1,15 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING log_file_index",
+  "query": "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING job_id, log_file_index",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "job_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
         "name": "log_file_index",
         "type_info": "TextArray"
       }
@@ -15,8 +20,9 @@
       ]
     },
     "nullable": [
+      false,
       true
     ]
   },
-  "hash": "288e99211bbd45a337fc9b79c43c5139ee535e23c8b3362c52eef49998349f15"
+  "hash": "98b4d252331cb6962e580d70f487c1fc8939ee23c8790e5fd48dc5a6ce212a3e"
 }

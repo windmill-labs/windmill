@@ -35,8 +35,8 @@ use windmill_common::db::UserDbWithAuthed;
 use windmill_common::error::JsonResult;
 use windmill_common::flow_status::{JobResult, RestartedFrom};
 use windmill_common::jobs::{
-    format_completed_job_result, format_result, is_safe_log_file_path, is_valid_entrypoint_name,
-    sanitize_untrusted_args, DynamicInput, ENTRYPOINT_OVERRIDE,
+    format_completed_job_result, format_result, is_valid_entrypoint_name, sanitize_untrusted_args,
+    DynamicInput, ENTRYPOINT_OVERRIDE,
 };
 #[cfg(feature = "run_inline")]
 use windmill_common::jobs::{
@@ -3222,64 +3222,37 @@ async fn send_email_with_instance_smtp(
     return Err(anyhow::anyhow!("SMTP is not enabled").into());
 }
 
+const REMOVE_ANSI_HINT: &str = r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
+"#;
+
 #[cfg(all(feature = "enterprise", feature = "parquet"))]
 async fn get_logs_from_store(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<error::Result<Body>> {
     use futures::StreamExt;
     let stream =
-        windmill_object_store::get_logs_from_store(log_offset, logs, log_file_index).await?;
-    let header = bytes::Bytes::from(
-        r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
-"#
-        .to_string(),
-    );
+        windmill_object_store::get_logs_from_store(job_id, log_offset, logs, log_file_index)
+            .await?;
+    let header = bytes::Bytes::from_static(REMOVE_ANSI_HINT.as_bytes());
     let prefixed_stream = futures::stream::once(async { Ok(header) }).chain(stream);
     Some(Ok(Body::from_stream(prefixed_stream)))
 }
 
 async fn get_logs_from_disk(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<error::Result<Body>> {
-    if log_offset > 0 {
-        if let Some(file_index) = log_file_index.clone() {
-            for file_p in &file_index {
-                if !is_safe_log_file_path(file_p) {
-                    return None;
-                }
-                let local_file = format!("{}/{file_p}", *WINDMILL_DIR);
-                // Defense in depth: refuse to read through a symlink so a planted
-                // symlink under the log directory cannot exfiltrate arbitrary files.
-                match tokio::fs::symlink_metadata(&local_file).await {
-                    Ok(meta) if meta.file_type().is_symlink() => return None,
-                    Ok(_) => {}
-                    Err(_) => return None,
-                }
-            }
-
-            let logs = logs.to_string();
-            let stream = async_stream::stream! {
-                yield Ok(bytes::Bytes::from(
-                    r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
-            "#.to_string(),
-                ));
-                for file_p in file_index.clone() {
-                    let mut file = tokio::fs::File::open(format!("{}/{file_p}", *WINDMILL_DIR)).await.map_err(to_anyhow)?;
-                    let mut buffer = Vec::new();
-                    file.read_to_end(&mut buffer).await.map_err(to_anyhow)?;
-                    yield Ok(bytes::Bytes::from(buffer)) as anyhow::Result<bytes::Bytes>;
-                }
-
-                yield Ok(bytes::Bytes::from(logs))
-            };
-            return Some(Ok(Body::from_stream(stream)));
-        }
-    }
-    return None;
+    use futures::StreamExt;
+    let stream =
+        windmill_common::jobs::get_logs_from_disk(job_id, log_offset, logs, log_file_index).await?;
+    let header = bytes::Bytes::from_static(REMOVE_ANSI_HINT.as_bytes());
+    let prefixed_stream = futures::stream::once(async { Ok(header) }).chain(stream);
+    Some(Ok(Body::from_stream(prefixed_stream)))
 }
 
 async fn get_completed_job_logs_tail(
@@ -3390,6 +3363,7 @@ async fn get_job_logs(
 
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
         if let Some(r) = get_logs_from_store(
+            &id,
             record.log_offset.unwrap_or(0),
             &logs,
             &record.log_file_index,
@@ -3399,6 +3373,7 @@ async fn get_job_logs(
             return r.map(content_plain);
         }
         if let Some(r) = get_logs_from_disk(
+            &id,
             record.log_offset.unwrap_or(0),
             &logs,
             &record.log_file_index,
@@ -3452,13 +3427,23 @@ async fn get_job_logs(
         .await?;
 
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
-        if let Some(r) =
-            get_logs_from_store(text.log_offset.unwrap_or(0), &logs, &text.log_file_index).await
+        if let Some(r) = get_logs_from_store(
+            &id,
+            text.log_offset.unwrap_or(0),
+            &logs,
+            &text.log_file_index,
+        )
+        .await
         {
             return r.map(content_plain);
         }
-        if let Some(r) =
-            get_logs_from_disk(text.log_offset.unwrap_or(0), &logs, &text.log_file_index).await
+        if let Some(r) = get_logs_from_disk(
+            &id,
+            text.log_offset.unwrap_or(0),
+            &logs,
+            &text.log_file_index,
+        )
+        .await
         {
             return r.map(content_plain);
         }
@@ -3472,6 +3457,7 @@ async fn get_job_logs(
 }
 
 async fn resolve_logs_to_string(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
@@ -3480,7 +3466,7 @@ async fn resolve_logs_to_string(
 
     #[cfg(all(feature = "enterprise", feature = "parquet"))]
     if let Some(stream) =
-        windmill_object_store::get_logs_from_store(log_offset, logs, log_file_index).await
+        windmill_object_store::get_logs_from_store(job_id, log_offset, logs, log_file_index).await
     {
         let mut result = String::new();
         futures::pin_mut!(stream);
@@ -3491,7 +3477,7 @@ async fn resolve_logs_to_string(
     }
 
     if let Some(stream) =
-        windmill_common::jobs::get_logs_from_disk(log_offset, logs, log_file_index).await
+        windmill_common::jobs::get_logs_from_disk(job_id, log_offset, logs, log_file_index).await
     {
         let mut result = String::new();
         futures::pin_mut!(stream);
@@ -3799,9 +3785,18 @@ async fn collect_flow_log_entries(
 
         let job_id = record.id.map(|u| u.to_string()).unwrap_or_default();
         let logs = record.logs.as_deref().unwrap_or("");
-        let resolved =
-            resolve_logs_to_string(record.log_offset.unwrap_or(0), logs, &record.log_file_index)
-                .await;
+        let resolved = match record.id {
+            Some(id) => {
+                resolve_logs_to_string(
+                    &id,
+                    record.log_offset.unwrap_or(0),
+                    logs,
+                    &record.log_file_index,
+                )
+                .await
+            }
+            None => logs.to_string(),
+        };
 
         entries.push(FlowLogEntry {
             job_id,
