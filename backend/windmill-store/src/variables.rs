@@ -861,6 +861,7 @@ pub async fn replace_variable_account(
     account: NewOAuthAccount,
 ) -> Result<i32> {
     check_scopes(&authed, || format!("variables:write:{path}"))?;
+    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &[&path], db).await?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
