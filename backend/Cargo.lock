@@ -17887,6 +17887,7 @@ dependencies = [
  "futures",
  "lazy_static",
  "md-5 0.10.6",
+ "nix 0.27.1",
  "object_store",
  "regex",
  "serde",
