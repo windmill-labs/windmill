@@ -5221,6 +5221,10 @@ async fn execute_component(
                     id_less_sql.then(|| db_explorer_component_ids(&payload.component));
                 // `deployed_script` is the deployed `inlineScript` the run resolves to: the one
                 // with this `id`, or, before the lite value exists, the one with this content.
+                // Components with the same code share an `app_script` row whatever their language
+                // and cache TTL, so it is looked up under the requesting component first (a grid
+                // item, table/grid action or menu item, `bg_<i>` hidden script, raw app runnable),
+                // and anywhere in the value only when that component holds no such script.
                 // `explorer_type` is the database type of the database studio component whose
                 // runtime-built queries an id-less SQL run belongs to.
                 let deployed = sqlx::query!(
@@ -5234,14 +5238,27 @@ async fn execute_component(
                             '$.**.inlineScript.id ? (@ == $id)',
                             jsonb_build_object('id', $3::bigint)), false)
                         END as \"may_run!\",
-                        CASE WHEN $3::bigint IS NOT NULL THEN jsonb_path_query_first(
-                                coalesce(l.value, v.value::jsonb),
-                                '$.**.inlineScript ? (@.id == $id)',
-                                jsonb_build_object('id', $3::bigint))
-                            WHEN l.id IS NULL THEN jsonb_path_query_first(v.value::jsonb,
-                                '$.**.inlineScript ? (@.content == $content
-                                    && @.language != \"frontend\")',
-                                jsonb_build_object('content', $5::text))
+                        CASE WHEN $3::bigint IS NOT NULL OR l.id IS NULL THEN coalesce(
+                            jsonb_path_query_first(d.val,
+                                '$.** ? (@.id == $c).data.componentInput.runnable.inlineScript
+                                    ? ($id != null && @.id == $id || $id == null && @.content == $content
+                                        && @.language != \"frontend\")', d.vars),
+                            jsonb_path_query_first(d.val,
+                                '$.** ? (@.id == $c).componentInput.runnable.inlineScript
+                                    ? ($id != null && @.id == $id || $id == null && @.content == $content
+                                        && @.language != \"frontend\")', d.vars),
+                            jsonb_path_query_first(
+                                coalesce(d.val #> array['runnables', $8::text, 'inlineScript'],
+                                    d.val -> 'hiddenInlineScripts'
+                                        -> CASE WHEN $8::text ~ '^bg_[0-9]{1,6}$'
+                                            THEN substr($8::text, 4)::int END
+                                        -> 'inlineScript'),
+                                '$ ? ($id != null && @.id == $id || $id == null && @.content == $content
+                                    && @.language != \"frontend\")', d.vars),
+                            jsonb_path_query_first(d.val,
+                                '$.**.inlineScript ? ($id != null && @.id == $id || $id == null
+                                    && @.content == $content && @.language != \"frontend\")',
+                                d.vars))
                         END as \"deployed_script: sqlx::types::Json<serde_json::Value>\",
                         CASE WHEN $6::text IS NOT NULL THEN jsonb_path_query_first(
                                 coalesce(l.value, v.value::jsonb),
@@ -5253,6 +5270,9 @@ async fn execute_component(
                     FROM app a
                     LEFT JOIN app_version_lite l ON l.id = a.versions[array_upper(a.versions, 1)]
                     LEFT JOIN app_version v ON v.id = a.versions[array_upper(a.versions, 1)]
+                    CROSS JOIN LATERAL (SELECT coalesce(l.value, v.value::jsonb) as val,
+                        jsonb_build_object('id', $3::bigint, 'content', $5::text, 'c', $8::text)
+                            as vars) d
                     WHERE a.path = $1 AND a.workspace_id = $2",
                     path,
                     &w_id,
@@ -5261,6 +5281,7 @@ async fn execute_component(
                     raw_code.content,
                     explorer_ids.as_ref().map(|(id, _)| id.as_str()),
                     explorer_ids.as_ref().map(|(_, base)| base.as_str()),
+                    payload.component,
                 )
                 .fetch_optional(&db)
                 .await?;

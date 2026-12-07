@@ -552,3 +552,110 @@ async fn test_inline_script_runs_in_deployed_language(db: Pool<Postgres>) -> any
 
     Ok(())
 }
+
+/// Components holding the same code in different languages share one `app_script` row; each
+/// still runs in its own language, wherever the app value keeps it.
+#[sqlx::test(fixtures("base"))]
+async fn test_same_code_runs_in_each_components_language(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+
+    let script = |language: &str, id: Option<i64>| match id {
+        Some(id) => json!({ "runnable": { "inlineScript": { "id": id, "language": language } } }),
+        None => {
+            json!({ "runnable": { "inlineScript": { "content": CONTENT, "language": language } } })
+        }
+    };
+    let value = |id: Option<i64>| {
+        json!({
+            "grid": [{ "id": "a", "data": {
+                "componentInput": script("python3", id),
+                "actionButtons": [{ "id": "b", "componentInput": script("bash", id) }]
+            } }],
+            "hiddenInlineScripts": [script("deno", id)["runnable"]],
+            "runnables": { "r": script("go", id)["runnable"] }
+        })
+    };
+    let expected = [
+        ("a", "python3"),
+        ("b", "bash"),
+        ("bg_0", "deno"),
+        ("r", "go"),
+    ];
+
+    let app_path = "u/test-user/same_code";
+    let resp = authed(client().post(format!("{ws}/apps/create")), "SECRET_TOKEN")
+        .json(&json!({
+            "path": app_path,
+            "summary": "",
+            "value": value(None),
+            "policy": {
+                "execution_mode": "viewer",
+                "triggerables_v2": { rawscript_pin(CONTENT): { "static_inputs": {}, "one_of_inputs": {} } }
+            }
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "create app: {}", resp.text().await?);
+
+    let run = |component: &str, id: Option<i64>| {
+        let db = db.clone();
+        let content = if id.is_some() { "" } else { CONTENT };
+        let req = authed(
+            client().post(format!("{ws}/apps_u/execute_component/{app_path}")),
+            "SECRET_TOKEN_2",
+        )
+        .json(&json!({
+            "args": {}, "component": component, "id": id,
+            "raw_code": { "language": "bash", "content": content }
+        }));
+        async move {
+            let resp = req.send().await?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            assert_eq!(status, 200, "run must be accepted: {body}");
+            Ok::<_, anyhow::Error>(
+                job_language(&db, uuid::Uuid::parse_str(body.trim())?)
+                    .await?
+                    .0,
+            )
+        }
+    };
+
+    for (component, language) in expected {
+        assert_eq!(run(component, None).await?, language, "id-less {component}");
+    }
+
+    let sha = rawscript_pin(CONTENT)
+        .trim_start_matches("rawscript/")
+        .to_string();
+    let script_id: i64 = sqlx::query_scalar(
+        "INSERT INTO app_script (app, hash, code, code_sha256)
+         SELECT id, $2, $3, $2 FROM app WHERE path = $1 RETURNING id",
+    )
+    .bind(app_path)
+    .bind(&sha)
+    .bind(CONTENT)
+    .fetch_one(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO app_version_lite (id, value)
+         SELECT versions[array_upper(versions, 1)], $2 FROM app WHERE path = $1",
+    )
+    .bind(app_path)
+    .bind(value(Some(script_id)))
+    .execute(&db)
+    .await?;
+
+    for (component, language) in expected {
+        assert_eq!(
+            run(component, Some(script_id)).await?,
+            language,
+            "row {component}"
+        );
+    }
+
+    Ok(())
+}
