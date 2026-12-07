@@ -48,7 +48,8 @@ use windmill_common::{
 /// `args` the author of a schedule, `permissioned_as`, wrote for a job that runs as another
 /// identity. An arg keeps its references only when the author can read every variable and
 /// resource they reach, so that identity reads nothing on the author's behalf the author could
-/// not read. Any other arg the worker would interpolate is rewritten so it no longer is.
+/// not read. Any other arg the worker would interpolate is rewritten so it no longer is. An
+/// author who is no longer a member reads nothing, so an arg with references is an error then.
 pub async fn args_readable_by(
     conn: &mut sqlx::PgConnection,
     w_id: &str,
@@ -68,22 +69,43 @@ pub async fn args_readable_by(
         w_id,
         &mut *sp,
     )
-    .await
-    .ok();
-    if let Some(authed) = &authed {
-        sqlx::query!("SET LOCAL ROLE NONE")
-            .execute(&mut *sp)
-            .await?;
-        windmill_common::db::set_session_context(&mut sp, authed).await?;
-    }
+    .await;
+    let authed = match &authed {
+        Ok(authed) => authed,
+        Err(e) if !matches!(e, error::Error::NotFound(_)) => {
+            return Err(error::Error::internal_err(format!(
+                "resolving the schedule's author {permissioned_as}: {e}"
+            )))
+        }
+        Err(_) => {
+            sp.rollback().await?;
+            let mut names = args
+                .iter()
+                .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+                .map(|(k, _)| format!("`{k}`"))
+                .collect::<Vec<_>>();
+            names.sort();
+            // NotFound, like a runnable that no longer exists: the schedule cannot run until it is
+            // saved again, so its push disables it and records this error on it.
+            return Err(error::Error::NotFound(format!(
+            "The schedule's author {permissioned_as} is not an active member of workspace {w_id}, \
+             so the variables and resources referenced by argument(s) {} cannot be resolved on \
+             their behalf. Save the schedule again to run it as yourself.",
+            names.join(", ")
+        )));
+        }
+    };
+    sqlx::query!("SET LOCAL ROLE NONE")
+        .execute(&mut *sp)
+        .await?;
+    windmill_common::db::set_session_context(&mut sp, authed).await?;
     let (mut kept, mut omitted) = (HashMap::new(), HashMap::new());
     for (k, v) in args {
         let keep = !untrusted_arg_interpolates(v.get())
-            || (authed.is_some()
-                && match arg_references(v.get()) {
-                    Some(refs) => all_readable(&mut sp, w_id, refs).await?,
-                    None => false,
-                });
+            || match arg_references(v.get()) {
+                Some(refs) => all_readable(&mut sp, w_id, refs).await?,
+                None => false,
+            };
         if keep { &mut kept } else { &mut omitted }.insert(k, v);
     }
     sp.rollback().await?;

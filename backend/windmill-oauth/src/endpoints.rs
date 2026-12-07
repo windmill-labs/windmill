@@ -3,7 +3,8 @@
 //! registry fixes.
 //!
 //! Such an endpoint must be a public address, or a private host its `ALLOW_PRIVATE_*` setting
-//! names, which a cloud-hosted instance ignores. It is checked when it is saved and again before
+//! admits (by default, on self-hosted, the usual private networks but never link-local), which a
+//! cloud-hosted instance ignores. It is checked when it is saved and again before
 //! every request, the request is sent to the addresses that check resolved, and redirects are not
 //! followed.
 
@@ -12,22 +13,47 @@ use windmill_common::ssrf::{
     validate_url_for_ssrf_allowing, PrivateHostAllowance, SsrfValidationError, ValidatedTarget,
 };
 
-/// Private hosts a client-credentials token URL override may reach: `true`, or a comma-separated
-/// list of hosts, `host:port`, IP addresses and CIDR ranges.
+/// Private hosts a client-credentials token URL override may reach: `true`, `false`, or a
+/// comma-separated list of hosts, `host:port`, IP addresses and CIDR ranges. Unset, it admits
+/// [`DEFAULT_PRIVATE_NETWORKS`] on a self-hosted instance.
 pub const ALLOW_PRIVATE_OAUTH_TOKEN_URLS_ENV: &str = "ALLOW_PRIVATE_OAUTH_TOKEN_URLS";
 
 /// Private Nextcloud servers a workspace app or a connection's resource may name, in the same
 /// format.
 pub const ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV: &str = "ALLOW_PRIVATE_NEXTCLOUD_URLS";
 
-fn allowance_for(env: &str) -> PrivateHostAllowance {
-    if *windmill_common::worker::CLOUD_HOSTED {
-        if std::env::var(env).is_ok_and(|v| !v.trim().is_empty()) {
+/// What a self-hosted instance admits when the setting is unset: RFC 1918, loopback, shared
+/// address space and unique local ranges, as workspace object storage does. Link-local (cloud
+/// metadata services) is left out.
+const DEFAULT_PRIVATE_NETWORKS: &str =
+    "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,100.64.0.0/10,::1/128,fc00::/7";
+
+fn allowance_from(env: &str, value: Option<&str>, cloud_hosted: bool) -> PrivateHostAllowance {
+    if cloud_hosted {
+        if value.is_some_and(|v| !v.trim().is_empty()) {
             tracing::warn!("Ignoring {env}: a cloud-hosted instance reaches public addresses only");
         }
         return PrivateHostAllowance::None;
     }
-    PrivateHostAllowance::from_env(env)
+    let value = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_PRIVATE_NETWORKS);
+    let (allowance, invalid) = PrivateHostAllowance::parse(value);
+    for entry in invalid {
+        tracing::warn!(
+            "Ignoring {env} entry {entry:?}: expected a host, host:port, IP address or CIDR range"
+        );
+    }
+    allowance
+}
+
+fn allowance_for(env: &str) -> PrivateHostAllowance {
+    allowance_from(
+        env,
+        std::env::var(env).ok().as_deref(),
+        *windmill_common::worker::CLOUD_HOSTED,
+    )
 }
 
 lazy_static::lazy_static! {
@@ -117,10 +143,16 @@ pub fn pinned_client(target: &ValidatedTarget) -> error::Result<reqwest::Client>
 mod tests {
     use super::*;
 
+    async fn admitted(allowance: &PrivateHostAllowance, url: &str) -> bool {
+        validate_url_for_ssrf_allowing(url, allowance).await.is_ok()
+    }
+
     #[tokio::test]
-    async fn token_url_must_be_public() {
+    async fn cloud_token_url_must_be_public() {
+        let cloud = allowance_from("X", Some("true"), true);
         for url in [
             "http://127.0.0.1:8080/token",
+            "http://10.0.0.5/token",
             "http://169.254.169.254/latest/meta-data",
             "http://2130706433/token",
             "http://0x7f.1/token",
@@ -128,14 +160,34 @@ mod tests {
             "http://localhost/token",
             "file:///etc/passwd",
         ] {
-            assert!(
-                WorkspaceEndpoint::TokenUrl.check(url).await.is_err(),
-                "{url} was accepted"
-            );
+            assert!(!admitted(&cloud, url).await, "{url} was accepted");
         }
-        assert!(WorkspaceEndpoint::TokenUrl
-            .check("https://93.184.215.14/oauth/token")
-            .await
-            .is_ok());
+        assert!(admitted(&cloud, "https://93.184.215.14/oauth/token").await);
+    }
+
+    #[tokio::test]
+    async fn self_hosted_default_admits_private_networks_but_not_link_local() {
+        let default = allowance_from("X", None, false);
+        for url in [
+            "http://10.0.0.5/token",
+            "http://192.168.1.2:8443/token",
+            "http://172.20.0.3/token",
+            "http://100.64.1.1/token",
+            "http://127.0.0.1:8080/token",
+            "http://[fd00::1]/token",
+            "https://93.184.215.14/oauth/token",
+        ] {
+            assert!(admitted(&default, url).await, "{url} was refused");
+        }
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fe80::1]/token",
+            "http://[::ffff:169.254.169.254]/token",
+            "file:///etc/passwd",
+        ] {
+            assert!(!admitted(&default, url).await, "{url} was accepted");
+        }
+        let strict = allowance_from("X", Some("false"), false);
+        assert!(!admitted(&strict, "http://10.0.0.5/token").await);
     }
 }

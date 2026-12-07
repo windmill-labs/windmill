@@ -1252,7 +1252,14 @@ pub fn parse_token_response(
         Some(nested) if token_json.get("access_token").is_none() => nested.clone(),
         _ => token_json,
     };
-    if let Some(error) = oauth_error_in_json(&token_json) {
+    // Some providers add an `error` field (often empty or informational) to a successful
+    // response, so only a response without a token is read as an error.
+    if let Some(error) = token_json
+        .get("access_token")
+        .is_none()
+        .then(|| oauth_error_in_json(&token_json))
+        .flatten()
+    {
         return Err(Error::BadConfig(format!(
             "The token endpoint answered {error}"
         )));
@@ -1707,6 +1714,19 @@ mod tests {
             serde_json::json!({"ok": true, "access_token": "xoxe.xoxp-new", "token_type": "user"});
         let token = parse_token_response(refresh, Some("authed_user")).unwrap();
         assert_eq!(&*token.access_token, "xoxe.xoxp-new");
+    }
+
+    #[test]
+    fn token_response_with_error_field_is_read_by_its_token() {
+        let ok = serde_json::json!({"access_token": "tok", "error": "none", "expires_in": 60});
+        assert_eq!(
+            &*parse_token_response(ok, None).unwrap().access_token,
+            "tok"
+        );
+
+        let err = serde_json::json!({"error": "invalid_grant", "error_description": "expired"});
+        let msg = parse_token_response(err, None).unwrap_err().to_string();
+        assert!(msg.contains("invalid_grant: expired"), "{msg}");
     }
 
     #[test]
