@@ -124,10 +124,10 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
     "ts", "py", "go", "sh", "sql", "gql", "ps1", "js", "php", "rs", "cs", "nu", "java", "rb", "r",
 ];
 
-/// Maps a file path from the CLI's sync output to `(kind, item path, is a lockfile)`,
+/// Maps a file path from the CLI's sync output to `(kind, item path)`,
 /// following the CLI's repo layout (`getTypeStrFromPath`). A path it does not
 /// recognize stays a file of its own, so nothing in the diff is ever hidden.
-fn item_of_path(path: &str) -> (String, String, bool) {
+fn item_of_path(path: &str) -> (String, String) {
     const FOLDER_SUFFIXES: &[(&str, &str)] = &[
         (".flow", "flow"),
         ("__flow", "flow"),
@@ -147,7 +147,7 @@ fn item_of_path(path: &str) -> (String, String, bool) {
             if let Some(name) = seg.strip_suffix(suffix).filter(|n| !n.is_empty()) {
                 let mut item = segments[..i].to_vec();
                 item.push(name);
-                return (kind.to_string(), item.join("/"), false);
+                return (kind.to_string(), item.join("/"));
             }
         }
     }
@@ -158,15 +158,11 @@ fn item_of_path(path: &str) -> (String, String, bool) {
             .strip_suffix(".up.sql")
             .or_else(|| file.strip_suffix(".down.sql"))
         {
-            return (
-                "datatable migration".into(),
-                format!("{datatable}/{name}"),
-                false,
-            );
+            return ("datatable migration".into(), format!("{datatable}/{name}"));
         }
     }
     if path.starts_with("dependencies/") {
-        return ("workspace dependencies".into(), path, false);
+        return ("workspace dependencies".into(), path);
     }
     let dir = dir.join("/");
     let join = |name: &[&str]| {
@@ -180,7 +176,7 @@ fn item_of_path(path: &str) -> (String, String, bool) {
     let parts: Vec<&str> = base.split('.').collect();
     let n = parts.len();
     if n >= 4 && parts[n - 3] == "resource" && parts[n - 2] == "file" {
-        return ("resource".into(), join(&parts[..n - 3]), false);
+        return ("resource".into(), join(&parts[..n - 3]));
     }
     if n >= 2 && SCRIPT_EXTENSIONS.contains(&parts[n - 1]) {
         // A language qualifier (`q.pg.sql`, `s.bun.ts`) belongs to the extension,
@@ -195,12 +191,11 @@ fn item_of_path(path: &str) -> (String, String, bool) {
                 _ => false,
             };
         let ext_len = if qualified { 2 } else { 1 };
-        return ("script".into(), join(&parts[..n - ext_len]), false);
+        return ("script".into(), join(&parts[..n - ext_len]));
     }
     if n >= 3 && matches!(parts[n - 1], "yaml" | "yml" | "json" | "lock") {
-        let is_lock = parts[n - 1] == "lock";
         let kind = match parts[n - 2] {
-            "meta" if parts[n - 3] == "folder" => return ("folder".into(), dir, false),
+            "meta" if parts[n - 3] == "folder" => return ("folder".into(), dir),
             "script" | "playbook" => "script".into(),
             "variable" => "variable".into(),
             "resource" => "resource".into(),
@@ -211,72 +206,125 @@ fn item_of_path(path: &str) -> (String, String, bool) {
             "user" => "user".into(),
             "group" => "group".into(),
             t if t.ends_with("_trigger") => t.replace('_', " "),
-            _ => return ("file".into(), path, false),
+            _ => return ("file".into(), path),
         };
-        return (kind, join(&parts[..n - 2]), is_lock);
+        return (kind, join(&parts[..n - 2]));
     }
-    ("file".into(), path, false)
+    ("file".into(), path)
 }
 
-/// Collapses the per-file changes into one entry per item, sorted by kind then path.
+/// Collapses the per-file changes into one entry per item, in section order.
 fn group_changes(changes: &[(String, String)]) -> Vec<ChangedItem> {
-    let mut items: Vec<ChangedItem> = Vec::new();
+    let mut items = std::collections::BTreeMap::new();
     for (change, path) in changes {
-        let (kind, item_path, is_lock) = item_of_path(path);
-        match items
-            .iter_mut()
-            .find(|i| i.kind == kind && i.path == item_path)
-        {
-            Some(item) => {
+        let (kind, item_path) = item_of_path(path);
+        let is_lock = kind != "file" && path.ends_with(".lock");
+        items
+            .entry((kind_rank(&kind), kind.clone(), item_path.clone()))
+            .and_modify(|item: &mut ChangedItem| {
                 if item.change != *change {
                     item.change = "edited".to_string();
                 }
                 item.lockfile_only &= is_lock;
-            }
-            None => items.push(ChangedItem {
+            })
+            .or_insert_with(|| ChangedItem {
                 change: change.clone(),
                 kind,
                 path: item_path,
                 lockfile_only: is_lock,
-            }),
-        }
+            });
     }
-    items.sort_by(|a, b| (&a.kind, &a.path).cmp(&(&b.kind, &b.path)));
-    items
+    items.into_values().collect()
 }
 
-/// The first items stay visible; the rest fold into a `<details>` block, which
-/// both GitHub and GitLab render in comments and check summaries.
+/// Section order: the runnables a reviewer reads first, unrecognized files last.
+fn kind_rank(kind: &str) -> usize {
+    const ORDER: &[&str] = &[
+        "script",
+        "flow",
+        "raw app",
+        "app",
+        "resource",
+        "variable",
+        "resource type",
+        "schedule",
+        "trigger",
+        "custom path",
+        "datatable migration",
+        "folder",
+        "workspace dependencies",
+        "user",
+        "group",
+    ];
+    let kind = if kind.ends_with(" trigger") {
+        "trigger"
+    } else {
+        kind
+    };
+    ORDER.iter().position(|k| *k == kind).unwrap_or(ORDER.len())
+}
+
+/// "http trigger" -> "HTTP triggers".
+fn kind_heading(kind: &str) -> String {
+    match kind {
+        "file" => return "Other files".to_string(),
+        "workspace dependencies" => return "Workspace dependencies".to_string(),
+        _ => {}
+    }
+    let words: Vec<String> = kind
+        .split(' ')
+        .map(|w| match w {
+            "http" | "sqs" | "gcp" | "mqtt" | "amqp" | "nats" => w.to_uppercase(),
+            _ => w.to_string(),
+        })
+        .collect();
+    let heading = words.join(" ");
+    let mut chars = heading.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string());
+    format!("{}{}s", first.unwrap_or_default(), chars.as_str())
+}
+
+/// One heading per kind with its count, so every kind shows however long another
+/// one is. A long section folds its tail into a `<details>` block, which both
+/// GitHub and GitLab render in comments and check summaries.
 fn format_change_list(items: &[ChangedItem]) -> String {
-    const VISIBLE: usize = 15;
-    const MAX: usize = 200;
-    let line = |i: &ChangedItem| {
-        let icon = match i.change.as_str() {
-            "added" => "➕",
-            "deleted" => "🗑️",
-            "edited" => "✏️",
-            other => other,
-        };
-        let note = if i.lockfile_only && i.change == "edited" {
+    const VISIBLE: usize = 10;
+    const MAX_PER_KIND: usize = 100;
+    let line = |item: &ChangedItem| {
+        let note = if item.lockfile_only && item.change == "edited" {
             " (lockfile only)"
         } else {
             ""
         };
-        format!("- {icon} {} `{}`{note}", i.kind, i.path)
+        format!("- {} `{}`{note}", item.change, item.path)
     };
-    let mut out: Vec<String> = items.iter().take(VISIBLE).map(line).collect();
-    if items.len() > VISIBLE {
+    let mut out = Vec::new();
+    for section in items.chunk_by(|a, b| a.kind == b.kind) {
         out.push(format!(
-            "\n<details><summary>and {} more</summary>\n",
-            items.len() - VISIBLE
+            "**{}** ({})\n",
+            kind_heading(&section[0].kind),
+            section.len()
         ));
-        out.extend(items.iter().skip(VISIBLE).take(MAX - VISIBLE).map(line));
-        if items.len() > MAX {
-            out.push(format!("- and {} more", items.len() - MAX));
+        out.extend(section.iter().take(VISIBLE).map(line));
+        if section.len() > VISIBLE {
+            out.push(format!(
+                "\n<details><summary>and {} more</summary>\n",
+                section.len() - VISIBLE
+            ));
+            out.extend(
+                section[VISIBLE..]
+                    .iter()
+                    .take(MAX_PER_KIND - VISIBLE)
+                    .map(line),
+            );
+            if section.len() > MAX_PER_KIND {
+                out.push(format!("- and {} more", section.len() - MAX_PER_KIND));
+            }
+            out.push("\n</details>".to_string());
         }
-        out.push("\n</details>".to_string());
+        out.push(String::new());
     }
-    out.join("\n")
+    out.join("\n").trim_end().to_string()
 }
 
 /// "3 changes" or, when items span several files each, "3 changes (7 files)".
@@ -362,6 +410,7 @@ mod git_sync_check_tests {
             c("edited", "f/a/query.script.yaml"),
             c("added", "f/a/nightly__flow/flow.yaml"),
             c("added", "f/a/nightly__flow/step.inline_script.ts"),
+            c("edited", "f/a/etl__flow/step.inline_script.lock"),
             c("deleted", "f/a/dash.raw_app/index.tsx"),
             c("added", "f/a/new.py"),
             c("edited", "f/a/new.script.yaml"),
@@ -386,32 +435,40 @@ mod git_sync_check_tests {
         assert_eq!(
             got,
             vec![
-                ("added", "datatable migration", "main/17_init", false),
-                ("edited", "file", "locks/x.lock", false),
-                ("added", "flow", "f/a/nightly", false),
-                ("edited", "folder", "f/a", false),
-                ("deleted", "http trigger", "f/a/hook", false),
-                ("added", "kafka trigger", "f/a/hook", false),
-                ("deleted", "raw app", "f/a/dash", false),
                 ("edited", "script", "f/a/charge", false),
                 ("edited", "script", "f/a/deps", true),
                 ("edited", "script", "f/a/new", false),
                 ("edited", "script", "f/a/query", false),
+                ("edited", "flow", "f/a/etl", true),
+                ("added", "flow", "f/a/nightly", false),
+                ("deleted", "raw app", "f/a/dash", false),
+                ("deleted", "http trigger", "f/a/hook", false),
+                ("added", "kafka trigger", "f/a/hook", false),
+                ("added", "datatable migration", "main/17_init", false),
+                ("edited", "folder", "f/a", false),
+                ("edited", "file", "locks/x.lock", false),
             ]
         );
-        assert_eq!(change_count(&items, 17), "11 changes (17 files)");
+        assert_eq!(change_count(&items, 18), "12 changes (18 files)");
     }
 
     #[test]
     fn long_lists_fold_past_the_visible_items() {
-        let changes: Vec<(String, String)> = (0..250)
+        let mut changes: Vec<(String, String)> = (0..150)
             .map(|i| ("edited".to_string(), format!("f/a/s{i:03}.ts")))
             .collect();
+        changes.push((
+            "deleted".to_string(),
+            "f/a/hook.http_trigger.yaml".to_string(),
+        ));
         let out = format_change_list(&group_changes(&changes));
-        let (visible, folded) = out.split_once("<details>").unwrap();
-        assert_eq!(visible.matches("\n- ").count() + 1, 15);
-        assert!(folded.starts_with("<summary>and 235 more</summary>"));
-        assert!(folded.contains("- and 50 more"));
+        let (visible, rest) = out.split_once("<details>").unwrap();
+        assert!(visible.starts_with("**Scripts** (150)\n"));
+        assert_eq!(visible.matches("\n- edited").count(), 10);
+        assert!(rest.starts_with("<summary>and 140 more</summary>"));
+        assert!(rest.contains("- and 50 more\n\n</details>"));
+        // A long section does not push the next kind out of sight.
+        assert!(rest.ends_with("</details>\n\n**HTTP triggers** (1)\n\n- deleted `f/a/hook`"));
     }
 }
 
