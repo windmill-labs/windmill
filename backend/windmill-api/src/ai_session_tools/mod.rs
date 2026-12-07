@@ -164,6 +164,7 @@ const DESTRUCTIVE: &[&str] = &[
     "rebase_draft",
     "delete_app_file",
     "delete_app_runnable",
+    "set_app_access",
 ];
 
 /// Tools that reach a system outside Windmill on the workspace's behalf: running code can
