@@ -122,6 +122,8 @@ const EDITOR_ONLY: &[&str] = &[
     // Files attached to the chat.
     "search_files",
     "read_file",
+    // Type checking runs in the browser's TypeScript worker, which the server has no counterpart of.
+    "get_lint_errors",
 ];
 
 /// Tools that can lose work or cannot be taken back: they reach the deployed workspace or a

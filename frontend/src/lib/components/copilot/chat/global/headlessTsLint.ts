@@ -1,0 +1,144 @@
+import {
+	getTypeScriptWorker,
+	typescriptDefaults
+} from '@codingame/monaco-vscode-standalone-typescript-language-features'
+import { editor as meditor, Uri } from 'monaco-editor'
+import { setupTypeAcquisition } from '$lib/ata/index'
+import { ResourceService } from '$lib/gen'
+import { initWasmTs } from '$lib/infer'
+import { isTypescriptRelativePath, parseTypescriptDeps } from '$lib/relative_imports'
+import { randomUUID } from '$lib/utils/uuid'
+import { setMonacoTypescriptOptions } from '$lib/components/monacoLanguagesOptions'
+import { initializeVscode } from '$lib/components/vscode'
+import { formatResourceTypes } from '../script/core'
+import {
+	buildLintSource,
+	diagnosticsToLintResult,
+	type CodeLintResult,
+	type TsLintLanguage,
+	type WorkerDiagnostic
+} from './lintCode'
+
+export type HeadlessLintOutcome =
+	| {
+			status: 'done'
+			result: CodeLintResult
+			/** Imports of other workspace scripts, whose types are not loaded: they would have to
+			 * be registered where every open editor, of any workspace, sees them. */
+			uncheckedImports: string[]
+	  }
+	/** No diagnostics were obtained, so the code is not known to be clean. */
+	| { status: 'incomplete'; reason: string }
+
+const TYPES_DEADLINE_MS = 20_000
+const WORKER_DEADLINE_MS = 20_000
+
+let ata: ReturnType<typeof setupTypeAcquisition> | undefined
+let queue: Promise<unknown> = Promise.resolve()
+
+/** Type-checks code with the TypeScript worker the editor uses, on a model of its own that is
+ * disposed afterwards. Calls run one at a time: type acquisition skips a package another call
+ * is still downloading, which would report its import as missing. */
+export function lintTypescriptCode(
+	workspace: string,
+	code: string,
+	language: TsLintLanguage
+): Promise<HeadlessLintOutcome> {
+	const run = queue.then(() => lint(workspace, code, language))
+	queue = run.catch(() => {})
+	return run
+}
+
+async function lint(
+	workspace: string,
+	code: string,
+	language: TsLintLanguage
+): Promise<HeadlessLintOutcome> {
+	setMonacoTypescriptOptions()
+	await initializeVscode('headlessTsLint')
+
+	let rtNamespace: string
+	try {
+		const resourceTypes = (await ResourceService.listResourceType({ workspace })) ?? []
+		rtNamespace = formatResourceTypes(resourceTypes, language === 'bunnative' ? 'bun' : language)
+	} catch (e) {
+		return { status: 'incomplete', reason: `could not load the workspace's resource types (${e})` }
+	}
+
+	await initWasmTs()
+	const imports = parseTypescriptDeps(code)
+	const typesLoaded = await withDeadline(acquireTypes(code, language), TYPES_DEADLINE_MS)
+	if (!typesLoaded) {
+		return { status: 'incomplete', reason: "the imported packages' types did not load in time" }
+	}
+
+	const uri = Uri.parse(`file:///__wmlint__/${randomUUID()}/main.ts`)
+	const model = meditor.createModel(buildLintSource(code, rtNamespace), 'typescript', uri)
+	try {
+		const diagnostics = await withDeadline(workerDiagnostics(uri), WORKER_DEADLINE_MS)
+		if (!diagnostics) {
+			return { status: 'incomplete', reason: 'the TypeScript worker did not answer in time' }
+		}
+		const ignored = typescriptDefaults.getDiagnosticsOptions().diagnosticCodesToIgnore ?? []
+		return {
+			status: 'done',
+			result: diagnosticsToLintResult(diagnostics, code, ignored),
+			uncheckedImports: imports.filter(isTypescriptRelativePath)
+		}
+	} finally {
+		model.dispose()
+	}
+}
+
+/** npm packages' types, which are the same in every workspace, so they are registered where the
+ * editor registers them. Workspace script imports are left out: see `uncheckedImports`. */
+async function acquireTypes(code: string, language: TsLintLanguage): Promise<true> {
+	if (language === 'nativets') return true
+	ata ??= setupTypeAcquisition({
+		projectName: 'Windmill',
+		root: '',
+		depsParser: (c) => parseTypescriptDeps(c).filter((d) => !isTypescriptRelativePath(d)),
+		delegate: {
+			receivedFile: (content, path) => typescriptDefaults.addExtraLib(content, 'file://' + path),
+			localFile: () => {}
+		}
+	})
+	if (language === 'bun') await ata('import "bun-types"')
+	await ata(code)
+	// Registered libs reach the worker on a timer; let it fire before asking for diagnostics.
+	await new Promise((resolve) => setTimeout(resolve, 0))
+	return true
+}
+
+async function workerDiagnostics(uri: Uri): Promise<WorkerDiagnostic[]> {
+	// The TypeScript mode registers once the first TypeScript model exists, so the worker can be
+	// briefly unavailable on a page that never had an editor.
+	const giveUpAt = Date.now() + WORKER_DEADLINE_MS
+	for (;;) {
+		try {
+			const getWorker = await getTypeScriptWorker()
+			const worker = await getWorker(uri)
+			const file = uri.toString()
+			const [syntactic, semantic] = await Promise.all([
+				worker.getSyntacticDiagnostics(file),
+				worker.getSemanticDiagnostics(file)
+			])
+			return [...syntactic, ...semantic] as WorkerDiagnostic[]
+		} catch (e) {
+			if (!String(e).includes('not registered') || Date.now() > giveUpAt) throw e
+			await new Promise((resolve) => setTimeout(resolve, 200))
+		}
+	}
+}
+
+async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const timeout = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), ms)
+	})
+	try {
+		return await Promise.race([promise, timeout])
+	} finally {
+		clearTimeout(timer)
+	}
+}

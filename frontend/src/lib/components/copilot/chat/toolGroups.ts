@@ -171,6 +171,12 @@ function callPath(call: ToolDisplayMessage, pathless: boolean): string | undefin
 	return pathless ? '' : undefined
 }
 
+// The global chat's lint check names its item's type; the editors' checks act on the open item.
+function itemReadKind(tool: string, type: unknown): EditedItemKind | 'script' | undefined {
+	if (tool === 'get_lint_errors' && type === 'script') return 'script'
+	return ITEM_READ_TOOLS[tool]
+}
+
 function callParams(call: ToolDisplayMessage): Record<string, unknown> {
 	return typeof call.parameters === 'object' && call.parameters ? call.parameters : {}
 }
@@ -183,7 +189,8 @@ function itemMembership(message: DisplayMessage): Membership | undefined {
 	const path = callPath(call, PATHLESS_FLOW_MODE_TOOLS.has(tool))
 	if (Object.hasOwn(EDIT_TOOLS, tool)) return { kind: EDIT_TOOLS[tool], path, edit: true }
 	if (Object.hasOwn(ITEM_READ_TOOLS, tool)) {
-		return { kind: ITEM_READ_TOOLS[tool], path, edit: false }
+		const kind = itemReadKind(tool, params.type)
+		return kind && kind !== 'script' ? { kind, path, edit: false } : undefined
 	}
 	if (tool === 'read_workspace_item' && (params.type === 'flow' || params.type === 'app') && path) {
 		return { kind: params.type, path, edit: false }
@@ -359,7 +366,7 @@ function touchesTestedItem(message: DisplayMessage, item: TestedItem): boolean {
 	const type = callParams(message).type
 	const kind: TestedItemKind | undefined =
 		testedEditKind(message) ??
-		ITEM_READ_TOOLS[tool] ??
+		itemReadKind(tool, type) ??
 		(tool === 'read_workspace_item' && (type === 'script' || type === 'flow' || type === 'app')
 			? type
 			: tool === 'read_workspace_item' && message.readsAgent

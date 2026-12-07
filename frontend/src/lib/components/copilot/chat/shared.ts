@@ -2942,8 +2942,16 @@ export interface ScriptLintResult {
 	warnings: meditor.IMarker[]
 }
 
+/** What a lint report shows of one problem. */
+export type LintIssue = Pick<meditor.IMarker, 'startLineNumber' | 'startColumn' | 'message'>
+
 /** Format script lint result for display */
-export function formatScriptLintResult(lintResult: ScriptLintResult): string {
+export function formatScriptLintResult(lintResult: {
+	errorCount: number
+	warningCount: number
+	errors: LintIssue[]
+	warnings: LintIssue[]
+}): string {
 	let response = ''
 	const hasIssues = lintResult.errorCount > 0 || lintResult.warningCount > 0
 

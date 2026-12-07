@@ -2058,6 +2058,36 @@
 		"read_only": false
 	},
 	{
+		"name": "get_lint_errors",
+		"description": "Type-check a script or an inline flow step (bun, bunnative, nativets) as its editor would, from its draft, or the deployed version when it has none. Use after writing code, before test-running it.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"type": "string",
+					"enum": [
+						"script",
+						"flow"
+					]
+				},
+				"path": {
+					"description": "Workspace path of the script or flow.",
+					"type": "string"
+				},
+				"module_id": {
+					"description": "For a flow: the id of the inline script step to check.",
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"path"
+			],
+			"additionalProperties": false
+		},
+		"read_only": true
+	},
+	{
 		"name": "init_app",
 		"description": "Initialize a draft raw app from a framework template. Call get_instructions first.",
 		"parameters": {
