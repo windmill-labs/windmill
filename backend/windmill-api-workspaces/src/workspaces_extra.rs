@@ -2577,7 +2577,7 @@ async fn require_prod_admin_for_dev_workspace(
     .flatten()
     {
         let is_prod_admin = sqlx::query_scalar!(
-            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2",
+            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled",
             &prod,
             &authed.email
         )
@@ -2599,9 +2599,12 @@ async fn is_workspace_owner(
     w_id: &str,
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<bool> {
-    let owner = sqlx::query_scalar!("SELECT owner FROM workspace WHERE id = $1", w_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let owner = sqlx::query_scalar!(
+        "SELECT owner::text AS \"owner!\" FROM workspace WHERE id = $1",
+        w_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(owner.map(|o| o == authed.email).unwrap_or(false))
 }
 

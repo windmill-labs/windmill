@@ -537,7 +537,9 @@ async fn windmill_main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("RUST_LOG", "info") }
     }
 
-    if let Err(_e) = rustls::crypto::ring::default_provider().install_default() {
+    // aws-lc-rs, not ring: it is the provider that offers the hybrid post-quantum key exchange
+    // (X25519MLKEM768), and every rustls client that does not pick its own provider uses this one.
+    if let Err(_e) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
         println!("Failed to install rustls crypto provider");
     }
 

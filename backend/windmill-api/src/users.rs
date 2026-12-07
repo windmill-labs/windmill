@@ -86,6 +86,20 @@ async fn create_user(
     Json(nu): Json<NewUser>,
 ) -> Result<(StatusCode, String)> {
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    if windmill_api_auth::scopes::is_provision_token(&authed) {
+        // An instance group can name an address before its account exists, and promotes the
+        // account on its next recompute: a role pending there is as privileged as the flag.
+        let pending_role = windmill_api_groups::groups::compute_effective_instance_role(
+            &nu.email.to_lowercase(),
+            &mut db.begin().await?,
+        )
+        .await?;
+        if nu.super_admin || pending_role.is_some() {
+            return Err(Error::PermissionDenied(
+                "this token cannot create superadmin or devops accounts".to_string(),
+            ));
+        }
+    }
     crate::users_oss::create_user(authed, db, webhook, argon2, nu).await
 }
 
@@ -634,7 +648,7 @@ async fn update_username_in_workpsace<'c>(
 
     // ---- v2_job ----
     sqlx::query!(
-        r#"UPDATE v2_job SET runnable_path = REGEXP_REPLACE(runnable_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE runnable_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE v2_job SET runnable_path = REGEXP_REPLACE(runnable_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(runnable_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -643,7 +657,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE v2_job SET trigger = REGEXP_REPLACE(trigger,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE trigger LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE v2_job SET trigger = REGEXP_REPLACE(trigger,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(trigger, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -717,7 +731,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE resource SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE resource SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -738,7 +752,7 @@ async fn update_username_in_workpsace<'c>(
     // subject (the agent a run was of) is a `u/<user>/` path of its own inside JSONB, so it is
     // rewritten separately or a user's own runs would detach from their renamed agent.
     sqlx::query!(
-        r#"UPDATE eval_dataset SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE eval_dataset SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -755,7 +769,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE eval_experiment SET subject = jsonb_set(subject, '{path}', to_jsonb(REGEXP_REPLACE(subject->>'path','u/' || $2 || '/(.*)','u/' || $1 || '/\1'))) WHERE subject->>'path' LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE eval_experiment SET subject = jsonb_set(subject, '{path}', to_jsonb(REGEXP_REPLACE(subject->>'path','u/' || $2 || '/(.*)','u/' || $1 || '/\1'))) WHERE starts_with(subject->>'path', 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -802,12 +816,12 @@ async fn update_username_in_workpsace<'c>(
     sqlx::query!(
         r#"UPDATE eval_dataset SET scorers = COALESCE((
                 SELECT jsonb_agg(
-                    CASE WHEN elem->>'path' LIKE ('u/' || $2 || '/%')
+                    CASE WHEN starts_with(elem->>'path', 'u/' || $2 || '/')
                     THEN jsonb_set(elem, '{path}', to_jsonb(REGEXP_REPLACE(elem->>'path','u/' || $2 || '/(.*)','u/' || $1 || '/\1')))
                     ELSE elem END)
                 FROM jsonb_array_elements(scorers) elem), '[]'::jsonb)
            WHERE workspace_id = $3
-             AND EXISTS (SELECT 1 FROM jsonb_array_elements(scorers) e WHERE e->>'path' LIKE ('u/' || $2 || '/%'))"#,
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements(scorers) e WHERE starts_with(e->>'path', 'u/' || $2 || '/'))"#,
         new_username,
         old_username,
         w_id
@@ -824,7 +838,7 @@ async fn update_username_in_workpsace<'c>(
     // Fetch all externally-stored secret variables under this user's path
     let vault_secrets: Vec<(String, String)> = sqlx::query!(
         r#"SELECT path, value::text AS "value!" FROM variable
-           WHERE path LIKE ('u/' || $1 || '/%')
+           WHERE starts_with(path, 'u/' || $1 || '/')
            AND workspace_id = $2
            AND is_secret = true
            AND (value LIKE '$vault:%' OR value LIKE '$azure_kv:%')"#,
@@ -855,7 +869,7 @@ async fn update_username_in_workpsace<'c>(
 
     // Now update the paths in the database
     sqlx::query!(
-        r#"UPDATE variable SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE variable SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -863,7 +877,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE native_trigger SET connection_path = REGEXP_REPLACE(connection_path, 'u/' || $2 || '/(.*)', 'u/' || $1 || '/\1') WHERE connection_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE native_trigger SET connection_path = REGEXP_REPLACE(connection_path, 'u/' || $2 || '/(.*)', 'u/' || $1 || '/\1') WHERE starts_with(connection_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -872,7 +886,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE workspace_integrations SET resource_path = REGEXP_REPLACE(resource_path, 'u/' || $2 || '/(.*)', 'u/' || $1 || '/\1') WHERE resource_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE workspace_integrations SET resource_path = REGEXP_REPLACE(resource_path, 'u/' || $2 || '/(.*)', 'u/' || $1 || '/\1') WHERE starts_with(resource_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -891,7 +905,7 @@ async fn update_username_in_workpsace<'c>(
 
     // ---- scripts ----
     sqlx::query!(
-        r#"UPDATE script SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE script SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -924,7 +938,7 @@ async fn update_username_in_workpsace<'c>(
             (workspace_id, path, summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, job_token_scopes)
         SELECT workspace_id, REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1'), summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, job_token_scopes
             FROM flow
-            WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+            WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -932,7 +946,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE flow_version SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE flow_version SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -941,7 +955,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE workspace_runnable_dependencies SET flow_path = REGEXP_REPLACE(flow_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE flow_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE workspace_runnable_dependencies SET flow_path = REGEXP_REPLACE(flow_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(flow_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -957,7 +971,7 @@ async fn update_username_in_workpsace<'c>(
     // so the cascade never fires for them.)
 
     sqlx::query!(
-        r#"UPDATE workspace_runnable_dependencies SET runnable_path = REGEXP_REPLACE(runnable_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE runnable_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE workspace_runnable_dependencies SET runnable_path = REGEXP_REPLACE(runnable_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(runnable_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -965,7 +979,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE usage_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(usage_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -974,7 +988,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE flow_node SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3 AND NOT EXISTS (SELECT 1 FROM flow_node d WHERE d.workspace_id = $3 AND d.hash_v2 = flow_node.hash_v2 AND d.path = REGEXP_REPLACE(flow_node.path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1'))"#,
+        r#"UPDATE flow_node SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3 AND NOT EXISTS (SELECT 1 FROM flow_node d WHERE d.workspace_id = $3 AND d.hash_v2 = flow_node.hash_v2 AND d.path = REGEXP_REPLACE(flow_node.path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1'))"#,
         new_username,
         old_username,
         w_id
@@ -983,7 +997,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        "DELETE FROM flow WHERE path LIKE ('u/' || $1 || '/%') AND workspace_id = $2",
+        "DELETE FROM flow WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $2",
         old_username,
         w_id
     )
@@ -1001,7 +1015,7 @@ async fn update_username_in_workpsace<'c>(
 
     // ---- draft ----
     sqlx::query!(
-        r#"UPDATE draft SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE draft SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -1010,7 +1024,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE draft SET value = to_json(jsonb_set(to_jsonb(value), ARRAY['path'], to_jsonb(REGEXP_REPLACE(value->>'path','u/' || $2 || '/(.*)','u/' || $1 || '/\1')))) WHERE value->>'path' LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE draft SET value = to_json(jsonb_set(to_jsonb(value), ARRAY['path'], to_jsonb(REGEXP_REPLACE(value->>'path','u/' || $2 || '/(.*)','u/' || $1 || '/\1')))) WHERE starts_with(value->>'path', 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -1019,7 +1033,7 @@ async fn update_username_in_workpsace<'c>(
 
     // ---- app ----
     sqlx::query!(
-        r#"UPDATE app SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE app SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -1081,7 +1095,7 @@ async fn update_username_in_workpsace<'c>(
     // ---- schedules ----
 
     sqlx::query!(
-        r#"UPDATE schedule SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE schedule SET path = REGEXP_REPLACE(path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id
@@ -1090,7 +1104,7 @@ async fn update_username_in_workpsace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE schedule SET script_path = REGEXP_REPLACE(script_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE script_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE schedule SET script_path = REGEXP_REPLACE(script_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(script_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
         old_username,
         w_id

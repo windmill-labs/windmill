@@ -898,7 +898,8 @@ async fn test_get_copilot_info_ignores_empty_instance_ai_row(
 }
 
 /// A workspace with no provider of its own is served the instance config, but the
-/// `copilot_disabled` flag must still come from the workspace's own row.
+/// `copilot_disabled` flag must still come from the workspace's own row. Its prompts apply
+/// after the instance's, whichever providers serve it.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fallback(
     db: Pool<Postgres>,
@@ -909,7 +910,10 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
     let base = format!("http://localhost:{port}/api/w/test-workspace/workspaces");
 
     sqlx::query("UPDATE workspace_settings SET ai_config = $1 WHERE workspace_id = $2")
-        .bind(json!({ "copilot_disabled": true }))
+        .bind(json!({
+            "copilot_disabled": true,
+            "custom_prompts": { "global": "W", "script": "S" }
+        }))
         .bind("test-workspace")
         .execute(&db)
         .await?;
@@ -924,7 +928,8 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
                 "resource_path": "u/test-user/openai_instance",
                 "models": ["gpt-4o-mini"]
             }
-        }
+        },
+        "custom_prompts": { "global": "I" }
     }))
     .execute(&db)
     .await?;
@@ -940,6 +945,31 @@ async fn test_get_copilot_info_keeps_workspace_copilot_disabled_over_instance_fa
         "instance providers are still served"
     );
     assert_eq!(settings["copilot_disabled"], true);
+    assert_eq!(settings["custom_prompts"]["global"], "I\n\nW");
+    assert_eq!(settings["custom_prompts"]["script"], "S");
+
+    sqlx::query("UPDATE workspace_settings SET ai_config = $1 WHERE workspace_id = $2")
+        .bind(json!({
+            "providers": {
+                "anthropic": {
+                    "resource_path": "u/test-user/anthropic",
+                    "models": ["claude-sonnet-4-6"]
+                }
+            },
+            "custom_prompts": { "global": "W" }
+        }))
+        .bind("test-workspace")
+        .execute(&db)
+        .await?;
+    let settings = authed(client().get(format!("{base}/get_copilot_info")))
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?;
+    assert_eq!(
+        settings["custom_prompts"]["global"], "I\n\nW",
+        "the instance's prompts apply on the workspace's own providers too"
+    );
 
     Ok(())
 }
@@ -1414,5 +1444,67 @@ async fn recreated_workspace_id_does_not_inherit_cached_identity(
     create_with_member(false).await?;
 
     assert!(!member_is_admin().await?);
+    Ok(())
+}
+
+/// A service-account session is scoped to the workspace it was opened in, and still answers
+/// global routes, which the UI loads.
+#[cfg(feature = "private")]
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_service_account_session_is_scoped_to_its_workspace(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!("http://localhost:{}/api", server.addr.port());
+
+    let resp = authed(client().post(format!(
+        "{api}/w/test-workspace/workspaces/create_service_account"
+    )))
+    .json(&json!({"username": "svc_acct", "is_admin": true, "operator": false}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+
+    let resp = authed(client().post(format!(
+        "{api}/w/test-workspace/users/impersonate_service_account"
+    )))
+    .json(&json!({"username": "svc_acct"}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201);
+    let session = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|c| c.to_str().ok()?.strip_prefix("token="))
+        .map(|c| c.split(';').next().unwrap().to_string())
+        .next()
+        .expect("session cookie");
+
+    let get = |path: String| {
+        client()
+            .get(format!("{api}/{path}"))
+            .header("Authorization", format!("Bearer {session}"))
+            .send()
+    };
+
+    let own: serde_json::Value = get("w/test-workspace/users/whoami".into())
+        .await?
+        .json()
+        .await?;
+    assert_eq!(own["username"], "svc_acct");
+    assert_eq!(own["is_service_account"], true);
+
+    let scoped_to: Option<String> = sqlx::query_scalar(
+        "SELECT workspace_id FROM token WHERE owner = 'u/svc_acct' AND label LIKE 'impersonation:%'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(scoped_to.as_deref(), Some("test-workspace"));
+
+    let global: serde_json::Value = get("users/whoami".into()).await?.json().await?;
+    assert_eq!(global["email"], own["email"]);
     Ok(())
 }

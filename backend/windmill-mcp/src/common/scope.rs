@@ -42,6 +42,8 @@ pub enum McpLimit {
     Runnables {
         scripts: Vec<String>,
         flows: Vec<String>,
+        /// The role's instructions to the AI client, sent with the tools server's own.
+        instructions: Option<String>,
     },
     Off,
 }
@@ -78,7 +80,7 @@ impl McpScopeConfig {
                 }
             }
             McpLimit::ReadOnly | McpLimit::Off => self.read_only = true,
-            McpLimit::Runnables { scripts, flows } => {
+            McpLimit::Runnables { scripts, flows, .. } => {
                 // Favorites name no path: the listing's favorites join keeps narrowing them.
                 if self.favorites && !self.all {
                     self.scripts = scripts.clone();
@@ -425,6 +427,7 @@ mod tests {
         let limit = McpLimit::Runnables {
             scripts: vec!["f/ops/*".to_string(), "f/a/x".to_string()],
             flows: vec![],
+            instructions: None,
         };
         let all = parse(&["mcp:all"]).limited_by(&limit);
         assert!(all.is_allowed("script", "f/ops/check") && all.is_allowed("script", "f/a/x"));
@@ -436,10 +439,21 @@ mod tests {
         assert_eq!(both.scripts, ["f/ops/sub/*", "f/a/x"]);
         assert!(both.flows.is_empty());
 
-        assert!(!parse(&["mcp:all", "mcp:read_run"]).limited_by(&limit).read_run);
-        assert!(parse(&["mcp:all", "mcp:read_only"]).limited_by(&limit).read_only);
+        assert!(
+            !parse(&["mcp:all", "mcp:read_run"])
+                .limited_by(&limit)
+                .read_run
+        );
+        assert!(
+            parse(&["mcp:all", "mcp:read_only"])
+                .limited_by(&limit)
+                .read_only
+        );
 
-        for scopes in [&["mcp:all"][..], &["mcp:scripts:f/a/*", "mcp:hub:slack"][..]] {
+        for scopes in [
+            &["mcp:all"][..],
+            &["mcp:scripts:f/a/*", "mcp:hub:slack"][..],
+        ] {
             let runs = parse(scopes).limited_by(&McpLimit::ReadAndRun);
             assert!(runs.is_allowed("script", "f/a/x") && !runs.read_only);
             assert!(!runs.all && runs.hub_apps.is_none(), "{scopes:?}");
@@ -448,10 +462,15 @@ mod tests {
         let favorites = parse(&["mcp:favorites"]).limited_by(&limit);
         assert!(favorites.favorites && favorites.granular);
         assert!(!favorites.is_allowed("script", "f/b/x"));
-        assert!(parse(&["mcp:endpoints:*"]).limited_by(&limit).scripts.is_empty());
-        assert!(parse(&["mcp:all", "mcp:hub:slack"]).limited_by(&limit).hub_apps.is_none());
+        assert!(parse(&["mcp:endpoints:*"])
+            .limited_by(&limit)
+            .scripts
+            .is_empty());
+        assert!(parse(&["mcp:all", "mcp:hub:slack"])
+            .limited_by(&limit)
+            .hub_apps
+            .is_none());
     }
-
 
     #[test]
     fn test_parse_legacy_scopes() {

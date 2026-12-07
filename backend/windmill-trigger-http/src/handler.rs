@@ -250,6 +250,14 @@ pub async fn create_many_http_triggers(
     Json(mut new_http_triggers): Json<Vec<TriggerData<HttpConfigRequest>>>,
 ) -> Result<(StatusCode, String)> {
     // Admin check for instance-wide routes is done per-trigger in insert_new_trigger_into_db
+    windmill_common::workspaces::require_deploy_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
 
     let handler = HttpTrigger;
 

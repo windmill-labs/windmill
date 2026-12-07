@@ -6,6 +6,7 @@
 	import Toggle from './Toggle.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
 	import PkceToggle from './PkceToggle.svelte'
+	import SsoLogoutUrl from './SsoLogoutUrl.svelte'
 
 	interface Props {
 		value: any
@@ -81,6 +82,7 @@
 				/>
 			</label>
 			<PkceToggle bind:pkce={value['pkce']} />
+			<SsoLogoutUrl bind:logoutUrl={value['logout_url']} />
 		</SettingCard>
 	{/if}
 </div>

@@ -141,6 +141,8 @@ the debug service. Where two names are listed the first wins; a worker reads the
 | `SSL_CERT_DIR` | Directory of certificates, forwarded to uv as-is. Replaces uv's roots the same way the bundle does, so a directory holding only a private CA leaves public indexes untrusted | - |
 | `PY_NATIVE_CERT` / `UV_SYSTEM_CERTS` | `true` to also trust the platform certificate store (`--system-certs`) | false |
 | `UV_HTTP_TIMEOUT` | uv HTTP request timeout, in seconds | uv's own default |
+| `UV_HTTP_RETRIES` | How many times uv retries a failed request, with exponential backoff | uv's own default (3) |
+| `BUN_CONFIG_HTTP_RETRY_COUNT` | How many times `bun install` retries a failed request. Bun waits barely at all between attempts, so this rides out only a momentary failure | bun's own default (5) |
 | `DAP_REGISTRY_CONFIG_TIMEOUT_MS` | How long to wait on the settings fetch before installing without it | 10000 |
 
 `PY_INDEX_URL` / `PIP_INDEX_URL` and `PY_EXTRA_INDEX_URL` / `PIP_EXTRA_INDEX_URL`, along with

@@ -220,7 +220,7 @@ pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30453/sync-script-to-git-repo
 /// ignores the slug, so the slug is kept free of characters that would be
 /// percent-encoded into the run URL (a `:` becomes `%3A`, which some hardened
 /// reverse proxies reject as double-encoding when the client re-encodes it).
-pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30451/git-sync-init-repository-windmill";
+pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30627/git-sync-init-repository-windmill";
 
 /// Hub script that reviews a pull request with the workspace's AI (`ai_review_prs`): clones
 /// the base branch, fetches the pull request's head and runs `wmill review --json` from the
@@ -1657,13 +1657,11 @@ pub async fn check_password_login_allowed(
 ) -> Result<()> {
     let memberships = sqlx::query!(
         r#"SELECT u.workspace_id, u.username,
-                  COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
+                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS "groups!"
            FROM usr u
-           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.email = $1 AND NOT u.is_service_account
              AND EXISTS (SELECT 1 FROM workspace_protection_rule r
-                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)
-           GROUP BY u.workspace_id, u.username"#,
+                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)"#,
         email,
         ProtectionRules::REQUIRE_SSO.bits(),
     )
@@ -1723,6 +1721,20 @@ pub async fn check_deploy_rules(
         }
     }
     Ok(RuleCheckResult::Allowed)
+}
+
+/// [`check_deploy_rules`] as a `PermissionDenied` error when a rule blocks the caller.
+pub async fn require_deploy_allowed(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    db: &DB,
+) -> Result<()> {
+    match check_deploy_rules(workspace_id, username, user_groups, is_admin, db).await? {
+        RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
+        RuleCheckResult::Allowed => Ok(()),
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq)]
@@ -4179,6 +4191,90 @@ async fn transform_json_unchecked(
     };
 
     Ok(value)
+}
+
+/// The columns still narrower than an email can be. Not migrated: changing a column's length
+/// fails every statement a live process prepared returning it, until its connection closes, so
+/// every query returning one of them must select it as `::text`. `capture_config.owner` holds a
+/// username and is widened only so that every owner column has one width.
+const EMAIL_COLUMNS: [(&str, &str); 4] = [
+    ("workspace", "owner"),
+    ("capture_config", "owner"),
+    ("workspace_settings", "slack_email"),
+    ("usage", "id"),
+];
+const EMAIL_COLUMN_WIDTH: i32 = 255;
+static EMAIL_COLUMNS_WIDENED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn email_columns_widen_pending() -> bool {
+    !EMAIL_COLUMNS_WIDENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The [`EMAIL_COLUMNS`] narrower than [`EMAIL_COLUMN_WIDTH`].
+pub async fn narrow_email_columns<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+) -> Result<Vec<(String, String)>> {
+    let (tables, columns): (Vec<&str>, Vec<&str>) = EMAIL_COLUMNS.iter().copied().unzip();
+    // varchar's typmod is its length + 4, -1 when unbounded.
+    Ok(sqlx::query_as(
+        "SELECT c.table_name, c.column_name FROM UNNEST($1::text[], $2::text[]) AS c(table_name, column_name)
+         JOIN pg_attribute a ON a.attrelid = c.table_name::regclass AND a.attname = c.column_name
+         WHERE a.atttypmod >= 0 AND a.atttypmod - 4 < $3",
+    )
+    .bind(&tables)
+    .bind(&columns)
+    .bind(EMAIL_COLUMN_WIDTH)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Widen the [`EMAIL_COLUMNS`] once every live process reads them as text.
+pub async fn widen_email_columns(db: &DB) -> Result<()> {
+    if !email_columns_widen_pending()
+        || !crate::min_version::MIN_VERSION_SUPPORTS_EMAIL_COLUMN_WIDENING.met_conservatively()
+        || crate::db::process_uptime() < crate::db::PREVIOUS_RELEASE_ROLLOUT_UPTIME
+    {
+        return Ok(());
+    }
+    let narrow = narrow_email_columns(db).await?;
+    if !narrow.is_empty() {
+        tracing::info!("widening {narrow:?} to VARCHAR({EMAIL_COLUMN_WIDTH})");
+        // One transaction per column: a shared one would keep the tables already altered locked
+        // while it waits for the next. Queued behind a long transaction, an ALTER blocks every
+        // read of its table meanwhile, hence the lock timeout.
+        let mut widened_any = false;
+        let mut result = Ok(());
+        for (table, column) in &narrow {
+            let altered: Result<()> = async {
+                let mut tx = db.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '3s'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({EMAIL_COLUMN_WIDTH})"
+                ))
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            .await;
+            match altered {
+                Ok(()) => widened_any = true,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if widened_any {
+            crate::db::retire_connections_opened_before_now();
+        }
+        result?;
+    }
+    EMAIL_COLUMNS_WIDENED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 #[cfg(test)]

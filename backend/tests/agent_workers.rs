@@ -716,7 +716,7 @@ async fn test_agent_worker_volume_release(db: Pool<Postgres>) -> anyhow::Result<
     .fetch_optional(&db)
     .await?
     .flatten();
-    assert_eq!(leased.as_deref(), Some("test-worker-2"));
+    assert_eq!(leased.as_deref(), Some("u/test-user/test-worker-2"));
 
     // Release without commit (simulating error path)
     let resp = http

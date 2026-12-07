@@ -1502,6 +1502,9 @@ pub async fn install_bun_lockfile(
         if let Some(registry) = registry_env.as_ref() {
             cmd.env("NPM_CONFIG_REGISTRY", registry);
         }
+        if let Some(retries) = crate::worker::BUN_CONFIG_HTTP_RETRY_COUNT.as_ref() {
+            cmd.env("BUN_CONFIG_HTTP_RETRY_COUNT", retries);
+        }
         cmd.args(&args)
             .args(extra_args)
             .stdout(Stdio::piped())
@@ -3728,6 +3731,12 @@ pub async fn handle_wac_v2_output(
             // and the DB row hasn't been updated yet — use those instead so child
             // re-runs of the parent see the post-preprocessor args.
             let parent_args: HashMap<String, Box<RawValue>> = if let Some(pre) = preprocessed_args {
+                // The preprocessor read the trigger's payload, and inline tasks re-run the
+                // workflow on these args, resolving their references as its identity.
+                let pre = &windmill_common::variables::omit_untrusted_interpolation(
+                    pre.clone(),
+                    windmill_common::variables::UNRESOLVED_RESOURCE,
+                );
                 // Single pass: parse each raw value into a serde_json::Value for
                 // checkpoint.input_args, and clone the Box<RawValue> for the
                 // returned HashMap. A parse failure surfaces as an error rather
@@ -3977,6 +3986,27 @@ pub async fn handle_wac_v2_output(
                     // "inline" — re-run parent with _executing_key
                     _ => (ChildRunnable::Parent, None),
                 };
+
+                // The workflow received its own args resolved, so a reference in a task's
+                // args was produced by its code, and the task would resolve it as the
+                // workflow's identity.
+                if !matches!(runnable, ChildRunnable::Parent) {
+                    let no_inputs = HashMap::new();
+                    let sources = windmill_common::variables::ReferenceSources::new(&no_inputs);
+                    for (k, v) in &step.args {
+                        if let Some(r) = sources.built_reference(&v.to_string(), None) {
+                            return Err(error::Error::ExecutionErr(format!(
+                                "Task `{}`, argument `{k}`: {}",
+                                step.name,
+                                r.describe(
+                                    "the workflow task was passed",
+                                    "not resolved in the arguments of a workflow's task",
+                                    "Pass the value itself, or "
+                                )
+                            )));
+                        }
+                    }
+                }
 
                 // A target runnable that opts into on-behalf-of runs under its own
                 // identity, never the caller's, so a step that reaches it through a

@@ -43,9 +43,12 @@ use windmill_ai::providers::{
 };
 use windmill_ai::proxy::{
     fim::maybe_transform_fim_request, proxy_execution_mode, validate_proxy_path, ProxyBuildArgs,
-    ProxyExecutionMode, ProxyRequest,
+    ProxyExecutionMode, ProxyRequest, AI_SETTINGS_ONLY_HEADER,
 };
-use windmill_ai::retry::send_with_retries;
+use windmill_ai::request_overrides::{
+    apply_request_overrides_to_proxied_body, parse_request_overrides,
+};
+use windmill_ai::retry::{send_error, send_with_retries};
 use windmill_ai::types::{OpenAIContent, OpenAIMessage};
 use windmill_ai::vertex_workload_identity::{
     check_vertex_base_url, exchange_oidc_token, GcpAccessToken, VertexWorkloadIdentity,
@@ -272,6 +275,8 @@ struct AIStandardResource {
     /// The account of a `cloudflare` resource, which its Workers AI URL is built from.
     #[serde(default, deserialize_with = "empty_string_as_none")]
     account_id: Option<String>,
+    #[serde(default)]
+    request_overrides: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -461,6 +466,12 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity,
                 platform,
                 custom_headers,
+                request_overrides: if *provider == AIProvider::CustomAI {
+                    parse_request_overrides(resource.request_overrides.as_ref())?
+                } else {
+                    Default::default()
+                },
+                windmill_ai_proxy: false,
             })
         }
         AIResource::AnthropicFederated(resource) => {
@@ -501,6 +512,8 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity: None,
                 platform: AIPlatform::Standard,
                 custom_headers: HashMap::new(),
+                request_overrides: Default::default(),
+                windmill_ai_proxy: false,
             })
         }
         AIResource::OAuth(resource) => {
@@ -528,6 +541,8 @@ async fn resolve_provider_credentials(
                 vertex_workload_identity: None,
                 platform: AIPlatform::Standard,
                 custom_headers: HashMap::new(),
+                request_overrides: Default::default(),
+                windmill_ai_proxy: false,
             })
         }
     }
@@ -1106,6 +1121,11 @@ pub struct AIConfig {
     /// workspace's own row like `copilot_disabled`, its resource from that workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchConfig>,
+    /// Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents and
+    /// eval judges included); other callers of the proxy are not restricted. Set on the instance,
+    /// it applies to the workspaces running on the instance's providers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_models_in_flows_disabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1250,7 +1270,9 @@ async fn configured_credentials(
         .providers
         .as_mut()
         .and_then(|providers| providers.remove(provider))
-        .ok_or_else(|| Error::BadRequest(format!("Provider {:?} not configured", provider)))?;
+        .ok_or_else(|| {
+            Error::BadRequest(format!("{provider:?} is not configured in the AI settings"))
+        })?;
     let resource_path = provider_config.resource_path;
     if resource_path.is_empty() {
         return Err(Error::BadRequest("Resource path is empty".to_string()));
@@ -1888,7 +1910,7 @@ async fn complete(
     let base_url = credentials.base_url.clone();
     let mut query_builder = create_query_builder(&credentials, &model.model);
     if query_builder.supports_chat_completions_fallback(&base_url)
-        && is_chat_completions_only(&base_url, &model.model)
+        && is_chat_completions_only(&credentials.provider, &base_url, &model.model)
     {
         query_builder = create_chat_completions_query_builder(&credentials);
     }
@@ -1988,6 +2010,8 @@ async fn global_proxy(
         vertex_workload_identity: None,
         platform: AIPlatform::Standard,
         custom_headers: HashMap::new(),
+        request_overrides: Default::default(),
+        windmill_ai_proxy: false,
     };
 
     let client = pinned_ai_client_for(&credentials.base_url).await?;
@@ -2057,6 +2081,51 @@ async fn global_proxy(
     Ok((status_code, headers, body))
 }
 
+/// The workspace's own switch, which holds even when its providers come from the instance, or
+/// the instance's when they do.
+async fn workspace_models_in_flows_disabled(db: &DB, w_id: &str) -> Result<bool> {
+    let Some((config, _, instance_revision)) = effective_ai_config(db, w_id).await? else {
+        return Ok(false);
+    };
+    // The revision, not the source workspace, marks the instance's config: `admins` runs on it too.
+    if config.workspace_models_in_flows_disabled || instance_revision.is_none() {
+        return Ok(config.workspace_models_in_flows_disabled);
+    }
+    let workspace_ai_config = sqlx::query_scalar!(
+        "SELECT ai_config FROM workspace_settings WHERE workspace_id = $1",
+        w_id
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(workspace_ai_config
+        .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
+        .is_some_and(|c| c.workspace_models_in_flows_disabled))
+}
+
+/// A call made with a job's token names that job, so the audit logs' job filter lists the AI
+/// requests of a run's steps.
+async fn audit_ai_request(db: &DB, authed: &ApiAuthed, w_id: &str, ai_path: &str) -> Result<()> {
+    let ai_config_path = format!("{ai_path:?}");
+    let job_id = authed.job_id.map(|id| id.to_string());
+    let mut params = HashMap::from([("ai_config_path", ai_config_path.as_str())]);
+    if let Some(job_id) = &job_id {
+        params.insert("job_id", job_id);
+    }
+    let mut tx = db.begin().await?;
+    audit_log(
+        &mut *tx,
+        authed,
+        "ai.request",
+        ActionKind::Execute,
+        w_id,
+        Some(&authed.email),
+        Some(params),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn proxy(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -2075,6 +2144,21 @@ async fn proxy(
         Some(provider) => AIProvider::try_from(provider.as_str())?,
         None => return Err(Error::BadRequest("Provider is required".to_string())),
     };
+
+    let settings_only = headers.contains_key(AI_SETTINGS_ONLY_HEADER);
+    if settings_only
+        && (headers.contains_key("X-Resource-Path") || headers.contains_key("X-Resource-Value"))
+    {
+        return Err(Error::BadRequest(
+            "A call that uses the AI settings can't name a resource".to_string(),
+        ));
+    }
+    if settings_only && workspace_models_in_flows_disabled(&db, &w_id).await? {
+        return Err(Error::BadRequest(
+            "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
+                .to_string(),
+        ));
+    }
 
     let forced_resource_path = headers
         .get("X-Resource-Path")
@@ -2158,6 +2242,11 @@ async fn proxy(
                 .map(|model| (configured, model));
             break 'cred credentials;
         }
+        if settings_only {
+            return Err(Error::BadRequest(format!(
+                "{provider:?} is not configured in the AI settings"
+            )));
+        }
         // Nothing configured: fall back to Windmill's free AI tier (EE-only) if a lent
         // key is set and both the user's one-time grant and the instance's daily cap have
         // room. Errors once the grant is spent, the day is capped, or the user already has
@@ -2185,6 +2274,15 @@ async fn proxy(
     resolve_anthropic_federated_credentials(&db, &w_id, &authed, &mut credentials).await?;
     resolve_vertex_workload_identity_credentials(&db, &w_id, &authed, &mut credentials).await?;
 
+    // Before the limits below, so an override cannot lift them.
+    if let Some(patched) = apply_request_overrides_to_proxied_body(
+        &method,
+        &ai_path,
+        &body,
+        &credentials.request_overrides,
+    )? {
+        body = Bytes::from(patched);
+    }
     // Free tier: pin the model and clamp max_tokens server-side before forwarding,
     // since the request body is otherwise client-controlled.
     if free_lease.is_some() {
@@ -2219,18 +2317,7 @@ async fn proxy(
 
     // Handle GoogleAI (Gemini) using the native Gemini API
     if matches!(proxy_mode, ProxyExecutionMode::NativeGoogleAi) {
-        let mut tx = db.begin().await?;
-        audit_log(
-            &mut *tx,
-            &authed,
-            "ai.request",
-            ActionKind::Execute,
-            &w_id,
-            Some(&authed.email),
-            Some([("ai_config_path", &format!("{:?}", ai_path)[..])].into()),
-        )
-        .await?;
-        tx.commit().await?;
+        audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
 
         let proxy_args = ProxyBuildArgs {
             method: &method,
@@ -2257,18 +2344,7 @@ async fn proxy(
     // Handle Bedrock-specific logic when the feature is enabled
     #[cfg(feature = "bedrock")]
     if matches!(proxy_mode, ProxyExecutionMode::NativeAwsBedrock) {
-        let mut tx = db.begin().await?;
-        audit_log(
-            &mut *tx,
-            &authed,
-            "ai.request",
-            ActionKind::Execute,
-            &w_id,
-            Some(&authed.email),
-            Some([("ai_config_path", &format!("{:?}", ai_path)[..])].into()),
-        )
-        .await?;
-        tx.commit().await?;
+        audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
 
         let response = handle_bedrock_proxy(&ProxyBuildArgs {
             method: &method,
@@ -2318,21 +2394,18 @@ async fn proxy(
         }
     };
 
-    let response = send_with_retries(request).await;
+    // An error status is passed through as the provider sent it, so the worker's own retries
+    // see its status and `retry-after`.
+    let response = if settings_only {
+        request
+            .send()
+            .await
+            .map_err(|e| send_error(e, "Failed to reach the AI provider"))
+    } else {
+        send_with_retries(request).await
+    };
 
-    let mut tx = db.begin().await?;
-
-    audit_log(
-        &mut *tx,
-        &authed,
-        "ai.request",
-        ActionKind::Execute,
-        &w_id,
-        Some(&authed.email),
-        Some([("ai_config_path", &format!("{:?}", ai_path)[..])].into()),
-    )
-    .await?;
-    tx.commit().await?;
+    audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
 
     let response = response?;
     let status_code = response.status();
@@ -2399,6 +2472,8 @@ mod tests {
             vertex_workload_identity: None,
             platform: AIPlatform::Standard,
             custom_headers: HashMap::new(),
+            request_overrides: Default::default(),
+            windmill_ai_proxy: false,
         }
     }
 

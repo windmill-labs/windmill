@@ -602,6 +602,9 @@ pub struct OAuthClient {
     pub grant_types: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pkce: Option<bool>,
+    /// The provider's `end_session_endpoint`, for OIDC RP-initiated logout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logout_url: Option<String>,
 
     /// Catch-all for provider-specific fields (e.g. Keycloak `org`, Okta `domain`/`custom`).
     #[serde(flatten)]
@@ -3376,6 +3379,7 @@ mod tests {
                         tenant: None,
                         grant_types: vec![],
                         pkce: None,
+                        logout_url: None,
                         extra: BTreeMap::new(),
                     }),
                 );

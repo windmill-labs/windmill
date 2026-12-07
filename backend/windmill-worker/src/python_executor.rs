@@ -154,18 +154,20 @@ use crate::{
     check_no_network_jailed,
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables, proto_str,
-        read_file, read_result, render_nsjail_rlimit_as, render_nsjail_rlimit_fsize,
-        resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars, start_child_process,
-        OccupancyMetrics, StreamNotifier, DEV_CONF_NSJAIL,
+        read_file, read_regular_file, read_result, render_nsjail_rlimit_as,
+        render_nsjail_rlimit_fsize, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
+        script_envars, start_child_process, JobStagingDir, OccupancyMetrics, StreamNotifier,
+        DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::handle_child,
     is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry,
+    worker::uv_http_envs,
     worker_utils::ping_job_status,
     PyV, DISABLE_NUSER, HOME_ENV, INDEX_CERT, NATIVE_CERT, NSJAIL_AVAILABLE, NSJAIL_PATH,
     NSJAIL_PY_RLIMIT_AS_MB, NSJAIL_RLIMIT_FSIZE_MB, PATH_ENV, PIP_EXTRA_INDEX_URL, PIP_INDEX_URL,
     PROXY_ENVS, PY_INSTALL_DIR, TRACING_PROXY_CA_CERT_PATH, TRUSTED_HOST, TZ_ENV, UV_CACHE_DIR,
-    UV_EXCLUDE_NEWER, UV_HTTP_TIMEOUT, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR,
+    UV_EXCLUDE_NEWER, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR,
 };
 use windmill_common::client::AuthedClient;
 
@@ -320,7 +322,10 @@ pub async fn uv_pip_compile(
 
     let file = "requirements.in";
 
-    write_file(job_dir, file, &requirements)?;
+    // uv runs (and, resolving an sdist, so does its build backend) in a directory of its own:
+    // only requirements.txt is taken back from it, so nothing it leaves there reaches job_dir.
+    let staging = JobStagingDir::new(job_dir, "lock").await?;
+    write_file(&staging.path, file, &requirements)?;
 
     {
         // Make sure we have python runtime installed
@@ -391,7 +396,7 @@ pub async fn uv_pip_compile(
         // setup.py). When sandboxing is on, confine that under nsjail exactly
         // like the install and run steps already are — otherwise it runs as the
         // worker, in the worker's namespaces, with the worker's env and tokens
-        // readable. The jail gets network to the index, the job dir writable,
+        // readable. The jail gets network to the index, the staging dir writable,
         // and the managed interpreter read-only.
         let mut child_cmd = if is_sandboxing_enabled() {
             let index_cert_mount = INDEX_CERT
@@ -408,7 +413,7 @@ pub async fn uv_pip_compile(
                 "lock.config.proto",
                 NSJAIL_CONFIG_LOCK_PY_CONTENT
                     .replace("{TIMEOUT}", &nsjail_timeout)
-                    .replace("{JOB_DIR}", job_dir)
+                    .replace("{STAGING_DIR}", &staging.path)
                     .replace("{PY_INSTALL_DIR}", &*PY_INSTALL_DIR)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                     .replace("{INDEX_CERT_MOUNT}", &index_cert_mount)
@@ -416,7 +421,7 @@ pub async fn uv_pip_compile(
                     .replace("#{DEV}", DEV_CONF_NSJAIL)
                     .replace(
                         "{TMP_MOUNT_BLOCK}",
-                        &resolve_nsjail_tmp_mount_block(job_dir).await,
+                        &resolve_nsjail_tmp_mount_block(&staging.path).await,
                     )
                     .as_str(),
             )?;
@@ -432,6 +437,7 @@ pub async fn uv_pip_compile(
                 .env("PATH", PATH_ENV.to_string())
                 .env("UV_PYTHON_INSTALL_DIR", PY_INSTALL_DIR.to_string())
                 .env("UV_INDEX_STRATEGY", uv_index_strategy)
+                .envs(uv_http_envs())
                 .envs(PROXY_ENVS.clone())
                 .args(nsjail_args)
                 .stdout(Stdio::piped())
@@ -440,12 +446,13 @@ pub async fn uv_pip_compile(
         } else {
             let mut child_cmd = Command::new(uv_cmd);
             child_cmd
-                .current_dir(job_dir)
+                .current_dir(&staging.path)
                 .env_clear()
                 .env("HOME", HOME_ENV.to_string())
                 .env("PATH", PATH_ENV.to_string())
                 .env("UV_PYTHON_INSTALL_DIR", PY_INSTALL_DIR.to_string())
                 .env("UV_INDEX_STRATEGY", uv_index_strategy)
+                .envs(uv_http_envs())
                 .envs(PROXY_ENVS.clone())
                 .args(&args)
                 .stdout(Stdio::piped())
@@ -535,10 +542,8 @@ pub async fn uv_pip_compile(
         })?;
     }
 
-    let path_lock = format!("{job_dir}/requirements.txt");
-    let mut file = File::open(path_lock).await?;
-    let mut req_content = "".to_string();
-    file.read_to_string(&mut req_content).await?;
+    let req_content = read_regular_file(&staging.entry("requirements.txt")).await?;
+    drop(staging);
     let lockfile = format!(
         "# py: {}\n{}",
         py_version.to_string(),
@@ -2427,9 +2432,7 @@ async fn spawn_uv_install(
         if *NATIVE_CERT {
             vars.push(("UV_SYSTEM_CERTS", "true"));
         }
-        if let Some(timeout) = UV_HTTP_TIMEOUT.as_ref() {
-            vars.push(("UV_HTTP_TIMEOUT", timeout.as_str()));
-        }
+        vars.extend(uv_http_envs());
 
         let _owner;
         if let Some(py_path) = py_path.as_ref() {
@@ -2533,9 +2536,7 @@ async fn spawn_uv_install(
         let mut envs = vec![("PATH", PATH_ENV.as_str())];
         envs.push(("HOME", HOME_ENV.as_str()));
         envs.push(("UV_INDEX_STRATEGY", uv_index_strategy));
-        if let Some(timeout) = UV_HTTP_TIMEOUT.as_ref() {
-            envs.push(("UV_HTTP_TIMEOUT", timeout.as_str()));
-        }
+        envs.extend(uv_http_envs());
         if let Some(mirror) = uv_python_install_mirror.as_ref() {
             envs.push(("UV_PYTHON_INSTALL_MIRROR", mirror));
         }

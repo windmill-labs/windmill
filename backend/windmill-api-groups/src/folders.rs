@@ -286,6 +286,7 @@ async fn create_folder(
         return Err(Error::PermissionDenied(msg));
     }
 
+    crate::refuse_name_with_leftovers(&authed, &db, &w_id, &format!("f/{}", ng.name)).await?;
     let mut tx = user_db.clone().begin(&authed).await?;
 
     if !VALID_FOLDER_NAME.is_match(&ng.name) {
@@ -672,9 +673,11 @@ async fn get_folder(
 }
 
 async fn exists_folder(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> JsonResult<bool> {
+    check_scopes(&authed, || format!("folders:read:f/{}", name))?;
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM folder WHERE name = $1 AND workspace_id = $2)",
         name,

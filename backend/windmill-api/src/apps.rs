@@ -55,6 +55,8 @@ use sqlx::{types::Uuid, FromRow};
 use std::str;
 use windmill_audit::audit_oss::{audit_log, AuditAuthorable};
 use windmill_audit::ActionKind;
+#[cfg(feature = "parquet")]
+use windmill_common::db::DbWithOptAuthed;
 use windmill_common::roles::{caller_capabilities, AuthorLevel};
 use windmill_common::{
     apps::{
@@ -63,10 +65,10 @@ use windmill_common::{
     },
     auth::{APP_EMBED_TOKEN_LABEL_PREFIX, RAW_APP_SDK_TOKEN_LABEL_PREFIX, TOKEN_PREFIX_LEN},
     cache,
-    db::{DbWithOptAuthed, UserDB},
+    db::{UserDB, UserDbWithAuthed},
     error::{to_anyhow, Error, JsonResult, Result},
     jobs::{
-        normalize_nul_in_args, resolve_delete_after_secs, runnable_ref_to_payload,
+        normalize_nul_in_args, resolve_delete_after_secs, runnable_ref_to_payload_with_rls,
         sanitize_untrusted_args, schedule_job_deletion, JobPayload, JobTriggerKind, RawCode,
         RunOrigin,
     },
@@ -89,7 +91,6 @@ use windmill_common::{
 };
 #[cfg(feature = "parquet")]
 use windmill_object_store::object_store_reexports::{Attribute, Attributes};
-use windmill_store::resources::get_resource_value_interpolated_internal;
 
 use windmill_api_auth::{
     create_token_internal, ensure_scopes_within_caller, forbid_elevated_job_token, NewToken,
@@ -2933,7 +2934,7 @@ async fn list_paths_from_workspace_runnable(
     Path((w_id, runnable_kind, path)): Path<(String, RunnableKind, StripPath)>,
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
-    let runnables = sqlx::query_scalar!(
+    let mut runnables = sqlx::query_scalar!(
         r#"SELECT a.path
             FROM workspace_runnable_dependencies wru 
             JOIN app a
@@ -2946,6 +2947,8 @@ async fn list_paths_from_workspace_runnable(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    let allowed = build_scope_path_predicate(&authed, "apps", "read");
+    runnables.retain(|p| allowed(p));
     Ok(Json(runnables))
 }
 
@@ -5424,16 +5427,25 @@ async fn execute_component(
             }
             // flow or script:
             (Some(runnable), None, None) => {
-                let origin = match opt_authed.as_ref() {
-                    Some(viewer) if caller_named_path => RunOrigin::NamedBy(viewer.to_authed_ref()),
+                let viewer = match opt_authed.as_ref() {
+                    Some(viewer) if caller_named_path => Some(viewer.to_authed_ref()),
                     None if caller_named_path => {
                         return Err(Error::NotAuthorized(
                             "Required to be authed in viewer mode".to_string(),
                         ))
                     }
-                    _ => RunOrigin::Deployed,
+                    _ => None,
                 };
-                runnable_ref_to_payload(&runnable, origin, &db, &w_id).await?
+                // A path the caller named is read through their RLS, as `/jobs/run/p` reads it:
+                // the app's policy vouches only for the runnables it declares.
+                let (origin, db_authed) = match viewer.as_ref() {
+                    Some(viewer) => (
+                        RunOrigin::NamedBy(viewer.clone()),
+                        Some(UserDbWithAuthed { db: user_db.clone(), authed: viewer }),
+                    ),
+                    None => (RunOrigin::Deployed, None),
+                };
+                runnable_ref_to_payload_with_rls(&runnable, origin, db_authed, &db, &w_id).await?
             }
             // inline script: "preview" mode, or run mode without an entry in the
             // `app_script` table (legacy `rawscript/<sha>`-keyed triggerables).
@@ -6024,9 +6036,11 @@ async fn upload_s3_file_from_app(
         // backward compatibility (no policy)
         // if no policy but logged in, use the user's auth to get the s3 resource. A guest
         // has no standing of its own to upload with, so without a policy it is refused
-        // exactly as an anonymous caller is.
-        if let Some(authed) = opt_authed
-            .filter(|a| !windmill_api_auth::scopes::has_guest_sentinel(a.scopes.as_deref()))
+        // exactly as an anonymous caller is. A scope-restricted token is refused too: it
+        // would write a key of its choosing with its owner's full S3 perms, which
+        // `job_helpers/*` refuses it.
+        if let Some(authed) =
+            opt_authed.filter(|a| windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref()))
         {
             let file_key = query
                 .file_key
@@ -6362,11 +6376,17 @@ async fn check_if_allowed_to_access_s3_file_from_app(
         }
     }
 
-    if matches!(policy.execution_mode(), ExecutionMode::Viewer) && !is_app_embed {
+    if matches!(policy.execution_mode(), ExecutionMode::Viewer)
+        && opt_authed.as_ref().map_or(true, |a| {
+            windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref())
+        })
+    {
         // Viewer mode: the on-behalf identity IS the viewer, so the downstream
         // get_workspace_s3_resource_and_check_paths already bounds the read by
-        // their own perms — no provenance gate (it would over-restrict). Embed
-        // tokens are excluded (untrusted app JS stays confined below).
+        // their own perms — no provenance gate (it would over-restrict). A
+        // scope-restricted token (embed, guest, `apps:read`/`apps:run`) is not its
+        // owner's full identity: the viewer's perms would exceed its scopes, so it
+        // stays confined by the gate below, as on `job_helpers/*`.
         return Ok(AppS3ReadIdentity::OnBehalf);
     }
 
@@ -6909,12 +6929,15 @@ async fn get_on_behalf_of(policy: &Policy, w_id: &str, db: &DB) -> Result<(Strin
 }
 
 async fn exists_app(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("apps:read:{}", path))?;
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM app WHERE path = $1 AND workspace_id = $2)",
-        path.to_path(),
+        path,
         w_id
     )
     .fetch_one(&db)
@@ -7027,36 +7050,18 @@ async fn build_args(
                 key.and_then(|x| x.clone().strip_prefix("$res:").map(|x| x.to_string()))
             {
                 if let Some(authed) = authed {
-                    let viewer = policy_granted_viewer(authed);
-                    let db_with_opt_authed =
-                        DbWithOptAuthed::from_authed(&viewer, db.clone(), Some(user_db.clone()));
-                    let res = get_resource_value_interpolated_internal(
-                        &db_with_opt_authed,
+                    let job_id = *job_id.get_or_insert_with(|| ulid::Ulid::new().into());
+                    let value = windmill_api_jobs::execution::resource_for_job(
+                        db,
+                        user_db,
+                        &policy_granted_viewer(authed),
                         w_id,
                         &path,
                         None,
-                        None,
-                        false,
+                        job_id,
                     )
                     .await?;
-                    if res.is_none() {
-                        return Err(Error::BadRequest(format!(
-                            "Resource {} not found or not allowed for viewer",
-                            path
-                        )));
-                    }
-                    let job_id = if let Some(job_id) = job_id {
-                        job_id
-                    } else {
-                        job_id = Some(ulid::Ulid::new().into());
-                        job_id.unwrap()
-                    };
-                    let mc = build_crypt_with_key_suffix(&db, &w_id, &job_id.to_string()).await?;
-                    let encrypted = encrypt(&mc, to_raw_value(&res.unwrap()).get());
-                    safe_args.insert(
-                        k.to_string(),
-                        to_raw_value(&format!("$encrypted:{encrypted}")),
-                    );
+                    safe_args.insert(k.to_string(), value);
                 } else {
                     return Err(Error::BadRequest(
                         "User resources are not allowed without being logged in".to_string(),

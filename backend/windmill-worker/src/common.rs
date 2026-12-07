@@ -200,6 +200,141 @@ pub async fn write_file_binary(dir: &str, path: &str, content: &[u8]) -> error::
     Ok(file)
 }
 
+/// Checks that each `{job_dir}/{rel}` that exists is a regular file reached through real
+/// directories, for files a jail config bind-mounts from the job dir: nsjail resolves a
+/// symlinked mount source on the host. A missing entry passes, for optional mounts.
+pub fn ensure_regular_job_files(job_dir: &str, rels: &[&str]) -> error::Result<()> {
+    for rel in rels {
+        let mut path = std::path::PathBuf::from(job_dir);
+        let mut components = Path::new(rel).components().peekable();
+        while let Some(c) = components.next() {
+            path.push(c);
+            let m = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            };
+            let ok = if components.peek().is_some() {
+                m.is_dir()
+            } else {
+                m.is_file()
+            };
+            if !ok {
+                return Err(Error::ExecutionErr(format!(
+                    "{} is not a regular file in the job directory",
+                    Path::new(job_dir).join(rel).display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads `path` as text, refusing anything but a regular file: a symlink at the final
+/// component is not followed, nor is a FIFO or device opened for a blocking read.
+pub async fn read_regular_file(path: &str) -> error::Result<String> {
+    let path = path.to_string();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+        }
+        let mut file = opts.open(&path).map_err(|e| {
+            Error::ExecutionErr(format!("{path} could not be opened as a regular file: {e}"))
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+        }
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content)
+    })
+    .await
+    .map_err(|e| Error::internal_err(format!("read task failed: {e}")))?
+}
+
+/// Copies `src` to `dst` (created or truncated, mode 0755 on unix), refusing anything but a
+/// regular file at `src` the way [`read_regular_file`] does. Callers check the directories
+/// leading to `src` with [`ensure_regular_job_files`].
+pub async fn copy_regular_file(src: &str, dst: &str) -> error::Result<()> {
+    let (src, dst) = (src.to_string(), dst.to_string());
+    tokio::task::spawn_blocking(move || {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        if std::fs::symlink_metadata(&src)?.file_type().is_symlink() {
+            return Err(Error::ExecutionErr(format!("{src} is not a regular file")));
+        }
+        let mut file = opts.open(&src).map_err(|e| {
+            Error::ExecutionErr(format!("{src} could not be opened as a regular file: {e}"))
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::ExecutionErr(format!("{src} is not a regular file")));
+        }
+        let mut out = std::fs::File::create(&dst)?;
+        std::io::copy(&mut file, &mut out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::internal_err(format!("copy task failed: {e}")))?
+}
+
+/// A fresh, uniquely named directory under `job_dir` for a phase that runs package code
+/// (dependency resolution, a build) to write into, so that phase never holds the job dir
+/// itself. The worker takes back only the files it expects (with [`read_regular_file`]), and
+/// the directory is removed on drop, without following links.
+pub struct JobStagingDir {
+    pub path: String,
+}
+
+impl JobStagingDir {
+    pub async fn new(job_dir: &str, prefix: &str) -> error::Result<Self> {
+        let path = format!("{job_dir}/.wm-{prefix}-{}", uuid::Uuid::new_v4().simple());
+        tokio::fs::create_dir(&path).await?;
+        Ok(Self { path })
+    }
+
+    pub fn entry(&self, name: &str) -> String {
+        format!("{}/{name}", self.path)
+    }
+}
+
+impl Drop for JobStagingDir {
+    fn drop(&mut self) {
+        let path = std::mem::take(&mut self.path);
+        // std's remove_dir_all unlinks symlinks rather than descending through them.
+        let remove = move || {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("could not remove staging dir {path}: {e}");
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(remove)),
+            Err(_) => remove(),
+        }
+    }
+}
+
 /// Returns true if any value in `vs` contains a `$var:`/`$jsonvar:`/`$res:`/`$encrypted:`
 /// reference that would need interpolation by `transform_json`. Cheap pre-check that
 /// callers can use to skip the DB roundtrip + clone path when nothing requires resolution.
@@ -400,9 +535,11 @@ pub async fn transform_json_value(
 
             let name = y.strip_prefix("$").unwrap();
 
+            // The job's token never becomes an argument: an argument is caller-controlled and the
+            // result echoes it back to the caller, who would hold the run-as identity's token.
             let value = variables
                 .iter()
-                .find(|x| x.0 == name)
+                .find(|x| x.0 == name && name != "WM_TOKEN")
                 .map(|x| x.1.clone())
                 .unwrap_or_else(|| y);
             Ok(json!(value))
@@ -687,7 +824,10 @@ pub(crate) async fn dedicated_job_env(
         ("WM_FLOW_JOB_ID", id(job.parent_job)),
         ("WM_ROOT_FLOW_JOB_ID", id(job.flow_innermost_root_job)),
         ("WM_ROOT_JOB_ID", get_root_job_id(job).to_string()),
-        ("WM_FLOW_STEP_ID", job.flow_step_id.clone().unwrap_or_default()),
+        (
+            "WM_FLOW_STEP_ID",
+            job.flow_step_id.clone().unwrap_or_default(),
+        ),
         ("WM_FLOW_PATH", flow_path.unwrap_or_default()),
         ("WM_TOKEN", token.to_string()),
         ("WM_EMAIL", job.permissioned_as_email.clone()),
@@ -2714,6 +2854,7 @@ impl StreamNotifier {
             SELECT fv.value->>'early_return' as "early_return"
             FROM v2_job j
             INNER JOIN flow_version fv ON fv.id = j.runnable_id
+                AND fv.workspace_id = j.workspace_id
             WHERE j.id = $1
             "#,
             root_job
@@ -3165,6 +3306,23 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn test_transform_keeps_token_reference_literal() {
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or("postgres://postgres:changeme@localhost:5432/windmill".to_string());
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        let conn = Connection::Sql(pool);
+        let client = test_client();
+        let job = test_job();
+
+        let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
+        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
+    }
+
     // A profile that loses `{ENVARS}` silently drops the script's env, since a
     // `replace` on a missing token does nothing. It must also precede every fixed
     // `envar:`, which overrides it the way it overrode the launcher's env.
@@ -3341,4 +3499,39 @@ pub(crate) fn validate_relative_path(path: &str, field_name: &str) -> error::Res
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod job_file_tests {
+    use super::{ensure_regular_job_files, read_regular_file};
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn job_files_reached_through_symlinks_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().join("job");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&job).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("f"), "kept").unwrap();
+        let job_dir = job.to_str().unwrap();
+
+        std::fs::write(job.join("args.json"), "{}").unwrap();
+        ensure_regular_job_files(job_dir, &["args.json", "absent.json"]).unwrap();
+        assert_eq!(
+            read_regular_file(&format!("{job_dir}/args.json"))
+                .await
+                .unwrap(),
+            "{}"
+        );
+
+        symlink(outside.join("f"), job.join("result.json")).unwrap();
+        assert!(ensure_regular_job_files(job_dir, &["result.json"]).is_err());
+        assert!(read_regular_file(&format!("{job_dir}/result.json"))
+            .await
+            .is_err());
+
+        symlink(&outside, job.join("out")).unwrap();
+        assert!(ensure_regular_job_files(job_dir, &["out/f"]).is_err());
+    }
 }

@@ -149,8 +149,9 @@ Symbols, not line numbers, are cited: they drift less.
   (demotion, deletion, an import's delete-and-reinsert), and evicts each through
   `notify_token_invalidation`. An email change does not fire it, since SCIM's rename leaves the
   tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
-  stores the `super_admin` request on its code and refresh rows, and each exchange re-checks
-  `password`. A new path minting a token must ask the same questions, or it reaches a different
+  stores the `super_admin` and `admin` requests on its code and refresh rows, and each exchange
+  re-checks `password`; `admin` is off unless the consent page's "Workspace admin rights" is on
+  (rows approved before the column existed keep it on). A new path minting a token must ask the same questions, or it reaches a different
   set of workspaces than the others. What withholding admin costs is reported, not enforced,
   in `windmill-api/src/admin_reliance.rs`: `POST /tokens/admin_reliance` lists what a token of
   given scopes reaches only through the caller's admin role (the token forms and the inspector
@@ -177,7 +178,13 @@ Symbols, not line numbers, are cited: they drift less.
 - **Every superadmin route refuses a job token**: `require_super_admin`
   (`windmill-api-auth/src/lib.rs`) errors on `authed.job_id.is_some()`. A script that needs
   `users/create`, `tokens/impersonate`, `set_login_type`, … must use a dedicated superadmin user
-  token stored as a secret, never `$WM_TOKEN`. Token scopes cannot narrow superadmin routes.
+  token stored as a secret, never `$WM_TOKEN`. Token scopes cannot narrow superadmin routes,
+  except `users:provision` (`windmill-api-auth/src/scopes.rs`): a superadmin token carrying it
+  reaches only an exact list of `/api/users/*` routes (exists, create, delete, login links,
+  onboarding profile, trial offer, the user list), whatever its other scopes, and creating,
+  deleting or linking a superadmin or devops account is refused, as is creating an address an
+  instance group would promote. A login link is a session as its account, so the token acts
+  as any ordinary account through one. Dropping the scope from a token counts as widening it.
 - **A job token lasts as long as its job**: the `jwt_` arm (`job_token_job_live`) accepts one
   only while its `job_id`, or a job up its `parent_job` chain, is in `v2_job_queue`, read through
   a 30 s cache, so it stops working within about a minute of the job ending. The ancestors are
@@ -213,7 +220,9 @@ Symbols, not line numbers, are cited: they drift less.
   authenticates a token itself instead of through the route layer must call
   `check_job_token_scope`. A restricted job never runs on a dedicated worker, which shares its
   process between jobs. `$var:`/`$res:` args are resolved through the API with the job's
-  own token, so they need read scopes. A deploy that omits the setting keeps the deployed value
+  own token, so they need read scopes. An AI agent or AI decision step on `$ai_settings` calls the AI
+  proxy with the job's token on every model call, so it needs `ai:write`; it is deliberately not an own-job
+  route, since it spends the workspace's AI budget. A deploy that omits the setting keeps the deployed value
   and `null` clears it, so an unaware client cannot drop a restriction; setting one is refused
   until every worker supports it, since an older worker mints without it. The OIDC
   `job_token_scopes` claim is the presented token's scopes, not the runnable's setting, so a

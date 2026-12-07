@@ -772,6 +772,21 @@ lazy_static::lazy_static! {
     /// Only forwarded when set; otherwise uv keeps its own default. Lets operators
     /// raise it for slow/contended private registries ("operation timed out").
     pub static ref UV_HTTP_TIMEOUT: Option<String> = non_empty_env("UV_HTTP_TIMEOUT");
+    /// How many times uv retries a failed registry request, with backoff (uv defaults to 3).
+    /// Forwarded like UV_HTTP_TIMEOUT, for registries that fail transiently.
+    pub static ref UV_HTTP_RETRIES: Option<String> = non_empty_env("UV_HTTP_RETRIES");
+    /// bun's counterpart of UV_HTTP_RETRIES (bun defaults to 5). Forwarded to installs only.
+    pub static ref BUN_CONFIG_HTTP_RETRY_COUNT: Option<String> = non_empty_env("BUN_CONFIG_HTTP_RETRY_COUNT");
+}
+
+/// The worker's uv HTTP settings, for uv invocations that run with a cleared environment.
+pub(crate) fn uv_http_envs<'a>() -> impl Iterator<Item = (&'a str, &'a str)> {
+    [
+        ("UV_HTTP_TIMEOUT", UV_HTTP_TIMEOUT.as_deref()),
+        ("UV_HTTP_RETRIES", UV_HTTP_RETRIES.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k, v)))
 }
 
 /// A variable declared but left empty (a common shape in compose/k8s manifests) must not
@@ -2922,6 +2937,44 @@ fn start_interactive_worker_shell(
             };
         }
     })
+}
+
+/// The host directory a `same_worker` step's jail binds as its shared directory. nsjail
+/// resolves a linked mount source on the host, so the source is taken only as one of the two
+/// shapes the worker creates: a real `{job_dir}{folder}/shared` directory, or a link from it
+/// to the parent flow's `{worker_dir}/{parent}/shared`, in which case that directory is the
+/// source.
+fn shared_dir_mount_source(
+    job_dir: &str,
+    folder: &str,
+    worker_dir: &str,
+    parent_job: Option<Uuid>,
+) -> error::Result<String> {
+    let path = format!("{job_dir}{folder}/shared");
+    let is_real_dir = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let parents_real = |p: &str| {
+        std::path::Path::new(p)
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(worker_dir) && *a != std::path::Path::new(worker_dir))
+            .all(|a| a.to_str().is_some_and(is_real_dir))
+    };
+    if is_real_dir(&path) && parents_real(&path) {
+        return Ok(path);
+    }
+    if let Some(parent) = parent_job {
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        if std::fs::read_link(&path).is_ok_and(|t| t == std::path::Path::new(&parent_shared))
+            && parents_real(&path)
+            && is_real_dir(&parent_shared)
+            && parents_real(&parent_shared)
+        {
+            return Ok(parent_shared);
+        }
+    }
+    Err(Error::ExecutionErr(format!(
+        "{path} is not a shared directory created by the worker"
+    )))
 }
 
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
@@ -5343,7 +5396,10 @@ pub async fn handle_queued_job(
             let flow_data = match preview_data {
                 Some(RawData::Flow(data)) => data,
                 // Not a preview: fetch from the cache or the database.
-                _ => cache::job::fetch_flow(db, &job.kind, job.runnable_id).await?,
+                _ => {
+                    cache::job::fetch_flow(db, &job.workspace_id, &job.kind, job.runnable_id)
+                        .await?
+                }
             };
             Box::pin(handle_flow(
                 job,
@@ -6069,6 +6125,7 @@ async fn handle_code_execution_job(
         JobKind::FlowScript => {
             arc_data = Box::pin(cache::flow::fetch_script(
                 conn,
+                &job.workspace_id,
                 FlowNodeId(script_hash()?.0),
             ))
             .await?;
@@ -6457,6 +6514,50 @@ mod byte_size_tests {
                 "format_byte_size({bytes}) = {rendered:?}, which names a different limit"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shared_dir_mount_source_tests {
+    use super::shared_dir_mount_source;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn shared_dir_resolves_only_to_a_worker_created_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker_dir = tmp.path().to_str().unwrap();
+        let parent = uuid::Uuid::new_v4();
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        std::fs::create_dir_all(&parent_shared).unwrap();
+        let elsewhere = format!("{worker_dir}/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let own = format!("{worker_dir}/own");
+        std::fs::create_dir_all(format!("{own}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&own, "", worker_dir, None).unwrap(),
+            format!("{own}/shared")
+        );
+
+        let child = format!("{worker_dir}/child");
+        std::fs::create_dir_all(&child).unwrap();
+        symlink(&parent_shared, format!("{child}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&child, "", worker_dir, Some(parent)).unwrap(),
+            parent_shared
+        );
+        assert!(shared_dir_mount_source(&child, "", worker_dir, None).is_err());
+
+        let other = format!("{worker_dir}/other");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(&elsewhere, format!("{other}/shared")).unwrap();
+        assert!(shared_dir_mount_source(&other, "", worker_dir, Some(parent)).is_err());
+
+        let linked_folder = format!("{worker_dir}/linked");
+        std::fs::create_dir_all(&linked_folder).unwrap();
+        std::fs::create_dir_all(format!("{elsewhere}/shared")).unwrap();
+        symlink(&elsewhere, format!("{linked_folder}/go")).unwrap();
+        assert!(shared_dir_mount_source(&linked_folder, "/go", worker_dir, None).is_err());
     }
 }
 
@@ -7009,10 +7110,15 @@ pub async fn run_language_executor(
         } else {
             ""
         };
+        let src = if crate::is_sandboxing_enabled() {
+            shared_dir_mount_source(job_dir, folder, worker_dir, job.parent_job)?
+        } else {
+            format!("{job_dir}{folder}/shared")
+        };
         format!(
             r#"
 mount {{
-    src: "{job_dir}{folder}/shared"
+    src: "{src}"
     dst: "/tmp{folder}/shared"
     is_bind: true
     rw: true
@@ -7616,7 +7722,21 @@ mount {{
                         "Inline execution is not yet supported for this language".to_string(),
                     ));
                 }
+                let workspace_lock = match lock {
+                    Some(_) => None,
+                    None => WorkspaceDependenciesPrefetched::extract(
+                        &code,
+                        language,
+                        &job.workspace_id,
+                        &None,
+                        job.runnable_path(),
+                        conn.clone(),
+                    )
+                    .await?
+                    .get_r()?,
+                };
                 Box::pin(handle_r_job(JobHandlerInputRlang {
+                    workspace_lock,
                     mem_peak,
                     canceled_by,
                     job,

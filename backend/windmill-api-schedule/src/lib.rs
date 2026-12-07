@@ -41,6 +41,7 @@ use windmill_common::{
         escape_ilike_pattern, not_found_if_none, paginate, Pagination, ScheduleType, StripPath,
     },
     worker::to_raw_value,
+    workspaces::require_deploy_allowed,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
 use windmill_queue::schedule::push_scheduled_job;
@@ -297,6 +298,14 @@ async fn create_schedule(
 ) -> Result<String> {
     check_scopes(&authed, || format!("schedules:write:{}", ns.path))?;
     reject_reserved_schedule_path(&ns.path)?;
+    require_deploy_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     // Stored as parsed: the next-run check, the monitor's re-arm, the run history and renames
     // all match the stored target exactly against job paths, which never start with `/`.
     let target = (!ns.script_path.is_empty())
@@ -593,6 +602,14 @@ async fn edit_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    require_deploy_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
 
     let authed = maybe_refresh_folders(&path, &w_id, authed, &db).await;
 
@@ -1183,9 +1200,11 @@ async fn get_schedule(
 }
 
 async fn exists_schedule(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
+    check_scopes(&authed, || format!("schedules:read:{}", path.to_path()))?;
     let mut tx = db.begin().await?;
     let res = windmill_queue::schedule::exists_schedule(&mut tx, w_id, path).await?;
     tx.commit().await?;
@@ -1219,10 +1238,21 @@ pub async fn set_enabled(
     Path((w_id, path)): Path<(String, StripPath)>,
     Json(payload): Json<SetEnabled>,
 ) -> Result<String> {
-    let mut tx = user_db.begin(&authed).await?;
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
+    if payload.enabled {
+        require_deploy_allowed(
+            &w_id,
+            &authed.username,
+            &authed.groups,
+            authed.is_admin,
+            &db,
+        )
+        .await?;
+    }
+    let mut tx = user_db.begin(&authed).await?;
 
     // Block enabling a schedule in a fork when an ancestor has the same path
     // (regardless of its enabled flag), unless force=true. Two enabled crons
@@ -1408,6 +1438,14 @@ async fn delete_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    require_deploy_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     let mut tx = user_db.begin(&authed).await?;
 
     clear_schedule(&mut tx, path, &w_id).await?;

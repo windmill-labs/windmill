@@ -87,8 +87,9 @@ mount {
 	rw: true
 }
 
+# A directory of its own, not the job dir, discarded after the install.
 mount {
-    src: "{JOB_DIR}"
+    src: "{STAGING_DIR}"
     dst: "/tmp"
     is_bind: true
     mandatory: false

@@ -19,7 +19,9 @@ use crate::{
     JobCompletedSender, PreviousResult, SameWorkerSender, SendResultPayload, StepFailureKind,
     UpdateFlow, KEEP_JOB_DIR,
 };
-use windmill_common::variables::{build_crypt_with_key_suffix, encrypt, WorkspaceCrypt};
+use windmill_common::variables::{
+    build_crypt_with_key_suffix, encrypt, ReferenceSources, WorkspaceCrypt,
+};
 
 use anyhow::Context;
 use async_once_cell::Lazy;
@@ -531,7 +533,8 @@ pub async fn update_flow_status_after_job_completion_internal(
          })?;
 
         let flow_data =
-            cache::job::fetch_flow_or_preview(db, &job_kind, script_hash, &flow, raw_flow).await?;
+            cache::job::fetch_flow_or_preview(db, w_id, &job_kind, script_hash, &flow, raw_flow)
+                .await?;
         let flow_value = flow_data.value();
 
         let module_step = Step::from_i32_and_len(old_status.step, old_status.modules.len());
@@ -1734,7 +1737,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         tx.commit().await?;
 
         if module_step.is_preprocessor_step() && success {
-            let tag_and_concurrency_key = get_tag_and_concurrency(&flow, db).await;
+            let tag_and_concurrency_key = get_tag_and_concurrency(&flow, w_id, db).await;
             let has_debouncing = flow_value
                 .debouncing_settings
                 .debounce_delay_s
@@ -3310,6 +3313,30 @@ impl FlowEnvSecrets {
     }
 }
 
+/// Refuses what `expr` computed when it holds a reference the job it feeds would resolve as the
+/// flow's identity, unless the expression spells it out or the flow's own inputs hold it: the
+/// expression may have built it from a step result or a resume payload.
+pub(crate) fn check_built_reference(
+    sources: &ReferenceSources<'_>,
+    produced: &RawValue,
+    expr: &str,
+    target: impl FnOnce() -> String,
+) -> error::Result<()> {
+    match sources.built_reference(produced.get(), Some(expr)) {
+        None => Ok(()),
+        Some(r) => Err(Error::ExecutionErr(format!(
+            "{}: {}",
+            target(),
+            r.describe(
+                "the expression produced",
+                "neither written in the expression nor passed as a flow input",
+                "Write it literally (at least up to its folder or user, as in \
+                 `$res:f/folder/${...}`), pass it as a flow input, or "
+            )
+        ))),
+    }
+}
+
 /// resumes should be in order of timestamp ascending, so that more recent are at the end
 #[instrument(level = "trace", skip_all)]
 async fn transform_input(
@@ -3325,8 +3352,10 @@ async fn transform_input(
     failure_context: Option<FailureContext>,
     by_id: &IdContext,
     client: &AuthedClient,
+    step_id: &str,
 ) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
     let mut mapped = HashMap::new();
+    let sources = ReferenceSources::new(&flow_args);
 
     let mut env = HashMap::new();
 
@@ -3384,6 +3413,9 @@ async fn transform_input(
                     Error::ExecutionErr(format!(
                         "Error during isolated evaluation of expression `{expr}`:\n{e:#}"
                     ))
+                })?;
+                check_built_reference(&sources, &v, expr, || {
+                    format!("Step `{step_id}`, input `{key}`")
                 })?;
                 let secrets = match env_refs {
                     Some(r) => Some(r.secrets().await?),
@@ -3845,7 +3877,8 @@ pub(crate) async fn enclosing_flow_preserves_step_tags(
         }
         let flow_data = match ancestor.kind {
             JobKind::Flow | JobKind::FlowNode => {
-                cache::job::fetch_flow(db, &ancestor.kind, ancestor.runnable_id).await?
+                cache::job::fetch_flow(db, workspace_id, &ancestor.kind, ancestor.runnable_id)
+                    .await?
             }
             JobKind::FlowPreview => cache::job::fetch_preview_flow(db, &ancestor.id, None).await?,
             // Its `runnable_id` is the wrapped runnable's, and its own flow never preserves tags.
@@ -4899,6 +4932,7 @@ async fn push_next_flow_job(
                     failure_context,
                     by_id,
                     client,
+                    &module.id,
                 )
                 .warn_after_seconds(3)
                 .await
@@ -5260,6 +5294,7 @@ async fn push_next_flow_job(
                         None,
                         &ctx,
                         client,
+                        &module.id,
                     )
                     .warn_after_seconds(3)
                     .await
@@ -5319,6 +5354,7 @@ async fn push_next_flow_job(
                             None,
                             &ctx,
                             client,
+                            &module.id,
                         )
                         .warn_after_seconds(3)
                         .await
@@ -6648,6 +6684,7 @@ async fn compute_next_flow_transform(
                     client,
                     &parallel,
                     db,
+                    &module.id,
                 )
                 .await?
             };
@@ -7231,6 +7268,7 @@ async fn next_forloop_status(
     client: &AuthedClient,
     parallel: &bool,
     db: &DB,
+    step_id: &str,
 ) -> Result<ForLoopStatus, Error> {
     let next_loop_status = match status_module {
         FlowStatusModule::WaitingForPriorSteps { .. }
@@ -7257,16 +7295,23 @@ async fn next_forloop_status(
                     context.insert("resume".to_string(), resume);
                     context.insert("approvers".to_string(), approvers);
 
-                    eval_timeout(
+                    let itered = eval_timeout(
                         expr.to_string(),
                         context,
-                        Some(arc_flow_job_args),
+                        Some(arc_flow_job_args.clone()),
                         flow_env,
                         Some(client),
                         Some(&by_id),
                         None,
                     )
-                    .await?
+                    .await?;
+                    check_built_reference(
+                        &ReferenceSources::new(&arc_flow_job_args),
+                        &itered,
+                        expr,
+                        || format!("Step `{step_id}`, iterator"),
+                    )?;
+                    itered
                 }
             };
             let itered = serde_json::from_str::<Vec<Box<RawValue>>>(itered_raw.get()).map_err(
@@ -7329,16 +7374,23 @@ async fn next_forloop_status(
                         context.insert("resume".to_string(), resume);
                         context.insert("approvers".to_string(), approvers);
 
-                        eval_timeout(
+                        let itered = eval_timeout(
                             expr.to_string(),
                             context,
-                            Some(arc_flow_job_args),
+                            Some(arc_flow_job_args.clone()),
                             flow_env,
                             Some(client),
                             Some(&by_id),
                             None,
                         )
-                        .await?
+                        .await?;
+                        check_built_reference(
+                            &ReferenceSources::new(&arc_flow_job_args),
+                            &itered,
+                            expr,
+                            || format!("Step `{step_id}`, iterator"),
+                        )?;
+                        itered
                     }
                     InputTransform::Ai => {
                         return Err(Error::ExecutionErr(format!(

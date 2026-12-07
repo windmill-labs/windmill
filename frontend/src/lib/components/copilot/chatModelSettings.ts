@@ -1,5 +1,6 @@
 import type { AIProvider } from '$lib/gen'
 import type { Item } from '$lib/utils'
+import type { Component } from 'svelte'
 import { REASONING_OFF } from './reasoningRegistry'
 
 /**
@@ -18,6 +19,8 @@ export type ModelChoice = {
 	label: string
 	/** Muted trailing text, e.g. the provider a resource speaks. */
 	hint?: string
+	/** Leading icon, e.g. the provider's logo. Takes `width`/`height` as well as `size`. */
+	icon?: Component
 	selected: boolean
 	onSelect: () => void
 }
@@ -56,8 +59,21 @@ export type ChatModelSettingsConfig = {
 	 * preference must not.
 	 */
 	topItems?: (close: () => void) => Item[]
+	/** The "Workspace | AI resource" switch above everything else, as in the step's picker. */
+	source?: {
+		onWorkspace: boolean
+		onSelect: (onWorkspace: boolean) => void
+		/** Both halves greyed out, with this on hover: the chat cannot change the source. */
+		fixedReason?: string
+		/** The Workspace half greyed out, with this on hover. */
+		workspaceDisabledReason?: string
+	}
+	/** Shown at the top, under the switch if there is one: the current pick will fail, and why. */
+	warning?: string
 	sections?: ChoiceSection[]
 	bottomItems?: (close: () => void) => Item[]
+	/** Called when the menu closes, e.g. to drop what was only being browsed. */
+	onClose?: () => void
 	/**
 	 * The thinking slider. The ladder is derived from the provider and model here rather
 	 * than by each caller, so a new provider's effort levels reach every chat at once.

@@ -25,6 +25,7 @@ use windmill_common::{
     db::UserDB,
     error::{Error, JsonResult, Result},
     runnable_ref::RunnableRef,
+    workspaces::require_deploy_allowed,
     DB,
 };
 
@@ -166,6 +167,14 @@ async fn create_native_trigger<T: External>(
     check_scopes(&authed, || {
         format!("native_triggers:write:{}", &data.script_path)
     })?;
+    require_deploy_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     check_run_scopes(
         &authed,
         &[RunnableRef::from_path(&data.script_path, data.is_flow)?],
@@ -308,6 +317,14 @@ async fn update_native_trigger_handler<T: External>(
     check_scopes(&authed, || {
         format!("native_triggers:write:{}", &data.script_path)
     })?;
+    require_deploy_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     check_run_scopes(
         &authed,
         &[RunnableRef::from_path(&data.script_path, data.is_flow)?],
@@ -626,6 +643,14 @@ async fn delete_native_trigger_handler<T: External>(
     Extension(user_db): Extension<UserDB>,
     Path((workspace_id, external_id)): Path<(String, String)>,
 ) -> Result<String> {
+    require_deploy_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     let lock = TriggerLock::acquire(&db, &workspace_id, service_name, &external_id).await?;
 
     let mut tx = user_db.begin(&authed).await?;
@@ -727,6 +752,17 @@ async fn set_native_trigger_enabled_handler<T: External>(
     Path((workspace_id, external_id)): Path<(String, String)>,
     Json(payload): Json<SetEnabledPayload>,
 ) -> Result<String> {
+    // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
+    if payload.enabled {
+        require_deploy_allowed(
+            &workspace_id,
+            &authed.username,
+            &authed.groups,
+            authed.is_admin,
+            &db,
+        )
+        .await?;
+    }
     let mut tx = user_db.begin(&authed).await?;
 
     let existing = get_native_trigger(&mut *tx, &workspace_id, service_name, &external_id)

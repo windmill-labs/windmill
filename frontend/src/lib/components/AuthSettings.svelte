@@ -5,6 +5,7 @@
 	import OAuthSetting from '$lib/components/OAuthSetting.svelte'
 	import OktaSetting from './OktaSetting.svelte'
 	import PkceToggle from './PkceToggle.svelte'
+	import SsoLogoutUrl from './SsoLogoutUrl.svelte'
 	import Auth0Setting from './Auth0Setting.svelte'
 	import KeycloakSetting from './KeycloakSetting.svelte'
 	import CustomSso from './CustomSso.svelte'
@@ -495,6 +496,7 @@
 									{#if !windmillBuiltins.includes(k) && k != 'slack'}
 										<CustomSso bind:login_config={oauths[k]['login_config']} />
 										<PkceToggle bind:pkce={oauths[k]['pkce']} />
+										<SsoLogoutUrl bind:logoutUrl={oauths[k]['logout_url']} />
 									{/if}
 								</div>
 							</div>

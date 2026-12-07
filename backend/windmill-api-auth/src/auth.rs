@@ -158,6 +158,8 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
 pub fn invalidate_workspace_from_cache(w_id: &str) {
     AUTH_CACHE.retain(|(workspace_id, _), _| workspace_id != w_id);
     crate::API_AUTHED_CACHE.retain(|(workspace_id, _, _), _| workspace_id != w_id);
+    // Keyed by job id alone, so all of it goes: no job of the freed workspace may stay live.
+    JOB_LIVE_CACHE.clear();
 }
 
 #[derive(Clone)]
@@ -552,11 +554,17 @@ impl AuthCache {
             }
             _ => {
                 let t_hash = hash_token(token);
+                // A service-account session is bound to its workspace but also answers global
+                // routes (whoami, the workspace list) as its own email, which the UI needs. It is
+                // told apart by its owner, which no caller can set, not by its label alone, which
+                // `/users/tokens/create` does not reserve.
                 let user_o = sqlx::query!(
                     "UPDATE token SET last_used_at = now() WHERE
                         token_hash = $1
                         AND (expiration > NOW() OR expiration IS NULL)
-                        AND (workspace_id IS NULL OR workspace_id = $2)
+                        AND (workspace_id IS NULL OR workspace_id = $2
+                            OR ($2::text IS NULL AND owner IS NOT NULL
+                                AND starts_with(label, 'impersonation:')))
                     RETURNING owner, email, super_admin, scopes, label, read_only,
                         allowed_ips::text[] AS allowed_ips, admin",
                     t_hash,
@@ -602,9 +610,10 @@ impl AuthCache {
                                         } else {
                                             let row = sqlx::query!(
                                                 "SELECT is_admin, operator, workspace_role FROM usr where username = $1 AND \
-                                                 workspace_id = $2 AND disabled = false",
+                                                 workspace_id = $2 AND email = $3 AND disabled = false",
                                                 name,
-                                                &w_id.as_ref().unwrap()
+                                                &w_id.as_ref().unwrap(),
+                                                &email
                                             )
                                             .fetch_optional(&self.db)
                                             .await

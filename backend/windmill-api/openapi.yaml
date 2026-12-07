@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.897.0
+  version: 1.902.1
   title: Windmill API
 
   contact:
@@ -568,7 +568,10 @@ paths:
 
       responses:
         "200":
-          description: clear cookies and clear token (if applicable)
+          description: >
+            clear cookies and clear token (if applicable). When the session signed in
+            through an SSO provider configured with a `logout_url`, the body is that
+            provider's sign-out URL (OIDC RP-initiated logout) for the browser to open
           headers:
             Set-Cookie:
               schema:
@@ -30074,6 +30077,11 @@ paths:
           description: As a connection carrying the caller's superadmin rights, in every workspace of the instance.
           schema:
             type: boolean
+        - name: admin
+          in: query
+          description: As a connection carrying the caller's workspace admin rights, which decide whether the deploy rules hold an admin member. The role's MCP setting applies either way.
+          schema:
+            type: boolean
         - name: with_counts
           in: query
           description: Count the scripts and flows offered as tools.
@@ -33073,6 +33081,12 @@ components:
             workspace's own settings like `copilot_disabled`.
         web_search:
           $ref: "#/components/schemas/AIWebSearchConfig"
+        workspace_models_in_flows_disabled:
+          type: boolean
+          description: >-
+            Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents
+            and eval judges included); other callers of the AI proxy are not restricted. Set on
+            the instance, it applies to the workspaces running on the instance's providers.
 
     AIWebSearchConfig:
       type: object
@@ -33413,6 +33427,8 @@ components:
           $ref: "#/components/schemas/AIProviderModel"
         code_completion_model:
           $ref: "#/components/schemas/AIProviderModel"
+        workspace_models_in_flows_disabled:
+          type: boolean
       required:
         - providers
 
@@ -42385,11 +42401,14 @@ components:
         restricted:
           type: boolean
           description: With `build_and_run`, whether the caller's role still authors only some kinds, or the deploy rules block the caller.
-      required: [id, name, access, restricted]
+        admin:
+          type: boolean
+          description: The caller is an admin of this workspace, rights a connection may carry or not.
+      required: [id, name, access, restricted, admin]
 
     McpRoleSetting:
       type: object
-      description: The most a role's members may do through MCP, whatever their token grants (EE). Unset falls through to the layer below.
+      description: The most a role's members may do through MCP, whatever their token grants. Unset falls through to the layer below.
       properties:
         access:
           type: string
@@ -42405,6 +42424,10 @@ components:
           description: With `runnables`, flow paths, as for scripts.
           items:
             type: string
+        instructions:
+          type: string
+          maxLength: 2000
+          description: With `runnables`, sent to the AI client when it connects, after the server's own instructions. A request to the model, not a permission.
       required: [access]
 
     HubAccess:

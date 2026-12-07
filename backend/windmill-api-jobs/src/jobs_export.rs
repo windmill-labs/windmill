@@ -36,6 +36,9 @@ pub struct ExportableCompletedJob {
     pub permissioned_as: String,
     pub permissioned_as_email: String,
     pub kind: JobKind,
+    /// Exported for reference only: an id names a row of the exporting workspace, so an import
+    /// never stores one.
+    #[serde(skip_deserializing)]
     pub runnable_id: Option<i64>,
     pub runnable_path: Option<String>,
     pub parent_job: Option<Uuid>,
