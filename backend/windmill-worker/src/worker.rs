@@ -6393,7 +6393,11 @@ pub async fn write_module_files(
     job_dir: &str,
     modules: &std::collections::HashMap<String, ScriptModule>,
     base_dir: Option<&str>,
+    main_lang: Option<ScriptLang>,
 ) -> error::Result<()> {
+    // Checked again here, not only on save: modules saved before the rule existed, and
+    // preview modules, reach the worker too.
+    windmill_common::scripts::check_module_paths(main_lang, modules)?;
     // base_dir is derived from the runnable path, which on a preview run can
     // carry `..` traversal (it is not the validated module-map key). Reject it
     // before it is used to build any write target, otherwise a module could
@@ -6683,22 +6687,46 @@ mod write_module_files_tests {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         // Sentinel just outside job_dir that a successful traversal would create.
-        let outside = job.path().parent().unwrap().join("wm_escaped_marker");
+        let outside = job.path().parent().unwrap().join("wm_escaped_marker.py");
 
         let mut modules = HashMap::new();
-        modules.insert(
-            "wm_escaped_marker".to_string(),
-            module("* * * * * root id\n"),
-        );
+        modules.insert("wm_escaped_marker.py".to_string(), module("x = 1\n"));
 
         // base_dir derived from a preview path carrying `..` traversal.
-        let res = write_module_files(job_dir, &modules, Some("u/x/../../../../../..")).await;
+        let res = write_module_files(
+            job_dir,
+            &modules,
+            Some("u/x/../../../../../.."),
+            Some(ScriptLang::Python3),
+        )
+        .await;
         assert!(res.is_err(), "traversal base_dir must be rejected");
         assert!(!outside.exists(), "no file may be written outside job_dir");
     }
 
     #[tokio::test]
-    async fn relpath_traversal_is_skipped() {
+    async fn module_named_like_tool_config_is_refused_and_writes_nothing() {
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+
+        let ts = |c: &str| ScriptModule {
+            content: c.to_string(),
+            language: ScriptLang::Bun,
+            lock: None,
+        };
+        let modules = HashMap::from([
+            ("helper.ts".to_string(), ts("export const a = 1")),
+            ("bunfig.toml".to_string(), ts("preload = [\"./helper.ts\"]")),
+        ]);
+
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Bun)).await;
+        assert!(res.is_err());
+        assert!(!job.path().join("bunfig.toml").exists());
+        assert!(!job.path().join("helper.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn relpath_traversal_writes_nothing() {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         let outside = job.path().parent().unwrap().join("wm_relpath_escape.py");
@@ -6706,7 +6734,8 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("../wm_relpath_escape.py".to_string(), module("x = 1"));
 
-        write_module_files(job_dir, &modules, None).await.unwrap();
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Python3)).await;
+        assert!(res.is_err());
         assert!(!outside.exists());
     }
 
@@ -6718,9 +6747,14 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("pkg/sub/mod.py".to_string(), module("VALUE = 42"));
 
-        write_module_files(job_dir, &modules, Some("u/admin"))
-            .await
-            .unwrap();
+        write_module_files(
+            job_dir,
+            &modules,
+            Some("u/admin"),
+            Some(ScriptLang::Python3),
+        )
+        .await
+        .unwrap();
 
         let base = job.path().join("u/admin");
         assert_eq!(
@@ -6810,7 +6844,7 @@ pub async fn run_language_executor(
         };
         #[cfg(not(feature = "python"))]
         let base_dir: Option<String> = None;
-        write_module_files(job_dir, modules, base_dir.as_deref()).await?;
+        write_module_files(job_dir, modules, base_dir.as_deref(), language).await?;
     }
 
     if language == Some(ScriptLang::Postgresql) {

@@ -426,7 +426,8 @@ async fn build_go_binary(
     let staging = JobStagingDir::new(job_dir, "go-build").await?;
     // A module whose path starts with `go/` belongs to the module this builds.
     if let Some(modules) = modules {
-        crate::worker::write_module_files(&staging.path, modules, None).await?;
+        crate::worker::write_module_files(&staging.path, modules, None, Some(ScriptLang::Go))
+            .await?;
     }
     let module_dir = staging.entry("go");
     fs::create_dir_all(&module_dir).await?;

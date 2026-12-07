@@ -1919,6 +1919,9 @@ async fn create_script_internal<'c>(
     // script's manifest graph. Honouring a supplied one would skip it, leaving
     // the script with no graph — including on the UI paths that round-trip an
     // existing lock, like rename and unarchive.
+    if let Some(modules) = ns.modules.as_ref() {
+        windmill_common::scripts::check_module_paths(Some(ns.language), modules)?;
+    }
     if matches!(ns.language, ScriptLang::Dbt) {
         ns.lock = None;
         // A codebase is a bundle of JS/TS sources; a dbt script's project is

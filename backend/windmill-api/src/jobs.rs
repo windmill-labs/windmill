@@ -10371,6 +10371,12 @@ async fn run_preview_script(
     // code. Require the broad jobs:run scope, like other arbitrary-execution endpoints.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &preview.path)?;
+    if let Some(modules) = preview.modules.as_ref() {
+        windmill_common::scripts::check_module_paths(
+            Some(preview.language.unwrap_or(ScriptLang::Deno)),
+            modules,
+        )?;
+    }
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tag = run_query.tag.clone().or(preview.tag.clone());
     let obo = preview_on_behalf_of(&authed, preview.on_behalf_of.as_deref(), &w_id, &db).await?;
