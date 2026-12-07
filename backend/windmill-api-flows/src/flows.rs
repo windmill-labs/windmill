@@ -612,6 +612,7 @@ async fn validate_flow(
     }
 
     guard_flow_from_debounce_data(new_flow).await?;
+    windmill_common::worker::check_deno_enabled_in_value(w_id, &new_flow.value)?;
 
     let value = new_flow.parse_flow_value();
     if let Ok(value) = &value {

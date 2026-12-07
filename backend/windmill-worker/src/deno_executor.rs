@@ -180,7 +180,10 @@ async fn get_common_deno_proc_envs(
 /// A spawn failure only names Deno when Deno itself is the spawned executable; behind an
 /// isolation wrapper or a dedicated worker it surfaces as an opaque exit. A bare `DENO_PATH`
 /// is resolved through PATH at spawn time, so it is left to the spawn error.
-fn ensure_deno_installed() -> Result<()> {
+/// Every path that spawns Deno goes through here, so it also refuses a workspace where
+/// `DISABLE_DENO` turns the runtime off.
+fn ensure_deno_available(w_id: &str) -> Result<()> {
+    windmill_common::worker::check_deno_enabled(w_id)?;
     let path = std::path::Path::new(DENO_PATH.as_str());
     if path.is_absolute() && !path.exists() {
         return Err(deno_not_installed_error());
@@ -200,7 +203,7 @@ pub async fn generate_deno_lock(
     base_internal_url: &str,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
 ) -> error::Result<String> {
-    ensure_deno_installed()?;
+    ensure_deno_available(w_id)?;
     let _ = write_file(job_dir, "main.ts", code)?;
 
     let import_map_path = format!("{job_dir}/import_map.json");
@@ -327,7 +330,7 @@ pub async fn handle_deno_job(
     occupancy_metrics: &mut OccupancyMetrics,
     has_stream: &mut bool,
 ) -> error::Result<Box<RawValue>> {
-    ensure_deno_installed()?;
+    ensure_deno_available(&job.workspace_id)?;
     let annotations = TypeScriptAnnotations::parse(inner_content);
 
     if is_sandboxing_enabled() || annotations.sandbox {
@@ -903,7 +906,7 @@ pub async fn start_worker(
 
     use crate::common::build_envs_map;
 
-    ensure_deno_installed()?;
+    ensure_deno_available(w_id)?;
     let _ = write_file(job_dir, "main.ts", inner_content)?;
     let common_deno_proc_envs = get_common_deno_proc_envs(
         &token,

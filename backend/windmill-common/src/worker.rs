@@ -611,7 +611,55 @@ lazy_static::lazy_static! {
     // Features flags:
     pub static ref DISABLE_FLOW_SCRIPT: bool = std::env::var("DISABLE_FLOW_SCRIPT").ok().is_some_and(|x| x == "1" || x == "true");
 
+    pub static ref DISABLE_DENO: bool = std::env::var("DISABLE_DENO").ok().is_some_and(|x| x == "1" || x == "true");
+    static ref DISABLE_DENO_EXCEPT_WORKSPACES: Vec<String> = std::env::var("DISABLE_DENO_EXCEPT_WORKSPACES")
+        .map(|x| x.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect())
+        .unwrap_or_default();
+
     pub static ref ROOT_STANDALONE_BUNDLE_DIR: String = format!("{}/.windmill/standalone_bundle", std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()));
+}
+
+/// Refuses Deno in `w_id` when `DISABLE_DENO` turns the runtime off, unless the workspace is
+/// listed in `DISABLE_DENO_EXCEPT_WORKSPACES` (exact ids: a fork is not covered by its parent).
+pub fn check_deno_enabled(w_id: &str) -> error::Result<()> {
+    if *DISABLE_DENO && !DISABLE_DENO_EXCEPT_WORKSPACES.iter().any(|w| w == w_id) {
+        let msg = if *CLOUD_HOSTED {
+            "Deno is no longer supported on this instance. Convert this script to Bun (TypeScript), \
+             or contact support@windmill.dev for help migrating."
+        } else {
+            "Deno is disabled on this instance (DISABLE_DENO). Convert this script to Bun \
+             (TypeScript) or ask your instance administrator."
+        };
+        return Err(error::Error::BadRequest(msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Whether a flow or app value holds a Deno inline script at any depth. An inline script is an
+/// object carrying a string `content` and its `language`, the shape shared by flow `rawscript`
+/// modules and app inline scripts.
+fn has_deno_inline_script(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(o) => {
+            (o.get("language").and_then(|l| l.as_str()) == Some("deno")
+                && o.get("content").is_some_and(|c| c.is_string()))
+                || o.values().any(has_deno_inline_script)
+        }
+        serde_json::Value::Array(a) => a.iter().any(has_deno_inline_script),
+        _ => false,
+    }
+}
+
+/// `check_deno_enabled` for a flow or app value: refuses it when it holds a Deno inline script.
+pub fn check_deno_enabled_in_value(w_id: &str, value: &RawValue) -> error::Result<()> {
+    if check_deno_enabled(w_id).is_err() {
+        let parsed: serde_json::Value = serde_json::from_str(value.get())
+            .map_err(|e| error::Error::BadRequest(format!("invalid value: {e}")))?;
+        if has_deno_inline_script(&parsed) {
+            return check_deno_enabled(w_id);
+        }
+    }
+    Ok(())
 }
 
 lazy_static::lazy_static! {
@@ -3644,6 +3692,24 @@ pub fn try_parse_locked_python_version_from_requirements<S: AsRef<str>>(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn deno_inline_script_is_found_in_nested_flow_and_app_values() {
+        let flow = json!({"modules": [{"id": "a", "value": {"type": "forloopflow", "modules": [
+            {"id": "b", "value": {"type": "rawscript", "language": "deno", "content": "x"}}
+        ]}}]});
+        assert!(has_deno_inline_script(&flow));
+        let app = json!({"grid": [], "hiddenInlineScripts": [
+            {"inlineScript": {"language": "deno", "content": "x"}}
+        ]});
+        assert!(has_deno_inline_script(&app));
+        let bun_flow = json!({"modules": [{"id": "a", "value":
+            {"type": "rawscript", "language": "bun", "content": "x"}}]});
+        assert!(!has_deno_inline_script(&bun_flow));
+        // A component setting that merely names the language is not a script.
+        let code_display = json!({"configuration": {"language": "deno"}});
+        assert!(!has_deno_inline_script(&code_display));
+    }
 
     #[cfg(unix)]
     #[test]

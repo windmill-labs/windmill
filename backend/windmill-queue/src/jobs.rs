@@ -8029,6 +8029,10 @@ async fn push_inner<'c, 'd>(
         },
     };
 
+    if language == Some(ScriptLang::Deno) {
+        windmill_common::worker::check_deno_enabled(workspace_id)?;
+    }
+
     // Guard against an already-stored `concurrent_limit <= 0` reaching the queue: it would
     // register a zero-slot concurrency key and permanently block the job. Coerce it to
     // disabled before it is persisted onto the job row / concurrency key here.

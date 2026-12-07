@@ -3080,6 +3080,7 @@ async fn create_app_internal<'a>(
     if raw_app {
         validate_raw_app_path_keys(&app.value.0)?;
     }
+    windmill_common::worker::check_deno_enabled_in_value(w_id, &app.value.0)?;
     if caller_capabilities(&db, w_id, &authed).await?.apps == AuthorLevel::Compose {
         validate_operator_composed_app(
             &authed,
@@ -4091,6 +4092,9 @@ async fn update_app_internal<'a>(
         if let Some(value) = ns.value.as_ref() {
             validate_raw_app_path_keys(&value.0)?;
         }
+    }
+    if let Some(value) = ns.value.as_ref() {
+        windmill_common::worker::check_deno_enabled_in_value(w_id, &value.0)?;
     }
 
     if ns.policy.is_some() && ns.execution_mode.is_some() {
