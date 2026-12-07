@@ -399,16 +399,17 @@ async fn spawn_runner(
     tokio::fs::create_dir_all(&work_dir).await?;
     let result_path = format!("{work_dir}/result_{call_id}.out");
     let spill_cap = max_temp_directory_size();
+    let bigquery_credentials = crate::duckdb_executor::job_bigquery_credentials_path();
 
     let mut cmd = match mode {
         RunnerMode::Jailed => {
             let ext_dir = extension_dir();
             tokio::fs::create_dir_all(&ext_dir).await?;
-            let bigquery_mount = match std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-                Ok(p) if !p.is_empty() => format!(
+            let bigquery_mount = match &bigquery_credentials {
+                Some(p) => format!(
                     "mount {{\n    src: \"{p}\"\n    dst: \"{p}\"\n    is_bind: true\n    mandatory: false\n}}"
                 ),
-                _ => String::new(),
+                None => String::new(),
             };
             let config_name = format!("run.duckdb.{call_id}.config.proto");
             tokio::fs::write(
@@ -467,8 +468,8 @@ async fn spawn_runner(
     if let Some(cap) = &spill_cap {
         cmd.env("DUCKDB_MAX_TEMP_DIRECTORY_SIZE", cap);
     }
-    if let Ok(v) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-        cmd.env("GOOGLE_APPLICATION_CREDENTIALS", v);
+    if let Some(p) = &bigquery_credentials {
+        cmd.env("GOOGLE_APPLICATION_CREDENTIALS", p);
     }
     // An `Install` request only fetches extensions, a dependency install that keeps the proxy.
     if matches!(req.mode, RequestMode::Install) || crate::passes_proxy_to_jobs() {
