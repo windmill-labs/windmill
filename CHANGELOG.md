@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.902.1](https://github.com/windmill-labs/windmill/compare/v1.902.0...v1.902.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* build C# scripts in a staging directory and verify the shared directory before mounting it ([#12919](https://github.com/windmill-labs/windmill/issues/12919)) ([896eca1](https://github.com/windmill-labs/windmill/commit/896eca148722377602bea4a6ebbc7514a7c29119))
+* keep a local copy of directory caches pushed to the object store ([#12918](https://github.com/windmill-labs/windmill/issues/12918)) ([c2d2cd8](https://github.com/windmill-labs/windmill/commit/c2d2cd85a1441f438d8b508cb6f3a663d7eec5c9))
+
 ## [1.902.0](https://github.com/windmill-labs/windmill/compare/v1.901.0...v1.902.0) (2026-12-07)
 
 
