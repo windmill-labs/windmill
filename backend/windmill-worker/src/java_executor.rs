@@ -6,7 +6,6 @@ use std::{
 
 use crate::global_cache::save_cache;
 use anyhow::{anyhow, bail};
-use async_recursion::async_recursion;
 use itertools::Itertools;
 use serde_json::value::RawValue;
 use tokio::{
@@ -15,10 +14,12 @@ use tokio::{
     process::Command,
 };
 use uuid::Uuid;
+#[cfg(windows)]
+use windmill_common::worker::copy_dir_recursively;
 use windmill_common::{
     error::{self, Error},
     utils::calculate_hash,
-    worker::{copy_dir_recursively, write_file, Connection},
+    worker::{write_file, Connection},
 };
 use windmill_parser::Arg;
 use windmill_parser_java::parse_java_sig_meta;
@@ -35,8 +36,8 @@ use crate::{
     read_ee_registry_with_workspace_override,
     universal_pkg_installer::{par_install_language_dependencies_all_at_once, RequiredDependency},
     worker_utils::JobPingHeartbeat,
-    COURSIER_CACHE_DIR, DISABLE_NUSER, JAVA_CACHE_DIR, JAVA_HOME_DIR, JAVA_REPOSITORY_DIR,
-    MAVEN_REPOS, NO_DEFAULT_MAVEN, NSJAIL_PATH, PATH_ENV, PROXY_ENVS,
+    COURSIER_CACHE_DIR, DISABLE_NUSER, JAVA_CACHE_DIR, JAVA_HOME_DIR, MAVEN_REPOS,
+    NO_DEFAULT_MAVEN, NSJAIL_PATH, PATH_ENV, PROXY_ENVS,
 };
 use windmill_common::client::AuthedClient;
 
@@ -91,15 +92,15 @@ pub async fn handle_java_job<'a>(mut args: JobHandlerInput<'a>) -> Result<Box<Ra
 
     // --- Install ---
 
-    let classpath = install(&mut args, deps).await?;
+    let Installed { classpath, repository_dir } = install(&mut args, deps).await?;
 
     // --- Build .java files ---
     {
-        compile(&mut args, &classpath).await?;
+        compile(&mut args, &classpath, &repository_dir).await?;
     }
     // --- Run ---
     {
-        run(&mut args, &classpath).await?;
+        run(&mut args, &classpath, &repository_dir).await?;
     }
     // --- Retrieve results ---
     {
@@ -381,10 +382,66 @@ pub async fn resolve<'a>(
     Ok(lock)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Coordinate {
+    group: String,
+    artifact: String,
+    version: String,
+}
+
+impl Coordinate {
+    /// `group:artifact:version`, `group:artifact:type:version` or
+    /// `group:artifact:type:classifier:version`, as coursier writes them.
+    fn parse(coord: &str) -> Option<Self> {
+        let parts = coord.split(':').collect_vec();
+        if !(3..=5).contains(&parts.len()) {
+            return None;
+        }
+        let (group, artifact, version) = (parts[0], parts[1], parts[parts.len() - 1]);
+        [group, artifact, version]
+            .into_iter()
+            .all(is_coordinate_part)
+            .then(|| Coordinate {
+                group: group.to_owned(),
+                artifact: artifact.to_owned(),
+                version: version.to_owned(),
+            })
+    }
+
+    fn components(&self) -> Vec<&str> {
+        self.group
+            .split('.')
+            .chain([self.artifact.as_str(), self.version.as_str()])
+            .collect()
+    }
+}
+
+/// The directory a job's dependencies are installed in, one `<group as path>/<artifact>/
+/// <version>` directory each, and the only part of the java cache its compile and run sandboxes
+/// mount. Workspaces with registry overrides resolve against their own repositories, so they
+/// get a directory of their own. `artifacts` rather than `JAVA_REPOSITORY_DIR`, together with
+/// [`ARTIFACT_HANDLE_PREFIX`], keeps directories and object-store entries installed under an
+/// earlier layout from being taken as installed.
+fn repository_dir(w_id: &str, ws_suffix: &str) -> String {
+    if ws_suffix.is_empty() {
+        format!("{}/artifacts/shared", *JAVA_CACHE_DIR)
+    } else {
+        format!("{}/artifacts/ws/{w_id}", *JAVA_CACHE_DIR)
+    }
+}
+const ARTIFACT_HANDLE_PREFIX: &str = "artifact";
+
+struct Installed {
+    classpath: String,
+    repository_dir: String,
+}
+
 async fn install<'a>(
     JobHandlerInput { worker_name, job, conn, job_dir, .. }: &mut JobHandlerInput<'a>,
     deps: String,
-) -> Result<String, Error> {
+) -> Result<Installed, Error> {
+    let ws_suffix = crate::workspace_registry_cache_suffix(&job.workspace_id).await;
+    let repository_dir = repository_dir(&job.workspace_id, &ws_suffix);
     let deps = deps
         .lines()
         .map(|line| {
@@ -398,15 +455,20 @@ async fn install<'a>(
                         .all(is_coordinate_part) =>
                 {
                     let path = format!(
-                        "{}/{}/{artifact_id}/{version}",
-                        *JAVA_REPOSITORY_DIR,
+                        "{repository_dir}/{}/{artifact_id}/{version}",
                         group_id.replace(".", "/")
                     );
                     Ok(RequiredDependency {
                         path,
-                        _s3_handle: format!("{group_id}:{artifact_id}:{version}"),
+                        _s3_handle: format!(
+                            "{ARTIFACT_HANDLE_PREFIX}:{group_id}:{artifact_id}:{version}{ws_suffix}"
+                        ),
                         display_name: format!("{artifact_id}:{version}"),
-                        custom_payload: (),
+                        custom_payload: Coordinate {
+                            group: group_id.to_owned(),
+                            artifact: artifact_id.to_owned(),
+                            version: version.to_owned(),
+                        },
                     })
                 }
                 _ => anyhow::bail!("{line} is not parsable"),
@@ -437,7 +499,11 @@ async fn install<'a>(
     );
     let job_dir = job_dir.to_owned();
     let fetch_dir = format!("{}/tmp-fetch-{}", *JAVA_CACHE_DIR, Uuid::new_v4());
+    // the report lists the file coursier fetched for each coordinate; it sits beside the
+    // fetch dir so that it cannot be mistaken for a downloaded file
+    let report_path = format!("{fetch_dir}.json");
     let (cmd_fetch_dir, postinstall_fetch_dir) = (fetch_dir.clone(), fetch_dir.clone());
+    let (cmd_report_path, postinstall_report_path) = (report_path.clone(), report_path.clone());
     let installed = par_install_language_dependencies_all_at_once(
         deps,
         "java",
@@ -453,7 +519,9 @@ async fn install<'a>(
             });
             let artifacts = dependencies
                 .into_iter()
-                .map(|e| e._s3_handle)
+                .map(|RequiredDependency { custom_payload: c, .. }| {
+                    format!("{}:{}:{}", c.group, c.artifact, c.version)
+                })
                 .collect::<Vec<String>>();
             cmd.env_clear()
                 .current_dir(&job_dir)
@@ -498,6 +566,8 @@ async fn install<'a>(
                 &format!("{}", *JAVA_CONCURRENT_DOWNLOADS),
                 "--cache",
                 &cmd_fetch_dir,
+                "--json-output-file",
+                &cmd_report_path,
             ])
             .args(&repos)
             .arg("--intransitive")
@@ -517,10 +587,12 @@ async fn install<'a>(
             Ok(cmd)
         },
         async move |dependencies| {
-            Ok(
-                move_to_repository(&postinstall_fetch_dir, &*JAVA_REPOSITORY_DIR, &dependencies)
-                    .await?,
+            Ok(move_to_repository(
+                &postinstall_fetch_dir,
+                &postinstall_report_path,
+                &dependencies,
             )
+            .await?)
         },
         &job.id,
         &job.workspace_id,
@@ -538,108 +610,127 @@ async fn install<'a>(
         }
         _ => {}
     }
+    match tokio::fs::remove_file(&report_path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!("could not remove java fetch report {report_path}: {e}")
+        }
+        _ => {}
+    }
     installed?;
-    Ok(classpath)
+    Ok(Installed { classpath, repository_dir })
 }
 
-/// Copies every fetched artifact out of coursier's cache into the `<group as path>/<artifact>/
-/// <version>` location the classpath is built from. Coursier's cache is laid out as
-/// `<scheme>/<host>/<registry url path>/<group as path>/...`, so the depth at which the maven
-/// layout starts varies with the registry url and only the coordinate can be matched on.
+#[derive(serde::Deserialize)]
+struct FetchReport {
+    dependencies: Vec<FetchedArtifact>,
+}
+
+#[derive(serde::Deserialize)]
+struct FetchedArtifact {
+    coord: String,
+    file: Option<String>,
+}
+
+/// Whether `file` is where coursier caches an artifact of `coordinate`:
+/// `<fetch_dir>/<scheme>/<host>/<registry url path>/<group as path>/<artifact>/<version>/
+/// <artifact>-<version>[-<classifier>].<ext>`.
+fn is_artifact_of(fetch_dir: &Path, file: &Path, coordinate: &Coordinate) -> bool {
+    let Ok(below) = file.strip_prefix(fetch_dir) else {
+        return false;
+    };
+    let mut components = vec![];
+    for component in below.components() {
+        match component {
+            std::path::Component::Normal(c) => match c.to_str() {
+                Some(c) => components.push(c),
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    let Some((file_name, dir)) = components.split_last() else {
+        return false;
+    };
+    let expected_dir = coordinate.components();
+    let Some(rest) =
+        file_name.strip_prefix(&format!("{}-{}", coordinate.artifact, coordinate.version))
+    else {
+        return false;
+    };
+    let named_after_coordinate = match rest.strip_prefix('-') {
+        Some(classified) => classified
+            .split_once('.')
+            .is_some_and(|(classifier, ext)| !classifier.is_empty() && !ext.is_empty()),
+        None => rest.strip_prefix('.').is_some_and(|ext| !ext.is_empty()),
+    };
+    // at least a scheme and a host above the maven layout
+    named_after_coordinate && dir.len() >= expected_dir.len() + 2 && dir.ends_with(&expected_dir)
+}
+
+/// Installs each dependency from the file coursier's fetch report gives for its coordinate,
+/// into the `<group as path>/<artifact>/<version>` directory the classpath is built from. Only
+/// that file is installed, and only when it sits at the coordinate's own path in the fetch dir;
+/// a dependency the report does not give such a file for fails the whole install.
 async fn move_to_repository(
     fetch_dir: &str,
-    repository_dir: &str,
-    deps: &[RequiredDependency<()>],
+    report_path: &str,
+    deps: &[RequiredDependency<Coordinate>],
 ) -> anyhow::Result<()> {
-    struct Wanted {
-        coordinate: Vec<String>,
-        destination: String,
-        display_name: String,
-        found: bool,
-    }
+    let report: FetchReport = serde_json::from_slice(
+        &tokio::fs::read(report_path)
+            .await
+            .map_err(|e| anyhow!("could not read coursier's fetch report {report_path}: {e}"))?,
+    )
+    .map_err(|e| anyhow!("could not parse coursier's fetch report {report_path}: {e}"))?;
+    let fetch_dir = PathBuf::from(fetch_dir);
 
-    #[async_recursion]
-    async fn find_and_copy(
-        dir: &Path,
-        // components walked past below the fetch dir, compared against coordinates one component
-        // at a time so that windows' native separator cannot defeat the match
-        below: &mut Vec<String>,
-        wanted: &mut Vec<Wanted>,
-    ) -> anyhow::Result<()> {
-        if wanted.iter().all(|w| w.found) {
-            return Ok(());
-        }
-        let (mut subdirs, mut holds_artifact) = (vec![], false);
-        let mut entries = tokio::fs::read_dir(dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().await?.is_dir() {
-                subdirs.push((name, entry));
-            } else {
-                // coursier's own bookkeeping (`.<name>.checked`, `.<name>.error`, checksums) is
-                // dot-prefixed; only a downloaded artifact is not
-                holds_artifact |= !name.starts_with('.');
-            }
-        }
-        // a repository coursier probed and did not get the artifact from keeps a directory at the
-        // coordinate holding nothing but that bookkeeping, and default repositories are probed
-        // before the configured ones, so claiming the first match would cache an empty directory
-        // as the installed artifact
-        if holds_artifact {
-            if let Some(w) = wanted
-                .iter_mut()
-                .find(|w| !w.found && below.ends_with(&w.coordinate))
-            {
-                copy_dir_recursively(dir, &PathBuf::from(&w.destination))?;
-                w.found = true;
-                return Ok(());
-            }
-        }
-        for (name, entry) in subdirs {
-            below.push(name);
-            find_and_copy(&entry.path(), below, wanted).await?;
-            below.pop();
-        }
-        Ok(())
-    }
-
-    let mut wanted = deps
-        .iter()
-        .map(|RequiredDependency { path, display_name, .. }| {
-            let suffix = path
-                .strip_prefix(repository_dir)
-                .filter(|suffix| suffix.starts_with('/'))
-                .ok_or_else(|| anyhow!("Internal Error: {path} is not under {repository_dir}"))?;
-            Ok(Wanted {
-                coordinate: suffix
-                    .split('/')
-                    .filter(|component| !component.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-                destination: path.clone(),
-                display_name: display_name.clone(),
-                found: false,
+    let mut installs = vec![];
+    let mut missing = vec![];
+    for dep in deps {
+        let files = report
+            .dependencies
+            .iter()
+            .filter(|fetched| {
+                Coordinate::parse(&fetched.coord).as_ref() == Some(&dep.custom_payload)
             })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    // longest coordinate first: a group id ending in another one's coordinates (com.org.foo:bar
-    // over org.foo:bar) would otherwise be free to claim the shorter one's directory
-    wanted.sort_by_key(|w| std::cmp::Reverse(w.coordinate.len()));
-
-    find_and_copy(&PathBuf::from(fetch_dir), &mut vec![], &mut wanted).await?;
-
-    let missing = wanted
-        .iter()
-        .filter(|w| !w.found)
-        .map(|w| w.display_name.as_str())
-        .sorted()
-        .collect_vec();
+            .map(|fetched| fetched.file.as_deref().map(PathBuf::from))
+            .collect::<Option<Vec<_>>>()
+            .filter(|files| {
+                !files.is_empty()
+                    && files
+                        .iter()
+                        .all(|f| is_artifact_of(&fetch_dir, f, &dep.custom_payload))
+            });
+        match files {
+            Some(files) => installs.push((dep, files)),
+            None => missing.push(dep.display_name.as_str()),
+        }
+    }
     if !missing.is_empty() {
+        missing.sort();
         bail!(
             "the configured maven repositories did not serve: {}. \
-            Coursier reported success but no artifact for them was found in its cache.",
+            Coursier reported success but did not fetch an artifact for them at their own path.",
             missing.join(", ")
         );
+    }
+
+    for (dep, files) in installs {
+        match remove_dir_all(&dep.path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)?,
+            _ => {}
+        }
+        create_dir_all(&dep.path).await?;
+        for file in files {
+            let name = file
+                .file_name()
+                .ok_or_else(|| anyhow!("{} has no file name", file.display()))?;
+            copy_regular_file(
+                &file.to_string_lossy(),
+                &PathBuf::from(&dep.path).join(name).to_string_lossy(),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -659,6 +750,7 @@ async fn compile<'a>(
         ..
     }: &mut JobHandlerInput<'a>,
     classpath: &'a str,
+    repository_dir: &str,
 ) -> Result<(), Error> {
     // The cached artifact is the whole `target/` dir, and companion modules are written
     // into the job dir before this runs, so their content can land in it.
@@ -667,13 +759,12 @@ async fn compile<'a>(
         requirements_o: Option<&String>,
         modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
     ) -> String {
+        // length-prefixed so that no other split of the same bytes into code and lockfile
+        // shares the key
         let base = format!(
-            "{}{}",
-            code,
-            requirements_o
-                .as_ref()
-                .map(|x| x.to_string())
-                .unwrap_or_default()
+            "{}:{code}{}",
+            code.len(),
+            requirements_o.map(String::as_str).unwrap_or_default()
         );
         crate::worker::artifact_cache_name(base, modules)
     }
@@ -711,6 +802,7 @@ async fn compile<'a>(
             job_dir,
             inner_content,
             classpath,
+            repository_dir,
             worker_name,
             mem_peak,
             canceled_by,
@@ -753,6 +845,7 @@ async fn compile_in_staging_dir(
     job_dir: &str,
     inner_content: &str,
     classpath: &str,
+    repository_dir: &str,
     worker_name: &str,
     mem_peak: &mut i32,
     canceled_by: &mut Option<CanceledBy>,
@@ -786,7 +879,7 @@ async fn compile_in_staging_dir(
             "build.config.proto",
             &NSJAIL_CONFIG_BUILD_JAVA_CONTENT
                 .replace("{BUILD_DIR}", &staging.path)
-                .replace("{REPOSITORY_DIR}", &*JAVA_REPOSITORY_DIR)
+                .replace("{REPOSITORY_DIR}", repository_dir)
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{TIMEOUT}", &nsjail_timeout)
                 .replace("#{DEV}", DEV_CONF_NSJAIL)
@@ -923,6 +1016,7 @@ async fn run<'a>(
         ..
     }: &mut JobHandlerInput<'a>,
     classpath: &'a str,
+    repository_dir: &str,
 ) -> Result<(), Error> {
     let reserved_variables =
         get_reserved_variables(job, &client.token, conn, parent_runnable_path.clone()).await?;
@@ -985,9 +1079,8 @@ async fn run<'a>(
             "run.config.proto",
             &NSJAIL_CONFIG_RUN_JAVA_CONTENT
                 .replace("{JOB_DIR}", job_dir)
-                .replace("{CACHE_DIR}", &*JAVA_CACHE_DIR)
+                .replace("{REPOSITORY_DIR}", repository_dir)
                 .replace("{SHARED_MOUNT}", &shared_mount)
-                // .replace("{CACHED_TARGET}", &shared_mount)
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace(
                     "{TMP_MOUNT_BLOCK}",
@@ -1304,24 +1397,50 @@ class Wmill {
 mod tests {
     use super::*;
 
-    fn dep(
-        repository_dir: &str,
-        group_path: &str,
-        artifact: &str,
-        version: &str,
-    ) -> RequiredDependency<()> {
+    fn dep(repository_dir: &str, coord: &str) -> RequiredDependency<Coordinate> {
+        let c = Coordinate::parse(coord).unwrap();
         RequiredDependency {
-            path: format!("{repository_dir}/{group_path}/{artifact}/{version}"),
-            _s3_handle: format!("{}:{artifact}:{version}", group_path.replace("/", ".")),
-            display_name: format!("{artifact}:{version}"),
-            custom_payload: (),
+            path: format!(
+                "{repository_dir}/{}/{}/{}",
+                c.group.replace('.', "/"),
+                c.artifact,
+                c.version
+            ),
+            _s3_handle: coord.to_owned(),
+            display_name: format!("{}:{}", c.artifact, c.version),
+            custom_payload: c,
         }
     }
 
-    async fn touch(path: &str) {
+    async fn write(path: &str, content: &str) {
         let path = PathBuf::from(path);
         create_dir_all(path.parent().unwrap()).await.unwrap();
-        File::create(path).await.unwrap();
+        tokio::fs::write(path, content).await.unwrap();
+    }
+
+    async fn write_report(path: &str, entries: &[(&str, &str)]) {
+        let dependencies = entries
+            .iter()
+            .map(|(coord, file)| serde_json::json!({ "coord": coord, "file": file }))
+            .collect_vec();
+        write(
+            path,
+            &serde_json::json!({ "version": "0.1.0", "dependencies": dependencies }).to_string(),
+        )
+        .await;
+    }
+
+    async fn dir_listing(dir: &str) -> Vec<(String, String)> {
+        let mut entries = tokio::fs::read_dir(dir).await.unwrap();
+        let mut out = vec![];
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            out.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                tokio::fs::read_to_string(entry.path()).await.unwrap(),
+            ));
+        }
+        out.sort();
+        out
     }
 
     #[test]
@@ -1363,136 +1482,166 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn artifacts_are_found_whatever_the_registry_url_path_is() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fetch_dir = tmp.path().join("fetch").to_str().unwrap().to_owned();
-        let repository_dir = tmp.path().join("repository").to_str().unwrap().to_owned();
-
-        // maven central has a single url segment before the maven layout, a nexus repository two,
-        // and a root-hosted mirror none at all
-        touch(&format!("{fetch_dir}/https/repo1.maven.org/maven2/commons-cli/commons-cli/1.4/commons-cli-1.4.jar")).await;
-        touch(&format!("{fetch_dir}/https/nexus.local/repository/maven-public/com/google/code/gson/gson/2.8.9/gson-2.8.9.jar")).await;
-        touch(&format!("{fetch_dir}/https/maven.local/org/apache/commons/commons-lang3/3.8.1/commons-lang3-3.8.1.jar")).await;
-
-        let deps = vec![
-            dep(&repository_dir, "commons-cli", "commons-cli", "1.4"),
-            dep(&repository_dir, "com/google/code/gson", "gson", "2.8.9"),
-            dep(
-                &repository_dir,
-                "org/apache/commons",
-                "commons-lang3",
-                "3.8.1",
-            ),
-        ];
-
-        move_to_repository(&fetch_dir, &repository_dir, &deps)
-            .await
-            .unwrap();
-
-        for (dep, jar) in deps.iter().zip([
-            "commons-cli-1.4.jar",
-            "gson-2.8.9.jar",
-            "commons-lang3-3.8.1.jar",
-        ]) {
-            assert!(
-                metadata(format!("{}/{jar}", dep.path)).await.is_ok(),
-                "{} was not copied to {}",
-                dep.display_name,
-                dep.path
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn the_empty_directory_a_404_leaves_behind_does_not_claim_the_coordinate() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fetch_dir = tmp.path().join("fetch").to_str().unwrap().to_owned();
-        let repository_dir = tmp.path().join("repository").to_str().unwrap().to_owned();
-
-        // a repository that 404s is left with an empty directory at the coordinate. Each artifact
-        // is served by one of the two repositories and left empty under the other, so whichever
-        // one the walk reaches first, an empty directory precedes an artifact.
+    /// A fetch dir as coursier leaves it: per-file bookkeeping, the artifact's own pom, the
+    /// parent poms resolution read, and a probed repository that did not have the artifact.
+    async fn fetch_dir_fixture(fetch_dir: &str) {
         let central = format!("{fetch_dir}/https/repo1.maven.org/maven2");
         let nexus = format!("{fetch_dir}/https/nexus.local/repository/maven-public");
-        touch(&format!("{central}/com/corp/public/1.0/public-1.0.jar")).await;
-        touch(&format!(
-            "{nexus}/com/corp/public/1.0/.public-1.0.jar.error"
-        ))
+        write(&format!("{central}/org/foo/bar/1/bar-1.jar"), "org.foo:bar").await;
+        write(&format!("{central}/org/foo/bar/1/bar-1.pom"), "pom").await;
+        write(&format!("{central}/org/foo/bar/1/.bar-1.jar.checked"), "").await;
+        write(
+            &format!("{central}/org/foo/foo-parent/3/foo-parent-3.pom"),
+            "pom",
+        )
         .await;
-        touch(&format!("{nexus}/com/corp/internal/1.0/internal-1.0.jar")).await;
-        touch(&format!(
-            "{central}/com/corp/internal/1.0/.internal-1.0.jar.error"
-        ))
+        write(
+            &format!("{nexus}/com/org/foo/bar/1/bar-1.jar"),
+            "com.org.foo:bar",
+        )
         .await;
+        write(&format!("{nexus}/com/org/foo/bar/1/.bar-1.jar.error"), "").await;
+        write(&format!("{central}/com/org/foo/bar/1/.bar-1.jar.error"), "").await;
+        write(
+            &format!("{central}/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"),
+            "natives",
+        )
+        .await;
+    }
 
-        let deps = vec![
-            dep(&repository_dir, "com/corp", "public", "1.0"),
-            dep(&repository_dir, "com/corp", "internal", "1.0"),
-        ];
+    #[tokio::test]
+    async fn each_dependency_installs_only_the_file_fetched_for_its_coordinate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        let (fetch_dir, report, repository_dir) = (
+            format!("{root}/fetch"),
+            format!("{root}/fetch.json"),
+            format!("{root}/repository"),
+        );
+        fetch_dir_fixture(&fetch_dir).await;
+        let central = format!("{fetch_dir}/https/repo1.maven.org/maven2");
+        let nexus = format!("{fetch_dir}/https/nexus.local/repository/maven-public");
+        write_report(
+            &report,
+            &[
+                (
+                    "org.foo:bar:1",
+                    &format!("{central}/org/foo/bar/1/bar-1.jar"),
+                ),
+                (
+                    "com.org.foo:bar:1",
+                    &format!("{nexus}/com/org/foo/bar/1/bar-1.jar"),
+                ),
+                (
+                    "org.lwjgl:lwjgl:jar:natives-linux:3.3.3",
+                    &format!("{central}/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"),
+                ),
+            ],
+        )
+        .await;
+        let deps = [
+            "org.foo:bar:1",
+            "com.org.foo:bar:1",
+            "org.lwjgl:lwjgl:3.3.3",
+        ]
+        .map(|c| dep(&repository_dir, c));
 
-        move_to_repository(&fetch_dir, &repository_dir, &deps)
+        move_to_repository(&fetch_dir, &report, &deps)
             .await
             .unwrap();
 
-        for (dep, jar) in deps.iter().zip(["public-1.0.jar", "internal-1.0.jar"]) {
-            assert!(
-                metadata(format!("{}/{jar}", dep.path)).await.is_ok(),
-                "{} was not copied to {}",
-                dep.display_name,
+        let installed = [
+            ("bar-1.jar", "org.foo:bar"),
+            ("bar-1.jar", "com.org.foo:bar"),
+            ("lwjgl-3.3.3-natives-linux.jar", "natives"),
+        ];
+        for (dep, (name, content)) in deps.iter().zip(installed) {
+            assert_eq!(
+                dir_listing(&dep.path).await,
+                vec![(name.to_owned(), content.to_owned())],
+                "{}",
                 dep.path
             );
         }
     }
 
     #[tokio::test]
-    async fn a_group_id_ending_in_another_coordinate_does_not_claim_it() {
+    async fn install_fails_unless_every_dependency_has_a_file_at_its_own_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let fetch_dir = tmp.path().join("fetch").to_str().unwrap().to_owned();
-        let repository_dir = tmp.path().join("repository").to_str().unwrap().to_owned();
-        let root = format!("{fetch_dir}/https/nexus.local/repository/maven-public");
+        let root = tmp.path().to_str().unwrap();
+        let (fetch_dir, report, repository_dir) = (
+            format!("{root}/fetch"),
+            format!("{root}/fetch.json"),
+            format!("{root}/repository"),
+        );
+        fetch_dir_fixture(&fetch_dir).await;
+        let central = format!("{fetch_dir}/https/repo1.maven.org/maven2");
+        let ok = (
+            "org.lwjgl:lwjgl:3.3.3",
+            format!("{central}/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"),
+        );
 
-        touch(&format!("{root}/org/foo/bar/1/bar-1.jar")).await;
-        touch(&format!("{root}/com/org/foo/bar/1/bar-1.jar")).await;
+        for (coord, file) in [
+            // not in the report
+            ("org.foo:baz:1", None),
+            // the file of another artifact, version, or of a parent pom
+            (
+                "org.foo:bar:2",
+                Some(format!("{central}/org/foo/bar/1/bar-1.jar")),
+            ),
+            (
+                "org.foo:foo-parent:3",
+                Some(format!("{central}/org/foo/bar/1/bar-1.jar")),
+            ),
+            (
+                "org.foo:bar:1",
+                Some(format!("{central}/org/foo/foo-parent/3/foo-parent-3.pom")),
+            ),
+            // a file named after the coordinate in another group's directory
+            (
+                "org.foo:bar:1",
+                Some(format!("{central}/org/foo/baz/1/bar-1.jar")),
+            ),
+            // outside the fetch dir, or with no scheme and host above the maven layout
+            (
+                "org.foo:bar:1",
+                Some(format!("{root}/org/foo/bar/1/bar-1.jar")),
+            ),
+            (
+                "org.foo:bar:1",
+                Some(format!("{fetch_dir}/org/foo/bar/1/bar-1.jar")),
+            ),
+            (
+                "org.foo:bar:1",
+                Some(format!("{central}/org/foo/bar/1/../1/bar-1.jar")),
+            ),
+            // coursier's bookkeeping
+            (
+                "org.foo:bar:1",
+                Some(format!("{central}/org/foo/bar/1/.bar-1.jar.checked")),
+            ),
+        ] {
+            let mut entries = vec![(ok.0, ok.1.as_str())];
+            if let Some(file) = &file {
+                entries.push((coord, file.as_str()));
+            }
+            write_report(&report, &entries).await;
+            let deps = [ok.0, coord].map(|c| dep(&repository_dir, c));
 
-        let deps = vec![
-            dep(&repository_dir, "org/foo", "bar", "1"),
-            dep(&repository_dir, "com/org/foo", "bar", "1"),
-        ];
+            let err = move_to_repository(&fetch_dir, &report, &deps)
+                .await
+                .expect_err(&format!("{coord} installed from {file:?}"))
+                .to_string();
 
-        move_to_repository(&fetch_dir, &repository_dir, &deps)
-            .await
-            .unwrap();
-
-        for dep in &deps {
             assert!(
-                metadata(format!("{}/bar-1.jar", dep.path)).await.is_ok(),
-                "{} was not copied to {}",
-                dep.display_name,
-                dep.path
+                err.contains(&deps[1].display_name),
+                "unexpected error: {err}"
+            );
+            assert!(!err.contains("lwjgl"), "unexpected error: {err}");
+            assert!(
+                metadata(&repository_dir).await.is_err(),
+                "something was installed before the install failed"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn artifact_missing_from_the_cache_is_named_in_the_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fetch_dir = tmp.path().join("fetch").to_str().unwrap().to_owned();
-        let repository_dir = tmp.path().join("repository").to_str().unwrap().to_owned();
-
-        touch(&format!("{fetch_dir}/https/nexus.local/repository/maven-public/commons-cli/commons-cli/1.4/commons-cli-1.4.jar")).await;
-
-        let deps = vec![
-            dep(&repository_dir, "commons-cli", "commons-cli", "1.4"),
-            dep(&repository_dir, "com/google/code/gson", "gson", "2.8.9"),
-        ];
-
-        let err = move_to_repository(&fetch_dir, &repository_dir, &deps)
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert!(err.contains("gson:2.8.9"), "unexpected error: {err}");
-        assert!(!err.contains("commons-cli:1.4"), "unexpected error: {err}");
     }
 }

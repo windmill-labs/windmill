@@ -1926,8 +1926,8 @@ fn bind_mount_block(jail_tmp: &str) -> String {
 ///
 /// **Caller contract**: `job_dir` must be a trusted, worker-allocated job
 /// directory (typically `{worker_dir}/{job_id}`). In disk-backed mode this
-/// function creates `{job_dir}/jail_tmp` and bind-mounts it as `/tmp` with
-/// `rw: true`. Callers must not pass user-controlled paths.
+/// function creates `{job_dir}/jail_tmp` and bind-mounts a new subdirectory of
+/// it as `/tmp` with `rw: true`. Callers must not pass user-controlled paths.
 ///
 /// Some executors (e.g. the bun codebase path) extract user-supplied archives
 /// into `job_dir` before this resolver runs, so the resolver actively refuses
@@ -1935,12 +1935,44 @@ fn bind_mount_block(jail_tmp: &str) -> String {
 /// avoid bind-mounting an attacker-controlled host directory as `/tmp`.
 ///
 /// When the `nsjail_tmp_backing` instance setting is `"disk"`, returns a
-/// disk-backed bind mount of `{job_dir}/jail_tmp` after creating the
-/// directory. If creation or the pre-existence check fails, logs an error and
+/// disk-backed bind mount of a new directory under `{job_dir}/jail_tmp`. If creation or the pre-existence check fails, logs an error and
 /// falls back to the historical tmpfs block so the job can still start. For
 /// any other value (including unset, `"tmpfs"`, or unrecognized), returns the
 /// historical RAM-backed tmpfs mount sized via `nsjail_tmpfs_size_mb`.
 pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
+    resolve_nsjail_tmp(job_dir).await.mount_block()
+}
+
+/// The `/tmp` backing of the jails of one job dir, resolved once. Each
+/// [`NsjailTmp::mount_block`] is a `/tmp` of its own, so what one jail leaves in
+/// its `/tmp` (a build, a download) is never seen by another.
+#[derive(Clone)]
+pub(crate) struct NsjailTmp {
+    size_bytes: String,
+    /// `{job_dir}/jail_tmp` in disk-backed mode.
+    disk_root: Option<String>,
+}
+
+impl NsjailTmp {
+    pub(crate) fn mount_block(&self) -> String {
+        let Some(root) = &self.disk_root else {
+            return tmpfs_mount_block(&self.size_bytes);
+        };
+        let dir = format!("{root}/{}", uuid::Uuid::new_v4().simple());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => bind_mount_block(&dir),
+            Err(e) => {
+                tracing::error!(
+                    "Failed to create nsjail disk-backed /tmp at {dir}: {e:?}; \
+                     falling back to tmpfs for this jail."
+                );
+                tmpfs_mount_block(&self.size_bytes)
+            }
+        }
+    }
+}
+
+pub(crate) async fn resolve_nsjail_tmp(job_dir: &str) -> NsjailTmp {
     let disk_backed = NSJAIL_TMP_BACKING
         .read()
         .await
@@ -1948,8 +1980,9 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
         .map(|v| v.eq_ignore_ascii_case(NSJAIL_TMP_BACKING_DISK))
         .unwrap_or(false);
     let size_bytes = resolve_nsjail_tmpfs_size_bytes().await;
+    let tmpfs = |size_bytes| NsjailTmp { size_bytes, disk_root: None };
     if !disk_backed {
-        return tmpfs_mount_block(&size_bytes);
+        return tmpfs(size_bytes);
     }
     let jail_tmp = format!("{job_dir}/{NSJAIL_TMP_BIND_SUBDIR}");
 
@@ -1971,12 +2004,12 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
                     "Failed to create nsjail disk-backed /tmp at {jail_tmp}: {e:?}; \
                      falling back to tmpfs for this job."
                 );
-                return tmpfs_mount_block(&size_bytes);
+                return tmpfs(size_bytes);
             }
         }
         Ok(meta) if meta.is_dir() => {
             // Real directory left over from an earlier nsjail invocation in
-            // this same job_dir — safe to reuse.
+            // this same job_dir; each jail gets its own subdirectory of it.
         }
         Ok(_) => {
             tracing::error!(
@@ -1985,17 +2018,17 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
                  planted by a user-controlled archive). Falling back to \
                  RAM-backed tmpfs for this job."
             );
-            return tmpfs_mount_block(&size_bytes);
+            return tmpfs(size_bytes);
         }
         Err(e) => {
             tracing::error!(
                 "Failed to stat nsjail disk-backed /tmp at {jail_tmp}: {e:?}; \
                  falling back to tmpfs for this job."
             );
-            return tmpfs_mount_block(&size_bytes);
+            return tmpfs(size_bytes);
         }
     }
-    bind_mount_block(&jail_tmp)
+    NsjailTmp { size_bytes, disk_root: Some(jail_tmp) }
 }
 
 #[cfg(test)]
@@ -2137,7 +2170,7 @@ mod nsjail_tmp_mount_tests {
             "jail_tmp dir should have been created at {expected_dir}"
         );
         assert!(block.contains("is_bind: true"));
-        assert!(block.contains(&format!("src: \"{expected_dir}\"")));
+        assert!(block.contains(&format!("src: \"{expected_dir}/")));
     }
 
     /// Disk-backed branch fallback: if `create_dir_all` fails, we must emit
@@ -2209,10 +2242,9 @@ mod nsjail_tmp_mount_tests {
     /// Sequential resolver calls in the same `job_dir` (e.g. Python uv install
     /// → Python run, Ruby install → run, Rust build → run) must keep using
     /// the bind mount instead of silently falling back to tmpfs on the
-    /// second call. The first call creates `jail_tmp`; subsequent calls see
-    /// it as a pre-existing real directory and must accept it.
+    /// second call, each with a `/tmp` of its own under `jail_tmp`.
     #[tokio::test]
-    async fn disk_backed_reuses_jail_tmp_across_sequential_calls() {
+    async fn disk_backed_gives_each_call_its_own_dir_under_jail_tmp() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let job_dir = tmp.path().to_str().expect("utf8 path").to_string();
         let expected_dir = format!("{job_dir}/{NSJAIL_TMP_BIND_SUBDIR}");
@@ -2233,7 +2265,13 @@ mod nsjail_tmp_mount_tests {
             second.contains("is_bind: true"),
             "second call regressed to tmpfs: {second}"
         );
-        assert!(second.contains(&format!("src: \"{expected_dir}\"")));
+        for block in [&first, &second] {
+            assert!(
+                block.contains(&format!("src: \"{expected_dir}/")),
+                "{block}"
+            );
+        }
+        assert_ne!(first, second);
     }
 }
 

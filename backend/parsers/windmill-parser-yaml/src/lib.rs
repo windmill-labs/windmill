@@ -402,6 +402,7 @@ fn parse_inventories(inventory_yaml: &Yaml) -> anyhow::Result<Vec<AnsibleInvento
                     .and_then(|v| v.as_str())
                     .unwrap_or(name.as_str())
                     .to_string();
+                validate_file_path_chars(&name, "inventory `name`")?;
 
                 let pin = inv
                     .get(&Yaml::String("resource".to_string()))
@@ -462,6 +463,23 @@ pub fn validate_vault_id(value: &str) -> anyhow::Result<()> {
     if !is_valid {
         return Err(anyhow!(
             "Invalid vault_id `{value}`: expected `label@filename` using only letters, digits and the characters `.`, `_`, `-`, `/`, `@`"
+        ));
+    }
+    Ok(())
+}
+
+/// File `target`s and inventory `name`s become paths in the job dir and in the sandbox
+/// profile's mount entries, so they are kept to characters that need no quoting there.
+fn validate_file_path_chars(value: &str, field: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        return Err(anyhow!("The {field} must not be empty"));
+    }
+    if let Some(c) = value
+        .chars()
+        .find(|c| c.is_control() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err(anyhow!(
+            "Invalid {field} {value:?}: quotes, backslashes and control characters are not allowed (found {c:?})"
         ));
     }
     Ok(())
@@ -786,6 +804,7 @@ fn parse_file_resource(yaml: &Yaml) -> anyhow::Result<FileResource> {
             .ok_or(anyhow!(
                 "No `target` provided for the file. Please input a target path (only relative paths are allowed) where the ansible playbook can read this file.",
             ))?;
+        validate_file_path_chars(&target_path, "file `target`")?;
 
         let mut mode = None;
         if let Some(u) = f.get(&Yaml::String("mode".to_string())) {
@@ -949,6 +968,25 @@ pub fn add_versions_to_requirements_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_target_and_inventory_name_with_quotes_are_rejected() {
+        let script = |section: &str| format!("---\n{section}\n---\n- hosts: all\n");
+        for section in [
+            "files:\n  - variable: u/a/b\n    target: 'a\"b'",
+            "files:\n  - variable: u/a/b\n    target: \"a\\nb\"",
+            "files:\n  - variable: u/a/b\n    target: 'a\\b'",
+            "inventory:\n  - name: \"inv'.ini\"",
+        ] {
+            assert!(parse_ansible_reqs(&script(section)).is_err(), "{section}");
+        }
+        for section in [
+            "files:\n  - variable: u/a/b\n    target: conf/app settings.ini",
+            "inventory:\n  - name: hosts/prod.ini",
+        ] {
+            assert!(parse_ansible_reqs(&script(section)).is_ok(), "{section}");
+        }
+    }
 
     #[test]
     fn test_parse_ansible_assets() {

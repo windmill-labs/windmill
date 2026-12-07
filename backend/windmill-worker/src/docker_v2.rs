@@ -45,6 +45,25 @@ use crate::{
 };
 
 const NSJAIL_CONFIG_RUN_DOCKER_CONTENT: &str = include_str!("../nsjail/run.docker.config.proto");
+const NSJAIL_CONFIG_UNPACK_DOCKER_CONTENT: &str =
+    include_str!("../nsjail/unpack.docker.config.proto");
+
+/// Suffix of every cache file name. Bumped when the cached tar format changes, so entries
+/// written by an older worker are fetched again instead of reused.
+const CACHE_FORMAT: &str = "v2";
+
+/// Worker env forwarded to crane: what it needs to reach a registry through the
+/// instance's proxy and trust a private CA. Everything else is cleared.
+const CRANE_FORWARDED_ENV: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -120,18 +139,39 @@ async fn resolve_image_ref(image: &str) -> String {
     }
 }
 
+/// Accept only a plain `[registry/]repo[:tag][@digest]` reference: it is passed to crane as
+/// an argument, so it must not start with `-` or contain anything a registry reference
+/// cannot.
+fn validate_image_ref(image: &str) -> Result<(), Error> {
+    let valid = image.len() <= 512
+        && image.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && image.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '+')
+        })
+        && !image.contains("//")
+        && !image.contains("..");
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::ExecutionErr(format!(
+            "`# sandbox {image}`: not a valid image reference"
+        )))
+    }
+}
+
 /// If the `sandbox_registry_auth` instance setting holds a docker `auth.json` blob,
 /// write it to a per-job `DOCKER_CONFIG` dir (`{job_dir}/.docker/config.json`, 0600,
-/// removed with the job) and return the dir to pass to crane via `DOCKER_CONFIG`.
-/// Returns `None` when unset. (docker `config.json` and podman `auth.json` share the
-/// `{"auths": {...}}` schema, so the same blob works.)
-async fn write_auth_dir(job_dir: &str) -> Result<Option<String>, Error> {
-    let auth = SANDBOX_REGISTRY_AUTH.read().await.clone();
-    let Some(auth) = auth.filter(|a| !a.trim().is_empty()) else {
-        return Ok(None);
-    };
+/// removed with the job). Returns the dir, created even when the setting is unset: crane
+/// gets it as both `DOCKER_CONFIG` and `HOME`, so it never reads the worker's own docker
+/// credentials. (docker `config.json` and podman `auth.json` share the `{"auths": {...}}`
+/// schema, so the same blob works.)
+async fn write_auth_dir(job_dir: &str) -> Result<String, Error> {
     let dir = format!("{job_dir}/.docker");
     tokio::fs::create_dir_all(&dir).await?;
+    let auth = SANDBOX_REGISTRY_AUTH.read().await.clone();
+    let Some(auth) = auth.filter(|a| !a.trim().is_empty()) else {
+        return Ok(dir);
+    };
     let path = format!("{dir}/config.json");
     // Create 0600 from the start (registry credentials) — no world-readable window.
     #[cfg(unix)]
@@ -148,7 +188,7 @@ async fn write_auth_dir(job_dir: &str) -> Result<Option<String>, Error> {
     }
     #[cfg(not(unix))]
     tokio::fs::write(&path, auth).await?;
-    Ok(Some(dir))
+    Ok(dir)
 }
 
 /// The subset of an image's OCI config we apply to the run.
@@ -241,16 +281,42 @@ fn render_result_mount(job_dir: &str, dst: &str) -> String {
     )
 }
 
-/// Run `crane` with the optional per-job `DOCKER_CONFIG` auth dir.
-async fn crane(args: &[&str], auth_dir: Option<&str>) -> Result<std::process::Output, Error> {
-    let mut cmd = Command::new(CRANE_PATH.as_str());
-    cmd.args(args);
-    if let Some(dir) = auth_dir {
-        cmd.env("DOCKER_CONFIG", dir);
-    }
-    cmd.output()
+/// `crane <args>` with a cleared environment: PATH, the proxy/CA variables, and the
+/// per-job auth dir as `DOCKER_CONFIG` and `HOME`. Callers end flags with `--` before the
+/// image reference.
+fn crane_command(args: &[&str], auth_dir: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(CRANE_PATH.as_str());
+    cmd.env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string()),
+        )
+        .env("HOME", auth_dir)
+        .env("DOCKER_CONFIG", auth_dir)
+        .envs(
+            CRANE_FORWARDED_ENV
+                .iter()
+                .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v))),
+        )
+        .args(args)
+        .stdin(Stdio::null());
+    cmd
+}
+
+async fn crane(args: &[&str], auth_dir: &str) -> Result<std::process::Output, Error> {
+    Command::from(crane_command(args, auth_dir))
+        .output()
         .await
         .map_err(|e| Error::ExecutionErr(format!("failed to run crane {}: {e}", args.join(" "))))
+}
+
+/// Path of a cache file for `digest` without its extension (`.tar`, `.json`, `.size`).
+fn cache_stem(digest: &str) -> String {
+    format!(
+        "{}/{}.{CACHE_FORMAT}",
+        *ROOTFS_CACHE_DIR,
+        digest_key(digest)
+    )
 }
 
 /// `crane config` output: the image config (Env/Cmd/Entrypoint/WorkingDir) is nested
@@ -288,11 +354,7 @@ fn ref_key(image: &str) -> String {
 /// Resolve the image ref to a content digest, honoring the pull policy + a ref->digest
 /// cache. `missing`/`never` reuse a cached digest without hitting the registry (`never`
 /// errors if absent); `newer`/`always` always re-resolve via `crane digest`.
-async fn resolve_digest(
-    image: &str,
-    policy: &str,
-    auth_dir: Option<&str>,
-) -> Result<String, Error> {
+async fn resolve_digest(image: &str, policy: &str, auth_dir: &str) -> Result<String, Error> {
     let refs_dir = format!("{}/refs", *ROOTFS_CACHE_DIR);
     let ref_file = format!("{refs_dir}/{}", ref_key(image));
 
@@ -300,7 +362,7 @@ async fn resolve_digest(
         if let Ok(d) = tokio::fs::read_to_string(&ref_file).await {
             let d = d.trim().to_string();
             if !d.is_empty()
-                && tokio::fs::metadata(format!("{}/{}.tar", *ROOTFS_CACHE_DIR, digest_key(&d)))
+                && tokio::fs::metadata(format!("{}.tar", cache_stem(&d)))
                     .await
                     .is_ok()
             {
@@ -314,7 +376,11 @@ async fn resolve_digest(
         }
     }
 
-    let out = crane(&["digest", "--platform", &CRANE_PLATFORM, image], auth_dir).await?;
+    let out = crane(
+        &["digest", "--platform", &CRANE_PLATFORM, "--", image],
+        auth_dir,
+    )
+    .await?;
     if !out.status.success() {
         return Err(Error::ExecutionErr(format!(
             "failed to resolve image {image}: {}",
@@ -340,15 +406,16 @@ async fn extract_image(image: &str, job_dir: &str) -> Result<OciConfig, Error> {
     tokio::fs::create_dir_all(&*ROOTFS_CACHE_DIR).await?;
 
     let auth_dir = write_auth_dir(job_dir).await?;
-    let auth = auth_dir.as_deref();
+    let auth = auth_dir.as_str();
     let digest = resolve_digest(image, &pull_policy().await, auth).await?;
     // Pin every subsequent fetch to the resolved digest, not the (mutable) tag, so the
     // content can't diverge from the digest we cache under if the tag moves mid-fetch.
     let pinned = format!("{}@{digest}", image.split('@').next().unwrap_or(image));
-    let key = digest_key(&digest);
-    let tar = format!("{}/{key}.tar", *ROOTFS_CACHE_DIR);
-    let cfg = format!("{}/{key}.json", *ROOTFS_CACHE_DIR);
-    let size_file = format!("{}/{key}.size", *ROOTFS_CACHE_DIR);
+    validate_image_ref(&pinned)?;
+    let stem = cache_stem(&digest);
+    let tar = format!("{stem}.tar");
+    let cfg = format!("{stem}.json");
+    let size_file = format!("{stem}.size");
     let token = std::path::Path::new(job_dir)
         .file_name()
         .map(|x| x.to_string_lossy().into_owned())
@@ -385,19 +452,14 @@ async fn extract_image(image: &str, job_dir: &str) -> Result<OciConfig, Error> {
             }
             Err(e) => return Err(Error::ExecutionErr(format!("failed to stage rootfs: {e}"))),
         }
-        // Extract as the worker user (rootfs is worker-owned → uid 0 inside the jail).
-        let untar = Command::new("tar")
-            .args(["-xf", &job_tar, "-C", &rootfs])
-            .output()
-            .await
-            .map_err(|e| Error::ExecutionErr(format!("failed to run tar: {e}")))?;
+        let untar = unpack_in_jail(job_dir, &job_tar, &rootfs).await;
         let _ = tokio::fs::remove_file(&job_tar).await;
-        if !untar.status.success() {
-            return Err(Error::ExecutionErr(format!(
-                "failed to unpack image {image}: {}",
-                String::from_utf8_lossy(&untar.stderr)
-            )));
-        }
+        untar.map_err(|e| Error::ExecutionErr(format!("failed to unpack image {image}: {e}")))?;
+        let root = std::path::PathBuf::from(&rootfs);
+        tokio::task::spawn_blocking(move || keep_only_plain_files(&root))
+            .await
+            .map_err(|e| Error::ExecutionErr(format!("failed to check rootfs: {e}")))?
+            .map_err(|e| Error::ExecutionErr(format!("failed to check rootfs: {e}")))?;
         return Ok(config);
     }
     Err(Error::ExecutionErr(format!(
@@ -413,23 +475,26 @@ async fn fetch_into_cache(
     tar: &str,
     cfg: &str,
     token: &str,
-    auth: Option<&str>,
+    auth: &str,
 ) -> Result<(), Error> {
     let tar_tmp = format!("{tar}.tmp.{token}");
     let cfg_tmp = format!("{cfg}.tmp.{token}");
-    let exported = crane(
-        &["export", "--platform", &CRANE_PLATFORM, pinned, &tar_tmp],
+    let exported = {
+        let (pinned, auth, tar_tmp) = (pinned.to_string(), auth.to_string(), tar_tmp.clone());
+        tokio::task::spawn_blocking(move || export_rootfs_tar(&pinned, &auth, &tar_tmp))
+            .await
+            .map_err(|e| Error::ExecutionErr(format!("failed to export image: {e}")))
+            .and_then(|r| r)
+    };
+    if let Err(e) = exported {
+        let _ = tokio::fs::remove_file(&tar_tmp).await;
+        return Err(e);
+    }
+    let config = crane(
+        &["config", "--platform", &CRANE_PLATFORM, "--", pinned],
         auth,
     )
     .await?;
-    if !exported.status.success() {
-        let _ = tokio::fs::remove_file(&tar_tmp).await;
-        return Err(Error::ExecutionErr(format!(
-            "failed to export image {pinned}: {}",
-            String::from_utf8_lossy(&exported.stderr)
-        )));
-    }
-    let config = crane(&["config", "--platform", &CRANE_PLATFORM, pinned], auth).await?;
     if !config.status.success() {
         let _ = tokio::fs::remove_file(&tar_tmp).await;
         return Err(Error::ExecutionErr(format!(
@@ -440,6 +505,197 @@ async fn fetch_into_cache(
     let _ = tokio::fs::write(&cfg_tmp, &config.stdout).await;
     let _ = tokio::fs::rename(&cfg_tmp, cfg).await;
     tokio::fs::rename(&tar_tmp, tar).await?;
+    Ok(())
+}
+
+/// Stream `crane export` of `pinned` through [`copy_plain_entries`] into `dst`.
+fn export_rootfs_tar(pinned: &str, auth: &str, dst: &str) -> Result<(), Error> {
+    use std::io::Read;
+    let err =
+        |e: std::io::Error| Error::ExecutionErr(format!("failed to export image {pinned}: {e}"));
+    let mut child = crane_command(
+        &["export", "--platform", &CRANE_PLATFORM, "--", pinned, "-"],
+        auth,
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .map_err(err)?;
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let stdout = child.stdout.take().expect("piped stdout");
+    let copied = std::fs::File::create(dst)
+        .and_then(|f| copy_plain_entries(stdout, std::io::BufWriter::new(f)));
+    if copied.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(err)?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(Error::ExecutionErr(format!(
+            "failed to export image {pinned}: {}",
+            String::from_utf8_lossy(&stderr)
+        )));
+    }
+    let skipped = copied.map_err(err)?;
+    if skipped > 0 {
+        tracing::info!("sandbox image {pinned}: left out {skipped} special or out-of-tree entries");
+    }
+    Ok(())
+}
+
+/// Copy a flattened rootfs tar keeping only regular files, directories, symlinks and hard
+/// links, each with a tree-relative path, owner 0:0 and no setuid/setgid bit. Device
+/// nodes, fifos, extended attributes and members whose path or hard-link target climbs
+/// out with `..` are left out. Returns how many entries were left out.
+fn copy_plain_entries<R: std::io::Read, W: std::io::Write>(
+    src: R,
+    dst: W,
+) -> std::io::Result<usize> {
+    use tar::EntryType;
+    let mut archive = tar::Archive::new(src);
+    let mut out = tar::Builder::new(dst);
+    let mut skipped = 0;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        let Some(path) = tree_relative(&entry.path()?) else {
+            skipped += 1;
+            continue;
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(entry.header().mtime().unwrap_or(0));
+        header.set_mode(entry.header().mode().unwrap_or(0o644) & 0o1777);
+        header.set_size(0);
+        match kind {
+            EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => {
+                header.set_entry_type(EntryType::Regular);
+                header.set_size(entry.size());
+                out.append_data(&mut header, &path, &mut entry)?;
+            }
+            EntryType::Directory => {
+                header.set_entry_type(EntryType::Directory);
+                out.append_data(&mut header, &path, std::io::empty())?;
+            }
+            EntryType::Symlink => match entry.link_name()? {
+                // Resolved only inside the job's jail, against the image's own tree.
+                Some(target) if !target.as_os_str().is_empty() => {
+                    header.set_entry_type(EntryType::Symlink);
+                    out.append_link(&mut header, &path, &target)?;
+                }
+                _ => skipped += 1,
+            },
+            EntryType::Link => match entry.link_name()?.and_then(|t| tree_relative(&t)) {
+                Some(target) => {
+                    header.set_entry_type(EntryType::Link);
+                    out.append_link(&mut header, &path, &target)?;
+                }
+                None => skipped += 1,
+            },
+            _ => skipped += 1,
+        }
+    }
+    out.into_inner()?.flush()?;
+    Ok(skipped)
+}
+
+/// `p` relative to the archive root (leading `/` and `.` dropped), or `None` if it has a
+/// `..` component or names the root itself.
+fn tree_relative(p: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(s) => out.push(s),
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// Extract `image_tar` into `rootfs` with tar running in its own nsjail: no network, no
+/// capabilities, and `rootfs` as the only writable path.
+async fn unpack_in_jail(job_dir: &str, image_tar: &str, rootfs: &str) -> Result<(), String> {
+    write_file(
+        job_dir,
+        "unpack.docker.config.proto",
+        &NSJAIL_CONFIG_UNPACK_DOCKER_CONTENT
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{IMAGE_TAR}", &proto_str(image_tar))
+            .replace("{ROOTFS}", &proto_str(rootfs))
+            .replace("#{DEV}", DEV_CONF_NSJAIL),
+    )
+    .map_err(|e| e.to_string())?;
+    let out = Command::new(NSJAIL_PATH.as_str())
+        .current_dir(job_dir)
+        .env_clear()
+        .args([
+            "--config",
+            "unpack.docker.config.proto",
+            "--",
+            "/bin/tar",
+            "-xf",
+            "/image.tar",
+            "-C",
+            "/rootfs",
+            "--no-same-owner",
+            "--no-same-permissions",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("failed to run nsjail: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// Walk the extracted rootfs without following symlinks: remove every entry that is not
+/// a regular file, directory or symlink, and clear setuid/setgid bits.
+fn keep_only_plain_files(root: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fn clear_setid(p: &std::path::Path, mode: u32) -> std::io::Result<()> {
+        if mode & 0o6000 != 0 {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode & !0o6000))?;
+        }
+        Ok(())
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // A directory the image ships without owner read/search permission.
+                let mode = std::fs::symlink_metadata(&dir)?.permissions().mode();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700))?;
+                std::fs::read_dir(&dir)?
+            }
+            r => r?,
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            } else if ft.is_dir() {
+                clear_setid(&path, meta.permissions().mode())?;
+                dirs.push(path);
+            } else if ft.is_file() {
+                clear_setid(&path, meta.permissions().mode())?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -476,7 +732,7 @@ struct CraneManifest {
 async fn enforce_image_size_limit(
     pinned: &str,
     size_file: &str,
-    auth_dir: Option<&str>,
+    auth_dir: &str,
 ) -> Result<(), Error> {
     let max = max_image_size_mb().await;
     if max == 0 {
@@ -490,7 +746,7 @@ async fn enforce_image_size_limit(
         Some(b) => b,
         None => {
             let out = crane(
-                &["manifest", "--platform", &CRANE_PLATFORM, pinned],
+                &["manifest", "--platform", &CRANE_PLATFORM, "--", pinned],
                 auth_dir,
             )
             .await?;
@@ -633,7 +889,7 @@ async fn generate_rootfs_mounts(rootfs: &str) -> Result<String, Error> {
             ));
         } else {
             block.push_str(&format!(
-                "mount {{\n  src: {src}\n  dst: {dst}\n  is_bind: true\n  rw: true\n  mandatory: false\n}}\n",
+                "mount {{\n  src: {src}\n  dst: {dst}\n  is_bind: true\n  rw: true\n  nodev: true\n  nosuid: true\n  mandatory: false\n}}\n",
             ));
         }
     }
@@ -670,6 +926,7 @@ pub async fn handle_docker_v2_job(
     // Apply the default-registry instance setting to unqualified refs.
     let resolved_image = resolve_image_ref(image).await;
     let image = resolved_image.as_str();
+    validate_image_ref(image)?;
 
     append_logs(
         &job.id,
@@ -909,8 +1166,8 @@ pub async fn handle_docker_v2_job(
 #[cfg(test)]
 mod tests {
     use super::{
-        digest_key, ref_key, registry_qualified, render_result_mount, result_mount_dst,
-        SHADOWED_DST, UNVERIFIABLE_DST,
+        copy_plain_entries, digest_key, ref_key, registry_qualified, render_result_mount,
+        result_mount_dst, validate_image_ref, SHADOWED_DST, UNVERIFIABLE_DST,
     };
     use crate::common::{proto_str, render_envars};
 
@@ -1084,5 +1341,90 @@ mod tests {
         ] {
             assert!(registry_qualified(img), "{img} should be qualified");
         }
+    }
+
+    #[test]
+    fn image_ref_accepts_only_plain_references() {
+        for img in [
+            "alpine",
+            "python:3-slim",
+            "ghcr.io/org/img:v1.2_3",
+            "localhost:5000/a/b@sha256:4d889c14e7d5",
+        ] {
+            assert!(validate_image_ref(img).is_ok(), "{img} should be accepted");
+        }
+        for img in [
+            "-v",
+            "--insecure",
+            "alpine;id",
+            "a b",
+            "a//b",
+            "a/../b",
+            "/abs",
+            "",
+        ] {
+            assert!(validate_image_ref(img).is_err(), "{img} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rootfs_tar_keeps_only_plain_entries() {
+        use tar::{EntryType, Header};
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add =
+            |path: &str, kind: EntryType, mode: u32, uid: u64, link: &str, data: &[u8]| {
+                let mut h = Header::new_gnu();
+                h.set_entry_type(kind);
+                h.set_mode(mode);
+                h.set_uid(uid);
+                h.set_gid(uid);
+                h.set_size(data.len() as u64);
+                // Raw name bytes: `set_path`/`set_link_name` refuse `..`.
+                h.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+                h.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+                h.set_cksum();
+                b.append(&h, data).unwrap();
+            };
+        add("opt/", EntryType::Directory, 0o755, 0, "", b"");
+        add("opt/blk", EntryType::Block, 0o666, 0, "", b"");
+        add("opt/chr", EntryType::Char, 0o666, 0, "", b"");
+        add("opt/fifo", EntryType::Fifo, 0o666, 0, "", b"");
+        add("opt/suid", EntryType::Regular, 0o4755, 0, "", b"x");
+        add("opt/owned", EntryType::Regular, 0o644, 1234, "", b"y");
+        add("opt/lnk", EntryType::Symlink, 0o777, 0, "/etc/passwd", b"");
+        add("opt/hl", EntryType::Link, 0o644, 0, "/opt/owned", b"");
+        add("opt/up", EntryType::Link, 0o644, 0, "../../etc/passwd", b"");
+        add("../out", EntryType::Regular, 0o644, 0, "", b"z");
+        add("/abs", EntryType::Regular, 0o644, 0, "", b"z");
+        let src = b.into_inner().unwrap();
+
+        let mut out = Vec::new();
+        let skipped = copy_plain_entries(src.as_slice(), &mut out).unwrap();
+        let mut got = Vec::new();
+        for e in tar::Archive::new(out.as_slice()).entries().unwrap() {
+            let e = e.unwrap();
+            let h = e.header();
+            assert_eq!((h.uid().unwrap(), h.gid().unwrap()), (0, 0));
+            assert_eq!(h.mode().unwrap() & 0o6000, 0);
+            got.push((
+                e.path().unwrap().to_string_lossy().into_owned(),
+                e.link_name()
+                    .unwrap()
+                    .map(|l| l.to_string_lossy().into_owned()),
+            ));
+        }
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            got,
+            vec![
+                (s("opt"), None),
+                (s("opt/suid"), None),
+                (s("opt/owned"), None),
+                (s("opt/lnk"), Some(s("/etc/passwd"))),
+                (s("opt/hl"), Some(s("opt/owned"))),
+                (s("abs"), None),
+            ]
+        );
+        assert_eq!(skipped, 5);
     }
 }

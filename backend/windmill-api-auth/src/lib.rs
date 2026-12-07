@@ -461,6 +461,44 @@ pub fn forbid_job_token_account_destruction(authed: &ApiAuthed) -> error::Result
     Ok(())
 }
 
+/// Require the caller to hold every right of the account: not a job, read-only, scoped or
+/// IP-restricted token, and not one withholding admin or superadmin rights the account has.
+/// For actions that yield a credential carrying none of those limits, such as choosing the
+/// password a later login is checked against.
+pub async fn require_unrestricted_credentials(
+    db: &DB,
+    authed: &ApiAuthed,
+    action: &str,
+) -> error::Result<()> {
+    if authed.job_id.is_some()
+        || authed.read_only
+        || !is_effectively_unscoped(authed.scopes.as_deref())
+        || authed.allowed_ips.is_some()
+    {
+        return Err(Error::NotAuthorized(format!(
+            "{action} requires your own session or an unscoped token without restrictions"
+        )));
+    }
+    if authed.admin_withheld || authed.super_admin_withheld {
+        let lifts_withheld = sqlx::query_scalar!(
+            "SELECT ($2 AND EXISTS(SELECT 1 FROM usr WHERE email = $1 AND is_admin))
+                OR ($3 AND COALESCE((SELECT super_admin FROM password WHERE email = $1), false))",
+            &authed.email,
+            authed.admin_withheld,
+            authed.super_admin_withheld,
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(true);
+        if lifts_withheld {
+            return Err(Error::NotAuthorized(format!(
+                "{action} requires a credential carrying all of the account's rights"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_scopes<F>(authed: &ApiAuthed, required: F) -> error::Result<()>
 where
     F: FnOnce() -> String,
