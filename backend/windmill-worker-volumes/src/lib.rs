@@ -213,7 +213,27 @@ pub fn validate_volume_target(target: &str) -> Result<(), String> {
             ALLOWED_ABSOLUTE_PREFIXES.join(", ")
         ));
     }
+    if target.starts_with('/') {
+        let worker_dir = windmill_common::worker::WINDMILL_DIR.as_str();
+        let worker_dir_canon = std::fs::canonicalize(worker_dir)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| worker_dir.to_string());
+        if overlaps_dir(target, worker_dir) || overlaps_dir(target, &worker_dir_canon) {
+            return Err(format!(
+                "Volume target '{target}' must not be inside or contain the worker directory {worker_dir}"
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Whether `a` and `b` are the same path or one lies under the other.
+fn overlaps_dir(a: &str, b: &str) -> bool {
+    let under = |x: &str, y: &str| {
+        x.strip_prefix(y)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    under(a, b) || under(b, a)
 }
 
 /// Quote a string as an nsjail (protobuf text format) string literal, with the same
@@ -746,6 +766,17 @@ mod tests {
         assert!(validate_volume_target("/dev/null").is_err());
         assert!(validate_volume_target("/usr/bin").is_err());
         assert!(validate_volume_target("/var/log").is_err());
+    }
+
+    #[test]
+    fn validate_target_rejects_worker_dir() {
+        let worker_dir = windmill_common::worker::WINDMILL_DIR.as_str();
+        assert!(validate_volume_target(worker_dir).is_err());
+        assert!(validate_volume_target(&format!("{worker_dir}/cache/python_3_12")).is_err());
+        assert!(overlaps_dir("/tmp", "/tmp/windmill"));
+        assert!(overlaps_dir("/tmp/windmill/cache", "/tmp/windmill"));
+        assert!(!overlaps_dir("/tmp/windmill2", "/tmp/windmill"));
+        assert!(validate_volume_target("/tmp/windmill-data").is_ok());
     }
 
     #[test]
