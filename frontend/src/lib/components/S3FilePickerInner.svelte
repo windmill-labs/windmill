@@ -60,6 +60,7 @@
 		displayDate,
 		displaySize,
 		emptyString,
+		isS3ImageKey,
 		parseS3Object,
 		sendUserToast,
 		type S3Object,
@@ -876,11 +877,7 @@
 			}
 			if (fileMetadata) {
 				fileMetadata.mimeType =
-					((fileKey.endsWith('.png') ||
-						fileKey.endsWith('.jpg') ||
-						fileKey.endsWith('.jpeg') ||
-						fileKey.endsWith('.webp')) &&
-						'Image') ||
+					(isS3ImageKey(fileKey) && 'Image') ||
 					(fileKey.endsWith('.pdf') && 'PDF') ||
 					filePreview.contentType
 			}
