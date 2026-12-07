@@ -216,10 +216,11 @@ The jails keep the container's network namespace: the debugged script needs the 
 the image has no user-mode networking to give a private namespace egress. A session can therefore
 still connect to TCP services listening on the container's loopback.
 
-Without `--nsjail` every session runs as the service's user in the host filesystem. The 0700
-directories, the read-only script and the Python server's secret still apply, but a session can
-read another session's directory and connect to its inspector socket; sandboxing is what isolates
-sessions from each other.
+Without `--nsjail` every session runs as the service's user in the host filesystem, so it can read
+another session's directory and processes and connect to its inspector socket. The Python server's
+secret still holds, and so does the script's 0400 for a non-root user, but file modes protect
+nothing when that user is root, which is the Helm chart's default for this container.
+Sandboxing is what isolates sessions from each other.
 
 ### Frontend Integration
 
