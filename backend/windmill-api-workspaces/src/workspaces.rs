@@ -9266,7 +9266,8 @@ async fn clone_apps(
     let preserve_identity = windmill_common::can_preserve_on_behalf_of(authed);
     // Get all apps from source workspace
     let apps = sqlx::query!(
-        "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels
+        "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels,
+                icon, icon_image
          FROM app
          WHERE workspace_id = $1",
         source_workspace_id
@@ -9303,8 +9304,8 @@ async fn clone_apps(
             None
         };
         let new_app_id = sqlx::query_scalar!(
-            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id",
             target_workspace_id,
             app.path,
@@ -9314,6 +9315,8 @@ async fn clone_apps(
             app.extra_perms,
             custom_path,
             app.labels.as_deref(),
+            app.icon,
+            app.icon_image,
         )
         .fetch_one(&mut **tx)
         .await?;
@@ -15416,7 +15419,7 @@ async fn compare_two_apps(
     // conversion is a change even when nothing else moved.
     // Get app with its latest version data from source workspace
     let source_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels, app.icon
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15428,7 +15431,7 @@ async fn compare_two_apps(
     .await?;
 
     let target_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels, app.icon
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15448,6 +15451,7 @@ async fn compare_two_apps(
             || source.value != target.value
             || source.raw_app != target.raw_app
             || labels_differ(&source.labels, &target.labels)
+            || source.icon != target.icon
         {
             has_changes = true;
         }

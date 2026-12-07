@@ -13,6 +13,9 @@ use crate::job_helpers_oss::{
     spawn_storage_usage_recount_floored,
 };
 use crate::{
+    app_icon::{
+        check_stored_image, get_app_icon, icon_columns, AppIcon, IconImage, WHOLE_ICON_SQL,
+    },
     apps_raw_bundle,
     auth::{get_end_user_email, AuthCache, OptTokened},
     db::{ApiAuthed, DB},
@@ -114,6 +117,7 @@ pub fn workspaced_service(raw_app_body_limit: usize) -> Router {
         .route("/embed_token/p/{*path}", get(get_app_embed_token_for_path))
         .route("/preview_sdk_token", post(mint_preview_sdk_token))
         .route("/get/lite/{*path}", get(get_app_lite))
+        .route("/icon/{*path}", get(get_app_icon))
         .route("/secret_of/{*path}", get(get_secret_id))
         .route(
             "/secret_of_latest_version/{*path}",
@@ -214,6 +218,10 @@ pub struct ListableApp {
     pub raw_app: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
+    /// An image icon comes as its hash only; the image is at `/apps/icon/{path}`.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<serde_json::Value>,
     /// True when the authed user has a draft for this app (draft-only or layered
     /// over the deployed row). See ListableScript in windmill-types/src/scripts.rs.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -266,6 +274,11 @@ pub struct AppWithLastVersion {
     pub bundle_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
+    /// Whole, image included, where the query reads it so; the lite read and the app list carry
+    /// an image's hash only.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, FromRow)]
@@ -597,6 +610,8 @@ pub struct CreateApp {
     pub preserve_on_behalf_of: Option<bool>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub icon: Option<AppIcon>,
     /// Caller-intent flag (set by the CLI / git sync): when true, deploying
     /// this app must NOT delete an existing user draft at the same path.
     /// Transient — never persisted.
@@ -631,6 +646,13 @@ pub struct EditApp {
     pub preserve_on_behalf_of: Option<bool>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Absent keeps the icon, `null` removes it.
+    #[serde(
+        default,
+        deserialize_with = "windmill_common::more_serde::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub icon: Option<Option<AppIcon>>,
     /// Caller-intent flag (set by the CLI / git sync): when true, deploying
     /// this app must NOT delete an existing user draft at the same path.
     /// Transient — never persisted.
@@ -704,6 +726,7 @@ async fn list_apps(
             "favorite.path IS NOT NULL as starred",
             "app_version.raw_app",
             "app.labels",
+            "app.icon",
             "draft.path IS NOT NULL as is_draft",
             // Per-path draft owners as a JSON array; see scripts.rs for the rationale
             // (non-member superadmin identity fallback via `password`, legacy NULL-email row).
@@ -846,6 +869,7 @@ async fn list_apps(
                 deployment_msg: None,
                 raw_app: row.typ == "raw_app",
                 labels: None,
+                icon: None,
                 // No deployed row to inherit folder labels from.
                 inherited_labels: None,
                 is_draft: true,
@@ -1246,9 +1270,11 @@ async fn get_app(
 
     let app_o = if query.with_starred_info.unwrap_or(false) {
         sqlx::query_as::<_, AppWithLastVersionAndStarred>(
+            const_format::concatcp!(
             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
             app.extra_perms, app_version.value,
-            app_version.created_at, app_version.created_by, favorite.path IS NOT NULL as starred, app_version.raw_app, app.labels
+            app_version.created_at, app_version.created_by, favorite.path IS NOT NULL as starred, app_version.raw_app, app.labels,
+            ", WHOLE_ICON_SQL, " AS icon
             FROM app
             JOIN app_version
             ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -1257,7 +1283,8 @@ async fn get_app(
                 AND favorite.workspace_id = app.workspace_id
                 AND favorite.path = app.path
                 AND favorite.usr = $3
-            WHERE app.path = $1 AND app.workspace_id = $2",
+            WHERE app.path = $1 AND app.workspace_id = $2"
+        ),
         )
         .bind(path.to_owned())
         .bind(&w_id)
@@ -1266,11 +1293,14 @@ async fn get_app(
         .await?
     } else {
         sqlx::query_as::<_, AppWithLastVersionAndStarred>(
+            const_format::concatcp!(
             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
             app.extra_perms, app_version.value,
-            app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels
+            app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels,
+            ", WHOLE_ICON_SQL, " AS icon
             FROM app, app_version
-            WHERE app.path = $1 AND app.workspace_id = $2 AND app_version.id = app.versions[array_upper(app.versions, 1)]",
+            WHERE app.path = $1 AND app.workspace_id = $2 AND app_version.id = app.versions[array_upper(app.versions, 1)]"
+        ),
         )
         .bind(path.to_owned())
         .bind(&w_id)
@@ -1314,7 +1344,7 @@ async fn get_app_lite(
     let app_o = sqlx::query_as::<_, AppWithLastVersion>(
         "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
         app.extra_perms, coalesce(app_version_lite.value::json, app_version.value) as value,
-        app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels
+        app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels, app.icon
         FROM app, app_version
         LEFT JOIN app_version_lite ON app_version_lite.id = app_version.id
         WHERE app.path = $1 AND app.workspace_id = $2 AND app_version.id = app.versions[array_upper(app.versions, 1)]",
@@ -1483,13 +1513,16 @@ async fn get_app_by_id(
 ) -> JsonResult<AppWithLastVersion> {
     let mut tx = user_db.begin(&authed).await?;
 
-    let app_o = sqlx::query_as::<_, AppWithLastVersion>(
+    let app_o = sqlx::query_as::<_, AppWithLastVersion>(const_format::concatcp!(
         "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
         app.extra_perms, app_version.value,
-        app_version.created_at, app_version.created_by, app_version.raw_app, app.labels
+        app_version.created_at, app_version.created_by, app_version.raw_app, app.labels,
+            ",
+        WHOLE_ICON_SQL,
+        " AS icon
         FROM app, app_version
-        WHERE app_version.id = $1 AND app.id = app_version.app_id AND app.workspace_id = $2",
-    )
+        WHERE app_version.id = $1 AND app.id = app_version.app_id AND app.workspace_id = $2"
+    ))
     .bind(&id)
     .bind(&w_id)
     .fetch_optional(&mut *tx)
@@ -1897,6 +1930,18 @@ pub async fn build_embed_token_response(
         .is_some()
         .then(|| opt_authed.map(|a| a.email.clone()))
         .flatten();
+    // Whoever may view the app sees its icon, image included: a public page's tab draws it, and
+    // a visitor with no workspace access cannot fetch it from the workspace's icon route.
+    let icon: Option<serde_json::Value> = sqlx::query_scalar(const_format::concatcp!(
+        "SELECT ",
+        WHOLE_ICON_SQL,
+        " FROM app WHERE path = $1 AND workspace_id = $2"
+    ))
+    .bind(app_path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
     Ok(EmbedTokenResponse {
         token,
         expiration,
@@ -1906,6 +1951,7 @@ pub async fn build_embed_token_response(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes,
         viewer_email,
+        icon,
     })
 }
 
@@ -2048,6 +2094,9 @@ pub struct EmbedTokenResponse {
     /// browser. Set alongside `sdk_scopes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_email: Option<String>,
+    /// The app's icon, an image with its data URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<serde_json::Value>,
 }
 
 /// Mint a short-lived, narrowly-scoped embed token for `app_path` when a caller
@@ -2148,6 +2197,7 @@ pub async fn mint_app_embed_token(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes: None,
         viewer_email: None,
+        icon: None,
     })
 }
 
@@ -2332,7 +2382,7 @@ async fn get_app_embed_token_for_path(
     // Lenient parse — see [`get_app_embed_token`] for the rationale (identical here).
     let policy = parse_embed_policy(&policy_str)?;
 
-    let resp = build_embed_token_response(
+    let mut resp = build_embed_token_response(
         &db,
         &w_id,
         path,
@@ -2344,6 +2394,9 @@ async fn get_app_embed_token_for_path(
         job_id,
     )
     .await?;
+    // The app's own page in the workspace reads the icon with the app, and keeps the image out
+    // of a response it asks for again on every token refresh.
+    resp.icon = None;
     Ok(Json(resp))
 }
 
@@ -3077,6 +3130,15 @@ async fn create_app_internal<'a>(
     check_scopes(&authed, || format!("apps:write:{}", &app.path))?;
     check_proper_path(&app.path)?;
     validate_frontend_sdk_scopes(&app.policy)?;
+    let (icon, icon_image) = match icon_columns(app.icon.as_ref())? {
+        (icon, IconImage::Set(src)) => (icon, Some(src)),
+        (_, IconImage::Stored(_)) => {
+            return Err(Error::BadRequest(
+                "A new app stores no icon image yet; send the image as src".to_string(),
+            ))
+        }
+        (icon, IconImage::Clear | IconImage::Keep) => (icon, None),
+    };
     if raw_app {
         validate_raw_app_path_keys(&app.value.0)?;
     }
@@ -3243,8 +3305,8 @@ async fn create_app_internal<'a>(
     .await?;
     let id = sqlx::query_scalar!(
         "INSERT INTO app
-            (workspace_id, path, summary, policy, versions, custom_path, labels)
-            VALUES ($1, $2, $3, $4, '{}', $5, $6) RETURNING id",
+            (workspace_id, path, summary, policy, versions, custom_path, labels, icon, icon_image)
+            VALUES ($1, $2, $3, $4, '{}', $5, $6, $7, $8) RETURNING id",
         w_id,
         app.path,
         app.summary,
@@ -3253,7 +3315,9 @@ async fn create_app_internal<'a>(
             .as_ref()
             .map(|s| if s.is_empty() { None } else { Some(s) })
             .flatten(),
-        app.labels.as_deref() as Option<&[String]>
+        app.labels.as_deref() as Option<&[String]>,
+        icon,
+        icon_image
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -4096,6 +4160,11 @@ async fn update_app_internal<'a>(
     if let Some(value) = ns.value.as_ref() {
         windmill_common::worker::check_deno_enabled_in_app(w_id, &value.0)?;
     }
+    let new_icon = ns
+        .icon
+        .as_ref()
+        .map(|icon| icon_columns(icon.as_ref()))
+        .transpose()?;
 
     if ns.policy.is_some() && ns.execution_mode.is_some() {
         return Err(Error::BadRequest(
@@ -4210,6 +4279,7 @@ async fn update_app_internal<'a>(
         || ns.summary.is_some()
         || ns.custom_path.is_some()
         || ns.labels.is_some()
+        || new_icon.is_some()
         || ns.execution_mode.is_some()
         // A source deploy may send nothing but the value, and its runnables are
         // what the derived grants describe: skipping the UPDATE here would keep
@@ -4272,6 +4342,23 @@ async fn update_app_internal<'a>(
 
         if let Some(nsummary) = &ns.summary {
             sqlb.set_str("summary", nsummary);
+        }
+
+        if let Some((icon, icon_image)) = &new_icon {
+            match icon {
+                Some(icon) => sqlb.set_str("icon", icon.to_string()),
+                None => sqlb.set("icon", "NULL"),
+            };
+            match icon_image {
+                IconImage::Set(src) => {
+                    sqlb.set_str("icon_image", src);
+                }
+                IconImage::Clear => {
+                    sqlb.set("icon_image", "NULL");
+                }
+                IconImage::Keep => {}
+                IconImage::Stored(hash) => check_stored_image(&mut *tx, w_id, path, hash).await?,
+            }
         }
 
         if let Some(ncustom_path) = &ns.custom_path {

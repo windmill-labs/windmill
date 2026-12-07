@@ -1,4 +1,5 @@
 import type { PendingRun } from '$lib/components/details/pendingRun'
+import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { get } from 'svelte/store'
 import { invalidate as invalidateWorkspaceItems } from '$lib/components/workspacePicker'
 import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
@@ -177,6 +178,7 @@ export interface RawAppRuntimeValue {
 	path: string
 	custom_path?: string
 	labels?: string[]
+	icon?: AppIcon | null
 	draft_path?: string
 	/** The app_version this cell's content forked from, carried so the editor's deploy
 	 *  guard and diff drawer compare the same pair the full-page editor does. */
@@ -1176,6 +1178,7 @@ function createRuntime(session: Session): SessionRuntime {
 					path: result.path,
 					custom_path: draftValue?.custom_path ?? result.custom_path,
 					labels: draftValue?.labels ?? result.labels,
+					icon: draftIcon(draftValue, result.icon) ?? null,
 					draft_path: draftValue?.draft_path,
 					// Only a fresh checkout forks from the head; a draft keeps its own base,
 					// unknown included, or it would read as up to date. See loadScript.

@@ -16,6 +16,7 @@ import {
 } from 'lucide-svelte'
 import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 import type { ScriptLang } from '$lib/gen/types.gen'
+import type { AppIcon } from '$lib/components/apps/appIcon'
 import { type DBSchema } from '$lib/stores'
 import { type Change } from 'diff'
 import type { AppDatatableMetadata, BackendRunnable, SelectedContext } from './app/core'
@@ -348,6 +349,8 @@ export interface WorkspaceAppElement {
 	path: string
 	title: string
 	summary?: string
+	/** The app's icon when it was picked, for its badge. */
+	icon?: AppIcon
 }
 
 /** Workspace agent context element — reference to a saved AI agent (an `ai_agent` resource). */
