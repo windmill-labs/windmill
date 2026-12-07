@@ -13,8 +13,8 @@ use windmill_audit::{audit_oss::audit_log, ActionKind};
 use windmill_common::{
     error::{Error, JsonResult, Result},
     roles::{
-        self, instance_roles, load_role_overrides, EffectiveRole, HubAllowance, McpRoleSetting, RoleCapabilities,
-        RoleOverrides, RoleSource, OPERATOR_ROLE,
+        self, instance_roles, load_role_overrides, EffectiveRole, HubAllowance, McpRoleSetting,
+        RoleCapabilities, RoleOverrides, RoleSource, OPERATOR_ROLE,
     },
     utils::require_admin,
     DB,
