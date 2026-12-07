@@ -289,7 +289,10 @@ fn kind_heading(kind: &str) -> String {
 /// GitHub and GitLab render in comments and check summaries.
 fn format_change_list(items: &[ChangedItem]) -> String {
     const VISIBLE: usize = 10;
-    const MAX_PER_KIND: usize = 100;
+    // GitHub refuses a check-run summary over 65,535 characters, and the check
+    // then stays unfinished. Item lines share this budget; headings and the
+    // surrounding text fit in what is left.
+    let mut budget: usize = 40_000;
     let line = |item: &ChangedItem| {
         let note = if item.lockfile_only && item.change == "edited" {
             " (lockfile only)"
@@ -305,20 +308,30 @@ fn format_change_list(items: &[ChangedItem]) -> String {
             kind_heading(&section[0].kind),
             section.len()
         ));
-        out.extend(section.iter().take(VISIBLE).map(line));
-        if section.len() > VISIBLE {
+        let mut lines = Vec::new();
+        for item in section {
+            let l = line(item);
+            if l.len() > budget {
+                break;
+            }
+            budget -= l.len() + 1;
+            lines.push(l);
+        }
+        let omitted = section.len() - lines.len();
+        let folded = lines.split_off(lines.len().min(VISIBLE));
+        out.extend(lines);
+        if folded.is_empty() {
+            if omitted > 0 {
+                out.push(format!("- and {omitted} more"));
+            }
+        } else {
             out.push(format!(
                 "\n<details><summary>and {} more</summary>\n",
                 section.len() - VISIBLE
             ));
-            out.extend(
-                section[VISIBLE..]
-                    .iter()
-                    .take(MAX_PER_KIND - VISIBLE)
-                    .map(line),
-            );
-            if section.len() > MAX_PER_KIND {
-                out.push(format!("- and {} more", section.len() - MAX_PER_KIND));
+            out.extend(folded);
+            if omitted > 0 {
+                out.push(format!("- and {omitted} more"));
             }
             out.push("\n</details>".to_string());
         }
@@ -466,9 +479,33 @@ mod git_sync_check_tests {
         assert!(visible.starts_with("**Scripts** (150)\n"));
         assert_eq!(visible.matches("\n- edited").count(), 10);
         assert!(rest.starts_with("<summary>and 140 more</summary>"));
-        assert!(rest.contains("- and 50 more\n\n</details>"));
         // A long section does not push the next kind out of sight.
         assert!(rest.ends_with("</details>\n\n**HTTP triggers** (1)\n\n- deleted `f/a/hook`"));
+    }
+
+    #[test]
+    fn many_long_paths_stay_under_the_check_summary_limit() {
+        let long = "x".repeat(220);
+        let changes: Vec<(String, String)> = (0..300)
+            .flat_map(|i| {
+                [
+                    format!("f/a/{long}{i}.ts"),
+                    format!("f/a/{long}{i}__flow/flow.yaml"),
+                    format!("f/a/{long}{i}.resource.yaml"),
+                ]
+            })
+            .map(|p| ("edited".to_string(), p))
+            .collect();
+        let out = format_change_list(&group_changes(&changes));
+        assert!(out.len() < 45_000, "{}", out.len());
+        for heading in [
+            "**Scripts** (300)",
+            "**Flows** (300)",
+            "**Resources** (300)",
+        ] {
+            assert!(out.contains(heading));
+        }
+        assert!(out.contains("- and 300 more"));
     }
 }
 
