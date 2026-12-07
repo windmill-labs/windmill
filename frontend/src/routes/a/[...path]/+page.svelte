@@ -6,15 +6,19 @@
 	import type { GuestEntry } from '$lib/gen/types.gen'
 	import type { UserExt } from '$lib/stores'
 	import { page } from '$app/state'
+	import { onDestroy } from 'svelte'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
 	import {
 		getLicenseOrUndefined,
 		getUserExtOrUndefined,
 		publicGet,
-		showAppIconInTab,
+		publicAppTabIcon,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
+
+	const tabIcon = publicAppTabIcon()
+	onDestroy(tabIcon.dispose)
 
 	let app: PublicAppValue | undefined = $state(undefined)
 	let user: UserExt | undefined = $state(undefined)
@@ -134,7 +138,7 @@
 			`/apps_u/embed_token_by_custom_path/${encodePathParam('path', parsedCustomPath.path)}${consent}`
 		)
 		embedWorkspace = resp.workspace_id ?? embedWorkspace
-		void showAppIconInTab(resp)
+		tabIcon.show(resp)
 		return resp
 	}
 

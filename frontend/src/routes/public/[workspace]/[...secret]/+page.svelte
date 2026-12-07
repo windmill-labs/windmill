@@ -6,15 +6,19 @@
 	import type { GuestEntry } from '$lib/gen/types.gen'
 	import type { UserExt } from '$lib/stores'
 	import { page } from '$app/state'
+	import { onDestroy } from 'svelte'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
 	import {
 		getLicenseOrUndefined,
 		getUserExtOrUndefined,
 		publicGet,
-		showAppIconInTab,
+		publicAppTabIcon,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
+
+	const tabIcon = publicAppTabIcon()
+	onDestroy(tabIcon.dispose)
 
 	let app: PublicAppValue | undefined = $state(undefined)
 	let user: UserExt | undefined = $state(undefined)
@@ -80,7 +84,7 @@
 		const resp = await publicGet<{ token?: string; workspace_id?: string; icon?: unknown }>(
 			`/w/${encodePathParam('workspace', workspace)}/apps_u/embed_token/${encodePathParam('path', parsedSecret.secret)}${consent}`
 		)
-		void showAppIconInTab(resp)
+		tabIcon.show(resp)
 		return resp
 	}
 
