@@ -2748,7 +2748,7 @@ pub async fn delete_workspace_user_internal(
 
     // ---- Delete personal data ----
     sqlx::query!(
-        "DELETE FROM draft WHERE path LIKE ('u/' || $1 || '/%') AND workspace_id = $2",
+        "DELETE FROM draft WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $2",
         username_to_delete,
         w_id
     )

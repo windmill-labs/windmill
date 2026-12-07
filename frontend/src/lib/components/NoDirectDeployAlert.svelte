@@ -27,6 +27,7 @@
 		useReadOnlyWorkspace
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { roleCanAuthor } from '$lib/editRights'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const operatingUser = useOperatingUser()
@@ -76,10 +77,19 @@
 	)
 
 	let {
-		onUpdateCanEditStatus = (value) => {}
+		onUpdateCanEditStatus = (value) => {},
+		kind
 	}: {
 		onUpdateCanEditStatus?: (value: boolean) => void
+		/** The item kind the host page creates. Its managers see the badge, and with it the bypass
+		 * toggle, even when their role builds no code, flows or apps, as an operator's may not. */
+		kind?: 'schedule' | 'trigger'
 	} = $props()
+	let showsBadge = $derived(
+		kind
+			? roleCanAuthor(kind, $roleCaps)
+			: $roleCaps.code || $roleCaps.flows !== 'none' || $roleCaps.apps !== 'none'
+	)
 
 	$effect(() => {
 		onUpdateCanEditStatus(canEdit)
@@ -105,7 +115,7 @@
 	)
 </script>
 
-{#if ($roleCaps.code || $roleCaps.flows !== 'none' || $roleCaps.apps !== 'none') && activeDeployRulesets.length > 0}
+{#if showsBadge && activeDeployRulesets.length > 0}
 	<div class="my-2 flex flex-wrap items-center gap-3">
 		<Popover
 			placement="bottom-start"

@@ -1723,6 +1723,20 @@ pub async fn check_deploy_rules(
     Ok(RuleCheckResult::Allowed)
 }
 
+/// [`check_deploy_rules`] as a `PermissionDenied` error when a rule blocks the caller.
+pub async fn require_deploy_allowed(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    db: &DB,
+) -> Result<()> {
+    match check_deploy_rules(workspace_id, username, user_groups, is_admin, db).await? {
+        RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
+        RuleCheckResult::Allowed => Ok(()),
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum DataTableForkBehavior {
