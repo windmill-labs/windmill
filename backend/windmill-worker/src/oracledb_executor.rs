@@ -39,6 +39,69 @@ struct OracleDatabase {
     database: String,
 }
 
+/// Parses the resource's `database` field as `[tcp://|tcps://]host[:port]/service_name` and
+/// returns the connect string rebuilt from those parts. The client library would also accept
+/// connect descriptors, TNS aliases and `?` parameters, which resolve against the worker's own
+/// files and local sockets, so only a plain network address is passed to it.
+fn connect_target(target: &str) -> windmill_common::error::Result<String> {
+    let invalid = || {
+        Error::BadRequest(format!(
+            "Invalid Oracle connection string `{target}`: expected host[:port]/service_name, \
+             optionally prefixed with tcp:// or tcps://"
+        ))
+    };
+    let target = target.trim();
+    let (scheme, rest) = if let Some(rest) = target.strip_prefix("tcps://") {
+        ("tcps://", rest)
+    } else if let Some(rest) = target.strip_prefix("tcp://") {
+        ("", rest)
+    } else {
+        ("", target.strip_prefix("//").unwrap_or(target))
+    };
+    let (address, service) = rest.split_once('/').ok_or_else(invalid)?;
+    if service.is_empty()
+        || !service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '#' | '-'))
+    {
+        return Err(invalid());
+    }
+    let (host, port) = if let Some(v6) = address.strip_prefix('[') {
+        let (ip, after) = v6.split_once(']').ok_or_else(invalid)?;
+        ip.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or_else(invalid)?),
+        };
+        (format!("[{ip}]"), port)
+    } else {
+        let (host, port) = match address.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (address, None),
+        };
+        if host.is_empty()
+            || host.starts_with(['-', '.'])
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(invalid());
+        }
+        (host.to_string(), port)
+    };
+    let port = match port {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            match p.parse::<u16>() {
+                Ok(p) if p != 0 => format!(":{p}"),
+                _ => return Err(invalid()),
+            }
+        }
+        Some(_) => return Err(invalid()),
+        None => String::new(),
+    };
+    Ok(format!("{scheme}{host}{port}/{service}"))
+}
+
 lazy_static::lazy_static! {
     static ref ORACLE_LIB_DIR: String = std::env::var("ORACLE_LIB_DIR").unwrap_or_else(|_| "/opt/oracle/23/lib".to_string());
 }
@@ -421,8 +484,9 @@ pub async fn do_oracledb(
             .init();
     }
 
-    let oracle_conn = tokio::task::spawn_blocking(|| {
-        oracle::Connection::connect(database.user, database.password, database.database)
+    let connect_string = connect_target(&database.database)?;
+    let oracle_conn = tokio::task::spawn_blocking(move || {
+        oracle::Connection::connect(database.user, database.password, connect_string)
             .map_err(|e| Error::ExecutionErr(e.to_string()))
     })
     .await
@@ -483,4 +547,58 @@ pub async fn do_oracledb(
     *mem_peak = (raw_result.get().len() / 1000) as i32;
 
     return Ok(raw_result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_target;
+
+    #[test]
+    fn plain_address_is_accepted_and_rebuilt() {
+        for (input, expected) in [
+            (
+                "db.example.com:1521/ORCLPDB1",
+                "db.example.com:1521/ORCLPDB1",
+            ),
+            ("  10.0.0.5:1521/FREEPDB1 ", "10.0.0.5:1521/FREEPDB1"),
+            ("db_host/svc.example$1#a-b", "db_host/svc.example$1#a-b"),
+            ("//db:1521/svc", "db:1521/svc"),
+            ("tcp://db:1521/svc", "db:1521/svc"),
+            ("tcps://db:2484/svc", "tcps://db:2484/svc"),
+            ("[::1]:1521/svc", "[::1]:1521/svc"),
+            ("db:01521/svc", "db:1521/svc"),
+        ] {
+            assert_eq!(connect_target(input).unwrap(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn target_other_than_host_port_service_is_rejected() {
+        for input in [
+            "",
+            "db:1521",
+            "db:1521/",
+            "MYALIAS",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=svc)))",
+            "db:1521/svc?wallet_location=/tmp/w",
+            "db:1521/svc?ssl_server_dn_match=true",
+            "user@db:1521/svc",
+            "db :1521/svc",
+            "db:1521/svc name",
+            "db:15x1/svc",
+            "db:+1521/svc",
+            "db:99999/svc",
+            "db:0/svc",
+            "db:/svc",
+            "-db:1521/svc",
+            "db:1521/svc:dedicated",
+            "db:1521/svc/inst",
+            "ipc://key/svc",
+            "config-file:///tmp/cfg.json",
+            "[not-ipv6]:1521/svc",
+            "[::1]x/svc",
+        ] {
+            assert!(connect_target(input).is_err(), "{input} should be rejected");
+        }
+    }
 }
