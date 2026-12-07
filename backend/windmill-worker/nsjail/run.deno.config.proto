@@ -1,0 +1,120 @@
+name: "deno run script"
+
+mode: ONCE
+hostname: "deno"
+log_level: ERROR
+time_limit: {TIMEOUT}
+
+# V8 reserves large virtual ranges up front: an address-space cap breaks it.
+disable_rl: true
+
+mount_proc: true
+
+cwd: "{JOB_DIR}"
+
+clone_newnet: false
+clone_newuser: {CLONE_NEWUSER}
+clone_newcgroup: false
+
+{UIDGIDMAP}
+
+skip_setsid: true
+keep_caps: false
+keep_env: true
+# The script's env vars, proto-escaped. Set here rather than on the process that
+# execs nsjail: the loader honours `LD_PRELOAD` before the jail exists.
+{ENVARS}
+
+mount {
+    src: "/bin"
+    dst: "/bin"
+	is_bind: true
+}
+
+mount {
+    src: "/lib"
+    dst: "/lib"
+	is_bind: true
+}
+
+mount {
+    src: "/lib64"
+    dst: "/lib64"
+	is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/usr"
+    dst: "/usr"
+	is_bind: true
+}
+
+mount {
+	src: "/dev/null"
+	dst: "/dev/null"
+	is_bind: true
+	rw: true
+}
+
+mount {
+    src: "/dev/random"
+    dst: "/dev/random"
+    is_bind: true
+}
+
+mount {
+    src: "/dev/urandom"
+    dst: "/dev/urandom"
+    is_bind: true
+}
+
+mount {
+    src: "/etc"
+    dst: "/etc"
+	is_bind: true
+}
+
+# Container runtimes bind exactly these 3 files as separate submounts over
+# /etc; nsjail's ro remount of /etc is non-recursive so they stay writable.
+# Load-bearing -- do not remove as redundant with the /etc bind above.
+mount {
+    src: "/etc/resolv.conf"
+    dst: "/etc/resolv.conf"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/etc/hosts"
+    dst: "/etc/hosts"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/etc/hostname"
+    dst: "/etc/hostname"
+    is_bind: true
+    mandatory: false
+}
+
+{TMP_MOUNT_BLOCK}
+
+# The job dir's entries, each bound at its host path: read-only but for
+# args.json, result.json and lock.json, which the job writes.
+{JOB_MOUNTS}
+
+# The deno binary and its module cache: the workspace's own when sandboxing is on.
+{DENO_MOUNTS}
+
+{SHARED_MOUNT}
+
+mount {
+    src: "{TRACING_PROXY_CA_CERT_PATH}"
+    dst: "{TRACING_PROXY_CA_CERT_PATH}"
+    is_bind: true
+    mandatory: false
+}
+
+#{DEV}

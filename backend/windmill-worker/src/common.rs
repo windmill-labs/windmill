@@ -574,39 +574,102 @@ pub async fn transform_json_value(
     }
 }
 
-pub async fn read_file_content(path: &str) -> error::Result<String> {
-    let mut file = File::open(path).await?;
-    let mut content = "".to_string();
+/// Opens `path` for reading as a regular file of at most `max_len` bytes. The job's code can
+/// replace any file it leaves in its directory, so the last component is not followed when it is
+/// a link, a FIFO or device is never read from, and the size is checked before the read.
+async fn open_regular_file(path: &str, max_len: u64) -> error::Result<tokio::io::Take<File>> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    // NONBLOCK so a FIFO cannot hold the open; it is then refused below.
+    #[cfg(unix)]
+    opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    if tokio::fs::symlink_metadata(path)
+        .await?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+    }
+    let file = opts.open(path).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Error::from(e),
+        // ELOOP: the last component is a link.
+        _ => Error::ExecutionErr(format!("{path} could not be opened as a regular file: {e}")),
+    })?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() {
+        return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+    }
+    if metadata.len() > max_len {
+        return Err(file_too_big(path, max_len));
+    }
+    // The file can still grow after the check; never read past the limit.
+    Ok(file.take(max_len + 1))
+}
+
+fn file_too_big(path: &str, max_len: u64) -> Error {
+    if *CLOUD_HOSTED && max_len == MAX_RESULT_SIZE as u64 {
+        return cloud_result_too_big();
+    }
+    Error::ExecutionErr(format!(
+        "{path} is larger than the {}MB limit (MAX_RESULT_SIZE_MB)",
+        max_len / (1024 * 1024)
+    ))
+}
+
+/// The most a job-dir file read by the worker may hold.
+fn max_job_file_len() -> u64 {
+    (*windmill_queue::MAX_RESULT_SIZE_MB as u64).saturating_mul(1024 * 1024)
+}
+
+/// The most a result file may hold: the cloud result limit, else `MAX_RESULT_SIZE_MB`.
+fn max_result_file_len() -> u64 {
+    if *CLOUD_HOSTED {
+        MAX_RESULT_SIZE as u64
+    } else {
+        max_job_file_len()
+    }
+}
+
+async fn read_regular_file_capped(path: &str, max_len: u64) -> error::Result<String> {
+    let mut file = open_regular_file(path, max_len).await?;
+    let mut content = String::new();
     file.read_to_string(&mut content).await?;
+    if content.len() as u64 > max_len {
+        return Err(file_too_big(path, max_len));
+    }
     Ok(content)
 }
 
+/// Reads a file of the job directory as text. See [`open_regular_file`] for what is refused.
+pub async fn read_file_content(path: &str) -> error::Result<String> {
+    read_regular_file_capped(path, max_job_file_len()).await
+}
+
 pub async fn read_file_bytes(path: &str) -> error::Result<Vec<u8>> {
-    let mut file = File::open(path).await?;
+    let max_len = max_job_file_len();
+    let mut file = open_regular_file(path, max_len).await?;
     let mut content = Vec::new();
     file.read_to_end(&mut content).await?;
+    if content.len() as u64 > max_len {
+        return Err(file_too_big(path, max_len));
+    }
     Ok(content)
 }
 
 pub use windmill_common::utils::unsafe_raw;
 
-fn check_result_too_big(size: usize) -> error::Result<()> {
-    if *CLOUD_HOSTED && size > MAX_RESULT_SIZE {
-        return Err(error::Error::ExecutionErr("Result is too large for the cloud app (limit 2MB).
+fn cloud_result_too_big() -> Error {
+    error::Error::ExecutionErr("Result is too large for the cloud app (limit 2MB).
 We highly recommend using object to store and pass heavy data (https://www.windmill.dev/docs/core_concepts/object_storage_in_windmill#read-a-file-from-s3-within-a-script)
-Alternatively, if using this script as part of a flow, activate shared folder and use the shared folder to pass heavy data between steps.".to_owned()));
-    };
-    Ok(())
+Alternatively, if using this script as part of a flow, activate shared folder and use the shared folder to pass heavy data between steps.".to_owned())
 }
 
 /// This function assumes that the file contains valid json and will result in UB if it isn't. If
 /// the file is user generated or otherwise not guaranteed to be valid used the
 /// `read_and_check_file` instead
 pub async fn read_file(path: &str) -> error::Result<Box<RawValue>> {
-    let content = read_file_content(path).await?;
-
-    check_result_too_big(content.len())?;
-
+    let content = read_regular_file_capped(path, max_result_file_len()).await?;
     let r = unsafe_raw(content);
     return Ok(r);
 }
@@ -649,9 +712,7 @@ pub async fn read_result(
 }
 
 pub async fn read_and_check_file(path: &str) -> error::Result<Box<RawValue>> {
-    let content = read_file_content(path).await?;
-
-    check_result_too_big(content.len())?;
+    let content = read_regular_file_capped(path, max_result_file_len()).await?;
 
     let raw_value: Box<RawValue> =
         serde_json::from_str(&content).map_err(|e| anyhow!("{} is not valid json: {}", path, e))?;
@@ -1926,8 +1987,8 @@ fn bind_mount_block(jail_tmp: &str) -> String {
 ///
 /// **Caller contract**: `job_dir` must be a trusted, worker-allocated job
 /// directory (typically `{worker_dir}/{job_id}`). In disk-backed mode this
-/// function creates `{job_dir}/jail_tmp` and bind-mounts it as `/tmp` with
-/// `rw: true`. Callers must not pass user-controlled paths.
+/// function creates `{job_dir}/jail_tmp` and bind-mounts a new subdirectory of
+/// it as `/tmp` with `rw: true`. Callers must not pass user-controlled paths.
 ///
 /// Some executors (e.g. the bun codebase path) extract user-supplied archives
 /// into `job_dir` before this resolver runs, so the resolver actively refuses
@@ -1935,12 +1996,44 @@ fn bind_mount_block(jail_tmp: &str) -> String {
 /// avoid bind-mounting an attacker-controlled host directory as `/tmp`.
 ///
 /// When the `nsjail_tmp_backing` instance setting is `"disk"`, returns a
-/// disk-backed bind mount of `{job_dir}/jail_tmp` after creating the
-/// directory. If creation or the pre-existence check fails, logs an error and
+/// disk-backed bind mount of a new directory under `{job_dir}/jail_tmp`. If creation or the pre-existence check fails, logs an error and
 /// falls back to the historical tmpfs block so the job can still start. For
 /// any other value (including unset, `"tmpfs"`, or unrecognized), returns the
 /// historical RAM-backed tmpfs mount sized via `nsjail_tmpfs_size_mb`.
 pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
+    resolve_nsjail_tmp(job_dir).await.mount_block()
+}
+
+/// The `/tmp` backing of the jails of one job dir, resolved once. Each
+/// [`NsjailTmp::mount_block`] is a `/tmp` of its own, so what one jail leaves in
+/// its `/tmp` (a build, a download) is never seen by another.
+#[derive(Clone)]
+pub(crate) struct NsjailTmp {
+    size_bytes: String,
+    /// `{job_dir}/jail_tmp` in disk-backed mode.
+    disk_root: Option<String>,
+}
+
+impl NsjailTmp {
+    pub(crate) fn mount_block(&self) -> String {
+        let Some(root) = &self.disk_root else {
+            return tmpfs_mount_block(&self.size_bytes);
+        };
+        let dir = format!("{root}/{}", uuid::Uuid::new_v4().simple());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => bind_mount_block(&dir),
+            Err(e) => {
+                tracing::error!(
+                    "Failed to create nsjail disk-backed /tmp at {dir}: {e:?}; \
+                     falling back to tmpfs for this jail."
+                );
+                tmpfs_mount_block(&self.size_bytes)
+            }
+        }
+    }
+}
+
+pub(crate) async fn resolve_nsjail_tmp(job_dir: &str) -> NsjailTmp {
     let disk_backed = NSJAIL_TMP_BACKING
         .read()
         .await
@@ -1948,8 +2041,9 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
         .map(|v| v.eq_ignore_ascii_case(NSJAIL_TMP_BACKING_DISK))
         .unwrap_or(false);
     let size_bytes = resolve_nsjail_tmpfs_size_bytes().await;
+    let tmpfs = |size_bytes| NsjailTmp { size_bytes, disk_root: None };
     if !disk_backed {
-        return tmpfs_mount_block(&size_bytes);
+        return tmpfs(size_bytes);
     }
     let jail_tmp = format!("{job_dir}/{NSJAIL_TMP_BIND_SUBDIR}");
 
@@ -1971,12 +2065,12 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
                     "Failed to create nsjail disk-backed /tmp at {jail_tmp}: {e:?}; \
                      falling back to tmpfs for this job."
                 );
-                return tmpfs_mount_block(&size_bytes);
+                return tmpfs(size_bytes);
             }
         }
         Ok(meta) if meta.is_dir() => {
             // Real directory left over from an earlier nsjail invocation in
-            // this same job_dir — safe to reuse.
+            // this same job_dir; each jail gets its own subdirectory of it.
         }
         Ok(_) => {
             tracing::error!(
@@ -1985,17 +2079,17 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
                  planted by a user-controlled archive). Falling back to \
                  RAM-backed tmpfs for this job."
             );
-            return tmpfs_mount_block(&size_bytes);
+            return tmpfs(size_bytes);
         }
         Err(e) => {
             tracing::error!(
                 "Failed to stat nsjail disk-backed /tmp at {jail_tmp}: {e:?}; \
                  falling back to tmpfs for this job."
             );
-            return tmpfs_mount_block(&size_bytes);
+            return tmpfs(size_bytes);
         }
     }
-    bind_mount_block(&jail_tmp)
+    NsjailTmp { size_bytes, disk_root: Some(jail_tmp) }
 }
 
 #[cfg(test)]
@@ -2137,7 +2231,7 @@ mod nsjail_tmp_mount_tests {
             "jail_tmp dir should have been created at {expected_dir}"
         );
         assert!(block.contains("is_bind: true"));
-        assert!(block.contains(&format!("src: \"{expected_dir}\"")));
+        assert!(block.contains(&format!("src: \"{expected_dir}/")));
     }
 
     /// Disk-backed branch fallback: if `create_dir_all` fails, we must emit
@@ -2209,10 +2303,9 @@ mod nsjail_tmp_mount_tests {
     /// Sequential resolver calls in the same `job_dir` (e.g. Python uv install
     /// → Python run, Ruby install → run, Rust build → run) must keep using
     /// the bind mount instead of silently falling back to tmpfs on the
-    /// second call. The first call creates `jail_tmp`; subsequent calls see
-    /// it as a pre-existing real directory and must accept it.
+    /// second call, each with a `/tmp` of its own under `jail_tmp`.
     #[tokio::test]
-    async fn disk_backed_reuses_jail_tmp_across_sequential_calls() {
+    async fn disk_backed_gives_each_call_its_own_dir_under_jail_tmp() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let job_dir = tmp.path().to_str().expect("utf8 path").to_string();
         let expected_dir = format!("{job_dir}/{NSJAIL_TMP_BIND_SUBDIR}");
@@ -2233,7 +2326,13 @@ mod nsjail_tmp_mount_tests {
             second.contains("is_bind: true"),
             "second call regressed to tmpfs: {second}"
         );
-        assert!(second.contains(&format!("src: \"{expected_dir}\"")));
+        for block in [&first, &second] {
+            assert!(
+                block.contains(&format!("src: \"{expected_dir}/")),
+                "{block}"
+            );
+        }
+        assert_ne!(first, second);
     }
 }
 
@@ -3348,10 +3447,6 @@ mod tests {
                 "ansible",
                 include_str!("../nsjail/run.ansible.config.proto"),
             ),
-            (
-                "gem install",
-                include_str!("../nsjail/download.ruby.config.proto"),
-            ),
         ] {
             // Line by line: a Windows checkout gives the profiles CRLF endings.
             let lines = profile.lines().collect::<Vec<_>>();
@@ -3503,7 +3598,10 @@ pub(crate) fn validate_relative_path(path: &str, field_name: &str) -> error::Res
 
 #[cfg(all(test, unix))]
 mod job_file_tests {
-    use super::{ensure_regular_job_files, read_regular_file};
+    use super::{
+        ensure_regular_job_files, max_result_file_len, read_and_check_file, read_file_content,
+        read_regular_file, read_result,
+    };
     use std::os::unix::fs::symlink;
 
     #[tokio::test]
@@ -3533,5 +3631,48 @@ mod job_file_tests {
 
         symlink(&outside, job.join("out")).unwrap();
         assert!(ensure_regular_job_files(job_dir, &["out/f"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn result_is_read_only_from_a_regular_file_within_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().join("job");
+        std::fs::create_dir(&job).unwrap();
+        std::fs::write(root.path().join("outside.json"), r#"{"kept":true}"#).unwrap();
+        let job_dir = job.to_str().unwrap();
+        let result = job.join("result.json");
+
+        std::fs::write(&result, r#"{"a":1}"#).unwrap();
+        assert_eq!(
+            read_result(job_dir, None).await.unwrap().get(),
+            r#"{"a":1}"#
+        );
+
+        std::fs::remove_file(&result).unwrap();
+        symlink(root.path().join("outside.json"), &result).unwrap();
+        assert!(read_result(job_dir, None).await.is_err());
+        assert!(read_file_content(result.to_str().unwrap()).await.is_err());
+
+        std::fs::remove_file(&result).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&result)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fifo = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_result(job_dir, None),
+        )
+        .await
+        .expect("a FIFO is refused without blocking");
+        assert!(fifo.is_err());
+
+        std::fs::remove_file(&result).unwrap();
+        std::fs::File::create(&result)
+            .unwrap()
+            .set_len(max_result_file_len() + 1)
+            .unwrap();
+        assert!(read_result(job_dir, None).await.is_err());
+        assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
     }
 }

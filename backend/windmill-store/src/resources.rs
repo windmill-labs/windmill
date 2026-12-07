@@ -2243,10 +2243,23 @@ async fn update_resource(
             check_path_conflict(&mut tx, &w_id, &npath).await?;
 
             require_owner_of_path(&authed, path)?;
+            windmill_api_auth::require_rename_destination_writer(&authed, &npath, &w_id, &mut *tx)
+                .await?;
 
-            // Handle Vault secret rename if the linked variable is a Vault-stored secret
+            // A linked secret is moved in the secret backend before the rows, so both rows are
+            // locked through the caller's transaction first: that applies the UPDATE policies,
+            // and a row the caller may not write is not found.
+            let resource = sqlx::query_scalar!(
+                "SELECT path FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+                path,
+                w_id
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            not_found_if_none(resource, "Resource", path)?;
             let linked_var = sqlx::query!(
-                "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
+                "SELECT value::text AS \"value!\", is_secret FROM variable
+                 WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
                 path,
                 w_id
             )

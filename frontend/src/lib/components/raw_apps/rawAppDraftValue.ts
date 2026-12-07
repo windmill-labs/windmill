@@ -9,6 +9,7 @@
  */
 import type { AppDraftValue } from '$lib/components/copilot/chat/global/workspaceItems'
 import { DEFAULT_DATA as DEFAULT_RAW_APP_DATA } from '$lib/components/raw_apps/dataTableRefUtils'
+import { draftIcon } from '$lib/components/apps/appIcon'
 
 /** Collapse the historical `data` shapes a raw-app source might carry into the
  * canonical `AppDraftValue['data']`. */
@@ -49,6 +50,7 @@ export function appSourceToDraftValue(app: any, fallback?: any): AppDraftValue {
 		policy: app.policy ?? fallback?.policy,
 		custom_path: app.custom_path ?? fallback?.custom_path,
 		labels: app.labels ?? fallback?.labels,
+		icon: draftIcon(app, fallback?.icon) ?? null,
 		// Pin the fork base: a deployed app exposes `versions` (head = last); an
 		// existing draft already carries `parent_version` — preserve it.
 		parent_version:

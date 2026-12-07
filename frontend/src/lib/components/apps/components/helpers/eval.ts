@@ -3,6 +3,7 @@ import { sendUserToast } from '$lib/toast'
 import { waitJob } from '$lib/components/waitJob'
 import { appNavigateSameWindow } from '../../utils'
 import { OpenAPI } from '$lib/gen/core/OpenAPI'
+import { isOpaqueOrigin } from '../../markupTrust'
 
 export function computeGlobalContext(
 	world: World | undefined,
@@ -300,7 +301,8 @@ export async function eval_like(
 				try {
 					inSandbox =
 						window.parent !== window &&
-						new URLSearchParams(window.location.search).get('wm_embed') === '1'
+						new URLSearchParams(window.location.search).get('wm_embed') === '1' &&
+						isOpaqueOrigin()
 				} catch (_) {}
 				if (inSandbox && appPath && typeof OpenAPI.TOKEN === 'string' && OpenAPI.TOKEN) {
 					// Sandboxed viewer: the opaque iframe carries no cookie, so the

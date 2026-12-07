@@ -68,6 +68,7 @@
 		policy = $bindable(),
 		summary,
 		labels,
+		icon,
 		deployedBaseline = undefined,
 		fromHub = false,
 		diffDrawer = undefined,
@@ -886,6 +887,7 @@
 			{newPath}
 			{newApp}
 			{labels}
+			{icon}
 			userDraftPath={appDraftPath}
 			{onResetToDeployed}
 			{loadedFromDraft}

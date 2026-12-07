@@ -1,4 +1,5 @@
 import type { ContextElement } from '$lib/components/copilot/chat/context'
+import { asAppIcon } from '$lib/components/apps/appIcon'
 import type { BulkKind } from '$lib/components/home/homeSelection.svelte'
 import type { SessionRuntime } from './sessionRuntime.svelte'
 
@@ -13,6 +14,7 @@ export function itemContextElement(item: {
 	path: string
 	summary?: string
 	rawApp?: boolean
+	icon?: unknown
 }): ContextElement | undefined {
 	const type =
 		item.kind === 'script'
@@ -25,7 +27,10 @@ export function itemContextElement(item: {
 						? 'workspace_agent'
 						: undefined
 	if (!type) return undefined
-	return { type, path: item.path, title: item.path, summary: item.summary, deletable: true }
+	const element = { path: item.path, title: item.path, summary: item.summary, deletable: true }
+	return type === 'workspace_app'
+		? { type, ...element, icon: asAppIcon(item.icon) }
+		: { type, ...element }
 }
 
 type Registration = {

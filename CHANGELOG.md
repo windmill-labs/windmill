@@ -1,5 +1,53 @@
 # Changelog
 
+## [1.903.1](https://github.com/windmill-labs/windmill/compare/v1.903.0...v1.903.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* gate unix-only permission calls in sandbox rootfs cleanup ([#12964](https://github.com/windmill-labs/windmill/issues/12964)) ([d257e60](https://github.com/windmill-labs/windmill/commit/d257e6043de2b9ce620cb0a6b03f8bcc6f826e0b))
+* read the cached nativets bundle from the cache file, not the job-dir link ([#12978](https://github.com/windmill-labs/windmill/issues/12978)) ([3ae4830](https://github.com/windmill-labs/windmill/commit/3ae48309d2136feed73da77cc6de917cc284b122))
+
+## [1.903.0](https://github.com/windmill-labs/windmill/compare/v1.902.5...v1.903.0) (2026-12-07)
+
+
+### Features
+
+* add DISABLE_DENO to turn the Deno runtime off on an instance ([#12962](https://github.com/windmill-labs/windmill/issues/12962)) ([2a70d08](https://github.com/windmill-labs/windmill/commit/2a70d08ae7a1a0cc0800012442e00ca8e9151db3))
+
+
+### Bug Fixes
+
+* read job output files as regular files and sync volumes from their own directory ([#12967](https://github.com/windmill-labs/windmill/issues/12967)) ([504bfc6](https://github.com/windmill-labs/windmill/commit/504bfc6409a3bb3d97fac730c2cd3215daef3ec8))
+* resolve R dependencies from the parsed package list ([#12966](https://github.com/windmill-labs/windmill/issues/12966)) ([687e5d4](https://github.com/windmill-labs/windmill/commit/687e5d4132862a853b283329ffb87a2275f88c91))
+* use a fixed environment for dependency install steps ([#12965](https://github.com/windmill-labs/windmill/issues/12965)) ([2071952](https://github.com/windmill-labs/windmill/commit/2071952f27d3752918f67be6ac5ea005dba8bc85))
+
+## [1.902.5](https://github.com/windmill-labs/windmill/compare/v1.902.4...v1.902.5) (2026-12-07)
+
+
+### Bug Fixes
+
+* render apps isolated for members added by someone else ([#12943](https://github.com/windmill-labs/windmill/issues/12943)) ([bf3c6cb](https://github.com/windmill-labs/windmill/commit/bf3c6cbc4c2893727aab75f39653bbaab8197102))
+* update ee-repo-ref to the latest ee main commit ([#12955](https://github.com/windmill-labs/windmill/issues/12955)) ([58b3153](https://github.com/windmill-labs/windmill/commit/58b31532ee9313c67f472b32df41924a605a3f50))
+
+## [1.902.4](https://github.com/windmill-labs/windmill/compare/v1.902.3...v1.902.4) (2026-12-07)
+
+
+### Bug Fixes
+
+* apply token path scope on folder, ACL and draft routes ([#12947](https://github.com/windmill-labs/windmill/issues/12947)) ([b3371a5](https://github.com/windmill-labs/windmill/commit/b3371a5f9f036b3f07057dfb4801f1ecb88572e2))
+* apply trigger cloud availability to test, update and enable routes ([#12948](https://github.com/windmill-labs/windmill/issues/12948)) ([9102f7d](https://github.com/windmill-labs/windmill/commit/9102f7d442a31816da2aeee85271df777d3d2b03))
+* expect no --config arg in the bun build test on windows ([#12946](https://github.com/windmill-labs/windmill/issues/12946)) ([8766a44](https://github.com/windmill-labs/windmill/commit/8766a445c816abcad06d41359322985848cf792a))
+* install Java artifacts from their exact fetch path and narrow the run sandbox mounts ([#12945](https://github.com/windmill-labs/windmill/issues/12945)) ([282a0c2](https://github.com/windmill-labs/windmill/commit/282a0c243ffc931637e2096de3d69379eeda1c72))
+* keep python wheel cache entries in their own directory ([#12950](https://github.com/windmill-labs/windmill/issues/12950)) ([376d971](https://github.com/windmill-labs/windmill/commit/376d971722a1174b184c5a2ba5070c04dbcbf91c))
+* keep restored volume links inside the volume ([#12954](https://github.com/windmill-labs/windmill/issues/12954)) ([652bf07](https://github.com/windmill-labs/windmill/commit/652bf07715b83847a71b299e49674998343f5818))
+* key the R package cache by every repository in a lock ([#12951](https://github.com/windmill-labs/windmill/issues/12951)) ([949637f](https://github.com/windmill-labs/windmill/commit/949637f6c597b87c0b2b11c17b7af0cdfc520413))
+* quote ansible file mounts and run galaxy installs in the sandbox ([#12952](https://github.com/windmill-labs/windmill/issues/12952)) ([221712d](https://github.com/windmill-labs/windmill/commit/221712dcd9154ae6ec0ea4af73a19cd43229a26e))
+* require the account's own session to change its password ([#12939](https://github.com/windmill-labs/windmill/issues/12939)) ([88b5f31](https://github.com/windmill-labs/windmill/commit/88b5f317306accafc88b0e0845846fbe3c192e61))
+* treat the deployers group as reserved and require admin for the Slack test message ([#12938](https://github.com/windmill-labs/windmill/issues/12938)) ([c10f3d0](https://github.com/windmill-labs/windmill/commit/c10f3d008c53d363ff58ce3e4b4b40fd7a6670b9))
+* unpack sandbox images in a jail and drop special files ([#12949](https://github.com/windmill-labs/windmill/issues/12949)) ([0fd83d4](https://github.com/windmill-labs/windmill/commit/0fd83d476772cb51d2456d88892ad75eb7d6e628))
+* validate kafka kerberos settings before configuring the client ([#12953](https://github.com/windmill-labs/windmill/issues/12953)) ([619f192](https://github.com/windmill-labs/windmill/commit/619f19237e74a9685d25c5f12b6e37a7ce7c5bf0))
+
 ## [1.902.3](https://github.com/windmill-labs/windmill/compare/v1.902.2...v1.902.3) (2026-12-07)
 
 

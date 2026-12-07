@@ -2232,6 +2232,8 @@ async fn generate_bun_bundle_unpinning_imports(
 
 struct PulledCodebase {
     is_esm: bool,
+    /// The cache file `{job_dir}/main.js` was linked to, when it was.
+    linked_main_js: Option<String>,
 }
 async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCodebase> {
     let path = windmill_object_store::bundle(&w_id, &id);
@@ -2249,9 +2251,11 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
         if is_tar { "codebase.tar" } else { "main.js" }
     );
 
+    let mut linked = false;
     if std::fs::metadata(&bun_cache_path).is_ok() {
         tracing::info!("loading {bun_cache_path} from cache");
         extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+        linked = true;
     } else {
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
         let object_store = windmill_object_store::get_object_store().await;
@@ -2301,11 +2305,12 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
                     false,
                 )?;
                 extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+                linked = true;
             }
         }
     }
 
-    Ok(PulledCodebase { is_esm })
+    Ok(PulledCodebase { is_esm, linked_main_js: (linked && !is_tar).then_some(bun_cache_path) })
 }
 
 /// Unpack a codebase tar into the job dir, refusing anything but regular files and
@@ -2821,7 +2826,9 @@ pub async fn handle_bun_job(
     let inner_content = inner_content.as_str();
 
     let mut format = BundleFormat::Cjs;
+    let mut linked_main_js = None;
     if has_bundle_cache {
+        linked_main_js = Some(local_path.clone());
         let target;
         let symlink;
 
@@ -2846,6 +2853,7 @@ pub async fn handle_bun_job(
         if pulled_codebase.is_esm {
             format = BundleFormat::Esm;
         }
+        linked_main_js = pulled_codebase.linked_main_js;
     } else {
         match &maybe_lock {
             MaybeLock::Resolved { lock } => {
@@ -3481,6 +3489,7 @@ try {{
     if annotation.native {
         #[cfg(not(feature = "deno_core"))]
         {
+            let _ = linked_main_js;
             tracing::error!(
                 r#""deno_core" feature is not activated, but "//native" annotation used. Returning empty value..."#
             );
@@ -3494,7 +3503,11 @@ try {{
                 &reserved_variables,
                 annotation.no_network,
             );
-            let js_code = read_file_content(&format!("{job_dir}/main.js")).await?;
+            // A cached bundle or codebase is linked in as main.js, which read_file_content
+            // refuses: read the cache file the worker linked rather than follow a link in the
+            // job dir.
+            let main_js = linked_main_js.unwrap_or_else(|| format!("{job_dir}/main.js"));
+            let js_code = read_file_content(&main_js).await?;
             let started_at = Instant::now();
             let args = crate::common::build_args_map(job, client, conn)
                 .await?
@@ -5683,7 +5696,12 @@ mod tests {
             .await
             .unwrap();
             let args: Vec<_> = build.cmd.as_std().get_args().collect();
-            assert_eq!(args, ["run", "--config=/dev/null", "build.js"]);
+            let expected: &[&str] = if cfg!(unix) {
+                &["run", "--config=/dev/null", "build.js"]
+            } else {
+                &["run", "build.js"]
+            };
+            assert_eq!(args, expected);
         }
     }
 

@@ -358,6 +358,60 @@ pub async fn is_super_admin_authed(db: &DB, authed: &ApiAuthed) -> error::Result
     is_super_admin_email(db, &authed.email).await
 }
 
+/// The caller's row in a workspace other than the one the request was authenticated against.
+pub struct OtherWorkspaceMembership {
+    pub username: String,
+    /// Already false when the presented token withholds admin rights.
+    pub is_admin: bool,
+    pub operator: bool,
+    pub workspace_role: Option<String>,
+}
+
+/// Looks up the caller's membership in `workspace_id`, a workspace other than the request's own,
+/// by their email. That membership speaks for the caller only under their own credentials: a job
+/// token carries the identity its runnable runs as, which the admins of the job's workspace
+/// choose, so it is refused here rather than matched by email in another workspace.
+pub async fn own_membership_in_other_workspace(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> error::Result<Option<OtherWorkspaceMembership>> {
+    if authed.job_id.is_some() {
+        return Err(Error::PermissionDenied(format!(
+            "A job token ($WM_TOKEN) acts only in its own workspace and cannot act on \
+             workspace '{workspace_id}'. Use a token of your own for this request."
+        )));
+    }
+    let row = sqlx::query!(
+        "SELECT username, is_admin, operator, workspace_role FROM usr
+         WHERE workspace_id = $1 AND email = $2 AND disabled = false",
+        workspace_id,
+        &authed.email
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| OtherWorkspaceMembership {
+        username: r.username,
+        is_admin: r.is_admin && !authed.admin_withheld,
+        operator: r.operator,
+        workspace_role: r.workspace_role,
+    }))
+}
+
+/// Whether the caller, under their own credentials, is an admin of `workspace_id` (a workspace
+/// other than the request's own) or a superadmin. Refuses a job token, as
+/// [`own_membership_in_other_workspace`] does.
+pub async fn is_own_admin_of_other_workspace(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> error::Result<bool> {
+    Ok(own_membership_in_other_workspace(db, authed, workspace_id)
+        .await?
+        .is_some_and(|m| m.is_admin)
+        || is_super_admin_authed(db, authed).await?)
+}
+
 /// Instance-global admin predicate, job-token-aware. `ApiAuthed::is_admin` is a
 /// *workspace*-admin claim (also true for superadmins), and a `WM_TOKEN` is capped
 /// at workspace admin (GHSA-hfh4-cx4h-3fcr). Routes with no workspace binding that
@@ -457,6 +511,44 @@ pub fn forbid_job_token_account_destruction(authed: &ApiAuthed) -> error::Result
              there and used explicitly instead of $WM_TOKEN."
                 .to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Require the caller to hold every right of the account: not a job, read-only, scoped or
+/// IP-restricted token, and not one withholding admin or superadmin rights the account has.
+/// For actions that yield a credential carrying none of those limits, such as choosing the
+/// password a later login is checked against.
+pub async fn require_unrestricted_credentials(
+    db: &DB,
+    authed: &ApiAuthed,
+    action: &str,
+) -> error::Result<()> {
+    if authed.job_id.is_some()
+        || authed.read_only
+        || !is_effectively_unscoped(authed.scopes.as_deref())
+        || authed.allowed_ips.is_some()
+    {
+        return Err(Error::NotAuthorized(format!(
+            "{action} requires your own session or an unscoped token without restrictions"
+        )));
+    }
+    if authed.admin_withheld || authed.super_admin_withheld {
+        let lifts_withheld = sqlx::query_scalar!(
+            "SELECT ($2 AND EXISTS(SELECT 1 FROM usr WHERE email = $1 AND is_admin))
+                OR ($3 AND COALESCE((SELECT super_admin FROM password WHERE email = $1), false))",
+            &authed.email,
+            authed.admin_withheld,
+            authed.super_admin_withheld,
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(true);
+        if lifts_withheld {
+            return Err(Error::NotAuthorized(format!(
+                "{action} requires a credential carrying all of the account's rights"
+            )));
+        }
     }
     Ok(())
 }
@@ -1681,6 +1773,54 @@ pub fn get_perm_in_extra_perms_for_authed(
     }
 }
 
+/// Write access granted by the path itself: admin, the owner of `u/<name>` or `f/<folder>`,
+/// a member of the group of `g/<group>`, or a writer of the folder.
+async fn is_namespace_writer<'e>(
+    authed: &ApiAuthed,
+    path: &str,
+    w_id: &str,
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<bool> {
+    if authed.is_admin || require_owner_of_path(authed, path).is_ok() {
+        return Ok(true);
+    }
+    let mut parts = path.split('/');
+    let (kind, name) = (parts.next(), parts.next());
+    if let (Some("g"), Some(group)) = (kind, name) {
+        return Ok(authed.groups.iter().any(|g| g == group));
+    }
+    if let (Some("f"), Some(folder)) = (kind, name) {
+        let extra_perms = sqlx::query_scalar!(
+            "SELECT extra_perms FROM folder WHERE name = $1 AND workspace_id = $2",
+            folder,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?;
+        if let Some(perms) = extra_perms {
+            return Ok(get_perm_in_extra_perms_for_authed(perms, authed).unwrap_or(false));
+        }
+    }
+    Ok(false)
+}
+
+/// For the path an item is renamed to. The moved row keeps its own `extra_perms`, so whether
+/// the destination may be written is decided from the path alone.
+pub async fn require_rename_destination_writer<'e>(
+    authed: &ApiAuthed,
+    path: &str,
+    w_id: &str,
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<()> {
+    if is_namespace_writer(authed, path, w_id, db).await? {
+        Ok(())
+    } else {
+        Err(Error::NotAuthorized(format!(
+            "You don't have write permission at path {path}"
+        )))
+    }
+}
+
 pub async fn require_is_writer(
     authed: &ApiAuthed,
     path: &str,
@@ -1693,25 +1833,8 @@ pub async fn require_is_writer(
         return Ok(());
     }
     if !path.is_empty() {
-        if require_owner_of_path(authed, path).is_ok() {
+        if is_namespace_writer(authed, path, w_id, &db).await? {
             return Ok(());
-        }
-        if path.starts_with("f/") && path.split('/').count() >= 2 {
-            let folder = path.split('/').nth(1).unwrap();
-            let extra_perms = sqlx::query_scalar!(
-                "SELECT extra_perms FROM folder WHERE name = $1 AND workspace_id = $2",
-                folder,
-                w_id
-            )
-            .fetch_optional(&db)
-            .await?;
-            if let Some(perms) = extra_perms {
-                let is_folder_writer =
-                    get_perm_in_extra_perms_for_authed(perms, authed).unwrap_or(false);
-                if is_folder_writer {
-                    return Ok(());
-                }
-            }
         }
         let extra_perms = sqlx::query_scalar(query)
             .bind(path)

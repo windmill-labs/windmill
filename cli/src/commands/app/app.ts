@@ -9,7 +9,7 @@ import { stat } from "node:fs/promises";
 import * as windmillUtils from "@windmill-labs/shared-utils";
 import { yamlParseFile } from "../../utils/yaml.ts";
 import * as wmill from "../../../gen/services.gen.ts";
-import { ListableApp, Policy } from "../../../gen/types.gen.ts";
+import { AppIcon, ListableApp, Policy } from "../../../gen/types.gen.ts";
 
 import { GlobalOptions, isSuperset } from "../../types.ts";
 import {
@@ -17,7 +17,7 @@ import {
   mergeConfigWithConfigFile,
   readEffectiveSyncBehavior,
 } from "../../core/conf.ts";
-import { readInlinePathSync } from "../../utils/utils.ts";
+import { deepEqual, readInlinePathSync } from "../../utils/utils.ts";
 import devCommand from "./dev.ts";
 import lintCommand from "./lint.ts";
 import bundleCommand from "./bundle_command.ts";
@@ -37,6 +37,7 @@ export interface AppFile {
   custom_path?: string;
   summary: string;
   policy: Policy;
+  icon?: AppIcon;
   // Mirrors granular ACLs on the app path. Omitted from app.yaml when no
   // perms are set. The CLI applies diffs through /acls/add and /acls/remove
   // (see applyExtraPermsDiff) — never through update_app — so a perm-only
@@ -122,6 +123,20 @@ export function stripEditorState(app: any) {
     delete app.value.parent_version;
   }
 }
+/** The icon an update sends. The file is the app's source, so an icon removed from it is sent as
+ *  `null`, which clears the deployed one; an absent field would keep it. */
+export function iconForUpdate(local: AppIcon | undefined): AppIcon | null {
+  return local ?? null;
+}
+
+/** `isSuperset` reads only the keys the file has, so it misses an icon removed from the file. */
+export function iconUpToDate(
+  local: AppIcon | undefined,
+  deployed: { icon?: AppIcon } | undefined,
+): boolean {
+  return deepEqual(local ?? null, deployed?.icon ?? null);
+}
+
 /** The backend requires admin for any update that carries `custom_path`, even
  * an unchanged one, so a value read from a checkout must only be sent when it
  * differs from the deployed one or a non-admin can no longer deploy the app. */
@@ -293,6 +308,28 @@ export function isolationUpToDate(
   );
 }
 
+/** Whether the regenerated policy matches the deployed one. The run-as identity
+ * is left out: the server stamps it on every deploy, so the regenerated policy
+ * lacks it unless the push claims it, and comparing it would make every push of
+ * an unchanged app write a new version. Isolation is `isolationUpToDate`'s. */
+export function policyUpToDate(
+  regenerated: Policy | undefined,
+  deployedPolicy: Policy | undefined,
+): boolean {
+  const comparable = (policy: Policy | undefined) => {
+    const {
+      on_behalf_of: _onBehalfOf,
+      on_behalf_of_email: _onBehalfOfEmail,
+      sandbox: _sandbox,
+      frontend_sdk_scopes: _frontendSdkScopes,
+      ...rest
+    } = policy ?? {};
+    // Drops `undefined` fields, which the deployed policy never has.
+    return JSON.parse(JSON.stringify(rest));
+  };
+  return deepEqual(comparable(regenerated), comparable(deployedPolicy));
+}
+
 export async function pushApp(
   workspace: string,
   remotePath: string,
@@ -364,8 +401,11 @@ export async function pushApp(
   const customPath = customPathFromFile ? localCustomPath : undefined;
 
   if (app) {
+    const { policy: localPolicy, ...localTracked } = localAppBody;
     if (
-      isSuperset(localAppBody, app) &&
+      isSuperset(localTracked, app) &&
+      iconUpToDate(localApp.icon, app) &&
+      policyUpToDate(localPolicy, deployedPolicy) &&
       changedCustomPath(customPath, app) === undefined &&
       isolationUpToDate(isolation, deployedPolicy, false)
     ) {
@@ -378,6 +418,7 @@ export async function pushApp(
         requestBody: {
           deployment_message: message,
           ...localAppBody,
+          icon: iconForUpdate(localApp.icon),
           custom_path: changedCustomPath(customPath, app),
           ...preserveFields,
           // Preserve any user draft at this path (see backend skip_draft_deletion).

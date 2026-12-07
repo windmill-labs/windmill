@@ -2940,10 +2940,12 @@ fn start_interactive_worker_shell(
 }
 
 /// The host directory a `same_worker` step's jail binds as its shared directory. nsjail
-/// resolves a linked mount source on the host, so the source is taken only as one of the two
+/// resolves a linked mount source on the host, so the source is taken only as one of the
 /// shapes the worker creates: a real `{job_dir}{folder}/shared` directory, or a link from it
-/// to the parent flow's `{worker_dir}/{parent}/shared`, in which case that directory is the
-/// source.
+/// to the parent flow's `{worker_dir}/{parent}/shared`. A step nested in a branch, loop or
+/// subflow has a flow as parent whose own `shared` is in turn such a link, so the chain is
+/// followed through links whose target is exactly `{worker_dir}/<uuid>/shared`, up to
+/// [`MAX_SHARED_DIR_LINK_HOPS`], and the real directory it ends on is the source.
 fn shared_dir_mount_source(
     job_dir: &str,
     folder: &str,
@@ -2966,15 +2968,42 @@ fn shared_dir_mount_source(
         let parent_shared = format!("{worker_dir}/{parent}/shared");
         if std::fs::read_link(&path).is_ok_and(|t| t == std::path::Path::new(&parent_shared))
             && parents_real(&path)
-            && is_real_dir(&parent_shared)
-            && parents_real(&parent_shared)
         {
-            return Ok(parent_shared);
+            let mut current = parent_shared;
+            for _ in 0..MAX_SHARED_DIR_LINK_HOPS {
+                if !parents_real(&current) {
+                    break;
+                }
+                if is_real_dir(&current) {
+                    return Ok(current);
+                }
+                match std::fs::read_link(&current)
+                    .ok()
+                    .and_then(|t| worker_shared_dir(worker_dir, t.to_str()?))
+                {
+                    Some(next) => current = next,
+                    None => break,
+                }
+            }
         }
     }
     Err(Error::ExecutionErr(format!(
         "{path} is not a shared directory created by the worker"
     )))
+}
+
+/// Flows nest a few levels deep at most; the bound also ends a cycle of links.
+const MAX_SHARED_DIR_LINK_HOPS: usize = 16;
+
+/// `target` when it is exactly `{worker_dir}/<uuid>/shared`, the path the worker links a
+/// `same_worker` job's shared directory to.
+fn worker_shared_dir(worker_dir: &str, target: &str) -> Option<String> {
+    let id = target
+        .strip_prefix(worker_dir)?
+        .strip_prefix('/')?
+        .strip_suffix("/shared")?;
+    let canonical = Uuid::parse_str(id).ok()?.to_string();
+    (canonical == id).then(|| format!("{worker_dir}/{canonical}/shared"))
 }
 
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
@@ -4156,8 +4185,16 @@ pub async fn run_worker(
                     // A dedicated worker or flow runner shares its process between jobs, so a job
                     // with a restricted token runs here, in its own, whichever tag brought it.
                     let restricted = job.job_token_scopes.is_some();
+                    // A dedicated Deno subprocess does not start where Deno is refused, so such a
+                    // job runs here and fails with the reason instead of waiting on it.
+                    let deno_refused = job.script_lang == Some(ScriptLang::Deno)
+                        && windmill_common::worker::check_deno_enabled(&job.workspace_id).is_err();
 
-                    if !dedicated_workers.is_empty() && !fails_before_running && !restricted {
+                    if !dedicated_workers.is_empty()
+                        && !fails_before_running
+                        && !restricted
+                        && !deno_refused
+                    {
                         let dedicated_worker_tx = job
                             .runnable_path
                             .as_ref()
@@ -4225,8 +4262,8 @@ pub async fn run_worker(
                         NextJob::Http(_) => None,
                     };
 
-                    if let Some(flow_runners) =
-                        flow_runners.filter(|_| !fails_before_running && !restricted)
+                    if let Some(flow_runners) = flow_runners
+                        .filter(|_| !fails_before_running && !restricted && !deno_refused)
                     {
                         if let Some(flow_runner_tx) = flow_runners.for_job(&job) {
                             tracing::info!(
@@ -6563,6 +6600,32 @@ mod shared_dir_mount_source_tests {
         symlink(&elsewhere, format!("{linked_folder}/go")).unwrap();
         assert!(shared_dir_mount_source(&linked_folder, "/go", worker_dir, None).is_err());
     }
+
+    #[test]
+    fn shared_dir_follows_nested_flow_links_to_the_root_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = tmp.path().to_str().unwrap();
+        let [root, branch, step, a, b] = [(); 5].map(|_| uuid::Uuid::new_v4());
+        let link = |from: uuid::Uuid, to: &str| {
+            std::fs::create_dir_all(format!("{w}/{from}")).unwrap();
+            symlink(to, format!("{w}/{from}/shared")).unwrap();
+        };
+        std::fs::create_dir_all(format!("{w}/{root}/shared")).unwrap();
+        link(branch, &format!("{w}/{root}/shared"));
+        link(step, &format!("{w}/{branch}/shared"));
+        let source = |parent| shared_dir_mount_source(&format!("{w}/{step}"), "", w, Some(parent));
+        assert_eq!(source(branch).unwrap(), format!("{w}/{root}/shared"));
+
+        // a hop outside the worker dir, and a cycle, are refused
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, tmp.path().parent().unwrap().to_str().unwrap());
+        assert!(source(branch).is_err());
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, &format!("{w}/{a}/shared"));
+        link(a, &format!("{w}/{b}/shared"));
+        link(b, &format!("{w}/{a}/shared"));
+        assert!(source(branch).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -7137,8 +7200,11 @@ pub async fn run_language_executor(
         job.id
     );
 
+    // Deno is jailed on unix only; elsewhere it reads `./shared` itself.
+    let mounts_shared =
+        job.same_worker && (cfg!(unix) || job.script_lang != Some(ScriptLang::Deno));
     #[allow(unused_mut)]
-    let mut shared_mount = if job.same_worker && job.script_lang != Some(ScriptLang::Deno) {
+    let mut shared_mount = if mounts_shared {
         let folder = if job.script_lang == Some(ScriptLang::Go) {
             "/go"
         } else {
@@ -7377,6 +7443,7 @@ mount {{
                 base_internal_url,
                 worker_name,
                 envs,
+                &shared_mount,
                 new_args,
                 occupancy_metrics,
                 has_stream,

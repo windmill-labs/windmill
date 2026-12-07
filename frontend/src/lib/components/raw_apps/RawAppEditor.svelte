@@ -5,6 +5,7 @@
 	import { paneMinPercent } from '$lib/utils/splitpaneSizing'
 	import RawAppInlineScriptsPanel from './RawAppInlineScriptsPanel.svelte'
 	import type { JobById } from '../apps/types'
+	import type { AppIcon } from '../apps/appIcon'
 	import RawAppEditorHeader from './RawAppEditorHeader.svelte'
 	import RawAppYamlEditor, { type RawAppYamlUpdate } from './RawAppYamlEditor.svelte'
 	import type Drawer from '../common/drawer/Drawer.svelte'
@@ -122,6 +123,8 @@
 		newPath?: string | undefined
 		/** Initial labels for the app, threaded from the loaded app data. */
 		labels?: string[]
+		/** Initial icon, threaded like `labels`. */
+		icon?: AppIcon
 		savedApp?:
 			| {
 					value: any
@@ -134,6 +137,7 @@
 					no_deployed?: boolean
 					custom_path?: string
 					labels?: string[]
+					icon?: AppIcon
 			  }
 			| undefined
 		diffDrawer?: DiffDrawer | undefined
@@ -177,8 +181,8 @@
 		/** User-typed path when it differs from `savedApp.path`. The route injects
 		 *  it as `draft_path` so the home row shows the friendly name, not `draft_{uuid}`. */
 		pendingDraftPath?: string | undefined
-		/** The labels being edited, for the route's autosaved draft. */
-		pendingDraftSettings?: { labels: string[] } | undefined
+		/** The labels and icon being edited, for the route's autosaved draft. */
+		pendingDraftSettings?: { labels: string[]; icon: AppIcon | null } | undefined
 		// Threaded to the AutosaveIndicator's "Reset to deployed" button.
 		/** `Exit & see details`: see RawAppEditorHeader. */
 		onDetails?: (e: { path: string }) => void
@@ -244,6 +248,7 @@
 		path,
 		newPath = undefined,
 		labels = undefined,
+		icon = undefined,
 		savedApp = $bindable(undefined),
 		diffDrawer = undefined,
 		onNavigate,
@@ -2764,6 +2769,7 @@ addEventListener('message', function (e) {
 		{newApp}
 		{newPath}
 		{labels}
+		{icon}
 		appPath={path}
 		{sessionOpen}
 		{liveEditorDraftStoragePath}

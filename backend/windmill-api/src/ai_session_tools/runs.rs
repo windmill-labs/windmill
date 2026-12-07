@@ -8,9 +8,10 @@ use serde_json::{json, Map, Value};
 
 use super::chat::{Effect, RunPhase};
 use super::images::{
-    decode_inline_image, image_from_bytes, not_image, read_slot, too_large, unreadable, Attachment,
-    Fit, ReadSlot, Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS, MODEL_FIT,
+    decode_inline_image, not_image, read_slot, too_large, unreadable, Attachment, Fit, ReadSlot,
+    Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS, MODEL_FIT,
 };
+use super::storage::{has_image_extension, read_s3_image};
 use super::workspace::{
     api_message, get_draft, infer_script_schema, load_flow, load_script_to_run, path_enc,
 };
@@ -2813,8 +2814,6 @@ fn jsonb_text_len(value: &Value) -> u64 {
 /// The images one answer carries at most, and their bytes together.
 const MAX_IMAGES: usize = 4;
 const MAX_IMAGES_BYTES: usize = 2 * MAX_IMAGE_BYTES;
-/// The object storage files the run page draws as an image, and GIFs, which models read.
-const IMAGE_EXTENSIONS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
 
 /// Where an image result's bytes are.
 #[derive(Debug, PartialEq)]
@@ -2866,11 +2865,6 @@ fn s3_file(value: &Value) -> Option<(&str, Option<&str>)> {
 fn s3_image(value: &Value) -> Option<ImageRef<'_>> {
     let (key, storage) = s3_file(value)?;
     has_image_extension(key).then_some(ImageRef::S3 { key, storage })
-}
-
-fn has_image_extension(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// A one-key result's value as text, bare or as a file's `content`: how a script returns
@@ -3047,36 +3041,6 @@ async fn read_swapped_image(
         Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, slot, MODEL_FIT).await,
         _ => Err(not_image("its content is not base64")),
     })
-}
-
-/// A file of the workspace's object storage, read as the caller through the route the run
-/// page previews it with, so the same storage permission rules apply.
-async fn read_s3_image(
-    ctx: &Ctx<'_>,
-    key: &str,
-    storage: Option<&str>,
-    fit: Fit,
-) -> Result<Attachment, Unattached> {
-    if !cfg!(all(feature = "private", feature = "parquet")) {
-        let why = "reading object storage needs Windmill Enterprise Edition";
-        return Err(unreadable(why.to_string()));
-    }
-    let storage = storage
-        .map(|s| format!("&storage={}", enc(s)))
-        .unwrap_or_default();
-    let route = ctx.ws(&format!(
-        "job_helpers/load_image_preview?file_key={}{storage}",
-        enc(key)
-    ));
-    let slot = read_slot().await?;
-    match ctx.get_bytes(&route, MAX_SOURCE_BYTES).await {
-        Ok(Some(bytes)) => image_from_bytes(bytes.into(), Some(slot), fit).await,
-        Ok(None) => Err(too_large()),
-        Err(error) => Err(unreadable(format!(
-            "object storage answered: {}",
-            js_head(api_message(&error), 300)
-        ))),
-    }
 }
 
 /// The images of a finished step's result. Its entry carries the whole result when it is

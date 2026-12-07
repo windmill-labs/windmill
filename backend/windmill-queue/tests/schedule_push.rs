@@ -217,6 +217,46 @@ mod schedule_push {
         Ok(())
     }
 
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn test_push_skip_handler_on_behalf_of_target(db: Pool<Postgres>) -> anyhow::Result<()> {
+        let schedule = make_schedule(|s| {
+            s.script_path = "f/system/obo_script".to_string();
+            s.path = "f/system/obo_schedule".to_string();
+            s.dynamic_skip = Some("f/system/test_script".to_string());
+            s.email = "test2@windmill.dev".to_string();
+            s.permissioned_as = "u/test-user-2".to_string();
+            s.args = Some(sqlx::types::Json(
+                serde_json::value::RawValue::from_string(
+                    r#"{"k":"$var:u/obo-user/x","own":"$var:u/test-user-2/v","plain":"v"}"#
+                        .to_string(),
+                )
+                .unwrap(),
+            ));
+        });
+        sqlx::query(
+            "INSERT INTO variable (workspace_id, path, value, is_secret, description)
+             VALUES ('test-workspace', 'u/test-user-2/v', 'x', false, ''),
+                    ('test-workspace', 'u/obo-user/x', 'x', false, '')",
+        )
+        .execute(&db)
+        .await?;
+
+        let tx = db.begin().await?;
+        let tx = push_scheduled_job(&db, tx, &schedule, None, None).await?;
+        tx.commit().await?;
+
+        let (permissioned_as, args) = sqlx::query_as::<_, (String, serde_json::Value)>(
+            "SELECT permissioned_as, args FROM v2_job j JOIN v2_job_queue q ON j.id = q.id LIMIT 1",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(permissioned_as, "u/test-user-2");
+        assert_eq!(args["plain"], "v");
+        assert_eq!(args["own"], "$var:u/test-user-2/v");
+        assert!(!args["k"].as_str().unwrap().starts_with("$var:"), "{args}");
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // push_scheduled_job: on_behalf_of_email (flow)
     // -----------------------------------------------------------------------
