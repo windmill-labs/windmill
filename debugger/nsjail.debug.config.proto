@@ -8,6 +8,10 @@ disable_rl: true
 
 mount_proc: true
 
+# The debugged script calls the Windmill API and whatever else it is written to reach, and an
+# installer reaches its registry, so the jail keeps the container's network. Nothing a session
+# controls listens on it: the Python server and Bun's inspector both serve a unix socket under
+# the session's own directory.
 clone_newnet: false
 clone_newuser: true
 clone_newcgroup: false
@@ -55,17 +59,14 @@ mount {
     mandatory: false
 }
 
-# Bind-mount /tmp from host (job directories are created here)
-mount {
-    src: "/tmp"
-    dst: "/tmp"
-    is_bind: true
-    rw: true
-}
+# No /tmp here: the service binds each session's own `tmp/` there on the command line, then
+# the parts of the session directory that jail needs (see nsjailWrap), so no other session's
+# directory or cache is reachable. It is on disk rather than a tmpfs on purpose: a tmpfs is
+# charged to the container's memory, and one large temporary file would OOM-kill every service.
 
 # Private scratch, one instance per jail. `windmill prepare-deps` writes the registry
-# credentials here rather than into its install directory under the shared /tmp above, so no
-# other session can read them, and they go away with the jail even when it is killed.
+# credentials here rather than into its install directory, which the session is handed, and
+# they go away with the jail even when it is killed.
 mount {
     dst: "/var/tmp"
     fstype: "tmpfs"

@@ -186,6 +186,9 @@ if [ "${ENABLE_DEBUGGER:-true}" = "true" ]; then
     # Enable nsjail if requested
     if [ "${ENABLE_NSJAIL:-false}" = "true" ]; then
         DEBUGGER_ARGS="$DEBUGGER_ARGS --nsjail --nsjail-config /debugger/nsjail.debug.config.proto"
+    else
+        echo "[entrypoint] WARNING: ENABLE_NSJAIL=false: debug sessions run as this container's" \
+            "user without a private filesystem, so they are not isolated from each other" >&2
     fi
 
     bun run dap_debug_service.ts $DEBUGGER_ARGS &

@@ -34,17 +34,24 @@
  */
 
 import { spawn, type Subprocess } from 'bun'
-import { mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 // Import the working Bun debug session from the standalone server
 import {
 	DebugSession as BunDebugSessionWorking,
+	createSessionDir,
+	debuggeeMounts,
+	installerMounts,
+	isInSessionDeps,
 	killProcessTree,
 	nsjailWrap,
-	type NsjailConfig
+	removeSessionDir,
+	waitForSocket,
+	writeSessionScript,
+	type JailMounts,
+	type NsjailConfig,
+	type SessionDir
 } from './dap_websocket_server_bun'
 import { sessionEnv } from './env_passthrough'
 import { fetchRegistryConfig, type RegistryConfig } from './registry_config'
@@ -366,6 +373,8 @@ interface SpawnOptions {
 	 * Start the child in its own process group, so killProcessTree can signal what it spawns.
 	 */
 	detached?: boolean
+	/** Paths bound into the jail; see nsjailWrap. */
+	mounts?: JailMounts
 	stdout?: 'pipe' | 'inherit'
 	stderr?: 'pipe' | 'inherit'
 }
@@ -381,7 +390,7 @@ const PREPARE_DEPS_TIMEOUT_MS = Number(process.env.DAP_PREPARE_DEPS_TIMEOUT_MS) 
  * This is the key function for sandboxed execution.
  */
 function spawnProcess(options: SpawnOptions): Subprocess {
-	const cmd = nsjailWrap(options.cmd, config.nsjail, options.cwd)
+	const cmd = nsjailWrap(options.cmd, config.nsjail, options.cwd, options.mounts)
 
 	if (config.nsjail.enabled) {
 		logger.info(`Spawning with nsjail: ${cmd.join(' ')}`)
@@ -440,8 +449,7 @@ abstract class BaseDebugSession {
 
 	protected process: Subprocess | null = null
 	protected scriptPath: string | null = null
-	protected tempDir: string | null = null
-	protected tempFile: string | null = null
+	protected sessionDir: SessionDir | null = null
 	protected breakpoints = new Map<string, number[]>()
 	protected callMain = false
 	protected mainArgs: Record<string, unknown> = {}
@@ -682,9 +690,13 @@ class PythonDebugSession extends BaseDebugSession {
 			return null
 		}
 
+		const depsDir = this.sessionDir?.deps
 		try {
 			const proc = spawnProcess({
 				cmd: [this.windmillPath, 'prepare-deps'],
+				// The installer can write to the session's deps directory and nothing else that
+				// outlives its jail; the CLI keeps its package cache in there too.
+				mounts: this.sessionDir ? installerMounts(this.sessionDir) : undefined,
 				// The venv has to be built against the interpreter that will run the script: its
 				// site-packages goes on that interpreter's sys.path, and uv otherwise picks its
 				// own, which silently leaves compiled extensions unimportable.
@@ -693,7 +705,8 @@ class PythonDebugSession extends BaseDebugSession {
 						code,
 						language: 'python3',
 						python_path: config.pythonPath,
-						registry
+						registry,
+						deps_dir: depsDir
 					}) + '\n'
 				]),
 				inheritEnv: true,
@@ -740,6 +753,12 @@ class PythonDebugSession extends BaseDebugSession {
 				return warn(response.install_stderr || response.error || 'unknown error')
 			}
 
+			if (response.venv_path && this.sessionDir && !isInSessionDeps(this.sessionDir, response.venv_path)) {
+				return warn(
+					`the windmill binary installed to ${response.venv_path}, outside this session's directory; it is likely older than the debugger`
+				)
+			}
+
 			if (response.venv_path) {
 				logger.info(`Dependencies installed at: ${response.venv_path}`)
 			} else {
@@ -755,12 +774,18 @@ class PythonDebugSession extends BaseDebugSession {
 		if (!this.scriptPath) {
 			throw new Error('No script path')
 		}
-
-		// Use a wider port range (10000-60000) to avoid collisions with recently used ports
-		const debugpyPort = 10000 + Math.floor(Math.random() * 50000)
+		if (!this.sessionDir) {
+			throw new Error('No session directory')
+		}
 
 		// Get the directory where this script is located to find dap_websocket_server.py
 		const scriptDir = import.meta.dir
+
+		// The server listens on a unix socket in the session's own directory, not a loopback
+		// port, and still refuses a connection that does not open with this secret: without
+		// nsjail every session runs as the same user in the same filesystem.
+		const socketPath = join(this.sessionDir.run, 'dap.sock')
+		const secret = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('hex')
 
 		// Spawn the Python WebSocket DAP server
 		// Pass env vars to the server - it will forward them to the debugged script
@@ -768,8 +793,7 @@ class PythonDebugSession extends BaseDebugSession {
 			config.pythonPath,
 			'-u',
 			join(scriptDir, 'dap_websocket_server.py'),
-			'--port', String(debugpyPort),
-			'--host', '127.0.0.1'
+			'--unix-socket', socketPath
 		]
 
 		// Dependencies are installed by the service (see prepareDependencies), so the server is
@@ -787,17 +811,20 @@ class PythonDebugSession extends BaseDebugSession {
 		this.process = spawnProcess({
 			cmd,
 			cwd,
-			env: { PYTHONUNBUFFERED: '1', ...sessionEnv(), ...this.envVars }
+			env: {
+				PYTHONUNBUFFERED: '1',
+				...sessionEnv(),
+				...this.envVars,
+				WM_DAP_SESSION_SECRET: secret
+			},
+			mounts: debuggeeMounts(this.sessionDir, this.scriptPath)
 		})
 
 		// Read stderr to capture startup messages
 		this.readPythonStderr(this.process.stderr)
 
-		// Wait for the Python server to be ready (check via health endpoint or just wait)
-		await this.waitForPythonServer(debugpyPort)
-
-		// Connect to the Python WebSocket server
-		await this.connectToDebugpy(`ws://127.0.0.1:${debugpyPort}`)
+		await waitForSocket(socketPath, this.process)
+		await this.connectToDebugpy(`ws+unix://${socketPath}`, secret)
 
 		this.process.exited.then(async (exitCode) => {
 			logger.info(`Python process exited with code: ${exitCode}`)
@@ -839,46 +866,7 @@ class PythonDebugSession extends BaseDebugSession {
 		}
 	}
 
-	private async waitForPythonServer(port: number, maxAttempts = 30): Promise<void> {
-		// Wait a bit for Python to start - it takes at least 50-100ms to initialize
-		await new Promise(resolve => setTimeout(resolve, 100))
-
-		for (let i = 0; i < maxAttempts; i++) {
-			try {
-				// Try to connect to see if server is up
-				const testWs = new WebSocket(`ws://127.0.0.1:${port}`)
-				await new Promise<void>((resolve, reject) => {
-					const timeout = setTimeout(() => {
-						try { testWs.close() } catch {}
-						reject(new Error('Connection timeout'))
-					}, 500)
-
-					testWs.onopen = () => {
-						clearTimeout(timeout)
-						// Wait a moment before closing to ensure the connection is stable
-						setTimeout(() => {
-							try { testWs.close() } catch {}
-							resolve()
-						}, 50)
-					}
-					testWs.onerror = () => {
-						clearTimeout(timeout)
-						try { testWs.close() } catch {}
-						reject(new Error('Connection failed'))
-					}
-				})
-				// Small delay to let the test connection fully close
-				await new Promise(resolve => setTimeout(resolve, 50))
-				logger.info(`Python server ready on port ${port}`)
-				return
-			} catch {
-				await new Promise(resolve => setTimeout(resolve, 100))
-			}
-		}
-		throw new Error('Python server did not start in time')
-	}
-
-	private async connectToDebugpy(wsUrl: string): Promise<void> {
+	private async connectToDebugpy(wsUrl: string, secret: string): Promise<void> {
 		logger.info(`Connecting to debugpy at ${wsUrl}`)
 
 		return new Promise((resolve, reject) => {
@@ -893,6 +881,7 @@ class PythonDebugSession extends BaseDebugSession {
 				logger.info('Connected to debugpy')
 
 				try {
+					this.debugpyWs!.send(JSON.stringify({ type: 'auth', secret }))
 					await this.sendDebugpyRequest('initialize', {
 						clientID: 'windmill',
 						clientName: 'Windmill Debug Service',
@@ -1106,19 +1095,21 @@ sys.stdout.flush()
 `
 		}
 
-		if (code && !this.scriptPath) {
-			try {
-				this.tempDir = await mkdtemp(join(tmpdir(), 'windmill_debug_'))
-				this.tempFile = join(this.tempDir, 'script.py')
-				await writeFile(this.tempFile, code)
-				this.scriptPath = this.tempFile
-				// Use temp directory as cwd so debugger can find the script
-				cwd = this.tempDir
-				logger.info(`Wrote Python code to ${this.tempFile}, cwd=${cwd}`)
-			} catch (error) {
-				this.sendResponse(request, false, {}, `Failed to create temp file: ${error}`)
-				return
+		try {
+			this.sessionDir = await createSessionDir()
+			if (code && !this.scriptPath) {
+				this.scriptPath = await writeSessionScript(this.sessionDir, 'script.py', code)
+				// Use the session directory as cwd so debugger can find the script
+				cwd = this.sessionDir.root
+				logger.info(`Wrote Python code to ${this.scriptPath}, cwd=${cwd}`)
 			}
+		} catch (error) {
+			this.sendResponse(request, false, {}, `Failed to write the script: ${error}`)
+			return
+		}
+		if (this.disposed) {
+			await this.cleanup()
+			return
 		}
 
 		this.sendResponse(request)
@@ -1223,19 +1214,9 @@ sys.stdout.flush()
 			this.process = null
 		}
 
-		if (this.tempFile) {
-			try {
-				await unlink(this.tempFile)
-			} catch {}
-			this.tempFile = null
-		}
-
-		if (this.tempDir) {
-			try {
-				await rmdir(this.tempDir)
-			} catch {}
-			this.tempDir = null
-		}
+		const sessionDir = this.sessionDir
+		this.sessionDir = null
+		await removeSessionDir(sessionDir)
 	}
 }
 
