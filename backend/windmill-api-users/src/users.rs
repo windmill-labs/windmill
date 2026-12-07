@@ -707,9 +707,7 @@ async fn logout(
     }
     cookies.remove(cookie);
     #[cfg(feature = "oauth2")]
-    let provider_logout = windmill_oauth::take_sso_logout_url(&cookies, &BASE_URL.load());
-    #[cfg(not(feature = "oauth2"))]
-    let provider_logout: Option<String> = None;
+    let sso_login = windmill_oauth::take_sso_login(&cookies);
     let mut tx = db.begin().await?;
     let t_hash = windmill_common::auth::hash_token(&token);
     let t_prefix = token.get(..TOKEN_PREFIX_LEN).unwrap_or(&token);
@@ -736,6 +734,13 @@ async fn logout(
         .fetch_optional(&mut *tx)
         .await?
     };
+
+    #[cfg(feature = "oauth2")]
+    let provider_logout = sso_login
+        .filter(|sso| email.as_ref().and_then(|e| e.as_deref()) == Some(sso.email.as_str()))
+        .and_then(|sso| sso.logout_url(&BASE_URL.load()));
+    #[cfg(not(feature = "oauth2"))]
+    let provider_logout: Option<String> = None;
 
     if let Some(email) = email {
         let email = email.unwrap_or("noemail".to_string());

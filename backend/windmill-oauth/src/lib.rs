@@ -946,10 +946,13 @@ pub async fn resolve_cc_token_url(
     }
 }
 
-/// Remembers which provider a browser session signed in through, and its ID token, for
-/// [`take_sso_logout_url`]. Scoped to the logout route so it rides on no other request.
+/// Remembers which provider a browser signed in through, and its ID token, for
+/// [`take_sso_login`]. Scoped to the logout route so it rides on no other request, which
+/// also keeps it off session renewal: it outlives the session instead of following it, and
+/// the logout checks it against the account (see [`SsoLogin::email`]).
 const SSO_LOGOUT_COOKIE: &str = "wm_sso_logout";
 const SSO_LOGOUT_COOKIE_PATH: &str = "/api/auth/logout";
+const SSO_LOGOUT_COOKIE_DAYS: i64 = 400;
 /// Leaves room for the client name under the 4096-byte cookie limit; a longer ID token
 /// is dropped and the logout goes out without `id_token_hint`.
 const MAX_ID_TOKEN_LEN: usize = 3500;
@@ -963,44 +966,63 @@ fn sso_logout_cookie(value: String) -> Cookie<'static> {
     cookie
 }
 
-/// Call after the SSO login set the session cookie, whose expiry this cookie takes.
-pub fn set_sso_logout_cookie(cookies: &Cookies, client_name: &str, id_token: Option<&str>) {
+pub fn set_sso_logout_cookie(
+    cookies: &Cookies,
+    client_name: &str,
+    email: &str,
+    id_token: Option<&str>,
+) {
     let id_token = id_token.filter(|t| {
         t.len() <= MAX_ID_TOKEN_LEN
             && t.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     });
-    let value = match id_token {
-        Some(t) => format!("{}:{t}", hex::encode(client_name)),
-        None => hex::encode(client_name),
-    };
+    let value = format!(
+        "{}:{}:{}",
+        hex::encode(client_name),
+        hex::encode(email),
+        id_token.unwrap_or_default()
+    );
     let mut cookie = sso_logout_cookie(value);
-    if let Some(expires) = cookies
-        .get(windmill_common::users::COOKIE_NAME)
-        .and_then(|c| c.expires())
-    {
-        cookie.set_expires(expires);
-    }
+    cookie.set_max_age(tower_cookies::cookie::time::Duration::days(
+        SSO_LOGOUT_COOKIE_DAYS,
+    ));
     cookies.add(cookie);
 }
 
-/// Clears the cookie [`set_sso_logout_cookie`] set and returns the provider's logout URL
-/// (OIDC RP-initiated logout), when that provider's entry still has a `logout_url`.
-pub fn take_sso_logout_url(cookies: &Cookies, base_url: &str) -> Option<String> {
+/// What [`set_sso_logout_cookie`] remembered.
+pub struct SsoLogin {
+    client_name: String,
+    /// The cookie may be left from an earlier login in the same browser: only follow it
+    /// when the account signing out is the one that signed in through the provider.
+    pub email: String,
+    id_token: Option<String>,
+}
+
+/// Clears the cookie [`set_sso_logout_cookie`] set and returns what it held.
+pub fn take_sso_login(cookies: &Cookies) -> Option<SsoLogin> {
     let value = cookies.get(SSO_LOGOUT_COOKIE)?.value().to_string();
     cookies.remove(sso_logout_cookie(String::new()));
-    let (client_hex, id_token) = match value.split_once(':') {
-        Some((c, t)) => (c, Some(t)),
-        None => (value.as_str(), None),
-    };
-    let client_name = String::from_utf8(hex::decode(client_hex).ok()?).ok()?;
-    let logout = OAUTH_CLIENTS
-        .load()
-        .logins
-        .get(&client_name)?
-        .sso_logout
-        .clone()?;
-    Some(sso_logout_url(&logout, base_url, id_token)?.to_string())
+    let mut parts = value.splitn(3, ':');
+    let mut unhex = || String::from_utf8(hex::decode(parts.next()?).ok()?).ok();
+    let client_name = unhex()?;
+    let email = unhex()?;
+    let id_token = parts.next().filter(|t| !t.is_empty()).map(str::to_string);
+    Some(SsoLogin { client_name, email, id_token })
+}
+
+impl SsoLogin {
+    /// The provider's logout URL (OIDC RP-initiated logout), when its entry still has a
+    /// `logout_url`.
+    pub fn logout_url(&self, base_url: &str) -> Option<String> {
+        let logout = OAUTH_CLIENTS
+            .load()
+            .logins
+            .get(&self.client_name)?
+            .sso_logout
+            .clone()?;
+        Some(sso_logout_url(&logout, base_url, self.id_token.as_deref())?.to_string())
+    }
 }
 
 fn sso_logout_url(logout: &SsoLogout, base_url: &str, id_token: Option<&str>) -> Option<Url> {
