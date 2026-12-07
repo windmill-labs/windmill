@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.902.0](https://github.com/windmill-labs/windmill/compare/v1.901.0...v1.902.0) (2026-12-07)
+
+
+### Features
+
+* forward uv and bun http retry settings to dependency installs ([#12911](https://github.com/windmill-labs/windmill/issues/12911)) ([21927d3](https://github.com/windmill-labs/windmill/commit/21927d3d770df90bb0ed4fdd84d1db0c9f40b427))
+* sign out of the sso provider too (oidc rp-initiated logout) ([#12912](https://github.com/windmill-labs/windmill/issues/12912)) ([f868a16](https://github.com/windmill-labs/windmill/commit/f868a16d8ed9f71ba95b2f91209776064ad95f08))
+
+
+### Bug Fixes
+
+* apply workspace deploy rules to schedule and trigger writes ([#12906](https://github.com/windmill-labs/windmill/issues/12906)) ([28b1c2c](https://github.com/windmill-labs/windmill/commit/28b1c2c02078424824f70562c0a130f07ab1c041))
+* bind service account sessions to their workspace ([#12915](https://github.com/windmill-labs/windmill/issues/12915)) ([4a94a25](https://github.com/windmill-labs/windmill/commit/4a94a25d85fcb889f3c01d74f26be9ebe889aa15))
+* match user path prefixes with starts_with in offboarding and rename ([#12905](https://github.com/windmill-labs/windmill/issues/12905)) ([c268d1e](https://github.com/windmill-labs/windmill/commit/c268d1ee07963f3e51fc2fb8bc71315d29b8e976))
+* resolve dependencies in a staging directory ([#12916](https://github.com/windmill-labs/windmill/issues/12916)) ([9bce796](https://github.com/windmill-labs/windmill/commit/9bce796573ff785675f00ffca0c6093edcabda80))
+* show the exact version on /api/version to scoped and job tokens ([#12913](https://github.com/windmill-labs/windmill/issues/12913)) ([41a8463](https://github.com/windmill-labs/windmill/commit/41a8463397186fffdf61b3ab9f74d90306be5f34))
+* validate volume targets and quote them in the sandbox config ([#12914](https://github.com/windmill-labs/windmill/issues/12914)) ([655315c](https://github.com/windmill-labs/windmill/commit/655315ce6035bcf87728c6e94673a07fecd295e7))
+* widen the narrow email columns at runtime (phase 2) ([#12885](https://github.com/windmill-labs/windmill/issues/12885)) ([9fc9561](https://github.com/windmill-labs/windmill/commit/9fc9561fc8d3eca7c010abf868e90d21f12e7b1b))
+
 ## [1.901.0](https://github.com/windmill-labs/windmill/compare/v1.900.0...v1.901.0) (2026-12-06)
 
 
