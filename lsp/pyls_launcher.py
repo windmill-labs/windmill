@@ -112,6 +112,13 @@ PYTHON_INTERPRETER = os.path.join(PYTHON_VENV, "bin", "python")
 if not os.path.exists(PYTHON_INTERPRETER):
     PYTHON_VENV = PYTHON_INTERPRETER = None
 GO_BIN = shutil.which("go")
+# Set on the container by its operator, never by the editor. Not NETRC: the entrypoint writes
+# that variable's content to $HOME/.netrc, where go reads it, and go would take it for a path.
+GO_NETWORK_ENV = (
+    "GOPROXY", "GOSUMDB", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOINSECURE", "GOVCS", "GOAUTH",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+)
 
 
 def _which(name):
@@ -172,19 +179,45 @@ def server_env(jailed):
         "XDG_CONFIG_HOME": os.path.join(home, ".config"),
         "GOPATH": os.path.join(home, "go"),
         "GOCACHE": os.path.join(cache, "go-build"),
-        # go only reads the standard library and modules already in the cache: it runs no
-        # toolchain, C compiler or download, whatever the documents or settings ask for.
+        # go runs no other toolchain and no C compiler, whatever the documents or settings ask for.
         "GOENV": "off",
         "GOFLAGS": "-mod=mod",
         "GOTOOLCHAIN": "local",
-        "GOPROXY": "off",
-        "GOSUMDB": "off",
         "GOWORK": "off",
         "CGO_ENABLED": "0",
     }
+    if jailed:
+        # A jail has no network: go only reads the standard library and its own module cache.
+        env.update({"GOPROXY": "off", "GOSUMDB": "off"})
+    else:
+        # Module downloads ("go get package") work as the container is configured for them.
+        env.update({k: os.environ[k] for k in GO_NETWORK_ENV if k in os.environ})
     if PYTHON_VENV:
         env["VIRTUAL_ENV"] = PYTHON_VENV
     return env
+
+
+# Why sessions cannot be sandboxed, when the startup check failed. They are then refused: a
+# server never runs outside its jail while one is configured.
+SANDBOX_ERROR = None
+SANDBOX_CLOSE_REASON = "Language server sandbox unavailable, see the windmill-extra logs"
+
+
+def check_sandbox():
+    """None when a jail starts, otherwise what nsjail reported."""
+    argv, env = sandboxed(["/bin/true"], server_env(True), 30)
+    # Verbose, after the profile's log_level: the refused mount of /proc is only a warning.
+    argv.insert(argv.index("--"), "-v")
+    try:
+        r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    if r.returncode == 0:
+        return None
+    # The refused operation names the missing setting; nsjail's last lines only say it failed.
+    out = r.stderr.splitlines()
+    lines = [s for s in out if "not permitted" in s] or [s for s in out if s.startswith(("[E]", "[F]"))] or out
+    return lines[0].strip()[:300] if lines else "nsjail exited with %d" % r.returncode
 
 
 def sandboxed(argv, env, time_limit_secs):
@@ -205,6 +238,10 @@ def sandboxed(argv, env, time_limit_secs):
     for key, value in env.items():
         cmd += ["--env", "%s=%s" % (key, value)]
     return cmd + ["--"] + argv, {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+
+
+# Requests whose results are, or contain, commands the editor can then send to the server.
+COMMAND_RESULTS = frozenset({"textDocument/codeAction", "codeAction/resolve", "textDocument/codeLens", "codeLens/resolve"})
 
 
 def _pick(value, names):
@@ -291,11 +328,19 @@ class RuffPolicy(ServerPolicy):
 
 
 class GoplsPolicy(ServerPolicy):
+    # go_get_package adds a module to /tmp/monaco/go.mod; it downloads, and runs nothing.
     commands = frozenset(
-        {"gopls.apply_fix", "gopls.add_import", "gopls.list_imports", "gopls.list_known_packages"}
+        {
+            "gopls.apply_fix",
+            "gopls.add_import",
+            "gopls.list_imports",
+            "gopls.list_known_packages",
+            "gopls.go_get_package",
+        }
     )
     SETTINGS = frozenset(
         {
+            "allowImplicitNetworkAccess",
             "usePlaceholders",
             "deepCompletion",
             "completeUnimported",
@@ -346,7 +391,12 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
         self.id = str(self)
         # Ids of this server's workspace/configuration requests, with the sections each asks for.
         self.configuration_requests = {}
+        # Ids of the client's requests whose results carry commands.
+        self.command_requests = set()
         self.initialize_id = None
+        if SANDBOX_ERROR:
+            self.close(1011, SANDBOX_CLOSE_REASON)
+            return
         log.info("Spawning language server subprocess" + self.id)
         argv, env = sandboxed(self.procargs, server_env(NSJAIL_CONFIG is not None), SESSION_TIME_LIMIT_SECS)
         self.proc = process.Subprocess(
@@ -385,7 +435,7 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
 
     def on_message(self, message):
         """Forward client->server messages to the endpoint."""
-        if "Unhandled method" in message:
+        if self.writer is None or "Unhandled method" in message:
             return
         try:
             msg = json.loads(message)
@@ -416,6 +466,8 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
                     ],
                 }
             return msg
+        if method in COMMAND_RESULTS and "id" in msg:
+            self.command_requests.add(msg["id"])
         params = msg.get("params")
         if not isinstance(params, dict):
             params = {}
@@ -464,13 +516,28 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
                 i.get("section") if isinstance(i, dict) else None for i in items
             ]
         elif "method" not in msg and self.initialize_id is not None and msg.get("id") == self.initialize_id:
-            # Code actions then offer no command the server would be refused.
             provider = ((msg.get("result") or {}).get("capabilities") or {}).get("executeCommandProvider")
             if isinstance(provider, dict) and isinstance(provider.get("commands"), list):
                 provider["commands"] = [c for c in provider["commands"] if c in self.policy.commands]
+        elif "method" not in msg and msg.get("id") in self.command_requests:
+            # The editor offers no code action or lens whose command would be refused.
+            self.command_requests.discard(msg["id"])
+            result = msg.get("result")
+            if isinstance(result, list):
+                msg["result"] = [i for i in result if not isinstance(i, dict) or self._allowed(i.get("command"))]
+            elif isinstance(result, dict) and not self._allowed(result.get("command")):
+                result.pop("command", None)
         return msg
 
+    def _allowed(self, command):
+        """command is absent, or a Command (or its name) the server may be asked to run."""
+        if isinstance(command, dict):
+            command = command.get("command")
+        return command is None or command in self.policy.commands
+
     def on_close(self) -> None:
+        if self.proc is None:
+            return
         log.info("CLOSING: " + str(self.id))
         self.proc.proc.terminate()
         try:
@@ -550,11 +617,15 @@ class ShellcheckLS(websocket.WebSocketHandler):
         self.tasks = {}
         self.cost = {}
         self.linted = {}
+        if SANDBOX_ERROR:
+            self.close(1011, SANDBOX_CLOSE_REASON)
 
     def check_origin(self, origin):
         return True
 
     def on_message(self, message):
+        if SANDBOX_ERROR:
+            return
         try:
             msg = json.loads(message)
             method = msg.get("method")
@@ -753,6 +824,20 @@ if __name__ == "__main__":
 
     if not SHELLCHECK_BIN:
         log.warning("shellcheck is not on PATH: shell scripts will not be linted")
+
+    if NSJAIL_CONFIG:
+        SANDBOX_ERROR = check_sandbox()
+        if SANDBOX_ERROR:
+            log.error(
+                "ENABLE_NSJAIL=true but nsjail cannot start a language server sandbox here (%s). "
+                "Every language server session is refused until the container can run it: it needs "
+                "an unmasked /proc, the SYS_ADMIN, SETUID, SETGID and SETFCAP capabilities and a "
+                "seccomp profile that allows pivot_root (or privileged mode). Restart it once fixed, "
+                "or set ENABLE_NSJAIL=false.",
+                SANDBOX_ERROR,
+            )
+        else:
+            log.info("language server sessions run in nsjail (%s)", NSJAIL_CONFIG)
 
     port = int(os.environ.get("PORT", "3001"))
     app = web.Application(

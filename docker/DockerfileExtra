@@ -167,7 +167,9 @@ ENV ENABLE_MULTIPLAYER=true
 ENV ENABLE_DEBUGGER=true
 ENV ENABLE_GATEWAY=true
 ENV GATEWAY_PORT=3000
-# nsjail sandboxing for the debugger and the language servers (requires --privileged, off by default)
+# nsjail sandboxing for the debugger and the language servers, off by default. The container needs
+# an unmasked /proc, the SYS_ADMIN, SETUID, SETGID and SETFCAP capabilities and a seccomp profile
+# that allows pivot_root (or --privileged); without them language server sessions are refused.
 ENV ENABLE_NSJAIL=false
 
 # LSP port
