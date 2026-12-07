@@ -52,7 +52,7 @@ use tokio::task;
 #[cfg(feature = "parquet")]
 use windmill_common::error::to_anyhow;
 #[cfg(feature = "parquet")]
-use windmill_common::jobs::is_safe_log_file_path;
+use windmill_common::jobs::job_log_file_index;
 #[cfg(feature = "parquet")]
 use windmill_common::utils::rd_string;
 #[cfg(all(feature = "parquet", feature = "private"))]
@@ -1982,15 +1982,13 @@ lazy_static::lazy_static! {
 
 #[cfg(feature = "parquet")]
 pub async fn get_logs_from_store(
+    job_id: &uuid::Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<impl futures::Stream<Item = Result<bytes::Bytes, object_store::Error>>> {
     if log_offset > 0 {
-        if let Some(file_index) = log_file_index.clone() {
-            if file_index.iter().any(|p| !is_safe_log_file_path(p)) {
-                return None;
-            }
+        if let Some(file_index) = job_log_file_index(job_id, log_file_index).cloned() {
             if let Some(os) = get_object_store().await {
                 let logs = logs.to_string();
                 let stream = async_stream::stream! {
@@ -2855,21 +2853,20 @@ mod tests {
         let root = dir.path().to_str().unwrap().to_string();
         let client = build_filesystem_client(&root).unwrap();
 
-        // Write two log chunk files
-        client
-            .put(
-                &Path::from("logs/chunk1.log"),
-                PutPayload::from(bytes::Bytes::from("chunk1 content\n")),
-            )
-            .await
-            .unwrap();
-        client
-            .put(
-                &Path::from("logs/chunk2.log"),
-                PutPayload::from(bytes::Bytes::from("chunk2 content\n")),
-            )
-            .await
-            .unwrap();
+        let job_id = uuid::Uuid::parse_str("0190d3e2-0000-7000-8000-000000000000").unwrap();
+        let chunk1 = format!("logs/{job_id}/1_15.txt");
+        let chunk2 = format!("logs/{job_id}/2_30.txt");
+        let other_job = "logs/0190d3e2-0000-7000-8000-000000000001/1_15.txt";
+        for (path, content) in [
+            (chunk1.as_str(), "chunk1 content\n"),
+            (chunk2.as_str(), "chunk2 content\n"),
+            (other_job, "other job content\n"),
+        ] {
+            client
+                .put(&Path::from(path), PutPayload::from(bytes::Bytes::from(content)))
+                .await
+                .unwrap();
+        }
 
         // Set the global OBJECT_STORE_SETTINGS to our filesystem store
         {
@@ -2877,14 +2874,11 @@ mod tests {
             *settings = Some(ExpirableObjectStore::from(client));
         }
 
-        let file_index = Some(vec![
-            "logs/chunk1.log".to_string(),
-            "logs/chunk2.log".to_string(),
-        ]);
+        let file_index = Some(vec![chunk1.clone(), chunk2.clone()]);
         let tail_logs = "tail logs here";
 
         // log_offset > 0, file_index Some, object store set → should return a stream
-        let stream = get_logs_from_store(1, tail_logs, &file_index).await;
+        let stream = get_logs_from_store(&job_id, 1, tail_logs, &file_index).await;
         assert!(stream.is_some());
 
         let chunks: Vec<bytes::Bytes> = stream
@@ -2897,6 +2891,12 @@ mod tests {
         assert_eq!(chunks[1], bytes::Bytes::from("chunk2 content\n"));
         assert_eq!(chunks[2], bytes::Bytes::from("tail logs here"));
 
+        // An index naming another job's file is not read at all.
+        let foreign_index = Some(vec![chunk1, other_job.to_string()]);
+        assert!(get_logs_from_store(&job_id, 1, tail_logs, &foreign_index)
+            .await
+            .is_none());
+
         // Clean up global state
         {
             let mut settings = OBJECT_STORE_SETTINGS.write().await;
@@ -2908,8 +2908,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_logs_from_store_zero_offset() {
         // log_offset == 0 → always returns None regardless of other params
-        let file_index = Some(vec!["some/file.log".to_string()]);
-        let result = get_logs_from_store(0, "logs", &file_index).await;
+        let job_id = uuid::Uuid::nil();
+        let file_index = Some(vec![format!("logs/{job_id}/1_1.txt")]);
+        let result = get_logs_from_store(&job_id, 0, "logs", &file_index).await;
         assert!(result.is_none());
     }
 
@@ -2917,7 +2918,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_logs_from_store_no_file_index() {
         // file_index is None → returns None
-        let result = get_logs_from_store(1, "logs", &None).await;
+        let result = get_logs_from_store(&uuid::Uuid::nil(), 1, "logs", &None).await;
         assert!(result.is_none());
     }
 

@@ -425,30 +425,68 @@ pub fn format_completed_job_result(mut cj: CompletedJob) -> CompletedJob {
     cj
 }
 
-/// `log_file_index` is normally written by the worker as job-id-scoped relative
-/// paths under the windmill log directory. Any code path that lets a request
-/// control this value (e.g. job import) must reject entries that could escape
-/// that directory, otherwise the log-reading endpoints become an arbitrary file
-/// read primitive. Rejects path traversal (`..`) and absolute paths; on-disk
-/// readers additionally refuse symlinks (see `get_logs_from_disk`).
-pub fn is_safe_log_file_path(file_p: &str) -> bool {
-    !file_p.is_empty()
-        && !file_p.starts_with('/')
-        && !file_p.starts_with('\\')
-        && !file_p.split(['/', '\\']).any(|c| c == "..")
+/// Whether `file_p` names a log file of job `job_id` in the form the job logger
+/// writes it: `logs/<job id>/<file name>.txt`. `log_file_index` entries are
+/// resolved against the instance object store and `WINDMILL_DIR`, and deleted from
+/// both by retention, so every reader and deleter must check each entry against
+/// the job id of the row it came from.
+pub fn is_job_log_file_path(job_id: &uuid::Uuid, file_p: &str) -> bool {
+    let Some(rest) = file_p.strip_prefix("logs/") else {
+        return false;
+    };
+    let Some((dir, name)) = rest.split_once('/') else {
+        return false;
+    };
+    dir == job_id.hyphenated().to_string()
+        && name.len() > ".txt".len()
+        && name.ends_with(".txt")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// `log_file_index` with its entries checked by [`is_job_log_file_path`]: `None`
+/// when there is no index or any entry is not one of the job's own log files.
+pub fn job_log_file_index<'a>(
+    job_id: &uuid::Uuid,
+    log_file_index: &'a Option<Vec<String>>,
+) -> Option<&'a Vec<String>> {
+    let index = log_file_index.as_ref()?;
+    if index.iter().all(|p| is_job_log_file_path(job_id, p)) {
+        Some(index)
+    } else {
+        tracing::warn!(%job_id, "ignoring log_file_index: entries outside the job's log directory");
+        None
+    }
+}
+
+/// The log files of deleted `job_logs` rows that retention may remove: each row's
+/// entries that are its own job's log files. Other entries are skipped and logged.
+pub fn job_log_file_paths(
+    rows: impl IntoIterator<Item = (uuid::Uuid, Option<Vec<String>>)>,
+) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (job_id, index) in rows {
+        for p in index.into_iter().flatten() {
+            if is_job_log_file_path(&job_id, &p) {
+                paths.push(p);
+            } else {
+                tracing::warn!(%job_id, path = %p, "not deleting log_file_index entry outside the job's log directory");
+            }
+        }
+    }
+    paths
 }
 
 pub async fn get_logs_from_disk(
+    job_id: &uuid::Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<impl Stream<Item = Result<Bytes, anyhow::Error>>> {
     if log_offset > 0 {
-        if let Some(file_index) = log_file_index.clone() {
+        if let Some(file_index) = job_log_file_index(job_id, log_file_index).cloned() {
             for file_p in &file_index {
-                if !is_safe_log_file_path(file_p) {
-                    return None;
-                }
                 let local_file = format!("{}/{file_p}", *WINDMILL_DIR);
                 // Defense in depth: refuse to read through a symlink so a planted
                 // symlink under the log directory cannot exfiltrate arbitrary files.
@@ -891,27 +929,40 @@ mod reserved_args_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_log_file_path;
+    use super::is_job_log_file_path;
+
+    const JOB: &str = "0190d3e2-0000-7000-8000-000000000000";
 
     #[test]
-    fn safe_log_file_paths_are_accepted() {
-        // Legit worker-written entries are job-id-scoped relative paths.
-        assert!(is_safe_log_file_path(
-            "0190d3e2-0000-7000-8000-000000000000/0.txt"
+    fn job_log_file_path_accepts_the_jobs_own_files() {
+        let job = uuid::Uuid::parse_str(JOB).unwrap();
+        assert!(is_job_log_file_path(
+            &job,
+            &format!("logs/{JOB}/1733500000000_5000.txt")
         ));
-        assert!(is_safe_log_file_path("logs/abc/chunk1.log"));
-        assert!(is_safe_log_file_path("file..with..dots.txt"));
     }
 
     #[test]
-    fn traversal_and_absolute_paths_are_rejected() {
-        assert!(!is_safe_log_file_path(""));
-        assert!(!is_safe_log_file_path("../../../../etc/passwd"));
-        assert!(!is_safe_log_file_path("a/../../etc/passwd"));
-        assert!(!is_safe_log_file_path(".."));
-        assert!(!is_safe_log_file_path("/etc/passwd"));
-        assert!(!is_safe_log_file_path("/proc/self/environ"));
-        assert!(!is_safe_log_file_path("\\windows\\path"));
-        assert!(!is_safe_log_file_path("a\\..\\..\\b"));
+    fn job_log_file_path_rejects_anything_else() {
+        let job = uuid::Uuid::parse_str(JOB).unwrap();
+        let other = "0190d3e2-0000-7000-8000-000000000001";
+        for p in [
+            "".to_string(),
+            format!("logs/{other}/1_2.txt"),
+            format!("logs/{}/1_2.txt", JOB.to_uppercase()),
+            format!("logs/{}/1_2.txt", JOB.replace('-', "")),
+            format!("{JOB}/1_2.txt"),
+            format!("logs/{JOB}/"),
+            format!("logs/{JOB}/.txt"),
+            format!("logs/{JOB}/1_2.log"),
+            format!("logs/{JOB}/sub/1_2.txt"),
+            format!("logs/{JOB}/../{other}/1_2.txt"),
+            format!("logs/{JOB}/..\\x.txt"),
+            format!("/logs/{JOB}/1_2.txt"),
+            "exports/data.txt".to_string(),
+            "service_logs/host/x.txt".to_string(),
+        ] {
+            assert!(!is_job_log_file_path(&job, &p), "{p}");
+        }
     }
 }
