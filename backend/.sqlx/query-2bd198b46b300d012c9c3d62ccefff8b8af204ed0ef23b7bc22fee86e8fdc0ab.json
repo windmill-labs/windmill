@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT value::text AS \"value!\", is_secret FROM variable\n                 WHERE path = $1 AND workspace_id = $2\n                   AND EXISTS (SELECT 1 FROM resource r\n                               WHERE r.path = $1 AND r.workspace_id = $2\n                                 AND strpos(r.value::text, to_jsonb('$var:' || r.path)::text) > 0)\n                 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "value!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "is_secret",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "2bd198b46b300d012c9c3d62ccefff8b8af204ed0ef23b7bc22fee86e8fdc0ab"
+}

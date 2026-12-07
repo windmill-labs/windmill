@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM resource WHERE path = ANY($1) AND workspace_id = $2 RETURNING path",
+  "query": "DELETE FROM resource WHERE path = ANY($1) AND workspace_id = $2\n           AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0\n         RETURNING path",
   "describe": {
     "columns": [
       {
@@ -19,5 +19,5 @@
       false
     ]
   },
-  "hash": "a2e90525fd3c05ea248546730d3439b7e8f1c4c79fe0ecbc28ac33ef7a10cba7"
+  "hash": "ef141489f738454afa873004dda366728ff624e2dcddad7e87d5d04d54668620"
 }

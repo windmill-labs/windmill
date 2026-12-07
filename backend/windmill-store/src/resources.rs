@@ -381,7 +381,7 @@ async fn list_resources(
             "resource_type",
             "resource.extra_perms",
             "(now() > account.expires_at) as is_expired",
-            "variable.path IS NOT NULL as is_linked",
+            "CASE WHEN variable.path IS NULL THEN false ELSE COALESCE(strpos(resource.value::text, to_jsonb('$var:' || resource.path)::text) > 0, false) END as is_linked",
             "account.refresh_token != '' as is_refreshed",
             "variable.is_oauth",
             "variable.account",
@@ -631,7 +631,7 @@ async fn get_resource(
         (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,
         account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",
         account.is_workspace_integration as \"is_workspace_integration?\",
-        variable.path IS NOT NULL as is_linked,
+        CASE WHEN variable.path IS NULL THEN false ELSE COALESCE(strpos(resource.value::text, to_jsonb('$var:' || resource.path)::text) > 0, false) END as is_linked,
         variable.is_oauth as \"is_oauth?\",
         variable.account,
         ws_specific.path IS NOT NULL as ws_specific,
@@ -2257,7 +2257,11 @@ async fn update_resource(
             not_found_if_none(resource, "Resource", path)?;
             let linked_var = sqlx::query!(
                 "SELECT value::text AS \"value!\", is_secret FROM variable
-                 WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+                 WHERE path = $1 AND workspace_id = $2
+                   AND EXISTS (SELECT 1 FROM resource r
+                               WHERE r.path = $1 AND r.workspace_id = $2
+                                 AND strpos(r.value::text, to_jsonb('$var:' || r.path)::text) > 0)
+                 FOR UPDATE",
                 path,
                 w_id
             )
@@ -2285,16 +2289,15 @@ async fn update_resource(
                         .await?;
                     }
                 }
+                sqlx::query!(
+                    "UPDATE variable SET path = $1 WHERE path = $2 AND workspace_id = $3",
+                    npath,
+                    path,
+                    w_id
+                )
+                .execute(&mut *tx)
+                .await?;
             }
-
-            sqlx::query!(
-                "UPDATE variable SET path = $1 WHERE path = $2 AND workspace_id = $3",
-                npath,
-                path,
-                w_id
-            )
-            .execute(&mut *tx)
-            .await?;
 
             sqlx::query!(
                 "UPDATE native_trigger SET connection_path = $1 WHERE workspace_id = $2 AND connection_path = $3",

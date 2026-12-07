@@ -459,6 +459,9 @@ pub struct ListableVariable {
     pub is_expired: Option<bool>,
     pub is_refreshed: Option<bool>,
     pub refresh_error: Option<String>,
+    /// A resource at the same path whose value references `$var:<path>`. Only such a pair is
+    /// deleted and renamed together: a same-path resource that no longer references the
+    /// variable (its value was edited to a literal) is independent of it.
     pub is_linked: Option<bool>,
     pub expires_at: Option<chrono::DateTime<Utc>>,
     pub value_valid_until: Option<chrono::DateTime<Utc>>,
