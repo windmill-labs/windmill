@@ -5683,7 +5683,12 @@ mod tests {
             .await
             .unwrap();
             let args: Vec<_> = build.cmd.as_std().get_args().collect();
-            assert_eq!(args, ["run", "--config=/dev/null", "build.js"]);
+            let expected: &[&str] = if cfg!(unix) {
+                &["run", "--config=/dev/null", "build.js"]
+            } else {
+                &["run", "build.js"]
+            };
+            assert_eq!(args, expected);
         }
     }
 
