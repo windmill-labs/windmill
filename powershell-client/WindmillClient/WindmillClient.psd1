@@ -12,7 +12,7 @@
     RootModule        = 'WindmillClient.psm1'
 
     # Version number of this module.
-    ModuleVersion     = '1.901.0'
+    ModuleVersion     = '1.902.0'
 
     # Supported PSEditions
     # CompatiblePSEditions = @()
