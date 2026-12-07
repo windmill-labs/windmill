@@ -566,6 +566,17 @@ pub fn trigger_routes<T: TriggerCrud + 'static>() -> Router {
     router
 }
 
+/// Every route that saves, enables or connects a trigger applies this, not only creation.
+fn ensure_available_on_instance<T: TriggerCrud>() -> Result<()> {
+    if *CLOUD_HOSTED && !T::IS_ALLOWED_ON_CLOUD {
+        return Err(Error::BadRequest(format!(
+            "{} triggers are not supported on multi-tenant cloud, use dedicated cloud or self-host",
+            T::TRIGGER_TYPE
+        )));
+    }
+    Ok(())
+}
+
 async fn create_trigger<T: TriggerCrud>(
     Extension(handler): Extension<Arc<T>>,
     authed: ApiAuthed,
@@ -591,12 +602,7 @@ async fn create_trigger<T: TriggerCrud>(
     )
     .await?;
 
-    if *CLOUD_HOSTED && !T::IS_ALLOWED_ON_CLOUD {
-        return Err(Error::BadRequest(format!(
-            "{} triggers are not supported on multi-tenant cloud, use dedicated cloud or self-host",
-            T::TRIGGER_TYPE
-        )));
-    }
+    ensure_available_on_instance::<T>()?;
 
     new_trigger.error_handling.validate()?;
     new_trigger.base.normalize_script_path()?;
@@ -881,6 +887,7 @@ async fn update_trigger<T: TriggerCrud>(
     if edit_trigger.base.path != path {
         check_proper_path(&edit_trigger.base.path)?;
     }
+    ensure_available_on_instance::<T>()?;
 
     edit_trigger.error_handling.validate()?;
     edit_trigger.base.normalize_script_path()?;
@@ -1201,6 +1208,7 @@ async fn set_trigger_mode<T: TriggerCrud>(
     check_scopes(&authed, || format!("{}:write", T::scope_domain_name()))?;
     // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
     if payload.mode != TriggerMode::Disabled {
+        ensure_available_on_instance::<T>()?;
         require_deploy_allowed(
             &workspace_id,
             &authed.username,
@@ -1310,6 +1318,7 @@ async fn test_connection<T: TriggerCrud>(
     // Test connection opens an outbound connection to a caller-supplied target,
     // so gate it behind write access like the other mutating trigger routes.
     check_scopes(&authed, || format!("{}:write", T::scope_domain_name()))?;
+    ensure_available_on_instance::<T>()?;
 
     let connect_f = async move {
         handler
