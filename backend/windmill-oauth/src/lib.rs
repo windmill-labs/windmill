@@ -26,6 +26,8 @@ use windmill_common::more_serde::maybe_number_opt;
 use windmill_common::oauth2::*;
 use windmill_common::BASE_URL;
 
+pub mod endpoints;
+
 pub type DB = sqlx::Pool<sqlx::Postgres>;
 
 // Re-export oauth2 types that consumers need (also used internally)
@@ -841,17 +843,65 @@ pub fn resolve_cc_token_url_input(
         .and_then(|sfx| raw.strip_suffix(sfx))
         .unwrap_or(raw)
         .trim_end_matches('.');
-    let valid = !value.is_empty()
-        && !value.starts_with(['-', '.'])
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-    if !valid {
+    if !valid_instance_name(value) {
         return Err(error::Error::BadRequest(format!(
             "invalid instance name '{raw}' for {client_name}"
         )));
     }
     Ok(template.replace("{instance}", value))
+}
+
+fn valid_instance_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['-', '.'])
+        && !value.ends_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+/// Whether a stored client-credentials token URL is one the instance fixes rather than a
+/// caller's override: the built-in registry's (with a valid instance name in an `{instance}`
+/// template), or the token URL of the provider's instance entry.
+pub async fn is_configured_cc_token_url(
+    db: &DB,
+    client_name: &str,
+    url: &str,
+    connect_configs_json: &str,
+) -> error::Result<bool> {
+    let registry_template =
+        serde_json::from_str::<HashMap<String, OAuthConfig>>(connect_configs_json)
+            .ok()
+            .and_then(|m| resolve_registry_config(&m, client_name))
+            .map(|cfg| {
+                cfg.connect_config_template
+                    .as_ref()
+                    .map(|t| t.token_url.clone())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(cfg.token_url)
+            })
+            .filter(|u| !u.is_empty());
+    if let Some(template) = registry_template {
+        let matches = match template.split_once("{instance}") {
+            Some((before, after)) => url
+                .strip_prefix(before)
+                .and_then(|rest| rest.strip_suffix(after))
+                .is_some_and(valid_instance_name),
+            None => template == url,
+        };
+        if matches {
+            return Ok(true);
+        }
+    }
+
+    use windmill_common::global_settings::{load_value_from_global_settings, OAUTH_SETTING};
+    Ok(load_value_from_global_settings(db, OAUTH_SETTING)
+        .await?
+        .as_ref()
+        .and_then(|o| o.get(client_name))
+        .and_then(|v| serde_json::from_value::<OAuthClient>(v.clone()).ok())
+        .and_then(|e| e.connect_config)
+        .is_some_and(|c| !c.token_url.is_empty() && c.token_url == url))
 }
 
 /// Whether a built-in provider's client-credentials token URL is host-pinned via
@@ -1091,22 +1141,54 @@ pub async fn exchange_code<T: DeserializeOwned>(
         .map_err(|e| error::Error::InternalErr(token_error_message(&e)))
 }
 
-/// Message for a failed token request. Some providers (Zoho) answer an OAuth error with
-/// HTTP 200, which the client reports as an unparseable token response, not an error one.
+/// Message for a failed token request: the status, or the `error` and `error_description` of an
+/// OAuth error response, never the rest of the body. Some providers (Zoho) answer an OAuth error
+/// with HTTP 200, which the client reports as an unparseable token response, not an error one.
 pub fn token_error_message(e: &ExecuteError) -> String {
     match e {
-        ExecuteError::ErrorResponse { error, .. } => error.to_string(),
+        ExecuteError::ErrorResponse { error, .. } => oauth_error_text(error),
         ExecuteError::BadResponse { status, body, .. } => {
             serde_json::from_slice::<oauth2::ErrorResponse>(body)
-                .map(|r| r.to_string())
-                .unwrap_or_else(|_| {
-                    format!(
-                        "unexpected response ({status}): {}",
-                        String::from_utf8_lossy(body)
-                    )
-                })
+                .map(|r| oauth_error_text(&r))
+                .unwrap_or_else(|_| format!("unexpected response ({status})"))
         }
-        e => format!("{e:?}"),
+        ExecuteError::EmptyResponse { status } => format!("empty response ({status})"),
+        ExecuteError::RequestError { error } => {
+            let mut msg = error.to_string();
+            let mut source = std::error::Error::source(error);
+            while let Some(s) = source {
+                msg.push_str(": ");
+                msg.push_str(&s.to_string());
+                source = s.source();
+            }
+            msg
+        }
+        e => e.to_string(),
+    }
+}
+
+/// An OAuth error object's `error` and `error_description`, cut to a readable length.
+pub fn oauth_error_text(error: &oauth2::ErrorResponse) -> String {
+    let text = match error.error_description.as_deref().map(str::trim) {
+        Some(d) if !d.is_empty() => format!("{}: {d}", error.error),
+        _ => error.error.to_string(),
+    };
+    truncate_chars(&text, 300)
+}
+
+/// [`oauth_error_text`] for an error object read from a JSON value (a token endpoint answering an
+/// error with HTTP 200), or `None` when it carries no `error`.
+pub fn oauth_error_in_json(value: &serde_json::Value) -> Option<String> {
+    value.get("error")?;
+    serde_json::from_value::<oauth2::ErrorResponse>(value.clone())
+        .ok()
+        .map(|e| oauth_error_text(&e))
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
     }
 }
 
@@ -1132,7 +1214,7 @@ pub async fn exchange_token(
                 .with_client(http_client)
                 .execute::<serde_json::Value>()
                 .await
-                .map_err(to_anyhow)?
+                .map_err(|e| Error::from(anyhow!(token_error_message(&e))))?
         }
         "client_credentials" => {
             let mut token_request = client.exchange_client_credentials();
@@ -1147,7 +1229,7 @@ pub async fn exchange_token(
                 .with_client(http_client)
                 .execute::<serde_json::Value>()
                 .await
-                .map_err(to_anyhow)?
+                .map_err(|e| Error::from(anyhow!(token_error_message(&e))))?
         }
         _ => {
             return Err(Error::BadRequest(format!(
@@ -1170,9 +1252,18 @@ pub fn parse_token_response(
         Some(nested) if token_json.get("access_token").is_none() => nested.clone(),
         _ => token_json,
     };
-    serde_json::from_value::<TokenResponse>(token_json.clone()).map_err(|e| {
+    if let Some(error) = oauth_error_in_json(&token_json) {
+        return Err(Error::BadConfig(format!(
+            "The token endpoint answered {error}"
+        )));
+    }
+    serde_json::from_value::<TokenResponse>(token_json.clone()).map_err(|_| {
+        let fields = token_json
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
         Error::BadConfig(format!(
-            "Error deserializing response as a new token: {e}\nresponse:{token_json}"
+            "The token endpoint's response is not a token (its fields: {fields})"
         ))
     })
 }
@@ -1343,12 +1434,30 @@ pub async fn exchange_account_token(
         "Refreshing OAuth token"
     );
 
+    // A token URL stored with the account's own credentials may be the caller's override.
+    let override_client = match account.cc_token_url.as_deref() {
+        Some(url)
+            if is_client_credentials
+                && account.cc_client_id.is_some()
+                && !is_configured_cc_token_url(db, &account.client, url, connect_configs_json)
+                    .await? =>
+        {
+            Some(
+                endpoints::WorkspaceEndpoint::TokenUrl
+                    .client(url)
+                    .await
+                    .map_err(|e| RefreshError::Provider(e.alt()))?,
+            )
+        }
+        _ => None,
+    };
+
     let token = exchange_token(
         client,
         &account.refresh_token,
         &account.grant_type,
         extra_params_callback.as_ref(),
-        http_client,
+        override_client.as_ref().unwrap_or(http_client),
         Some(effective_scopes),
         oauth_client_info
             .as_ref()
@@ -1527,6 +1636,29 @@ mod tests {
             error: serde_json::from_slice::<TokenResponse>(body).unwrap_err(),
         };
         assert_eq!(token_error_message(&e), "invalid_client");
+    }
+
+    #[test]
+    fn token_error_message_keeps_only_the_status_and_oauth_error() {
+        let body: &[u8] = b"<html>stack trace</html>";
+        let e = ExecuteError::BadResponse {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body: body.into(),
+            error: serde_json::from_slice::<TokenResponse>(body).unwrap_err(),
+        };
+        assert_eq!(
+            token_error_message(&e),
+            "unexpected response (500 Internal Server Error)"
+        );
+
+        let body: &[u8] =
+            br#"{"error":"invalid_client","error_description":"bad secret","detail":"x"}"#;
+        let e = ExecuteError::BadResponse {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            body: body.into(),
+            error: serde_json::from_slice::<TokenResponse>(body).unwrap_err(),
+        };
+        assert_eq!(token_error_message(&e), "invalid_client: bad secret");
     }
 
     // Sage Intacct's token endpoint rejects HTTP Basic client authentication on the
