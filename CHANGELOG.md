@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.902.3](https://github.com/windmill-labs/windmill/compare/v1.902.2...v1.902.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* build Bun bundles inside the sandbox and restrict companion module file names ([#12934](https://github.com/windmill-labs/windmill/issues/12934)) ([1cec18f](https://github.com/windmill-labs/windmill/commit/1cec18ffdea7388623daa09849ae66da1ac8c7a9))
+* keep the public app sign-in screen from shifting the page down ([#12931](https://github.com/windmill-labs/windmill/issues/12931)) ([5fbdfd8](https://github.com/windmill-labs/windmill/commit/5fbdfd8ba6dd9d5227330921b59f534ae7eff841))
+* scope imported job log files to the job and align the import with the queued-jobs import ([#12937](https://github.com/windmill-labs/windmill/issues/12937)) ([ccd1181](https://github.com/windmill-labs/windmill/commit/ccd118137cdf086523672262bfd335d5a0bffe2d))
+* serve only built-in modules in the native TypeScript runtime ([#12933](https://github.com/windmill-labs/windmill/issues/12933)) ([caae8e7](https://github.com/windmill-labs/windmill/commit/caae8e704deb08d3139c8a3d5dc48ab19ee024fb))
+* validate oracle connect target, scope duckdb bigquery creds to job ([#12935](https://github.com/windmill-labs/windmill/issues/12935)) ([c25f5b9](https://github.com/windmill-labs/windmill/commit/c25f5b9945755708603c3f6daa5cce927c125213))
+
 ## [1.902.2](https://github.com/windmill-labs/windmill/compare/v1.902.1...v1.902.2) (2026-12-07)
 
 
