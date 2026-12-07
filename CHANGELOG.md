@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.902.2](https://github.com/windmill-labs/windmill/compare/v1.902.1...v1.902.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* build Go scripts inside the sandbox ([#12926](https://github.com/windmill-labs/windmill/issues/12926)) ([fd04055](https://github.com/windmill-labs/windmill/commit/fd04055175b0b3b257188c1d49d72711b6492600))
+* compile Java scripts inside the sandbox and validate dependency coordinates ([#12927](https://github.com/windmill-labs/windmill/issues/12927)) ([74b9efa](https://github.com/windmill-labs/windmill/commit/74b9efad77d4b04a4f0c3eb73b730dd80e8cfbf5))
+* keep installed Composer dependencies out of the install sandbox ([#12929](https://github.com/windmill-labs/windmill/issues/12929)) ([0760ad0](https://github.com/windmill-labs/windmill/commit/0760ad05c578a5f81ca58086b062b40ff6a20312))
+* limit workspace storage clients to public endpoints and own keys ([#12928](https://github.com/windmill-labs/windmill/issues/12928)) ([2dea6c6](https://github.com/windmill-labs/windmill/commit/2dea6c630c3c345c0bf78b457121c92983bb005c))
+* validate NuGet references and run restore with a minimal environment ([#12924](https://github.com/windmill-labs/windmill/issues/12924)) ([0f4f314](https://github.com/windmill-labs/windmill/commit/0f4f3145a3ba347969e91db94a6952fc5d8a19c0))
+
 ## [1.902.1](https://github.com/windmill-labs/windmill/compare/v1.902.0...v1.902.1) (2026-12-07)
 
 
