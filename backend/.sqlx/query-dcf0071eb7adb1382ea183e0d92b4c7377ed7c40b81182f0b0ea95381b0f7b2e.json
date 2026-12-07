@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2\n               AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0\n             FOR UPDATE",
+  "query": "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -19,5 +19,5 @@
       true
     ]
   },
-  "hash": "8ca3bc76f8f9a33a5a0e7ef84034a4ac1d643a3a6c9157ade29757eb0608ebba"
+  "hash": "dcf0071eb7adb1382ea183e0d92b4c7377ed7c40b81182f0b0ea95381b0f7b2e"
 }

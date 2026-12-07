@@ -1570,9 +1570,7 @@ async fn update_variable(
             return Err(http_store_rename_error(path));
         }
         linked_resource = sqlx::query_scalar!(
-            "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2
-               AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0
-             FOR UPDATE",
+            "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
             path,
             w_id
         )

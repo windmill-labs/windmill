@@ -2257,11 +2257,7 @@ async fn update_resource(
             not_found_if_none(resource, "Resource", path)?;
             let linked_var = sqlx::query!(
                 "SELECT value::text AS \"value!\", is_secret FROM variable
-                 WHERE path = $1 AND workspace_id = $2
-                   AND EXISTS (SELECT 1 FROM resource r
-                               WHERE r.path = $1 AND r.workspace_id = $2
-                                 AND strpos(r.value::text, to_jsonb('$var:' || r.path)::text) > 0)
-                 FOR UPDATE",
+                 WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
                 path,
                 w_id
             )
@@ -2289,15 +2285,16 @@ async fn update_resource(
                         .await?;
                     }
                 }
-                sqlx::query!(
-                    "UPDATE variable SET path = $1 WHERE path = $2 AND workspace_id = $3",
-                    npath,
-                    path,
-                    w_id
-                )
-                .execute(&mut *tx)
-                .await?;
             }
+
+            sqlx::query!(
+                "UPDATE variable SET path = $1 WHERE path = $2 AND workspace_id = $3",
+                npath,
+                path,
+                w_id
+            )
+            .execute(&mut *tx)
+            .await?;
 
             sqlx::query!(
                 "UPDATE native_trigger SET connection_path = $1 WHERE workspace_id = $2 AND connection_path = $3",
