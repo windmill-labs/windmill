@@ -1,6 +1,6 @@
 //! Deploying and deleting workspace items, and diffing drafts against what is deployed.
 
-use crate::app_icon::draft_icon;
+use crate::app_icon::{draft_icon, icon_for_model};
 use std::sync::LazyLock;
 
 use futures::{stream, StreamExt};
@@ -1374,6 +1374,14 @@ fn sides_of_row(kind: &str, row: &Value) -> DraftSides {
             canonical_drawer_value(kind, draft.unwrap_or(&deployed), true),
         ),
     };
+    let (mut deployed, mut draft) = (deployed, draft);
+    if matches!(kind, "app" | "raw_app") {
+        for side in [&mut deployed, &mut draft] {
+            if let Some(icon) = side.get_mut("icon") {
+                *icon = icon_for_model(icon);
+            }
+        }
+    }
     DraftSides { deployed, draft, has_draft, no_deployed }
 }
 

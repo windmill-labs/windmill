@@ -65,6 +65,17 @@ pub fn draft_icon(
         .unwrap_or(serde_json::Value::Null)
 }
 
+/// An icon as a model reads it: an image's data URL, up to 64 KB of base64, becomes its hash,
+/// which still tells two images apart.
+pub fn icon_for_model(icon: &serde_json::Value) -> serde_json::Value {
+    match AppIcon::from_value(icon) {
+        Some(AppIcon::Image { src: Some(src), .. }) => {
+            serde_json::json!({ "kind": "image", "hash": image_hash(&src) })
+        }
+        _ => icon.clone(),
+    }
+}
+
 /// The icon a whole read returns, an image with its data URL, for a query that reads `app`.
 pub const WHOLE_ICON_SQL: &str = "CASE WHEN app.icon->>'kind' = 'image' \
      THEN jsonb_build_object('kind', 'image', 'src', app.icon_image) ELSE app.icon END";
@@ -141,14 +152,13 @@ pub async fn check_stored_image(
     path: &str,
     hash: &str,
 ) -> Result<()> {
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT icon_image FROM app WHERE path = $1 AND workspace_id = $2",
-    )
-    .bind(path)
-    .bind(w_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .flatten();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT icon_image FROM app WHERE path = $1 AND workspace_id = $2")
+            .bind(path)
+            .bind(w_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
     if stored.as_deref().map(image_hash).as_deref() != Some(hash) {
         return Err(Error::BadRequest(format!(
             "The app stores no icon image with hash {hash}; send the image as src"
@@ -220,7 +230,10 @@ mod tests {
     #[test]
     fn stores_only_raster_data_urls() {
         let image = |src: &str| {
-            icon_columns(Some(&AppIcon::Image { src: Some(src.to_string()), hash: None }))
+            icon_columns(Some(&AppIcon::Image {
+                src: Some(src.to_string()),
+                hash: None,
+            }))
         };
         assert!(image("data:image/svg+xml;base64,PHN2Zy8+").is_err());
         assert!(image("https://example.com/icon.png").is_err());
@@ -237,5 +250,17 @@ mod tests {
         let lucide = AppIcon::Lucide { name: "rocket".into(), color: "#e11d48".into() };
         assert_eq!(icon_columns(Some(&lucide)).unwrap().1, IconImage::Keep);
         assert_eq!(icon_columns(None).unwrap().1, IconImage::Clear);
+    }
+
+    #[test]
+    fn a_model_reads_an_image_icon_by_its_hash() {
+        let src = "data:image/png;base64,iVBORw0KGgo=";
+        let read = icon_for_model(&serde_json::json!({ "kind": "image", "src": src }));
+        assert_eq!(
+            read,
+            serde_json::json!({ "kind": "image", "hash": image_hash(src) })
+        );
+        let lucide = serde_json::json!({ "kind": "lucide", "name": "rocket", "color": "#e11d48" });
+        assert_eq!(icon_for_model(&lucide), lucide);
     }
 }

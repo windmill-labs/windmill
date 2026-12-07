@@ -95,6 +95,12 @@
 	// Closing the popover mid-crop unmounts the setting without Cancel.
 	onDestroy(closeCrop)
 
+	/** Cancel sets nothing, so the toggle goes back to the kind the app has. */
+	function cancelCrop() {
+		awaitingUpload = false
+		closeCrop()
+	}
+
 	function applyCrop(next: AppIcon) {
 		icon = next
 		awaitingUpload = false
@@ -105,7 +111,7 @@
 
 <Label label="Icon" tooltip="Shown on the home page, in the app's header and in its browser tab.">
 	{#if cropping}
-		<AppIconCrop source={cropping} onApply={applyCrop} onCancel={closeCrop} />
+		<AppIconCrop source={cropping} onApply={applyCrop} onCancel={cancelCrop} />
 	{:else}<div class="flex items-start gap-3">
 			<!-- Always 48px, so switching kinds never moves the toggle. -->
 			{#if icon}

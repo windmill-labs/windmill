@@ -1,6 +1,6 @@
 //! Listing and reading workspace items, and the draft store the write tools share.
 
-use crate::app_icon::draft_icon;
+use crate::app_icon::{draft_icon, icon_for_model};
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -944,6 +944,11 @@ pub(super) fn serialize_for_read(item: &Value, execution_mode: Option<Value>) ->
         ),
         Some("app") if item.get("value").is_some_and(|v| v.get("files").is_some()) => {
             copy(&mut out, &["type", "path", "summary"]);
+            put(
+                &mut out,
+                "icon",
+                non_null(item["value"].get("icon")).map(icon_for_model),
+            );
             out.insert("value".into(), summarize_app_value(&item["value"]));
             copy(&mut out, &["rawApp"]);
             put(
@@ -1861,6 +1866,11 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 put(&mut item, "summary", value.get("summary").cloned());
                 item.insert("value".into(), summarize_app_value(&value));
             }
+            put(
+                &mut item,
+                "icon",
+                non_null(app.get("icon")).map(icon_for_model),
+            );
             put(&mut item, "rawApp", app.get("raw_app").cloned());
             put(&mut item, "executionMode", mode);
             put(&mut item, "extraPerms", app.get("extra_perms").cloned());
