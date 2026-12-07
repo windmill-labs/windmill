@@ -275,7 +275,36 @@ pub fn validate_volume_mounts(mounts: &[VolumeMount]) -> Result<(), String> {
             return Err(format!("Duplicate volume target: '{}'", v.target));
         }
     }
+    // A volume mounted inside another would be placed through the outer volume's content,
+    // links included.
+    for (i, a) in mounts.iter().enumerate() {
+        for b in &mounts[i + 1..] {
+            if mount_paths(&a.target)
+                .iter()
+                .any(|pa| mount_paths(&b.target).iter().any(|pb| overlaps_dir(pa, pb)))
+            {
+                return Err(format!(
+                    "Volume targets '{}' and '{}' are nested: a volume cannot be mounted inside \
+                     another",
+                    a.target, b.target
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Where a target can be mounted in a jail: an absolute target as is, a relative one under any
+/// of the working directories the languages run from.
+fn mount_paths(target: &str) -> Vec<String> {
+    if target.starts_with('/') {
+        vec![target.to_string()]
+    } else {
+        ["/tmp", "/tmp/bun", "/tmp/deno"]
+            .iter()
+            .map(|cwd| format!("{cwd}/{target}"))
+            .collect()
+    }
 }
 
 pub fn interpolate_volume_name(
@@ -346,8 +375,14 @@ pub fn split_read_only_flag(after_colon: &str) -> (bool, &str) {
 /// one; otherwise the block would end before reaching any annotation. The whole line
 /// goes, since the tag may carry code (`<?php declare(strict_types=1);`) — so an
 /// annotation must sit on its own line, below the opener.
+///
+/// A language without a line-comment prefix has no annotations: an empty prefix would make
+/// every line part of the comment block.
 pub fn parse_volume_annotations(content: &str, comment_prefix: &str) -> Vec<VolumeMount> {
     let mut volumes = Vec::new();
+    if comment_prefix.is_empty() {
+        return volumes;
+    }
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || is_php_open_tag(trimmed) {
@@ -379,6 +414,12 @@ pub fn parse_volume_annotations(content: &str, comment_prefix: &str) -> Vec<Volu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_empty_prefix_has_no_annotations() {
+        let content = "volume: mydata /tmp/data\nvars:\n  volume: other /tmp/other";
+        assert!(parse_volume_annotations(content, "").is_empty());
+    }
 
     #[test]
     fn parse_python_single_volume() {
@@ -858,6 +899,26 @@ mod tests {
             },
         ];
         assert!(validate_volume_mounts(&mounts).is_err());
+    }
+
+    #[test]
+    fn validate_mounts_rejects_nested_targets() {
+        let mount = |name: &str, target: &str| VolumeMount {
+            name: name.to_string(),
+            target: target.to_string(),
+            read_only: false,
+        };
+        let nested = [
+            ("/mnt/data", "/mnt/data/cache"),
+            ("data", "data/cache"),
+            ("/tmp/data", "data/cache"),
+        ];
+        for (outer, inner) in nested {
+            let mounts = vec![mount("v1", inner), mount("v2", outer)];
+            assert!(validate_volume_mounts(&mounts).is_err(), "{outer} {inner}");
+        }
+        let siblings = vec![mount("v1", "/mnt/data"), mount("v2", "/mnt/data2")];
+        assert!(validate_volume_mounts(&siblings).is_ok());
     }
 
     #[test]

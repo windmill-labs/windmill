@@ -574,39 +574,102 @@ pub async fn transform_json_value(
     }
 }
 
-pub async fn read_file_content(path: &str) -> error::Result<String> {
-    let mut file = File::open(path).await?;
-    let mut content = "".to_string();
+/// Opens `path` for reading as a regular file of at most `max_len` bytes. The job's code can
+/// replace any file it leaves in its directory, so the last component is not followed when it is
+/// a link, a FIFO or device is never read from, and the size is checked before the read.
+async fn open_regular_file(path: &str, max_len: u64) -> error::Result<tokio::io::Take<File>> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    // NONBLOCK so a FIFO cannot hold the open; it is then refused below.
+    #[cfg(unix)]
+    opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    if tokio::fs::symlink_metadata(path)
+        .await?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+    }
+    let file = opts.open(path).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Error::from(e),
+        // ELOOP: the last component is a link.
+        _ => Error::ExecutionErr(format!("{path} could not be opened as a regular file: {e}")),
+    })?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() {
+        return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+    }
+    if metadata.len() > max_len {
+        return Err(file_too_big(path, max_len));
+    }
+    // The file can still grow after the check; never read past the limit.
+    Ok(file.take(max_len + 1))
+}
+
+fn file_too_big(path: &str, max_len: u64) -> Error {
+    if *CLOUD_HOSTED && max_len == MAX_RESULT_SIZE as u64 {
+        return cloud_result_too_big();
+    }
+    Error::ExecutionErr(format!(
+        "{path} is larger than the {}MB limit (MAX_RESULT_SIZE_MB)",
+        max_len / (1024 * 1024)
+    ))
+}
+
+/// The most a job-dir file read by the worker may hold.
+fn max_job_file_len() -> u64 {
+    (*windmill_queue::MAX_RESULT_SIZE_MB as u64).saturating_mul(1024 * 1024)
+}
+
+/// The most a result file may hold: the cloud result limit, else `MAX_RESULT_SIZE_MB`.
+fn max_result_file_len() -> u64 {
+    if *CLOUD_HOSTED {
+        MAX_RESULT_SIZE as u64
+    } else {
+        max_job_file_len()
+    }
+}
+
+async fn read_regular_file_capped(path: &str, max_len: u64) -> error::Result<String> {
+    let mut file = open_regular_file(path, max_len).await?;
+    let mut content = String::new();
     file.read_to_string(&mut content).await?;
+    if content.len() as u64 > max_len {
+        return Err(file_too_big(path, max_len));
+    }
     Ok(content)
 }
 
+/// Reads a file of the job directory as text. See [`open_regular_file`] for what is refused.
+pub async fn read_file_content(path: &str) -> error::Result<String> {
+    read_regular_file_capped(path, max_job_file_len()).await
+}
+
 pub async fn read_file_bytes(path: &str) -> error::Result<Vec<u8>> {
-    let mut file = File::open(path).await?;
+    let max_len = max_job_file_len();
+    let mut file = open_regular_file(path, max_len).await?;
     let mut content = Vec::new();
     file.read_to_end(&mut content).await?;
+    if content.len() as u64 > max_len {
+        return Err(file_too_big(path, max_len));
+    }
     Ok(content)
 }
 
 pub use windmill_common::utils::unsafe_raw;
 
-fn check_result_too_big(size: usize) -> error::Result<()> {
-    if *CLOUD_HOSTED && size > MAX_RESULT_SIZE {
-        return Err(error::Error::ExecutionErr("Result is too large for the cloud app (limit 2MB).
+fn cloud_result_too_big() -> Error {
+    error::Error::ExecutionErr("Result is too large for the cloud app (limit 2MB).
 We highly recommend using object to store and pass heavy data (https://www.windmill.dev/docs/core_concepts/object_storage_in_windmill#read-a-file-from-s3-within-a-script)
-Alternatively, if using this script as part of a flow, activate shared folder and use the shared folder to pass heavy data between steps.".to_owned()));
-    };
-    Ok(())
+Alternatively, if using this script as part of a flow, activate shared folder and use the shared folder to pass heavy data between steps.".to_owned())
 }
 
 /// This function assumes that the file contains valid json and will result in UB if it isn't. If
 /// the file is user generated or otherwise not guaranteed to be valid used the
 /// `read_and_check_file` instead
 pub async fn read_file(path: &str) -> error::Result<Box<RawValue>> {
-    let content = read_file_content(path).await?;
-
-    check_result_too_big(content.len())?;
-
+    let content = read_regular_file_capped(path, max_result_file_len()).await?;
     let r = unsafe_raw(content);
     return Ok(r);
 }
@@ -649,9 +712,7 @@ pub async fn read_result(
 }
 
 pub async fn read_and_check_file(path: &str) -> error::Result<Box<RawValue>> {
-    let content = read_file_content(path).await?;
-
-    check_result_too_big(content.len())?;
+    let content = read_regular_file_capped(path, max_result_file_len()).await?;
 
     let raw_value: Box<RawValue> =
         serde_json::from_str(&content).map_err(|e| anyhow!("{} is not valid json: {}", path, e))?;
@@ -3541,7 +3602,10 @@ pub(crate) fn validate_relative_path(path: &str, field_name: &str) -> error::Res
 
 #[cfg(all(test, unix))]
 mod job_file_tests {
-    use super::{ensure_regular_job_files, read_regular_file};
+    use super::{
+        ensure_regular_job_files, max_result_file_len, read_and_check_file, read_file_content,
+        read_regular_file, read_result,
+    };
     use std::os::unix::fs::symlink;
 
     #[tokio::test]
@@ -3571,5 +3635,48 @@ mod job_file_tests {
 
         symlink(&outside, job.join("out")).unwrap();
         assert!(ensure_regular_job_files(job_dir, &["out/f"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn result_is_read_only_from_a_regular_file_within_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().join("job");
+        std::fs::create_dir(&job).unwrap();
+        std::fs::write(root.path().join("outside.json"), r#"{"kept":true}"#).unwrap();
+        let job_dir = job.to_str().unwrap();
+        let result = job.join("result.json");
+
+        std::fs::write(&result, r#"{"a":1}"#).unwrap();
+        assert_eq!(
+            read_result(job_dir, None).await.unwrap().get(),
+            r#"{"a":1}"#
+        );
+
+        std::fs::remove_file(&result).unwrap();
+        symlink(root.path().join("outside.json"), &result).unwrap();
+        assert!(read_result(job_dir, None).await.is_err());
+        assert!(read_file_content(result.to_str().unwrap()).await.is_err());
+
+        std::fs::remove_file(&result).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&result)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fifo = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_result(job_dir, None),
+        )
+        .await
+        .expect("a FIFO is refused without blocking");
+        assert!(fifo.is_err());
+
+        std::fs::remove_file(&result).unwrap();
+        std::fs::File::create(&result)
+            .unwrap()
+            .set_len(max_result_file_len() + 1)
+            .unwrap();
+        assert!(read_result(job_dir, None).await.is_err());
+        assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
     }
 }
