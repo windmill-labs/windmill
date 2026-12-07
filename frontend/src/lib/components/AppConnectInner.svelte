@@ -1586,10 +1586,11 @@
 						workspace={effectiveWorkspace}
 						onCredentialStored={() => {
 							// `forceSecretValue` files a git_repository's `url` in a secret
-							// variable, for the URLs that carry a token in them. The picker's
-							// does not: the token is stored separately, so that variable would
-							// hold nothing secret and add a second place to keep in step with
-							// the resource.
+							// variable, for the URLs that carry a token in them. A GitLab or
+							// GitHub App picker's does not: its token is held server-side, so
+							// that variable would hold nothing secret, and a GitHub App
+							// resource whose `url` is a `$var:` is never approved for
+							// non-admin repo_archive reads.
 							linkedSecrets = linkedSecrets.filter((f) => f !== 'url')
 						}}
 						bind:args

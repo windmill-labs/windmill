@@ -158,7 +158,7 @@ async fn list_variables(
             "is_oauth",
             "(now() > account.expires_at) as is_expired",
             "account.refresh_error",
-            "resource.path IS NOT NULL as is_linked",
+            "COALESCE(strpos(resource.value::text, to_jsonb('$var:' || variable.path)::text) > 0, false) as is_linked",
             "account.refresh_token != '' as is_refreshed",
             "variable.expires_at",
             "variable.value_valid_until",
@@ -363,7 +363,7 @@ async fn get_variable(
         folder_labels(variable.workspace_id, variable.path) as inherited_labels,
         variable.edited_at, variable.edited_by,
         (now() > account.expires_at) as is_expired, account.refresh_error,
-        resource.path IS NOT NULL as is_linked,
+        COALESCE(strpos(resource.value::text, to_jsonb('$var:' || variable.path)::text) > 0, false) as is_linked,
         account.refresh_token != '' as is_refreshed,
         ws_specific.path IS NOT NULL as ws_specific
         FROM variable
@@ -1152,7 +1152,8 @@ async fn delete_variable(
     .await?;
 
     let trash_linked_resource: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(t) FROM resource t WHERE path = $1 AND workspace_id = $2",
+        "SELECT to_jsonb(t) FROM resource t WHERE path = $1 AND workspace_id = $2
+           AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0",
     )
     .bind(path)
     .bind(&w_id)
@@ -1170,25 +1171,27 @@ async fn delete_variable(
     .fetch_optional(&mut *tx)
     .await?
     .unwrap_or(false);
-    // Clean up any ws_specific row for the linked resource at the same path
-    // before deleting the resource itself — symmetric with the cleanup
-    // delete_resource does for linked variables. Without this, a resource
-    // later recreated at the same path would inherit a stale ws_specific flag.
-    sqlx::query!(
-        "DELETE FROM ws_specific
-         WHERE workspace_id = $1 AND item_kind = 'resource' AND path = $2",
-        w_id,
-        path
-    )
-    .execute(&mut *tx)
-    .await?;
     let deleted_linked_resource = sqlx::query_scalar!(
-        "DELETE FROM resource WHERE path = $1 AND workspace_id = $2 RETURNING path",
+        "DELETE FROM resource WHERE path = $1 AND workspace_id = $2
+           AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0
+         RETURNING path",
         path,
         w_id
     )
     .fetch_optional(&mut *tx)
     .await?;
+    // ws_specific has no FK to resource: without this, a resource later recreated at the same
+    // path would inherit a stale ws_specific flag.
+    if deleted_linked_resource.is_some() {
+        sqlx::query!(
+            "DELETE FROM ws_specific
+             WHERE workspace_id = $1 AND item_kind = 'resource' AND path = $2",
+            w_id,
+            path
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     // The resource at the same path goes with the variable, so a scoped token needs write access
     // to it too. Erroring rolls the whole delete back.
     if deleted_linked_resource.is_some() {
@@ -1336,7 +1339,8 @@ async fn delete_variables_bulk(
 
         if let Some(var_data) = trash_var {
             let trash_linked: Option<serde_json::Value> = sqlx::query_scalar(
-                "SELECT to_jsonb(t) FROM resource t WHERE path = $1 AND workspace_id = $2",
+                "SELECT to_jsonb(t) FROM resource t WHERE path = $1 AND workspace_id = $2
+                   AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0",
             )
             .bind(path)
             .bind(&w_id)
@@ -1366,23 +1370,22 @@ async fn delete_variables_bulk(
     )
     .fetch_all(&mut *tx)
     .await?;
-    // Mirror single delete_variable: clean the linked-resource ws_specific
-    // markers BEFORE deleting the resource rows so they don't survive as
-    // orphans. A resource later created at the same path would otherwise
-    // inherit a stale ws_specific flag.
-    sqlx::query!(
-        "DELETE FROM ws_specific WHERE workspace_id = $1 AND item_kind = 'resource' AND path = ANY($2)",
-        w_id,
-        &deleted_paths
-    )
-    .execute(&mut *tx)
-    .await?;
     let deleted_resource_paths = sqlx::query_scalar!(
-        "DELETE FROM resource WHERE path = ANY($1) AND workspace_id = $2 RETURNING path",
+        "DELETE FROM resource WHERE path = ANY($1) AND workspace_id = $2
+           AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0
+         RETURNING path",
         &deleted_paths,
         w_id
     )
     .fetch_all(&mut *tx)
+    .await?;
+    // Mirror single delete_variable: no stale ws_specific marker for the deleted resources.
+    sqlx::query!(
+        "DELETE FROM ws_specific WHERE workspace_id = $1 AND item_kind = 'resource' AND path = ANY($2)",
+        w_id,
+        &deleted_resource_paths
+    )
+    .execute(&mut *tx)
     .await?;
     for rpath in &deleted_resource_paths {
         check_scopes(&authed, || format!("resources:write:{}", rpath))?;
