@@ -4636,7 +4636,8 @@ pub async fn require_admin_for_settings_resources<'e>(
         r#"SELECT p AS "path!" FROM unnest($2::text[]) AS p WHERE EXISTS (
             SELECT 1 FROM workspace_settings s WHERE s.workspace_id = $1 AND jsonb_path_exists(
                 jsonb_build_array(s.ai_config, s.datatable, s.dbt_warehouses, s.ducklake,
-                    s.large_file_storage, s.git_sync),
+                    s.large_file_storage, jsonb_path_query_array(s.git_sync,
+                        '$.repositories[*].git_repo_resource_path')),
                 '$.** ? (@ == $p || @ == $r)', jsonb_build_object('p', p, 'r', '$res:' || p)))
         OR ($1 = 'admins' AND EXISTS (
             SELECT 1 FROM global_settings g WHERE jsonb_path_exists(g.value,

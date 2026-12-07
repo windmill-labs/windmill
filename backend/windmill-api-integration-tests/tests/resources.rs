@@ -1188,6 +1188,19 @@ async fn test_settings_named_resource_is_admin_only(db: Pool<Postgres>) -> anyho
         assert_eq!(resp.status(), 201, "create {path}: {}", resp.text().await?);
     }
     let resp = post(
+        "SECRET_TOKEN_2",
+        "variables/create",
+        json!({ "path": "u/test-user-2/wh", "value": "x", "is_secret": true, "description": "" }),
+    )
+    .await?;
+    assert_eq!(resp.status(), 201, "variable: {}", resp.text().await?);
+    // Only the repository resource of git sync is named; its path filters are not.
+    sqlx::query(
+        r#"UPDATE workspace_settings SET git_sync = '{"repositories": [{"git_repo_resource_path": "u/test-user/repo", "script_path": "", "settings": {"exclude_path": ["u/test-user-2/other"]}}], "exclude_path": ["u/test-user-2/other"]}' WHERE workspace_id = 'test-workspace'"#,
+    )
+    .execute(&db)
+    .await?;
+    let resp = post(
         "SECRET_TOKEN",
         "workspaces/edit_dbt_warehouses",
         json!({ "dbt_warehouses": { "main": { "resource_path": "u/test-user-2/wh" } } }),
@@ -1218,6 +1231,18 @@ async fn test_settings_named_resource_is_admin_only(db: Pool<Postgres>) -> anyho
         resp.status(),
         403,
         "rename onto named: {}",
+        resp.text().await?
+    );
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "variables/update/u/test-user-2/wh",
+        json!({ "value": "y" }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "linked variable: {}",
         resp.text().await?
     );
     let resp = post(

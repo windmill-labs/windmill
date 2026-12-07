@@ -1524,17 +1524,10 @@ async fn update_variable(
     if let Some(npath) = ns.path.as_deref() {
         check_scopes(&authed, || format!("variables:write:{}", npath))?;
         check_proper_path(npath)?;
-        // A rename moves the linked resource along.
-        if npath != path {
-            crate::resources::require_admin_for_settings_resources(
-                &authed,
-                &w_id,
-                &[path, npath],
-                &db,
-            )
-            .await?;
-        }
     }
+    // A resource keeps its credentials in the variable at its own path, which a rename also moves.
+    let paths: Vec<&str> = std::iter::once(path).chain(ns.path.as_deref()).collect();
+    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
     let authed = maybe_refresh_folders(&path, &w_id, authed, &db).await;
 
     let mut sqlb = SqlBuilder::update_table("variable");
