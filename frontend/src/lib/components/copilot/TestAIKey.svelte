@@ -4,6 +4,7 @@
 	import Button from '../common/button/Button.svelte'
 	import TextInput from '../text_input/TextInput.svelte'
 	import { AI_PROVIDERS, testKey } from './lib'
+	import { summarizeProviderError } from './providerError'
 	import { untrack } from 'svelte'
 
 	interface Props {
@@ -74,12 +75,13 @@
 					aiProvider,
 					model: testedModel
 				})
-				sendUserToast('Valid key')
+				sendUserToast(`The key works: ${testedModel} answered.`)
 			} catch (err) {
 				if (err.message === 'Request was aborted.') {
 					sendUserToast('Could not validate key within 10s', true)
 				} else {
-					sendUserToast(`Invalid key: ${err}`, true)
+					const { text } = summarizeProviderError(err)
+					sendUserToast(`The key test failed. ${text}`, true, [], undefined, 15000)
 				}
 			} finally {
 				loading = false

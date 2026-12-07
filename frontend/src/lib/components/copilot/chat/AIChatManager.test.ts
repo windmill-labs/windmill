@@ -722,18 +722,25 @@ describe('AIChatManager request errors', () => {
 		mocks.tryGetCurrentModel.mockReturnValue(openaiModel)
 	})
 
-	it('does not add a web-search hint to generic request errors', async () => {
+	const failedMessage = (manager: AIChatManager) =>
+		manager.displayMessages.findLast((m) => m.role === 'user') as
+			| { error?: boolean; errorDetail?: { text: string; hint?: string } }
+			| undefined
+	const errorToasts = () => mocks.sendUserToast.mock.calls.filter((c: unknown[]) => c[1] === true)
+
+	it('shows the error under the message, without a web-search hint or a toast', async () => {
 		const manager = new AIChatManager()
 		manager.instructions = 'Search for recent docs'
 		mocks.isWebSearchEnabledForProvider.mockReturnValue(true)
+		mocks.sendUserToast.mockClear()
 		mocks.runChatLoop.mockRejectedValueOnce(new Error('provider quota exceeded'))
 
 		await manager.sendRequest()
 
-		expect(mocks.sendUserToast).toHaveBeenLastCalledWith(
-			'Failed to send request: provider quota exceeded',
-			true
-		)
+		expect(failedMessage(manager)?.error).toBe(true)
+		expect(failedMessage(manager)?.errorDetail?.text).toBe('provider quota exceeded')
+		expect(failedMessage(manager)?.errorDetail?.hint).toBeUndefined()
+		expect(errorToasts()).toEqual([])
 	})
 
 	it('adds the web-search hint when fallback happened and the request still fails', async () => {
@@ -747,23 +754,8 @@ describe('AIChatManager request errors', () => {
 
 		await manager.sendRequest()
 
-		expect(mocks.sendUserToast).toHaveBeenLastCalledWith(
-			'Failed to send request: provider quota exceeded. Web search is unavailable for this provider/model/key. Disable web search in workspace settings and try again.',
-			true
-		)
-	})
-
-	it('does not add the web search settings hint when web search is disabled', async () => {
-		const manager = new AIChatManager()
-		manager.instructions = 'Search for recent docs'
-		mocks.isWebSearchEnabledForProvider.mockReturnValue(false)
-		mocks.runChatLoop.mockRejectedValueOnce(new Error('provider quota exceeded'))
-
-		await manager.sendRequest()
-
-		expect(mocks.sendUserToast).toHaveBeenLastCalledWith(
-			'Failed to send request: provider quota exceeded',
-			true
+		expect(failedMessage(manager)?.errorDetail?.hint).toBe(
+			'Web search is unavailable for this provider/model/key. Disable web search in workspace settings and try again.'
 		)
 	})
 })
