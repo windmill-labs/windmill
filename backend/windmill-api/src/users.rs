@@ -23,9 +23,7 @@ use axum::{
 };
 use hyper::StatusCode;
 use serde::Deserialize;
-use windmill_api_auth::{
-    forbid_elevated_job_token, forbid_superadmin_job_token, require_super_admin,
-};
+use windmill_api_auth::{forbid_superadmin_job_token, require_super_admin};
 use windmill_api_users::users::revoke_mcp_oauth_grants;
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
@@ -218,13 +216,12 @@ async fn set_password(
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     authed: ApiAuthed,
     Tokened { token }: Tokened,
-    OptJobAuthed { job_id, .. }: OptJobAuthed,
     Json(ep): Json<EditPassword>,
 ) -> Result<String> {
-    // Choosing the password of the elevated account this job runs as is a credential
-    // mint by another name: logging in with it yields a session with no `job_id`
-    // (GHSA-hfh4-cx4h-3fcr).
-    forbid_elevated_job_token(&db, &authed.email, job_id).await?;
+    // Logging in with the new password yields a session with every right of the account and
+    // no job provenance, so only a credential already holding all of that may choose it.
+    windmill_api_auth::require_unrestricted_credentials(&db, &authed, "Setting your password")
+        .await?;
     let email = authed.email.clone();
     let res = crate::users_oss::set_password(db.clone(), argon2, authed, &email, ep).await?;
     sqlx::query!(
@@ -250,6 +247,10 @@ async fn set_password_of_user(
 ) -> Result<String> {
     require_super_admin(&db, &authed).await?;
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    if email.eq_ignore_ascii_case(&authed.email) {
+        windmill_api_auth::require_unrestricted_credentials(&db, &authed, "Setting your password")
+            .await?;
+    }
     let res = crate::users_oss::set_password(db.clone(), argon2, authed, &email, ep).await?;
     sqlx::query!(
         "DELETE FROM token WHERE email = $1 AND label = 'session'",

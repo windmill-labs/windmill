@@ -47,7 +47,7 @@ use windmill_common::{
     db::UserDB,
     error::{to_anyhow, Error, Result},
     triggers::TriggerKind,
-    utils::HTTP_CLIENT,
+    utils::{paginate, Pagination, HTTP_CLIENT},
     variables::{build_crypt, decrypt},
     DB,
 };
@@ -1491,8 +1491,8 @@ pub async fn list_native_triggers<'c, E: sqlx::Executor<'c, Database = Postgres>
     is_flow: Option<bool>,
     scope: ScopePathFilter,
 ) -> Result<Vec<NativeTrigger>> {
-    let offset = (page.unwrap_or(0) * per_page.unwrap_or(100)) as i64;
-    let limit = per_page.unwrap_or(100) as i64;
+    let (limit, offset) = paginate(Pagination { page, per_page });
+    let (limit, offset) = (limit as i64, offset as i64);
     // In the WHERE, not a retain after the fetch: the result is paginated, and a
     // post-fetch filter would let a page's size report how many rows the token
     // may not read.

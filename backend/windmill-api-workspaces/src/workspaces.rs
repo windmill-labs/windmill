@@ -1752,6 +1752,7 @@ async fn run_slack_message_test_job(
     Path(w_id): Path<String>,
     Json(req): Json<RunSlackMessageTestJobRequest>,
 ) -> JsonResult<RunSlackMessageTestJobResponse> {
+    require_admin(authed.is_admin, &authed.username)?;
     // Runs as the error handler identity, handed the Slack bot token.
     let handler = RunnableRef::from_path(&req.hub_script_path, false)?;
     if !handler
@@ -1767,7 +1768,13 @@ async fn run_slack_message_test_job(
     fake_result.insert("success_result".to_string(), to_raw_value(&req.test_msg));
 
     let mut extra_args = HashMap::new();
-    extra_args.insert("channel".to_string(), to_raw_value(&req.channel));
+    // `slack` below is the only arg that may resolve a reference.
+    extra_args.insert(
+        "channel".to_string(),
+        to_raw_value(&windmill_common::variables::omit_untrusted_text(
+            &req.channel,
+        )),
+    );
     extra_args.insert(
         "slack".to_string(),
         to_raw_value(&format!("$res:{WORKSPACE_SLACK_BOT_TOKEN_PATH}")),
@@ -7836,13 +7843,7 @@ async fn create_workspace(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        "INSERT INTO group_
-            VALUES ($1, 'wm_deployers', 'Members can preserve the original author when deploying to this workspace')",
-        nw.id
-    )
-    .execute(&mut *tx)
-    .await?;
+    insert_deployers_group(&mut tx, &nw.id).await?;
 
     sqlx::query!(
         "INSERT INTO usr_to_group
@@ -8487,12 +8488,15 @@ async fn copy_workspace_members(
     // reconciliation delete them and their data. The role is written by name even when unmapped:
     // `operator` is recomputed from it, and a NULL role would then read as whatever that flag
     // names. A role the parent no longer defines is carried as is, and resolves to no
-    // capabilities in the fork as it does in the parent.
+    // capabilities in the fork as it does in the parent. A `manual` provenance is kept, so a
+    // member someone else added to the parent is still marked so in the fork.
     sqlx::query!(
         "WITH m AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bool[]) AS m(from_role, to_role, to_operator))
          INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, is_service_account, added_via, workspace_role)
          SELECT $1, u.username, u.email, u.is_admin, u.created_at, COALESCE(m.to_operator, u.operator), u.disabled, u.role,
-                u.is_service_account, CASE WHEN $3 OR $7::text IS NOT NULL THEN NULL ELSE u.added_via END,
+                u.is_service_account,
+                CASE WHEN ($3 OR $7::text IS NOT NULL) AND u.added_via->>'source' IS DISTINCT FROM 'manual'
+                     THEN NULL ELSE u.added_via END,
                 COALESCE(m.to_role, u.workspace_role)
          FROM usr u
          LEFT JOIN m ON m.from_role = COALESCE(u.workspace_role, CASE WHEN u.operator THEN 'operator' ELSE 'developer' END)
@@ -12457,6 +12461,8 @@ async fn unarchive_workspace(
     sqlx::query!("UPDATE workspace SET deleted = false WHERE id = $1", &w_id)
         .execute(&mut *tx)
         .await?;
+    // A workspace archived when the group was introduced never got it.
+    insert_deployers_group(&mut tx, &w_id).await?;
 
     audit_log(
         &mut *tx,
@@ -12484,6 +12490,19 @@ async fn unarchive_workspace(
     reset_tag_lineage(&db, &w_id).await;
 
     Ok(format!("Unarchived workspace {}", &w_id))
+}
+
+async fn insert_deployers_group(tx: &mut Transaction<'_, Postgres>, w_id: &str) -> Result<()> {
+    sqlx::query!(
+        "INSERT INTO group_ (workspace_id, name, summary, extra_perms)
+            VALUES ($1, $2, 'Members can preserve the original author when deploying to this workspace', '{}'::jsonb)
+            ON CONFLICT DO NOTHING",
+        w_id,
+        windmill_common::WM_DEPLOYERS_GROUP,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Drops the tag lineage cached for `w_id` and every fork resolving through it, here and on every
@@ -12783,16 +12802,23 @@ async fn add_user(
     windmill_common::workspaces::check_new_member_sso(&mut *tx, &w_id, &nu.email, Some(&username))
         .await?;
 
+    // A membership someone else created is marked `self_joined: false`: an app renders
+    // isolated for such a member (`viewer_gets_unsandboxed_render` in windmill-api's apps.rs)
+    // until they are an admin of the workspace or the app's author.
+    let added_via = (nu.email != authed.email)
+        .then(|| serde_json::json!({ "source": "manual", "self_joined": false }));
+
     sqlx::query!(
         "INSERT INTO usr
-            (workspace_id, email, username, is_admin, operator, workspace_role)
-            VALUES ($1, $2, $3, $4, $5, $6)",
+            (workspace_id, email, username, is_admin, operator, workspace_role, added_via)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)",
         &w_id,
         nu.email,
         username,
         nu.is_admin,
         role_operator,
-        &role
+        &role,
+        added_via
     )
     .execute(&mut *tx)
     .await?;

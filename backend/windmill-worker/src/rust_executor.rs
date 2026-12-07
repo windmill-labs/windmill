@@ -561,7 +561,13 @@ async fn write_rust_crate(
     gen_cargo_crate(code, &crate_dir)?;
     write_cargo_config(&crate_dir, job_id, w_id, conn).await?;
     if let Some(modules) = modules {
-        crate::worker::write_module_files(&crate_dir, modules, None).await?;
+        crate::worker::write_module_files(
+            &crate_dir,
+            modules,
+            None,
+            Some(windmill_common::scripts::ScriptLang::Rust),
+        )
+        .await?;
     }
     Ok(crate_dir)
 }

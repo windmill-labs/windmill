@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use windmill_api_auth::require_owner_of_path;
+use windmill_api_auth::{check_scopes, require_owner_of_path};
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
 use windmill_common::scripts::ScriptHash;
@@ -85,6 +85,16 @@ const KINDS: [&str; 21] = [
     "volume",
 ];
 
+/// Folders and groups are addressed by name here; a token scope names them as `f/<name>` and
+/// `g/<name>`, as the folder routes do.
+fn acl_scope_path(kind: &str, path: &str) -> String {
+    match kind {
+        "folder" => format!("f/{path}"),
+        "group_" => format!("g/{path}"),
+        _ => path.to_string(),
+    }
+}
+
 pub fn workspaced_service() -> Router {
     Router::new()
         .route("/get/{*path}", get(get_granular_acls))
@@ -115,6 +125,9 @@ async fn add_granular_acl(
     if !KINDS.contains(&kind) {
         return Err(Error::BadRequest("Invalid kind".to_string()));
     }
+    check_scopes(&authed, || {
+        format!("acls:write:{}", acl_scope_path(kind, path))
+    })?;
 
     if let Some(manage_kind) = manage_kind_for_acl_kind(kind) {
         check_operator_can_manage(&db, &w_id, &authed, manage_kind).await?;
@@ -366,6 +379,9 @@ async fn remove_granular_acl(
     if !KINDS.contains(&kind) {
         return Err(Error::BadRequest("Invalid kind".to_string()));
     }
+    check_scopes(&authed, || {
+        format!("acls:write:{}", acl_scope_path(kind, path))
+    })?;
 
     if let Some(manage_kind) = manage_kind_for_acl_kind(kind) {
         check_operator_can_manage(&db, &w_id, &authed, manage_kind).await?;
@@ -591,6 +607,9 @@ async fn get_granular_acls(
     if !KINDS.contains(&kind) {
         return Err(Error::BadRequest("Invalid kind".to_string()));
     }
+    check_scopes(&authed, || {
+        format!("acls:read:{}", acl_scope_path(kind, path))
+    })?;
 
     let mut tx = user_db.begin(&authed).await?;
 

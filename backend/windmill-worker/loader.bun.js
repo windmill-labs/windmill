@@ -1,6 +1,33 @@
 // Injected by backend: maps normalized paths to temp storage hashes (or null)
 const TEMP_SCRIPT_REFS = TEMP_SCRIPT_REFS_PLACEHOLDER;
 
+// For the builders only, ahead of `p`: a build reads the script's own directory (its sources,
+// the imports fetched into it, node_modules) and the packages of NODE_PATH, no other file.
+const wmBuildSourceGuard = {
+  name: "windmill-build-source-guard",
+  setup(build) {
+    const { resolve } = require("node:path");
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const cdir = resolve("./");
+    const cdirNoPrivate = cdir.replace(/^\/private/, ""); // for macos
+    const nodePath = (process.env.NODE_PATH ?? "")
+      .split(":")
+      .filter((d) => d.startsWith("/"))
+      .map((d) => resolve(d));
+    const roots = [cdir, cdirNoPrivate, "/private" + cdirNoPrivate, ...nodePath].map(
+      (d) => `(?!${esc(d)}/)`
+    );
+    build.onLoad(
+      { filter: new RegExp(`^${roots.join("")}`) },
+      (args) => {
+        throw new Error(
+          `Cannot import ${args.path}: only files of the script and its dependencies can be imported`
+        );
+      }
+    );
+  },
+};
+
 const p = {
   name: "windmill-relative-resolver",
   async setup(build) {
@@ -167,6 +194,9 @@ const p = {
       const file = isRelative
         ? resolve("./" + file_path + "/../" + args.path + ".url")
         : resolve("./" + args.path + ".url");
+      if (!file.startsWith(cdir + "/")) {
+        throw new Error(`Invalid import path: ${args.path}`);
+      }
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, url);
       return {

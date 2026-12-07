@@ -1149,6 +1149,14 @@ async fn test_reserved_group_names_admin_only(db: Pool<Postgres>) -> anyhow::Res
             resp.text().await?
         );
     }
+
+    let resp = authed(client().delete(format!(
+        "{base}/delete/{}",
+        windmill_common::WM_DEPLOYERS_GROUP
+    )))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 400, "deleting the deployers group");
     Ok(())
 }
 

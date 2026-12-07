@@ -16,7 +16,7 @@ use uuid::Uuid;
 use windmill_common::{
     db::UserDB,
     error,
-    jobs::{is_safe_log_file_path, JobKind, JobStatus, JobTriggerKind},
+    jobs::{is_job_log_file_path, JobKind, JobStatus, JobTriggerKind},
     scripts::ScriptLang,
     utils::{paginate, paginate_without_limits, require_admin, Pagination},
     worker::CLOUD_HOSTED,
@@ -330,24 +330,62 @@ pub async fn export_queued_jobs(
 
 pub async fn import_completed_jobs(
     authed: ApiAuthed,
+    Extension(db): Extension<windmill_common::DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Json(jobs): Json<Vec<ExportableCompletedJob>>,
 ) -> error::Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
 
-    // log_file_index is read back by the log endpoints as paths under the windmill
-    // log directory; an attacker-supplied traversal here would become an arbitrary
-    // file read. Reject anything that could escape the log directory at ingestion.
+    // Self-hosted migration/restore tool, like `import_queued_jobs`.
+    if *CLOUD_HOSTED {
+        return Err(error::Error::BadRequest(
+            "Importing completed jobs is not available on the cloud".to_string(),
+        ));
+    }
+
     for job in &jobs {
         if let Some(file_index) = &job.log_file_index {
-            if file_index.iter().any(|p| !is_safe_log_file_path(p)) {
+            if let Some(p) = file_index
+                .iter()
+                .find(|p| !is_job_log_file_path(&job.id, p))
+            {
                 return Err(error::Error::BadRequest(format!(
-                    "Invalid log_file_index for job {}: entries must be relative paths without '..'",
-                    job.id
+                    "Invalid log_file_index entry {p:?} for job {}: entries must be logs/{}/<file>.txt",
+                    job.id, job.id
                 )));
             }
         }
+    }
+
+    // Imported ids and the jobs they point to (parent, root, retries) must be free or belong to
+    // this workspace: a row is keyed by its id alone in job_logs and in the flow and log readers.
+    let referenced_ids: Vec<Uuid> = jobs
+        .iter()
+        .flat_map(|job| {
+            [
+                Some(job.id),
+                job.parent_job,
+                job.root_job,
+                job.flow_innermost_root_job,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(job.retries.iter().flatten().copied())
+        })
+        .collect();
+    let foreign_id = sqlx::query_scalar!(
+        "SELECT id FROM v2_job WHERE id = ANY($1) AND workspace_id <> $2 LIMIT 1",
+        &referenced_ids,
+        &w_id
+    )
+    .fetch_optional(&db)
+    .await?;
+    if let Some(id) = foreign_id {
+        return Err(error::Error::BadRequest(format!(
+            "Job {id} is not a job of workspace {w_id}: imported job ids and their parent, root \
+             and retry references must be new or belong to this workspace"
+        )));
     }
 
     let mut tx = user_db.begin(&authed).await?;
