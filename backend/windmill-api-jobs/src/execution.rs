@@ -36,8 +36,8 @@ use windmill_common::{
     flows::Retry,
     get_latest_flow_version_info_for_path,
     jobs::{
-        check_tag_available_for_workspace_internal, format_result, script_path_to_payload,
-        ChosenBy, JobPayload, OnBehalfOf,
+        check_tag_available_for_workspace_internal, format_result, normalize_nul_in_args,
+        script_path_to_payload, ChosenBy, JobPayload, OnBehalfOf, ENTRYPOINT_OVERRIDE,
     },
     runnable_ref::RunnableRef,
     triggers::TriggerMetadata,
@@ -50,8 +50,9 @@ use windmill_common::{
     FlowVersionInfo, DB,
 };
 use windmill_queue::{
-    cancel_job, check_tag_available_for_push, get_result_and_success_by_id_from_flow,
-    parse_result_object, push, tag_reads_args, PushArgs, PushArgsOwned, PushIsolationLevel,
+    asset_dispatch::SKIP_ASSET_DISPATCH_ARG, cancel_job, check_tag_available_for_push,
+    get_result_and_success_by_id_from_flow, parse_result_object, push, tag_reads_args, PushArgs,
+    PushArgsOwned, PushIsolationLevel,
 };
 
 use crate::types::RunJobQuery;
@@ -285,6 +286,13 @@ pub async fn caller_run_args(
     if !omits_references(authed, run_as) {
         return Ok(args);
     }
+    // The runnable runs on the worker group, cache policy and visibility it was deployed with.
+    run_query.tag = None;
+    run_query.invisible_to_owner = None;
+    run_query.cache_ttl = None;
+    run_query.cache_ignore_s3_path = None;
+    let mut args = args;
+    drop_reserved_run_args(db, w_id, schema.as_ref(), &mut args).await?;
     let PushArgsOwned { mut args, extra } = args;
     let mut resolved = vec![];
     // The worker decrypts with the key of the job's root, which is this job's own id only when
@@ -363,8 +371,61 @@ pub async fn caller_run_args(
     Ok(args)
 }
 
+/// The run's reserved control args (`RESERVED_CONTROL_ARGS`) and its asset-dispatch opt-out,
+/// dropped. An entrypoint override naming a dynamic-select function the script's schema declares
+/// (`format: dynselect-<name>`) is kept: the run form calls it to list an input's options.
+async fn drop_reserved_run_args(
+    db: &DB,
+    w_id: &str,
+    schema: Option<&RunSchema>,
+    args: &mut PushArgsOwned,
+) -> error::Result<()> {
+    normalize_nul_in_args(&mut args.args);
+    let entrypoint = args.args.remove(ENTRYPOINT_OVERRIDE);
+    args.sanitize_untrusted();
+    for map in [Some(&mut args.args), args.extra.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        map.remove(SKIP_ASSET_DISPATCH_ARG);
+    }
+    let (Some(entrypoint), Some(schema @ RunSchema::Script(_))) = (entrypoint, schema) else {
+        return Ok(());
+    };
+    let Ok(name) = serde_json::from_str::<String>(entrypoint.get()) else {
+        return Ok(());
+    };
+    let declared = input_formats(db, w_id, schema)
+        .await?
+        .into_values()
+        .any(|format| {
+            format
+                .strip_prefix("dynselect-")
+                .or_else(|| format.strip_prefix("dynmultiselect-"))
+                == Some(name.as_str())
+        });
+    if declared {
+        args.args
+            .insert(ENTRYPOINT_OVERRIDE.to_string(), entrypoint);
+    }
+    Ok(())
+}
+
 /// The top-level inputs of `schema` declared as a resource (`format: resource-<type>`), by type.
 async fn resource_inputs(
+    db: &DB,
+    w_id: &str,
+    schema: &RunSchema,
+) -> error::Result<HashMap<String, String>> {
+    Ok(input_formats(db, w_id, schema)
+        .await?
+        .into_iter()
+        .filter_map(|(k, format)| Some((k, format.strip_prefix("resource-")?.to_string())))
+        .collect())
+}
+
+/// The `format` of each top-level input of `schema` that has one.
+async fn input_formats(
     db: &DB,
     w_id: &str,
     schema: &RunSchema,
@@ -392,10 +453,7 @@ async fn resource_inputs(
         .and_then(|s| s.get("properties")?.as_object())
         .into_iter()
         .flatten()
-        .filter_map(|(k, p)| {
-            let rt = p.get("format")?.as_str()?.strip_prefix("resource-")?;
-            Some((k.clone(), rt.to_string()))
-        })
+        .filter_map(|(k, p)| Some((k.clone(), p.get("format")?.as_str()?.to_string())))
         .collect())
 }
 
@@ -464,6 +522,17 @@ async fn encrypted_for_job(
 pub fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool {
     run_as.is_some_and(|o| o.permissioned_as != username_to_permissioned_as(&authed.username))
         || restricted_caller(authed)
+}
+
+/// The run query of a `/jobs/run*` request as its caller may set it: a [`restricted_caller`]
+/// runs the runnable's preprocessor as deployed and cannot park the run as a suspended trigger's.
+/// Applied where the handler first reads the query, since the preprocessor choice shapes the args.
+pub fn caller_run_query(authed: &ApiAuthed, mut run_query: RunJobQuery) -> RunJobQuery {
+    if restricted_caller(authed) {
+        run_query.skip_preprocessor = None;
+        run_query.suspended_mode = None;
+    }
+    run_query
 }
 
 /// Whether `authed` is a token restricted by scopes the job it starts does not inherit, so the
