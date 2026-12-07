@@ -36,7 +36,7 @@ use crate::{
         build_command_with_isolation, check_executor_binary_exists, get_reserved_variables,
         interpolate_template, proto_str, read_and_check_result, render_nsjail_rlimit_as,
         render_nsjail_rlimit_fsize, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
-        script_envars, start_child_process, transform_json, validate_relative_path,
+        script_envars, start_child_process, transform_json, validate_relative_path, JobStagingDir,
         OccupancyMetrics,
     },
     handle_child::{handle_child, run_future_with_polling_update_job_poller},
@@ -990,9 +990,19 @@ pub async fn install_galaxy_collections(
 }
 
 /// `ansible-galaxy` run in `job_dir` with the worker's settings only. The job dir holds files
-/// the job chose the names of, so the config file is named explicitly rather than looked up
-/// in the working directory, and the paths of the worker's `ansible.cfg` come as variables.
-fn galaxy_command(job_dir: &str) -> Command {
+/// the job chose the names of, so galaxy is given a config the worker writes in a directory of
+/// its own rather than looking one up in the working directory. ansible requires the file to
+/// exist and end in `.cfg`, so `/dev/null` does not do. Keep the staging dir until it exits.
+async fn galaxy_command(job_dir: &str) -> anyhow::Result<(Command, JobStagingDir)> {
+    let staging = JobStagingDir::new(job_dir, "galaxy").await?;
+    write_file(
+        &staging.path,
+        "ansible.cfg",
+        &format!(
+            "[defaults]\ncollections_path = {job_dir}\nroles_path = {job_dir}/roles\n\
+             home = {job_dir}/.ansible\nlocal_tmp = {job_dir}/.ansible/tmp\n"
+        ),
+    )?;
     let mut cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
     cmd.current_dir(job_dir)
         .env_clear()
@@ -1000,12 +1010,8 @@ fn galaxy_command(job_dir: &str) -> Command {
         .envs(PROXY_ENVS.clone())
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
-        .env("ANSIBLE_CONFIG", "/dev/null")
-        .env("ANSIBLE_HOME", format!("{job_dir}/.ansible"))
-        .env("ANSIBLE_LOCAL_TEMP", format!("{job_dir}/.ansible/tmp"))
-        .env("ANSIBLE_COLLECTIONS_PATH", job_dir)
-        .env("ANSIBLE_ROLES_PATH", format!("{job_dir}/roles"));
-    cmd
+        .env("ANSIBLE_CONFIG", staging.entry("ansible.cfg"));
+    Ok((cmd, staging))
 }
 
 /// Run `ansible-galaxy role install -r <path>` then `ansible-galaxy collection install -r <path>`.
@@ -1022,7 +1028,7 @@ async fn run_galaxy_install_from_requirements(
     occupancy_metrics: &mut OccupancyMetrics,
     git_ssh_cmd: &str,
 ) -> anyhow::Result<()> {
-    let mut galaxy_roles_cmd = galaxy_command(job_dir);
+    let (mut galaxy_roles_cmd, _roles_cfg) = galaxy_command(job_dir).await?;
     galaxy_roles_cmd
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
         .args(vec![
@@ -1055,7 +1061,7 @@ async fn run_galaxy_install_from_requirements(
     )
     .await?;
 
-    let mut galaxy_collections_cmd = galaxy_command(job_dir);
+    let (mut galaxy_collections_cmd, _collections_cfg) = galaxy_command(job_dir).await?;
     galaxy_collections_cmd
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
         .args(vec![
@@ -1181,7 +1187,7 @@ pub struct AnsibleDependencyLocks {
 pub async fn get_collection_locks(
     job_dir: &str,
 ) -> anyhow::Result<(HashMap<String, String>, String)> {
-    let mut ansible_cmd = galaxy_command(job_dir);
+    let (mut ansible_cmd, _galaxy_cfg) = galaxy_command(job_dir).await?;
     ansible_cmd.args(["collection", "list", "--format", "json", "-p", "./"]);
 
     let output = ansible_cmd.output().await?;
@@ -1222,7 +1228,7 @@ pub async fn get_collection_locks(
 }
 
 pub async fn get_role_locks(job_dir: &str) -> anyhow::Result<(HashMap<String, String>, String)> {
-    let mut ansible_cmd = galaxy_command(job_dir);
+    let (mut ansible_cmd, _galaxy_cfg) = galaxy_command(job_dir).await?;
     ansible_cmd.args(["role", "list", "-p", "./roles"]);
 
     let output = ansible_cmd.output().await?;
