@@ -3610,6 +3610,29 @@ async fn error_handler_identity(
     Ok((email.to_string(), ERROR_HANDLER_USER_GROUP.to_string()))
 }
 
+/// The `extra_args` a schedule's author wrote for one of its handlers, which runs as `run_as` when
+/// deployed on behalf of someone: see [`crate::schedule::args_readable_by`].
+pub async fn schedule_handler_args(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    schedule_permissioned_as: &str,
+    run_as: Option<&windmill_common::jobs::OnBehalfOf>,
+    args: HashMap<String, Box<RawValue>>,
+) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
+    match run_as {
+        Some(o) if o.permissioned_as != schedule_permissioned_as => {
+            crate::schedule::args_readable_by(
+                &mut *db.acquire().await?,
+                w_id,
+                schedule_permissioned_as,
+                args,
+            )
+            .await
+        }
+        _ => Ok(args),
+    }
+}
+
 pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     db: &Pool<Postgres>,
     job_id: Uuid,
@@ -3652,7 +3675,12 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     }
 
     if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
+        if let Ok(mut args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get())
+        {
+            if let Some(author) = schedule_permissioned_as {
+                args_m =
+                    schedule_handler_args(db, w_id, author, on_behalf_of.as_ref(), args_m).await?;
+            }
             extra.extend(args_m);
         } else {
             return Err(error::Error::ExecutionErr(
