@@ -33,7 +33,8 @@ function isOpaqueOrigin(): boolean {
  * An app renders its own author's markup, so it is `trusted` — except on the public
  * surfaces, where the app is distributed to untrusted viewers. There it needs the
  * viewer's approval, unless the app is sandbox-isolated, in which case the markup
- * can't reach the viewer's session and needs no gate.
+ * can't reach the viewer's session and needs no gate, or the viewer already trusted
+ * this app version in PublicAppFrame's trust prompt, which covers the markup too.
  */
 export function getAppMarkupTrust(): MarkupTrust {
 	const isPublic = getContext<boolean | undefined>(IS_APP_PUBLIC_CONTEXT_KEY)
