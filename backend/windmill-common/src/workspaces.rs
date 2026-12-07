@@ -4240,20 +4240,38 @@ pub async fn widen_email_columns(db: &DB) -> Result<()> {
     let narrow = narrow_email_columns(db).await?;
     if !narrow.is_empty() {
         tracing::info!("widening {narrow:?} to VARCHAR({EMAIL_COLUMN_WIDTH})");
-        let mut tx = db.begin().await?;
-        // Queued behind a long transaction, the ALTER would block every read of the table meanwhile.
-        sqlx::query("SET LOCAL lock_timeout = '3s'")
-            .execute(&mut *tx)
-            .await?;
+        // One transaction per column: a shared one would keep the tables already altered locked
+        // while it waits for the next. Queued behind a long transaction, an ALTER blocks every
+        // read of its table meanwhile, hence the lock timeout.
+        let mut widened_any = false;
+        let mut result = Ok(());
         for (table, column) in &narrow {
-            sqlx::query(&format!(
-                "ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({EMAIL_COLUMN_WIDTH})"
-            ))
-            .execute(&mut *tx)
-            .await?;
+            let altered: Result<()> = async {
+                let mut tx = db.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '3s'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({EMAIL_COLUMN_WIDTH})"
+                ))
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            .await;
+            match altered {
+                Ok(()) => widened_any = true,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
         }
-        tx.commit().await?;
-        crate::db::retire_connections_opened_before_now();
+        if widened_any {
+            crate::db::retire_connections_opened_before_now();
+        }
+        result?;
     }
     EMAIL_COLUMNS_WIDENED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
