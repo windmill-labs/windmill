@@ -253,17 +253,71 @@ async fn result_mount_dst(job_dir: &str, working_dir: &str) -> Result<String, &'
     }
     components.push("result.json");
 
-    let mut path = std::path::PathBuf::from(format!("{job_dir}/rootfs"));
-    for c in &components {
-        path.push(c);
-        match tokio::fs::symlink_metadata(&path).await {
-            Ok(m) if m.is_symlink() => return Err(UNVERIFIABLE_DST),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(_) => return Err(UNVERIFIABLE_DST),
-        }
+    if !rootfs_path_is_plain(job_dir, &components).await {
+        return Err(UNVERIFIABLE_DST);
     }
     Ok(format!("/{}", components.join("/")))
+}
+
+/// Whether the in-jail path `/{components}` resolves inside the extracted rootfs: every
+/// component, the last included, exists as a non-symlink or not at all. The first absent
+/// component ends the walk, since nsjail creates the rest as real directories under a parent
+/// already proven non-symlink. Any other error is treated as unsafe.
+///
+/// Every mount whose destination lies in the image's tree goes through this (see
+/// [`result_mount_dst`] for why): nothing mutates the rootfs between the walk and the mounts.
+async fn rootfs_path_is_plain(job_dir: &str, components: &[&str]) -> bool {
+    let mut path = std::path::PathBuf::from(format!("{job_dir}/rootfs"));
+    for c in components {
+        path.push(c);
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(m) if m.is_symlink() => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// The host's `/etc/resolv.conf` and `/etc/hosts`, layered over the image's `/etc` so name
+/// resolution works on the job's network. A file the image makes a link, or places under a
+/// linked `/etc`, is left as the image has it.
+async fn render_etc_mounts(job_dir: &str) -> String {
+    let mut block = String::new();
+    for file in ["resolv.conf", "hosts"] {
+        if rootfs_path_is_plain(job_dir, &["etc", file]).await {
+            let path = proto_str(&format!("/etc/{file}"));
+            block.push_str(&format!(
+                "mount {{\n  src: {path}\n  dst: {path}\n  is_bind: true\n  mandatory: false\n}}\n"
+            ));
+        }
+    }
+    block
+}
+
+/// Refuses a `# volume` target that the image's tree would steer: a volume is mounted after
+/// the rootfs binds, so its destination is walked like [`result_mount_dst`]'s. A relative target
+/// sits under `/tmp`, which is the jail's own and never comes from the image.
+async fn check_volume_destinations(job_dir: &str, content: &str) -> Result<(), Error> {
+    for volume in windmill_worker_volumes::parse_volume_annotations(content, "#") {
+        let components: Vec<&str> = volume
+            .target
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        if !volume.target.starts_with('/') || components.first() == Some(&"tmp") {
+            continue;
+        }
+        if components.contains(&"..") || !rootfs_path_is_plain(job_dir, &components).await {
+            return Err(Error::ExecutionErr(format!(
+                "Volume target '{}' cannot be mounted in this image: a component of it is a \
+                 symlink in the image",
+                volume.target
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Render the nsjail mount that exposes `{job_dir}/result.json` inside the container at
@@ -1023,6 +1077,7 @@ pub async fn handle_docker_v2_job(
     // Render the nsjail profile: dynamic per-entry rootfs binds + image WorkingDir.
     let nsjail_timeout = resolve_nsjail_timeout(conn, &job.workspace_id, job.id, job.timeout).await;
     let rootfs_mounts = generate_rootfs_mounts(&rootfs).await?;
+    check_volume_destinations(job_dir, content).await?;
     // Bind source for `./result.json` inside the container; empty means "no result".
     write_file(job_dir, "result.json", "")?;
     let result_dst = result_mount_dst(job_dir, working_dir).await;
@@ -1088,6 +1143,7 @@ pub async fn handle_docker_v2_job(
                 "{TMP_MOUNT_BLOCK}",
                 &resolve_nsjail_tmp_mount_block(job_dir).await,
             )
+            .replace("{ETC_MOUNTS}", &render_etc_mounts(job_dir).await)
             // `# volume` mounts + same-worker shared folder (empty if none).
             .replace("{SHARED_MOUNT}", shared_mount)
             .replace(

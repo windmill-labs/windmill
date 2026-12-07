@@ -1590,14 +1590,15 @@ async fn install_packages(
     );
     let mut declares_packages = false;
     for f in ["packages.yml", "dependencies.yml", "package-lock.yml"] {
-        let path = p.project_dir.join(f);
-        if !path.exists() {
-            continue;
-        }
+        let content = match read_job_file(&p.project_dir, f).await {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => String::new(),
+        };
         declares_packages |= f != "package-lock.yml";
         key.push_str(f);
         key.push('\n');
-        key.push_str(&tokio::fs::read_to_string(&path).await.unwrap_or_default());
+        key.push_str(&content);
     }
     if !declares_packages {
         return Ok(None);
@@ -2783,7 +2784,7 @@ async fn run_dbt(
     // arrive, so the job hangs instead of running.
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = start_child_process(cmd, p.engine.bin.to_string_lossy().as_ref(), false).await?;
-    let progress = spawn_progress_reporter(p, job, conn, log_dir.join("dbt.log"));
+    let progress = spawn_progress_reporter(p, job, conn);
     let res = handle_child(
         &job.id,
         conn,
@@ -2820,7 +2821,6 @@ fn spawn_progress_reporter(
     p: &PreparedProject,
     job: &MiniPulledJob,
     conn: &Connection,
-    log_file: PathBuf,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let Connection::Sql(db) = conn else {
         // Agent workers reach the DB only through the API, and tailing a log to
@@ -2837,13 +2837,14 @@ fn spawn_progress_reporter(
     let (db, w_id, job_id) = (db.clone(), job.workspace_id.clone(), job.id);
     let warehouse = p.warehouse.clone()?;
     let default_database = p.default_database.clone();
+    let project_dir = p.project_dir.clone();
     Some(tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let mut offset = 0u64;
         let mut tail = LogTail::default();
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let Ok(mut f) = tokio::fs::File::open(&log_file).await else {
+            let Ok(mut f) = open_job_file(&project_dir, Path::new("logs/dbt.log")).await else {
                 continue;
             };
             // dbt truncates/rotates its log; a shrunk file means the offsets
@@ -4392,6 +4393,18 @@ async fn run_prep_command(
     )
     .await
     .map(|_| ())
+    .map_err(|e| phase_error(name, e))
+}
+
+/// A dbt job writes no `result.json`: a phase that exits non-zero fails the job with its own
+/// error, as the build does, so nothing reads a file of the job directory for it.
+fn phase_error(name: &str, e: Error) -> Error {
+    match e {
+        Error::ExitStatus(_, code) => Error::ExecutionErr(format!(
+            "{name} exited with code {code}; its output is in the job logs"
+        )),
+        e => e,
+    }
 }
 
 /// `dbt parse`, which writes the manifest without touching the
@@ -5811,6 +5824,7 @@ async fn copy_dir_watched(
     )
     .await
     .map(|_| ())
+    .map_err(|e| phase_error(label, e))
 }
 
 #[cfg(test)]
