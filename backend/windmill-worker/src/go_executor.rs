@@ -5,11 +5,7 @@ use windmill_common::scripts::ScriptLang;
 use crate::global_cache::save_cache;
 use itertools::Itertools;
 use serde_json::value::RawValue;
-use tokio::{
-    fs::{self, File},
-    io::AsyncReadExt,
-    process::Command,
-};
+use tokio::{fs, process::Command};
 use uuid::Uuid;
 use windmill_common::{
     error::{self, Error},
@@ -21,9 +17,10 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
     common::{
-        build_command_with_isolation, capitalize, create_args_and_out_file, get_reserved_variables,
-        read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars,
-        start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
+        build_command_with_isolation, capitalize, copy_regular_file, create_args_and_out_file,
+        ensure_regular_job_files, get_reserved_variables, read_regular_file, read_result,
+        resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars, start_child_process,
+        JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     handle_child::handle_child,
     is_sandboxing_enabled, read_ee_registry, GoBuildLimits, DISABLE_NUSER, GOPRIVATE, GOPROXY,
@@ -78,6 +75,7 @@ fn set_windows_env_vars(cmd: &mut Command) {
 
 const GO_REQ_SPLITTER: &str = "//go.sum\n";
 const NSJAIL_CONFIG_RUN_GO_CONTENT: &str = include_str!("../nsjail/run.go.config.proto");
+const NSJAIL_CONFIG_BUILD_GO_CONTENT: &str = include_str!("../nsjail/build.go.config.proto");
 
 lazy_static::lazy_static! {
     static ref GO_PATH: String = std::env::var("GO_PATH").unwrap_or_else(|_| "/usr/bin/go".to_string());
@@ -241,8 +239,175 @@ fn go_cache_key(
     crate::worker::artifact_cache_name(base, modules)
 }
 
-/// Install the deps, generate the entrypoint wrapper, `go build`, and push the binary to
-/// the shared cache. `job_dir` must already be the `go` subdirectory the module lives in.
+/// The GOROOT of the toolchain at `GO_PATH`, which the jailed steps need to see.
+fn go_root() -> &'static str {
+    lazy_static::lazy_static! {
+        static ref GO_ROOT: String = std::fs::canonicalize(GO_PATH.as_str())
+            .ok()
+            .and_then(|p| p.parent()?.parent().map(|r| r.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "/usr/local/go".to_string());
+    }
+    GO_ROOT.as_str()
+}
+
+/// The worker's `go env -w` file, which the go command reads from HOME. A jailed step is
+/// pointed at it explicitly, read-only, so settings kept there apply inside the jail too.
+fn go_env_file(home: &str) -> String {
+    format!("{home}/.config/go/env")
+}
+
+/// What `git` and the go command read under HOME to authenticate to private module hosts.
+const GO_MOD_CREDENTIAL_FILES: [&str; 5] = [
+    ".gitconfig",
+    ".git-credentials",
+    ".netrc",
+    ".config/git",
+    ".ssh",
+];
+
+fn nsjail_bind(path: &str, rw: bool) -> String {
+    format!(
+        "mount {{\n    src: \"{path}\"\n    dst: \"{path}\"\n    is_bind: true\n    rw: {rw}\n    mandatory: false\n}}\n"
+    )
+}
+
+/// The shared paths a jailed step sees, as `(path, writable)`, and the HOME and GOCACHE it
+/// runs with.
+struct GoJailLayout {
+    mounts: Vec<(String, bool)>,
+    home: String,
+    gocache: String,
+}
+
+fn go_jail_layout(step: GoToolchainStep, gopath: &str, home: &str) -> GoJailLayout {
+    let pkg_dir = format!("{gopath}/pkg");
+    let env_file = go_env_file(home);
+    match step {
+        GoToolchainStep::Build => GoJailLayout {
+            // The read-only module cache is mounted over the writable build cache.
+            mounts: vec![
+                (gopath.to_string(), true),
+                (pkg_dir, false),
+                (env_file, false),
+            ],
+            home: "/tmp".to_string(),
+            gocache: gopath.to_string(),
+        },
+        GoToolchainStep::Mod => {
+            let mut mounts = vec![(pkg_dir, true), (env_file, false)];
+            mounts.extend(
+                GO_MOD_CREDENTIAL_FILES
+                    .iter()
+                    .map(|f| (format!("{home}/{f}"), false)),
+            );
+            GoJailLayout { mounts, home: home.to_string(), gocache: "/tmp/go-build".to_string() }
+        }
+    }
+}
+
+struct GoCommand {
+    cmd: Command,
+    program: &'static str,
+    jailed: bool,
+    _tmp: Option<JobStagingDir>,
+}
+
+/// A `go` toolchain invocation in `module_dir`, jailed when sandboxing is on.
+///
+/// In the jail only `module_dir`, /tmp and one shared cache are writable: the module cache
+/// for `go mod`, which downloads into it, and the build cache for `go build`, which then
+/// sees the module cache read-only. A build runs cgo and the assembler on module sources, so
+/// it must not be able to change the module files other builds compile from unverified.
+async fn go_command(
+    step: GoToolchainStep,
+    module_dir: &str,
+    args: Vec<String>,
+    envs: Vec<(String, String)>,
+    job_id: &Uuid,
+    w_id: &str,
+    conn: &Connection,
+) -> error::Result<GoCommand> {
+    if !is_sandboxing_enabled() {
+        let mut cmd = Command::new(GO_PATH.as_str());
+        cmd.current_dir(module_dir)
+            .env_clear()
+            .envs(envs)
+            .env("PATH", PATH_ENV.as_str())
+            .env("HOME", HOME_ENV.as_str())
+            .env("GOTOOLCHAIN", "local")
+            .env("GOPATH", {
+                #[cfg(unix)]
+                {
+                    GO_CACHE_DIR.as_str()
+                }
+                #[cfg(windows)]
+                {
+                    &windows_gopath()
+                }
+            });
+        if step == GoToolchainStep::Build {
+            cmd.env("GOCACHE", GO_CACHE_DIR.as_str());
+        }
+        #[cfg(windows)]
+        set_windows_env_vars(&mut cmd);
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        return Ok(GoCommand { cmd, program: GO_PATH.as_str(), jailed: false, _tmp: None });
+    }
+
+    let gopath = GO_CACHE_DIR.as_str();
+    fs::create_dir_all(format!("{gopath}/pkg/mod")).await?;
+    let env_file = go_env_file(HOME_ENV.as_str());
+    let layout = go_jail_layout(step, gopath, HOME_ENV.as_str());
+    let cache_mounts = layout
+        .mounts
+        .iter()
+        .map(|(path, rw)| nsjail_bind(path, *rw))
+        .collect::<String>();
+    let (home, gocache) = (layout.home, layout.gocache);
+
+    // Dot-prefixed, so `go mod tidy` does not take it for a package of the module.
+    let tmp = JobStagingDir::new(module_dir, "go-tmp").await?;
+    let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
+    write_file(
+        &tmp.path,
+        "go.config.proto",
+        &NSJAIL_CONFIG_BUILD_GO_CONTENT
+            .replace("{TIMEOUT}", &nsjail_timeout)
+            .replace("{MODULE_DIR}", module_dir)
+            .replace("{GOROOT}", go_root())
+            .replace("{CACHE_MOUNTS}", &cache_mounts)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(&tmp.path).await,
+            ),
+    )?;
+    let mut cmd = Command::new(NSJAIL_PATH.as_str());
+    cmd.current_dir(module_dir)
+        .env_clear()
+        .envs(envs)
+        .env("PATH", PATH_ENV.as_str())
+        .env("HOME", home)
+        .env("GOTOOLCHAIN", "local")
+        .env("GOPATH", gopath)
+        .env("GOCACHE", gocache)
+        .env("GOENV", &env_file)
+        .arg("--config")
+        .arg(tmp.entry("go.config.proto"))
+        .arg("--")
+        .arg(GO_PATH.as_str())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(GoCommand { cmd, program: NSJAIL_PATH.as_str(), jailed: true, _tmp: Some(tmp) })
+}
+
+/// Install the deps, generate the entrypoint wrapper and `go build` in a staging dir under
+/// `job_dir`, then put the binary at `{job_dir}/go/main` and push it to the shared cache.
+/// When sandboxing is on, the module steps and the build run in the jail of [`go_command`]
+/// and the worker takes back the binary only, as a regular file.
 async fn build_go_binary(
     job: &MiniPulledJob,
     inner_content: &str,
@@ -255,27 +420,24 @@ async fn build_go_binary(
     base_internal_url: &str,
     occupation_metrics: &mut OccupancyMetrics,
     hash: &str,
-    skip_go_mod: bool,
-    skip_tidy: bool,
+    modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> Result<String, Error> {
     let bin_path = format!("{}/{hash}", *GO_BIN_CACHE_DIR);
-    install_go_dependencies(
-        &job.id,
-        inner_content,
-        maybe_lock,
-        mem_peak,
-        canceled_by,
-        job_dir,
-        conn,
-        true,
-        skip_go_mod,
-        skip_tidy,
-        worker_name,
-        &job.workspace_id,
-        occupation_metrics,
-    )
-    .await?;
+    let staging = JobStagingDir::new(job_dir, "go-build").await?;
+    // A module whose path starts with `go/` belongs to the module this builds.
+    if let Some(modules) = modules {
+        crate::worker::write_module_files(&staging.path, modules, None).await?;
+    }
+    let module_dir = staging.entry("go");
+    fs::create_dir_all(&module_dir).await?;
+    let (skip_go_mod, skip_tidy) = if let Some(lock) = maybe_lock.get_lock() {
+        gen_go_mod(inner_content, &module_dir, &lock).await?
+    } else {
+        (false, false)
+    };
 
+    // Everything the worker writes into the module goes in before the first jailed step,
+    // which can write there.
     {
         let sig = windmill_parser_go::parse_go_sig(&inner_content)?;
 
@@ -325,7 +487,7 @@ if err != nil {{
 }}
 }}"#;
 
-        write_file(job_dir, "main.go", WRAPPER_CONTENT)?;
+        write_file(&module_dir, "main.go", WRAPPER_CONTENT)?;
 
         {
             let spread = &sig
@@ -358,9 +520,28 @@ return main({spread})
 
 "#,
             );
-            write_file(&format!("{job_dir}/inner"), "runner.go", &runner_content)?;
+            let inner_dir = format!("{module_dir}/inner");
+            fs::create_dir_all(&inner_dir).await?;
+            write_file(&inner_dir, "runner.go", &runner_content)?;
         }
     }
+
+    install_go_dependencies(
+        &job.id,
+        inner_content,
+        maybe_lock,
+        mem_peak,
+        canceled_by,
+        &module_dir,
+        conn,
+        true,
+        skip_go_mod,
+        skip_tidy,
+        worker_name,
+        &job.workspace_id,
+        occupation_metrics,
+    )
+    .await?;
 
     let toolchain_envs = go_toolchain_envs(GoToolchainStep::Build);
     let build_args = [
@@ -369,42 +550,31 @@ return main({spread})
         vec!["main.go".to_string()],
     ]
     .concat();
+    let mut envs = toolchain_envs;
+    envs.push((
+        "BASE_INTERNAL_URL".to_string(),
+        base_internal_url.to_string(),
+    ));
+    envs.extend(PROXY_ENVS.iter().map(|(k, v)| (k.to_string(), v.clone())));
 
-    let mut build_go_cmd = Command::new(GO_PATH.as_str());
-    build_go_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(toolchain_envs)
-        .env("PATH", PATH_ENV.as_str())
-        .env("BASE_INTERNAL_URL", base_internal_url)
-        .env("GOPATH", {
-            #[cfg(unix)]
-            {
-                GO_CACHE_DIR.as_str()
-            }
-            #[cfg(windows)]
-            {
-                &windows_gopath()
-            }
-        })
-        .env("HOME", HOME_ENV.as_str())
-        .env("GOCACHE", GO_CACHE_DIR.as_str())
-        .envs(PROXY_ENVS.clone())
-        .args(build_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    set_windows_env_vars(&mut build_go_cmd);
-
-    let build_go_process = start_child_process(build_go_cmd, GO_PATH.as_str(), false).await?;
+    let build = go_command(
+        GoToolchainStep::Build,
+        &module_dir,
+        build_args,
+        envs,
+        &job.id,
+        &job.workspace_id,
+        conn,
+    )
+    .await?;
+    let build_go_process = start_child_process(build.cmd, build.program, false).await?;
     handle_child(
         &job.id,
         conn,
         mem_peak,
         canceled_by,
         build_go_process,
-        false,
+        build.jailed,
         worker_name,
         &job.workspace_id,
         "go build",
@@ -417,9 +587,13 @@ return main({spread})
     .await?;
 
     #[cfg(unix)]
-    let executable_path = format!("{job_dir}/main");
+    let executable_name = "main";
     #[cfg(windows)]
-    let executable_path = format!("{job_dir}/main.exe");
+    let executable_name = "main.exe";
+
+    ensure_regular_job_files(&staging.path, &[&format!("go/{executable_name}")])?;
+    let executable_path = format!("{job_dir}/go/{executable_name}");
+    copy_regular_file(&format!("{module_dir}/{executable_name}"), &executable_path).await?;
 
     // Set executable permissions on Windows
     #[cfg(windows)]
@@ -475,14 +649,10 @@ pub async fn prebuild_go_binary(
         return Ok(None);
     }
 
-    // go refuses to build a module at the job dir root, same as `handle_go_job`.
-    let job_dir = &format!("{job_dir}/go");
     DirBuilder::new()
         .recursive(true)
-        .create(&job_dir)
+        .create(format!("{job_dir}/go"))
         .map_err(|e| Error::internal_err(format!("could not create go job dir: {e:?}")))?;
-
-    let (skip_go_mod, skip_tidy) = gen_go_mod(code, job_dir, lock).await?;
 
     let logs = build_go_binary(
         job,
@@ -496,8 +666,7 @@ pub async fn prebuild_go_binary(
         base_internal_url,
         occupancy_metrics,
         &hash,
-        skip_go_mod,
-        skip_tidy,
+        modules,
     )
     .await?;
     crate::global_cache::ensure_pushed_to_object_store(&remote_path).await?;
@@ -522,6 +691,7 @@ pub async fn handle_go_job(
     maybe_lock: MaybeLock,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> Result<Box<RawValue>, Error> {
+    let root_job_dir = job_dir;
     //go does not like executing modules at temp root
     let job_dir = &format!("{job_dir}/go");
     DirBuilder::new()
@@ -534,14 +704,6 @@ pub async fn handle_go_job(
     let remote_path = format!("{GO_OBJECT_STORE_PREFIX}{hash}");
     let (cache, cache_logs) = crate::global_cache::load_cache(&bin_path, &remote_path, false).await;
 
-    let (skip_go_mod, skip_tidy) = if cache {
-        (true, true)
-    } else if let Some(lock) = maybe_lock.get_lock() {
-        gen_go_mod(inner_content, job_dir, &lock).await?
-    } else {
-        (false, false)
-    };
-
     let cache_logs = if !cache {
         let logs1 = format!("{cache_logs}\n\n--- GO DEPENDENCIES SETUP ---\n");
         append_logs(&job.id, &job.workspace_id, logs1, conn).await;
@@ -552,14 +714,13 @@ pub async fn handle_go_job(
             maybe_lock,
             mem_peak,
             canceled_by,
-            job_dir,
+            root_job_dir,
             conn,
             worker_name,
             base_internal_url,
             occupation_metrics,
             &hash,
-            skip_go_mod,
-            skip_tidy,
+            modules,
         )
         .await?;
 
@@ -785,6 +946,7 @@ pub async fn install_go_dependencies(
                         .current_dir(job_dir)
                         .env_clear()
                         .envs(go_toolchain_envs(GoToolchainStep::Mod))
+                        .env("GOTOOLCHAIN", "local")
                         .args(vec!["mod", "init", "mymod"])
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
@@ -865,52 +1027,41 @@ pub async fn install_go_dependencies(
     }
 
     let mod_command = if skip_tidy { "download" } else { "tidy" };
-    let mut child_cmd = Command::new(GO_PATH.as_str());
-    child_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(go_toolchain_envs(GoToolchainStep::Mod))
-        .env("HOME", HOME_ENV.as_str())
-        .env("PATH", PATH_ENV.as_str())
-        .envs(PROXY_ENVS.clone())
-        .env("GOPATH", {
-            #[cfg(unix)]
-            {
-                GO_CACHE_DIR.as_str()
-            }
-            #[cfg(windows)]
-            {
-                &windows_gopath()
-            }
-        })
-        .args(vec!["mod", mod_command])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut mod_args = vec!["mod".to_string(), mod_command.to_string()];
+    // If annotation used we want to call tidy with special flag to pin go to 1.22
+    // The reason for this that at some point we had to jump from go 1.22 to 1.25 and this addds backward compatibility.
+    if anns.go1_22_compat && mod_command == "tidy" {
+        mod_args.extend(["-go".to_string(), "1.22".to_string()]);
+    }
 
-    if let Some(ref goprivate) =
+    let mut envs = go_toolchain_envs(GoToolchainStep::Mod);
+    envs.extend(PROXY_ENVS.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    if let Some(goprivate) =
         read_ee_registry(GOPRIVATE.clone(), "go private", job_id, w_id, conn).await
     {
-        child_cmd.env("GOPRIVATE", goprivate);
+        envs.push(("GOPRIVATE".to_string(), goprivate));
     }
 
     // TODO: Remove if no incidents reported
     if !std::env::var("WMDEBUG_NO_GOPROXY_ON_TIDY").ok().is_some() {
-        if let Some(ref goproxy) =
+        if let Some(goproxy) =
             read_ee_registry(GOPROXY.clone(), "go proxy", job_id, w_id, conn).await
         {
-            child_cmd.env("GOPROXY", goproxy);
+            envs.push(("GOPROXY".to_string(), goproxy));
         }
     }
 
-    // If annotation used we want to call tidy with special flag to pin go to 1.22
-    // The reason for this that at some point we had to jump from go 1.22 to 1.25 and this addds backward compatibility.
-    if anns.go1_22_compat && mod_command == "tidy" {
-        child_cmd.args(vec!["-go", "1.22"]);
-    }
-
-    #[cfg(windows)]
-    set_windows_env_vars(&mut child_cmd);
-    let child_process = start_child_process(child_cmd, GO_PATH.as_str(), false).await?;
+    let mod_cmd = go_command(
+        GoToolchainStep::Mod,
+        job_dir,
+        mod_args,
+        envs,
+        job_id,
+        w_id,
+        conn,
+    )
+    .await?;
+    let child_process = start_child_process(mod_cmd.cmd, mod_cmd.program, false).await?;
 
     handle_child(
         job_id,
@@ -918,7 +1069,7 @@ pub async fn install_go_dependencies(
         mem_peak,
         canceled_by,
         child_process,
-        false,
+        mod_cmd.jailed,
         worker_name,
         &w_id,
         &format!("go {mod_command}"),
@@ -934,15 +1085,11 @@ pub async fn install_go_dependencies(
         return Ok("".to_string());
     }
 
-    let mut req_content = "".to_string();
-
-    let mut file = File::open(format!("{job_dir}/go.mod")).await?;
-    file.read_to_string(&mut req_content).await?;
+    let mut req_content = read_regular_file(&format!("{job_dir}/go.mod")).await?;
     req_content.push_str(GO_REQ_SPLITTER);
     let sum_path = format!("{job_dir}/go.sum");
-    if tokio::fs::metadata(&sum_path).await.is_ok() {
-        let mut file = File::open(sum_path).await?;
-        file.read_to_string(&mut req_content).await?;
+    if tokio::fs::symlink_metadata(&sum_path).await.is_ok() {
+        req_content.push_str(&read_regular_file(&sum_path).await?);
     }
 
     if non_dep_job {
@@ -1087,5 +1234,35 @@ mod go_toolchain_envs_tests {
             vec!["-p".to_string(), "8".to_string()]
         );
         assert!(go_build_parallelism_args(&merged(&[], None)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod go_jail_layout_tests {
+    use super::{go_jail_layout, GoToolchainStep};
+
+    #[test]
+    fn build_reads_module_cache_and_mod_step_has_no_build_cache() {
+        let build = go_jail_layout(GoToolchainStep::Build, "/c/go", "/home/w");
+        let writable = |l: &super::GoJailLayout, p: &str| {
+            // nsjail applies mounts in order, so the last one covering `p` decides.
+            l.mounts
+                .iter()
+                .filter(|(m, _)| p == m || p.starts_with(&format!("{m}/")))
+                .last()
+                .map(|(_, rw)| *rw)
+        };
+        assert_eq!(writable(&build, "/c/go/ab/cache-entry"), Some(true));
+        assert_eq!(writable(&build, "/c/go/pkg/mod/x@v1/x.go"), Some(false));
+        assert_eq!(build.gocache, "/c/go");
+        assert!(!build
+            .mounts
+            .iter()
+            .any(|(m, _)| m.starts_with("/home/w/.") && !m.ends_with("/.config/go/env")));
+
+        let module = go_jail_layout(GoToolchainStep::Mod, "/c/go", "/home/w");
+        assert_eq!(writable(&module, "/c/go/pkg/mod/x@v1/x.go"), Some(true));
+        assert_eq!(writable(&module, "/c/go/ab/cache-entry"), None);
+        assert!(module.gocache.starts_with("/tmp/"));
     }
 }
