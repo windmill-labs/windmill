@@ -66,8 +66,6 @@ lazy_static::lazy_static! {
     static ref NON_ALPHANUM_CHAR: Regex = regex::Regex::new(r"[^0-9A-Za-z=.-]").unwrap();
 
     static ref RELATIVE_IMPORT_REGEX: Regex = Regex::new(r#"(import|from)\s(((u|f)\.)|\.)"#).unwrap();
-
-    static ref EPHEMERAL_TOKEN_CMD: Option<String> = var("EPHEMERAL_TOKEN_CMD").ok();
 }
 
 #[cfg(all(feature = "enterprise", feature = "parquet"))]
@@ -116,7 +114,6 @@ async fn handle_piptar_uploads(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pipt
 
 const NSJAIL_CONFIG_DOWNLOAD_PY_CONTENT: &str = include_str!("../nsjail/download.py.config.proto");
 const NSJAIL_CONFIG_RUN_PYTHON3_CONTENT: &str = include_str!("../nsjail/run.python3.config.proto");
-const NSJAIL_CONFIG_LOCK_PY_CONTENT: &str = include_str!("../nsjail/lock.py.config.proto");
 const RELATIVE_PYTHON_LOADER: &str = include_str!("../loader.py");
 
 /// Every file exchanged with a job is UTF-8 by construction, so the interpreter
@@ -163,6 +160,7 @@ use crate::{
     handle_child::handle_child,
     is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry,
     universal_pkg_installer::cache_entry_path,
+    uv_common::{handle_ephemeral_token, write_uv_jail_profile, PipIndexes},
     worker::uv_http_envs,
     worker_utils::ping_job_status,
     PyV, DISABLE_NUSER, HOME_ENV, INDEX_CERT, NATIVE_CERT, NSJAIL_AVAILABLE, NSJAIL_PATH,
@@ -184,26 +182,6 @@ pub async fn create_dependencies_dir(job_dir: &str) {
 }
 
 #[inline(always)]
-pub fn handle_ephemeral_token(x: String) -> String {
-    #[cfg(feature = "enterprise")]
-    {
-        if let Some(full_cmd) = EPHEMERAL_TOKEN_CMD.as_ref() {
-            let mut splitted = full_cmd.split(" ");
-            let cmd = splitted.next().unwrap();
-            let args = splitted.collect::<Vec<&str>>();
-            let output = std::process::Command::new(cmd)
-                .args(args)
-                .output()
-                .map(|x| String::from_utf8(x.stdout).unwrap())
-                .unwrap_or_else(|e| panic!("failed to execute  replace_ephemeral command: {}", e));
-            let r = x.replace("EPHEMERAL_TOKEN", &output.trim());
-            tracing::debug!("replaced ephemeral token: '{}'", r);
-            return r;
-        }
-    }
-    x
-}
-
 /// Removes lockfile/requirements entries matching the worker's `pip_local_dependencies`
 /// regexes. Those packages are already provided locally (e.g. via `additional_python_paths`),
 /// so installing them again duplicates files and triggers expensive `postinstall` copies on
@@ -400,32 +378,15 @@ pub async fn uv_pip_compile(
         // readable. The jail gets network to the index, the staging dir writable,
         // and the managed interpreter read-only.
         let mut child_cmd = if is_sandboxing_enabled() {
-            let index_cert_mount = INDEX_CERT
-                .as_ref()
-                .map(|p| {
-                    format!(
-                        "mount {{\n    src: \"{p}\"\n    dst: \"{p}\"\n    is_bind: true\n    mandatory: false\n}}\n"
-                    )
-                })
-                .unwrap_or_default();
             let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
-            write_file(
+            write_uv_jail_profile(
                 job_dir,
                 "lock.config.proto",
-                NSJAIL_CONFIG_LOCK_PY_CONTENT
-                    .replace("{TIMEOUT}", &nsjail_timeout)
-                    .replace("{STAGING_DIR}", &staging.path)
-                    .replace("{PY_INSTALL_DIR}", &*PY_INSTALL_DIR)
-                    .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
-                    .replace("{INDEX_CERT_MOUNT}", &index_cert_mount)
-                    .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
-                    .replace("#{DEV}", DEV_CONF_NSJAIL)
-                    .replace(
-                        "{TMP_MOUNT_BLOCK}",
-                        &resolve_nsjail_tmp_mount_block(&staging.path).await,
-                    )
-                    .as_str(),
-            )?;
+                &staging.path,
+                &staging.path,
+                &nsjail_timeout,
+            )
+            .await?;
 
             let mut nsjail_args = vec!["--config", "lock.config.proto", "--", uv_cmd];
             nsjail_args.extend(args.iter().copied());
@@ -2301,62 +2262,6 @@ Returned from server: py_version - {:?}, py_version_v2 - {:?}
     }
 
     Ok((pyv, additional_python_paths))
-}
-
-/// The pip index settings a job resolves and installs from, and whether its workspace
-/// overrides any registry.
-///
-/// Both come from one snapshot of the workspace's overrides: read separately, a settings
-/// reload in between could file an install from an overridden index under a shared cache name.
-struct PipIndexes {
-    extra_index_url: Option<String>,
-    index_url: Option<String>,
-    /// Caches filled through these URLs must not be shared with other workspaces.
-    ws_scoped: bool,
-}
-
-impl PipIndexes {
-    async fn snapshot(w_id: &str) -> Self {
-        let overrides = crate::workspace_registry_overrides(w_id).await;
-        let ws_value = |key: &str| match overrides.get(key) {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            _ => None,
-        };
-        // An empty value means unset, and an empty workspace override unsets the global one.
-        Self {
-            extra_index_url: ws_value("pip_extra_index_url")
-                .or(PIP_EXTRA_INDEX_URL.read().await.clone())
-                .filter(|s| !s.trim().is_empty()),
-            index_url: ws_value("pip_index_url")
-                .or(PIP_INDEX_URL.read().await.clone())
-                .filter(|s| !s.trim().is_empty()),
-            ws_scoped: !overrides.is_empty(),
-        }
-    }
-
-    /// The `(extra index, index)` URLs to hand uv. Kept apart from [`Self::snapshot`]: it runs
-    /// `EPHEMERAL_TOKEN_CMD`, which a caller served from a cache has no reason to pay for.
-    async fn urls(
-        self,
-        job_id: &Uuid,
-        w_id: &str,
-        conn: &Connection,
-    ) -> (Option<String>, Option<String>) {
-        (
-            read_ee_registry(
-                self.extra_index_url,
-                "pip extra index url",
-                job_id,
-                w_id,
-                conn,
-            )
-            .await
-            .map(handle_ephemeral_token),
-            read_ee_registry(self.index_url, "pip index url", job_id, w_id, conn)
-                .await
-                .map(handle_ephemeral_token),
-        )
-    }
 }
 
 lazy_static::lazy_static! {

@@ -98,6 +98,7 @@ pub mod sql_utils;
 mod ssh_executor_ee;
 mod ssh_executor_oss;
 mod universal_pkg_installer;
+mod uv_common;
 #[cfg(feature = "private")]
 mod volume_ee;
 mod volume_oss;

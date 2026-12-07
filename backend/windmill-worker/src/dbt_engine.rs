@@ -22,9 +22,16 @@ use windmill_common::worker::{write_file, Connection, ROOT_CACHE_NOMOUNT_DIR};
 use windmill_parser_yaml::DbtEngine;
 use windmill_queue::append_logs;
 
+use crate::common::resolve_nsjail_timeout;
 use crate::dbt_executor::digest;
 use crate::dbt_profiles::DbtAdapter;
 use crate::handle_child::{get_mem_peak, run_future_with_polling_update_job_poller, JobCtx};
+use crate::uv_common::{write_uv_jail_profile, PipIndexes};
+use crate::worker::uv_http_envs;
+use crate::{
+    is_sandboxing_enabled, HOME_ENV, INDEX_CERT, NATIVE_CERT, NSJAIL_PATH, PATH_ENV, PROXY_ENVS,
+    PY_INSTALL_DIR, TRUSTED_HOST, UV_CACHE_DIR, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR,
+};
 
 lazy_static::lazy_static! {
     pub static ref DBT_CACHE_DIR: String = format!("{}dbt", *ROOT_CACHE_NOMOUNT_DIR);
@@ -98,6 +105,7 @@ pub async fn provision_engine(
     // a deploy, which is what writes the pin.
     pinned_version: Option<&str>,
     pinned_adapter_version: Option<&str>,
+    job_dir: &str,
     job_id: &Uuid,
     w_id: &str,
     conn: &Connection,
@@ -112,6 +120,7 @@ pub async fn provision_engine(
                 adapter,
                 pinned_version,
                 pinned_adapter_version,
+                job_dir,
                 job_id,
                 w_id,
                 conn,
@@ -161,9 +170,9 @@ const PUBLISHED_ADAPTERS: &[&str] = &[
 ];
 
 /// Refuse to install a package nobody vouched for. `dbt-<name>` comes from an adapter name a
-/// SCRIPT AUTHOR chooses, `dbt-` is not a reserved PyPI prefix, and this install runs outside
-/// the nsjail ordinary dependency installation uses — so an unbounded name would run a PEP
-/// 517 backend as the worker. The admin decides what is trusted, via `DBT_EXTRA_ADAPTERS`.
+/// SCRIPT AUTHOR chooses, `dbt-` is not a reserved PyPI prefix, and on a worker without
+/// sandboxing this install runs a PEP 517 backend as the worker. The admin decides what is
+/// trusted, via `DBT_EXTRA_ADAPTERS`.
 fn ensure_adapter_installable(adapter: &DbtAdapter) -> error::Result<()> {
     let name = adapter.name();
     if adapter.known().is_some()
@@ -186,6 +195,7 @@ async fn provision_core_1x(
     adapter: DbtAdapter,
     pinned_version: Option<&str>,
     pinned_adapter_version: Option<&str>,
+    job_dir: &str,
     job_id: &Uuid,
     w_id: &str,
     conn: &Connection,
@@ -219,8 +229,15 @@ async fn provision_core_1x(
         Some(v) => format!("{}=={v}", adapter.pip_requirement()),
         None => adapter.pip_requirement(),
     };
+    let indexes = PipIndexes::snapshot(w_id).await;
+    // A venv resolved through a workspace's own index must not serve another workspace.
+    let ws_suffix = if indexes.ws_scoped {
+        format!("-ws{}", digest(w_id))
+    } else {
+        String::new()
+    };
     let dir = PathBuf::from(&*DBT_CACHE_DIR).join(format!(
-        "core1x-{}-{}",
+        "core1x-{}-{}{ws_suffix}",
         digest(&version_spec),
         digest(&adapter_spec)
     ));
@@ -257,12 +274,12 @@ async fn provision_core_1x(
     let staging_guard = Scratch::new(staging_path(&dir, job_id));
     let staging = staging_guard.path().to_path_buf();
     tokio::fs::remove_dir_all(&staging).await.ok();
+    let uv_envs = uv_envs().await;
     run_tool(
         Command::new(UV_PATH.as_str())
-            // The interpreter goes in Windmill's own cache rather than the
-            // worker user's home: a sandboxed job can only see the paths that
-            // are mounted into it, and this is one of them.
-            .env("UV_PYTHON_INSTALL_DIR", crate::PY_INSTALL_DIR.as_str())
+            .env_clear()
+            .envs(uv_envs.iter().cloned())
+            .env("HOME", HOME_ENV.as_str())
             .args([
                 "venv",
                 "--relocatable",
@@ -277,29 +294,62 @@ async fn provision_core_1x(
         ctx,
     )
     .await?;
-    run_tool(
-        Command::new(UV_PATH.as_str())
-            .env("UV_PYTHON_INSTALL_DIR", crate::PY_INSTALL_DIR.as_str())
-            .env("VIRTUAL_ENV", &staging)
-            .args(["pip", "install", &version_spec, &adapter_spec]),
-        "uv pip install",
-        job_id,
-        w_id,
-        conn,
-        ctx,
-    )
-    .await
-    .map_err(|e| {
-        // The common cause is an adapter with no release for this dbt-core
-        // range: dbt-mysql, for one, has not shipped past `~=1.7`. uv reports
-        // that as a resolver dump, which does not say what to do about it.
-        Error::ExecutionErr(format!(
-            "{e}\n\ninstalling the {} adapter: it must have a release compatible with \
+
+    let mut install_args: Vec<String> = vec!["pip".into(), "install".into()];
+    let (extra_index_url, index_url) = indexes.urls(job_id, w_id, conn).await;
+    for url in extra_index_url.iter().flat_map(|u| u.split(',')) {
+        install_args.extend(["--extra-index-url".into(), url.to_string()]);
+    }
+    if let Some(url) = index_url {
+        install_args.extend(["--index-url".into(), url]);
+    }
+    for host in TRUSTED_HOST.iter().flat_map(|h| h.split_whitespace()) {
+        install_args.extend(["--trusted-host".into(), host.to_string()]);
+    }
+    let sandboxed = is_sandboxing_enabled();
+    if sandboxed {
+        // The worker-wide cache stays out of a jail that runs package build backends.
+        install_args.push("--no-cache".into());
+    } else {
+        install_args.extend(["--cache-dir".into(), UV_CACHE_DIR.to_string()]);
+    }
+    // Several adapters (greenplum, hive, impala, materialize) publish only an
+    // sdist or depend on one, so source builds stay allowed, inside the jail.
+    install_args.extend([version_spec.clone(), adapter_spec.clone()]);
+
+    let mut install = if sandboxed {
+        const PROFILE: &str = "dbt-install.config.proto";
+        let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
+        let staging_str = staging.to_string_lossy();
+        write_uv_jail_profile(job_dir, PROFILE, &staging_str, job_dir, &nsjail_timeout).await?;
+        let mut cmd = Command::new(NSJAIL_PATH.as_str());
+        // HOME is the jail's own, from the profile.
+        cmd.current_dir(job_dir)
+            .env_clear()
+            .args(["--config", PROFILE, "--", UV_PATH.as_str()]);
+        cmd
+    } else {
+        let mut cmd = Command::new(UV_PATH.as_str());
+        cmd.env_clear().env("HOME", HOME_ENV.as_str());
+        cmd
+    };
+    install
+        .envs(uv_envs.iter().cloned())
+        .env("VIRTUAL_ENV", &staging)
+        .args(&install_args);
+    run_tool(&mut install, "uv pip install", job_id, w_id, conn, ctx)
+        .await
+        .map_err(|e| {
+            // The common cause is an adapter with no release for this dbt-core
+            // range: dbt-mysql, for one, has not shipped past `~=1.7`. uv reports
+            // that as a resolver dump, which does not say what to do about it.
+            Error::ExecutionErr(format!(
+                "{e}\n\ninstalling the {} adapter: it must have a release compatible with \
              {version_spec}, which is the dbt-core CLI this engine invokes. If the adapter has \
              not kept up, use `engine: dbt-core-2x` or `engine: fusion`",
-            adapter.name()
-        ))
-    })?;
+                adapter.name()
+            ))
+        })?;
     match tokio::fs::rename(&staging, &dir).await {
         Ok(()) => staging_guard.keep(),
         // Lost the race: the winner's venv is equivalent, so use it. The guard
@@ -703,6 +753,40 @@ async fn fetch_and_extract(
         }
     }
     Ok(())
+}
+
+/// The environment of the dbt-core 1.x venv build. The worker's own is never
+/// passed through, as for every other dependency install: only the instance's
+/// proxy, CA, index strategy, retry and interpreter-mirror settings.
+async fn uv_envs() -> Vec<(&'static str, String)> {
+    let mut envs = vec![
+        ("PATH", PATH_ENV.clone()),
+        // The interpreter goes in Windmill's own cache rather than the worker
+        // user's home: a sandboxed job can only see the paths that are mounted
+        // into it, and this is one of them.
+        ("UV_PYTHON_INSTALL_DIR", PY_INSTALL_DIR.clone()),
+        (
+            "UV_INDEX_STRATEGY",
+            UV_INDEX_STRATEGY
+                .read()
+                .await
+                .clone()
+                .unwrap_or_else(|| "unsafe-best-match".to_string()),
+        ),
+    ];
+    envs.extend(uv_http_envs().map(|(k, v)| (k, v.to_string())));
+    envs.extend(PROXY_ENVS.iter().cloned());
+    if let Some(mirror) = UV_PYTHON_INSTALL_MIRROR.read().await.clone() {
+        envs.push(("UV_PYTHON_INSTALL_MIRROR", mirror));
+    }
+    // uv has no `--cert` on `venv`/`pip install`.
+    if let Some(cert) = INDEX_CERT.clone() {
+        envs.push(("SSL_CERT_FILE", cert));
+    }
+    if *NATIVE_CERT {
+        envs.push(("UV_SYSTEM_CERTS", "true".to_string()));
+    }
+    envs
 }
 
 /// Run a provisioning command to completion. Provisioning happens inside the
