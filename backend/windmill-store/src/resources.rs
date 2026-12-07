@@ -2208,6 +2208,13 @@ async fn update_resource(
     if let Some(nrt) = ns.resource_type.as_deref() {
         check_proper_type_name(nrt)?;
     }
+    // An agent's value, identity and Hub tools included, is resolved from the value the request
+    // carries. Refused before anything is written: a rename moves a linked external secret first.
+    if ns.value.is_none() && ns.resource_type.as_deref() == Some("ai_agent") {
+        return Err(Error::BadRequest(
+            "Send the value when setting a resource's type to ai_agent".to_string(),
+        ));
+    }
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -2376,17 +2383,7 @@ async fn update_resource(
     )
     .fetch_optional(&mut *tx)
     .await?;
-    let resource_type = ns.resource_type.clone().or_else(|| current.clone());
-    // Retyping into an agent makes the value an agent's, identity and Hub tools included, which
-    // is resolved from the value the request carries.
-    if ns.value.is_none()
-        && ns.resource_type.as_deref() == Some("ai_agent")
-        && current.as_deref().is_some_and(|t| t != "ai_agent")
-    {
-        return Err(Error::BadRequest(
-            "Send the value when changing a resource's type to ai_agent".to_string(),
-        ));
-    }
+    let resource_type = ns.resource_type.or(current);
     if let Some(nvalue) = ns.value.clone() {
         let nvalue = if resource_type.as_deref() == Some("ai_agent") {
             resolve_agent_raw_value(
