@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use windmill_common::scripts::ScriptLang;
 
 pub const MAX_VOLUMES_PER_JOB: usize = 10;
 
@@ -199,7 +200,7 @@ pub fn validate_volume_target(target: &str) -> Result<(), String> {
         }
         if seg.is_empty() || seg == "." {
             return Err(format!(
-                "Volume target '{target}' must not contain empty or '.' path segments (no '//', './' or trailing '/')"
+                "Volume target '{target}' must not contain empty or '.' path segments (no '//' or './')"
             ));
         }
     }
@@ -227,13 +228,15 @@ pub fn validate_volume_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `path` is `dir` or lies under it.
+fn under_dir(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Whether `a` and `b` are the same path or one lies under the other.
 fn overlaps_dir(a: &str, b: &str) -> bool {
-    let under = |x: &str, y: &str| {
-        x.strip_prefix(y)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
-    under(a, b) || under(b, a)
+    under_dir(a, b) || under_dir(b, a)
 }
 
 /// Quote a string as an nsjail (protobuf text format) string literal, with the same
@@ -257,7 +260,61 @@ pub fn nsjail_str(s: &str) -> String {
     out
 }
 
-pub fn validate_volume_mounts(mounts: &[VolumeMount]) -> Result<(), String> {
+/// Where a target is mounted in the jail: an absolute target as is, a relative one under the
+/// directory the job's language runs its scripts from.
+pub fn volume_mount_destination(target: &str, language: ScriptLang) -> String {
+    if target.starts_with('/') {
+        return target.to_string();
+    }
+    let cwd = match language {
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Nativets => "/tmp/bun",
+        ScriptLang::Deno => "/tmp/deno",
+        _ => "/tmp",
+    };
+    format!("{cwd}/{target}")
+}
+
+/// Where a same-worker flow's shared folder is mounted for a job of `language`. Bun's run
+/// config rewrites every `/tmp/shared` of the mounts it is given to its own folder (`/tmp/bun`
+/// or `/tmp/nodejs`), so for Bun a volume under any of the three lands in the shared folder.
+pub fn shared_folder_destinations(language: ScriptLang) -> &'static [&'static str] {
+    match language {
+        ScriptLang::Deno => &[],
+        ScriptLang::Go => &["/tmp/go/shared"],
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Nativets => {
+            &["/tmp/bun/shared", "/tmp/nodejs/shared", "/tmp/shared"]
+        }
+        _ => &["/tmp/shared"],
+    }
+}
+
+/// Refuses a target mounted at or under the job's shared folder, whose content earlier flow
+/// steps may have written: the mount destination would be resolved through it.
+/// `has_shared_folder` is whether the job's working directory holds that folder.
+pub fn check_shared_folder_targets(
+    mounts: &[VolumeMount],
+    language: ScriptLang,
+    has_shared_folder: bool,
+) -> Result<(), String> {
+    if !has_shared_folder {
+        return Ok(());
+    }
+    for v in mounts {
+        let dst = volume_mount_destination(&v.target, language);
+        if let Some(shared) = shared_folder_destinations(language)
+            .iter()
+            .find(|shared| under_dir(&dst, shared))
+        {
+            return Err(format!(
+                "Volume target '{}' is in {shared}, the job's shared folder: choose another path",
+                v.target
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_volume_mounts(mounts: &[VolumeMount], language: ScriptLang) -> Result<(), String> {
     if mounts.len() > MAX_VOLUMES_PER_JOB {
         return Err(format!(
             "Too many volume mounts ({}, max {})",
@@ -279,10 +336,10 @@ pub fn validate_volume_mounts(mounts: &[VolumeMount]) -> Result<(), String> {
     // links included.
     for (i, a) in mounts.iter().enumerate() {
         for b in &mounts[i + 1..] {
-            if mount_paths(&a.target)
-                .iter()
-                .any(|pa| mount_paths(&b.target).iter().any(|pb| overlaps_dir(pa, pb)))
-            {
+            if overlaps_dir(
+                &volume_mount_destination(&a.target, language),
+                &volume_mount_destination(&b.target, language),
+            ) {
                 return Err(format!(
                     "Volume targets '{}' and '{}' are nested: a volume cannot be mounted inside \
                      another",
@@ -292,19 +349,6 @@ pub fn validate_volume_mounts(mounts: &[VolumeMount]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Where a target can be mounted in a jail: an absolute target as is, a relative one under any
-/// of the working directories the languages run from.
-fn mount_paths(target: &str) -> Vec<String> {
-    if target.starts_with('/') {
-        vec![target.to_string()]
-    } else {
-        ["/tmp", "/tmp/bun", "/tmp/deno"]
-            .iter()
-            .map(|cwd| format!("{cwd}/{target}"))
-            .collect()
-    }
 }
 
 pub fn interpolate_volume_name(
@@ -398,6 +442,12 @@ pub fn parse_volume_annotations(content: &str, comment_prefix: &str) -> Vec<Volu
             if let (Some(name), Some(target)) = (parts.next(), parts.next()) {
                 let name = name.trim();
                 let target = target.trim();
+                // `/tmp/data/` names the same directory as `/tmp/data`; `/` alone is kept for
+                // validation to refuse.
+                let target = match target.trim_end_matches('/') {
+                    "" => target,
+                    trimmed => trimmed,
+                };
                 if !name.is_empty() && !target.is_empty() {
                     volumes.push(VolumeMount {
                         name: name.to_string(),
@@ -864,7 +914,7 @@ mod tests {
                 read_only: false,
             })
             .collect();
-        assert!(validate_volume_mounts(&mounts).is_err());
+        assert!(validate_volume_mounts(&mounts, ScriptLang::Python3).is_err());
     }
 
     #[test]
@@ -881,7 +931,7 @@ mod tests {
                 read_only: false,
             },
         ];
-        assert!(validate_volume_mounts(&mounts).is_err());
+        assert!(validate_volume_mounts(&mounts, ScriptLang::Python3).is_err());
     }
 
     #[test]
@@ -898,7 +948,7 @@ mod tests {
                 read_only: false,
             },
         ];
-        assert!(validate_volume_mounts(&mounts).is_err());
+        assert!(validate_volume_mounts(&mounts, ScriptLang::Python3).is_err());
     }
 
     #[test]
@@ -915,10 +965,72 @@ mod tests {
         ];
         for (outer, inner) in nested {
             let mounts = vec![mount("v1", inner), mount("v2", outer)];
-            assert!(validate_volume_mounts(&mounts).is_err(), "{outer} {inner}");
+            assert!(
+                validate_volume_mounts(&mounts, ScriptLang::Python3).is_err(),
+                "{outer} {inner}"
+            );
         }
         let siblings = vec![mount("v1", "/mnt/data"), mount("v2", "/mnt/data2")];
-        assert!(validate_volume_mounts(&siblings).is_ok());
+        assert!(validate_volume_mounts(&siblings, ScriptLang::Python3).is_ok());
+    }
+
+    #[test]
+    fn relative_targets_resolve_under_the_language_working_directory() {
+        let mount = |name: &str, target: &str| VolumeMount {
+            name: name.to_string(),
+            target: target.to_string(),
+            read_only: false,
+        };
+        for language in [
+            ScriptLang::Python3,
+            ScriptLang::Bun,
+            ScriptLang::Deno,
+            ScriptLang::Go,
+        ] {
+            for other in ["bun", "deno", "go"] {
+                let mounts = vec![mount("v1", "data"), mount("v2", other)];
+                assert!(
+                    validate_volume_mounts(&mounts, language).is_ok(),
+                    "{language:?} {other}"
+                );
+            }
+        }
+        let bun_and_absolute = vec![mount("v1", "data"), mount("v2", "/tmp/bun/data/cache")];
+        assert!(validate_volume_mounts(&bun_and_absolute, ScriptLang::Bun).is_err());
+        assert!(validate_volume_mounts(&bun_and_absolute, ScriptLang::Python3).is_ok());
+    }
+
+    #[test]
+    fn shared_folder_targets_depend_on_language_and_flow() {
+        let check = |target: &str, language: ScriptLang, shared: bool| {
+            let mounts = [VolumeMount {
+                name: "v1".to_string(),
+                target: target.to_string(),
+                read_only: false,
+            }];
+            check_shared_folder_targets(&mounts, language, shared)
+        };
+        assert!(check("shared", ScriptLang::Python3, false).is_ok());
+        assert!(check("shared", ScriptLang::Python3, true).is_err());
+        assert!(check("/tmp/shared/x", ScriptLang::Python3, true).is_err());
+        assert!(check("shared-data", ScriptLang::Python3, true).is_ok());
+        assert!(check("shared/x", ScriptLang::Bun, true).is_err());
+        assert!(check("/tmp/shared/x", ScriptLang::Bun, true).is_err());
+        assert!(check("go/shared/x", ScriptLang::Go, true).is_err());
+        assert!(check("shared", ScriptLang::Go, true).is_ok());
+        assert!(check("shared", ScriptLang::Deno, true).is_ok());
+    }
+
+    #[test]
+    fn parse_target_trailing_slash_is_trimmed() {
+        let content = "# volume: data /tmp/data/\n# volume: cache models//\n# volume: root /\n";
+        let targets: Vec<String> = parse_volume_annotations(content, "#")
+            .into_iter()
+            .map(|v| v.target)
+            .collect();
+        assert_eq!(targets, ["/tmp/data", "models", "/"]);
+        assert!(validate_volume_target(&targets[0]).is_ok());
+        assert!(validate_volume_target(&targets[2]).is_err());
     }
 
     #[test]
@@ -927,6 +1039,6 @@ mod tests {
             VolumeMount { name: "v1".to_string(), target: "/tmp/a".to_string(), read_only: false },
             VolumeMount { name: "v2".to_string(), target: "/tmp/b".to_string(), read_only: false },
         ];
-        assert!(validate_volume_mounts(&mounts).is_ok());
+        assert!(validate_volume_mounts(&mounts, ScriptLang::Python3).is_ok());
     }
 }
