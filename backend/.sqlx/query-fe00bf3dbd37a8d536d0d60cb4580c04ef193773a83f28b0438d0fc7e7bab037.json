@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE token SET last_used_at = now() WHERE\n                        token_hash = $1\n                        AND (expiration > NOW() OR expiration IS NULL)\n                        AND (workspace_id IS NULL OR workspace_id = $2)\n                    RETURNING owner, email, super_admin, scopes, label, read_only,\n                        allowed_ips::text[] AS allowed_ips, admin",
+  "query": "UPDATE token SET last_used_at = now() WHERE\n                        token_hash = $1\n                        AND (expiration > NOW() OR expiration IS NULL)\n                        AND (workspace_id IS NULL OR workspace_id = $2\n                            OR ($2::text IS NULL AND owner IS NOT NULL\n                                AND starts_with(label, 'impersonation:')))\n                    RETURNING owner, email, super_admin, scopes, label, read_only,\n                        allowed_ips::text[] AS allowed_ips, admin",
   "describe": {
     "columns": [
       {
@@ -61,5 +61,5 @@
       false
     ]
   },
-  "hash": "3c2031a385e80273a15d45d45ede51c89c6fdadfcce19f23c518040e82d1df69"
+  "hash": "fe00bf3dbd37a8d536d0d60cb4580c04ef193773a83f28b0438d0fc7e7bab037"
 }

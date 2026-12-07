@@ -1446,3 +1446,65 @@ async fn recreated_workspace_id_does_not_inherit_cached_identity(
     assert!(!member_is_admin().await?);
     Ok(())
 }
+
+/// A service-account session is scoped to the workspace it was opened in, and still answers
+/// global routes, which the UI loads.
+#[cfg(feature = "private")]
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_service_account_session_is_scoped_to_its_workspace(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!("http://localhost:{}/api", server.addr.port());
+
+    let resp = authed(client().post(format!(
+        "{api}/w/test-workspace/workspaces/create_service_account"
+    )))
+    .json(&json!({"username": "svc_acct", "is_admin": true, "operator": false}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+
+    let resp = authed(client().post(format!(
+        "{api}/w/test-workspace/users/impersonate_service_account"
+    )))
+    .json(&json!({"username": "svc_acct"}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201);
+    let session = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|c| c.to_str().ok()?.strip_prefix("token="))
+        .map(|c| c.split(';').next().unwrap().to_string())
+        .next()
+        .expect("session cookie");
+
+    let get = |path: String| {
+        client()
+            .get(format!("{api}/{path}"))
+            .header("Authorization", format!("Bearer {session}"))
+            .send()
+    };
+
+    let own: serde_json::Value = get("w/test-workspace/users/whoami".into())
+        .await?
+        .json()
+        .await?;
+    assert_eq!(own["username"], "svc_acct");
+    assert_eq!(own["is_service_account"], true);
+
+    let scoped_to: Option<String> = sqlx::query_scalar(
+        "SELECT workspace_id FROM token WHERE owner = 'u/svc_acct' AND label LIKE 'impersonation:%'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(scoped_to.as_deref(), Some("test-workspace"));
+
+    let global: serde_json::Value = get("users/whoami".into()).await?.json().await?;
+    assert_eq!(global["email"], own["email"]);
+    Ok(())
+}
