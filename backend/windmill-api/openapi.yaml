@@ -568,7 +568,10 @@ paths:
 
       responses:
         "200":
-          description: clear cookies and clear token (if applicable)
+          description: >
+            clear cookies and clear token (if applicable). When the session signed in
+            through an SSO provider configured with a `logout_url`, the body is that
+            provider's sign-out URL (OIDC RP-initiated logout) for the browser to open
           headers:
             Set-Cookie:
               schema:

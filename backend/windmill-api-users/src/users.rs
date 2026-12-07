@@ -706,6 +706,10 @@ async fn logout(
         cookie.set_domain(COOKIE_DOMAIN.clone().unwrap());
     }
     cookies.remove(cookie);
+    #[cfg(feature = "oauth2")]
+    let provider_logout = windmill_oauth::take_sso_logout_url(&cookies, &BASE_URL.load());
+    #[cfg(not(feature = "oauth2"))]
+    let provider_logout: Option<String> = None;
     let mut tx = db.begin().await?;
     let t_hash = windmill_common::auth::hash_token(&token);
     let t_prefix = token.get(..TOKEN_PREFIX_LEN).unwrap_or(&token);
@@ -764,6 +768,8 @@ async fn logout(
             tracing::warn!("Blocked logout redirect to non-whitelisted URL: {}", rd);
             Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
         }
+    } else if let Some(url) = provider_logout {
+        Ok((StatusCode::OK, url).into_response())
     } else {
         Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
     }
