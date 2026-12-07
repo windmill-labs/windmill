@@ -382,6 +382,11 @@ fn validate_settings(flow: &Map<String, Value>) -> Result<(), String> {
             ),
             "labels" | "debounce_args_to_accumulate" => ("array", value.is_array()),
             "flow_env" => ("record", value.is_object()),
+            // An `i32` on `FlowValue`: a fraction or an overflow would save and fail at deploy.
+            "timeout" => (
+                "integer from 0 to 2147483647",
+                value.as_u64().is_some_and(|n| n <= i32::MAX as u64),
+            ),
             _ => ("number", value.is_number()),
         };
         if !ok {
@@ -1264,6 +1269,9 @@ mod tests {
             view(json!({ "tag": 1 })).unwrap_err(),
             "Invalid flow setting tag: Invalid input: expected string, received number"
         );
+        for timeout in [json!(0.5), json!(2147483648_u64), json!(-1)] {
+            assert!(view(json!({ "timeout": timeout })).is_err(), "{timeout}");
+        }
         assert_eq!(
             view(json!({ "labels": [1] })).unwrap_err(),
             "Invalid flow setting labels.0: Invalid input: expected string, received number"
