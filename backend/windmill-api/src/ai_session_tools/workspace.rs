@@ -122,7 +122,9 @@ pub(super) const FLOW_WRAPPER_SETTINGS_KEYS: &[&str] = &["tag", "labels"];
 
 /// The `NewScript` fields `write_script` sets through `settings`. What the deploy derives or
 /// claims for the deployer (`lock`, `schema`, `has_preprocessor`, `on_behalf_of*`,
-/// `job_token_scopes`) is left out: a draft carrying them would deploy them as written.
+/// `job_token_scopes`) is left out: a draft carrying them would deploy them as written. So is
+/// `ws_error_handler_muted`, which applies to the deployed script at once and which the chat's
+/// deploy therefore takes from the deployed row, not the draft.
 pub(super) const SCRIPT_SETTINGS_KEYS: &[&str] = &[
     "description",
     "kind",
@@ -145,18 +147,17 @@ pub(super) const SCRIPT_SETTINGS_KEYS: &[&str] = &[
     "delete_after_secs",
     "dedicated_worker",
     "restart_unless_cancelled",
-    "ws_error_handler_muted",
     "visible_to_runner_only",
 ];
 
-/// What a `NewScript` field must hold; `None` for a number.
-fn script_setting_type(key: &str) -> Option<(&'static str, fn(&Value) -> bool)> {
+/// What a `NewScript` field must hold.
+fn script_setting_type(key: &str) -> (&'static str, fn(&Value) -> bool) {
     fn string_array(value: &Value) -> bool {
         value
             .as_array()
             .is_some_and(|items| items.iter().all(Value::is_string))
     }
-    Some(match key {
+    match key {
         "description" | "tag" | "concurrency_key" | "debounce_key" => ("string", Value::is_string),
         "kind" => (
             "\"script\" | \"failure\" | \"trigger\" | \"command\" | \"approval\" | \"preprocessor\"",
@@ -175,10 +176,16 @@ fn script_setting_type(key: &str) -> Option<(&'static str, fn(&Value) -> bool)> 
         "cache_ignore_s3_path"
         | "dedicated_worker"
         | "restart_unless_cancelled"
-        | "ws_error_handler_muted"
         | "visible_to_runner_only" => ("boolean", Value::is_boolean),
-        _ => return None,
-    })
+        // The deploy reads these into integer columns: a fraction or an overflow saves to the
+        // draft and only fails there.
+        "priority" => ("integer from 0 to 32767", |v| {
+            v.as_u64().is_some_and(|n| n <= i16::MAX as u64)
+        }),
+        _ => ("integer from 0 to 2147483647", |v| {
+            v.as_u64().is_some_and(|n| n <= i32::MAX as u64)
+        }),
+    }
 }
 
 /// `write_script`'s `settings`: each key set to its value, or cleared by `null`. An unknown
@@ -205,11 +212,8 @@ fn script_settings_arg(args: &Value) -> Result<Option<Map<String, Value>>, Strin
         if value.is_null() {
             continue;
         }
-        let (expected, ok) = match script_setting_type(key) {
-            Some((expected, check)) => (expected, check(value)),
-            None => ("number", value.is_number()),
-        };
-        if !ok {
+        let (expected, check) = script_setting_type(key);
+        if !check(value) {
             return Err(format!(
                 "Invalid script setting {key}: expected {expected}, got {value}"
             ));
@@ -2114,14 +2118,8 @@ async fn write_script_draft(ctx: &Ctx<'_>, write: ScriptWrite<'_>) -> ToolResult
     let before = base_text("content").unwrap_or_default();
     let (content, language) = match (write.content, write.language) {
         (Some(content), Some(language)) => (content.to_string(), language.to_string()),
-        (None, language) if existed => (
-            before.clone(),
-            language
-                .map(String::from)
-                .or_else(|| base_text("language"))
-                .unwrap_or_default(),
-        ),
-        (Some(_), None) if existed => {
+        (None, None) if existed => (before.clone(), base_text("language").unwrap_or_default()),
+        (Some(_), None) | (None, Some(_)) if existed => {
             return Err(
                 "Pass `language` with `content`, or omit both to change only the settings."
                     .into(),
@@ -2491,10 +2489,18 @@ mod tests {
         assert!(script_settings_arg(&args(json!({ "tags": "gpu" })))
             .unwrap_err()
             .starts_with("Unknown script setting(s): tags."));
-        assert_eq!(
-            script_settings_arg(&args(json!({ "timeout": "30" }))).unwrap_err(),
-            "Invalid script setting timeout: expected number, got \"30\""
-        );
+        for (key, value) in [
+            ("timeout", json!("30")),
+            ("timeout", json!(0.5)),
+            ("timeout", json!(-1)),
+            ("priority", json!(32768)),
+            ("ws_error_handler_muted", json!(true)),
+        ] {
+            assert!(
+                script_settings_arg(&args(json!({ key: value }))).is_err(),
+                "{key}: {value}"
+            );
+        }
         assert_eq!(
             script_settings_arg(&args(json!({ "kind": "flow" }))).unwrap_err(),
             "Invalid script setting kind: expected \"script\" | \"failure\" | \"trigger\" | \"command\" | \"approval\" | \"preprocessor\", got \"flow\""

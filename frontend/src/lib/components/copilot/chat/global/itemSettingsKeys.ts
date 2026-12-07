@@ -22,7 +22,6 @@ export const SCRIPT_SETTINGS_KEYS = [
 	'delete_after_secs',
 	'dedicated_worker',
 	'restart_unless_cancelled',
-	'ws_error_handler_muted',
 	'visible_to_runner_only'
 ] as const
 

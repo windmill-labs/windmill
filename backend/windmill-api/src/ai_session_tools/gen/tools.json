@@ -706,7 +706,7 @@
 					"type": "string"
 				},
 				"settings": {
-					"description": "Script settings to change, as `read_workspace_item` shows them under `settings`; keys left out keep their value, `null` clears one. Keys: description, kind, tag, labels, envs, timeout, priority, concurrent_limit, concurrency_time_window_s, concurrency_key, on_concurrency_limit, debounce_delay_s, debounce_key, debounce_args_to_accumulate, max_total_debouncing_time, max_total_debounces_amount, cache_ttl, cache_ignore_s3_path, delete_after_secs, dedicated_worker, restart_unless_cancelled, ws_error_handler_muted, visible_to_runner_only.",
+					"description": "Script settings to change, as `read_workspace_item` shows them under `settings`; keys left out keep their value, `null` clears one. Keys: description, kind, tag, labels, envs, timeout, priority, concurrent_limit, concurrency_time_window_s, concurrency_key, on_concurrency_limit, debounce_delay_s, debounce_key, debounce_args_to_accumulate, max_total_debouncing_time, max_total_debounces_amount, cache_ttl, cache_ignore_s3_path, delete_after_secs, dedicated_worker, restart_unless_cancelled, visible_to_runner_only.",
 					"type": "object",
 					"propertyNames": {
 						"type": "string"
