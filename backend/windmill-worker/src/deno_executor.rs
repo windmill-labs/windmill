@@ -276,10 +276,11 @@ pub async fn generate_deno_lock(
 /// directory are not safe either: Deno collapses `..` textually before the
 /// check while the kernel applies it to the resolved target. So nothing but
 /// regular files and directories may be in there when the job starts.
+/// The same holds for `./_volumes`, whose content (links included) comes from
+/// the workspace's object storage and is written by jobs of any language.
 /// `DirEntry::file_type` reports a link's own type without following it.
-async fn refuse_links_in_shared_dir(job_dir: &str) -> error::Result<()> {
-    let shared = format!("{job_dir}/shared");
-    let mut dirs = vec![std::path::PathBuf::from(&shared)];
+async fn refuse_links_in_job_subdir(job_dir: &str, subdir: &str, what: &str) -> error::Result<()> {
+    let mut dirs = vec![std::path::PathBuf::from(format!("{job_dir}/{subdir}"))];
     while let Some(dir) = dirs.pop() {
         let mut entries = tokio::fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -289,7 +290,7 @@ async fn refuse_links_in_shared_dir(job_dir: &str) -> error::Result<()> {
             } else if !file_type.is_file() {
                 let path = entry.path();
                 return Err(error::Error::ExecutionErr(format!(
-                    "the flow's shared directory contains ./{}, which is not a regular file \
+                    "{what} contains ./{}, which is not a regular file \
                      or directory: a sandboxed deno step cannot run with it",
                     path.strip_prefix(job_dir).unwrap_or(&path).display()
                 )));
@@ -329,8 +330,16 @@ pub async fn handle_deno_job(
     ensure_deno_installed()?;
     let annotations = TypeScriptAnnotations::parse(inner_content);
 
-    if job.same_worker && (is_sandboxing_enabled() || annotations.sandbox) {
-        refuse_links_in_shared_dir(job_dir).await?;
+    if is_sandboxing_enabled() || annotations.sandbox {
+        if job.same_worker {
+            refuse_links_in_job_subdir(job_dir, "shared", "the flow's shared directory").await?;
+        }
+        if tokio::fs::symlink_metadata(format!("{job_dir}/_volumes"))
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            refuse_links_in_job_subdir(job_dir, "_volumes", "a mounted volume").await?;
+        }
     }
 
     // let mut start = Instant::now();

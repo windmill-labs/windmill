@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT is_secret AND value NOT LIKE '$external:%' AS \"is_secret!\" FROM variable WHERE path = $1 AND workspace_id = $2",
+  "query": "DELETE FROM variable WHERE path = $1 AND workspace_id = $2\n           RETURNING is_secret AND value NOT LIKE '$external:%' AS \"is_secret!\"",
   "describe": {
     "columns": [
       {
@@ -19,5 +19,5 @@
       null
     ]
   },
-  "hash": "3e0f2e6febdf289aeccbea6b3258be507e8c2fa86c8006bb32b5c0660497c128"
+  "hash": "06fa59d6dc201dd906e190bfb51297da35e085527e621d409c10936c751432f0"
 }

@@ -867,6 +867,11 @@ async fn delete_group(
                 .to_string(),
         ));
     }
+    if name == windmill_common::WM_DEPLOYERS_GROUP {
+        return Err(Error::BadRequest(format!(
+            "The group '{name}' is defined by Windmill and cannot be deleted; remove its members instead"
+        )));
+    }
 
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;
