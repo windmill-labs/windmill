@@ -182,9 +182,7 @@ async fn a_hub_step_is_refused_on_a_one_connection_pool(db: Pool<Postgres>) -> a
 /// and decides inside it without asking again: a granted step passes and a step the list does not
 /// cover is refused with the reason.
 #[sqlx::test(fixtures("base", "hub_grant"))]
-async fn a_save_asks_the_hub_once_before_its_transaction(
-    db: Pool<Postgres>,
-) -> anyhow::Result<()> {
+async fn a_save_asks_the_hub_once_before_its_transaction(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let meta = |id: i32, read_only: bool| {
         json!({ "version_id": id, "ask_id": 1, "app": "Slack", "read_only": read_only,
@@ -221,20 +219,44 @@ async fn a_save_asks_the_hub_once_before_its_transaction(
             })
             .collect::<Vec<_>>();
         calls.store(0, std::sync::atomic::Ordering::SeqCst);
-        let hub = windmill_api_auth::composed::resolve_hub_naming(
-            &steps,
-            &authed,
-            &db,
-            "hub-grant",
-        )
-        .await?;
+        let hub =
+            windmill_api_auth::composed::resolve_hub_naming(&steps, &authed, &db, "hub-grant")
+                .await?;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        match (windmill_api_auth::composed::check_new_hub_paths(&hub, &steps, &[]), refusal) {
+        match (
+            windmill_api_auth::composed::check_new_hub_paths(&hub, &steps, &[]),
+            refusal,
+        ) {
             (Ok(()), None) => {}
             (Err(e), Some(text)) if e.to_string().contains(text) => {}
             (res, _) => panic!("{ids:?}: {res:?}"),
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
+    Ok(())
+}
+
+/// A retype into an agent is resolved from the value it carries: without one, the stored value
+/// would become an agent's with its Hub tools never checked.
+#[sqlx::test(fixtures("base", "hub_grant"))]
+async fn a_retype_into_an_agent_needs_its_value(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let ws = format!("http://localhost:{}/api/w/hub-grant", server.addr.port());
+    let client = reqwest::Client::new();
+    client
+        .post(format!("{ws}/resources/create"))
+        .bearer_auth("SECRET_TOKEN")
+        .json(&json!({"path": "u/test-user/plain", "resource_type": "any", "value": {}}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let resp = client
+        .post(format!("{ws}/resources/update/u/test-user/plain"))
+        .bearer_auth("SECRET_TOKEN")
+        .json(&json!({"resource_type": "ai_agent"}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 400, "{}", resp.text().await?);
     Ok(())
 }
