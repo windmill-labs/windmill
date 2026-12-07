@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { run } from 'svelte/legacy'
 
-	import { userStore } from '$lib/stores'
+	import { useActingUser } from '$lib/actingUser.svelte'
 	import LabelsInput from './LabelsInput.svelte'
 	import IconedResourceType from './IconedResourceType.svelte'
 	import {
@@ -114,6 +114,7 @@
 	let openedOnType = $state(false)
 
 	let effectiveWorkspace = $derived(workspace ?? $operatingWorkspace!)
+	const actingUser = useActingUser(() => effectiveWorkspace)
 
 	let isValid = $state(true)
 
@@ -769,7 +770,8 @@
 			step = 5
 			// `fillPath` decides the path as surely as express does, so neither stops here.
 			if (fillPath || express) {
-				path = fillPath ?? `u/${$userStore?.username}/${defaultName}_${new Date().getTime()}`
+				path =
+					fillPath ?? `u/${actingUser.current?.username}/${defaultName}_${new Date().getTime()}`
 				next()
 			}
 		}
@@ -904,7 +906,8 @@
 					fillGeneratedDescription()
 					step = 5
 					if (fillPath || express) {
-						path = fillPath ?? `u/${$userStore?.username}/${defaultName}_${new Date().getTime()}`
+						path =
+							fillPath ?? `u/${actingUser.current?.username}/${defaultName}_${new Date().getTime()}`
 						next()
 					}
 				} catch (error) {
