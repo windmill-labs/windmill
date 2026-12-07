@@ -61,12 +61,12 @@
 
 	let open = $state(false)
 	const saved = $derived(hubAllowance(caps, savedHub ?? inherited))
-	// What this layer falls back to without a list of its own.
-	const fallback = $derived(hubAllowance(caps, inherited))
 	// Edits reach the page as they are made and, like the role's other fields, are written by the
 	// page's Save, so an earlier opening's are still unsaved and the modal has no Save of its own.
+	// A pick is kept even when it matches the layer below, as a capability switch is: dropped, an
+	// all-None list would read as never set and become "all" when the role starts composing again.
 	function set(list: HubAccessList | null) {
-		onchange(deepEqual(list, fallback) ? undefined : (list ?? 'all'))
+		onchange(list ?? 'all')
 	}
 </script>
 
@@ -148,8 +148,8 @@
 			{/if}
 			<HubAccessEditor value={allowed} {saved} onchange={set}>
 				{#snippet actions()}
-					{#if inherited && !deepEqual(allowed, fallback)}
-						<Button variant="default" unifiedSize="sm" onclick={() => set(fallback)}>
+					{#if inherited && hub !== undefined}
+						<Button variant="default" unifiedSize="sm" onclick={() => onchange(undefined)}>
 							Use the instance setting
 						</Button>
 					{/if}

@@ -334,7 +334,9 @@
 					onchange={(p) => setPatch(name, p)}
 					hub={draft.get(name)?.hub}
 					savedHub={data?.overrides[name]?.hub}
-					inheritedHub={role ? data?.instance_hub[name] : undefined}
+					inheritedHub={role && data && Object.hasOwn(data.instance_hub, name)
+						? data.instance_hub[name]
+						: undefined}
 					roleLabel={draft.get(name)?.label?.trim() || role?.label || name}
 					onhubchange={(h) => setHub(name, h)}
 				/>
