@@ -44,11 +44,19 @@ const ALL_VISIBLE: RoleVisibility = {
 	workers: true
 }
 
+/** How many capabilities let the role pick scripts. */
+export function pickingWays(caps: RoleCapabilities): number {
+	return [
+		caps.flows !== 'none',
+		caps.apps !== 'none',
+		caps.manage_schedules,
+		caps.manage_triggers
+	].filter(Boolean).length
+}
+
 /** Mirrors `RoleCapabilities::picks_scripts`: only such a role without code gets Hub scripts. */
 export function picksScripts(caps: RoleCapabilities): boolean {
-	return (
-		caps.flows !== 'none' || caps.apps !== 'none' || caps.manage_schedules || caps.manage_triggers
-	)
+	return pickingWays(caps) > 0
 }
 
 /** What a role without code may use from the Hub, as `EffectiveRole::hub_allowance` decides:

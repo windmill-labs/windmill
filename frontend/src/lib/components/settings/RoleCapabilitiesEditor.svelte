@@ -13,6 +13,7 @@
 	import {
 		capabilitiesError,
 		isEmptyPatch,
+		pickingWays,
 		resolveCapabilities,
 		VISIBILITY_KEYS
 	} from '$lib/workspaceRoles'
@@ -82,11 +83,11 @@
 	}
 
 	function update(path: string, value: boolean | AuthorLevel | undefined) {
-		// A role that starts composing gets every Hub integration, unless some layer already says
-		// what it gets. Unset allows nothing, so roles stored before the setting stay closed. Read
-		// before `onchange`, which `effective` follows at once.
-		const startsComposing =
-			value === 'compose' && effective.flows === 'none' && effective.apps === 'none'
+		// A role gaining a way to pick scripts gets every Hub integration, unless some layer already
+		// says what it gets. Unset allows nothing, so roles stored before the setting stay closed.
+		// Per capability, since a new role already manages schedules and triggers. Read before
+		// `onchange`, which `effective` follows at once.
+		const before = pickingWays(effective)
 		const next: RoleCapabilitiesPatch = structuredClone($state.snapshot(patch))
 		if (path.startsWith('visibility.')) {
 			const vis = { ...(next.visibility ?? {}) }
@@ -101,7 +102,8 @@
 			;(next as Record<string, unknown>)[path] = value
 		}
 		onchange?.(next)
-		if (startsComposing && hub === undefined && inheritedHub === undefined) onhubchange?.('all')
+		const gains = pickingWays(resolveCapabilities(base, next, baseSetsFork)) > before
+		if (gains && hub === undefined && inheritedHub === undefined) onhubchange?.('all')
 	}
 
 	function resetAll() {

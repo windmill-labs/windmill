@@ -169,8 +169,7 @@
 </script>
 
 {#snippet icon(name: string)}
-	<!-- The fallback icon ignores its size. -->
-	<div class="shrink-0 [&_svg]:size-4">
+	<div class="shrink-0">
 		<IconedResourceType {name} silent height="16px" width="16px" />
 	</div>
 {/snippet}

@@ -264,7 +264,7 @@ impl HubNaming {
         let metas = if ids.is_empty() {
             Ok(Default::default())
         } else {
-            crate::utils::hub_script_meta(&ids).await
+            crate::utils::hub_script_meta(db, &ids).await
         };
         Ok(Self(Some(RestrictedNaming { allowance, metas })))
     }

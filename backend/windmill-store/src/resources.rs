@@ -2249,22 +2249,16 @@ async fn update_resource(
             .as_ref(),
     )
     .await?;
-    // The value an agent write checks: the new one, or the stored one a retype into an agent keeps.
-    let checked = match &ns.value {
-        Some(v) => serde_json::from_str(v.get()).ok(),
-        None if authed.is_operator && ns.resource_type.as_deref() == Some("ai_agent") => {
-            sqlx::query_scalar!(
-                "SELECT value FROM resource WHERE workspace_id = $1 AND path = $2",
-                &w_id,
-                path
-            )
-            .fetch_optional(&db)
-            .await?
-            .flatten()
-        }
-        None => None,
-    };
-    let hub = agent_hub_naming(&authed, &db, &w_id, checked.as_ref()).await?;
+    let hub = agent_hub_naming(
+        &authed,
+        &db,
+        &w_id,
+        ns.value
+            .as_deref()
+            .and_then(|v| serde_json::from_str(v.get()).ok())
+            .as_ref(),
+    )
+    .await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2364,43 +2358,25 @@ async fn update_resource(
     }
 
     lock_resource_row(&mut tx, &w_id, path).await?;
-    let current = sqlx::query!(
-        "SELECT resource_type, value AS \"value: sqlx::types::Json<Box<RawValue>>\"
-         FROM resource WHERE workspace_id = $1 AND path = $2",
+    let current = sqlx::query_scalar!(
+        "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2",
         &w_id,
         path
     )
     .fetch_optional(&mut *tx)
     .await?;
-    let resource_type = ns
-        .resource_type
-        .clone()
-        .or_else(|| current.as_ref().map(|c| c.resource_type.clone()));
-    // Retyping a resource into an agent makes its value an agent's, identity included, so it is
-    // resolved as a written one is.
-    let retyped = ns.resource_type.as_deref() == Some("ai_agent")
-        && current
-            .as_ref()
-            .is_some_and(|c| c.resource_type != "ai_agent");
-    let nvalue = match &ns.value {
-        Some(v) => Some(v.clone()),
-        None if retyped => {
-            let stored = current.and_then(|c| c.value).map(|v| v.0);
-            // The Hub was asked about the value read before the lock; a value changed since
-            // would be written unchecked.
-            let now = stored
-                .as_ref()
-                .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
-            if authed.is_operator && now != checked {
-                return Err(Error::BadRequest(
-                    "The resource changed while it was being retyped. Try again.".to_string(),
-                ));
-            }
-            stored
-        }
-        None => None,
-    };
-    if let Some(nvalue) = nvalue {
+    let resource_type = ns.resource_type.clone().or_else(|| current.clone());
+    // Retyping into an agent makes the value an agent's, identity and Hub tools included, which
+    // is resolved from the value the request carries.
+    if ns.value.is_none()
+        && ns.resource_type.as_deref() == Some("ai_agent")
+        && current.as_deref().is_some_and(|t| t != "ai_agent")
+    {
+        return Err(Error::BadRequest(
+            "Send the value when changing a resource's type to ai_agent".to_string(),
+        ));
+    }
+    if let Some(nvalue) = ns.value.clone() {
         let nvalue = if resource_type.as_deref() == Some("ai_agent") {
             resolve_agent_raw_value(
                 &mut tx,

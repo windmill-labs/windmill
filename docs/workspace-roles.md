@@ -56,7 +56,7 @@ What the role allows, when it lacks `code`:
 - nothing when no layer sets anything. Absence is closed on purpose: a role stored, applied from a
   settings file or reconciled from an instance config written before the setting existed carries
   none, and must not gain the Hub from that. The role editors write `"all"` when a role starts
-  composing with nothing set, which is how a new composing role gets every integration.
+  picking scripts with nothing set, which is how such a new role gets every integration.
 
 The rule reads it through `caller_hub_allowance`, from the role caches. It is not a capability:
 only this rule reads it.

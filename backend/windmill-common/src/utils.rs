@@ -688,15 +688,14 @@ lazy_static::lazy_static! {
         quick_cache::sync::Cache::new(10_000);
 }
 
-static INSTANCE_UID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
 const HUB_SCRIPT_META_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The Hub's metadata of each known version in `ids`; unknown ones are left out. Cached per version
 /// for [`HUB_SCRIPT_META_TTL`], so an unapproval takes up to that long to be seen.
-///
-/// The `X-uid` it sends is read from memory, so a server that never read its uid yet sends none.
-pub async fn hub_script_meta(ids: &[i32]) -> Result<std::collections::HashMap<i32, HubScriptMeta>> {
+pub async fn hub_script_meta(
+    db: &DB,
+    ids: &[i32],
+) -> Result<std::collections::HashMap<i32, HubScriptMeta>> {
     let hub = (**crate::HUB_BASE_URL.load()).clone();
     let mut out = std::collections::HashMap::new();
     let mut missing = vec![];
@@ -711,7 +710,8 @@ pub async fn hub_script_meta(ids: &[i32]) -> Result<std::collections::HashMap<i3
     if missing.is_empty() {
         return Ok(out);
     }
-    let mut found = fetch_hub_script_meta(&hub, &missing).await?;
+    let uid = get_license_id_or_uid(db).await.ok();
+    let mut found = fetch_hub_script_meta(&hub, &missing, uid.clone()).await?;
     if hub != crate::DEFAULT_HUB_BASE_URL {
         // Same fallback as the script fetch: low ids a private Hub lacks are public Hub scripts.
         let public: Vec<i32> = missing
@@ -721,7 +721,7 @@ pub async fn hub_script_meta(ids: &[i32]) -> Result<std::collections::HashMap<i3
             })
             .collect();
         if !public.is_empty() {
-            found.extend(fetch_hub_script_meta(crate::DEFAULT_HUB_BASE_URL, &public).await?);
+            found.extend(fetch_hub_script_meta(crate::DEFAULT_HUB_BASE_URL, &public, uid).await?);
         }
     }
     let now = std::time::Instant::now();
@@ -738,11 +738,11 @@ fn hub_meta_err(hub: &str, what: &str, e: impl Display) -> Error {
     Error::BadGateway(what.to_string())
 }
 
-async fn fetch_hub_script_meta(hub: &str, ids: &[i32]) -> Result<Vec<HubScriptMeta>> {
-    let uid = match (**LICENSE_KEY_ID.load()).clone() {
-        id if !id.is_empty() => Some(id),
-        _ => INSTANCE_UID.get().cloned(),
-    };
+async fn fetch_hub_script_meta(
+    hub: &str,
+    ids: &[i32],
+    uid: Option<String>,
+) -> Result<Vec<HubScriptMeta>> {
     let mut out = vec![];
     for chunk in ids.chunks(100) {
         let resp = hub_request(
@@ -812,7 +812,6 @@ pub async fn get_instance_uid<'c, E: sqlx::Executor<'c, Database = Postgres>>(
     .await?;
 
     let uid = serde_json::from_value::<String>(uid_value).map_err(to_anyhow)?;
-    let _ = INSTANCE_UID.set(uid.clone());
 
     Ok(uid)
 }
