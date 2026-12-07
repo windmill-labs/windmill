@@ -1502,6 +1502,9 @@ pub async fn install_bun_lockfile(
         if let Some(registry) = registry_env.as_ref() {
             cmd.env("NPM_CONFIG_REGISTRY", registry);
         }
+        if let Some(retries) = crate::worker::BUN_CONFIG_HTTP_RETRY_COUNT.as_ref() {
+            cmd.env("BUN_CONFIG_HTTP_RETRY_COUNT", retries);
+        }
         cmd.args(&args)
             .args(extra_args)
             .stdout(Stdio::piped())

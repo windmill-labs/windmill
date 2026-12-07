@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::bun_executor::{write_bun_registry_config, BUN_CONFIG_FILE, BUN_NPMRC_FILE};
-use crate::worker::non_empty_env;
+use crate::worker::{non_empty_env, uv_http_envs, BUN_CONFIG_HTTP_RETRY_COUNT};
 use crate::{
     BUN_CACHE_DIR, BUN_PATH, HOME_ENV, INDEX_CERT, NATIVE_CERT, PATH_ENV, PROXY_ENVS, TRUSTED_HOST,
-    UV_CACHE_DIR, UV_HTTP_TIMEOUT,
+    UV_CACHE_DIR,
 };
 use windmill_common::worker::write_file;
 
@@ -403,9 +403,7 @@ async fn prepare_python_deps_standalone(
         "UV_INDEX_STRATEGY".to_string(),
         configured(&registry.uv_index_strategy).unwrap_or_else(|| PY_INDEX_STRATEGY.to_string()),
     );
-    if let Some(timeout) = UV_HTTP_TIMEOUT.as_ref() {
-        common_uv_envs.insert("UV_HTTP_TIMEOUT".to_string(), timeout.to_string());
-    }
+    common_uv_envs.extend(uv_http_envs().map(|(k, v)| (k.to_string(), v.to_string())));
     if let Some(cert_path) = index_ca_bundle() {
         // uv has no `--cert` on `venv`/`pip install` (astral-sh/uv#6715), so a custom CA bundle
         // reaches it through SSL_CERT_FILE, as in the job path. It replaces uv's own roots rather
@@ -556,6 +554,9 @@ pub fn get_simple_bun_proc_envs() -> HashMap<String, String> {
     // Bun reads none of the spellings uv does, so a custom CA reaches `bun install` only here.
     if let Some(cert_path) = non_empty_env("NODE_EXTRA_CA_CERTS").or_else(index_ca_bundle) {
         envs.insert("NODE_EXTRA_CA_CERTS".to_string(), cert_path);
+    }
+    if let Some(retries) = BUN_CONFIG_HTTP_RETRY_COUNT.as_ref() {
+        envs.insert("BUN_CONFIG_HTTP_RETRY_COUNT".to_string(), retries.clone());
     }
     envs
 }
