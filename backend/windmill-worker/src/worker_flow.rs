@@ -34,7 +34,10 @@ use sqlx::types::Json;
 use sqlx::{Acquire, FromRow, Postgres, Transaction};
 use tracing::instrument;
 use uuid::Uuid;
-use windmill_common::auth::get_job_perms;
+use windmill_common::auth::{
+    create_token_for_owner, ephemeral_script_token_label, get_job_perms, job_token_expiry_secs,
+    job_token_runs_as,
+};
 #[cfg(feature = "benchmark")]
 use windmill_common::bench::BenchmarkIter;
 use windmill_common::cache::{self, RawData};
@@ -487,6 +490,8 @@ pub async fn update_flow_status_after_job_completion_internal(
         is_ai_agent_step: bool,
         omit_output_from_conversation: bool,
     }
+    let flow_client;
+    let mut client = client;
     let (
         should_continue_flow,
         flow_job,
@@ -502,12 +507,15 @@ pub async fn update_flow_status_after_job_completion_internal(
     ) = {
         // tracing::debug!("UPDATE FLOW STATUS: {flow:?} {success} {result:?} {w_id} {depth}");
 
-        let (job_kind, script_hash, old_status, raw_flow) = sqlx::query!(
+        let (job_kind, script_hash, old_status, raw_flow, flow_identity) = sqlx::query!(
              "SELECT
                  kind AS \"job_kind!: JobKind\",
                  runnable_id AS \"script_hash: ScriptHash\",
                  flow_status AS \"flow_status!: Json<Box<RawValue>>\",
-                 raw_flow AS \"raw_flow: Json<Box<RawValue>>\"
+                 raw_flow AS \"raw_flow: Json<Box<RawValue>>\",
+                 permissioned_as,
+                 permissioned_as_email,
+                 created_by
              FROM v2_job INNER JOIN v2_job_status ON v2_job.id = v2_job_status.id WHERE v2_job.id = $1 AND v2_job.workspace_id = $2 LIMIT 1",
              flow,
              w_id
@@ -529,8 +537,29 @@ pub async fn update_flow_status_after_job_completion_internal(
                      ))
                  })?,
                  record.raw_flow,
+                 (record.permissioned_as, record.permissioned_as_email, record.created_by),
              ))
          })?;
+
+        // `client` carries the token of the step that completed, which runs as the identity it
+        // was deployed on behalf of: the flow's own expressions run as the flow.
+        let (permissioned_as, email, created_by) = flow_identity;
+        if !job_token_runs_as(&client.token, &permissioned_as, &email) {
+            let token = create_token_for_owner(
+                db,
+                w_id,
+                &permissioned_as,
+                &ephemeral_script_token_label(&permissioned_as, &created_by),
+                job_token_expiry_secs(db, w_id).await,
+                &email,
+                &flow,
+                None,
+                Some(format!("job-span-{flow}")),
+            )
+            .await?;
+            flow_client = AuthedClient { token, ..client.clone() };
+            client = &flow_client;
+        }
 
         let flow_data =
             cache::job::fetch_flow_or_preview(db, w_id, &job_kind, script_hash, &flow, raw_flow)
