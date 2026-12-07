@@ -115,7 +115,7 @@ fn job_run_url(base_url: &str, job_id: &uuid::Uuid, workspace_id: &str) -> Optio
 #[derive(Debug, PartialEq)]
 struct ChangedItem {
     change: String,
-    kind: &'static str,
+    kind: String,
     path: String,
     lockfile_only: bool,
 }
@@ -127,7 +127,7 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 /// Maps a file path from the CLI's sync output to `(kind, item path, is a lockfile)`,
 /// following the CLI's repo layout (`getTypeStrFromPath`). A path it does not
 /// recognize stays a file of its own, so nothing in the diff is ever hidden.
-fn item_of_path(path: &str) -> (&'static str, String, bool) {
+fn item_of_path(path: &str) -> (String, String, bool) {
     const FOLDER_SUFFIXES: &[(&str, &str)] = &[
         (".flow", "flow"),
         ("__flow", "flow"),
@@ -147,12 +147,26 @@ fn item_of_path(path: &str) -> (&'static str, String, bool) {
             if let Some(name) = seg.strip_suffix(suffix).filter(|n| !n.is_empty()) {
                 let mut item = segments[..i].to_vec();
                 item.push(name);
-                return (kind, item.join("/"), false);
+                return (kind.to_string(), item.join("/"), false);
             }
         }
     }
+    // `migrations/datatable/<datatable>/<timestamp>_<name>.(up|down).sql`: both
+    // halves are one migration (the CLI's `parseDatatableMigrationPath`).
+    if let ["migrations", "datatable", datatable, file] = segments.as_slice() {
+        if let Some(name) = file
+            .strip_suffix(".up.sql")
+            .or_else(|| file.strip_suffix(".down.sql"))
+        {
+            return (
+                "datatable migration".into(),
+                format!("{datatable}/{name}"),
+                false,
+            );
+        }
+    }
     if path.starts_with("dependencies/") {
-        return ("workspace dependencies", path, false);
+        return ("workspace dependencies".into(), path, false);
     }
     let dir = dir.join("/");
     let join = |name: &[&str]| {
@@ -166,7 +180,7 @@ fn item_of_path(path: &str) -> (&'static str, String, bool) {
     let parts: Vec<&str> = base.split('.').collect();
     let n = parts.len();
     if n >= 4 && parts[n - 3] == "resource" && parts[n - 2] == "file" {
-        return ("resource", join(&parts[..n - 3]), false);
+        return ("resource".into(), join(&parts[..n - 3]), false);
     }
     if n >= 2 && SCRIPT_EXTENSIONS.contains(&parts[n - 1]) {
         // A language qualifier (`q.pg.sql`, `s.bun.ts`) belongs to the extension,
@@ -181,27 +195,27 @@ fn item_of_path(path: &str) -> (&'static str, String, bool) {
                 _ => false,
             };
         let ext_len = if qualified { 2 } else { 1 };
-        return ("script", join(&parts[..n - ext_len]), false);
+        return ("script".into(), join(&parts[..n - ext_len]), false);
     }
     if n >= 3 && matches!(parts[n - 1], "yaml" | "yml" | "json" | "lock") {
         let is_lock = parts[n - 1] == "lock";
         let kind = match parts[n - 2] {
-            "meta" if parts[n - 3] == "folder" => return ("folder", dir, false),
-            "script" | "playbook" => "script",
-            "variable" => "variable",
-            "resource" => "resource",
-            "resource-type" => "resource type",
-            "app" => "app",
-            "custom_path" => "custom path",
-            "schedule" => "schedule",
-            "user" => "user",
-            "group" => "group",
-            t if t.ends_with("_trigger") => "trigger",
-            _ => return ("file", path, false),
+            "meta" if parts[n - 3] == "folder" => return ("folder".into(), dir, false),
+            "script" | "playbook" => "script".into(),
+            "variable" => "variable".into(),
+            "resource" => "resource".into(),
+            "resource-type" => "resource type".into(),
+            "app" => "app".into(),
+            "custom_path" => "custom path".into(),
+            "schedule" => "schedule".into(),
+            "user" => "user".into(),
+            "group" => "group".into(),
+            t if t.ends_with("_trigger") => t.replace('_', " "),
+            _ => return ("file".into(), path, false),
         };
         return (kind, join(&parts[..n - 2]), is_lock);
     }
-    ("file", path, false)
+    ("file".into(), path, false)
 }
 
 /// Collapses the per-file changes into one entry per item, sorted by kind then path.
@@ -227,7 +241,7 @@ fn group_changes(changes: &[(String, String)]) -> Vec<ChangedItem> {
             }),
         }
     }
-    items.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
+    items.sort_by(|a, b| (&a.kind, &a.path).cmp(&(&b.kind, &b.path)));
     items
 }
 
@@ -351,29 +365,41 @@ mod git_sync_check_tests {
             c("deleted", "f/a/dash.raw_app/index.tsx"),
             c("added", "f/a/new.py"),
             c("edited", "f/a/new.script.yaml"),
-            c("edited", "f/a/hook.http_trigger.yaml"),
+            c("deleted", "f/a/hook.http_trigger.yaml"),
+            c("added", "f/a/hook.kafka_trigger.yaml"),
             c("edited", "f/a/folder.meta.yaml"),
             c("edited", "locks/x.lock"),
+            c("added", "migrations/datatable/main/17_init.up.sql"),
+            c("added", "migrations/datatable/main/17_init.down.sql"),
         ]);
         let got: Vec<_> = items
             .iter()
-            .map(|i| (i.change.as_str(), i.kind, i.path.as_str(), i.lockfile_only))
+            .map(|i| {
+                (
+                    i.change.as_str(),
+                    i.kind.as_str(),
+                    i.path.as_str(),
+                    i.lockfile_only,
+                )
+            })
             .collect();
         assert_eq!(
             got,
             vec![
+                ("added", "datatable migration", "main/17_init", false),
                 ("edited", "file", "locks/x.lock", false),
                 ("added", "flow", "f/a/nightly", false),
                 ("edited", "folder", "f/a", false),
+                ("deleted", "http trigger", "f/a/hook", false),
+                ("added", "kafka trigger", "f/a/hook", false),
                 ("deleted", "raw app", "f/a/dash", false),
                 ("edited", "script", "f/a/charge", false),
                 ("edited", "script", "f/a/deps", true),
                 ("edited", "script", "f/a/new", false),
                 ("edited", "script", "f/a/query", false),
-                ("edited", "trigger", "f/a/hook", false),
             ]
         );
-        assert_eq!(change_count(&items, 14), "9 changes (14 files)");
+        assert_eq!(change_count(&items, 17), "11 changes (17 files)");
     }
 
     #[test]
