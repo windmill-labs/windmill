@@ -30,7 +30,7 @@ use crate::{
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables,
         read_result, resolve_nsjail_tmp_mount_block, script_envars, script_overrides,
-        start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
+        start_child_process, JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::{self},
@@ -1138,6 +1138,10 @@ async fn install<'a>(
 
     let jailed = !cfg!(windows) && is_sandboxing_enabled();
     let job_dir = args.job_dir.to_owned();
+    // A package build runs package code: its /tmp is a directory of its own, discarded
+    // afterwards, rather than the job dir.
+    let install_tmp = JobStagingDir::new(&job_dir, "r-install").await?;
+    let install_tmp_path = install_tmp.path.clone();
     let rscript = runtime.rscript.clone();
     let lib_root_c = lib_root.clone();
 
@@ -1149,6 +1153,7 @@ async fn install<'a>(
         *R_CONCURRENT_DOWNLOADS,
         move |dependency| {
             let job_dir = job_dir.clone();
+            let install_tmp = install_tmp_path.clone();
             // pkg_outer is the wrapper dir mounted rw at /install inside nsjail.
             // renv creates /install/{pkg}/ inside it via staged rename.
             let pkg_outer = dependency
@@ -1161,7 +1166,7 @@ async fn install<'a>(
             let mut cmd = if jailed {
                 let nsjail_proto = format!("{}.install.config.proto", Uuid::new_v4());
                 let config_content = NSJAIL_CONFIG_INSTALL_R_CONTENT
-                    .replace("{JOB_DIR}", &job_dir)
+                    .replace("{STAGING_DIR}", &install_tmp)
                     .replace("{PKG_DIR}", &pkg_outer)
                     .replace("{LIB_ROOT}", &lib_root_c)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
@@ -1173,7 +1178,12 @@ async fn install<'a>(
                     &config_content,
                 )?;
                 let mut cmd = Command::new(NSJAIL_PATH.as_str());
-                cmd.args(vec!["--config", &nsjail_proto, "--", rscript.as_str()]);
+                cmd.args(vec![
+                    "--config",
+                    &format!("{job_dir}/{nsjail_proto}"),
+                    "--",
+                    rscript.as_str(),
+                ]);
                 cmd
             } else {
                 Command::new(rscript.as_str())
@@ -1183,7 +1193,7 @@ async fn install<'a>(
             let install_verbose_r = if install_verbose { "TRUE" } else { "FALSE" };
             let install_lib = if jailed { "/install".to_string() } else { pkg_outer.clone() };
             cmd.env_clear()
-                .current_dir(&job_dir)
+                .current_dir(&install_tmp)
                 .env("PATH", PATH_ENV.as_str())
                 // On Windows, renv needs SystemRoot (winsock init — without it DNS
                 // and sockets fail) and LOCALAPPDATA (its cache root) to install.
@@ -1232,6 +1242,7 @@ async fn install<'a>(
         args.conn,
     )
     .await?;
+    drop(install_tmp);
 
     Ok(lib_dirs)
 }

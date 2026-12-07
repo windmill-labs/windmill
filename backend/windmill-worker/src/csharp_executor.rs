@@ -27,7 +27,7 @@ use windmill_queue::CanceledBy;
 use crate::{
     common::{
         build_command_with_isolation, check_executor_binary_exists, create_args_and_out_file,
-        get_reserved_variables, read_result, resolve_nsjail_timeout,
+        ensure_regular_job_files, get_reserved_variables, read_result, resolve_nsjail_timeout,
         resolve_nsjail_tmp_mount_block, script_envars, start_child_process, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang,
@@ -44,6 +44,11 @@ use windmill_common::client::AuthedClient;
 
 #[cfg(all(windows, feature = "csharp"))]
 use crate::SYSTEM_ROOT;
+
+#[cfg(all(unix, feature = "csharp"))]
+const CSHARP_BUILD_OUTPUT: &str = "out/Main";
+#[cfg(all(windows, feature = "csharp"))]
+const CSHARP_BUILD_OUTPUT: &str = "out/Main.exe";
 
 #[cfg(feature = "csharp")]
 const NSJAIL_CONFIG_RUN_CSHARP_CONTENT: &str = include_str!("../nsjail/run.csharp.config.proto");
@@ -585,10 +590,19 @@ async fn build_cs_proj(
     }
 
     let bin_path = format!("{}/{hash}", *CSHARP_CACHE_DIR);
-    #[cfg(unix)]
-    let target = format!("{job_dir}/out/Main");
-    #[cfg(windows)]
-    let target = format!("{job_dir}/out/Main.exe");
+    // The build ran package code with the job dir writable: its output is taken only if it
+    // is a regular file there, as it is then cached and mounted into the run, and so are the
+    // files the worker writes into the job dir after it.
+    ensure_regular_job_files(
+        job_dir,
+        &[
+            CSHARP_BUILD_OUTPUT,
+            "args.json",
+            "result.json",
+            "run.config.proto",
+        ],
+    )?;
+    let target = format!("{job_dir}/{CSHARP_BUILD_OUTPUT}");
 
     match save_cache(
         &bin_path,

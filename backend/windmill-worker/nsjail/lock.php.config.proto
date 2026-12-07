@@ -7,7 +7,7 @@ time_limit: {TIMEOUT}
 
 disable_rl: true
 
-cwd: "{JOB_DIR}"
+cwd: "{STAGING_DIR}"
 
 clone_newnet: false
 clone_newuser: {CLONE_NEWUSER}
@@ -93,10 +93,11 @@ mount {
 
 {TMP_MOUNT_BLOCK}
 
-# composer.json/composer.lock live here and vendor/ is written here; cwd of composer
+# composer.json/composer.lock live here and vendor/ is written here; cwd of composer.
+# A directory of its own, not the job dir: the worker takes back vendor/ and composer.lock.
 mount {
-    src: "{JOB_DIR}"
-    dst: "{JOB_DIR}"
+    src: "{STAGING_DIR}"
+    dst: "{STAGING_DIR}"
     is_bind: true
     rw: true
 }

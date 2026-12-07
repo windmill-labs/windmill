@@ -3,7 +3,7 @@ use itertools::Itertools;
 use regex::Regex;
 use serde_json::value::RawValue;
 use std::{collections::HashMap, path::Path, process::Stdio};
-use tokio::{fs::File, io::AsyncReadExt, process::Command};
+use tokio::process::Command;
 use uuid::Uuid;
 use windmill_common::{
     error::{self, to_anyhow, Result},
@@ -21,8 +21,8 @@ use crate::common::DEV_CONF_NSJAIL;
 use crate::{
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables,
-        read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars,
-        start_child_process, MaybeLock, OccupancyMetrics,
+        read_regular_file, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
+        script_envars, start_child_process, JobStagingDir, MaybeLock, OccupancyMetrics,
     },
     handle_child::handle_child,
     is_sandboxing_enabled, COMPOSER_CACHE_DIR, COMPOSER_PATH, DISABLE_NUSER, NSJAIL_PATH, PATH_ENV,
@@ -213,10 +213,13 @@ pub async fn composer_install(
         });
     }
 
-    write_file(job_dir, "composer.json", &requirements)?;
+    // composer runs package code (plugins, scripts) in a directory of its own: the worker
+    // takes back vendor/ and composer.lock from it, and nothing else reaches job_dir.
+    let staging = JobStagingDir::new(job_dir, "composer").await?;
+    write_file(&staging.path, "composer.json", &requirements)?;
 
     if let Some(lock) = lock.as_ref() {
-        write_file(job_dir, "composer.lock", lock)?;
+        write_file(&staging.path, "composer.lock", lock)?;
     }
 
     // `composer install` runs the plugin and script code of installed packages, so
@@ -252,7 +255,7 @@ pub async fn composer_install(
             "lock.config.proto",
             NSJAIL_CONFIG_LOCK_PHP_CONTENT
                 .replace("{TIMEOUT}", &nsjail_timeout)
-                .replace("{JOB_DIR}", job_dir)
+                .replace("{STAGING_DIR}", &staging.path)
                 .replace("{COMPOSER_CACHE_DIR}", &*COMPOSER_CACHE_DIR)
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
@@ -260,7 +263,7 @@ pub async fn composer_install(
                 .replace("#{DEV}", DEV_CONF_NSJAIL)
                 .replace(
                     "{TMP_MOUNT_BLOCK}",
-                    &resolve_nsjail_tmp_mount_block(job_dir).await,
+                    &resolve_nsjail_tmp_mount_block(&staging.path).await,
                 )
                 .as_str(),
         )?;
@@ -299,7 +302,7 @@ pub async fn composer_install(
     } else {
         let mut child_cmd = Command::new(&*COMPOSER_PATH);
         child_cmd
-            .current_dir(job_dir)
+            .current_dir(&staging.path)
             .env("COMPOSER_HOME", &*COMPOSER_CACHE_DIR)
             .args(composer_args)
             .stdout(Stdio::piped())
@@ -337,13 +340,12 @@ pub async fn composer_install(
     let freshly_resolved = lock.is_none();
     let resolved_lock = match lock {
         Some(l) => l,
-        None => {
-            let mut lock_content = String::new();
-            let mut lock_file = File::open(format!("{job_dir}/composer.lock")).await?;
-            lock_file.read_to_string(&mut lock_content).await?;
-            lock_content
-        }
+        None => read_regular_file(&staging.entry("composer.lock")).await?,
     };
+    take_vendor_dir(&staging.entry("vendor"), &format!("{job_dir}/vendor")).await?;
+    drop(staging);
+    write_file(job_dir, "composer.json", &requirements)?;
+    write_file(job_dir, "composer.lock", &resolved_lock)?;
 
     // Save the freshly installed vendor/ to the cache for future executions.
     if !*COMPOSER_VENDOR_CACHE_DISABLED {
@@ -385,6 +387,19 @@ pub async fn composer_install(
     Ok(format!(
         "{requirements}{COMPOSER_LOCK_SPLIT}{resolved_lock}"
     ))
+}
+
+/// Moves the vendor dir composer installed into the job dir, if it is a real directory. Its
+/// content is the installed packages' own and is mounted as such into the run.
+async fn take_vendor_dir(src: &str, dst: &str) -> Result<()> {
+    match tokio::fs::symlink_metadata(src).await {
+        Ok(m) if m.is_dir() => Ok(tokio::fs::rename(src, dst).await?),
+        Ok(_) => Err(error::Error::ExecutionErr(
+            "composer install left a vendor entry that is not a directory".to_string(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn generate_resource_class(rt_name: &str, arg_name: &str) -> String {
