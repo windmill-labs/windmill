@@ -5629,7 +5629,7 @@ pub async fn start_worker(
 
 /// The command of a dedicated bun (or node) process running `wrapper.mjs` from `job_dir`.
 /// Jailed, the run profile binds the job dir's files under `/tmp/<lang>`, plus `extra_files`
-/// (a runner group's scripts), and sets no time limit.
+/// (a runner group's scripts), over a `/tmp` on the worker's disk, and sets no time limit.
 #[cfg(feature = "private")]
 pub(crate) async fn dedicated_bun_command<'a>(
     job_dir: &str,
@@ -5668,8 +5668,9 @@ pub(crate) async fn dedicated_bun_command<'a>(
     if !jailed {
         return Ok(DedicatedCommand::direct(program, args, envs));
     }
-    let cmd = DedicatedCommand::jailed(program, args)?;
+    let mut cmd = DedicatedCommand::jailed(program, args)?;
     touch_job_io_files(job_dir)?;
+    let tmp_mount = cmd.jail_tmp(job_dir).await;
     let extra_mounts = extra_files
         .iter()
         .map(|f| {
@@ -5694,10 +5695,7 @@ pub(crate) async fn dedicated_bun_command<'a>(
             .replace("{SHARED_MOUNT}", &extra_mounts)
             .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
             .replace("#{DEV}", DEV_CONF_NSJAIL)
-            .replace(
-                "{TMP_MOUNT_BLOCK}",
-                &resolve_nsjail_tmp_mount_block(job_dir).await,
-            )
+            .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
             .replace("{TIMEOUT}", "0")
             .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
     )?;
