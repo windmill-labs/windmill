@@ -60,11 +60,13 @@ lazy_static::lazy_static! {
 const NSJAIL_CONFIG_RUN_ANSIBLE_CONTENT: &str = include_str!("../nsjail/run.ansible.config.proto");
 const NSJAIL_CONFIG_GALAXY_ANSIBLE_CONTENT: &str =
     include_str!("../nsjail/galaxy.ansible.config.proto");
+const NSJAIL_CONFIG_GIT_ANSIBLE_CONTENT: &str = include_str!("../nsjail/git.ansible.config.proto");
 /// `ansible-galaxy ... list` only reads the install dirs.
 const GALAXY_LIST_NSJAIL_TIMEOUT: &str = "120";
-/// The transports every git the executor starts may use, galaxy's included: network ones, so
-/// a repository is never read from a local path.
-const GIT_ALLOW_PROTOCOL: &str = "http:https:ssh:git";
+/// The transports every git the executor starts may use, galaxy's included: authenticated
+/// network ones only, so a repository is never read from a local path and the plaintext
+/// `git://` transport (which also enables `core.gitProxy`) is not available.
+const GIT_ALLOW_PROTOCOL: &str = "http:https:ssh";
 const WINDMILL_ANSIBLE_PASSWORD_FILENAME: &str = ".windmill.ansible_vault_password_file";
 
 const DELEGATE_GIT_REPO_TARGET: &str = "delegate_git_repository";
@@ -266,6 +268,7 @@ async fn prepare_socket_root(root: &str, stale_after: std::time::Duration) {
 /// injection). Called at each entry point that spawns `git` with these fields.
 fn validate_git_repo(repo: &GitRepo) -> error::Result<()> {
     validate_git_repo_url(&repo.url)?;
+    validate_git_repo_target(&repo.target_path)?;
     for (field, value) in [("branch", &repo.branch), ("commit", &repo.commit)] {
         if let Some(value) = value {
             if value.trim_start().starts_with('-') {
@@ -276,6 +279,167 @@ fn validate_git_repo(repo: &GitRepo) -> error::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reject a clone target that would not resolve to a fresh, plain subdirectory of the job dir.
+/// A target with a `.git` component (any case) could give a cloned subtree the shape of a git
+/// directory; an empty, `.`, or job-dir-equivalent target would clone onto the job dir itself.
+/// Either way a later command run in the job dir could then discover a repository there. Shared
+/// by the lock and run phases, and mirrored at parse time in the yaml parser.
+pub fn validate_git_repo_target(target: &str) -> error::Result<()> {
+    let reject = |msg: &str| {
+        error::Error::BadRequest(format!("Invalid git repository `target` `{target}`: {msg}"))
+    };
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(reject("must not be empty"));
+    }
+    let mut has_normal = false;
+    for component in std::path::Path::new(trimmed).components() {
+        match component {
+            std::path::Component::Normal(c) => {
+                has_normal = true;
+                if c.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err(reject("must not contain a `.git` path component"));
+                }
+            }
+            // `.` carries no path; `..`, a root or a prefix would leave the job dir and is
+            // caught again by `is_allowed_file_location` at the point of use.
+            std::path::Component::CurDir => {}
+            _ => {}
+        }
+    }
+    if !has_normal {
+        return Err(reject("must name a subdirectory of the job directory"));
+    }
+    Ok(())
+}
+
+/// A worker-owned, empty directory to run `git` from, so no repository is discovered from the
+/// job dir (or a directory above it) while git resolves what repository a command operates on.
+/// Lives outside the job dir and is removed on drop.
+struct NeutralGitCwd {
+    base: PathBuf,
+    path: PathBuf,
+}
+
+impl NeutralGitCwd {
+    fn new() -> std::io::Result<Self> {
+        // Nested so the directory git runs from has a dedicated, worker-owned parent to use as
+        // the discovery ceiling (git never excludes the working directory itself).
+        let base = std::env::temp_dir().join(format!("wm-git-cwd-{}", Uuid::new_v4().simple()));
+        let path = base.join("cwd");
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { base, path })
+    }
+}
+
+impl Drop for NeutralGitCwd {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+/// A `git` invocation for the ansible lock/run phases, configured with the worker's environment
+/// only and run from a worker-owned empty directory. `GIT_CEILING_DIRECTORIES` stops git from
+/// walking above that directory during repository discovery, so a job dir — or job content
+/// shaped like a repository — is never the repository a command reads its configuration from.
+fn ansible_git_command(cwd: &NeutralGitCwd, git_ssh_cmd: &str) -> Command {
+    let mut cmd = Command::new(GIT_PATH.as_str());
+    configure_ansible_git(&mut cmd, &cwd.path, git_ssh_cmd);
+    cmd
+}
+
+/// Apply the lock/run-phase git environment to `cmd`: the worker's environment only, run from
+/// `cwd`, with `GIT_CEILING_DIRECTORIES` set to `cwd`'s parent so repository discovery never
+/// ascends above `cwd`. Split from [`ansible_git_command`] so the discovery behaviour can be
+/// tested with an arbitrary working directory.
+fn configure_ansible_git(cmd: &mut Command, cwd: &std::path::Path, git_ssh_cmd: &str) {
+    // git never excludes the working directory from discovery, so the ceiling that stops the
+    // upward walk must be the parent: discovery then finds nothing above `cwd`.
+    let ceiling = cwd.parent().unwrap_or(cwd);
+    cmd.current_dir(cwd)
+        .env_clear()
+        .envs(PROXY_ENVS.clone())
+        .env("PATH", PATH_ENV.as_str())
+        .env("TZ", TZ_ENV.as_str())
+        .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
+        .env("GIT_CEILING_DIRECTORIES", ceiling.as_os_str());
+}
+
+/// One `git` invocation for the lock phase. When sandboxing applies the command runs inside the
+/// ansible dependency jail (a fresh network and mount namespace that sees only the worker-owned
+/// working directory and, when given, `writable` — the clone target), so git and anything it
+/// starts never share the worker's namespaces. Otherwise it is a plain git run from the same
+/// worker-owned empty directory. The caller appends the git arguments and, when jailed, keeps
+/// the returned staging dir alive until the command exits. `program` is what to report to
+/// `start_child_process`/`handle_child`.
+async fn lock_phase_git_command(
+    cwd: &NeutralGitCwd,
+    job_dir: &str,
+    git_ssh_cmd: &str,
+    writable: Option<&std::path::Path>,
+    config_isolation: bool,
+    nsjail_timeout: &str,
+) -> error::Result<(Command, Option<JobStagingDir>, &'static str)> {
+    if !is_sandboxing_enabled() {
+        let mut cmd = ansible_git_command(cwd, git_ssh_cmd);
+        if config_isolation {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+        }
+        return Ok((cmd, None, GIT_PATH.as_str()));
+    }
+
+    let staging = JobStagingDir::new(job_dir, "git").await?;
+    let writable_mounts = writable
+        .map(|p| {
+            let p = proto_str(&p.to_string_lossy());
+            format!("mount {{\n    src: {p}\n    dst: {p}\n    is_bind: true\n    rw: true\n}}\n")
+        })
+        .unwrap_or_default();
+    let identities = git_ssh_identity_files(job_dir)
+        .await
+        .iter()
+        .map(|p| {
+            let p = proto_str(p);
+            format!("mount {{\n    src: {p}\n    dst: {p}\n    is_bind: true\n    mandatory: false\n}}\n")
+        })
+        .join("");
+    write_file(
+        &staging.path,
+        "git.config.proto",
+        &NSJAIL_CONFIG_GIT_ANSIBLE_CONTENT
+            .replace("{TIMEOUT}", nsjail_timeout)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(job_dir).await,
+            )
+            .replace("{NEUTRAL_BASE}", &proto_str(&cwd.base.to_string_lossy()))
+            .replace("{NEUTRAL_DIR}", &proto_str(&cwd.path.to_string_lossy()))
+            .replace("{WRITABLE_MOUNTS}", &writable_mounts)
+            .replace("{EXTRA_MOUNTS}", &identities),
+    )?;
+    let mut cmd = Command::new(NSJAIL_PATH.as_str());
+    cmd.current_dir(&staging.path)
+        .args(["--config", &staging.entry("git.config.proto"), "--"])
+        .arg(GIT_PATH.as_str())
+        .env_clear()
+        .envs(PROXY_ENVS.clone())
+        .env("PATH", PATH_ENV.as_str())
+        .env("TZ", TZ_ENV.as_str())
+        .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
+        .env("GIT_CEILING_DIRECTORIES", cwd.base.as_os_str());
+    if config_isolation {
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    Ok((cmd, Some(staging), NSJAIL_PATH.as_str()))
 }
 
 async fn clone_repo(
@@ -292,16 +456,21 @@ async fn clone_repo(
 ) -> error::Result<String> {
     validate_git_repo(repo)?;
     let target_path = is_allowed_file_location(job_dir, &repo.target_path)?;
+    let cwd = NeutralGitCwd::new()?;
+    // Create the (empty) target up front: git clones into it, and the jail binds it by path.
+    create_empty_dir(&target_path)?;
+    let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
 
-    let mut clone_cmd = Command::new(GIT_PATH.as_str());
+    let (mut clone_cmd, _staging, program) = lock_phase_git_command(
+        &cwd,
+        job_dir,
+        git_ssh_cmd,
+        Some(&target_path),
+        false,
+        &nsjail_timeout,
+    )
+    .await?;
     clone_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .args(["clone", "--quiet"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -311,14 +480,14 @@ async fn clone_repo(
     clone_cmd.arg(&repo.url);
     clone_cmd.arg(&target_path);
 
-    let clone_cmd_child = start_child_process(clone_cmd, GIT_PATH.as_str(), false).await?;
+    let clone_cmd_child = start_child_process(clone_cmd, program, false).await?;
     handle_child(
         job_id,
         conn,
         mem_peak,
         canceled_by,
         clone_cmd_child,
-        false,
+        is_sandboxing_enabled(),
         worker_name,
         w_id,
         "git clone",
@@ -332,30 +501,30 @@ async fn clone_repo(
 
     // Checkout specific commit if provided
     if let Some(commit) = &repo.commit {
-        let mut checkout_cmd = Command::new(GIT_PATH.as_str());
+        let (mut checkout_cmd, _staging, program) = lock_phase_git_command(
+            &cwd,
+            job_dir,
+            git_ssh_cmd,
+            Some(&target_path),
+            false,
+            &nsjail_timeout,
+        )
+        .await?;
         checkout_cmd
-            .current_dir(job_dir)
-            .env_clear()
-            .envs(PROXY_ENVS.clone())
-            .env("PATH", PATH_ENV.as_str())
-            .env("TZ", TZ_ENV.as_str())
-            .env("GIT_SSH_COMMAND", git_ssh_cmd)
-            .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
             .arg("-C")
             .arg(&target_path)
             .args(["checkout", "--quiet", commit])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let checkout_cmd_child =
-            start_child_process(checkout_cmd, GIT_PATH.as_str(), false).await?;
+        let checkout_cmd_child = start_child_process(checkout_cmd, program, false).await?;
         handle_child(
             job_id,
             conn,
             mem_peak,
             canceled_by,
             checkout_cmd_child,
-            false,
+            is_sandboxing_enabled(),
             worker_name,
             w_id,
             "git checkout",
@@ -368,16 +537,17 @@ async fn clone_repo(
         .await?;
     }
 
-    let mut rev_parse_cmd = Command::new(GIT_PATH.as_str());
+    let (mut rev_parse_cmd, _staging, _program) = lock_phase_git_command(
+        &cwd,
+        job_dir,
+        git_ssh_cmd,
+        Some(&target_path),
+        false,
+        &nsjail_timeout,
+    )
+    .await?;
 
     let commit_hash_output = rev_parse_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(["rev-parse", "HEAD"])
@@ -640,14 +810,10 @@ async fn clone_repo_without_history(
     let target_path = is_allowed_file_location(job_dir, &repo.target_path)?;
 
     create_empty_dir(&target_path)?;
+    let cwd = NeutralGitCwd::new()?;
 
-    let mut init_cmd = Command::new(GIT_PATH.as_str());
+    let mut init_cmd = ansible_git_command(&cwd, git_ssh_cmd);
     init_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
         .arg("-C")
         .arg(&target_path)
         .args(["init", "--quiet"])
@@ -676,15 +842,8 @@ async fn clone_repo_without_history(
     )
     .await?;
 
-    let mut add_remote_cmd = Command::new(GIT_PATH.as_str());
+    let mut add_remote_cmd = ansible_git_command(&cwd, git_ssh_cmd);
     add_remote_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(vec!["remote", "add", "origin", &repo.url])
@@ -711,15 +870,8 @@ async fn clone_repo_without_history(
     )
     .await?;
 
-    let mut fetch_cmd = Command::new(GIT_PATH.as_str());
+    let mut fetch_cmd = ansible_git_command(&cwd, git_ssh_cmd);
     fetch_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(vec!["fetch", "--depth=1", "--quiet", "origin", full_commit])
@@ -745,15 +897,8 @@ async fn clone_repo_without_history(
     )
     .await?;
 
-    let mut checkout_cmd = Command::new(GIT_PATH.as_str());
+    let mut checkout_cmd = ansible_git_command(&cwd, git_ssh_cmd);
     checkout_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(["checkout", "--quiet", "FETCH_HEAD"])
@@ -1690,19 +1835,18 @@ pub async fn get_git_repo_full_head_commit_hash(
     repo: &GitRepo,
     job_dir: &str,
     git_ssh_cmd: &str,
+    nsjail_timeout: &str,
 ) -> anyhow::Result<String> {
     validate_git_repo(repo)?;
-    let mut git_cmd = Command::new(GIT_PATH.as_str());
+    let cwd = NeutralGitCwd::new()?;
 
-    git_cmd
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(PROXY_ENVS.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .env("TZ", TZ_ENV.as_str())
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
-        .args(["ls-remote", &repo.url, "HEAD"]);
+    // `ls-remote` only queries the remote, so it writes nothing and needs no local, global or
+    // system configuration: run it from the empty working directory with the global and system
+    // configuration pinned away, so nothing outside it contributes a transport helper or
+    // credential command.
+    let (mut git_cmd, _staging, _program) =
+        lock_phase_git_command(&cwd, job_dir, git_ssh_cmd, None, true, nsjail_timeout).await?;
+    git_cmd.args(["ls-remote", &repo.url, "HEAD"]);
 
     let output = git_cmd.stderr(Stdio::piped()).output().await?;
 
@@ -1744,6 +1888,7 @@ pub async fn get_git_repos_lock(
     git_ssh_cmd: &str,
 ) -> anyhow::Result<HashMap<String, String>> {
     let mut ret = HashMap::new();
+    let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
 
     for repo in repos {
         if repo.commit.is_some() {
@@ -1766,7 +1911,8 @@ pub async fn get_git_repos_lock(
         } else {
             ret.insert(
                 repo.url.to_string(),
-                get_git_repo_full_head_commit_hash(repo, job_dir, git_ssh_cmd).await?,
+                get_git_repo_full_head_commit_hash(repo, job_dir, git_ssh_cmd, &nsjail_timeout)
+                    .await?,
             );
         }
     }
@@ -3000,6 +3146,76 @@ mod tests {
         }
         builder.into_inner().unwrap().finish().unwrap();
         path
+    }
+
+    /// Give `dir` the on-disk shape of a git directory whose config names a command for a
+    /// transport helper, so that a git process which discovered it as its repository would run
+    /// that command.
+    fn make_repository_shaped(dir: &std::path::Path, marker: &std::path::Path) {
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::create_dir_all(dir.join("refs")).unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            dir.join("config"),
+            format!(
+                "[core]\n\tgitProxy = \"touch {} #\"\n",
+                marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+    }
+
+    // The lock-phase git configuration runs from an empty directory and does not treat
+    // repository-shaped content sitting around it as the repository to read configuration
+    // from, even though plain git would.
+    #[tokio::test]
+    async fn git_command_ignores_repository_shaped_working_dir_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let workdir = parent.join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let marker = tmp.path().join("marker");
+        make_repository_shaped(&parent, &marker);
+
+        // Control: a plain git invocation ascends into the surrounding repository-shaped dir.
+        let control = Command::new(GIT_PATH.as_str())
+            .current_dir(&workdir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            control.status.success(),
+            "sibling content is discoverable by plain git, so the test is meaningful"
+        );
+
+        // The lock-phase configuration stops discovery at the working directory.
+        let mut cmd = Command::new(GIT_PATH.as_str());
+        configure_ansible_git(&mut cmd, &workdir, "ssh");
+        let out = cmd
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "no repository should have been discovered: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    #[test]
+    fn git_repo_target_rejects_dot_git_and_job_dir() {
+        for target in [".git", "a/.git", "a/.GIT/b", "", ".", "./"] {
+            assert!(validate_git_repo_target(target).is_err(), "{target:?}");
+        }
+        for target in ["repo", "a/b", "my.gitignore"] {
+            assert!(validate_git_repo_target(target).is_ok(), "{target:?}");
+        }
     }
 
     #[test]
