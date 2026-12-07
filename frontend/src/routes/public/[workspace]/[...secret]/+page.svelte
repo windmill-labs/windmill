@@ -12,6 +12,7 @@
 		getLicenseOrUndefined,
 		getUserExtOrUndefined,
 		publicGet,
+		showAppIconInTab,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
 
@@ -76,9 +77,11 @@
 			OpenAPI.TOKEN = 'jwt_ext_' + parsedSecret.jwt
 		}
 		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		return await publicGet(
+		const resp = await publicGet<{ token?: string; workspace_id?: string; icon?: unknown }>(
 			`/w/${encodePathParam('workspace', workspace)}/apps_u/embed_token/${encodePathParam('path', parsedSecret.secret)}${consent}`
 		)
+		void showAppIconInTab(resp)
+		return resp
 	}
 
 	// Viewer side: load the app + user using the embed token handed to the iframe.

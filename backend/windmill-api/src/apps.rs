@@ -1921,6 +1921,17 @@ pub async fn build_embed_token_response(
         .is_some()
         .then(|| opt_authed.map(|a| a.email.clone()))
         .flatten();
+    // Whoever may view the app sees its icon, image included: a public page's tab draws it, and
+    // a visitor with no workspace access cannot fetch it from the workspace's icon route.
+    let icon: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT CASE WHEN icon->>'kind' = 'image' THEN jsonb_build_object('kind', 'image', 'src', icon_image) ELSE icon END
+         FROM app WHERE path = $1 AND workspace_id = $2",
+    )
+    .bind(app_path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
     Ok(EmbedTokenResponse {
         token,
         expiration,
@@ -1930,6 +1941,7 @@ pub async fn build_embed_token_response(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes,
         viewer_email,
+        icon,
     })
 }
 
@@ -2061,6 +2073,9 @@ pub struct EmbedTokenResponse {
     /// browser. Set alongside `sdk_scopes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_email: Option<String>,
+    /// The app's icon, an image with its data URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<serde_json::Value>,
 }
 
 /// Mint a short-lived, narrowly-scoped embed token for `app_path` when a caller
@@ -2161,6 +2176,7 @@ pub async fn mint_app_embed_token(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes: None,
         viewer_email: None,
+        icon: None,
     })
 }
 
@@ -2345,7 +2361,7 @@ async fn get_app_embed_token_for_path(
     // Lenient parse — see [`get_app_embed_token`] for the rationale (identical here).
     let policy = parse_embed_policy(&policy_str)?;
 
-    let resp = build_embed_token_response(
+    let mut resp = build_embed_token_response(
         &db,
         &w_id,
         path,
@@ -2357,6 +2373,9 @@ async fn get_app_embed_token_for_path(
         job_id,
     )
     .await?;
+    // The app's own page in the workspace reads the icon with the app, and keeps the image out
+    // of a response it asks for again on every token refresh.
+    resp.icon = None;
     Ok(Json(resp))
 }
 

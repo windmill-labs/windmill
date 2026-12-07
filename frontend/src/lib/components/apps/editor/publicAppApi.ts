@@ -55,6 +55,26 @@ export async function publicGet<T>(path: string): Promise<T> {
 	return (res.headers.get('content-type')?.includes('json') ? res.json() : res.text()) as T
 }
 
+/** Draws the app's icon in the page's tab, from an embed token response that carries one.
+ * The icon code loads only then, so an app without an icon costs the page nothing. */
+export async function showAppIconInTab(resp: {
+	icon?: unknown
+	workspace_id?: string
+	app_path?: string
+}): Promise<void> {
+	if (!resp.icon) return
+	const [{ asAppIcon, appIconFaviconHref }, { setFavicon }] = await Promise.all([
+		import('$lib/components/apps/appIcon'),
+		import('$lib/favicon')
+	])
+	const icon = asAppIcon(resp.icon)
+	if (!icon) return
+	const href = await appIconFaviconHref(icon, resp.workspace_id ?? '', resp.app_path ?? '').catch(
+		() => undefined
+	)
+	if (href) setFavicon(href)
+}
+
 export async function getUserExtOrUndefined(workspace: string): Promise<UserExt | undefined> {
 	try {
 		return mapUserToUserExt(

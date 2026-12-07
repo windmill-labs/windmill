@@ -12,6 +12,7 @@
 		getLicenseOrUndefined,
 		getUserExtOrUndefined,
 		publicGet,
+		showAppIconInTab,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
 
@@ -129,10 +130,11 @@
 			OpenAPI.TOKEN = 'jwt_ext_' + parsedCustomPath.jwt
 		}
 		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		const resp = await publicGet<{ token?: string; workspace_id?: string }>(
+		const resp = await publicGet<{ token?: string; workspace_id?: string; icon?: unknown }>(
 			`/apps_u/embed_token_by_custom_path/${encodePathParam('path', parsedCustomPath.path)}${consent}`
 		)
 		embedWorkspace = resp.workspace_id ?? embedWorkspace
+		void showAppIconInTab(resp)
 		return resp
 	}
 

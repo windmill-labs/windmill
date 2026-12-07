@@ -41176,6 +41176,12 @@ components:
           description: >
             The caller's own email, returned alongside sdk_scopes so the viewer
             can key its stored "do not ask again" per person.
+        icon:
+          $ref: "#/components/schemas/AppIcon"
+          description: >
+            The app's icon, an image with its `src` data URL. Returned by the
+            public and custom-path routes, for the page's tab icon; absent when
+            the app has none.
       required:
         - raw_app
         - sandbox
