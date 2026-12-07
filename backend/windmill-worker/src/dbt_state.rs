@@ -19,7 +19,9 @@ use uuid::Uuid;
 use windmill_common::error::{self, Error};
 use windmill_common::worker::Connection;
 
-use crate::dbt_executor::{digest, PreparedProject, ARTIFACTS_DIR};
+use crate::dbt_executor::{
+    create_job_file, digest, read_job_file, real_job_dir, PreparedProject, ARTIFACTS_DIR,
+};
 
 lazy_static::lazy_static! {
     /// Above this, an artifact goes to the instance's object storage instead of
@@ -162,16 +164,16 @@ pub(crate) async fn publish(
         // manifest readable as the new location's.
         return Ok(());
     }
-    let artifacts = p.project_dir.join(ARTIFACTS_DIR);
+    let artifacts = Path::new(ARTIFACTS_DIR);
     // The manifest is what a deferral resolves through, so there is no state
     // without one. Every engine writes it beside the results of a build, so this
     // is the invocation that built nothing rather than a case to report.
-    let Ok(manifest) = tokio::fs::read_to_string(artifacts.join("manifest.json")).await else {
+    let Ok(manifest) = read_job_file(&p.project_dir, artifacts.join("manifest.json")).await else {
         return Ok(());
     };
     let run_results = match results_are_partial {
         true => None,
-        false => tokio::fs::read_to_string(artifacts.join("run_results.json"))
+        false => read_job_file(&p.project_dir, artifacts.join("run_results.json"))
             .await
             .ok(),
     };
@@ -404,34 +406,49 @@ pub(crate) enum StateManifest {
     None,
 }
 
-/// Write the artifacts a dbt state directory holds, creating it if needed.
+/// Write the artifacts a dbt state directory holds at `job_dir/rel_dir`,
+/// creating it if needed. The job directory is the jailed phases' to write, so
+/// the directory and each file are created as real ones, never through a link
+/// left there.
 ///
 /// Returns whether a `manifest.json` ended up there — a worker-local generation
 /// can be pruned out from under a restore, and the caller then owes a
 /// `dbt parse` for one.
 pub(crate) async fn write_state_dir(
-    dir: &Path,
+    job_dir: &Path,
+    rel_dir: &str,
     run_results: Option<&str>,
     manifest: StateManifest,
 ) -> error::Result<bool> {
-    tokio::fs::create_dir_all(dir)
+    use tokio::io::AsyncWriteExt;
+    let dir = real_job_dir(job_dir, Path::new(rel_dir))
         .await
         .map_err(|e| Error::internal_err(format!("preparing the dbt state directory: {e}")))?;
+    async fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let mut f = create_job_file(dir, name).await?;
+        f.write_all(bytes).await?;
+        f.flush().await
+    }
     if let Some(run_results) = run_results {
-        tokio::fs::write(dir.join("run_results.json"), run_results)
+        write(&dir, "run_results.json", run_results.as_bytes())
             .await
             .map_err(|e| Error::internal_err(format!("writing run_results.json: {e}")))?;
     }
     Ok(match manifest {
         StateManifest::Bytes(m) => {
-            tokio::fs::write(dir.join("manifest.json"), m)
+            write(&dir, "manifest.json", m.as_bytes())
                 .await
                 .map_err(|e| Error::internal_err(format!("writing manifest.json: {e}")))?;
             true
         }
-        StateManifest::CopyOf(from) => tokio::fs::copy(from, dir.join("manifest.json"))
-            .await
-            .is_ok(),
+        StateManifest::CopyOf(from) => async {
+            let mut from = tokio::fs::File::open(from).await?;
+            let mut to = create_job_file(&dir, "manifest.json").await?;
+            tokio::io::copy(&mut from, &mut to).await?;
+            to.flush().await
+        }
+        .await
+        .is_ok(),
         StateManifest::None => false,
     })
 }
@@ -659,7 +676,8 @@ pub(crate) async fn prepare_deferral(
     };
     let has_run_results = state.run_results.is_some();
     write_state_dir(
-        &PathBuf::from(job_dir).join(STATE_DIR),
+        Path::new(job_dir),
+        STATE_DIR,
         state.run_results.as_deref(),
         StateManifest::Bytes(state.manifest),
     )
