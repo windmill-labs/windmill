@@ -47,7 +47,7 @@ use windmill_queue::{add_completed_job, add_completed_job_error};
 
 use crate::{
     bash_executor::ANSI_ESCAPE_RE,
-    common::{read_result, save_in_cache},
+    common::{read_and_check_file, save_in_cache},
     otel_oss::add_root_flow_job_to_otlp,
     worker_flow::update_flow_status_after_job_completion,
     JobCompletedReceiver, JobCompletedSender, SameWorkerSender, SendResult, SendResultPayload,
@@ -650,7 +650,11 @@ pub async fn process_result(
         Err(e) => {
             let error_value = match e {
                 Error::ExitStatus(program, i) => {
-                    let res = read_result(job_dir, None).await.ok();
+                    // The process failed, so result.json is whatever it left behind: parse it
+                    // rather than trust it to be the wrapper's json.
+                    let res = read_and_check_file(&format!("{job_dir}/result.json"))
+                        .await
+                        .ok();
 
                     if res.as_ref().is_some_and(|x| !x.get().is_empty()) {
                         res.unwrap()

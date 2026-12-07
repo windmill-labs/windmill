@@ -90,7 +90,7 @@ mount {
 	rw: true
 }
 
-# main.r + resolve.r -> project/renv.lock, with renv's root and R's temp dir beside the
+# resolve.r -> project/renv.lock, with renv's root and R's temp dir beside the
 # project. A directory of its own, not the job dir and not the worker's R cache: the worker
 # takes back renv.lock and discards the rest.
 mount {
