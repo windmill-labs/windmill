@@ -38,6 +38,10 @@ use windmill_common::{
 };
 
 lazy_static::lazy_static! {
+    /// `SUPERADMIN_SECRET`, unset when empty or blank.
+    pub static ref SUPERADMIN_SECRET: Option<String> = normalize_superadmin_secret(
+        std::env::var("SUPERADMIN_SECRET").ok()
+    );
     // Global auth cache accessible from main.rs for direct invalidation
     pub static ref AUTH_CACHE: Cache<(String, String), ExpiringAuthCache> = Cache::new(300);
     // Cache for token -> email lookups (for non-workspace-member authenticated users)
@@ -214,6 +218,17 @@ pub async fn job_in_same_flow_run(db: &DB, job_id: uuid::Uuid, target: uuid::Uui
     .unwrap_or(false)
 }
 
+fn normalize_superadmin_secret(secret: Option<String>) -> Option<String> {
+    secret.filter(|s| !s.trim().is_empty())
+}
+
+/// Whether `token` is the configured superadmin secret, compared in constant time.
+pub fn is_superadmin_secret(secret: Option<&str>, token: &str) -> bool {
+    secret.is_some_and(|s| {
+        !s.trim().is_empty() && constant_time_eq::constant_time_eq(s.as_bytes(), token.as_bytes())
+    })
+}
+
 pub struct AuthCache {
     db: DB,
     superadmin_secret: Option<String>,
@@ -229,7 +244,7 @@ impl AuthCache {
     ) -> Self {
         AuthCache {
             db,
-            superadmin_secret,
+            superadmin_secret: normalize_superadmin_secret(superadmin_secret),
             #[cfg(feature = "enterprise")]
             ext_jwks,
         }
@@ -1010,12 +1025,7 @@ impl AuthCache {
                         );
                     }
                     authed_o.map(|authed| OptJobAuthed { authed, job_id: None })
-                } else if self
-                    .superadmin_secret
-                    .as_ref()
-                    .map(|x| x == token)
-                    .unwrap_or(false)
-                {
+                } else if is_superadmin_secret(self.superadmin_secret.as_deref(), token) {
                     let authed = ApiAuthed {
                         email: SUPERADMIN_SECRET_EMAIL.to_string(),
                         username: windmill_common::usernames::SUPERADMIN_SECRET_USERNAME
@@ -1333,10 +1343,19 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
     }
     match from_cookie {
         Some(token) => Some(token),
-        None => Query::<Token>::from_request_parts(parts, state)
-            .await
-            .ok()
-            .and_then(|token| token.token.clone()),
+        None => {
+            let token = Query::<Token>::from_request_parts(parts, state)
+                .await
+                .ok()
+                .and_then(|Query(t)| t.token)?;
+            // The superadmin secret is accepted only in the Authorization header: a query
+            // string ends up in access logs and browser history.
+            let secret = Extension::<Arc<AuthCache>>::from_request_parts(parts, state)
+                .await
+                .ok()
+                .and_then(|Extension(cache)| cache.superadmin_secret.clone());
+            (!is_superadmin_secret(secret.as_deref(), &token)).then_some(token)
+        }
     }
 }
 

@@ -47,8 +47,9 @@ use windmill_common::scopes::scope_contains;
 
 // Re-export key auth types and functions
 pub use auth::{
-    get_end_user_email, invalidate_token_from_cache, is_no_auth, AuthCache, ExpiringAuthCache,
-    OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE,
+    get_end_user_email, invalidate_token_from_cache, is_no_auth, is_superadmin_secret, AuthCache,
+    ExpiringAuthCache,
+    OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE, SUPERADMIN_SECRET,
 };
 
 // ------------ ApiAuthed & OptJobAuthed types ------------
