@@ -26,9 +26,10 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
     common::{
-        build_command_with_isolation, create_args_and_out_file, get_reserved_variables,
-        read_result, resolve_job_timeout, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
-        script_envars, script_overrides, start_child_process, OccupancyMetrics,
+        build_command_with_isolation, copy_regular_file, create_args_and_out_file,
+        get_reserved_variables, read_result, resolve_job_timeout, resolve_nsjail_timeout,
+        resolve_nsjail_tmp_mount_block, script_envars, script_overrides, start_child_process,
+        JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     handle_child, is_sandboxing_enabled, read_ee_registry_bool_with_workspace_override,
     read_ee_registry_with_workspace_override,
@@ -49,6 +50,9 @@ lazy_static::lazy_static! {
 }
 
 const NSJAIL_CONFIG_RUN_JAVA_CONTENT: &str = include_str!("../nsjail/run.java.config.proto");
+const NSJAIL_CONFIG_BUILD_JAVA_CONTENT: &str = include_str!("../nsjail/build.java.config.proto");
+const JAVA_SOURCES_DIR: &str = "src/main/java/net/script";
+const JAVA_CLASSES_DIR: &str = "target";
 
 #[allow(dead_code)]
 pub(crate) struct JobHandlerInput<'a> {
@@ -104,29 +108,83 @@ pub async fn handle_java_job<'a>(mut args: JobHandlerInput<'a>) -> Result<Box<Ra
 }
 
 async fn prepare<'a>(
-    JobHandlerInput { job, conn, job_dir, client, inner_content, .. }: &mut JobHandlerInput<'a>,
+    JobHandlerInput { job, conn, job_dir, client, .. }: &mut JobHandlerInput<'a>,
 ) -> Result<(), Error> {
-    // Create needed files
-    {
-        create_args_and_out_file(&client, job, job_dir, conn).await?;
-        let app_path = format!("{}/src/main/java/net/script/", job_dir);
-        create_dir_all(&app_path).await?;
-        File::create(format!("{app_path}/App.java"))
-            .await?
-            .write_all(&wrap(inner_content)?.into_bytes())
-            .await?;
-        File::create(format!("{app_path}/Main.java"))
-            .await?
-            .write_all(
-                &format!(
-                    "package net.script;\n{MINI_CLIENT_IMPORTS}\n{}\n{MINI_CLIENT}",
-                    inner_content
-                )
-                .into_bytes(),
-            )
-            .await?;
-    }
+    create_args_and_out_file(&client, job, job_dir, conn).await?;
     Ok(())
+}
+
+async fn write_sources(dir: &str, inner_content: &str) -> Result<(), Error> {
+    let app_path = format!("{dir}/{JAVA_SOURCES_DIR}");
+    create_dir_all(&app_path).await?;
+    File::create(format!("{app_path}/App.java"))
+        .await?
+        .write_all(&wrap(inner_content)?.into_bytes())
+        .await?;
+    File::create(format!("{app_path}/Main.java"))
+        .await?
+        .write_all(
+            &format!(
+                "package net.script;\n{MINI_CLIENT_IMPORTS}\n{}\n{MINI_CLIENT}",
+                inner_content
+            )
+            .into_bytes(),
+        )
+        .await?;
+    Ok(())
+}
+
+/// A part of a Maven coordinate (group, artifact, version, attribute value): starts with a
+/// letter, a digit or `_`, then only `.`, `-`, `+` besides those. Also what the install step
+/// turns into a path under the repository dir, so `.`/`..` and option-like values are out.
+fn is_coordinate_part(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+'))
+}
+
+/// Checks a `//requirements:` line is a dependency for Coursier to resolve and nothing else:
+/// `group:artifact:version`, optionally followed by `,classifier=<c>`, `,type=<t>` or
+/// `,ext=<e>`. Repositories come only from the instance and workspace settings.
+fn validate_requirement(line: &str) -> Result<(), Error> {
+    let mut attributes = line.split(',');
+    let coordinate = attributes.next().unwrap_or_default();
+    let parts = coordinate.split(':').collect_vec();
+    let valid = parts.len() == 3
+        && parts.iter().all(|p| is_coordinate_part(p))
+        && attributes.all(|attribute| {
+            attribute.split_once('=').is_some_and(|(key, value)| {
+                matches!(key, "classifier" | "type" | "ext") && is_coordinate_part(value)
+            })
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::ExecutionErr(format!(
+            "invalid requirement `{line}`: expected a Maven coordinate `group:artifact:version`, \
+            optionally followed by `,classifier=<classifier>`, `,type=<type>` or `,ext=<extension>`"
+        )))
+    }
+}
+
+fn parse_requirements(code: &str) -> Result<Vec<String>, Error> {
+    let Some((pos, _)) = code
+        .lines()
+        .find_position(|x| x.starts_with("//requirements:") || x.starts_with("// requirements:"))
+    else {
+        return Ok(vec![]);
+    };
+    code.lines()
+        .skip(pos + 1)
+        .map_while(|x| {
+            x.starts_with("//")
+                .then(|| x.replace("//", "").trim().to_owned())
+        })
+        .filter(|x| !x.is_empty())
+        .map(|x| validate_requirement(&x).map(|()| x))
+        .collect()
 }
 
 /// Returns the java home dir to use. If a workspace-specific maven_settings_xml
@@ -188,24 +246,7 @@ pub async fn resolve<'a>(
     w_id: &str,
 ) -> Result<String, Error> {
     let deps = {
-        let find_requirements = code.lines().find_position(|x| {
-            x.starts_with("//requirements:") || x.starts_with("// requirements:")
-        });
-
-        let specified_deps = if let Some((pos, _)) = find_requirements {
-            code.lines()
-                .skip(pos + 1)
-                .map_while(|x| {
-                    if x.starts_with("//") {
-                        Some(x.replace("//", "").trim().to_owned())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<String>>()
-        } else {
-            Default::default()
-        };
+        let specified_deps = parse_requirements(code)?;
 
         let mut deps = vec![
             // Default requirements
@@ -288,6 +329,7 @@ pub async fn resolve<'a>(
             &*COURSIER_CACHE_DIR,
         ])
         .args(&get_repos(job_id, w_id, conn).await)
+        .arg("--")
         .args(&deps.split("\n").collect_vec())
         .stderr(Stdio::piped());
 
@@ -350,7 +392,11 @@ async fn install<'a>(
             let mut it = unparsed_dep.split(":");
 
             match (it.next(), it.next(), it.next()) {
-                (Some(group_id), Some(artifact_id), Some(version)) => {
+                (Some(group_id), Some(artifact_id), Some(version))
+                    if [group_id, artifact_id, version]
+                        .into_iter()
+                        .all(is_coordinate_part) =>
+                {
                     let path = format!(
                         "{}/{}/{artifact_id}/{version}",
                         *JAVA_REPOSITORY_DIR,
@@ -607,17 +653,12 @@ async fn compile<'a>(
         job,
         conn,
         job_dir,
-        client,
-        envs,
-        base_internal_url,
         inner_content,
         requirements_o,
-        parent_runnable_path,
         modules,
         ..
     }: &mut JobHandlerInput<'a>,
     classpath: &'a str,
-    // plugins: Vec<&'a str>,
 ) -> Result<(), Error> {
     // The cached artifact is the whole `target/` dir, and companion modules are written
     // into the job dir before this runs, so their content can land in it.
@@ -636,8 +677,6 @@ async fn compile<'a>(
         );
         crate::worker::artifact_cache_name(base, modules)
     }
-    let reserved_variables =
-        get_reserved_variables(job, &client.token, conn, parent_runnable_path.clone()).await?;
     let ws_suffix = crate::workspace_registry_cache_suffix(&job.workspace_id).await;
     let mut hash = compute_hash(inner_content, *requirements_o, *modules);
     hash.push_str(&ws_suffix);
@@ -659,70 +698,23 @@ async fn compile<'a>(
             ))
         })?;
     } else {
-        // let plugin_registry = format!("{job_dir}/plugin-registry");
-        let child = {
-            append_logs(
-                &job.id,
-                &job.workspace_id,
-                format!("\n--- COMPILING .JAVA FILES\n"),
-                &conn,
-            )
-            .await;
-
-            let mut cmd = Command::new(if cfg!(windows) {
-                "javac"
-            } else {
-                JAVAC_PATH.as_str()
-            });
-            cmd.env_clear()
-                .current_dir(job_dir.to_owned())
-                .env("PATH", PATH_ENV.as_str())
-                .env("HOME", &*JAVA_HOME_DIR)
-                .env("BASE_INTERNAL_URL", base_internal_url);
-            // javac runs outside the jail even when sandboxing is on: script env
-            // (`LD_PRELOAD`, `JAVA_TOOL_OPTIONS`) would load code into it on the host.
-            if !is_sandboxing_enabled() {
-                cmd.envs(envs);
-            }
-            cmd.envs(reserved_variables)
-                .envs(PROXY_ENVS.clone())
-                .args(&[
-                    "-classpath",
-                    &classpath,
-                    "src/main/java/net/script/Main.java",
-                    "src/main/java/net/script/App.java",
-                    "-d",
-                    "./target",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            #[cfg(windows)]
-            {
-                cmd.env("SystemRoot", crate::SYSTEM_ROOT.as_str())
-                    .env("USERPROFILE", crate::USERPROFILE_ENV.as_str())
-                    .env(
-                        "TMP",
-                        std::env::var("TMP").unwrap_or_else(|_| String::from("/tmp")),
-                    );
-            }
-            start_child_process(cmd, "javac", false).await?
-        };
-        handle_child::handle_child(
+        append_logs(
             &job.id,
+            &job.workspace_id,
+            format!("\n--- COMPILING .JAVA FILES\n"),
+            &conn,
+        )
+        .await;
+        compile_in_staging_dir(
+            job,
             conn,
+            job_dir,
+            inner_content,
+            classpath,
+            worker_name,
             mem_peak,
             canceled_by,
-            child,
-            is_sandboxing_enabled(),
-            worker_name,
-            &job.workspace_id,
-            "javac",
-            job.timeout,
-            false,
-            &mut Some(occupancy_metrics),
-            None,
-            None,
+            occupancy_metrics,
         )
         .await?;
 
@@ -749,6 +741,171 @@ async fn compile<'a>(
 
     Ok(())
 }
+
+/// Compiles the script in a staging directory under `job_dir` and puts the classes at
+/// `{job_dir}/target`. When sandboxing is on, javac is jailed with only the staging directory
+/// writable and the dependency repository read-only, and the worker takes back regular
+/// `.class` files only. Annotation processing is off (`-proc:none`): javac would otherwise
+/// run the processors it finds in the dependency jars.
+async fn compile_in_staging_dir(
+    job: &MiniPulledJob,
+    conn: &Connection,
+    job_dir: &str,
+    inner_content: &str,
+    classpath: &str,
+    worker_name: &str,
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    occupancy_metrics: &mut OccupancyMetrics,
+) -> Result<(), Error> {
+    let staging = JobStagingDir::new(job_dir, "javac").await?;
+    write_sources(&staging.path, inner_content).await?;
+    let javac_args = [
+        "-proc:none",
+        "-classpath",
+        classpath,
+        &format!("{JAVA_SOURCES_DIR}/Main.java"),
+        &format!("{JAVA_SOURCES_DIR}/App.java"),
+        "-d",
+        JAVA_CLASSES_DIR,
+    ]
+    .map(str::to_owned);
+
+    let jailed = !cfg!(windows) && is_sandboxing_enabled();
+    let javac = if cfg!(windows) {
+        "javac"
+    } else {
+        JAVAC_PATH.as_str()
+    };
+    #[allow(unused_mut)]
+    let mut cmd = if jailed {
+        let nsjail_timeout =
+            resolve_nsjail_timeout(conn, &job.workspace_id, job.id, job.timeout).await;
+        write_file(
+            &staging.path,
+            "build.config.proto",
+            &NSJAIL_CONFIG_BUILD_JAVA_CONTENT
+                .replace("{BUILD_DIR}", &staging.path)
+                .replace("{REPOSITORY_DIR}", &*JAVA_REPOSITORY_DIR)
+                .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                .replace("{TIMEOUT}", &nsjail_timeout)
+                .replace("#{DEV}", DEV_CONF_NSJAIL)
+                .replace(
+                    "{TMP_MOUNT_BLOCK}",
+                    &resolve_nsjail_tmp_mount_block(&staging.path).await,
+                ),
+        )?;
+        let mut cmd = Command::new(NSJAIL_PATH.as_str());
+        cmd.args([
+            "--config",
+            &staging.entry("build.config.proto"),
+            "--",
+            javac,
+        ])
+        .args(&javac_args)
+        .env_clear()
+        .env("PATH", PATH_ENV.as_str());
+        cmd
+    } else {
+        let mut cmd = Command::new(javac);
+        cmd.args(&javac_args)
+            .env_clear()
+            .env("PATH", PATH_ENV.as_str())
+            .env("HOME", &*JAVA_HOME_DIR);
+        cmd
+    };
+    cmd.current_dir(&staging.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.env("SystemRoot", crate::SYSTEM_ROOT.as_str())
+            .env("USERPROFILE", crate::USERPROFILE_ENV.as_str())
+            .env(
+                "TMP",
+                std::env::var("TMP").unwrap_or_else(|_| String::from("/tmp")),
+            );
+    }
+    let child = start_child_process(
+        cmd,
+        if jailed {
+            NSJAIL_PATH.as_str()
+        } else {
+            "javac"
+        },
+        false,
+    )
+    .await?;
+    handle_child::handle_child(
+        &job.id,
+        conn,
+        mem_peak,
+        canceled_by,
+        child,
+        jailed,
+        worker_name,
+        &job.workspace_id,
+        "javac",
+        job.timeout,
+        false,
+        &mut Some(occupancy_metrics),
+        None,
+        None,
+    )
+    .await?;
+
+    copy_class_output(
+        &staging.entry(JAVA_CLASSES_DIR),
+        &format!("{job_dir}/{JAVA_CLASSES_DIR}"),
+    )
+    .await
+}
+
+/// Copies the class files javac wrote under `src` to `dst`, refusing anything that is not a
+/// directory or a regular `.class` file. Links are not followed.
+async fn copy_class_output(src: &str, dst: &str) -> Result<(), Error> {
+    fn collect(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let rel = rel.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                collect(&entry.path(), &rel, out)?;
+            } else if file_type.is_file() && rel.extension().is_some_and(|e| e == "class") {
+                out.push(rel);
+            } else {
+                return Err(Error::ExecutionErr(format!(
+                    "unexpected entry in the compiler output: {}",
+                    rel.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    let (src_root, dst_root) = (PathBuf::from(src), PathBuf::from(dst));
+    let classes = {
+        let src_root = src_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut out = vec![];
+            collect(&src_root, Path::new(""), &mut out).map(|()| out)
+        })
+        .await
+        .map_err(|e| Error::internal_err(format!("listing the compiler output failed: {e}")))??
+    };
+    for rel in classes {
+        let dst = dst_root.join(&rel);
+        if let Some(parent) = dst.parent() {
+            create_dir_all(parent).await?;
+        }
+        copy_regular_file(
+            &src_root.join(&rel).to_string_lossy(),
+            &dst.to_string_lossy(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn run<'a>(
     JobHandlerInput {
         occupancy_metrics,
@@ -1165,6 +1322,45 @@ mod tests {
         let path = PathBuf::from(path);
         create_dir_all(path.parent().unwrap()).await.unwrap();
         File::create(path).await.unwrap();
+    }
+
+    #[test]
+    fn requirements_are_maven_coordinates_only() {
+        let code = |reqs: &str| format!("//requirements:\n{reqs}\npublic class Main {{}}");
+
+        assert_eq!(
+            parse_requirements(&code(
+                "//com.google.code.gson:gson:2.10.1\n//\n// org.lwjgl:lwjgl:3.3.3,classifier=natives-linux,type=jar\n//commons-cli:commons-cli:1.5.0-SNAPSHOT"
+            ))
+            .unwrap(),
+            vec![
+                "com.google.code.gson:gson:2.10.1",
+                "org.lwjgl:lwjgl:3.3.3,classifier=natives-linux,type=jar",
+                "commons-cli:commons-cli:1.5.0-SNAPSHOT",
+            ]
+        );
+        assert!(parse_requirements("public class Main {}")
+            .unwrap()
+            .is_empty());
+
+        for line in [
+            "--repository=file:/repo",
+            "-r",
+            "org.foo:bar:1.0 --repository x",
+            "org.foo:bar:1.0,url=http://host/bar.jar",
+            "org.foo:bar:1.0,exclude=org.baz:*",
+            "org.foo:bar:..",
+            "org.foo:-bar:1.0",
+            "org.foo::bar:1.0",
+            "org.foo:bar",
+            "org.foo:bar:1.0:compile",
+            "org.foo:bar:1.0,classifier=",
+        ] {
+            assert!(
+                parse_requirements(&code(&format!("//{line}"))).is_err(),
+                "`{line}` was accepted"
+            );
+        }
     }
 
     #[tokio::test]
