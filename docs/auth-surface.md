@@ -83,6 +83,13 @@ Symbols, not line numbers, are cited: they drift less.
   expiry or another login changes or drops it. A session revoked server-side keeps its hint,
   so until `whoami` answers that browser still renders as its own last user.
 - **`tokens/impersonate`** (superadmin) returns a multi-use token and sets no cookie.
+- **Token path scopes are applied by each handler.** The route-level check
+  (`windmill-api-auth/src/scopes.rs` `scope_grants_access`) matches a scope's domain and action
+  only, so `folders:write:f/a` passes every `folders` write route. A handler that acts on a path
+  or name from the request calls `check_scopes(&authed, || format!("<domain>:<action>:<path>"))`
+  (folders and groups as `f/<name>` and `g/<name>`), on both paths of a move, and a listing filters
+  with `build_scope_path_predicate` or `build_scope_path_filter`. This holds for domains the token
+  forms offer without a path too (`acls`, `drafts`, `capture`): the API stores a path written there.
 - **Token risk flags** (rights the token was minted with and no scope narrows, not bound to a
   workspace, no expiration, unused 90 days) are computed once, by the `token_risk` view, which also
   marks the tokens the server expires or renews on its own (`self_managed`, no flags). The user's
