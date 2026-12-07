@@ -118,16 +118,65 @@ struct ChangedItem {
     kind: String,
     path: String,
     lockfile_only: bool,
+    /// What changed inside a folder item: its flow steps, app runnables, raw app
+    /// backend runnables and frontend files.
+    parts: std::collections::BTreeMap<&'static str, std::collections::BTreeSet<String>>,
+}
+
+/// A step or runnable file's name without its extension, language qualifier or
+/// legacy `.inline_script` infix: `fetch.inline_script.ts` and `fetch.lock` are both `fetch`.
+fn runnable_name(file: &str) -> String {
+    if let Some((name, _)) = file.split_once(".inline_script") {
+        return name.to_string();
+    }
+    script_stem(file)
+        .or_else(|| file.rsplit_once('.').map(|(name, _)| name))
+        .unwrap_or(file)
+        .to_string()
+}
+
+/// A script content file's name without its extension, `None` for any other file.
+/// A language qualifier (`q.pg.sql`, `s.bun.ts`) belongs to the extension, as in
+/// the CLI's `inferContentTypeFromFilePath`.
+fn script_stem(file: &str) -> Option<&str> {
+    let (name, ext) = file.rsplit_once('.')?;
+    if name.is_empty() || !SCRIPT_EXTENSIONS.contains(&ext) {
+        return None;
+    }
+    let qualified = name.rsplit_once('.').filter(|(n, q)| {
+        !n.is_empty()
+            && match ext {
+                "ts" => matches!(*q, "fetch" | "bun" | "deno"),
+                "sql" => matches!(*q, "my" | "bq" | "odb" | "duckdb" | "sf" | "ms" | "pg"),
+                _ => false,
+            }
+    });
+    Some(qualified.map_or(name, |(n, _)| n))
+}
+
+/// The part of a folder item a file inside it belongs to, as `(label, name)`.
+/// `inner` is the file's path below the item's folder.
+fn folder_item_part(kind: &str, inner: &[&str]) -> Option<(&'static str, String)> {
+    match (kind, inner) {
+        ("flow", [file]) if !file.starts_with("flow.") => Some(("steps", runnable_name(file))),
+        ("app", [file]) if !file.starts_with("app.") => Some(("runnables", runnable_name(file))),
+        ("raw app", ["backend", rest @ ..]) if !rest.is_empty() => {
+            Some(("backend runnables", runnable_name(&rest.join("/"))))
+        }
+        ("raw app", [file]) if file.starts_with("raw_app.") => None,
+        ("raw app", _) => Some(("frontend", inner.join("/"))),
+        _ => None,
+    }
 }
 
 const SCRIPT_EXTENSIONS: &[&str] = &[
     "ts", "py", "go", "sh", "sql", "gql", "ps1", "js", "php", "rs", "cs", "nu", "java", "rb", "r",
 ];
 
-/// Maps a file path from the CLI's sync output to `(kind, item path)`,
+/// Maps a file path from the CLI's sync output to `(kind, item path, part inside it)`,
 /// following the CLI's repo layout (`getTypeStrFromPath`). A path it does not
 /// recognize stays a file of its own, so nothing in the diff is ever hidden.
-fn item_of_path(path: &str) -> (String, String) {
+fn item_of_path(path: &str) -> (String, String, Option<(&'static str, String)>) {
     const FOLDER_SUFFIXES: &[(&str, &str)] = &[
         (".flow", "flow"),
         ("__flow", "flow"),
@@ -147,7 +196,8 @@ fn item_of_path(path: &str) -> (String, String) {
             if let Some(name) = seg.strip_suffix(suffix).filter(|n| !n.is_empty()) {
                 let mut item = segments[..i].to_vec();
                 item.push(name);
-                return (kind.to_string(), item.join("/"));
+                let part = folder_item_part(kind, &segments[i + 1..]);
+                return (kind.to_string(), item.join("/"), part);
             }
         }
     }
@@ -158,11 +208,15 @@ fn item_of_path(path: &str) -> (String, String) {
             .strip_suffix(".up.sql")
             .or_else(|| file.strip_suffix(".down.sql"))
         {
-            return ("datatable migration".into(), format!("{datatable}/{name}"));
+            return (
+                "datatable migration".into(),
+                format!("{datatable}/{name}"),
+                None,
+            );
         }
     }
     if path.starts_with("dependencies/") {
-        return ("workspace dependencies".into(), path);
+        return ("workspace dependencies".into(), path, None);
     }
     let dir = dir.join("/");
     let join = |name: &[&str]| {
@@ -176,26 +230,14 @@ fn item_of_path(path: &str) -> (String, String) {
     let parts: Vec<&str> = base.split('.').collect();
     let n = parts.len();
     if n >= 4 && parts[n - 3] == "resource" && parts[n - 2] == "file" {
-        return ("resource".into(), join(&parts[..n - 3]));
+        return ("resource".into(), join(&parts[..n - 3]), None);
     }
-    if n >= 2 && SCRIPT_EXTENSIONS.contains(&parts[n - 1]) {
-        // A language qualifier (`q.pg.sql`, `s.bun.ts`) belongs to the extension,
-        // as in the CLI's `inferContentTypeFromFilePath`.
-        let qualified = n >= 3
-            && match parts[n - 1] {
-                "ts" => matches!(parts[n - 2], "fetch" | "bun" | "deno"),
-                "sql" => matches!(
-                    parts[n - 2],
-                    "my" | "bq" | "odb" | "duckdb" | "sf" | "ms" | "pg"
-                ),
-                _ => false,
-            };
-        let ext_len = if qualified { 2 } else { 1 };
-        return ("script".into(), join(&parts[..n - ext_len]));
+    if let Some(stem) = script_stem(base) {
+        return ("script".into(), join(&[stem]), None);
     }
     if n >= 3 && matches!(parts[n - 1], "yaml" | "yml" | "json" | "lock") {
         let kind = match parts[n - 2] {
-            "meta" if parts[n - 3] == "folder" => return ("folder".into(), dir),
+            "meta" if parts[n - 3] == "folder" => return ("folder".into(), dir, None),
             "script" | "playbook" => "script".into(),
             "variable" => "variable".into(),
             "resource" => "resource".into(),
@@ -206,20 +248,20 @@ fn item_of_path(path: &str) -> (String, String) {
             "user" => "user".into(),
             "group" => "group".into(),
             t if t.ends_with("_trigger") => t.replace('_', " "),
-            _ => return ("file".into(), path),
+            _ => return ("file".into(), path, None),
         };
-        return (kind, join(&parts[..n - 2]));
+        return (kind, join(&parts[..n - 2]), None);
     }
-    ("file".into(), path)
+    ("file".into(), path, None)
 }
 
 /// Collapses the per-file changes into one entry per item, in section order.
 fn group_changes(changes: &[(String, String)]) -> Vec<ChangedItem> {
     let mut items = std::collections::BTreeMap::new();
     for (change, path) in changes {
-        let (kind, item_path) = item_of_path(path);
+        let (kind, item_path, part) = item_of_path(path);
         let is_lock = kind != "file" && path.ends_with(".lock");
-        items
+        let item = items
             .entry((kind_rank(&kind), kind.clone(), item_path.clone()))
             .and_modify(|item: &mut ChangedItem| {
                 if item.change != *change {
@@ -232,7 +274,11 @@ fn group_changes(changes: &[(String, String)]) -> Vec<ChangedItem> {
                 kind,
                 path: item_path,
                 lockfile_only: is_lock,
+                parts: Default::default(),
             });
+        if let Some((label, name)) = part {
+            item.parts.entry(label).or_default().insert(name);
+        }
     }
     items.into_values().collect()
 }
@@ -293,13 +339,38 @@ fn format_change_list(items: &[ChangedItem]) -> String {
     // then stays unfinished. Item lines share this budget; headings and the
     // surrounding text fit in what is left.
     let mut budget: usize = 40_000;
+    const NAMES_SHOWN: usize = 5;
     let line = |item: &ChangedItem| {
-        let note = if item.lockfile_only && item.change == "edited" {
-            " (lockfile only)"
+        let mut notes = Vec::new();
+        if item.lockfile_only && item.change == "edited" {
+            notes.push("lockfile only".to_string());
+        }
+        for (label, names) in &item.parts {
+            notes.push(if *label == "frontend" {
+                let s = if names.len() == 1 { "" } else { "s" };
+                format!("frontend: {} file{s}", names.len())
+            } else {
+                // Step file names are slugs of their summaries, which can run long.
+                let mut shown: Vec<String> = names
+                    .iter()
+                    .take(NAMES_SHOWN)
+                    .map(|n| match n.char_indices().nth(40) {
+                        Some((i, _)) => format!("{}…", &n[..i]),
+                        None => n.clone(),
+                    })
+                    .collect();
+                if names.len() > NAMES_SHOWN {
+                    shown.push(format!("+{} more", names.len() - NAMES_SHOWN));
+                }
+                format!("{label}: {}", shown.join(", "))
+            });
+        }
+        let notes = if notes.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(" ({})", notes.join("; "))
         };
-        format!("- {} `{}`{note}", item.change, item.path)
+        format!("- {} `{}`{notes}", item.change, item.path)
     };
     let mut out = Vec::new();
     for section in items.chunk_by(|a, b| a.kind == b.kind) {
@@ -481,6 +552,26 @@ mod git_sync_check_tests {
         assert!(rest.starts_with("<summary>and 140 more</summary>"));
         // A long section does not push the next kind out of sight.
         assert!(rest.ends_with("</details>\n\n**HTTP triggers** (1)\n\n- deleted `f/a/hook`"));
+    }
+
+    #[test]
+    fn folder_items_name_what_changed_inside() {
+        let c = |t: &str, p: &str| (t.to_string(), p.to_string());
+        let out = format_change_list(&group_changes(&[
+            c("edited", "f/a/etl__flow/flow.yaml"),
+            c("edited", "f/a/etl__flow/fetch.inline_script.ts"),
+            c("edited", "f/a/etl__flow/load.pg.sql"),
+            c("edited", "f/a/etl__flow/load.lock"),
+            c("edited", "f/a/sync__flow/notify.lock"),
+            c("edited", "f/a/dash__raw_app/raw_app.yaml"),
+            c("edited", "f/a/dash__raw_app/backend/save.ts"),
+            c("edited", "f/a/dash__raw_app/backend/save.yaml"),
+            c("edited", "f/a/dash__raw_app/src/App.tsx"),
+            c("edited", "f/a/dash__raw_app/src/index.css"),
+        ]));
+        assert!(out.contains("- edited `f/a/etl` (steps: fetch, load)\n"));
+        assert!(out.contains("- edited `f/a/sync` (lockfile only; steps: notify)\n"));
+        assert!(out.contains("- edited `f/a/dash` (backend runnables: save; frontend: 2 files)"));
     }
 
     #[test]
