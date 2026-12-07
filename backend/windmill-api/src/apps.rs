@@ -4293,6 +4293,10 @@ async fn update_app_internal<'a>(
         if let Some(npath) = &ns.path {
             if npath != path {
                 require_owner_of_path(&authed, path)?;
+                windmill_api_auth::require_rename_destination_writer(
+                    &authed, npath, w_id, &mut *tx,
+                )
+                .await?;
 
                 // The destination is what a guest session would be scoped to. A rename
                 // that carries no policy keeps the deployed mode, read under the row
