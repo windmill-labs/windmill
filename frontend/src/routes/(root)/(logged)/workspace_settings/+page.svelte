@@ -516,7 +516,7 @@
 	const typedWorkspaceIdMatches = $derived(
 		!requiresTypedWorkspaceId || typedWorkspaceId.trim() === ($workspaceStore ?? '')
 	)
-	const isSpecialWorkspace = $derived($workspaceStore === 'admins' || $workspaceStore === 'starter')
+	const isSpecialWorkspace = $derived($workspaceStore === 'admins')
 
 	// The deploy filters configure what may be promoted into the parent, so they only mean
 	// something for a fork. A root workspace deploys nowhere by lineage.
