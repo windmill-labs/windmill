@@ -27,6 +27,7 @@ import {
   finalizeDerivedPolicy,
   isolationUpToDate,
   markAccessFromPolicy,
+  policyUpToDate,
   preserveOnBehalfOfFields,
   replaceInlineScripts,
   repopulateFields,
@@ -516,8 +517,19 @@ export async function pushRawApp(
   if (app) {
     // Check both metadata/runnables AND files for changes
     // Files need separate comparison because isSuperset only checks if local keys exist in remote
+    // The deployed app keeps runnables and data under `value`, and its policy
+    // is compared regenerated, so none of the three is matched at the top level.
+    const {
+      runnables: _legacyRunnables,
+      data: _data,
+      policy: _statedPolicy,
+      ...localMetadata
+    } = localAppNoPerms as typeof localAppNoPerms & { runnables?: unknown; data?: unknown };
     const metadataUpToDate =
-      isSuperset({ ...localAppNoPerms, runnables }, app) &&
+      isSuperset(localMetadata, app) &&
+      deepEqual(runnables, app.value?.runnables) &&
+      deepEqual(value.data, app.value?.data) &&
+      policyUpToDate(appForPolicy.policy, deployedPolicy) &&
       changedCustomPath(customPath, app) === undefined &&
       isolationUpToDate(isolation, deployedPolicy, true);
     const filesUpToDate =

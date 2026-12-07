@@ -17,7 +17,7 @@ import {
   mergeConfigWithConfigFile,
   readEffectiveSyncBehavior,
 } from "../../core/conf.ts";
-import { readInlinePathSync } from "../../utils/utils.ts";
+import { deepEqual, readInlinePathSync } from "../../utils/utils.ts";
 import devCommand from "./dev.ts";
 import lintCommand from "./lint.ts";
 import bundleCommand from "./bundle_command.ts";
@@ -293,6 +293,28 @@ export function isolationUpToDate(
   );
 }
 
+/** Whether the regenerated policy matches the deployed one. The run-as identity
+ * is left out: the server stamps it on every deploy, so the regenerated policy
+ * lacks it unless the push claims it, and comparing it would make every push of
+ * an unchanged app write a new version. Isolation is `isolationUpToDate`'s. */
+export function policyUpToDate(
+  regenerated: Policy | undefined,
+  deployedPolicy: Policy | undefined,
+): boolean {
+  const comparable = (policy: Policy | undefined) => {
+    const {
+      on_behalf_of: _onBehalfOf,
+      on_behalf_of_email: _onBehalfOfEmail,
+      sandbox: _sandbox,
+      frontend_sdk_scopes: _frontendSdkScopes,
+      ...rest
+    } = policy ?? {};
+    // Drops `undefined` fields, which the deployed policy never has.
+    return JSON.parse(JSON.stringify(rest));
+  };
+  return deepEqual(comparable(regenerated), comparable(deployedPolicy));
+}
+
 export async function pushApp(
   workspace: string,
   remotePath: string,
@@ -364,8 +386,10 @@ export async function pushApp(
   const customPath = customPathFromFile ? localCustomPath : undefined;
 
   if (app) {
+    const { policy: localPolicy, ...localTracked } = localAppBody;
     if (
-      isSuperset(localAppBody, app) &&
+      isSuperset(localTracked, app) &&
+      policyUpToDate(localPolicy, deployedPolicy) &&
       changedCustomPath(customPath, app) === undefined &&
       isolationUpToDate(isolation, deployedPolicy, false)
     ) {
