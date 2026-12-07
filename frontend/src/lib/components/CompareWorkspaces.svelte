@@ -52,6 +52,7 @@
 		getItemValue,
 		getOnBehalfOf,
 		triggerCiTestsForBatch,
+		warnOnDroppedFolderAccess,
 		type DeployPermission,
 		type DeployResult
 	} from '$lib/utils_workspace_deploy'
@@ -857,6 +858,7 @@
 		if (result.success) {
 			deploymentStatus[statusKey] = { status: 'deployed' }
 			if (kind === 'folder' && !removes) {
+				warnOnDroppedFolderAccess(statusKey, result, workspaceToDeployTo)
 				warnOnAddedFolderOwners(path, workspaceFrom, workspaceToDeployTo)
 			}
 		} else {

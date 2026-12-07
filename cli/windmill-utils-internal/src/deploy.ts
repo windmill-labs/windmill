@@ -62,6 +62,8 @@ export function isTriggerOrScheduleKind(
 export interface DeployResult {
   success: boolean;
   error?: string;
+  /** Folder access left out of the target because its principal has no account there. */
+  droppedAccess?: string[];
 }
 
 /**
@@ -162,6 +164,14 @@ export interface DeployProvider {
     requestBody: any;
   }): Promise<any>;
   deleteFolder(p: { workspace: string; name: string }): Promise<any>;
+  // Users and groups, to carry a folder's principals across workspaces
+  listUsers(p: { workspace: string }): Promise<{ username: string; email: string }[]>;
+  listGroups(p: {
+    workspace: string;
+    page?: number;
+    perPage?: number;
+  }): Promise<{ name: string }[]>;
+  listGroupNames(p: { workspace: string }): Promise<string[]>;
   // Datatable migrations. In the diff, an item's `path` is
   // `<datatable>/<timestamp>_<name>` (see `parseDatatableMigrationDeployPath`).
   listDatatableMigrations(p: { workspace: string }): Promise<any>;
@@ -241,6 +251,75 @@ export interface DeployProvider {
 /** Folder diff paths carry the `f/` prefix; folder API endpoints expect just the name. */
 export function folderName(path: string): string {
   return path.replace(/^f\//, "");
+}
+
+/**
+ * Every workspace group, not just the first page. `list_groups` reads the workspace's own `group_`
+ * rows and paginates; a group missed here reads as "no account in the target", which refuses a
+ * folder copy outright.
+ */
+async function workspaceGroupNames(
+  provider: DeployProvider,
+  workspace: string
+): Promise<Set<string>> {
+  const PER_PAGE = 1000;
+  const names = new Set<string>();
+  // Stops on a short page; the size check is the backstop for a server that ignores `page`.
+  for (let page = 1; page <= 50; page++) {
+    const batch = await provider.listGroups({ workspace, page, perPage: PER_PAGE });
+    const before = names.size;
+    batch.forEach((g) => names.add(g.name));
+    if (batch.length < PER_PAGE || names.size === before) break;
+  }
+  return names;
+}
+
+/**
+ * Resolve source-workspace principals into the same person or group as the target names them, or
+ * undefined when they have no account there.
+ *
+ * A `u/<username>` is workspace-local: the same username in the target can be a different account,
+ * so copying one verbatim hands a folder, or an item's execution identity, to a namesake. Email is
+ * the only identifier stable across workspaces, so users go source username -> email -> target
+ * username. Groups resolve against two different sets:
+ *  - `access`, for owners and ACL entries, which the server matches against `authed.groups`. That
+ *    includes instance groups, which grant access in every workspace.
+ *  - `rule`, for `default_permissioned_as`, which the server resolves against `group_` rows only.
+ *    A rule naming an instance group is accepted at folder creation and then refuses every item
+ *    created in the folder.
+ */
+export async function principalTranslator(
+  provider: DeployProvider,
+  workspaceFrom: string,
+  workspaceTo: string
+): Promise<{
+  access: (principal: string) => string | undefined;
+  rule: (principal: string) => string | undefined;
+}> {
+  const [fromUsers, toUsers, workspaceGroups, accessGroups] = await Promise.all([
+    provider.listUsers({ workspace: workspaceFrom }),
+    provider.listUsers({ workspace: workspaceTo }),
+    workspaceGroupNames(provider, workspaceTo),
+    provider.listGroupNames({ workspace: workspaceTo }),
+  ]);
+  const emailOfSourceUsername = new Map(fromUsers.map((u) => [u.username, u.email]));
+  const targetUsernameOfEmail = new Map(toUsers.map((u) => [u.email, u.username]));
+  const translate = (groups: Set<string>) => (principal: string) => {
+    if (principal.startsWith("u/")) {
+      const email = emailOfSourceUsername.get(principal.slice(2));
+      const username = email ? targetUsernameOfEmail.get(email) : undefined;
+      return username ? `u/${username}` : undefined;
+    }
+    if (principal.startsWith("g/")) {
+      return groups.has(principal.slice(2)) ? principal : undefined;
+    }
+    // An email is already workspace-independent; it only has to name someone there.
+    return targetUsernameOfEmail.has(principal) ? principal : undefined;
+  };
+  return {
+    access: translate(new Set(accessGroups)),
+    rule: translate(workspaceGroups),
+  };
 }
 
 /**
@@ -724,15 +803,71 @@ export async function deployItem(
         workspace: workspaceFrom,
         name,
       });
+      const rules: { permissioned_as: string }[] =
+        folder.default_permissioned_as ?? [];
+      const owners: string[] = folder.owners ?? [];
+      const acl = Object.entries(
+        (folder.extra_perms ?? {}) as Record<string, boolean>
+      );
+      const translate = await principalTranslator(
+        provider,
+        workspaceFrom,
+        workspaceTo
+      );
+
+      // An unresolvable owner or ACL entry is dropped: the folder ends up narrower than its
+      // source. An unresolvable rule refuses the copy: without it an item deployed inside runs as
+      // whoever deployed it, and the server would reject every item created under a rule naming
+      // nobody.
+      const unresolvableRule = rules
+        .map((r) => r.permissioned_as)
+        .find((p) => !translate.rule(p));
+      if (unresolvableRule) {
+        return {
+          success: false,
+          error: `f/${name} runs items on behalf of ${unresolvableRule}, which has no account in ${workspaceTo}`,
+        };
+      }
+      const translatedOwners = owners
+        .map(translate.access)
+        .filter((p): p is string => !!p);
+      const translatedAcl: Record<string, boolean> = Object.fromEntries(
+        acl.flatMap(([p, write]) => {
+          const t = translate.access(p);
+          return t ? [[t, write] as const] : [];
+        })
+      );
+      const droppedAccess = [
+        ...new Set([...owners, ...acl.map(([p]) => p)]),
+      ].filter((p) => !translate.access(p));
+      const body = {
+        display_name: folder.display_name,
+        summary: folder.summary ?? undefined,
+        default_permissioned_as: rules.map((r) => ({
+          ...r,
+          permissioned_as: translate.rule(r.permissioned_as)!,
+        })),
+      };
+
       if (alreadyExists) {
+        // With no owner left, `owners` is omitted so the target keeps its own: `[]` would leave an
+        // admin-deployed folder ownerless, since `update_folder` appends the caller only for a
+        // non-admin. The ACL is written separately and must still grant those kept owners write,
+        // or `update_folder` refuses the result as an invalid state.
+        const keptOwners: string[] = translatedOwners.length
+          ? []
+          : ((await provider.getFolder({ workspace: workspaceTo, name }))
+              .owners ?? []);
         await provider.updateFolder({
           workspace: workspaceTo,
           name,
           requestBody: {
-            display_name: folder.display_name,
-            owners: folder.owners,
-            extra_perms: folder.extra_perms,
-            summary: folder.summary ?? undefined,
+            ...body,
+            owners: translatedOwners.length ? translatedOwners : undefined,
+            extra_perms: {
+              ...translatedAcl,
+              ...Object.fromEntries(keptOwners.map((o) => [o, true])),
+            },
             // A folder stores cleared labels as NULL and reads back without the field, so an
             // absent value has to be sent as [] or the target keeps labels the source removed.
             labels: folder.labels ?? [],
@@ -742,15 +877,18 @@ export async function deployItem(
         await provider.createFolder({
           workspace: workspaceTo,
           requestBody: {
+            ...body,
             name,
-            display_name: folder.display_name,
-            owners: folder.owners,
-            extra_perms: folder.extra_perms,
-            summary: folder.summary ?? undefined,
+            owners: translatedOwners,
+            extra_perms: translatedAcl,
             labels: folder.labels,
           },
         });
       }
+      return {
+        success: true,
+        droppedAccess: droppedAccess.length ? droppedAccess : undefined,
+      };
     } else if (kind === "schedule") {
       const schedule = await provider.getSchedule({
         workspace: workspaceFrom,
