@@ -6,7 +6,7 @@ use std::{
 use itertools::Itertools;
 use tokio::{
     fs::{self, File},
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     process::Command,
 };
 use uuid::Uuid;
@@ -29,8 +29,8 @@ use crate::{
     check_no_network_jailed,
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables,
-        read_result, resolve_nsjail_tmp_mount_block, script_envars, script_overrides,
-        start_child_process, JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
+        read_regular_file, read_result, resolve_nsjail_tmp_mount_block, script_envars,
+        script_overrides, start_child_process, JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::{self},
@@ -332,6 +332,12 @@ fn version_matches(version: &str, requested: &str) -> bool {
 
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
 const NSJAIL_CONFIG_INSTALL_R_CONTENT: &str = include_str!("../nsjail/install.r.config.proto");
+const NSJAIL_CONFIG_LOCK_R_CONTENT: &str = include_str!("../nsjail/lock.r.config.proto");
+
+/// Whether the resolve, install and run steps of an R script are jailed.
+fn r_jailed(sandbox_annotation: bool) -> bool {
+    !cfg!(windows) && (is_sandboxing_enabled() || sandbox_annotation)
+}
 
 #[allow(dead_code)]
 pub(crate) struct JobHandlerInput<'a> {
@@ -372,7 +378,7 @@ pub async fn handle_r_job<'a>(
                 .to_string(),
         ));
     }
-    let jailed = !cfg!(windows) && (is_sandboxing_enabled() || annotation.sandbox);
+    let jailed = r_jailed(annotation.sandbox);
     check_no_network_jailed(annotation.no_network, jailed)?;
 
     let runtime = RRuntime::detect().await?;
@@ -523,6 +529,7 @@ pub async fn handle_r_job<'a>(
                 annotation.renv_verbose,
                 annotation.renv_install_verbose,
                 &runtime,
+                jailed,
             )
             .await?
             .join(R_LIBS_SEPARATOR),
@@ -747,6 +754,8 @@ pub async fn resolve<'a>(
     runtime: &RRuntime,
 ) -> Result<String, Error> {
     let deps = RDeps::parse(inner_content)?;
+    // Also reached from dependency jobs, which have no job input to carry the decision.
+    let jailed = r_jailed(RlangAnnotations::parse(inner_content).sandbox);
 
     let custom_repo = configured_cran_repo_url(job_id, w_id, conn).await;
 
@@ -778,11 +787,14 @@ pub async fn resolve<'a>(
     )
     .await;
 
-    // renv resolves what it finds scanning this directory, so it holds the script and the
-    // wrapper's own dependency, and nothing else that would depend on the caller.
+    // Resolving builds packages, so it runs in a staging directory of its own and the worker
+    // takes back only renv.lock. renv resolves what it finds scanning the project directory,
+    // so that holds the script and the wrapper's own dependency, and nothing else that would
+    // depend on the caller.
     // Disable renv's own package cache — Windmill manages its own install cache.
-    let resolve_dir = format!("{job_dir}/r_resolve");
-    fs::create_dir_all(&resolve_dir).await?;
+    let staging = JobStagingDir::new(job_dir, "r-resolve").await?;
+    let resolve_dir = staging.entry("project");
+    fs::create_dir(&resolve_dir).await?;
     write_file(
         &resolve_dir,
         "main.r",
@@ -821,24 +833,50 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
     write_file(&resolve_dir, "resolve.r", &resolve_script)?;
 
     let child = {
-        let renv_root = format!("{}/renv", *R_CACHE_DIR);
         let rscript_executable = runtime.rscript.as_str();
-        let mut cmd = Command::new(rscript_executable);
-        cmd.current_dir(&resolve_dir)
+        let mut cmd = if jailed {
+            // renv's root and R's temp dir are inside the staging dir (see the config): a
+            // jailed resolve writes nothing that outlives it.
+            let config = format!("{job_dir}/lock.r.config.proto");
+            fs::write(
+                &config,
+                NSJAIL_CONFIG_LOCK_R_CONTENT
+                    .replace("{STAGING_DIR}", &staging.path)
+                    .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                    .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                    .replace("#{DEV}", DEV_CONF_NSJAIL),
+            )
+            .await?;
+            let mut cmd = Command::new(NSJAIL_PATH.as_str());
+            cmd.args(["--config", &config, "--", rscript_executable]);
+            cmd
+        } else {
+            Command::new(rscript_executable)
+        };
+        cmd.env_clear()
+            .current_dir(&resolve_dir)
             .env("PATH", PATH_ENV.as_str())
-            .env("RENV_PATHS_ROOT", &renv_root)
+            .envs((!jailed).then(|| ("RENV_PATHS_ROOT", format!("{}/renv", *R_CACHE_DIR))))
+            .envs(WIN_ENVS.to_vec())
+            .envs(R_PROXY_ENVS.clone())
             .arg("resolve.r")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        start_child_process(cmd, rscript_executable, false).await?
+        let program = if jailed {
+            NSJAIL_PATH.as_str()
+        } else {
+            rscript_executable
+        };
+        start_child_process(cmd, program, false).await?
     };
-    handle_child::handle_child(
+    let resolved = handle_child::handle_child(
         job_id,
         conn,
         mem_peak,
         canceled_by,
         child,
-        false,
+        jailed,
         worker_name,
         w_id,
         "r resolve",
@@ -848,12 +886,14 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
         None,
         None,
     )
-    .await?;
+    .await;
+    if jailed {
+        restore_dir_write_permissions(&staging.path).await;
+    }
+    resolved?;
 
-    let lock_path = format!("{}/renv.lock", resolve_dir);
-    let mut lock_file = File::open(&lock_path).await?;
-    let mut lock = String::new();
-    lock_file.read_to_string(&mut lock).await?;
+    let mut lock = read_regular_file(&format!("{resolve_dir}/renv.lock")).await?;
+    drop(staging);
     if custom_repo.is_some() {
         lock = strip_repo_credentials(lock);
     }
@@ -906,6 +946,41 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
     )
     .await;
     Ok(lock)
+}
+
+/// renv write-protects its sandbox directory, which a jailed resolve keeps under the staging
+/// dir: the owner's write bit is restored on every directory below `root` so the staging dir
+/// can be removed. Links are not followed; the jail's processes have exited by now.
+async fn restore_dir_write_permissions(root: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::PathBuf::from(root);
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut dirs = vec![root];
+            while let Some(dir) = dirs.pop() {
+                let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let mode = meta.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    let _ = std::fs::set_permissions(
+                        &dir,
+                        std::fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    dirs.extend(entries.flatten().map(|e| e.path()));
+                }
+            }
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
 }
 
 /// `renv::snapshot` records the `repos` option in the lockfile, which is stored as the
@@ -1063,6 +1138,7 @@ async fn install<'a>(
     verbose: bool,
     install_verbose: bool,
     runtime: &RRuntime,
+    jailed: bool,
 ) -> Result<Vec<String>, Error> {
     let lib_root = format!("{}/r_site_library/{}", *R_CACHE_DIR, runtime.minor());
     fs::create_dir_all(&lib_root).await?;
@@ -1136,7 +1212,6 @@ async fn install<'a>(
         );
     }
 
-    let jailed = !cfg!(windows) && is_sandboxing_enabled();
     let job_dir = args.job_dir.to_owned();
     // A package build runs package code: its /tmp is a directory of its own, discarded
     // afterwards, rather than the job dir.
@@ -1455,8 +1530,9 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, parse_renv_lock, requested_r_version, rewrite_source_imports,
-        strip_repo_credentials, validate_renv_package, version_matches, RDeps,
+        escape_r_double_quoted, parse_renv_lock, requested_r_version,
+        restore_dir_write_permissions, rewrite_source_imports, strip_repo_credentials,
+        validate_renv_package, version_matches, RDeps,
     };
 
     #[test]
@@ -1603,5 +1679,31 @@ mod tests {
         let clean =
             r#"{"R":{"Repositories":[{"Name":"CRAN","URL":"https://cloud.r-project.org"}]}}"#;
         assert_eq!(strip_repo_credentials(clean.to_string()), clean);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_dir_with_write_protected_dirs_is_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().to_str().unwrap();
+        let staging = crate::common::JobStagingDir::new(job_dir, "r-resolve")
+            .await
+            .unwrap();
+        let locked = std::path::Path::new(&staging.path).join(".cache/sandbox/lib");
+        std::fs::create_dir_all(locked.join("pkg")).unwrap();
+        std::fs::write(locked.join("pkg/DESCRIPTION"), "Package: pkg").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let path = staging.path.clone();
+
+        restore_dir_write_permissions(&path).await;
+        drop(staging);
+        for _ in 0..100 {
+            if !std::path::Path::new(&path).exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{path} was not removed");
     }
 }
