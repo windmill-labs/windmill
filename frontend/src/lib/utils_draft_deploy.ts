@@ -42,7 +42,7 @@ import { TRIGGER_RUNTIME_IGNORE } from '$lib/utils_deployable'
 import { deployRawAppDraft } from '$lib/rawAppDeploy'
 import { canonicalRawAppDiffValue } from '$lib/components/raw_apps/utils'
 import { classicAppDraftParts } from '$lib/appDiffSides'
-import { asAppIcon } from '$lib/components/apps/appIcon'
+import { asAppIcon, draftIcon, iconField } from '$lib/components/apps/appIcon'
 import {
 	appDraftSettings,
 	draftOrDeployedSettings,
@@ -356,10 +356,7 @@ export async function getDraftDiffValues(
 			const shared = (v: Record<string, any>) =>
 				draftOnly ? v : { ...v, policy: withoutSharedPolicySettings(v.policy) }
 			const draftSide = canonicalRawAppDiffValue(r.draft ?? r)
-			// A draft from before icons has no `icon` key, and deploying it keeps the deployed icon.
-			if (r.draft && r.draft.icon === undefined) {
-				draftSide.icon = canonicalRawAppDiffValue(r).icon
-			}
+			if (r.draft) draftSide.icon = draftIcon(r.draft, r.icon) ?? null
 			return {
 				deployed: draftOnly
 					? canonicalRawAppDiffValue({})
@@ -659,14 +656,13 @@ export async function deployDraft(
 			if (draftOnly) {
 				await AppService.createApp({
 					workspace,
-					requestBody: { ...requestBody, icon: settings.icon ?? undefined }
+					requestBody: { ...requestBody, ...iconField(settings.icon, false) }
 				})
 			} else {
-				// `null` removes a deployed icon.
 				await AppService.updateApp({
 					workspace,
 					path,
-					requestBody: { ...requestBody, icon: settings.icon }
+					requestBody: { ...requestBody, ...iconField(settings.icon, true) }
 				})
 			}
 		} else if (kind === 'variable') {

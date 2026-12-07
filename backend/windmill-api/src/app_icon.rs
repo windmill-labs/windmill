@@ -51,6 +51,20 @@ impl AppIcon {
     }
 }
 
+/// The icon a draft gives its app, as JSON (`null` for none), from the draft's `icon` key. A draft
+/// stores a removed icon as `null`, and one without the key predates icons and keeps the deployed
+/// icon (`draftIcon` in `appIcon.ts`).
+pub fn draft_icon(
+    drafted: Option<&serde_json::Value>,
+    deployed: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    drafted
+        .or(deployed)
+        .and_then(AppIcon::from_value)
+        .and_then(|icon| serde_json::to_value(icon).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
 /// The icon a whole read returns, an image with its data URL, for a query that reads `app`.
 pub const WHOLE_ICON_SQL: &str = "CASE WHEN app.icon->>'kind' = 'image' \
      THEN jsonb_build_object('kind', 'image', 'src', app.icon_image) ELSE app.icon END";

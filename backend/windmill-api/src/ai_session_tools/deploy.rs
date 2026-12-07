@@ -1,5 +1,6 @@
 //! Deploying and deleting workspace items, and diffing drafts against what is deployed.
 
+use crate::app_icon::draft_icon;
 use std::sync::LazyLock;
 
 use futures::{stream, StreamExt};
@@ -8,7 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::flows::drop_stale_step_locks;
 use super::workspace::{
-    api_message, app_source_to_draft_value, as_app_icon, delete_draft, deployed_execution_mode,
+    api_message, app_source_to_draft_value, delete_draft, deployed_execution_mode,
     deployed_item_exists, draft_kind, draft_page, get_deployed, get_draft_item, item_exists,
     item_type_arg, path_enc, service, unified_patch, ITEM_TYPES, TRIGGER_KINDS,
 };
@@ -1338,9 +1339,8 @@ fn sides_of_row(kind: &str, row: &Value) -> DraftSides {
                 .or(row_path);
             let deployed_side = canonical_raw_app(row, row_path);
             let mut draft_side = canonical_raw_app(draft.unwrap_or(row), staged_path);
-            // A draft from before icons has no `icon` key, and deploying it keeps the deployed icon.
-            if draft.is_some_and(|d| d.get("icon").is_none()) {
-                draft_side["icon"] = deployed_side["icon"].clone();
+            if let Some(draft) = draft {
+                draft_side["icon"] = draft_icon(draft.get("icon"), row.get("icon"));
             }
             (deployed_side, draft_side)
         }
@@ -1348,15 +1348,15 @@ fn sides_of_row(kind: &str, row: &Value) -> DraftSides {
             let row_summary = non_null(row.get("summary")).cloned().unwrap_or(json!(""));
             let deployed_parts = classic_app_parts(row.get("value"));
             let value = deployed_parts.0.clone();
-            let (draft_value, summary, draft_path, draft_icon) = match draft {
+            let (draft_value, summary, draft_path, drafted_icon) = match draft {
                 Some(draft) => classic_app_parts(Some(draft)),
                 None => deployed_parts,
             };
             // The icon is a row column the editor mirrors into the grid: compared on its own,
             // or an icon-only draft reads as equal to the deployed app.
-            let deployed_icon = row.get("icon").and_then(as_app_icon).unwrap_or(Value::Null);
-            let draft_icon = match draft_icon {
-                Some(icon) => as_app_icon(&icon).unwrap_or(Value::Null),
+            let deployed_icon = draft_icon(None, row.get("icon"));
+            let drafted_icon = match draft {
+                Some(_) => draft_icon(drafted_icon.as_ref(), row.get("icon")),
                 None => deployed_icon.clone(),
             };
             (
@@ -1365,7 +1365,7 @@ fn sides_of_row(kind: &str, row: &Value) -> DraftSides {
                     "summary": summary.unwrap_or(row_summary.clone()),
                     "value": draft_value,
                     "path": draft_path.or_else(|| row.get("path").cloned()),
-                    "icon": draft_icon,
+                    "icon": drafted_icon,
                 }),
             )
         }

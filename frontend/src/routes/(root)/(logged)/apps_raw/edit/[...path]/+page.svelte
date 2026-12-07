@@ -31,7 +31,7 @@
 	import { OtherUserDraftLoad } from '$lib/components/otherUserDraftLoad.svelte'
 	import { armRestartOnFirstInteraction, runResetToDeployed } from '$lib/userDraftToast'
 	import DraftEditorModals from '$lib/components/common/confirmationModal/DraftEditorModals.svelte'
-	import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+	import { asAppIcon, draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import UnsavedConfirmationModal from '$lib/components/common/confirmationModal/UnsavedConfirmationModal.svelte'
 	import { type OtherDraftUser } from '$lib/components/common/confirmationModal/OtherUsersDraftsModal.svelte'
 	import RawAppTemplatePicker, {
@@ -443,7 +443,7 @@
 					execution_mode: backendApp.policy.execution_mode
 				}
 			if (savedRawAppDraft.labels !== undefined) backendApp.labels = savedRawAppDraft.labels
-			if (savedRawAppDraft.icon !== undefined) backendApp.icon = savedRawAppDraft.icon ?? undefined
+			backendApp.icon = draftIcon(savedRawAppDraft, backendApp.icon)
 		}
 		const backendApp_ = structuredClone(stateSnapshot(backendApp))
 		savedApp = {
@@ -485,7 +485,7 @@
 			summary = v.summary ?? ''
 			policy = v.policy ?? {}
 			labels = v.labels ?? labels
-			if (v.icon !== undefined) icon = asAppIcon(v.icon)
+			icon = draftIcon(v, icon)
 			// Their draft's own fork base: the bundle is rebuilt from these pieces, so
 			// leaving `parentVersion` on ours would deploy their content claiming a base
 			// it never had.

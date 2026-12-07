@@ -67,7 +67,7 @@
 	import { stateSnapshot } from '$lib/svelte5Utils.svelte'
 	import AppSettingsDrawer from '../apps/editor/AppSettingsDrawer.svelte'
 	import AppIconEditButton from '../apps/editor/AppIconEditButton.svelte'
-	import type { AppIcon } from '../apps/appIcon'
+	import { iconField, type AppIcon } from '../apps/appIcon'
 	import DeployButton from '$lib/components/DeployButton.svelte'
 	import type { Runnable } from './RawAppInlineScriptRunnable.svelte'
 	import { updateRawAppPolicy } from './rawAppPolicy'
@@ -681,8 +681,7 @@
 					// Absent keeps the custom URL, which the Share dialog sets.
 					custom_path: undefined,
 					labels,
-					// `null` removes a deployed icon; absent would keep it.
-					icon: icon ?? null
+					...iconField(icon, true)
 				},
 				js,
 				css

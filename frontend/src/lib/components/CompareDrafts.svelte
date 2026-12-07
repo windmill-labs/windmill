@@ -45,6 +45,7 @@
 	import { copilotInfo } from '$lib/aiStore'
 	import AiReview from './deploymentRequest/AiReview.svelte'
 	import { draftReviewItem } from './deploymentRequest/draftReviewItem'
+	import { draftIcon } from '$lib/components/apps/appIcon'
 
 	interface Props {
 		currentWorkspaceId: string
@@ -324,11 +325,7 @@
 				deployed: r.summary,
 				draft: draftBlob?.summary,
 				stale: draftBaseIsStale(item.draftKind, r),
-				// A draft without the key predates the icon and keeps the deployed one.
-				icon:
-					draftBlob && typeof draftBlob === 'object' && 'icon' in draftBlob
-						? draftBlob.icon
-						: r.icon,
+				icon: draftIcon(draftBlob, r.icon),
 				loading: false
 			}
 		} catch (error) {

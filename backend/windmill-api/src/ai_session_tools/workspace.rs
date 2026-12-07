@@ -1,5 +1,6 @@
 //! Listing and reading workspace items, and the draft store the write tools share.
 
+use crate::app_icon::draft_icon;
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -746,11 +747,6 @@ pub(super) fn compact_flow(
     (Value::Object(out), scripts)
 }
 
-/// An app icon's own fields, or none for anything that is not an icon.
-pub(super) fn as_app_icon(icon: &Value) -> Option<Value> {
-    serde_json::to_value(crate::app_icon::AppIcon::from_value(icon)?).ok()
-}
-
 pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -> Value {
     // A deployed app nests its source under `value`; a draft carries it at the top.
     let source = app.get("value").filter(|v| !v.is_null()).unwrap_or(app);
@@ -803,14 +799,9 @@ pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -
     put(&mut out, "policy", or_fallback("policy"));
     put(&mut out, "custom_path", or_fallback("custom_path"));
     put(&mut out, "labels", or_fallback("labels"));
-    // A draft's `null` removes the icon, so only an absent key takes the fallback's.
-    let icon = match app.get("icon") {
-        Some(icon) => Some(icon),
-        None => fallback.and_then(|f| f.get("icon")),
-    };
     out.insert(
         "icon".into(),
-        icon.and_then(as_app_icon).unwrap_or(Value::Null),
+        draft_icon(app.get("icon"), fallback.and_then(|f| f.get("icon"))),
     );
     // The fork base: the head of a deployed app's versions, or what a draft already pinned.
     let head = app

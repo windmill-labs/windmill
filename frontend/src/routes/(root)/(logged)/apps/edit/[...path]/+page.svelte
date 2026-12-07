@@ -23,7 +23,7 @@
 	import { OtherUserDraftLoad } from '$lib/components/otherUserDraftLoad.svelte'
 	import { runResetToDeployed } from '$lib/userDraftToast'
 	import { classicAppDraftParts } from '$lib/appDiffSides'
-	import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+	import { asAppIcon, draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import {
 		appDraftSettings,
 		withDraftPolicySettings
@@ -377,7 +377,7 @@
 				? withDraftPolicySettings(backendApp.policy, draftParts.policy)
 				: backendApp.policy,
 			labels: draftParts.labels ?? backendApp.labels,
-			icon: draftParts.icon !== undefined ? draftParts.icon : backendApp.icon
+			icon: draftIcon(draftParts, backendApp.icon)
 		} as typeof backendApp
 		app = backendApp
 	}

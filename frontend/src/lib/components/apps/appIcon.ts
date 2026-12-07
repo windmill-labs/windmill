@@ -30,11 +30,33 @@ export function asAppIconRef(icon: unknown): AppIconRef | undefined {
 	return parsed?.kind === 'image' && 'src' in parsed ? undefined : parsed
 }
 
+/** The icon a draft gives its app, `undefined` for none. A draft stores a removed icon as `null`,
+ *  and one without the key predates icons and keeps the deployed icon. */
+export function draftIcon(
+	draft: { icon?: unknown } | null | undefined,
+	deployed: unknown
+): AppIcon | undefined {
+	return asAppIcon(draft?.icon !== undefined ? draft.icon : deployed)
+}
+
+/** The `icon` field of an app write. An update keeps the deployed icon when the field is absent,
+ *  so removing it takes an explicit `null`; a create has nothing to remove. */
+export function iconField(icon: AppIcon | null | undefined, update: true): { icon: AppIcon | null }
+export function iconField(icon: AppIcon | null | undefined, update: false): { icon?: AppIcon }
+export function iconField(
+	icon: AppIcon | null | undefined,
+	update: boolean
+): { icon?: AppIcon | null } {
+	return icon ? { icon } : update ? { icon: null } : {}
+}
+
 export function sameAppIcon(a: AppIcon | undefined, b: AppIcon | undefined): boolean {
 	if (!a || !b) return a === b
 	if (a.kind === 'lucide' && b.kind === 'lucide') return a.name === b.name && a.color === b.color
 	if (a.kind === 'image' && b.kind === 'image') {
-		return 'src' in a && 'src' in b ? a.src === b.src : 'hash' in a && 'hash' in b && a.hash === b.hash
+		return 'src' in a && 'src' in b
+			? a.src === b.src
+			: 'hash' in a && 'hash' in b && a.hash === b.hash
 	}
 	return false
 }

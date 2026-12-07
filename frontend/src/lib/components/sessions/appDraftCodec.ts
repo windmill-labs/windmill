@@ -1,5 +1,5 @@
 import type { RawAppData } from '$lib/components/raw_apps/dataTableRefUtils'
-import type { AppIcon } from '$lib/components/apps/appIcon'
+import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 
 // The raw-app draft shape stored under `UserDraft<RawAppDraft>` — matches the
 // regular `/apps_raw/edit` route's UserDraft handle exactly. The chat's
@@ -72,7 +72,7 @@ export function applyDraftToRuntimeRawApp(raw: RuntimeRawApp, dv: RawAppDraft): 
 		policy: dv.policy ?? raw.policy,
 		custom_path: dv.custom_path ?? raw.custom_path,
 		labels: dv.labels ?? raw.labels,
-		icon: dv.icon !== undefined ? dv.icon : raw.icon,
+		icon: draftIcon(dv, raw.icon) ?? null,
 		draft_path: dv.draft_path ?? raw.draft_path,
 		// The incoming draft's own fork base, absence included: this round-trips into the
 		// next save, so falling back to the runtime's version would give that content a

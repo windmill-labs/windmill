@@ -1,5 +1,5 @@
 import type { PendingRun } from '$lib/components/details/pendingRun'
-import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { get } from 'svelte/store'
 import { invalidate as invalidateWorkspaceItems } from '$lib/components/workspacePicker'
 import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
@@ -1178,8 +1178,7 @@ function createRuntime(session: Session): SessionRuntime {
 					path: result.path,
 					custom_path: draftValue?.custom_path ?? result.custom_path,
 					labels: draftValue?.labels ?? result.labels,
-					icon:
-						asAppIcon(draftValue?.icon !== undefined ? draftValue.icon : result.icon) ?? null,
+					icon: draftIcon(draftValue, result.icon) ?? null,
 					draft_path: draftValue?.draft_path,
 					// Only a fresh checkout forks from the head; a draft keeps its own base,
 					// unknown included, or it would read as up to date. See loadScript.

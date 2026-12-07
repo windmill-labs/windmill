@@ -79,7 +79,7 @@
 	import DeployButton from '$lib/components/DeployButton.svelte'
 	import { updatePolicy } from './appPolicy'
 	import { appDraftSettings, withoutSharedPolicySettings } from './appDraftSettings'
-	import type { AppIcon } from '$lib/components/apps/appIcon'
+	import { iconField, type AppIcon } from '$lib/components/apps/appIcon'
 	import ShareDialog from '$lib/components/itemSettings/ShareDialog.svelte'
 	import { showAppLinks } from '$lib/components/itemSettings/AppLinksModal.svelte'
 	import { isSessionPreviewFrame } from '$lib/components/sessions/sessionMode.svelte'
@@ -476,8 +476,7 @@
 				custom_path: undefined,
 				preserve_on_behalf_of: true,
 				labels,
-				// `null` removes a deployed icon; absent would keep it.
-				icon: icon ?? null
+				...iconField(icon, true)
 			}
 		})
 		invalidateWorkspacePaths($workspaceStore!)

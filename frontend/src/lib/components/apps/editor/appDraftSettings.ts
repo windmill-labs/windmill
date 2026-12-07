@@ -1,5 +1,5 @@
 import type { Policy } from '$lib/gen'
-import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
+import { asAppIcon, draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 
 /** Policy fields a draft leaves to the deployed row: the ones `updatePolicy` rebuilds from the
  *  app value on every deploy, and who can open the app, which the editor holds until Deploy. */
@@ -78,6 +78,6 @@ export function draftOrDeployedSettings(
 	return {
 		policy: parts.policy ? policySettings(parts.policy as Partial<Policy>) : deployed.policy,
 		labels: parts.labels ?? deployed.labels,
-		icon: parts.icon !== undefined ? (asAppIcon(parts.icon) ?? null) : deployed.icon
+		icon: draftIcon(parts, row.icon) ?? null
 	}
 }
