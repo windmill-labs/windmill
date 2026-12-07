@@ -5,8 +5,9 @@ import subprocess
 import threading
 import time
 import os
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
 
 from tornado import ioloop, process, web, websocket
 
@@ -94,6 +95,244 @@ def start_ruff_config_poller():
     t.start()
 
 
+# Every document the editor opens lives under this folder (Editor.svelte's computeUri).
+WORKSPACE_ROOT = "/tmp/monaco"
+
+# Set by the entrypoint when ENABLE_NSJAIL=true: every server process then runs in its own jail.
+NSJAIL_CONFIG = os.environ.get("LSP_NSJAIL_CONFIG") or None
+NSJAIL_BIN = shutil.which("nsjail") or "nsjail"
+SESSION_TIME_LIMIT_SECS = int(os.environ.get("LSP_SESSION_TIME_LIMIT_SECS", "14400"))
+# Owns no file: inside a jail the servers can only read what is world-readable.
+JAIL_ID = 65534
+# What nsjail.lsp.config.proto mounts. A toolchain installed elsewhere gets a read-only bind.
+_JAIL_MOUNTED = ("/bin", "/lib", "/lib64", "/usr", "/pyls", WORKSPACE_ROOT)
+
+PYTHON_VENV = os.environ.get("LSP_PYTHON_VENV", "/pyls/.venv")
+PYTHON_INTERPRETER = os.path.join(PYTHON_VENV, "bin", "python")
+if not os.path.exists(PYTHON_INTERPRETER):
+    PYTHON_VENV = PYTHON_INTERPRETER = None
+GO_BIN = shutil.which("go")
+
+
+def _which(name):
+    # Resolved: a jail mounts the directory of the real file, not of the link on PATH.
+    found = shutil.which(name)
+    return os.path.realpath(found) if found else name
+
+
+def _mounted_in_jail(path):
+    return any(path == root or path.startswith(root + "/") for root in _JAIL_MOUNTED)
+
+
+def _jail_ro_mounts():
+    """Directories outside the profile's mounts that the servers need to read."""
+    dirs = []
+    for name in ("pyright-langserver", "node", "ruff", "gopls", "shellcheck"):
+        found = shutil.which(name)
+        if found:
+            dirs.append(os.path.dirname(os.path.realpath(found)))
+    if GO_BIN:
+        # GOROOT, for the standard library sources.
+        dirs.append(os.path.dirname(os.path.dirname(os.path.realpath(GO_BIN))))
+    if PYTHON_INTERPRETER:
+        # The venv and its interpreter's prefix, for the modules pyright resolves imports against.
+        # The prefix is bound at every path the venv's link goes through, since the interpreter
+        # is reached through those paths.
+        dirs.append(PYTHON_VENV)
+        path = PYTHON_INTERPRETER
+        for _ in range(16):
+            if not os.path.islink(path):
+                break
+            path = os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(path)))
+            dirs.append(os.path.dirname(os.path.dirname(path)))
+        dirs.append(os.path.dirname(os.path.dirname(os.path.realpath(PYTHON_INTERPRETER))))
+    return sorted({d for d in dirs if not _mounted_in_jail(d)})
+
+
+_JAIL_RO_MOUNTS = _jail_ro_mounts() if NSJAIL_CONFIG else []
+
+
+def server_env(jailed):
+    """The whole environment of a server process: nothing is inherited from the launcher."""
+    if jailed:
+        home, cache = "/tmp/home", "/tmp/cache"
+    else:
+        home = os.environ.get("HOME") or "/tmp"
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache")
+    path = [os.path.join(PYTHON_VENV, "bin")] if PYTHON_VENV else []
+    if GO_BIN:
+        path.append(os.path.dirname(GO_BIN))
+    path += ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+    env = {
+        "PATH": ":".join(dict.fromkeys(path)),
+        "HOME": home,
+        "TMPDIR": "/tmp",
+        "LANG": "C.UTF-8",
+        "XDG_CACHE_HOME": cache,
+        "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+        "GOPATH": os.path.join(home, "go"),
+        "GOCACHE": os.path.join(cache, "go-build"),
+        # go only reads the standard library and modules already in the cache: it runs no
+        # toolchain, C compiler or download, whatever the documents or settings ask for.
+        "GOENV": "off",
+        "GOFLAGS": "-mod=mod",
+        "GOTOOLCHAIN": "local",
+        "GOPROXY": "off",
+        "GOSUMDB": "off",
+        "GOWORK": "off",
+        "CGO_ENABLED": "0",
+    }
+    if PYTHON_VENV:
+        env["VIRTUAL_ENV"] = PYTHON_VENV
+    return env
+
+
+def sandboxed(argv, env, time_limit_secs):
+    """The command and environment that start argv: in its own jail when one is configured."""
+    if not NSJAIL_CONFIG:
+        return argv, env
+    if os.geteuid() == 0:
+        ids = ["--user", "%d:%d:1" % (JAIL_ID, JAIL_ID), "--group", "%d:%d:1" % (JAIL_ID, JAIL_ID)]
+    else:
+        ids = [
+            "--user", "%d:%d:1" % (JAIL_ID, os.geteuid()),
+            "--group", "%d:%d:1" % (JAIL_ID, os.getegid()),
+        ]
+    # The profile goes first: its tmpfs /tmp must be mounted before the binds that land in it.
+    cmd = [NSJAIL_BIN, "--config", NSJAIL_CONFIG, "--time_limit", str(int(time_limit_secs))] + ids
+    for d in _JAIL_RO_MOUNTS:
+        cmd += ["--bindmount_ro", d]
+    for key, value in env.items():
+        cmd += ["--env", "%s=%s" % (key, value)]
+    return cmd + ["--"] + argv, {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+
+
+def _pick(value, names):
+    """The entries of a settings object whose name is in names. gopls reads a dotted name such
+    as ui.completion.usePlaceholders by its last segment, so that is the segment matched."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        k: v for k, v in value.items() if isinstance(k, str) and k.rsplit(".", 1)[-1] in names
+    }
+
+
+def _in_workspace(path):
+    if not isinstance(path, str):
+        return False
+    path = os.path.normpath(path)
+    return path == WORKSPACE_ROOT or path.startswith(WORKSPACE_ROOT + "/")
+
+
+def _pinned_uri(uri):
+    if isinstance(uri, str):
+        parsed = urllib.parse.urlparse(uri)
+        if parsed.scheme == "file" and not parsed.netloc and _in_workspace(urllib.parse.unquote(parsed.path)):
+            return uri
+    return "file://" + WORKSPACE_ROOT
+
+
+class ServerPolicy:
+    """What the editor may configure on one kind of language server. Settings that choose
+    which programs run, with which environment or flags, are fixed here: only the ones that
+    shape diagnostics, completion and hover come from the client."""
+
+    # workspace/executeCommand commands that only compute edits.
+    commands = frozenset()
+
+    def initialization_options(self, value):
+        return None
+
+    def configuration(self, section, value):
+        """A workspace/configuration result item, from what the client answered."""
+        return None
+
+
+class PyrightPolicy(ServerPolicy):
+    commands = frozenset({"pyright.organizeimports"})
+    ANALYSIS = frozenset(
+        {
+            "typeCheckingMode",
+            "useLibraryCodeForTypes",
+            "autoImportCompletions",
+            "diagnosticSeverityOverrides",
+            "inlayHints",
+            "autoFormatStrings",
+            "completeFunctionParens",
+            "importFormat",
+        }
+    )
+
+    def configuration(self, section, value):
+        if section == "python":
+            settings = {}
+            analysis = _pick(value.get("analysis") if isinstance(value, dict) else None, self.ANALYSIS)
+            if analysis:
+                settings["analysis"] = analysis
+            if PYTHON_INTERPRETER:
+                settings["pythonPath"] = PYTHON_INTERPRETER
+            return settings
+        if section == "python.analysis":
+            return _pick(value, self.ANALYSIS)
+        if section == "pyright":
+            return _pick(value, {"disableOrganizeImports", "disableTaggedHints"})
+        return None
+
+
+class RuffPolicy(ServerPolicy):
+    commands = frozenset({"ruff.applyAutofix", "ruff.applyFormat", "ruff.applyOrganizeImports"})
+    SETTINGS = {"configuration": RUFF_CONFIG_PATH}
+
+    def initialization_options(self, value):
+        return {"settings": dict(self.SETTINGS)}
+
+    def configuration(self, section, value):
+        return dict(self.SETTINGS) if section == "ruff" else None
+
+
+class GoplsPolicy(ServerPolicy):
+    commands = frozenset(
+        {"gopls.apply_fix", "gopls.add_import", "gopls.list_imports", "gopls.list_known_packages"}
+    )
+    SETTINGS = frozenset(
+        {
+            "usePlaceholders",
+            "deepCompletion",
+            "completeUnimported",
+            "completionBudget",
+            "completionDocumentation",
+            "completeFunctionCalls",
+            "experimentalPostfixCompletions",
+            "matcher",
+            "symbolMatcher",
+            "symbolStyle",
+            "symbolScope",
+            "hoverKind",
+            "linksInHover",
+            "linkTarget",
+            "importShortcut",
+            "analyses",
+            "staticcheck",
+            "hints",
+            "annotations",
+            "local",
+            "gofumpt",
+            "semanticTokens",
+            "noSemanticString",
+            "noSemanticNumber",
+            "diagnosticsDelay",
+            "diagnosticsTrigger",
+            "newGoFileHeader",
+        }
+    )
+
+    def initialization_options(self, value):
+        return _pick(value, self.SETTINGS)
+
+    def configuration(self, section, value):
+        return _pick(value, self.SETTINGS)
+
+
 class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
     """Setup tornado websocket handler to host an external language server."""
 
@@ -101,14 +340,18 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
     id = None
     proc = None
     loop = None
+    policy = ServerPolicy()
 
     def open(self):
         self.id = str(self)
-        log.info("Spawning pylsp subprocess" + self.id)
-        # Create an instance of the language server
+        # Ids of this server's workspace/configuration requests, with the sections each asks for.
+        self.configuration_requests = {}
+        self.initialize_id = None
+        log.info("Spawning language server subprocess" + self.id)
+        argv, env = sandboxed(self.procargs, server_env(NSJAIL_CONFIG is not None), SESSION_TIME_LIMIT_SECS)
         self.proc = process.Subprocess(
-            self.procargs,
-            env=os.environ,
+            argv,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         )
@@ -125,7 +368,7 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
 
             def on_listen(msg):
                 try:
-                    self.write_message(json.dumps(msg))
+                    self.write_message(json.dumps(self._from_server(msg)))
                 except Exception as e:
                     log.error("Error writing message", e)
 
@@ -137,8 +380,90 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
 
     def on_message(self, message):
         """Forward client->server messages to the endpoint."""
-        if not "Unhandled method" in message:
-            self.writer.write(json.loads(message))
+        if "Unhandled method" in message:
+            return
+        try:
+            msg = json.loads(message)
+        except ValueError:
+            log.warning("dropping a message that is not JSON")
+            return
+        if not isinstance(msg, dict):
+            log.warning("dropping a message that is not a JSON-RPC object")
+            return
+        msg = self._from_client(msg)
+        if msg is not None:
+            self.writer.write(msg)
+
+    def _from_client(self, msg):
+        """msg as the server may receive it, or None when it is not forwarded."""
+        method = msg.get("method")
+        if method is None:
+            sections = self.configuration_requests.pop(msg.get("id"), None)
+            if sections is not None:
+                result = msg.get("result")
+                result = result if isinstance(result, list) else []
+                msg = {
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": [
+                        self.policy.configuration(s, result[i] if i < len(result) else None)
+                        for i, s in enumerate(sections)
+                    ],
+                }
+            return msg
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        if method == "initialize":
+            self.initialize_id = msg.get("id")
+            params["initializationOptions"] = self.policy.initialization_options(
+                params.get("initializationOptions")
+            )
+            if "rootUri" in params:
+                params["rootUri"] = _pinned_uri(params["rootUri"])
+            if "rootPath" in params and not _in_workspace(params["rootPath"]):
+                params["rootPath"] = WORKSPACE_ROOT
+            if isinstance(params.get("workspaceFolders"), list):
+                params["workspaceFolders"] = [
+                    {"uri": _pinned_uri(f.get("uri")), "name": str(f.get("name", "windmill"))}
+                    for f in params["workspaceFolders"]
+                    if isinstance(f, dict)
+                ]
+            msg["params"] = params
+        elif method == "workspace/didChangeConfiguration":
+            # The server pulls its settings again through workspace/configuration.
+            msg["params"] = {"settings": None}
+        elif method == "workspace/didChangeWorkspaceFolders":
+            return None
+        elif method == "workspace/executeCommand" and params.get("command") not in self.policy.commands:
+            if "id" in msg:
+                self.write_message(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": {"code": -32601, "message": "Command not available in the editor"},
+                        }
+                    )
+                )
+            return None
+        return msg
+
+    def _from_server(self, msg):
+        """msg as the client receives it, noting what _from_client needs to answer for."""
+        if not isinstance(msg, dict):
+            return msg
+        if msg.get("method") == "workspace/configuration" and "id" in msg:
+            items = (msg.get("params") or {}).get("items") or []
+            self.configuration_requests[msg["id"]] = [
+                i.get("section") if isinstance(i, dict) else None for i in items
+            ]
+        elif "method" not in msg and self.initialize_id is not None and msg.get("id") == self.initialize_id:
+            # Code actions then offer no command the server would be refused.
+            provider = ((msg.get("result") or {}).get("capabilities") or {}).get("executeCommandProvider")
+            if isinstance(provider, dict) and isinstance(provider.get("commands"), list):
+                provider["commands"] = [c for c in provider["commands"] if c in self.policy.commands]
+        return msg
 
     def on_close(self) -> None:
         log.info("CLOSING: " + str(self.id))
@@ -150,9 +475,10 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
         return True
 
 class PyrightLS(LanguageServerWebSocketHandler):
-    procargs = ["pipenv", "run", "pyright-langserver", "--stdio"]
+    procargs = [_which("pyright-langserver"), "--stdio"]
+    policy = PyrightPolicy()
 
-SHELLCHECK_BIN = shutil.which("shellcheck")
+SHELLCHECK_BIN = _which("shellcheck") if shutil.which("shellcheck") else None
 # The linter is configured here rather than by the editor's initializationOptions.
 SHELLCHECK_ARGS = ["--norc", "--format=json1", "-"]
 SHELLCHECK_TIMEOUT_SECS = float(os.environ.get("SHELLCHECK_TIMEOUT_SECS", "10"))
@@ -341,10 +667,15 @@ class ShellcheckLS(websocket.WebSocketHandler):
         )
 
     async def _run(self, text):
+        argv, env = sandboxed(
+            [SHELLCHECK_BIN, *SHELLCHECK_ARGS],
+            {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            SHELLCHECK_TIMEOUT_SECS + 5,
+        )
         try:
             proc = await asyncio.create_subprocess_exec(
-                SHELLCHECK_BIN,
-                *SHELLCHECK_ARGS,
+                *argv,
+                env=env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -369,10 +700,12 @@ class ShellcheckLS(websocket.WebSocketHandler):
 
 
 class RuffLS(LanguageServerWebSocketHandler):
-    procargs = ["ruff", "server"]
+    procargs = [_which("ruff"), "server"]
+    policy = RuffPolicy()
 
 class GoLS(LanguageServerWebSocketHandler):
-    procargs = ["gopls", "serve"]
+    procargs = [_which("gopls"), "serve"]
+    policy = GoplsPolicy()
 
 class MainHandler(web.RequestHandler):
     def get(self):
