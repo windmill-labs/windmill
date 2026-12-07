@@ -950,6 +950,13 @@
 	}
 
 	function setTheme(newDarkMode: boolean | undefined) {
+		applyTheme(newDarkMode)
+		$app.darkMode = newDarkMode
+	}
+
+	/** Shows a theme without recording it on the app: `$app` is the autosaved draft, so a write
+	 *  here that is not the user's choice would save a draft of its own. */
+	function applyTheme(newDarkMode: boolean | undefined) {
 		let globalDarkMode = window.localStorage.getItem('dark-mode')
 			? window.localStorage.getItem('dark-mode') === 'dark'
 			: window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -959,16 +966,15 @@
 			document.documentElement.classList.remove('dark')
 		}
 		$darkMode = newDarkMode ?? globalDarkMode
-		$app.darkMode = newDarkMode
 	}
 
 	let priorDarkMode = document.documentElement.classList.contains('dark')
-	setTheme($app?.darkMode)
+	applyTheme($app?.darkMode)
 
 	// Restore the user's prior theme on navigation away from the editor; the
 	// app's darkMode override would otherwise leak into the next page.
 	beforeNavigate(() => {
-		setTheme(priorDarkMode)
+		applyTheme(priorDarkMode)
 	})
 
 	let customPath = $state(savedApp?.custom_path)
