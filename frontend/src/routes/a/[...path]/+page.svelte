@@ -12,6 +12,8 @@
 		getLicenseOrUndefined,
 		getUserExtOrUndefined,
 		publicGet,
+		embedTokenQuery,
+		type EmbedTokenOpts,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
 
@@ -122,13 +124,13 @@
 
 	// Embedder side: validate access (main session cookie or shared JWT) and mint
 	// a scoped embed token for the opaque iframe (WIN-2006).
-	async function fetchEmbedToken(opts?: { sdkConsent?: boolean }): Promise<{ token?: string }> {
+	async function fetchEmbedToken(opts?: EmbedTokenOpts): Promise<{ token?: string }> {
 		if (parsedCustomPath.guestJwt) {
 			OpenAPI.TOKEN = 'jwt_guest_' + parsedCustomPath.guestJwt
 		} else if (parsedCustomPath.jwt) {
 			OpenAPI.TOKEN = 'jwt_ext_' + parsedCustomPath.jwt
 		}
-		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
+		const consent = embedTokenQuery(opts)
 		const resp = await publicGet<{ token?: string; workspace_id?: string }>(
 			`/apps_u/embed_token_by_custom_path/${encodePathParam('path', parsedCustomPath.path)}${consent}`
 		)

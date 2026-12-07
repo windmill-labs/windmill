@@ -11390,6 +11390,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/CustomPath"
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -17030,6 +17031,7 @@ paths:
         - $ref: "#/components/parameters/WorkspaceId"
         - $ref: "#/components/parameters/ScriptPath"
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -17194,6 +17196,7 @@ paths:
           schema:
             type: string
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -31042,6 +31045,15 @@ components:
         it the response only advertises the declared sdk_scopes.
       schema:
         type: boolean
+    EmbedIsolate:
+      name: isolate
+      in: query
+      required: false
+      description: >
+        The viewer declined the trust prompt: render the app isolated even
+        where its policy would run it with the viewer's session.
+      schema:
+        type: boolean
     PathId:
       name: id
       in: path
@@ -41113,8 +41125,24 @@ components:
           type: string
           nullable: true
           description: >
-            The caller's own email, returned alongside sdk_scopes so the viewer
-            can key its stored "do not ask again" per person.
+            The caller's own email, returned alongside sdk_scopes and
+            trust_prompt so the viewer can key its stored answer per person.
+        trust_prompt:
+          type: object
+          nullable: true
+          description: >
+            Set when the app runs with this viewer's session and the viewer did
+            not deploy its live version: the viewer is asked to trust it before
+            its code runs, or to open it isolated.
+          properties:
+            version:
+              type: integer
+              description: The live app version; an answer is remembered per version.
+            deployed_by:
+              type: string
+          required:
+            - version
+            - deployed_by
       required:
         - raw_app
         - sandbox

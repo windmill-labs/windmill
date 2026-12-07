@@ -1834,11 +1834,27 @@ pub async fn build_embed_token_response(
     policy: &EmbedPolicyView,
     opt_authed: Option<&ApiAuthed>,
     viewer_token: Option<&str>,
-    sdk_consent: bool,
+    query: &EmbedTokenQuery,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
     let sandbox = policy.sandbox
+        || query.isolate
         || !viewer_gets_unsandboxed_render(db, w_id, app_path, opt_authed, viewer_token).await?;
+    // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
+    let trust_prompt = match opt_authed {
+        Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => sqlx::query!(
+            "SELECT av.id, av.created_by FROM app a
+                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
+                    WHERE a.workspace_id = $1 AND a.path = $2",
+            w_id,
+            app_path
+        )
+        .fetch_optional(db)
+        .await?
+        .filter(|v| v.created_by != authed.username)
+        .map(|v| TrustPrompt { version: v.id, deployed_by: v.created_by }),
+        _ => None,
+    };
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
     // visitor has no identity to mint against.
@@ -1871,7 +1887,7 @@ pub async fn build_embed_token_response(
     };
     let (token, expiration) = if raw_app {
         match (&sdk_scopes, opt_authed) {
-            (Some(scopes), Some(authed)) if sdk_consent => {
+            (Some(scopes), Some(authed)) if query.sdk_consent => {
                 let (t, e) = mint_raw_app_sdk_token(
                     db,
                     w_id,
@@ -1893,8 +1909,7 @@ pub async fn build_embed_token_response(
     } else {
         (None, None)
     };
-    let viewer_email = sdk_scopes
-        .is_some()
+    let viewer_email = (sdk_scopes.is_some() || trust_prompt.is_some())
         .then(|| opt_authed.map(|a| a.email.clone()))
         .flatten();
     Ok(EmbedTokenResponse {
@@ -1906,6 +1921,7 @@ pub async fn build_embed_token_response(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes,
         viewer_email,
+        trust_prompt,
     })
 }
 
@@ -2009,6 +2025,10 @@ pub struct EmbedTokenQuery {
     /// first fetch only advertises the declared scopes.
     #[serde(default)]
     pub sdk_consent: bool,
+    /// The viewer declined the trust prompt: render isolated even where the app's
+    /// policy would run it with the viewer's session.
+    #[serde(default)]
+    pub isolate: bool,
 }
 
 #[derive(Serialize)]
@@ -2045,9 +2065,21 @@ pub struct EmbedTokenResponse {
     pub sdk_scopes: Option<Vec<String>>,
     /// The caller's own email, so the viewer can key its stored "do not ask
     /// again" per person — that localStorage is shared across everyone using the
-    /// browser. Set alongside `sdk_scopes`.
+    /// browser. Set alongside `sdk_scopes` and `trust_prompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_email: Option<String>,
+    /// Set when the app runs with this viewer's session and the viewer did not deploy
+    /// its live version: the viewer is asked to trust it before its code runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_prompt: Option<TrustPrompt>,
+}
+
+#[derive(Serialize)]
+pub struct TrustPrompt {
+    /// The live app version. A viewer's answer is remembered per version, so any
+    /// redeploy asks again.
+    pub version: i64,
+    pub deployed_by: String,
 }
 
 /// Mint a short-lived, narrowly-scoped embed token for `app_path` when a caller
@@ -2148,6 +2180,7 @@ pub async fn mint_app_embed_token(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes: None,
         viewer_email: None,
+        trust_prompt: None,
     })
 }
 
@@ -2253,7 +2286,7 @@ async fn get_app_embed_token(
         &policy,
         authed_for_token.as_ref(),
         token.as_deref(),
-        sdk_query.sdk_consent,
+        &sdk_query,
         job_id,
     )
     .await?;
@@ -2340,7 +2373,7 @@ async fn get_app_embed_token_for_path(
         &policy,
         Some(&authed),
         token.as_deref(),
-        sdk_query.sdk_consent,
+        &sdk_query,
         job_id,
     )
     .await?;

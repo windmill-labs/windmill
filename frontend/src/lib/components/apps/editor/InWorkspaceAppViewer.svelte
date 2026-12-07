@@ -29,6 +29,7 @@
 	import { setOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
+	import { embedTokenQuery, type EmbedTokenOpts } from './publicAppApi'
 
 	let {
 		workspace,
@@ -119,12 +120,12 @@
 	const menuHidden = $derived(isMenuHidden(page.url))
 
 	// Embedder side: mint a scoped embed token (by path) from the member's session.
-	async function fetchEmbedToken(opts?: { sdkConsent?: boolean }): Promise<{ token?: string }> {
+	async function fetchEmbedToken(opts?: EmbedTokenOpts): Promise<{ token?: string }> {
 		const headers: Record<string, string> = {}
 		if (typeof OpenAPI.TOKEN === 'string' && OpenAPI.TOKEN) {
 			headers['Authorization'] = `Bearer ${OpenAPI.TOKEN}`
 		}
-		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
+		const consent = embedTokenQuery(opts)
 		const url = `${OpenAPI.BASE}/w/${encodePathParam('workspace', workspace)}/apps/embed_token/p/${encodePathParam('path', path)}${consent}`
 		const res = await fetch(url, { headers })
 		if (!res.ok) {
@@ -276,6 +277,7 @@
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}
+		editHref={canWriteApp ? editHref : undefined}
 		onViewerReady={(_token, requestTokenRefresh) => {
 			refresh = requestTokenRefresh
 			loadApp()

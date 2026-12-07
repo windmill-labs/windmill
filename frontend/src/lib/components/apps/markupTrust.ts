@@ -1,6 +1,6 @@
 import { BROWSER } from 'esm-env'
 import { getContext } from 'svelte'
-import { IS_APP_PUBLIC_CONTEXT_KEY } from './types'
+import { APP_TRUSTED_CONTEXT_KEY, IS_APP_PUBLIC_CONTEXT_KEY } from './types'
 
 /**
  * How a component should treat runnable-authored `html`/`svg` markup.
@@ -38,5 +38,6 @@ function isOpaqueOrigin(): boolean {
 export function getAppMarkupTrust(): MarkupTrust {
 	const isPublic = getContext<boolean | undefined>(IS_APP_PUBLIC_CONTEXT_KEY)
 	if (!isPublic) return 'trusted'
+	if (getContext<{ value: boolean } | undefined>(APP_TRUSTED_CONTEXT_KEY)?.value) return 'trusted'
 	return isOpaqueOrigin() ? 'trusted' : 'approval'
 }

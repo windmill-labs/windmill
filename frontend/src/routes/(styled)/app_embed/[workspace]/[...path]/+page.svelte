@@ -17,6 +17,10 @@
 	import { page } from '$app/state'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
+	import {
+		embedTokenQuery,
+		type EmbedTokenOpts
+	} from '$lib/components/apps/editor/publicAppApi'
 
 	let app: any = $state(undefined)
 	let notExists = $state(false)
@@ -30,12 +34,12 @@
 
 	// Embedder side: the logged-in member's session mints a scoped embed token for
 	// the opaque iframe, isolating the in-workspace app from their full session.
-	async function fetchEmbedToken(opts?: { sdkConsent?: boolean }): Promise<{ token?: string }> {
+	async function fetchEmbedToken(opts?: EmbedTokenOpts): Promise<{ token?: string }> {
 		const headers: Record<string, string> = {}
 		if (typeof OpenAPI.TOKEN === 'string' && OpenAPI.TOKEN) {
 			headers['Authorization'] = `Bearer ${OpenAPI.TOKEN}`
 		}
-		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
+		const consent = embedTokenQuery(opts)
 		const url = `${OpenAPI.BASE}/w/${encodePathParam('workspace', workspace)}/apps/embed_token/p/${encodePathParam('path', path)}${consent}`
 		const res = await fetch(url, { headers })
 		if (!res.ok) {
