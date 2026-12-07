@@ -16506,6 +16506,7 @@ dependencies = [
  "windmill-audit",
  "windmill-common",
  "windmill-git-sync",
+ "windmill-oauth",
 ]
 
 [[package]]

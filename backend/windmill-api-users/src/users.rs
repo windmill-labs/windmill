@@ -706,6 +706,8 @@ async fn logout(
         cookie.set_domain(COOKIE_DOMAIN.clone().unwrap());
     }
     cookies.remove(cookie);
+    #[cfg(feature = "oauth2")]
+    let sso_login = windmill_oauth::take_sso_login(&cookies);
     let mut tx = db.begin().await?;
     let t_hash = windmill_common::auth::hash_token(&token);
     let t_prefix = token.get(..TOKEN_PREFIX_LEN).unwrap_or(&token);
@@ -732,6 +734,13 @@ async fn logout(
         .fetch_optional(&mut *tx)
         .await?
     };
+
+    #[cfg(feature = "oauth2")]
+    let provider_logout = sso_login
+        .filter(|sso| email.as_ref().and_then(|e| e.as_deref()) == Some(sso.email.as_str()))
+        .and_then(|sso| sso.logout_url(&BASE_URL.load()));
+    #[cfg(not(feature = "oauth2"))]
+    let provider_logout: Option<String> = None;
 
     if let Some(email) = email {
         let email = email.unwrap_or("noemail".to_string());
@@ -764,6 +773,8 @@ async fn logout(
             tracing::warn!("Blocked logout redirect to non-whitelisted URL: {}", rd);
             Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
         }
+    } else if let Some(url) = provider_logout {
+        Ok((StatusCode::OK, url).into_response())
     } else {
         Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
     }
@@ -3330,7 +3341,8 @@ async fn refresh_token(
     }
     let super_admin = account.is_some_and(|a| a.super_admin);
 
-    let new_token = create_session_token(
+    // Renewal, not a new login: keeps the browser's SSO logout cookie.
+    let new_token = new_session_token(
         &authed.email,
         super_admin,
         authed.scopes.as_deref(),
@@ -3365,7 +3377,27 @@ lazy_static::lazy_static! {
     static ref INVALIDATE_OLD_SESSIONS: bool = std::env::var("INVALIDATE_OLD_SESSIONS").ok().unwrap_or_else(|| String::new()).parse::<bool>().unwrap_or(false);
 }
 
+/// A new login: the browser's earlier SSO login no longer describes how it is signed in.
 pub async fn create_session_token<'c>(
+    email: &str,
+    super_admin: bool,
+    scopes: Option<&[String]>,
+    read_only: bool,
+    tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
+    cookies: Cookies,
+) -> Result<String> {
+    forget_sso_login(&cookies);
+    new_session_token(email, super_admin, scopes, read_only, tx, cookies).await
+}
+
+fn forget_sso_login(cookies: &Cookies) {
+    #[cfg(feature = "oauth2")]
+    windmill_oauth::clear_sso_logout_cookie(cookies);
+    #[cfg(not(feature = "oauth2"))]
+    let _ = cookies;
+}
+
+async fn new_session_token<'c>(
     email: &str,
     super_admin: bool,
     scopes: Option<&[String]>,
@@ -3551,6 +3583,7 @@ pub async fn create_guest_session_token<'c>(
     )
     .await?;
 
+    forget_sso_login(&cookies);
     set_session_cookie(&cookies, &token, *GUEST_SESSION_VALIDITY_SECONDS);
     Ok(token)
 }
