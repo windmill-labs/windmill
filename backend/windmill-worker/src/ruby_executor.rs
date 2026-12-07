@@ -31,7 +31,7 @@ use crate::{
     handle_child::{self},
     is_sandboxing_enabled, read_ee_registry_url_list_with_workspace_override,
     universal_pkg_installer::{
-        par_install_language_dependencies_seq, InstallDeps, RequiredDependency,
+        cache_entry_path, par_install_language_dependencies_seq, InstallDeps, RequiredDependency,
     },
     DISABLE_NUSER, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, RUBY_CACHE_DIR, RUBY_REPOS,
     TRACING_PROXY_CA_CERT_PATH,
@@ -451,6 +451,56 @@ Your Gemfile syntax will continue to work as-is."
     Ok(lock)
 }
 
+/// RubyGems gem name: `[A-Za-z0-9._-]+`, not starting with `.` or `-`.
+fn is_gem_name(s: &str) -> bool {
+    s.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// RubyGems release or prerelease version, platform suffix removed: `\d+(\.[A-Za-z0-9]+)*`.
+fn is_gem_version(s: &str) -> bool {
+    let mut segments = s.split('.');
+    segments
+        .next()
+        .is_some_and(|first| !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()))
+        && segments.all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Name and version of a `Gemfile.lock` spec line such as `nokogiri (1.18.9-x86_64-linux)`,
+/// with the platform removed from the version. Both become part of a cache directory name
+/// and of the `gem install` command line.
+fn parse_spec_line(line: &str) -> Result<(String, String), Error> {
+    let buf = line.replace(['(', ')'], "");
+    let &[pkg, version, ..] = buf.split_whitespace().collect_vec().as_slice() else {
+        return Err(anyhow!("Cannot determine version and package name for: {line}").into());
+    };
+    // 1.18.9-x86_64-darwin -> 1.18.9
+    let version = version.split('-').next().unwrap_or(version);
+    if !is_gem_name(pkg) || !is_gem_version(version) {
+        return Err(Error::ExecutionErr(format!(
+            "invalid gem in lockfile: `{line}`: expected `name (version)` with a name of letters, \
+             digits, `.`, `_` and `-`, and a numeric version"
+        )));
+    }
+    Ok((pkg.to_owned(), version.to_owned()))
+}
+
+/// The `remote:` of a `GEM` section, which `gem install` receives as `--source`: an http(s) URL.
+fn parse_gem_source(remote: &str) -> Result<String, Error> {
+    let valid = Url::parse(remote.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "https" | "http") && url.host().is_some());
+    if valid {
+        Ok(remote.to_owned())
+    } else {
+        Err(Error::ExecutionErr(format!(
+            "invalid gem source in lockfile: `{remote}`: expected an http(s) URL"
+        )))
+    }
+}
+
 struct InstallRes {
     /// "/tmp/windmill/cache/ruby/gems/ab..xz-name-1.0.0/gems/name-1.0.0/lib:/tmp/windmill/..."
     rubylib: String,
@@ -561,25 +611,17 @@ async fn install<'a>(
             continue 'lock_lines;
         }
 
-        let buf = tl.replace(['(', ')'], "");
-        let &[pkg, version, ..] = buf.split_whitespace().collect_vec().as_slice() else {
-            return Err(anyhow!("Cannot determine version and package name for: {}", tl).into());
-        };
-
-        // Strip platform from version. E.g:
-        // 1.18.9-x86_64-darwin -> 1.18.9
-        let version = version.split('-').next().unwrap_or(version);
+        let (pkg, version) = parse_spec_line(tl)?;
 
         let custom_payload = CustomPayload {
-            version: version.into(),
-            pkg: pkg.into(),
+            version: version.clone(),
+            pkg: pkg.clone(),
             source: match last_source.clone() {
-                CurrentSource::GIT { remote, revision } => FinalSource::GIT {
-                    remote: remote.unwrap_or_default(),
-                    revision: revision.unwrap_or_default(),
-                },
+                CurrentSource::GIT { .. } => {
+                    return Err(anyhow!("{pkg}: git sources are not supported").into())
+                }
                 CurrentSource::GEM { remote } => {
-                    FinalSource::GEM { remote: remote.unwrap_or_default() }
+                    FinalSource::GEM { remote: parse_gem_source(&remote.unwrap_or_default())? }
                 },
                 CurrentSource::INIT => return Err(Error::InternalErr("BUG on installation stage: detected initial enum variant at the stage it was not supposed to be at. Please report this issue.".to_owned())),
             },
@@ -596,7 +638,7 @@ async fn install<'a>(
         // 123...zx-activesupport-8.0.2
         // ^^^^^^^^ hash based on source and type (GEM or GIT)
         let handle = format!("{}-{}-{}", hash, pkg, version);
-        let path = format!("{}/gems/{}", *RUBY_CACHE_DIR, &handle);
+        let path = cache_entry_path(&format!("{}/gems", *RUBY_CACHE_DIR), &handle)?;
 
         deps.push(RequiredDependency {
             path,
@@ -996,4 +1038,54 @@ end
         .replace("INNER_CONTENT", inner_content)
         .replace("SPREAD", &spread), // .replace("TRANSFORM", transform)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_line_keeps_name_and_release_version() {
+        for (line, pkg, version) in [
+            ("activesupport (8.0.2)", "activesupport", "8.0.2"),
+            ("nokogiri (1.18.9-x86_64-linux-gnu)", "nokogiri", "1.18.9"),
+            ("actioncable (8.1.0.alpha)", "actioncable", "8.1.0.alpha"),
+            (
+                "net-http_persistent (4.0.5)",
+                "net-http_persistent",
+                "4.0.5",
+            ),
+        ] {
+            assert_eq!(
+                parse_spec_line(line).unwrap(),
+                (pkg.to_owned(), version.to_owned()),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_line_with_a_path_in_name_or_version_is_rejected() {
+        for line in [
+            "../.. (1.0.0)",
+            "a/b (1.0.0)",
+            ".hidden (1.0.0)",
+            "-opt (1.0.0)",
+            "rake (../1)",
+            "rake (1/..)",
+            "rake (1..0)",
+            "rake (.)",
+        ] {
+            assert!(parse_spec_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn gem_source_must_be_an_http_url() {
+        assert!(parse_gem_source("https://rubygems.org/").is_ok());
+        assert!(parse_gem_source("http://gems.internal:8080/repo/").is_ok());
+        for remote in ["", ".", "file:///tmp/gems", "--clear-sources", "/srv/gems"] {
+            assert!(parse_gem_source(remote).is_err(), "{remote}");
+        }
+    }
 }
