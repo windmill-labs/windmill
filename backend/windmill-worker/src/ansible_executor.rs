@@ -37,15 +37,17 @@ use crate::{
         interpolate_template, proto_str, read_and_check_result, render_nsjail_rlimit_as,
         render_nsjail_rlimit_fsize, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
         script_envars, start_child_process, transform_json, validate_relative_path, JobStagingDir,
-        OccupancyMetrics,
+        OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     handle_child::{handle_child, run_future_with_polling_update_job_poller},
     is_sandboxing_enabled,
     python_executor::{create_dependencies_dir, handle_python_reqs, uv_pip_compile},
     PyV, DISABLE_NUSER, GIT_PATH, HOME_ENV, NSJAIL_ANSIBLE_RLIMIT_AS_MB, NSJAIL_PATH,
-    NSJAIL_RLIMIT_FSIZE_MB, PATH_ENV, PROXY_ENVS, PY_INSTALL_DIR, TZ_ENV,
+    NSJAIL_RLIMIT_FSIZE_MB, PATH_ENV, PROXY_ENVS, PY_INSTALL_DIR, TRACING_PROXY_CA_CERT_PATH,
+    TZ_ENV,
 };
 use windmill_common::client::AuthedClient;
+use yaml_rust::{Yaml, YamlLoader};
 
 lazy_static::lazy_static! {
     static ref ANSIBLE_PLAYBOOK_PATH: String =
@@ -56,6 +58,13 @@ lazy_static::lazy_static! {
 }
 
 const NSJAIL_CONFIG_RUN_ANSIBLE_CONTENT: &str = include_str!("../nsjail/run.ansible.config.proto");
+const NSJAIL_CONFIG_GALAXY_ANSIBLE_CONTENT: &str =
+    include_str!("../nsjail/galaxy.ansible.config.proto");
+/// `ansible-galaxy ... list` only reads the install dirs.
+const GALAXY_LIST_NSJAIL_TIMEOUT: &str = "120";
+/// The transports every git the executor starts may use, galaxy's included: network ones, so
+/// a repository is never read from a local path.
+const GIT_ALLOW_PROTOCOL: &str = "http:https:ssh:git";
 const WINDMILL_ANSIBLE_PASSWORD_FILENAME: &str = ".windmill.ansible_vault_password_file";
 
 const DELEGATE_GIT_REPO_TARGET: &str = "delegate_git_repository";
@@ -292,6 +301,7 @@ async fn clone_repo(
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .args(["clone", "--quiet"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -330,6 +340,7 @@ async fn clone_repo(
             .env("PATH", PATH_ENV.as_str())
             .env("TZ", TZ_ENV.as_str())
             .env("GIT_SSH_COMMAND", git_ssh_cmd)
+            .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
             .arg("-C")
             .arg(&target_path)
             .args(["checkout", "--quiet", commit])
@@ -366,6 +377,7 @@ async fn clone_repo(
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(["rev-parse", "HEAD"])
@@ -672,6 +684,7 @@ async fn clone_repo_without_history(
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(vec!["remote", "add", "origin", &repo.url])
@@ -706,6 +719,7 @@ async fn clone_repo_without_history(
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(vec!["fetch", "--depth=1", "--quiet", "origin", full_commit])
@@ -739,6 +753,7 @@ async fn clone_repo_without_history(
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .arg("-C")
         .arg(&target_path)
         .args(["checkout", "--quiet", "FETCH_HEAD"])
@@ -964,8 +979,6 @@ pub async fn install_galaxy_collections(
     occupancy_metrics: &mut OccupancyMetrics,
     git_ssh_cmd: &str,
 ) -> anyhow::Result<()> {
-    write_file(job_dir, "requirements.yml", collections_yml)?;
-
     append_logs(
         job_id,
         w_id,
@@ -974,8 +987,8 @@ pub async fn install_galaxy_collections(
     )
     .await;
 
-    run_galaxy_install_from_requirements(
-        "requirements.yml",
+    run_galaxy_install(
+        collections_yml,
         job_dir,
         job_id,
         worker_name,
@@ -989,35 +1002,135 @@ pub async fn install_galaxy_collections(
     .await
 }
 
-/// `ansible-galaxy` run in `job_dir` with the worker's settings only. The job dir holds files
-/// the job chose the names of, so galaxy is given a config the worker writes in a directory of
-/// its own rather than looking one up in the working directory. ansible requires the file to
-/// exist and end in `.cfg`, so `/dev/null` does not do. Keep the staging dir until it exits.
-async fn galaxy_command(job_dir: &str) -> anyhow::Result<(Command, JobStagingDir)> {
+/// Where galaxy installs roles, and the directory holding the `ansible_collections` it
+/// installs collections into. Both are passed absolute, as galaxy may not run in the job dir.
+fn galaxy_install_dirs(job_dir: &str) -> (String, String) {
+    (
+        format!("{job_dir}/roles"),
+        format!("{job_dir}/ansible_collections"),
+    )
+}
+
+/// Creates `path` as a directory, or accepts one that is already a directory itself (not a link).
+fn ensure_plain_dir(path: &str) -> error::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(error::Error::BadRequest(format!(
+            "`{}` must be a directory",
+            std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::fs::create_dir(path)?),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The ssh identities `get_git_ssh_cmd` wrote, which `GIT_SSH_COMMAND` names.
+async fn git_ssh_identity_files(job_dir: &str) -> Vec<String> {
+    let mut files = vec![];
+    let Ok(mut entries) = tokio::fs::read_dir(job_dir).await else {
+        return files;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let is_identity = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(".ssh_id_priv_"));
+        if is_identity && entry.file_type().await.is_ok_and(|t| t.is_file()) {
+            files.push(entry.path().to_string_lossy().into_owned());
+        }
+    }
+    files
+}
+
+/// `ansible-galaxy <args>` with the worker's settings only: a config the worker writes in a
+/// staging dir of its own (ansible requires the file to exist and end in `.cfg`, so
+/// `/dev/null` does not do) and, when given, the requirements as `-r`. With sandboxing on it
+/// runs in nsjail, which sees the staging dir and the two install dirs and none of the rest of
+/// the job dir. Keep the staging dir until the command exits.
+async fn galaxy_command(
+    job_dir: &str,
+    args: &[&str],
+    requirements: Option<&str>,
+    git_ssh_cmd: Option<&str>,
+    nsjail_timeout: &str,
+) -> error::Result<(Command, JobStagingDir)> {
     let staging = JobStagingDir::new(job_dir, "galaxy").await?;
+    let (roles_dir, collections_dir) = galaxy_install_dirs(job_dir);
+    ensure_plain_dir(&roles_dir)?;
+    ensure_plain_dir(&collections_dir)?;
     write_file(
         &staging.path,
         "ansible.cfg",
         &format!(
-            "[defaults]\ncollections_path = {job_dir}\nroles_path = {job_dir}/roles\n\
-             home = {job_dir}/.ansible\nlocal_tmp = {job_dir}/.ansible/tmp\n"
+            "[defaults]\ncollections_path = {job_dir}\nroles_path = {roles_dir}\n\
+             home = {0}/home\nlocal_tmp = {0}/home/tmp\n",
+            staging.path
         ),
     )?;
-    let mut cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
-    cmd.current_dir(job_dir)
+    let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    if let Some(requirements) = requirements {
+        write_file(&staging.path, "requirements.yml", requirements)?;
+        args.extend(["-r".to_string(), staging.entry("requirements.yml")]);
+    }
+
+    let mut cmd = if is_sandboxing_enabled() {
+        let identities = git_ssh_identity_files(job_dir)
+            .await
+            .iter()
+            .map(|p| {
+                let p = proto_str(p);
+                format!("mount {{\n    src: {p}\n    dst: {p}\n    is_bind: true\n    mandatory: false\n}}\n")
+            })
+            .join("");
+        write_file(
+            &staging.path,
+            "galaxy.config.proto",
+            &NSJAIL_CONFIG_GALAXY_ANSIBLE_CONTENT
+                .replace("{TIMEOUT}", nsjail_timeout)
+                .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                .replace("{PY_INSTALL_DIR}", &*PY_INSTALL_DIR)
+                .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                .replace("#{DEV}", DEV_CONF_NSJAIL)
+                .replace(
+                    "{TMP_MOUNT_BLOCK}",
+                    &resolve_nsjail_tmp_mount_block(job_dir).await,
+                )
+                .replace("{EXTRA_MOUNTS}", &identities)
+                .replace("{STAGING_DIR}", &proto_str(&staging.path))
+                .replace("{ROLES_DIR}", &proto_str(&roles_dir))
+                .replace("{COLLECTIONS_DIR}", &proto_str(&collections_dir)),
+        )?;
+        let mut cmd = Command::new(NSJAIL_PATH.as_str());
+        cmd.current_dir(&staging.path)
+            .args(["--config", &staging.entry("galaxy.config.proto"), "--"])
+            .arg(ANSIBLE_GALAXY_PATH.as_str());
+        cmd
+    } else {
+        let mut cmd = Command::new(ANSIBLE_GALAXY_PATH.as_str());
+        cmd.current_dir(job_dir);
+        cmd
+    };
+    cmd.args(args)
         .env_clear()
         .env(PYTHONUNBUFFERED_ENV, "1")
         .envs(PROXY_ENVS.clone())
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
-        .env("ANSIBLE_CONFIG", staging.entry("ansible.cfg"));
+        .env("ANSIBLE_CONFIG", staging.entry("ansible.cfg"))
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL);
+    if let Some(git_ssh_cmd) = git_ssh_cmd {
+        cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
+    }
     Ok((cmd, staging))
 }
 
-/// Run `ansible-galaxy role install -r <path>` then `ansible-galaxy collection install -r <path>`.
-/// `requirements_path` is relative to `job_dir`.
-async fn run_galaxy_install_from_requirements(
-    requirements_path: &str,
+/// Validate `requirements` then run `ansible-galaxy role install` and
+/// `ansible-galaxy collection install` on them.
+async fn run_galaxy_install(
+    requirements: &str,
     job_dir: &str,
     job_id: &Uuid,
     worker_name: &str,
@@ -1028,73 +1141,275 @@ async fn run_galaxy_install_from_requirements(
     occupancy_metrics: &mut OccupancyMetrics,
     git_ssh_cmd: &str,
 ) -> anyhow::Result<()> {
-    let (mut galaxy_roles_cmd, _roles_cfg) = galaxy_command(job_dir).await?;
-    galaxy_roles_cmd
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .args(vec![
-            "role",
-            "install",
-            "-r",
-            requirements_path,
-            "-p",
-            "./roles",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    validate_galaxy_requirements(requirements)?;
+    let (roles_dir, _) = galaxy_install_dirs(job_dir);
+    let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
+    for (kind, install_path) in [("role", roles_dir.as_str()), ("collection", job_dir)] {
+        let (mut cmd, _staging) = galaxy_command(
+            job_dir,
+            &[kind, "install", "-p", install_path],
+            Some(requirements),
+            Some(git_ssh_cmd),
+            &nsjail_timeout,
+        )
+        .await?;
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let program = if is_sandboxing_enabled() {
+            NSJAIL_PATH.as_str()
+        } else {
+            ANSIBLE_GALAXY_PATH.as_str()
+        };
+        let child = start_child_process(cmd, program, false).await?;
+        handle_child(
+            job_id,
+            conn,
+            mem_peak,
+            canceled_by,
+            child,
+            is_sandboxing_enabled(),
+            worker_name,
+            w_id,
+            &format!("ansible-galaxy {kind} install"),
+            None,
+            false,
+            &mut Some(occupancy_metrics),
+            None,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
 
-    let child = start_child_process(galaxy_roles_cmd, ANSIBLE_GALAXY_PATH.as_str(), false).await?;
-    handle_child(
-        job_id,
-        conn,
-        mem_peak,
-        canceled_by,
-        child,
-        is_sandboxing_enabled(),
-        worker_name,
-        w_id,
-        "ansible-galaxy role install",
-        None,
-        false,
-        &mut Some(occupancy_metrics),
-        None,
-        None,
-    )
-    .await?;
+fn galaxy_requirement_error(msg: String) -> error::Error {
+    error::Error::BadRequest(format!("Invalid galaxy requirement: {msg}"))
+}
 
-    let (mut galaxy_collections_cmd, _collections_cfg) = galaxy_command(job_dir).await?;
-    galaxy_collections_cmd
-        .env("GIT_SSH_COMMAND", git_ssh_cmd)
-        .args(vec![
-            "collection",
-            "install",
-            "-r",
-            requirements_path,
-            "-p",
-            "./",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn check_not_option(value: &str, field: &str) -> error::Result<()> {
+    if value.trim_start().starts_with('-') {
+        return Err(galaxy_requirement_error(format!(
+            "`{field}` must not start with '-'"
+        )));
+    }
+    Ok(())
+}
 
-    let child =
-        start_child_process(galaxy_collections_cmd, ANSIBLE_GALAXY_PATH.as_str(), false).await?;
-    handle_child(
-        job_id,
-        conn,
-        mem_peak,
-        canceled_by,
-        child,
-        is_sandboxing_enabled(),
-        worker_name,
-        w_id,
-        "ansible-galaxy collection install",
-        None,
-        false,
-        &mut Some(occupancy_metrics),
-        None,
-        None,
-    )
-    .await?;
+/// A role or collection name as galaxy knows it: letters, digits, `_`, `-` and `.`, not
+/// starting with `-` or `.`. Galaxy also uses a role's name as its directory.
+fn check_galaxy_name(value: &str, field: &str) -> error::Result<()> {
+    let ok = !value.is_empty()
+        && !value.starts_with(['-', '.'])
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !ok {
+        return Err(galaxy_requirement_error(format!(
+            "`{field}` `{value}` must be a plain name (letters, digits, `_`, `-`, `.`)"
+        )));
+    }
+    Ok(())
+}
 
+fn check_http_url(value: &str, field: &str) -> error::Result<()> {
+    let scheme = value.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    if !matches!(scheme.as_deref(), Some("https" | "http")) {
+        return Err(galaxy_requirement_error(format!(
+            "`{field}` must be an http(s) URL"
+        )));
+    }
+    Ok(())
+}
+
+/// A role `src`: a Galaxy role name, an http(s) archive URL, or a git repository through the
+/// same checks as `git_repos`. Local files are not sources.
+fn check_role_src(src: &str, scm: Option<&str>) -> error::Result<()> {
+    check_not_option(src, "src")?;
+    // galaxy reads `<scm>+<url>` as the scm and the URL.
+    let (scm, url) = match src.split_once('+') {
+        Some((prefix, url))
+            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (Some(prefix), url)
+        }
+        _ => (scm, src),
+    };
+    match scm {
+        Some("git") => Ok(validate_git_repo_url(url)?),
+        Some(other) => Err(galaxy_requirement_error(format!(
+            "scm `{other}` is not supported, use `git`"
+        ))),
+        None if url.contains("://") => check_http_url(url, "src"),
+        None => check_galaxy_name(url, "src").map_err(|_| {
+            galaxy_requirement_error(format!(
+                "`src` `{url}` must be a Galaxy role name, an http(s) URL, or a git \
+                 repository with `scm: git`"
+            ))
+        }),
+    }
+}
+
+fn yaml_str<'a>(entry: &'a yaml_rust::yaml::Hash, key: &str) -> error::Result<Option<&'a str>> {
+    match entry.get(&Yaml::String(key.to_string())) {
+        None | Some(Yaml::Null) => Ok(None),
+        Some(Yaml::String(s)) => Ok(Some(s.as_str())),
+        Some(Yaml::Integer(_) | Yaml::Real(_)) if key == "version" => Ok(None),
+        Some(_) => Err(galaxy_requirement_error(format!(
+            "`{key}` must be a string"
+        ))),
+    }
+}
+
+/// A role `src` in galaxy's `src[,version[,name]]` form, which it reads both as a plain entry
+/// and as the `src` of a map.
+fn check_role_spec(spec: &str, scm: Option<&str>) -> error::Result<()> {
+    let mut parts = spec.split(',').map(str::trim);
+    check_role_src(parts.next().unwrap_or_default(), scm)?;
+    if let Some(version) = parts.next() {
+        check_not_option(version, "version")?;
+    }
+    if let Some(name) = parts.next() {
+        check_galaxy_name(name, "name")?;
+    }
+    Ok(())
+}
+
+fn check_galaxy_role(entry: &Yaml) -> error::Result<()> {
+    match entry {
+        Yaml::String(spec) => check_role_spec(spec, None),
+        Yaml::Hash(h) => {
+            if h.contains_key(&Yaml::String("include".to_string())) {
+                return Err(galaxy_requirement_error(
+                    "`include` is not supported, list the roles directly".to_string(),
+                ));
+            }
+            let scm = yaml_str(h, "scm")?;
+            if let Some(src) = yaml_str(h, "src")? {
+                check_role_spec(src, scm)?;
+            } else if let Some(scm) = scm.filter(|s| *s != "git") {
+                return Err(galaxy_requirement_error(format!(
+                    "scm `{scm}` is not supported, use `git`"
+                )));
+            }
+            if let Some(name) = yaml_str(h, "name")? {
+                check_galaxy_name(name, "name")?;
+            }
+            if let Some(version) = yaml_str(h, "version")? {
+                check_not_option(version, "version")?;
+            }
+            Ok(())
+        }
+        _ => Err(galaxy_requirement_error(
+            "a role must be a string or a map".to_string(),
+        )),
+    }
+}
+
+/// A collection `name` of the given `type` (inferred from the name when absent, as galaxy
+/// does): a Galaxy collection name, an http(s) archive URL, or a git repository. Local paths
+/// (`file`, `dir`, `subdirs`) are not sources.
+fn check_collection_name(name: &str, typ: Option<&str>) -> error::Result<()> {
+    check_not_option(name, "name")?;
+    let git_url = name.strip_prefix("git+");
+    match typ {
+        Some("git") => validate_git_url_with_version(git_url.unwrap_or(name)),
+        Some("url") => check_http_url(name, "name"),
+        Some("galaxy") => check_galaxy_name(name, "name"),
+        Some(other) => Err(galaxy_requirement_error(format!(
+            "collection type `{other}` is not supported, use `galaxy`, `git` or `url`"
+        ))),
+        None => match git_url {
+            Some(url) => validate_git_url_with_version(url),
+            None if name.contains("://") => check_http_url(name, "name"),
+            None => check_galaxy_name(name.split(':').next().unwrap_or_default(), "name"),
+        },
+    }
+}
+
+/// A collection git source, `<url>[,<version>]`.
+fn validate_git_url_with_version(spec: &str) -> error::Result<()> {
+    let (url, version) = match spec.rsplit_once(',') {
+        Some((url, version)) => (url, Some(version)),
+        None => (spec, None),
+    };
+    validate_git_repo_url(url)?;
+    if let Some(version) = version {
+        check_not_option(version, "version")?;
+    }
+    Ok(())
+}
+
+fn check_galaxy_collection(entry: &Yaml) -> error::Result<()> {
+    match entry {
+        Yaml::String(name) => check_collection_name(name, None),
+        Yaml::Hash(h) => {
+            let name = yaml_str(h, "name")?.ok_or_else(|| {
+                galaxy_requirement_error("a collection needs a `name`".to_string())
+            })?;
+            check_collection_name(name, yaml_str(h, "type")?)?;
+            if let Some(version) = yaml_str(h, "version")? {
+                check_not_option(version, "version")?;
+            }
+            if let Some(source) = yaml_str(h, "source")? {
+                if source.contains("://") {
+                    check_http_url(source, "source")?;
+                } else {
+                    check_galaxy_name(source, "source")?;
+                }
+            }
+            match h.get(&Yaml::String("signatures".to_string())) {
+                None | Some(Yaml::Null) => {}
+                Some(Yaml::Array(sigs)) => {
+                    for sig in sigs {
+                        check_http_url(sig.as_str().unwrap_or_default(), "signatures")?;
+                    }
+                }
+                Some(_) => {
+                    return Err(galaxy_requirement_error(
+                        "`signatures` must be a list of URLs".to_string(),
+                    ))
+                }
+            }
+            Ok(())
+        }
+        _ => Err(galaxy_requirement_error(
+            "a collection must be a string or a map".to_string(),
+        )),
+    }
+}
+
+/// Requirements are installed from the network only: roles and collections come from a
+/// Galaxy server, an http(s) archive or a git repository, and are named so that galaxy
+/// installs them inside the install dirs.
+fn validate_galaxy_requirements(requirements: &str) -> error::Result<()> {
+    let docs = YamlLoader::load_from_str(requirements)
+        .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
+    let each = |v: &Yaml, check: fn(&Yaml) -> error::Result<()>| match v {
+        Yaml::Null => Ok(()),
+        Yaml::Array(entries) => entries.iter().try_for_each(check),
+        _ => Err(galaxy_requirement_error(
+            "`roles` and `collections` must be lists".to_string(),
+        )),
+    };
+    for doc in &docs {
+        match doc {
+            Yaml::Null => {}
+            Yaml::Array(_) => each(doc, check_galaxy_role)?,
+            Yaml::Hash(h) => {
+                for (key, value) in h {
+                    match key.as_str() {
+                        Some("roles") => each(value, check_galaxy_role)?,
+                        Some("collections") => each(value, check_galaxy_collection)?,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                return Err(galaxy_requirement_error(
+                    "expected a map with `roles` and `collections`".to_string(),
+                ))
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1120,13 +1435,17 @@ async fn install_requirements_from_cloned_repo(
         "roles/requirements.yml",
         "roles/requirements.yaml",
     ];
-    let mut found: Vec<String> = vec![];
+    let mut found: Vec<(String, String)> = vec![];
     for candidate in candidates {
-        let abs = std::path::Path::new(job_dir)
-            .join(repo_target)
-            .join(candidate);
-        if abs.is_file() {
-            found.push(format!("{}/{}", repo_target, candidate));
+        let rel = format!("{}/{}", repo_target, candidate);
+        // Read as files of the repo itself: a link would make the worker read whatever it
+        // points to.
+        let abs = is_allowed_file_location(job_dir, &rel)?;
+        if tokio::fs::symlink_metadata(&abs)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            found.push((rel, tokio::fs::read_to_string(&abs).await?));
         }
     }
 
@@ -1149,15 +1468,15 @@ async fn install_requirements_from_cloned_repo(
         w_id,
         format!(
             "\n\n--- INSTALLING REPO REQUIREMENTS ({}) ---\n",
-            found.join(", ")
+            found.iter().map(|(rel, _)| rel.as_str()).join(", ")
         ),
         conn,
     )
     .await;
 
-    for path in &found {
-        run_galaxy_install_from_requirements(
-            path,
+    for (_, requirements) in &found {
+        run_galaxy_install(
+            requirements,
             job_dir,
             job_id,
             worker_name,
@@ -1187,8 +1506,14 @@ pub struct AnsibleDependencyLocks {
 pub async fn get_collection_locks(
     job_dir: &str,
 ) -> anyhow::Result<(HashMap<String, String>, String)> {
-    let (mut ansible_cmd, _galaxy_cfg) = galaxy_command(job_dir).await?;
-    ansible_cmd.args(["collection", "list", "--format", "json", "-p", "./"]);
+    let (mut ansible_cmd, _galaxy_cfg) = galaxy_command(
+        job_dir,
+        &["collection", "list", "--format", "json", "-p", job_dir],
+        None,
+        None,
+        GALAXY_LIST_NSJAIL_TIMEOUT,
+    )
+    .await?;
 
     let output = ansible_cmd.output().await?;
 
@@ -1228,8 +1553,15 @@ pub async fn get_collection_locks(
 }
 
 pub async fn get_role_locks(job_dir: &str) -> anyhow::Result<(HashMap<String, String>, String)> {
-    let (mut ansible_cmd, _galaxy_cfg) = galaxy_command(job_dir).await?;
-    ansible_cmd.args(["role", "list", "-p", "./roles"]);
+    let (roles_dir, _) = galaxy_install_dirs(job_dir);
+    let (mut ansible_cmd, _galaxy_cfg) = galaxy_command(
+        job_dir,
+        &["role", "list", "-p", &roles_dir],
+        None,
+        None,
+        GALAXY_LIST_NSJAIL_TIMEOUT,
+    )
+    .await?;
 
     let output = ansible_cmd.output().await?;
     let mut ret = HashMap::new();
@@ -1243,24 +1575,28 @@ pub async fn get_role_locks(job_dir: &str) -> anyhow::Result<(HashMap<String, St
 
     let stdout = String::from_utf8(output.stdout)?;
 
-    let mut lines = stdout.lines();
-
-    while let Some(line) = lines.next() {
-        if line == format!("# {}/roles", job_dir) {
-            break;
+    // One `# <dir>` header per roles dir, the job's own listed once per way it is configured.
+    let own_header = format!("# {roles_dir}");
+    let mut in_own_dir = false;
+    for line in stdout.lines() {
+        if line.starts_with('#') {
+            in_own_dir = line == own_header;
+            continue;
         }
-    }
-
-    for line in lines {
-        let line = line.strip_prefix("-").unwrap_or(line);
+        let Some(line) = line.strip_prefix("-").filter(|_| in_own_dir) else {
+            continue;
+        };
         let mut cols = line.split(",");
 
         if let Some(name) = cols.next().map(|n| n.trim()) {
-            if let Some(version) = cols.next().map(|v| v.trim()) {
-                // TODO: Check if version is not something like `(undefined)`
-                ret.insert(name.to_string(), version.to_string());
-            } else {
-                logs.push_str(&format!("Failed to get version for role `{}`.", name));
+            match cols.next().map(|v| v.trim()) {
+                // `(unknown version)`: a git role installed without a `version`. Left unlocked,
+                // it is installed from the repository's default branch again.
+                Some(version) if !version.starts_with('(') => {
+                    ret.insert(name.to_string(), version.to_string());
+                }
+                Some(_) => {}
+                None => logs.push_str(&format!("Failed to get version for role `{}`.", name)),
             }
         }
     }
@@ -1277,6 +1613,7 @@ pub async fn get_git_repo_full_head_commit_hash(
 
     git_cmd
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .args(["ls-remote", &repo.url, "HEAD"]);
 
     let output = git_cmd.stderr(Stdio::piped()).output().await?;
@@ -1953,8 +2290,17 @@ pub async fn handle_ansible_job(
                     "delegate_to_git_repo.ansible_cfg",
                 )?;
                 validate_relative_path(&cfg_rel, "delegate_to_git_repo.ansible_cfg")?;
-                let cfg_path = format!("{}/{}/{}", job_dir, &repo.target_path, cfg_rel);
-                if !tokio::fs::try_exists(&cfg_path).await.unwrap_or(false) {
+                // The worker reads this file, so it must be the repo's own and not a link.
+                let cfg_path = is_allowed_file_location(
+                    job_dir,
+                    &format!("{}/{}", &repo.target_path, cfg_rel),
+                )?
+                .to_string_lossy()
+                .into_owned();
+                if !tokio::fs::symlink_metadata(&cfg_path)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+                {
                     return Err(windmill_common::error::Error::BadRequest(format!(
                         "delegate_to_git_repo.ansible_cfg: no ansible.cfg found in the cloned repo at `{}/{}`",
                         &repo.target_path, cfg_rel
@@ -2334,20 +2680,22 @@ fn get_cmd_options(r: windmill_parser_yaml::AnsiblePlaybookOptions) -> Vec<Strin
 }
 
 fn define_nsjail_mount(job_dir: &str, path: &PathBuf) -> anyhow::Result<String> {
+    let rel = path
+        .strip_prefix(job_dir)?
+        .to_str()
+        .ok_or(anyhow!("Invalid path."))?;
     Ok(format!(
         r#"
 mount {{
-    src: "{0}/{1}"
-    dst: "/tmp/{1}"
+    src: {}
+    dst: {}
     is_bind: true
     rw: false
     mandatory: false
 }}
         "#,
-        job_dir,
-        path.strip_prefix(job_dir)?
-            .to_str()
-            .ok_or(anyhow!("Invalid path."))?
+        proto_str(&format!("{job_dir}/{rel}")),
+        proto_str(&format!("/tmp/{rel}")),
     ))
 }
 
@@ -2498,6 +2846,56 @@ mod tests {
         }
         builder.into_inner().unwrap().finish().unwrap();
         path
+    }
+
+    #[test]
+    fn file_mount_quotes_its_paths() {
+        let job_dir = "/tmp/windmill/w/job";
+        let rel = "a\"b\n}\nmount {";
+        let block =
+            define_nsjail_mount(job_dir, &PathBuf::from(format!("{job_dir}/{rel}"))).unwrap();
+        assert!(block.contains(&format!(
+            "src: {}\n",
+            proto_str(&format!("{job_dir}/{rel}"))
+        )));
+        assert!(block.contains(&format!("dst: {}\n", proto_str(&format!("/tmp/{rel}")))));
+        assert_eq!(block.matches("mount {").count(), 1, "{block}");
+    }
+
+    #[test]
+    fn galaxy_requirements_from_network_sources_are_accepted() {
+        for reqs in [
+            "roles:\n  - geerlingguy.ntp\n  - name: geerlingguy.java\n    version: 2.0.0",
+            "roles:\n  - src: https://github.com/o/ansible-role-x.git\n    scm: git\n    name: x\n    version: v1.2",
+            "roles:\n  - src: git+git@github.com:o/r.git\n  - src: https://example.com/role.tar.gz\n    name: r",
+            "- src: geerlingguy.ntp,4.0.1,ntp",
+            "collections:\n  - community.general\n  - name: ansible.posix\n    version: '>=1.5'\n    source: https://galaxy.ansible.com",
+            "collections:\n  - name: git+https://github.com/o/c.git,devel\n  - name: https://github.com/o/c.git\n    type: git\n  - name: https://example.com/c.tar.gz\n    type: url",
+        ] {
+            validate_galaxy_requirements(reqs).unwrap_or_else(|e| panic!("{reqs}: {e}"));
+        }
+    }
+
+    #[test]
+    fn galaxy_requirements_with_options_local_paths_or_includes_are_rejected() {
+        for reqs in [
+            "roles:\n  - src: '--upload-pack=x'\n    scm: git\n    name: r",
+            "roles:\n  - src: git+--upload-pack=x",
+            "roles:\n  - name: /abs/role\n    src: geerlingguy.ntp",
+            "roles:\n  - name: ../up\n    src: geerlingguy.ntp",
+            "roles:\n  - name: r\n    src: geerlingguy.ntp\n    version: --x",
+            "roles:\n  - src: /srv/role.tar.gz",
+            "roles:\n  - src: file:///srv/repo.git\n    scm: git",
+            "roles:\n  - src: https://example.com/r\n    scm: hg",
+            "roles:\n  - include: other.yml",
+            "- src: geerlingguy.ntp,,../../x",
+            "collections:\n  - name: /srv/coll\n    type: dir",
+            "collections:\n  - name: ./coll.tar.gz",
+            "collections:\n  - name: git+file:///srv/c.git",
+            "collections:\n  - name: c.c\n    signatures:\n      - file:///srv/sig.asc",
+        ] {
+            assert!(validate_galaxy_requirements(reqs).is_err(), "{reqs}");
+        }
     }
 
     #[test]
