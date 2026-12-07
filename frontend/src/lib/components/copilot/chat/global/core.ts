@@ -238,6 +238,7 @@ import {
 	flushGlobalDraftSaves,
 	getGlobalDraft,
 	getGlobalDraftStoragePath,
+	hasClassicAppDraft,
 	itemKindFor,
 	readLocalDraftCellByKind,
 	resolveGlobalDraftStoragePathByKind,
@@ -7398,6 +7399,12 @@ async function deployDraft(
 
 	const draft = await getGlobalDraft(workspace, type, path, triggerKind)
 	if (!draft) {
+		// A low-code app's draft lives under the `app` kind, which this tool does not deploy.
+		if (type === 'app' && (await hasClassicAppDraft(workspace, path))) {
+			throw new Error(
+				`App "${path}" is a low-code app, and deploy_workspace_item deploys full-code apps only. Its draft exists: the user deploys it from the app's editor in Windmill.`
+			)
+		}
 		throw new Error(`No draft found for ${type} "${path}".`)
 	}
 	if (draft.value === undefined) {

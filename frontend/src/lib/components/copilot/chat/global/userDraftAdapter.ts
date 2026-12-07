@@ -661,6 +661,15 @@ export function readLocalDraftCellByKind(
 	return UserDraft.get(itemKind, storagePath, { workspace })
 }
 
+/** Whether the user holds a classic (low-code) app draft at `path`, in an open
+ * editor's cell or on the server. */
+export async function hasClassicAppDraft(workspace: string, path: string): Promise<boolean> {
+	if (readLocalDraftCellByKind(workspace, 'app', path) !== undefined) return true
+	const storagePath = resolveDraftStoragePath(workspace, 'app', path)
+	const resp = await DraftService.getOwnDraft({ workspace, kind: 'app', path: storagePath })
+	return resp?.value !== undefined && resp?.value !== null
+}
+
 /** Flush every parked local draft autosave for the workspace so the server
  * listing reflects the latest edits — a brand-new editor draft has no server
  * row until its first flush. No-ops per key when nothing is pending.
