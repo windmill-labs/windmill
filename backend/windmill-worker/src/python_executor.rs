@@ -2402,19 +2402,39 @@ fn normalize_package_name(name: &str) -> String {
     out
 }
 
+/// A URL a requirement installs from: http(s) or git+http(s)/git+ssh with a host, or a local
+/// `file:` URL.
+fn is_requirement_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| match u.scheme() {
+        "https" | "http" | "git+https" | "git+http" | "git+ssh" => u.host().is_some(),
+        "file" => u.host().is_none(),
+        _ => false,
+    })
+}
+
+/// The URL at the start of `s`, up to whitespace or a marker's `;`.
+fn leading_url(s: &str) -> &str {
+    &s[..s
+        .find(|c: char| c.is_whitespace() || c == ';')
+        .unwrap_or(s.len())]
+}
+
 /// The wheel cache directory name of one lockfile requirement, after checking it is one: a
-/// package name, then optional extras and either version specifiers, `@ <url>` (http(s) or
-/// git+http(s)/git+ssh) or an environment marker. A requirement pinned to one version
-/// (`name==version`, `name[extras]==version`) is named after its normalized name, extras and
-/// version, so two spellings of it share one entry; any other is `<name>@<hash of the line>`,
-/// so distinct requirements never share one.
+/// package name, then optional extras and either version specifiers, `@ <url>` or an
+/// environment marker; or a bare URL. A requirement pinned to one version (`name==version`,
+/// `name[extras]==version`) is named after its normalized name, extras and version, so two
+/// spellings of it share one entry; any other is `<name>@<hash of the line>` (`url@` for a
+/// bare URL), so distinct requirements never share one.
 fn wheel_dir_name(req: &str) -> Result<String, Error> {
     let invalid = || {
         Error::ExecutionErr(format!(
             "invalid requirement in lockfile: `{req}`: expected `name==version`, \
-             `name @ <url>`, or a package name followed by version specifiers"
+             `name @ <url>`, a URL, or a package name followed by version specifiers"
         ))
     };
+    if is_requirement_url(leading_url(req)) {
+        return Ok(format!("url@{}", &calculate_hash(req)[..16]));
+    }
     let name_len = req
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
         .unwrap_or(req.len());
@@ -2445,17 +2465,7 @@ fn wheel_dir_name(req: &str) -> Result<String, Error> {
         rest = rest[end + 1..].trim_start();
     }
     if let Some(url) = rest.strip_prefix('@') {
-        let url = url.trim_start();
-        let url = &url[..url
-            .find(|c: char| c.is_whitespace() || c == ';')
-            .unwrap_or(url.len())];
-        let valid = url::Url::parse(url).is_ok_and(|u| {
-            matches!(
-                u.scheme(),
-                "https" | "http" | "git+https" | "git+http" | "git+ssh"
-            ) && u.host().is_some()
-        });
-        if !valid {
+        if !is_requirement_url(leading_url(url.trim_start())) {
             return Err(invalid());
         }
     } else if !(rest.is_empty() || rest.starts_with(['=', '!', '<', '>', '~', ';'])) {
@@ -4060,6 +4070,10 @@ mod tests {
 
     #[test]
     fn wheel_dirs_of_url_requirements_are_distinct_children() {
+        assert_ne!(
+            super::wheel_dir_name("https://h.example/a/b.whl").unwrap(),
+            super::wheel_dir_name("https://h.example/ab.whl").unwrap()
+        );
         let a = super::wheel_dir_name("pkg @ https://h.example/a/b.whl").unwrap();
         let b = super::wheel_dir_name("pkg @ https://h.example/ab.whl").unwrap();
         let marker = super::wheel_dir_name("pkg==1.0 ; python_version >= \"3.8\"").unwrap();
@@ -4068,20 +4082,29 @@ mod tests {
             assert!(dir.starts_with("pkg@") && !dir.contains('/'), "{dir}");
         }
         assert!(super::wheel_dir_name("pkg @ git+https://h.example/r.git@v1").is_ok());
+        for req in [
+            "pkg @ file:///opt/wheels/pkg-1.0-py3-none-any.whl",
+            "https://h.example/pkg-1.0-py3-none-any.whl",
+            "file:///opt/wheels/pkg-1.0-py3-none-any.whl ; python_version >= \"3.8\"",
+        ] {
+            let dir = super::wheel_dir_name(req).unwrap();
+            assert!(!dir.contains('/'), "{req} -> {dir}");
+        }
     }
 
     #[test]
-    fn requirement_naming_a_local_path_is_rejected() {
+    fn requirement_naming_a_path_or_an_unsupported_url_is_rejected() {
         for req in [
             "./",
             ".",
             "..",
             "/tmp/pkg",
             "../pkg",
-            "pkg @ file:///tmp/pkg",
+            "pkg @ file://h.example/tmp/pkg",
+            "pkg @ ftp://h.example/pkg.whl",
             "pkg @ ./pkg",
             "pkg @ /tmp/pkg",
-            "https://h.example/pkg.whl",
+            "ftp://h.example/pkg.whl",
             "pkg ./x",
             "pkg[x/y]==1",
         ] {
