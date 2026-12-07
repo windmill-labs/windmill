@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
 	buildLintSource,
 	diagnosticsToLintResult,
-	untypedPackages,
+	packageTypeGaps,
 	type WorkerDiagnostic
 } from './lintCode'
 
@@ -106,20 +106,32 @@ describe('diagnosticsToLintResult', () => {
 	})
 })
 
-describe('untypedPackages', () => {
+describe('packageTypeGaps', () => {
+	const libs = [
+		'file:///node_modules/lodash/index.d.ts',
+		'file:///node_modules/@types/node/fs.d.ts',
+		'file:///node_modules/@types/scope__pkg/index.d.ts',
+		'file:///node_modules/lodahs/package.json',
+		'file:///node_modules/zod@3/index.d.ts'
+	]
+
 	it('names the packages with no declarations of their own or from DefinitelyTyped', () => {
-		const libs = [
-			'file:///node_modules/lodash/index.d.ts',
-			'file:///node_modules/@types/node/fs.d.ts',
-			'file:///node_modules/@types/scope__pkg/index.d.ts',
-			'file:///node_modules/lodahs/package.json',
-			'file:///node_modules/zod@3/index.d.ts'
-		]
 		expect(
-			untypedPackages(
+			packageTypeGaps(
 				['lodash', 'node', '@scope/pkg', 'zod@3', 'bun:sqlite', 'lodahs', 'lodash'],
-				libs
+				libs,
+				new Set()
 			)
-		).toEqual(['lodahs'])
+		).toEqual({ untyped: ['lodahs'], incomplete: [] })
+	})
+
+	it('names a package one of whose declaration files did not download', () => {
+		expect(
+			packageTypeGaps(
+				['lodash', 'zod@3', '@scope/pkg'],
+				libs,
+				new Set(['lodash', '@types/scope__pkg'])
+			)
+		).toEqual({ untyped: [], incomplete: ['lodash', '@scope/pkg'] })
 	})
 })

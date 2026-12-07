@@ -15,7 +15,7 @@ import { formatResourceTypes } from '../script/core'
 import {
 	buildLintSource,
 	diagnosticsToLintResult,
-	untypedPackages,
+	packageTypeGaps,
 	type CodeLintResult,
 	type TsLintLanguage,
 	type WorkerDiagnostic
@@ -28,8 +28,9 @@ export type HeadlessLintOutcome =
 			/** Imports of other workspace scripts, whose types are not loaded: they would have to
 			 * be registered where every open editor, of any workspace, sees them. */
 			uncheckedImports: string[]
-			/** See `untypedPackages`. */
+			/** See `packageTypeGaps`. */
 			untypedPackages: string[]
+			incompletePackages: string[]
 	  }
 	/** No diagnostics were obtained, so the code is not known to be clean. */
 	| { status: 'incomplete'; reason: string }
@@ -38,6 +39,8 @@ const TYPES_DEADLINE_MS = 20_000
 const WORKER_DEADLINE_MS = 20_000
 
 let ata: ReturnType<typeof setupTypeAcquisition> | undefined
+/** The modules whose declaration files failed to download during the lint in progress. */
+let failedModules = new Set<string>()
 let queue: Promise<unknown> = Promise.resolve()
 /** Type acquisition outlives a lint that timed out waiting for it. */
 let acquiring: Promise<unknown> = Promise.resolve()
@@ -78,13 +81,15 @@ async function lint(
 	if (!(await withDeadline(types, TYPES_DEADLINE_MS))) {
 		return { status: 'incomplete', reason: "the imported packages' types did not load in time" }
 	}
-	const untyped = untypedPackages(
+	const gaps = packageTypeGaps(
 		imports.filter((i) => !isTypescriptRelativePath(i)).map(mapModuleNameToModule),
-		Object.keys(typescriptDefaults.getExtraLibs())
+		Object.keys(typescriptDefaults.getExtraLibs()),
+		failedModules
 	)
-	// An instance never retries a package, and stops downloading for good past its 5 MB budget.
-	// Not one per lint: each setup clears the download queue that open editors share.
-	if (untyped.length) ata = undefined
+	// An instance never retries a file, and stops downloading for good past its 5 MB budget, so
+	// the next lint gets a new one. Only after a failure: each setup clears the download queue
+	// open editors share, and a package with no types at all would otherwise renew it every time.
+	if (failedModules.size) ata = undefined
 
 	// Syntax errors come from the code alone: an unterminated block or string would otherwise
 	// swallow the appended declarations and be reported past the end of the code. One model at
@@ -105,7 +110,8 @@ async function lint(
 		status: 'done',
 		result: diagnosticsToLintResult(diagnostics, code, ignored, uncheckedImports),
 		uncheckedImports,
-		untypedPackages: untyped
+		untypedPackages: gaps.untyped,
+		incompletePackages: gaps.incomplete
 	}
 }
 
@@ -130,11 +136,21 @@ async function acquireTypes(code: string, language: TsLintLanguage): Promise<tru
 		projectName: 'Windmill',
 		root: '',
 		depsParser: (c) => parseTypescriptDeps(c).filter((d) => !isTypescriptRelativePath(d)),
+		logger: {
+			log: () => {},
+			groupCollapsed: () => {},
+			groupEnd: () => {},
+			// Each failure is reported as "... for <module>".
+			error: (message: string) => {
+				failedModules.add(/ for (\S+)$/.exec(message)?.[1] ?? message)
+			}
+		},
 		delegate: {
 			receivedFile: (content, path) => typescriptDefaults.addExtraLib(content, 'file://' + path),
 			localFile: () => {}
 		}
 	})
+	failedModules = new Set()
 	if (language === 'bun') await ata('import "bun-types"')
 	await ata(code)
 	// Registered libs reach the worker on a timer; let it fire before asking for diagnostics.

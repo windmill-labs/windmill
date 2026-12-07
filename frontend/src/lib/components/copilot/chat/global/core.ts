@@ -4572,13 +4572,16 @@ export const globalTools: SessionTool<{}>[] = [
 				})
 				return `The check did not complete: ${outcome.reason}. This is not a clean result.`
 			}
-			const { result, uncheckedImports, untypedPackages } = outcome
+			const { result, uncheckedImports, untypedPackages, incompletePackages } = outcome
 			const note =
 				(uncheckedImports.length
 					? `\n\nNot type-checked: what is imported from other workspace scripts (${uncheckedImports.join(', ')}).`
 					: '') +
 				(untypedPackages.length
 					? `\n\nNo types found for ${untypedPackages.join(', ')}: what it exports is not type-checked. Check the package name.`
+					: '') +
+				(incompletePackages.length
+					? `\n\nSome type declarations of ${incompletePackages.join(', ')} did not download, so what it exports may not be type-checked. Lint again to retry the download.`
 					: '')
 			toolCallbacks.setToolStatus(toolId, {
 				content:
@@ -4586,8 +4589,8 @@ export const globalTools: SessionTool<{}>[] = [
 						? `Found ${result.errorCount} error(s)`
 						: result.warningCount > 0
 							? `Found ${result.warningCount} warning(s)`
-							: untypedPackages.length
-								? `No issues found, no types for ${untypedPackages.join(', ')}`
+							: untypedPackages.length || incompletePackages.length
+								? `No issues found, types missing for ${[...untypedPackages, ...incompletePackages].join(', ')}`
 								: 'No issues found'
 			})
 			return formatScriptLintResult(result) + note

@@ -225,6 +225,9 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 				allDTSFiles.map(async (dts) => {
 					if (isOverlimit(resLimit)) {
 						console.warn('Exceeded limit of types downloaded for the needs of the assistant')
+						config.logger?.error(
+							`Exceeded the types download budget: skipped ${dts.path} for ${dts.moduleName}`
+						)
 						return
 					}
 					const dtsCode = await getDTSFileForModuleWithVersion(

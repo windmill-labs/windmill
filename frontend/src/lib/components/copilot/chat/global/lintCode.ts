@@ -19,22 +19,29 @@ export function buildLintSource(code: string, rtNamespace: string): string {
 	return `${code}\nexport {}\ndeclare ${rtNamespace}\n`
 }
 
-/** The packages, named as type acquisition names them, with no type declarations registered.
- * What they export is `any`, so errors in its use go unreported: a misspelled or private
- * package, one that ships no types, or a download that failed. Specifiers with a scheme
- * (`bun:sqlite`) are runtime modules, typed by the runtime's own package. */
-export function untypedPackages(packages: readonly string[], libPaths: readonly string[]): string[] {
+/** Of the packages imported, named as type acquisition names them, those whose exports are
+ * `any`, which hides errors in their use: `untyped` has no declarations registered (a misspelled
+ * or private package, one that ships no types, a lookup that failed), and `incomplete` had a
+ * declaration file fail to download, `failedModules` naming the module of each failure.
+ * Specifiers with a scheme (`bun:sqlite`) are runtime modules, typed by the runtime's package. */
+export function packageTypeGaps(
+	packages: readonly string[],
+	libPaths: readonly string[],
+	failedModules: ReadonlySet<string>
+): { untyped: string[]; incomplete: string[] } {
 	// A package's `package.json` is registered whether or not it has types.
-	const has = (prefix: string) =>
-		libPaths.some((p) => p.startsWith(prefix) && /\.d\.[cm]?ts$/.test(p))
-	return [...new Set(packages)].filter((name) => {
-		if (name.includes(':')) return false
+	const has = (dir: string) =>
+		libPaths.some((p) => p.startsWith(`file:///node_modules/${dir}/`) && /\.d\.[cm]?ts$/.test(p))
+	const untyped: string[] = []
+	const incomplete: string[] = []
+	for (const name of new Set(packages)) {
+		if (name.includes(':')) continue
 		const unversioned = name.lastIndexOf('@') > 0 ? name.slice(0, name.lastIndexOf('@')) : name
-		const dtName = unversioned.startsWith('@') ? unversioned.slice(1).replace('/', '__') : unversioned
-		return (
-			!has(`file:///node_modules/${name}/`) && !has(`file:///node_modules/@types/${dtName}/`)
-		)
-	})
+		const dt = `@types/${unversioned.startsWith('@') ? unversioned.slice(1).replace('/', '__') : unversioned}`
+		if (!has(name) && !has(dt)) untyped.push(name)
+		else if (failedModules.has(unversioned) || failedModules.has(dt)) incomplete.push(name)
+	}
+	return { untyped, incomplete }
 }
 
 /** The parts of a TypeScript `Diagnostic` the worker sends back. */
