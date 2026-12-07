@@ -198,13 +198,17 @@ removed when the session ends:
 
 | Path | Written by | In the debuggee's jail | In the installer's jail |
 |------|------------|------------------------|-------------------------|
+| the directory itself | the debuggee (its working directory) | writable | absent |
 | `script.py` / `script.ts` | the service, 0400 | read-only | absent |
-| `deps/` | `windmill prepare-deps` (`deps_dir`), package cache included | read-only | writable |
-| `run/` | the debuggee | writable | absent |
+| `deps/` | `windmill prepare-deps` (`deps_dir`), package cache included | writable | writable |
+| `run/` | the debuggee's control socket | writable | absent |
+| `tmp/` | either | writable, as `/tmp` | writable, as `/tmp` |
 
-`nsjail.debug.config.proto` gives every jail an empty tmpfs `/tmp`, and the service binds in only
-the paths above, so a session reaches neither another session's files nor a package cache another
-session's installer wrote. Installs therefore start from an empty cache.
+`nsjail.debug.config.proto` mounts no `/tmp` of its own: the service binds the session's `tmp/`
+there and then only the paths above, so a session reaches neither another session's files nor a
+package cache another session's installer wrote. Installs therefore start from an empty cache.
+`tmp/` is on disk, like the job directory a worker gives a job, so a large temporary file uses
+the container's ephemeral storage rather than its memory.
 
 Neither debuggee serves on a TCP port. The Python server listens on `run/dap.sock` and refuses a
 connection whose first message is not `{"type": "auth", "secret": ...}` with the secret the service

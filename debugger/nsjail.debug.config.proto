@@ -59,15 +59,10 @@ mount {
     mandatory: false
 }
 
-# Private /tmp, one instance per jail. The service adds the session's own directory on the
-# command line, after these mounts: the session directory read-only and its `run/` socket
-# directory writable for a debuggee, only its `deps/` directory writable for an installer.
-# No other session's directory, and no cache another session writes, is mounted here.
-mount {
-    dst: "/tmp"
-    fstype: "tmpfs"
-    rw: true
-}
+# No /tmp here: the service binds each session's own `tmp/` there on the command line, then
+# the parts of the session directory that jail needs (see nsjailWrap), so no other session's
+# directory or cache is reachable. It is on disk rather than a tmpfs on purpose: a tmpfs is
+# charged to the container's memory, and one large temporary file would OOM-kill every service.
 
 # Private scratch, one instance per jail. `windmill prepare-deps` writes the registry
 # credentials here rather than into its install directory, which the session is handed, and

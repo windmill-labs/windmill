@@ -35,19 +35,21 @@
 
 import { spawn, type Subprocess } from 'bun'
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 
 // Import the working Bun debug session from the standalone server
 import {
 	DebugSession as BunDebugSessionWorking,
 	createSessionDir,
+	debuggeeMounts,
+	installerMounts,
 	isInSessionDeps,
-	isInSessionDir,
 	killProcessTree,
 	nsjailWrap,
 	removeSessionDir,
 	waitForSocket,
 	writeSessionScript,
+	type JailMounts,
 	type NsjailConfig,
 	type SessionDir
 } from './dap_websocket_server_bun'
@@ -372,7 +374,7 @@ interface SpawnOptions {
 	 */
 	detached?: boolean
 	/** Paths bound into the jail; see nsjailWrap. */
-	mounts?: { ro?: string[]; rw?: string[] }
+	mounts?: JailMounts
 	stdout?: 'pipe' | 'inherit'
 	stderr?: 'pipe' | 'inherit'
 }
@@ -694,7 +696,7 @@ class PythonDebugSession extends BaseDebugSession {
 				cmd: [this.windmillPath, 'prepare-deps'],
 				// The installer can write to the session's deps directory and nothing else that
 				// outlives its jail; the CLI keeps its package cache in there too.
-				mounts: { rw: depsDir ? [depsDir] : [] },
+				mounts: this.sessionDir ? installerMounts(this.sessionDir) : undefined,
 				// The venv has to be built against the interpreter that will run the script: its
 				// site-packages goes on that interpreter's sys.path, and uv otherwise picks its
 				// own, which silently leaves compiled extensions unimportable.
@@ -815,12 +817,7 @@ class PythonDebugSession extends BaseDebugSession {
 				...this.envVars,
 				WM_DAP_SESSION_SECRET: secret
 			},
-			mounts: {
-				ro: isInSessionDir(this.sessionDir, this.scriptPath)
-					? [this.sessionDir.root]
-					: [this.sessionDir.root, dirname(this.scriptPath)],
-				rw: [this.sessionDir.run]
-			}
+			mounts: debuggeeMounts(this.sessionDir, this.scriptPath)
 		})
 
 		// Read stderr to capture startup messages

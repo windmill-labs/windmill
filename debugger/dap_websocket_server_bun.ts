@@ -564,15 +564,15 @@ export interface NsjailConfig {
  * The environment is not filtered here: the config sets `keep_env`, so the jailed process
  * receives whatever the spawning call gives it.
  *
- * `mounts` are bound at their own path, read-only ones first, after the config's own mounts:
- * the config gives each jail an empty /tmp, and these are the only parts of the session's
- * directory it then sees.
+ * `mounts` are applied after the config's own, in argv order: `tmp` at /tmp, then `rw` and
+ * last `ro`, each at its own path. The order is what lets a read-only file sit inside a
+ * writable directory, and these are the only parts of the session's directory the jail sees.
  */
 export function nsjailWrap(
 	cmd: string[],
 	nsjail: NsjailConfig | undefined,
 	cwd?: string,
-	mounts?: { ro?: string[]; rw?: string[] }
+	mounts?: JailMounts
 ): string[] {
 	if (!nsjail?.enabled) {
 		return cmd
@@ -584,11 +584,14 @@ export function nsjailWrap(
 	if (nsjail.extraArgs) {
 		wrapped.push(...nsjail.extraArgs)
 	}
-	for (const path of mounts?.ro ?? []) {
-		wrapped.push('--bindmount_ro', path)
+	if (mounts?.tmp) {
+		wrapped.push('--bindmount', `${mounts.tmp}:/tmp`)
 	}
 	for (const path of mounts?.rw ?? []) {
 		wrapped.push('--bindmount', path)
+	}
+	for (const path of mounts?.ro ?? []) {
+		wrapped.push('--bindmount_ro', path)
 	}
 	if (cwd) {
 		wrapped.push('--cwd', cwd)
@@ -597,11 +600,19 @@ export function nsjailWrap(
 	return wrapped
 }
 
+export interface JailMounts {
+	/** Bound at /tmp */
+	tmp?: string
+	rw?: string[]
+	ro?: string[]
+}
+
 /**
  * One session's directory, 0700 and owned by the service:
- * - `root` holds the script, which the service writes and the debuggee jail mounts read-only
+ * - `root` is the debuggee's working directory, writable in its jail except for the script
  * - `deps` is where the session's installer writes, its package cache included
- * - `run` holds the debuggee's control socket, the only path its jail can write to
+ * - `run` holds the debuggee's control socket
+ * - `tmp` is /tmp in both of the session's jails
  * A jail is given only these, so a session reaches neither another session's files nor a
  * cache another session's installer wrote.
  */
@@ -609,14 +620,32 @@ export interface SessionDir {
 	root: string
 	deps: string
 	run: string
+	tmp: string
 }
 
 export async function createSessionDir(): Promise<SessionDir> {
 	const root = await mkdtemp(join(tmpdir(), 'windmill_debug_'))
-	const dir = { root, deps: join(root, 'deps'), run: join(root, 'run') }
+	const dir = { root, deps: join(root, 'deps'), run: join(root, 'run'), tmp: join(root, 'tmp') }
 	await mkdir(dir.deps, { mode: 0o700 })
 	await mkdir(dir.run, { mode: 0o700 })
+	await mkdir(dir.tmp, { mode: 0o700 })
 	return dir
+}
+
+export function installerMounts(dir: SessionDir): JailMounts {
+	return { tmp: dir.tmp, rw: [dir.deps] }
+}
+
+/**
+ * The debuggee may write anywhere in its session directory, as a job can in its job directory,
+ * but not to the script: that file is what the signature was checked against.
+ */
+export function debuggeeMounts(dir: SessionDir, scriptPath: string): JailMounts {
+	return {
+		tmp: dir.tmp,
+		rw: [dir.root],
+		ro: [isInSessionDir(dir, scriptPath) ? scriptPath : dirname(scriptPath)]
+	}
 }
 
 export async function removeSessionDir(dir: SessionDir | null): Promise<void> {
@@ -1801,9 +1830,12 @@ export class DebugSession {
 			// certificate settings; the allowlist above is what keeps them from the debugged
 			// script, and the jail keeps them across its own boundary. The jail can write to the
 			// session's deps directory and nothing else that outlives it.
-			const cmd = nsjailWrap([this.windmillPath, 'prepare-deps'], this.nsjailConfig, undefined, {
-				rw: depsDir ? [depsDir] : []
-			})
+			const cmd = nsjailWrap(
+				[this.windmillPath, 'prepare-deps'],
+				this.nsjailConfig,
+				undefined,
+				this.sessionDir ? installerMounts(this.sessionDir) : undefined
+			)
 			logger.info(`Spawning${this.nsjailConfig?.enabled ? ' with nsjail' : ''}: ${cmd.join(' ')}`)
 			const proc = spawn({
 				cmd,
@@ -1935,15 +1967,11 @@ export class DebugSession {
 		// The inspector serves a unix socket in the session's own directory rather than a
 		// loopback port, which every process sharing the container's network could connect to.
 		const inspectorSocket = join(this.sessionDir.run, 'inspector.sock')
-		const ro = [this.sessionDir.root]
-		if (!isInSessionDir(this.sessionDir, this.scriptPath)) {
-			ro.push(dirname(this.scriptPath))
-		}
 		const cmd = nsjailWrap(
 			[this.bunPath, `--inspect-wait=ws+unix://${inspectorSocket}`, this.scriptPath],
 			this.nsjailConfig,
 			cwd,
-			{ ro, rw: [this.sessionDir.run] }
+			debuggeeMounts(this.sessionDir, this.scriptPath)
 		)
 
 		if (this.nsjailConfig?.enabled) {
