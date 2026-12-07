@@ -1984,7 +1984,12 @@ async fn commit_completed_job<T: Serialize + Send + Sync + ValidableJson>(
                         .await;
                 }
             } else {
-                tracing::error!("Could not apply schedule recovery handler: {}", err);
+                tracing::error!(
+                    "Skipped the recovery handler of schedule {} in {} after job {}: {err}",
+                    schedule.path,
+                    completed_job.workspace_id,
+                    completed_job.id
+                );
             }
         };
     }

@@ -162,11 +162,42 @@ fn checked_version<'a>(v: Option<&'a str>, field: &str) -> error::Result<Option<
 /// capability one: an adapter absent from it still renders a profile and still runs under an
 /// engine that already carries it. See `ensure_adapter_installable`.
 const PUBLISHED_ADAPTERS: &[&str] = &[
-    "athena", "clickhouse", "databricks", "decodable", "doris", "dremio", "duckdb", "exasol",
-    "extrica", "fabric", "fabricspark", "firebolt", "glue", "greenplum", "hive", "ibmdb2",
-    "impala", "materialize", "mysql", "oracle", "postgres", "redshift", "risingwave", "rockset",
-    "singlestore", "snowflake", "spark", "sqlite", "sqlserver", "starrocks", "synapse", "teradata",
-    "tidb", "trino", "vertica", "yellowbrick",
+    "athena",
+    "clickhouse",
+    "databricks",
+    "decodable",
+    "doris",
+    "dremio",
+    "duckdb",
+    "exasol",
+    "extrica",
+    "fabric",
+    "fabricspark",
+    "firebolt",
+    "glue",
+    "greenplum",
+    "hive",
+    "ibmdb2",
+    "impala",
+    "materialize",
+    "mysql",
+    "oracle",
+    "postgres",
+    "redshift",
+    "risingwave",
+    "rockset",
+    "singlestore",
+    "snowflake",
+    "spark",
+    "sqlite",
+    "sqlserver",
+    "starrocks",
+    "synapse",
+    "teradata",
+    "tidb",
+    "trino",
+    "vertica",
+    "yellowbrick",
 ];
 
 /// Refuse to install a package nobody vouched for. `dbt-<name>` comes from an adapter name a
@@ -786,7 +817,50 @@ async fn uv_envs() -> Vec<(&'static str, String)> {
     if *NATIVE_CERT {
         envs.push(("UV_SYSTEM_CERTS", "true".to_string()));
     }
+    #[cfg(windows)]
+    envs.extend(windows_envs());
     envs
+}
+
+/// What the Python executor gives `uv` on Windows after clearing the environment, without
+/// which it cannot start processes or find its temporary and profile directories.
+#[cfg(windows)]
+fn windows_envs() -> Vec<(&'static str, String)> {
+    let var_or = |name: &str, default: String| std::env::var(name).unwrap_or(default);
+    vec![
+        ("SystemRoot", crate::SYSTEM_ROOT.to_string()),
+        ("USERPROFILE", crate::USERPROFILE_ENV.to_string()),
+        (
+            "LOCALAPPDATA",
+            var_or(
+                "LOCALAPPDATA",
+                format!("{}\\AppData\\Local", HOME_ENV.as_str()),
+            ),
+        ),
+        ("TMP", var_or("TMP", "/tmp".to_string())),
+        (
+            "APPDATA",
+            var_or(
+                "APPDATA",
+                format!("{}\\AppData\\Roaming", crate::USERPROFILE_ENV.as_str()),
+            ),
+        ),
+        (
+            "ComSpec",
+            var_or("ComSpec", "C:\\Windows\\System32\\cmd.exe".to_string()),
+        ),
+        (
+            "PATHEXT",
+            var_or(
+                "PATHEXT",
+                ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL".to_string(),
+            ),
+        ),
+        (
+            "ProgramData",
+            var_or("ProgramData", "C:\\ProgramData".to_string()),
+        ),
+    ]
 }
 
 /// Run a provisioning command to completion. Provisioning happens inside the

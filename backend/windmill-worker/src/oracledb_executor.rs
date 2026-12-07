@@ -104,6 +104,92 @@ fn connect_target(target: &str) -> windmill_common::error::Result<String> {
     Ok(format!("{scheme}{host}{port}/{service}"))
 }
 
+/// Parameters naming a file or directory the client reads (wallets, `tnsnames.ora`, token and
+/// cloud configuration files, credential caches), or a local program (`BEQ`) or socket key
+/// (`IPC`) it reaches. Keys are compared upper-cased.
+const LOCAL_RESOURCE_PARAMETERS: &[&str] = &[
+    "ARGS",
+    "ARGV0",
+    "DIRECTORY",
+    "KEY",
+    "KERBEROS5_CC_NAME",
+    "METHOD_DATA",
+    "MY_WALLET_DIRECTORY",
+    "OCI_CONFIG_FILE",
+    "OCI_PROFILE",
+    "PROGRAM",
+    "TNS_ADMIN",
+    "TOKEN_AUTH",
+    "TOKEN_LOCATION",
+    "WALLET_LOCATION",
+];
+const LOCAL_RESOURCE_SUFFIXES: &[&str] = &["_LOCATION", "_DIRECTORY", "_DIR", "_FILE", "_PATH"];
+
+/// The `KEY=value` pairs of a connect descriptor or of an Easy Connect string's `?` parameters,
+/// at any nesting depth, keys upper-cased and values trimmed. `None` when a quote is left open.
+fn connect_string_parameters(target: &str) -> Option<Vec<(String, String)>> {
+    let mut pairs = vec![];
+    let (mut buf, mut key, mut quoted) = (String::new(), None::<String>, false);
+    let mut chars = target.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => buf.extend(chars.next()),
+            _ if quoted => buf.push(c),
+            '(' | ')' | '?' | '&' => {
+                if let Some(k) = key.take() {
+                    pairs.push((k, buf.trim().to_string()));
+                }
+                buf.clear();
+            }
+            '=' if key.is_none() => key = Some(std::mem::take(&mut buf).trim().to_uppercase()),
+            _ => buf.push(c),
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if let Some(k) = key {
+        pairs.push((k, buf.trim().to_string()));
+    }
+    Some(pairs)
+}
+
+/// The connect strings a self-hosted instance passes to the client: TNS descriptors, aliases
+/// and Easy Connect strings, over TCP or TCPS only, with no parameter naming a local file,
+/// program or socket; client files are configured on the worker itself.
+fn check_connect_string(target: &str) -> windmill_common::error::Result<()> {
+    let refuse = |what: String| {
+        Err(Error::BadRequest(format!(
+            "Invalid Oracle connection string: {what}. Use a TNS descriptor, an alias or an Easy \
+             Connect string over TCP or TCPS; client files such as wallets are configured on \
+             the worker (TNS_ADMIN, sqlnet.ora)"
+        )))
+    };
+    let trimmed = target.trim();
+    if !trimmed.starts_with('(') {
+        if let Some((scheme, _)) = trimmed.split_once("://") {
+            if !matches!(scheme.to_ascii_lowercase().as_str(), "tcp" | "tcps") {
+                return refuse(format!("the `{scheme}://` prefix is not supported"));
+            }
+        }
+    }
+    let Some(parameters) = connect_string_parameters(trimmed) else {
+        return refuse("a quote is not closed".to_string());
+    };
+    for (key, value) in parameters {
+        if key == "PROTOCOL" && !matches!(value.to_ascii_uppercase().as_str(), "TCP" | "TCPS") {
+            return refuse(format!("the {value} protocol is not supported"));
+        }
+        if LOCAL_RESOURCE_PARAMETERS.contains(&key.as_str())
+            || LOCAL_RESOURCE_SUFFIXES.iter().any(|s| key.ends_with(s))
+        {
+            return refuse(format!("the {key} parameter is not supported"));
+        }
+    }
+    Ok(())
+}
+
 lazy_static::lazy_static! {
     static ref ORACLE_LIB_DIR: String = std::env::var("ORACLE_LIB_DIR").unwrap_or_else(|_| "/opt/oracle/23/lib".to_string());
 }
@@ -489,6 +575,7 @@ pub async fn do_oracledb(
     let connect_string = if *CLOUD_HOSTED {
         connect_target(&database.database)?
     } else {
+        check_connect_string(&database.database)?;
         database.database.clone()
     };
     let oracle_conn = tokio::task::spawn_blocking(move || {
@@ -605,6 +692,50 @@ mod tests {
             "[::1]x/svc",
         ] {
             assert!(connect_target(input).is_err(), "{input} should be rejected");
+        }
+    }
+
+    #[test]
+    fn network_connect_strings_are_accepted() {
+        for input in [
+            "db.example.com:1521/ORCLPDB1",
+            "tcps://db:2484/svc?ssl_server_dn_match=on&ssl_server_cert_dn=\"CN=db,O=Acme\"",
+            "db1,db2:1521/svc?connect_timeout=5",
+            "PRODDB",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=svc)))",
+            "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=on)\
+             (ADDRESS=(PROTOCOL=tcps)(HOST=a)(PORT=2484))(ADDRESS=(PROTOCOL=TCP)(HOST=b)(PORT=1521)))\
+             (CONNECT_DATA=(SERVICE_NAME=svc))(SECURITY=(SSL_SERVER_CERT_DN=\"CN=a\"))))",
+        ] {
+            assert!(super::check_connect_string(input).is_ok(), "{input}");
+        }
+    }
+
+    #[test]
+    fn connect_strings_naming_local_programs_sockets_or_files_are_rejected() {
+        for input in [
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=BEQ)(PROGRAM=/bin/true))(CONNECT_DATA=(SID=x)))",
+            "( description = ( address = ( protocol = beq ) ) ( connect_data = ( sid = x ) ) )",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=\"ipc\")(KEY=k))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=a)(PORT=1))\
+             (ADDRESS=(PROTOCOL=IpC)(KEY=k)))(CONNECT_DATA=(SID=x))))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=2484))(CONNECT_DATA=(SID=x))\
+             (SECURITY=(MY_WALLET_DIRECTORY=/tmp/w)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=2484))(CONNECT_DATA=(SID=x))\
+             (SECURITY=(wallet_location=(SOURCE=(METHOD=FILE)(METHOD_DATA=(DIRECTORY=/tmp/w))))))",
+            "tcps://db:2484/svc?wallet_location=/tmp/w",
+            "db:1521/svc? WALLET_LOCATION =/tmp/w",
+            "db:1521/svc?ssl_server_dn_match=on&tns_admin=/tmp/tns",
+            "db:1521/svc?token_auth=oci_token",
+            "ipc://key/svc",
+            "beq://x",
+            "config-file:///tmp/cfg.json",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"db)(PORT=1))",
+        ] {
+            assert!(
+                super::check_connect_string(input).is_err(),
+                "{input} should be rejected"
+            );
         }
     }
 }
