@@ -290,6 +290,19 @@ impl RDeps {
         Ok(gaps)
     }
 
+    /// The packages a resolve installs, which are exactly what the cache key names. Each must
+    /// be a package name, which renv installs from the configured repository, rather than a
+    /// remote such as `user/repo` or `url::...`.
+    fn roots(&self) -> Result<Vec<String>, Error> {
+        if let Some(bad) = self.packages.iter().find(|p| !is_r_package_name(p)) {
+            return Err(Error::ExecutionErr(format!(
+                "`{}` is not an R package name: R scripts install packages by name from the configured repository",
+                bad.chars().take(100).collect::<String>()
+            )));
+        }
+        Ok(self.packages.clone())
+    }
+
     fn unmet_pins(&self, locked: &HashMap<String, String>) -> Vec<String> {
         self.pins
             .iter()
@@ -300,6 +313,15 @@ impl RDeps {
             })
             .collect()
     }
+}
+
+/// R's own package-name grammar: letters, digits and dots, starting with a letter and not
+/// ending with a dot.
+fn is_r_package_name(name: &str) -> bool {
+    name.len() >= 2
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !name.ends_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
 }
 
 lazy_static::lazy_static! {
@@ -774,18 +796,20 @@ pub async fn resolve<'a>(
     runtime: &RRuntime,
 ) -> Result<String, Error> {
     let deps = RDeps::parse(inner_content)?;
+    let roots = deps.roots()?;
     // Also reached from dependency jobs, which have no job input to carry the decision.
     let jailed = r_jailed(RlangAnnotations::parse(inner_content).sandbox);
 
     let custom_repo = configured_cran_repo_url(job_id, w_id, conn).await;
 
     // A mirror resolves its own versions, and renv picks versions the running R supports, so
-    // neither may share a cache entry with another.
+    // neither may share a cache entry with another. The prefix is bumped whenever what a
+    // stored lock is resolved from changes, so earlier entries are no longer read.
     let mut key = format!("{}\n#r:{}", deps.cache_key(), runtime.minor());
     if let Some(repo) = &custom_repo {
         key.push_str(&format!("\n#repo:{repo}"));
     }
-    let req_hash = format!("r-{}", calculate_hash(&key));
+    let req_hash = format!("r2-{}", calculate_hash(&key));
     let repo_url = custom_repo.as_deref().unwrap_or(DEFAULT_CRAN_REPO_URL);
     if let Some(db) = conn.as_sql() {
         if let Some(cached) = sqlx::query_scalar!(
@@ -808,18 +832,12 @@ pub async fn resolve<'a>(
     .await;
 
     // Resolving builds packages, so it runs in a staging directory of its own and the worker
-    // takes back only renv.lock. renv resolves what it finds scanning the project directory,
-    // so that holds the script and the wrapper's own dependency, and nothing else that would
-    // depend on the caller.
+    // takes back only renv.lock. renv is handed the packages the cache key names and no code:
+    // a scan of the script would let two scripts with the same key resolve different locks.
     // Disable renv's own package cache — Windmill manages its own install cache.
     let staging = JobStagingDir::new(job_dir, "r-resolve").await?;
     let resolve_dir = staging.entry("project");
     fs::create_dir(&resolve_dir).await?;
-    write_file(
-        &resolve_dir,
-        "main.r",
-        &format!("{inner_content}\n\nlibrary(jsonlite)\n"),
-    )?;
     let resolve_script = format!(
         r#"options(
     repos = c(CRAN = "{repo_url}"),
@@ -832,8 +850,7 @@ renv::consent(provided = TRUE)
 suppressMessages(renv::init(bare = TRUE, restart = FALSE))
 pins <- c({pins})
 pinned <- sub("@.*$", "", pins)
-base <- rownames(installed.packages(priority = "base"))
-roots <- setdiff(unique(suppressMessages(renv::dependencies(progress = FALSE))$Package), c("renv", base))
+roots <- c({roots})
 # One install, so renv resolves the pinned versions together with everything else: a separate
 # install would either upgrade a pinned package another one depends on, or first fail on a
 # latest version the running R cannot build.
@@ -842,6 +859,8 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
 "#,
         verbose_r = if verbose { "TRUE" } else { "FALSE" },
         repo_url = escape_r_double_quoted(repo_url),
+        // Names passed is_r_package_name.
+        roots = roots.iter().map(|name| format!("\"{name}\"")).join(", "),
         // Names and versions passed validate_renv_package.
         pins = deps
             .pins
@@ -917,6 +936,13 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
     if custom_repo.is_some() {
         lock = strip_repo_credentials(lock);
     }
+    let pinned = deps.pins.keys().cloned().collect_vec();
+    check_resolved_lock(
+        &lock,
+        roots.iter().chain(pinned.iter()),
+        &[repo_url, DEFAULT_CRAN_REPO_URL],
+    )
+    .map_err(|e| Error::ExecutionErr(format!("the resolved renv.lock was not used: {e}")))?;
 
     // A lock without a package the script needs must not be cached: every script with the same
     // package list would be served it until the entry expires.
@@ -1147,6 +1173,105 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
         }
     }
     Ok(result)
+}
+
+/// What a lock resolved from `roots` must be before it is used or stored in the resolution
+/// cache: repository packages only, from repositories in `allowed_repos`, and only packages the
+/// roots require, following the lock's own Depends, Imports and LinkingTo. Which version of each
+/// package it locks is not checked against the repository.
+fn check_resolved_lock<'a>(
+    lockfile: &str,
+    roots: impl IntoIterator<Item = &'a String>,
+    allowed_repos: &[&str],
+) -> Result<(), String> {
+    let lock: serde_json::Value =
+        serde_json::from_str(lockfile).map_err(|e| format!("not valid JSON ({e})"))?;
+    let allowed = allowed_repos
+        .iter()
+        .map(|u| normalize_repo_url(u))
+        .collect_vec();
+    let is_allowed = |url: &str| allowed.contains(&normalize_repo_url(url));
+
+    let mut repo_names = HashMap::new();
+    for repo in lock
+        .pointer("/R/Repositories")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let name = repo
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let url = repo.get("URL").and_then(|v| v.as_str()).unwrap_or_default();
+        if !is_allowed(url) {
+            return Err(format!(
+                "it names the repository {}, which is not the configured one",
+                normalize_repo_url(url)
+            ));
+        }
+        repo_names.insert(name.to_string(), url.to_string());
+    }
+
+    let packages = lock
+        .get("Packages")
+        .and_then(|p| p.as_object())
+        .ok_or("it has no Packages field")?;
+    let mut requires: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, pkg) in packages {
+        let field = |f: &str| pkg.get(f).and_then(|v| v.as_str());
+        let name = field("Package").unwrap_or(key);
+        if name == "renv" {
+            continue;
+        }
+        let from_repository = field("Source") == Some("Repository")
+            && matches!(
+                field("RemoteType"),
+                None | Some("standard") | Some("repository")
+            );
+        if !from_repository {
+            return Err(format!("{name} is not a package from the repository"));
+        }
+        let repo_ok = field("Repository")
+            .is_some_and(|r| repo_names.contains_key(r) || is_allowed(r))
+            && field("RemoteRepos").map_or(true, |r| is_allowed(r));
+        if !repo_ok {
+            return Err(format!("{name} is not from the configured repository"));
+        }
+        let mut deps = vec![];
+        for f in ["Depends", "Imports", "LinkingTo", "Requirements"] {
+            let entries = match pkg.get(f) {
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect_vec(),
+                Some(serde_json::Value::String(s)) => s.split(',').map(str::to_string).collect(),
+                _ => vec![],
+            };
+            deps.extend(entries.iter().filter_map(|e| {
+                e.split(|c: char| c.is_whitespace() || c == '(')
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string)
+            }));
+        }
+        requires.insert(name.to_string(), deps);
+    }
+
+    let mut reached = std::collections::HashSet::new();
+    let mut queue = roots.into_iter().cloned().collect_vec();
+    while let Some(name) = queue.pop() {
+        if let Some(deps) = requires.get(&name) {
+            if reached.insert(name) {
+                queue.extend(deps.iter().cloned());
+            }
+        }
+    }
+    if let Some(extra) = requires.keys().filter(|p| !reached.contains(*p)).min() {
+        return Err(format!(
+            "it holds {extra}, which none of the requested packages requires"
+        ));
+    }
+    Ok(())
 }
 
 /// Installs the lock's packages and returns the directories to put on the library path: one per
@@ -1553,9 +1678,10 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, lock_repo_digest, parse_renv_lock, requested_r_version,
-        restore_dir_write_permissions, rewrite_source_imports, strip_repo_credentials,
-        validate_renv_package, version_matches, RDeps,
+        check_resolved_lock, escape_r_double_quoted, lock_repo_digest, parse_renv_lock,
+        requested_r_version, restore_dir_write_permissions, rewrite_source_imports,
+        strip_repo_credentials, validate_renv_package, version_matches, RDeps,
+        DEFAULT_CRAN_REPO_URL,
     };
 
     #[test]
@@ -1690,6 +1816,57 @@ mod tests {
         let pkgs = parse_renv_lock(lock).unwrap();
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "ggplot2");
+    }
+
+    #[test]
+    fn test_roots_are_package_names() {
+        let roots = RDeps::parse("library(dplyr)\nrequireNamespace(\"data.table\")\n")
+            .unwrap()
+            .roots()
+            .unwrap();
+        assert_eq!(roots, ["data.table", "dplyr", "jsonlite"]);
+        for code in [
+            "library(\"user/repo\")",
+            "library(\"url::https://example.com/x.tar.gz\")",
+            "requireNamespace(\"bioc::limma\")",
+            "library(\"x\")",
+        ] {
+            assert!(RDeps::parse(code).unwrap().roots().is_err(), "{code}");
+        }
+    }
+
+    #[test]
+    fn test_resolved_lock_holds_only_requested_repository_packages() {
+        let lock = |repo_url: &str, extra: &str| {
+            format!(
+                r#"{{"R": {{"Version": "4.6.1", "Repositories": [{{"Name": "CRAN", "URL": "{repo_url}"}}]}},
+"Packages": {{
+"renv": {{"Package": "renv", "Version": "1.2.0", "Source": "Repository", "Repository": "CRAN"}},
+"lifecycle": {{"Package": "lifecycle", "Version": "1.0.5", "Source": "Repository", "Repository": "CRAN",
+  "Depends": ["R (>= 3.6)"], "Imports": ["cli (>= 3.4.0)", "rlang (>= 1.1.0)"]}},
+"cli": {{"Package": "cli", "Version": "3.6.6", "Source": "Repository", "Repository": "CRAN", "Imports": ["utils"]}},
+"rlang": {{"Package": "rlang", "Version": "1.3.0", "Source": "Repository", "Repository": "CRAN"}}{extra}
+}}}}"#
+            )
+        };
+        let roots = ["lifecycle".to_string()];
+        let mirror = "https://packages.example.com/cran";
+        let allowed = [mirror, DEFAULT_CRAN_REPO_URL];
+        let check = |l: &str| check_resolved_lock(l, &roots, &allowed);
+
+        check(&lock(DEFAULT_CRAN_REPO_URL, "")).unwrap();
+        check(&lock("https://packages.example.com/cran/", "")).unwrap();
+        assert!(check(&lock("https://other.example.com", "")).is_err());
+
+        let github = r#",
+"gh": {"Package": "gh", "Version": "1.0", "Source": "GitHub", "RemoteType": "github"}"#;
+        assert!(check(&lock(DEFAULT_CRAN_REPO_URL, github)).is_err());
+        let other_repo = r#",
+"x1": {"Package": "x1", "Version": "1.0", "Source": "Repository", "Repository": "https://other.example.com"}"#;
+        assert!(check(&lock(DEFAULT_CRAN_REPO_URL, other_repo)).is_err());
+        let unrequired = r#",
+"glue": {"Package": "glue", "Version": "1.8.0", "Source": "Repository", "Repository": "CRAN"}"#;
+        assert!(check(&lock(DEFAULT_CRAN_REPO_URL, unrequired)).is_err());
     }
 
     #[test]
