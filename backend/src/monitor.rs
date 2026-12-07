@@ -4856,6 +4856,21 @@ pub async fn monitor_db(
         }
     };
 
+    // Tried every iteration until done: a user whose email is longer than the narrow columns
+    // cannot create a workspace, and their cloud usage is not counted, before it is.
+    let widen_email_columns_f = async {
+        if server_mode
+            && iteration.is_some()
+            && windmill_common::workspaces::email_columns_widen_pending()
+        {
+            if let Some(db) = conn.as_sql() {
+                if let Err(e) = windmill_common::workspaces::widen_email_columns(db).await {
+                    tracing::warn!("could not widen the email columns, retrying later: {e:#}");
+                }
+            }
+        }
+    };
+
     // Delete the AI session backups older than their workspace's retention. Every ~40 min
     // (240 iterations at the default 10 s, the most a u8 `should_run` counts): the retention
     // counts in days. Spawned for the same reason as the credential maintenance above, a
@@ -4954,6 +4969,7 @@ pub async fn monitor_db(
         ai_session_retention_f,
         legacy_secret_upgrade_f,
         pipeline_freshness_watchdog_f,
+        widen_email_columns_f,
         reconcile_unarmed_schedules_f,
         stranded_jobs_f,
         wake_ai_agents_f,
