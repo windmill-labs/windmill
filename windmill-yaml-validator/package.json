@@ -1,6 +1,6 @@
 {
   "name": "windmill-yaml-validator",
-  "version": "1.902.4",
+  "version": "1.902.5",
   "description": "YAML validator for Windmill flow, schedule, and trigger files",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
