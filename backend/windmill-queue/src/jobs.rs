@@ -8058,6 +8058,9 @@ async fn push_inner<'c, 'd>(
     if language == Some(ScriptLang::Deno) {
         windmill_common::worker::check_deno_enabled(workspace_id)?;
     }
+    if language == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
 
     // Guard against an already-stored `concurrent_limit <= 0` reaching the queue: it would
     // register a zero-slot concurrency key and permanently block the job. Coerce it to

@@ -1397,6 +1397,9 @@ async fn create_script_internal<'c>(
     if ns.language == ScriptLang::Deno {
         windmill_common::worker::check_deno_enabled(&w_id)?;
     }
+    if ns.language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     if !authed.is_admin {
         let mut paths = vec![ns.path.clone()];
         paths.extend(supersede_head_at.clone());
