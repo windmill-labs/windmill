@@ -31,13 +31,10 @@
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 	import { onDestroy } from 'svelte'
 	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
-	import AppIconEditButton from './AppIconEditButton.svelte'
-	import { createAppIconSaver } from './appIconSaver'
 	import {
 		appIconFaviconHref,
 		asAppIcon,
 		asAppIconRef,
-		iconField,
 		type AppIcon
 	} from '$lib/components/apps/appIcon'
 	import { resetFavicon, setFavicon } from '$lib/favicon'
@@ -115,23 +112,8 @@
 		else if (faviconShown) resetFavicon()
 		faviconShown = !!href
 	}
-	// `skip_draft_deletion` because an update otherwise drops the caller's editor draft.
-	const iconSaver = createAppIconSaver(
-		(target, next) =>
-			AppService.updateApp({
-				...target,
-				requestBody: { ...iconField(next, true), skip_draft_deletion: true }
-			}),
-		(e: any) => sendUserToast('Could not save the icon: ' + (e?.body ?? e?.message ?? e), true)
-	)
-	function editIcon(next: AppIcon | undefined) {
-		icon = next
-		void showIconInTab(next)
-		iconSaver.edit(next, { workspace, path })
-	}
 	onDestroy(() => {
 		destroyed = true
-		void iconSaver.flush()
 		if (faviconShown) resetFavicon()
 	})
 	let editHref = $derived(`/${isRawApp ? 'apps_raw' : 'apps'}/edit/${path}?nodraft=true`)
@@ -351,16 +333,14 @@
 <!-- The band names the app for whoever opened it, write access or not: the route alone registers
      no item, and the breadcrumb would fall back to the section name "Apps". -->
 {#snippet headerIcon(size: number)}
-	{#if showEdit}
-		<AppIconEditButton bind:icon={() => icon, editIcon} {workspace} {path} {size} />
-	{:else if icon}
+	{#if icon}
 		<ItemIcon kind="app" {icon} {workspace} {path} {size} badgeSize={size} />
 	{/if}
 {/snippet}
 
 {#if ownsPageHeader}
 	<PageHeaderContent
-		item={{ kind: 'app', path, summary, icon: icon || showEdit ? headerIcon : undefined }}
+		item={{ kind: 'app', path, summary, icon: icon ? headerIcon : undefined }}
 		actions={(showEdit || showShare) && !menuHidden ? headerActions : undefined}
 		separator="always"
 	/>
