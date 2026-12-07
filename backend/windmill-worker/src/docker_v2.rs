@@ -716,11 +716,27 @@ async fn unpack_in_jail(job_dir: &str, image_tar: &str, rootfs: &str) -> Result<
 /// Walk the extracted rootfs without following symlinks: remove every entry that is not
 /// a regular file, directory or symlink, and clear setuid/setgid bits.
 fn keep_only_plain_files(root: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fn clear_setid(p: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fn clear_setid(p: &std::path::Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
         if mode & 0o6000 != 0 {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode & !0o6000))?;
         }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fn clear_setid(_p: &std::path::Path, _meta: &std::fs::Metadata) -> std::io::Result<()> {
+        Ok(())
+    }
+    #[cfg(unix)]
+    fn grant_owner_access(dir: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(dir)?.permissions().mode();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700))
+    }
+    #[cfg(not(unix))]
+    fn grant_owner_access(_dir: &std::path::Path) -> std::io::Result<()> {
         Ok(())
     }
     let mut dirs = vec![root.to_path_buf()];
@@ -728,8 +744,7 @@ fn keep_only_plain_files(root: &std::path::Path) -> std::io::Result<()> {
         let entries = match std::fs::read_dir(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 // A directory the image ships without owner read/search permission.
-                let mode = std::fs::symlink_metadata(&dir)?.permissions().mode();
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700))?;
+                grant_owner_access(&dir)?;
                 std::fs::read_dir(&dir)?
             }
             r => r?,
@@ -741,10 +756,10 @@ fn keep_only_plain_files(root: &std::path::Path) -> std::io::Result<()> {
             if ft.is_symlink() {
                 continue;
             } else if ft.is_dir() {
-                clear_setid(&path, meta.permissions().mode())?;
+                clear_setid(&path, &meta)?;
                 dirs.push(path);
             } else if ft.is_file() {
-                clear_setid(&path, meta.permissions().mode())?;
+                clear_setid(&path, &meta)?;
             } else {
                 std::fs::remove_file(&path)?;
             }
