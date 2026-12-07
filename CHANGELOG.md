@@ -1,5 +1,59 @@
 # Changelog
 
+## [1.904.0](https://github.com/windmill-labs/windmill/compare/v1.903.1...v1.904.0) (2026-12-07)
+
+
+### Features
+
+* add DISABLE_ANSIBLE to turn the Ansible runtime off ([#13016](https://github.com/windmill-labs/windmill/issues/13016)) ([a9c0e3b](https://github.com/windmill-labs/windmill/commit/a9c0e3b1f99c778b2187b0243fa4cad222381fb8))
+* let an app's author give it an icon ([#12794](https://github.com/windmill-labs/windmill/issues/12794)) ([0a6f0ad](https://github.com/windmill-labs/windmill/commit/0a6f0ad436d18fe84ef41821ea9792fb26134ff4))
+* list deploy preview changes by item, visible in the PR comment ([#12981](https://github.com/windmill-labs/windmill/issues/12981)) ([7f131d2](https://github.com/windmill-labs/windmill/commit/7f131d2d7a0df5f87c0b6b476d0f8358e538d55c))
+* object storage file tools for the AI session ([#12672](https://github.com/windmill-labs/windmill/issues/12672)) ([79de816](https://github.com/windmill-labs/windmill/commit/79de81689e642d37c8acc2c317b2e9f4dc16c31f))
+
+
+### Bug Fixes
+
+* accept earlier volume targets and keep storage client HTTP settings ([#13004](https://github.com/windmill-labs/windmill/issues/13004)) ([06c9d54](https://github.com/windmill-labs/windmill/commit/06c9d545068b98723e97913f95047d2d13bf0374))
+* accept logins with an unverified email flag on self-hosted ([#12998](https://github.com/windmill-labs/windmill/issues/12998)) ([5b37599](https://github.com/windmill-labs/windmill/commit/5b37599b1a542763869ee1a184bc69bb5b49d8ac))
+* always scope resolved concurrency keys to the workspace on cloud ([#12993](https://github.com/windmill-labs/windmill/issues/12993)) ([9b569bf](https://github.com/windmill-labs/windmill/commit/9b569bf4155f50150d77f54cfdc604378a22439d))
+* apply the deployer rule to folder default_permissioned_as edits ([#12957](https://github.com/windmill-labs/windmill/issues/12957)) ([0262b8e](https://github.com/windmill-labs/windmill/commit/0262b8e783bb0eeff263e456ade571121c8110b1))
+* approve MCP clients only with the user's own credential and mcp scopes ([#13009](https://github.com/windmill-labs/windmill/issues/13009)) ([431d18c](https://github.com/windmill-labs/windmill/commit/431d18ce1c3eacd620ad7b9f8fe61fbcf53da136))
+* **apps:** enter viewer mode only inside the sandboxed app frame ([#12974](https://github.com/windmill-labs/windmill/issues/12974)) ([a834c14](https://github.com/windmill-labs/windmill/commit/a834c1478745dd9e190f89b2198399a2f0755793))
+* check other-workspace membership with the caller's own credentials ([#12986](https://github.com/windmill-labs/windmill/issues/12986)) ([18928be](https://github.com/windmill-labs/windmill/commit/18928bec730548193485e9f431dc5ad49ec7dab8))
+* check write access on the new path when renaming ([#12961](https://github.com/windmill-labs/windmill/issues/12961)) ([4e3f056](https://github.com/windmill-labs/windmill/commit/4e3f056fb87579225d490ccac3dfad4b87630c68))
+* **ci:** skip parse job on non-command PR comments ([#13005](https://github.com/windmill-labs/windmill/issues/13005)) ([c200f16](https://github.com/windmill-labs/windmill/commit/c200f16ec0868303f02a96b8d85f791ee1ba53d6))
+* create path picker folders in the target workspace ([#12980](https://github.com/windmill-labs/windmill/issues/12980)) ([95d8e54](https://github.com/windmill-labs/windmill/commit/95d8e54bde14c13e8395195b52002931f02eae52))
+* dedicated worker jails filling /tmp, per-job limits and restart loops ([#13015](https://github.com/windmill-labs/windmill/issues/13015)) ([2033630](https://github.com/windmill-labs/windmill/commit/2033630c1486a8fc0a19a0dd450d4acf9de180cd))
+* deno lock env, R import detection and ansible checks on unsandboxed workers ([#13010](https://github.com/windmill-labs/windmill/issues/13010)) ([c4a8957](https://github.com/windmill-labs/windmill/commit/c4a89574ddaec495ac7349e0a788a3da4e287ed2))
+* derive a login address from the profile name only when the instance opts in ([#12997](https://github.com/windmill-labs/windmill/issues/12997)) ([5f7e358](https://github.com/windmill-labs/windmill/commit/5f7e358c1630000fe275542e79b46e2233e50f30))
+* generate Cargo.lock inside the download sandbox ([#12990](https://github.com/windmill-labs/windmill/issues/12990)) ([8d09c8a](https://github.com/windmill-labs/windmill/commit/8d09c8a79ffb571f8905cd7aeb79ab15504a6484))
+* give each debug session its own filesystem and control channel ([#12994](https://github.com/windmill-labs/windmill/issues/12994)) ([6f516b7](https://github.com/windmill-labs/windmill/commit/6f516b777ce2c84c0014a1b48d5928b6fa0b8f66))
+* give the debugger's nsjail launcher a fixed environment ([#13006](https://github.com/windmill-labs/windmill/issues/13006)) ([1890c10](https://github.com/windmill-labs/windmill/commit/1890c10c9cec7126fc64e8dd6d7d6dacd6e48b86))
+* install environments, superadmin secret and reserved workspace ids ([#13008](https://github.com/windmill-labs/windmill/issues/13008)) ([e4bc035](https://github.com/windmill-labs/windmill/commit/e4bc0356836d7198402773703c76cd16118d7991))
+* keep capture configs active only from their owner's ping ([#12959](https://github.com/windmill-labs/windmill/issues/12959)) ([971ef7d](https://github.com/windmill-labs/windmill/commit/971ef7da9ef31aa30bf6f96776a92c276e18d4ff))
+* keep GitHub App repo urls literal, unlink unreferenced variables ([#13002](https://github.com/windmill-labs/windmill/issues/13002)) ([ea7844f](https://github.com/windmill-labs/windmill/commit/ea7844f2a910d1c3b41eab84a1d91f678ba9ae8f))
+* mount the shared directory for nested steps of same-worker flows ([#12984](https://github.com/windmill-labs/windmill/issues/12984)) ([17339b8](https://github.com/windmill-labs/windmill/commit/17339b84cd238b46a8dba7b7b203e3ebcac200a2))
+* narrow private endpoint defaults, oracle connect strings and schedule errors ([#13018](https://github.com/windmill-labs/windmill/issues/13018)) ([bd7d307](https://github.com/windmill-labs/windmill/commit/bd7d307fbc0fd91a2c50fdd18f976c3ce89902d8))
+* parse storage hosts as the client does and use the restricted client on the remaining proxy paths ([#12942](https://github.com/windmill-labs/windmill/issues/12942)) ([6f736cc](https://github.com/windmill-labs/windmill/commit/6f736cc9221a039b6713b539f89d86021ca9cadd))
+* reject requests when the workspace membership lookup fails ([#12987](https://github.com/windmill-labs/windmill/issues/12987)) ([499417e](https://github.com/windmill-labs/windmill/commit/499417eed9865476aae9d9ba372269b6d7892c87))
+* require edit access to linked variables before removing an oauth account ([#12995](https://github.com/windmill-labs/windmill/issues/12995)) ([678c9ff](https://github.com/windmill-labs/windmill/commit/678c9ffb8f05736f33c4455adf69aae661cd84b8))
+* restore java processors, relocated deps and go toolchain switching ([#13007](https://github.com/windmill-labs/windmill/issues/13007)) ([39df8e3](https://github.com/windmill-labs/windmill/commit/39df8e3dec922e16cc82e4fcef221b8db59ff07a))
+* restore self-hosted Oracle, OAuth endpoint and sandbox registry setups, report schedule arg errors ([#13012](https://github.com/windmill-labs/windmill/issues/13012)) ([285d801](https://github.com/windmill-labs/windmill/commit/285d80119488a776d9d288d8865ae13693f35c3a))
+* run deployed app inline scripts in their deployed language ([#13017](https://github.com/windmill-labs/windmill/issues/13017)) ([8b66ce5](https://github.com/windmill-labs/windmill/commit/8b66ce58cf0b1800b533ee7ee31fd96916360929))
+* run older flow versions by id as the caller ([#12960](https://github.com/windmill-labs/windmill/issues/12960)) ([dca0ade](https://github.com/windmill-labs/windmill/commit/dca0ade79b899b4bdc3c5cc2c488958a3b9e5a67))
+* run sandboxed Deno jobs inside nsjail like the other runtimes ([#13000](https://github.com/windmill-labs/windmill/issues/13000)) ([83a6e4b](https://github.com/windmill-labs/windmill/commit/83a6e4bafca0c71f0cac11d9a4a0ef5843ea57a8))
+* run schedule and trigger handlers with consistent identity and args ([#12958](https://github.com/windmill-labs/windmill/issues/12958)) ([98f0a50](https://github.com/windmill-labs/windmill/commit/98f0a50b1244ab144993a8dccd4dc52bbff5159a))
+* serve git credentials only to sync jobs of their own workspace ([#12999](https://github.com/windmill-labs/windmill/issues/12999)) ([b89250c](https://github.com/windmill-labs/windmill/commit/b89250c5a99fd5c939b0b3e54036641dcd842e7b))
+* stop app editor writing the page theme into the draft on leave ([#12970](https://github.com/windmill-labs/windmill/issues/12970)) ([af42de5](https://github.com/windmill-labs/windmill/commit/af42de55af00e2b91200fa4be658cbfcb96a3589))
+* validate ansible file mounts when the run sandbox is built ([#12991](https://github.com/windmill-labs/windmill/issues/12991)) ([a70a383](https://github.com/windmill-labs/windmill/commit/a70a383de3f687b3b614c63844b6680f23e039d8))
+* validate workspace OAuth endpoints and trim upstream error details ([#12941](https://github.com/windmill-labs/windmill/issues/12941)) ([c30bc3c](https://github.com/windmill-labs/windmill/commit/c30bc3cf4cf51e4e8b5cbac47ed362455cba8f94))
+* volume target and R lock and dependency regressions ([#13001](https://github.com/windmill-labs/windmill/issues/13001)) ([6a9cd57](https://github.com/windmill-labs/windmill/commit/6a9cd570e6ee004f1002e9ef0384abbbf6675375))
+
+
+### Performance Improvements
+
+* cache the workspace models in flows switch with the AI credentials ([#12973](https://github.com/windmill-labs/windmill/issues/12973)) ([be2f305](https://github.com/windmill-labs/windmill/commit/be2f305ae64dcd65b7c0def6bf1f4aae167e8176))
+
 ## [1.903.1](https://github.com/windmill-labs/windmill/compare/v1.903.0...v1.903.1) (2026-12-07)
 
 
