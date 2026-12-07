@@ -19,6 +19,24 @@ export function buildLintSource(code: string, rtNamespace: string): string {
 	return `${code}\nexport {}\ndeclare ${rtNamespace}\n`
 }
 
+/** The packages, named as type acquisition names them, with no type declarations registered.
+ * What they export is `any`, so errors in its use go unreported: a misspelled or private
+ * package, one that ships no types, or a download that failed. Specifiers with a scheme
+ * (`bun:sqlite`) are runtime modules, typed by the runtime's own package. */
+export function untypedPackages(packages: readonly string[], libPaths: readonly string[]): string[] {
+	// A package's `package.json` is registered whether or not it has types.
+	const has = (prefix: string) =>
+		libPaths.some((p) => p.startsWith(prefix) && /\.d\.[cm]?ts$/.test(p))
+	return [...new Set(packages)].filter((name) => {
+		if (name.includes(':')) return false
+		const unversioned = name.lastIndexOf('@') > 0 ? name.slice(0, name.lastIndexOf('@')) : name
+		const dtName = unversioned.startsWith('@') ? unversioned.slice(1).replace('/', '__') : unversioned
+		return (
+			!has(`file:///node_modules/${name}/`) && !has(`file:///node_modules/@types/${dtName}/`)
+		)
+	})
+}
+
 /** The parts of a TypeScript `Diagnostic` the worker sends back. */
 export type WorkerDiagnostic = {
 	start?: number

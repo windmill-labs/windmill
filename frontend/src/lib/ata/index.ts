@@ -163,11 +163,6 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		const trees = await Promise.all(
 			depsToGet.map((f) => getFileTreeForModuleWithTag(f.module, f.version, f.raw, resLimit))
 		)
-		// `node:` and `bun:` modules are runtime built-ins, typed by @types/node and bun-types.
-		trees.forEach((t, i) => {
-			const raw = depsToGet[i].raw
-			if ('error' in t && !raw.includes(':')) config.logger?.error(`Could not resolve ${raw}`)
-		})
 		const treesOnly = trees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 
 		// These are the modules which we can grab directly
@@ -229,9 +224,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 			await Promise.all(
 				allDTSFiles.map(async (dts) => {
 					if (isOverlimit(resLimit)) {
-						config.logger?.error(
-							`Exceeded limit of types downloaded for the needs of the assistant: ${dts.path} for ${dts.moduleName}`
-						)
+						console.warn('Exceeded limit of types downloaded for the needs of the assistant')
 						return
 					}
 					const dtsCode = await getDTSFileForModuleWithVersion(

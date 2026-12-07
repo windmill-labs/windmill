@@ -4,6 +4,7 @@ import {
 } from '@codingame/monaco-vscode-standalone-typescript-language-features'
 import { editor as meditor, Uri } from 'monaco-editor'
 import { setupTypeAcquisition } from '$lib/ata/index'
+import { mapModuleNameToModule } from '$lib/ata/edgeCases'
 import { ResourceService } from '$lib/gen'
 import { initWasmTs } from '$lib/infer'
 import { isTypescriptRelativePath, parseTypescriptDeps } from '$lib/relative_imports'
@@ -14,6 +15,7 @@ import { formatResourceTypes } from '../script/core'
 import {
 	buildLintSource,
 	diagnosticsToLintResult,
+	untypedPackages,
 	type CodeLintResult,
 	type TsLintLanguage,
 	type WorkerDiagnostic
@@ -26,6 +28,8 @@ export type HeadlessLintOutcome =
 			/** Imports of other workspace scripts, whose types are not loaded: they would have to
 			 * be registered where every open editor, of any workspace, sees them. */
 			uncheckedImports: string[]
+			/** See `untypedPackages`. */
+			untypedPackages: string[]
 	  }
 	/** No diagnostics were obtained, so the code is not known to be clean. */
 	| { status: 'incomplete'; reason: string }
@@ -34,8 +38,6 @@ const TYPES_DEADLINE_MS = 20_000
 const WORKER_DEADLINE_MS = 20_000
 
 let ata: ReturnType<typeof setupTypeAcquisition> | undefined
-/** What type acquisition failed to download during the lint in progress. */
-let ataFailures: string[] = []
 let queue: Promise<unknown> = Promise.resolve()
 /** Type acquisition outlives a lint that timed out waiting for it. */
 let acquiring: Promise<unknown> = Promise.resolve()
@@ -73,17 +75,16 @@ async function lint(
 	const imports = parseTypescriptDeps(code)
 	const types = acquireTypes(code, language)
 	acquiring = types.catch(() => {})
-	const failures = await withDeadline(types, TYPES_DEADLINE_MS)
-	if (!failures) {
+	if (!(await withDeadline(types, TYPES_DEADLINE_MS))) {
 		return { status: 'incomplete', reason: "the imported packages' types did not load in time" }
 	}
-	// A failed download leaves what it declares `any`, which hides errors.
-	if (failures.length) {
-		return {
-			status: 'incomplete',
-			reason: `some imported packages' types did not load (${[...new Set(failures)].slice(0, 3).join('; ')})`
-		}
-	}
+	const untyped = untypedPackages(
+		imports.filter((i) => !isTypescriptRelativePath(i)).map(mapModuleNameToModule),
+		Object.keys(typescriptDefaults.getExtraLibs())
+	)
+	// An instance never retries a package, and stops downloading for good past its 5 MB budget.
+	// Not one per lint: each setup clears the download queue that open editors share.
+	if (untyped.length) ata = undefined
 
 	// Syntax errors come from the code alone: an unterminated block or string would otherwise
 	// swallow the appended declarations and be reported past the end of the code. One model at
@@ -103,7 +104,8 @@ async function lint(
 	return {
 		status: 'done',
 		result: diagnosticsToLintResult(diagnostics, code, ignored, uncheckedImports),
-		uncheckedImports
+		uncheckedImports,
+		untypedPackages: untyped
 	}
 }
 
@@ -121,36 +123,23 @@ async function diagnosticsOf(
 }
 
 /** npm packages' types, which are the same in every workspace, so they are registered where the
- * editor registers them. Workspace script imports are left out: see `uncheckedImports`.
- * Returns what failed to download. */
-async function acquireTypes(code: string, language: TsLintLanguage): Promise<string[]> {
-	if (language === 'nativets') return []
+ * editor registers them. Workspace script imports are left out: see `uncheckedImports`. */
+async function acquireTypes(code: string, language: TsLintLanguage): Promise<true> {
+	if (language === 'nativets') return true
 	ata ??= setupTypeAcquisition({
 		projectName: 'Windmill',
 		root: '',
 		depsParser: (c) => parseTypescriptDeps(c).filter((d) => !isTypescriptRelativePath(d)),
-		logger: {
-			log: () => {},
-			groupCollapsed: () => {},
-			groupEnd: () => {},
-			error: (message) => ataFailures.push(String(message))
-		},
 		delegate: {
 			receivedFile: (content, path) => typescriptDefaults.addExtraLib(content, 'file://' + path),
 			localFile: () => {}
 		}
 	})
-	ataFailures = []
 	if (language === 'bun') await ata('import "bun-types"')
 	await ata(code)
-	const failures = ataFailures
-	// An instance never retries a package it failed on, and stops downloading for good past its
-	// 5 MB budget; both are reported as failures. Not one per lint: each setup clears the
-	// download queue that open editors share.
-	if (failures.length) ata = undefined
 	// Registered libs reach the worker on a timer; let it fire before asking for diagnostics.
 	await new Promise((resolve) => setTimeout(resolve, 0))
-	return failures
+	return true
 }
 
 async function workerDiagnostics(

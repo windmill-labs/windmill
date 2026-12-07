@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { buildLintSource, diagnosticsToLintResult, type WorkerDiagnostic } from './lintCode'
+import {
+	buildLintSource,
+	diagnosticsToLintResult,
+	untypedPackages,
+	type WorkerDiagnostic
+} from './lintCode'
 
 const code = [
 	"import { foo } from './sibling'",
@@ -98,5 +103,23 @@ describe('diagnosticsToLintResult', () => {
 			[]
 		)
 		expect(result.errors[0].message).toBe('outer\n  inner')
+	})
+})
+
+describe('untypedPackages', () => {
+	it('names the packages with no declarations of their own or from DefinitelyTyped', () => {
+		const libs = [
+			'file:///node_modules/lodash/index.d.ts',
+			'file:///node_modules/@types/node/fs.d.ts',
+			'file:///node_modules/@types/scope__pkg/index.d.ts',
+			'file:///node_modules/lodahs/package.json',
+			'file:///node_modules/zod@3/index.d.ts'
+		]
+		expect(
+			untypedPackages(
+				['lodash', 'node', '@scope/pkg', 'zod@3', 'bun:sqlite', 'lodahs', 'lodash'],
+				libs
+			)
+		).toEqual(['lodahs'])
 	})
 })
