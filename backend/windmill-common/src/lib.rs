@@ -3523,6 +3523,8 @@ pub async fn get_flow_path_for_version_authed(
 
 /// [`get_flow_version_info_from_version`] for running `version` itself. The flow's `on_behalf_of`
 /// was set by whoever deployed its latest version, so only that version runs as it.
+/// Reads with `db` unrestricted: callers must first check the caller can run `path`
+/// (as [`get_flow_path_for_version_authed`] and the token's scopes do).
 pub async fn get_flow_version_info_for_run_by_version(
     db: &DB,
     version: i64,
