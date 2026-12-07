@@ -996,22 +996,12 @@ pub async fn create_variable_with_account(
     let authed = maybe_refresh_folders(&variable.path, &w_id, authed, &db).await;
 
     check_path_conflict(&db, &w_id, &variable.path).await?;
-    let value = if variable.is_secret {
-        let value = std::mem::take(&mut variable.value);
-        secret_value_to_store(
-            &db,
-            &w_id,
-            &variable.path,
-            value,
-            already_encrypted,
-            "create",
-            authed.is_admin,
-            None,
-            account.is_some(),
-        )
-        .await?
+    // A secret is inserted empty and stored once the row is in: the insert is what shows the
+    // caller may write the path and holds it until commit, and a secret backend stores by path.
+    let (value, secret_value) = if variable.is_secret {
+        (String::new(), Some(std::mem::take(&mut variable.value)))
     } else {
-        variable.value
+        (std::mem::take(&mut variable.value), None)
     };
 
     let mut tx = user_db.begin(&authed).await?;
@@ -1040,6 +1030,29 @@ pub async fn create_variable_with_account(
     .execute(&mut *tx)
     .await
     .map_err(sanitize_db_error)?;
+
+    if let Some(secret_value) = secret_value {
+        let value = secret_value_to_store(
+            &db,
+            &w_id,
+            &variable.path,
+            secret_value,
+            already_encrypted,
+            "create",
+            authed.is_admin,
+            None,
+            account_id.is_some(),
+        )
+        .await?;
+        sqlx::query!(
+            "UPDATE variable SET value = $3 WHERE workspace_id = $1 AND path = $2",
+            &w_id,
+            variable.path,
+            value,
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
 
     if variable.ws_specific.unwrap_or(false) {
         sqlx::query!(
@@ -1112,6 +1125,7 @@ async fn delete_variable(
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> Result<String> {
     let path = path.to_path();
+    check_proper_path(path)?;
 
     check_scopes(&authed, || format!("variables:write:{}", path))?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
@@ -1125,17 +1139,6 @@ async fn delete_variable(
     {
         return Err(Error::PermissionDenied(msg));
     }
-
-    // Check if variable is a secret before deleting (for Vault cleanup). An external reference
-    // is excluded: its path may name a secret Windmill does not own.
-    let is_secret = sqlx::query_scalar!(
-        r#"SELECT is_secret AND value NOT LIKE '$external:%' AS "is_secret!" FROM variable WHERE path = $1 AND workspace_id = $2"#,
-        path,
-        &w_id
-    )
-    .fetch_optional(&db)
-    .await?
-    .unwrap_or(false);
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1156,13 +1159,17 @@ async fn delete_variable(
     .fetch_optional(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        "DELETE FROM variable WHERE path = $1 AND workspace_id = $2",
+    // Only a secret the caller deleted is removed from the secret backend. An external reference
+    // is excluded: its path may name a secret Windmill does not own.
+    let is_secret = sqlx::query_scalar!(
+        r#"DELETE FROM variable WHERE path = $1 AND workspace_id = $2
+           RETURNING is_secret AND value NOT LIKE '$external:%' AS "is_secret!""#,
         path,
         w_id
     )
-    .execute(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
     // Clean up any ws_specific row for the linked resource at the same path
     // before deleting the resource itself — symmetric with the cleanup
     // delete_resource does for linked variables. Without this, a resource
@@ -1482,6 +1489,7 @@ async fn update_variable(
     use sql_builder::prelude::*;
 
     let path = path.to_path();
+    check_proper_path(path)?;
     // Only a value write is runtime state: a rename, a secrecy or description change, or an
     // account unlink is configuration, held to the rules whoever makes it.
     let only_value = ns.path.as_deref().is_none_or(|p| p == path)
@@ -1525,35 +1533,59 @@ async fn update_variable(
         has_sql_updates = true;
     }
     let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
-    // A reconnect locks the row before writing the secret, so a refresh of the account it
-    // unlinks cannot land its token after this one (see `replace_variable_account`).
-    if ns.unlink_account {
-        sqlx::query_scalar!(
-            "SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+    // Every check runs before a secret is stored, since a secret backend stores by path. Locking
+    // through the caller's transaction applies the UPDATE policies, so the row is found only when
+    // the caller may write it; the lock also keeps a refresh of an account this update unlinks
+    // from landing its token after this one (see `replace_variable_account`).
+    let old = sqlx::query!(
+        "SELECT value::text AS \"value!\", is_secret FROM variable
+         WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+        path,
+        w_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let old = not_found_if_none(old, "Variable", path)?;
+
+    let ns_value_is_none = ns.value.is_none();
+    if let Some(nbool) = ns.is_secret {
+        if old.is_secret != nbool && ns_value_is_none {
+            return Err(Error::BadRequest(
+                "cannot change is_secret without updating value too".to_string(),
+            ));
+        }
+    }
+
+    let rename_to = ns.path.as_deref().filter(|npath| *npath != path);
+    // Locked so the value written back on rename is the one stored now, not one a concurrent
+    // resource write has since replaced.
+    let mut linked_resource = None;
+    if let Some(npath) = rename_to {
+        check_path_conflict(&db, &w_id, npath).await?;
+        require_owner_of_path(&authed, path)?;
+        if old.is_secret && is_http_store_stored_value(&old.value) {
+            return Err(http_store_rename_error(path));
+        }
+        linked_resource = sqlx::query_scalar!(
+            "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
             path,
             w_id
         )
         .fetch_optional(&mut *tx)
         .await?;
+        // The resource at the same path moves with the variable.
+        if linked_resource.is_some() {
+            check_scopes(&authed, || format!("resources:write:{}", path))?;
+            check_scopes(&authed, || format!("resources:write:{}", npath))?;
+        }
     }
-    let ns_value_is_none = ns.value.is_none();
+
     // Determine the target path for storing secrets (use new path if provided)
     let target_path = ns.path.as_deref().unwrap_or(path);
     if let Some(nvalue) = ns.value.clone() {
-        let old = sqlx::query!(
-            "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
-            path,
-            w_id
-        )
-        .fetch_optional(&db)
-        .await?;
-        let is_secret = ns
-            .is_secret
-            .unwrap_or_else(|| old.as_ref().is_some_and(|o| o.is_secret));
-        let old_ref = old
-            .as_ref()
-            .filter(|o| o.is_secret && is_external_ref_value(&o.value))
-            .map(|o| o.value.as_str());
+        let is_secret = ns.is_secret.unwrap_or(old.is_secret);
+        let old_ref =
+            (old.is_secret && is_external_ref_value(&old.value)).then_some(old.value.as_str());
 
         let value = if is_secret {
             // Stored at target_path (the new path when renaming)
@@ -1593,70 +1625,26 @@ async fn update_variable(
     }
 
     if let Some(nbool) = ns.is_secret {
-        let old_secret = sqlx::query_scalar!(
-            "SELECT is_secret from variable WHERE path = $1 AND workspace_id = $2",
-            &path,
-            &w_id
-        )
-        .fetch_optional(&db)
-        .await?
-        .unwrap_or(false);
-        if old_secret != nbool && ns_value_is_none {
-            return Err(Error::BadRequest(
-                "cannot change is_secret without updating value too".to_string(),
-            ));
-        }
         sqlb.set_str("is_secret", nbool);
         has_sql_updates = true;
     }
 
-    if let Some(npath) = ns.path.clone() {
+    if let Some(npath) = ns.path.as_deref() {
         if npath != path {
-            check_path_conflict(&db, &w_id, &npath).await?;
-            require_owner_of_path(&authed, path)?;
-
-            let current_var = sqlx::query!(
-                "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
-                path,
-                w_id
-            )
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            // Locked so the value written back below is the one stored now, not one a concurrent
-            // resource write has since replaced.
-            let linked_resource = sqlx::query_scalar!(
-                "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
-                path,
-                w_id
-            )
-            .fetch_optional(&mut *tx)
-            .await?;
-            // The resource at the same path moves with the variable.
-            if linked_resource.is_some() {
-                check_scopes(&authed, || format!("resources:write:{}", path))?;
-                check_scopes(&authed, || format!("resources:write:{}", npath))?;
-            }
-
             // Handle Vault secret rename if the variable is a secret stored in Vault
-            if let Some(var) = current_var {
-                if var.is_secret && is_http_store_stored_value(&var.value) {
-                    return Err(http_store_rename_error(path));
-                }
-                if var.is_secret && is_vault_stored_value(&var.value) {
-                    if ns.value.is_some() {
-                        // New value was provided and already stored at new path
-                        // Just delete the old secret from Vault
-                        delete_secret_from_backend(&db, &w_id, path).await?;
-                    } else {
-                        // No new value - rename the secret in Vault
-                        if let Some(new_value) =
-                            rename_vault_secret(&db, &w_id, path, &npath, &var.value).await?
-                        {
-                            // Update the variable's value to point to the new Vault path
-                            sqlb.set_str("value", &new_value);
-                            has_sql_updates = true;
-                        }
+            if old.is_secret && is_vault_stored_value(&old.value) {
+                if ns.value.is_some() {
+                    // New value was provided and already stored at new path
+                    // Just delete the old secret from Vault
+                    delete_secret_from_backend(&db, &w_id, path).await?;
+                } else {
+                    // No new value - rename the secret in Vault
+                    if let Some(new_value) =
+                        rename_vault_secret(&db, &w_id, path, npath, &old.value).await?
+                    {
+                        // Update the variable's value to point to the new Vault path
+                        sqlb.set_str("value", &new_value);
+                        has_sql_updates = true;
                     }
                 }
             }
