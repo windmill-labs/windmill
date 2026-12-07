@@ -110,26 +110,35 @@
 	}
 	// Saved straight to the deployed app, after a pause: the color input reports every step of a
 	// drag. `skip_draft_deletion` because an update otherwise drops the caller's editor draft.
-	let iconSave: { timer: ReturnType<typeof setTimeout>; next: AppIcon | undefined } | undefined
+	// The app is taken when the change is made: a queued save is sent after the one before it,
+	// by which time the page may show another app.
+	let iconSave:
+		| {
+				timer: ReturnType<typeof setTimeout>
+				next: AppIcon | undefined
+				workspace: string
+				path: string
+		  }
+		| undefined
 	function editIcon(next: AppIcon | undefined) {
 		icon = next
 		void showIconInTab(next)
 		if (iconSave) clearTimeout(iconSave.timer)
-		iconSave = { timer: setTimeout(flushIconSave, 500), next }
+		iconSave = { timer: setTimeout(flushIconSave, 500), next, workspace, path }
 	}
 	// Each save waits for the one before it: the server keeps whichever lands last, and a slow
 	// image upload must not land after a later choice.
 	let iconSaving: Promise<void> = Promise.resolve()
 	function flushIconSave(): Promise<void> {
 		if (!iconSave) return iconSaving
-		const { timer, next } = iconSave
+		const { timer, next, workspace: savedWorkspace, path: savedPath } = iconSave
 		clearTimeout(timer)
 		iconSave = undefined
 		iconSaving = iconSaving.then(async () => {
 			try {
 				await AppService.updateApp({
-					workspace,
-					path,
+					workspace: savedWorkspace,
+					path: savedPath,
 					requestBody: { icon: next ?? null, skip_draft_deletion: true }
 				})
 			} catch (e: any) {
