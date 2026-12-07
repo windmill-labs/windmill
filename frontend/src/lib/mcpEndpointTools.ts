@@ -388,7 +388,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "label": {
                         "type": "string",
@@ -582,7 +582,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "resource_type": {
                         "type": "string",
@@ -659,7 +659,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "order_desc": {
                         "type": "boolean",
@@ -987,7 +987,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "order_desc": {
                         "type": "boolean",
@@ -1229,7 +1229,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "path_start": {
                         "type": "string",
@@ -1718,7 +1718,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "all_workspaces": {
                         "type": "boolean",
@@ -1852,7 +1852,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "trigger_kind": {
                         "type": "string",
@@ -2456,7 +2456,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "args": {
                         "type": "string",
@@ -2521,7 +2521,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 1000, max 10000; the script and job listings default to 10000 and apply no maximum)"
+                        "description": "number of items to return for a given page (default 30, max 100)"
                 },
                 "ping_since": {
                         "type": "integer",
