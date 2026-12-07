@@ -1534,7 +1534,6 @@ async fn delete_resource(
     let path = path.to_path();
 
     check_scopes(&authed, || format!("resources:write:{}", path))?;
-    require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
 
     // Ahead of the deploy rules: nothing is deployed at a draft-only path, so
     // gating this discard on them would strand the row in a protected workspace.
@@ -1545,6 +1544,7 @@ async fn delete_resource(
     {
         return Ok(format!("draft-only resource {} deleted", path));
     }
+    require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
