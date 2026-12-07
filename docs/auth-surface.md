@@ -287,6 +287,12 @@ Symbols, not line numbers, are cited: they drift less.
   reset require `login_type = 'password'`; `set_password` also accepts `pending_oauth` and turns
   the account into a `password` one in the same statement (an account created ahead of its owner
   gets its first credential that way, or through the OAuth claim below).
+- **Choosing the account's own password takes a credential holding all of the account**
+  (`require_unrestricted_credentials` in `windmill-api-auth`): `POST /users/setpassword`, and
+  `set_password_of/{user}` naming the caller, refuse a job, read-only, scoped or `allowed_ips`
+  token, and one withholding admin or superadmin rights the account holds, since a login with the
+  new password is a session with none of those limits. It takes no current password: a session or
+  an unrestricted token already acts as the account, and a `pending_oauth` account has none.
 - **`RequireSso` protection rule** (workspace-level, `check_new_member_sso` /
   `check_password_login_allowed` in `windmill-common/src/workspaces.rs`): a `password` account
   held by it (not a service account, not a bypasser by username or group, admins included) cannot
@@ -422,8 +428,8 @@ Symbols, not line numbers, are cited: they drift less.
   none is asked for). That is `create_token_internal` (`tokens/create`, app SDK and embed
   tokens, native trigger webhook tokens, which then only work from those networks),
   `tokens/impersonate` and service-account impersonation. `refresh_token`, the MCP OAuth
-  approve and `login_links` refuse a restricted caller, since what they lead to is a session
-  with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
+  approve, `login_links` and setting one's own password refuse a restricted caller, since what
+  they lead to is a session with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
   already passed the check) and JWTs the server mints for its own loopback calls.
 - **The instance IP allowlist** (`instance_ip_allowlist` setting, EE, `instance_ip_allowlist_ee.rs`)
   refuses an `/api/` request before routing and authentication when its *enforced* client IP is
