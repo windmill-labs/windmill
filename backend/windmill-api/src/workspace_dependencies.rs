@@ -8,6 +8,7 @@ use serde::Deserialize;
 use windmill_common::{
     error::{self, JsonResult},
     scripts::ScriptLang,
+    users::username_to_permissioned_as,
     utils::require_admin,
     workspace_dependencies::WorkspaceDependencies,
     DB,
@@ -52,7 +53,16 @@ async fn create(
     // outlast a client's timeout. A disconnect drops this handler; spawned, the rebuild still
     // completes and records that it ran, so the client's retry does not start it over.
     let id = tokio::spawn(async move {
-        let id = nwd.create(db.clone()).await?;
+        let id = nwd
+            .create(
+                (
+                    authed.email.clone(),
+                    username_to_permissioned_as(&authed.username),
+                    authed.username.clone(),
+                ),
+                db.clone(),
+            )
+            .await?;
 
         handle_deployment_metadata(
             &authed.email,
@@ -130,6 +140,11 @@ async fn archive(
         params.name.is_none(),
         w_id,
         language,
+        (
+            authed.email,
+            username_to_permissioned_as(&authed.username),
+            authed.username,
+        ),
         dep_path,
         db.clone(),
     )
@@ -167,6 +182,11 @@ async fn delete(
         params.name.is_none(),
         w_id,
         language,
+        (
+            authed.email,
+            username_to_permissioned_as(&authed.username),
+            authed.username,
+        ),
         dep_path,
         db.clone(),
     )

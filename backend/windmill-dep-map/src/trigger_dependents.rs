@@ -3,10 +3,12 @@ use std::collections::HashMap;
 use chrono::{Duration, Utc};
 use itertools::Itertools;
 use serde_json::value::RawValue;
+use windmill_common::auth::{fetch_authed_from_permissioned_as, is_writer_of_path};
 use windmill_common::error;
 use windmill_common::jobs::JobPayload;
 use windmill_common::runnable_settings::DebouncingSettings;
 use windmill_common::scripts::ScriptHash;
+use windmill_common::users::username_to_permissioned_as;
 use windmill_common::worker::to_raw_value;
 use windmill_queue::PushIsolationLevel;
 
@@ -23,11 +25,56 @@ lazy_static::lazy_static! {
     );
 }
 
+/// Set on a relock no identity may run: the dependency job fails with its message without reading
+/// the importer.
+pub const RELOCK_REFUSED_ARG: &str = "relock_refused";
+
+/// Who deployed an importer, and what decides who else may relock it.
+struct ImporterOwner {
+    /// `created_by` of its latest version.
+    author: String,
+    extra_perms: Option<serde_json::Value>,
+    /// An app's `on_behalf_of` principal and email, which offboarding keeps current.
+    runs_as: Option<(String, String)>,
+}
+
+/// The identity a relock of `path` runs as, as (`created_by`, email, `permissioned_as`). A relock
+/// processes the importer's code, so it runs as its author, as its first lock did. When the author
+/// is gone or disabled: an app's `on_behalf_of`, else `trigger`, the identity whose deploy queued
+/// the relock, if it may deploy `path` itself. `None` when none of them fits.
+async fn relock_identity(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    path: &str,
+    owner: ImporterOwner,
+    trigger: &(String, String, String),
+) -> error::Result<Option<(String, String, String)>> {
+    let author = username_to_permissioned_as(&owner.author);
+    let candidates = std::iter::once((author, String::new())).chain(owner.runs_as);
+    for (principal, email) in candidates {
+        if let Ok(authed) = fetch_authed_from_permissioned_as(&principal, &email, w_id, db).await {
+            if !authed.email.is_empty() {
+                return Ok(Some((authed.username, authed.email, principal)));
+            }
+        }
+    }
+    let (_, trigger_email, trigger_principal) = trigger;
+    match fetch_authed_from_permissioned_as(trigger_principal, trigger_email, w_id, db).await {
+        Ok(authed) if is_writer_of_path(&authed, path, owner.extra_perms.as_ref()) => {
+            Ok(Some(trigger.clone()))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub async fn trigger_dependents_to_recompute_dependencies(
     w_id: &str,
     importers: Vec<DependencyDependent>,
     deployment_message: Option<String>,
     parent_path: Option<String>,
+    email: &str,
+    created_by: &str,
+    permissioned_as: &str,
     db: &sqlx::Pool<sqlx::Postgres>,
     already_visited: Vec<String>,
     skip_ci_tests: bool,
@@ -73,11 +120,9 @@ pub async fn trigger_dependents_to_recompute_dependencies(
         };
 
         let mut tag = None;
-        // Each relock runs as whoever deployed the importer's latest version, as its own lock
-        // did: it processes that author's code, not the code of the import that triggered it.
-        let (job_payload, author) = match importer_kind.as_str() {
+        let (job_payload, owner) = match importer_kind.as_str() {
             "script" => match sqlx::query!(
-                "SELECT hash, created_by, codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
+                "SELECT hash, created_by, extra_perms, codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
                 importer_path,
                 w_id
             )
@@ -107,7 +152,7 @@ pub async fn trigger_dependents_to_recompute_dependencies(
                             dedicated_worker: info.dedicated_worker,
                             debouncing_settings,
                         },
-                        row.created_by,
+                        ImporterOwner { author: row.created_by, extra_perms: Some(row.extra_perms), runs_as: None },
                     )
                 }
                 None => {
@@ -126,7 +171,10 @@ pub async fn trigger_dependents_to_recompute_dependencies(
             },
 
             "flow" => match sqlx::query!(
-                "SELECT id, created_by FROM flow_version WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
+                "SELECT flow_version.id, flow_version.created_by, flow.extra_perms FROM flow_version
+                 JOIN flow ON flow.path = flow_version.path AND flow.workspace_id = flow_version.workspace_id
+                 WHERE flow_version.path = $1 AND flow_version.workspace_id = $2
+                 ORDER BY flow_version.created_at DESC LIMIT 1",
                 importer_path,
                 w_id
             )
@@ -150,7 +198,7 @@ pub async fn trigger_dependents_to_recompute_dependencies(
                             dedicated_worker: None,
                             debouncing_settings,
                         },
-                        row.created_by,
+                        ImporterOwner { author: row.created_by, extra_perms: Some(row.extra_perms), runs_as: None },
                     )
                 }
                 None => {
@@ -163,7 +211,9 @@ pub async fn trigger_dependents_to_recompute_dependencies(
             },
 
             "app" => match sqlx::query!(
-                "SELECT app_version.id, app_version.created_by FROM app
+                "SELECT app_version.id, app_version.created_by, app.extra_perms,
+                    app.policy->>'on_behalf_of' AS on_behalf_of, app.policy->>'on_behalf_of_email' AS on_behalf_of_email
+                 FROM app
                  JOIN app_version ON app_version.id = app.versions[array_upper(app.versions, 1)]
                  WHERE app.path = $1 AND app.workspace_id = $2",
                 importer_path,
@@ -184,7 +234,11 @@ pub async fn trigger_dependents_to_recompute_dependencies(
 
                     (
                         JobPayload::AppDependencies { path: importer_path.clone(), version: row.id, debouncing_settings },
-                        row.created_by,
+                        ImporterOwner {
+                            author: row.created_by,
+                            extra_perms: Some(row.extra_perms),
+                            runs_as: row.on_behalf_of.zip(row.on_behalf_of_email),
+                        },
                     )
                 }
                 None => {
@@ -206,14 +260,28 @@ pub async fn trigger_dependents_to_recompute_dependencies(
             }
         };
 
-        let Some(email) =
-            windmill_common::users::resolve_username_to_email(w_id, &author, &mut *tx).await?
-        else {
-            tracing::warn!(
-                "not relocking {importer_path}: its author {author} is no longer a member of {w_id}"
-            );
-            continue;
-        };
+        let trigger = (
+            created_by.to_string(),
+            email.to_string(),
+            permissioned_as.to_string(),
+        );
+        let (relock_created_by, relock_email, relock_permissioned_as) =
+            match relock_identity(db, w_id, importer_path, owner, &trigger).await? {
+                Some(identity) => identity,
+                None => {
+                    // Pushed anyway so the refusal shows where a failed relock does: the job
+                    // fails before it reads the importer.
+                    args.insert(
+                        RELOCK_REFUSED_ARG.to_string(),
+                        to_raw_value(&format!(
+                            "{importer_path} was not relocked: whoever deployed its latest version \
+                             is no longer an active member, and {created_by} cannot deploy it. \
+                             Redeploy it to update its lock."
+                        )),
+                    );
+                    trigger
+                }
+            };
 
         tracing::debug!("Pushing dependency job for: {}", importer_path);
         let (job_uuid, new_tx) = windmill_queue::push(
@@ -222,9 +290,9 @@ pub async fn trigger_dependents_to_recompute_dependencies(
             &w_id,
             job_payload,
             windmill_queue::PushArgs { args: &args, extra: None },
-            &author,
-            &email,
-            format!("u/{author}"),
+            &relock_created_by,
+            &relock_email,
+            relock_permissioned_as,
             Some("trigger.dependents.to.recompute.dependencies"),
             None,
             Some(Utc::now() + Duration::seconds(*DEPENDENCY_JOB_DEBOUNCE_DELAY as i64)),

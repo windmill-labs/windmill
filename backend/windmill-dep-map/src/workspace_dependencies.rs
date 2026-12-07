@@ -28,7 +28,11 @@ impl NewWorkspaceDependencies {
     /// Archives any existing dependencies with the same name/language/workspace,
     /// then inserts the new dependencies. Triggers recomputation of dependent scripts
     /// and rebuilds the dependency map if this is the first unnamed dependency for the workspace.
-    pub async fn create<'c>(self, db: sqlx::Pool<sqlx::Postgres>) -> error::Result<i64> {
+    pub async fn create<'c>(
+        self,
+        metadata: (String, String, String),
+        db: sqlx::Pool<sqlx::Postgres>,
+    ) -> error::Result<i64> {
         windmill_common::workspace_dependencies::min_version_supports_v0_workspace_dependencies()
             .await?;
 
@@ -119,6 +123,7 @@ impl NewWorkspaceDependencies {
             prev_description.is_none() && self.name.is_none(),
             self.workspace_id,
             self.language,
+            metadata,
             path,
             db,
         )
@@ -132,6 +137,7 @@ pub async fn trigger_dependents_to_recompute_dependencies_in_the_background(
     wait_for_cache_timeout: bool,
     workspace_id: String,
     language: ScriptLang,
+    (email, permissioned_as, created_by): (String, String, String),
     path: String,
     db: sqlx::Pool<sqlx::Postgres>,
 ) {
@@ -167,6 +173,9 @@ pub async fn trigger_dependents_to_recompute_dependencies_in_the_background(
                 },
                 None,
                 None,
+                email.as_str(),
+                created_by.as_str(),
+                permissioned_as.as_str(),
                 &db,
                 vec![],
                 false,

@@ -30,7 +30,7 @@ use windmill_common::workspace_dependencies::{
 };
 use windmill_dep_map::scoped_dependency_map::{DependencyDependent, ScopedDependencyMap};
 use windmill_dep_map::trigger_dependents::{
-    trigger_dependents_to_recompute_dependencies, RELOCK_ALL_APP_COMPONENTS,
+    trigger_dependents_to_recompute_dependencies, RELOCK_ALL_APP_COMPONENTS, RELOCK_REFUSED_ARG,
 };
 #[cfg(feature = "python")]
 use windmill_parser_yaml::AnsibleRequirements;
@@ -418,35 +418,40 @@ pub async fn handle_dependency_job(
         .and_then(|x| x.get("temp_script_refs"))
         .and_then(|v| serde_json::from_str(v.get()).ok());
 
-    let content = capture_dependency_job(
-        &job.id,
-        job.script_lang.as_ref().map(|v| Ok(v)).unwrap_or_else(|| {
-            Err(Error::internal_err(
-                "Job Language required for dependency jobs".to_owned(),
-            ))
-        })?,
-        &script_data.code,
-        mem_peak,
-        canceled_by,
-        job_dir,
-        db,
-        worker_name,
-        &job.workspace_id,
-        worker_dir,
-        base_internal_url,
-        token,
-        script_path,
-        script_data.modules.as_ref(),
-        occupancy_metrics,
-        &raw_workspace_dependencies_o,
-        None,
-        triggered_by_relative_import,
-        script_path,
-        None,
-        "script",
-        &temp_script_refs,
-    )
-    .await;
+    let content = match refused_relock(&job) {
+        Some(reason) => Err(Error::ExecutionErr(reason)),
+        None => {
+            capture_dependency_job(
+                &job.id,
+                job.script_lang.as_ref().map(|v| Ok(v)).unwrap_or_else(|| {
+                    Err(Error::internal_err(
+                        "Job Language required for dependency jobs".to_owned(),
+                    ))
+                })?,
+                &script_data.code,
+                mem_peak,
+                canceled_by,
+                job_dir,
+                db,
+                worker_name,
+                &job.workspace_id,
+                worker_dir,
+                base_internal_url,
+                token,
+                script_path,
+                script_data.modules.as_ref(),
+                occupancy_metrics,
+                &raw_workspace_dependencies_o,
+                None,
+                triggered_by_relative_import,
+                script_path,
+                None,
+                "script",
+                &temp_script_refs,
+            )
+            .await
+        }
+    };
 
     let (deployment_message, parent_path) =
         get_deployment_msg_and_parent_path_from_args(job.args.clone());
@@ -653,6 +658,9 @@ pub async fn handle_dependency_job(
                 deployment_message,
                 &script_data.code,
                 &job.script_lang,
+                &job.permissioned_as_email,
+                &job.created_by,
+                &job.permissioned_as,
             )
             .await?;
 
@@ -880,6 +888,9 @@ async fn requeue_relock(
         vec![dependent],
         deployment_message,
         parent_path,
+        &job.permissioned_as_email,
+        &job.created_by,
+        &job.permissioned_as,
         db,
         already_visited,
         arg_is_true(job.args.as_ref(), "skip_ci_tests"),
@@ -943,6 +954,12 @@ fn remove_ansi_codes(s: &str) -> String {
     ANSI_REGEX.replace_all(s, "").to_string()
 }
 
+/// Why a relock was queued without an identity to run as, see [`RELOCK_REFUSED_ARG`].
+fn refused_relock(job: &MiniPulledJob) -> Option<String> {
+    let reason = job.args.as_ref()?.get(RELOCK_REFUSED_ARG)?;
+    serde_json::from_str(reason.get()).ok()
+}
+
 pub async fn handle_flow_dependency_job(
     job: MiniPulledJob,
     preview_data: Option<&RawData>,
@@ -966,6 +983,17 @@ pub async fn handle_flow_dependency_job(
             "Cannot resolve flow dependencies for flow without path".to_string(),
         )
     })?;
+    if let Some(reason) = refused_relock(&job) {
+        sqlx::query!(
+            "UPDATE flow SET lock_error_logs = $1 WHERE path = $2 AND workspace_id = $3",
+            &reason,
+            &job_path,
+            &job.workspace_id
+        )
+        .execute(db)
+        .await?;
+        return Err(Error::ExecutionErr(reason));
+    }
 
     let skip_flow_update = job
         .args
@@ -2761,6 +2789,9 @@ pub async fn handle_app_dependency_job(
             "Cannot resolve app dependencies for app without path".to_string(),
         )
     })?;
+    if let Some(reason) = refused_relock(&job) {
+        return Err(Error::ExecutionErr(reason));
+    }
 
     let id = job
         .runnable_id

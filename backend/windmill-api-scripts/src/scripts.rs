@@ -3250,6 +3250,8 @@ async fn create_script_internal<'c>(
         if codebase.is_none() {
             let db2 = db.clone();
             let w_id2 = w_id.clone();
+            let authed2 = authed.clone();
+            let permissioned_as2 = permissioned_as.clone();
             let script_path2 = script_path.clone();
             let parent_path = p_path_opt.clone();
             let deployment_message = ns.deployment_message.clone();
@@ -3273,6 +3275,9 @@ async fn create_script_internal<'c>(
                     deployment_message,
                     &content,
                     &Some(language),
+                    &authed2.email,
+                    &authed2.username,
+                    &permissioned_as2,
                 )
                 .await
                 {
