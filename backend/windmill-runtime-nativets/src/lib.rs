@@ -13,6 +13,7 @@
 //! deno_core compilation no longer blocks windmill-worker or windmill-api.
 
 mod dedicated;
+mod module_loader;
 pub use dedicated::{ExecutingIsolate, PrewarmedIsolate, PrewarmedResult};
 
 #[cfg(test)]
@@ -620,7 +621,8 @@ pub(crate) fn create_nativets_runtime(
         startup_snapshot: Some(RUNTIME_SNAPSHOT),
         residual_lazy_js_sources: RESIDUAL_LAZY_JS,
         residual_lazy_esm_sources: RESIDUAL_LAZY_ESM,
-        module_loader: Some(Rc::new(deno_core::FsModuleLoader)),
+        module_loader: Some(Rc::new(module_loader::BuiltinModuleLoader)),
+        validate_import_attributes_cb: Some(Box::new(module_loader::refuse_import_attributes)),
         extension_transpiler: None,
         ..Default::default()
     };
@@ -695,7 +697,7 @@ pub(crate) async fn load_client_module(
 ) -> anyhow::Result<()> {
     js_runtime
         .load_side_es_module_from_code(
-            &deno_core::resolve_url("file:///windmill.ts")
+            &deno_core::resolve_url(module_loader::CLIENT_MODULE)
                 .map_err(windmill_common::error::to_anyhow)?,
             format!("{env_code}\n{WINDMILL_CLIENT}"),
         )
@@ -711,7 +713,7 @@ pub(crate) async fn load_user_module(
     use anyhow::Context;
     js_runtime
         .load_side_es_module_from_code(
-            &deno_core::resolve_url("file:///eval.ts")
+            &deno_core::resolve_url(module_loader::USER_MODULE)
                 .map_err(windmill_common::error::to_anyhow)?,
             source,
         )
