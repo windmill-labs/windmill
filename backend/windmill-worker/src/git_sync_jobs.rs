@@ -169,7 +169,19 @@ fn item_of_path(path: &str) -> (&'static str, String, bool) {
         return ("resource", join(&parts[..n - 3]), false);
     }
     if n >= 2 && SCRIPT_EXTENSIONS.contains(&parts[n - 1]) {
-        return ("script", join(&parts[..n - 1]), false);
+        // A language qualifier (`q.pg.sql`, `s.bun.ts`) belongs to the extension,
+        // as in the CLI's `inferContentTypeFromFilePath`.
+        let qualified = n >= 3
+            && match parts[n - 1] {
+                "ts" => matches!(parts[n - 2], "fetch" | "bun" | "deno"),
+                "sql" => matches!(
+                    parts[n - 2],
+                    "my" | "bq" | "odb" | "duckdb" | "sf" | "ms" | "pg"
+                ),
+                _ => false,
+            };
+        let ext_len = if qualified { 2 } else { 1 };
+        return ("script", join(&parts[..n - ext_len]), false);
     }
     if n >= 3 && matches!(parts[n - 1], "yaml" | "yml" | "json" | "lock") {
         let is_lock = parts[n - 1] == "lock";
@@ -332,6 +344,8 @@ mod git_sync_check_tests {
             c("edited", "f/a/charge.script.yaml"),
             c("edited", "f/a/charge.script.lock"),
             c("edited", "f/a/deps.script.lock"),
+            c("edited", "f/a/query.pg.sql"),
+            c("edited", "f/a/query.script.yaml"),
             c("added", "f/a/nightly__flow/flow.yaml"),
             c("added", "f/a/nightly__flow/step.inline_script.ts"),
             c("deleted", "f/a/dash.raw_app/index.tsx"),
@@ -355,10 +369,11 @@ mod git_sync_check_tests {
                 ("edited", "script", "f/a/charge", false),
                 ("edited", "script", "f/a/deps", true),
                 ("edited", "script", "f/a/new", false),
+                ("edited", "script", "f/a/query", false),
                 ("edited", "trigger", "f/a/hook", false),
             ]
         );
-        assert_eq!(change_count(&items, 12), "8 changes (12 files)");
+        assert_eq!(change_count(&items, 14), "9 changes (14 files)");
     }
 
     #[test]
