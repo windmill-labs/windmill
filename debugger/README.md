@@ -185,9 +185,9 @@ out of reach, not the flag on its own.
 
 The installer is jailed on the same terms, in both languages: `uv pip install` builds source
 distributions and `bun install` runs postinstall scripts, so a package's own code executes there
-too. It keeps the service's environment across that boundary — the config sets `keep_env`, which is
-how the settings above reach it — so replacing that with an allowlist would have to carry the
-registry and CA variables in explicitly. It also runs in its own process group, because `uv` and
+too. It does not get the service's whole environment: it is given PATH, HOME and the proxy, CA,
+registry and HTTP-retry variables listed above (`installerEnv` in `env_passthrough.ts`, matching
+what `windmill prepare-deps` reads), plus `UV_PATH`, `BUN_PATH` and `WINDMILL_DIR`. It also runs in its own process group, because `uv` and
 `bun` are grandchildren: signalling only the installer reparents them to init and they keep
 downloading, which would make the timeout and the cancel-on-disconnect half-measures.
 
@@ -203,6 +203,7 @@ removed when the session ends:
 | `deps/` | `windmill prepare-deps` (`deps_dir`), package cache included | writable | writable |
 | `run/` | the debuggee's control socket | writable | absent |
 | `tmp/` | either | writable, as `/tmp` | writable, as `/tmp` |
+| `jail/` | the service, each config 0600 | covered by an empty tmpfs | absent |
 
 `nsjail.debug.config.proto` mounts no `/tmp` of its own: the service binds the session's `tmp/`
 there and then only the paths above, so a session reaches neither another session's files nor a
@@ -219,6 +220,17 @@ The jails keep the container's network namespace: the debugged script needs the 
 `WM_BASE_URL` and whatever else it calls, and the installer its registry, and the nsjail build in
 the image has no user-mode networking to give a private namespace egress. A session can therefore
 still connect to TCP services listening on the container's loopback.
+
+The config sets `keep_env: false`, and the nsjail process itself runs with a fixed PATH and HOME
+only. A jailed command's variables (the launch request's `env`, the proxy and CA variables, the
+secret above; the installer's list) are appended as `envar:` lines, quoted as the worker quotes
+its profiles, to a copy of the config written 0600 to the session's `jail/` directory. nsjail is
+pointed at that copy, so no value is on its command line, and the copy is removed once the command
+has started. `jail/` is covered by an empty tmpfs in the debuggee's jail, so a session never reads
+the installer's copy. PATH, HOME and TMPDIR inside the jail are the config's. A launch whose `env`
+has a name that is empty or contains `=` or NUL, or a value that is not a string or contains NUL,
+is refused in both modes. A relative `--nsjail-path` is resolved to an absolute path once, at
+startup.
 
 Without `--nsjail` every session runs as the service's user in the host filesystem, so it can read
 another session's directory and processes and connect to its inspector socket. The Python server's

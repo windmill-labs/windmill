@@ -35,7 +35,7 @@
 
 import { spawn, type Subprocess } from 'bun'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
 // Import the working Bun debug session from the standalone server
 import {
@@ -45,7 +45,10 @@ import {
 	installerMounts,
 	isInSessionDeps,
 	killProcessTree,
-	nsjailWrap,
+	checkEnv,
+	jailedCommand,
+	LAUNCHER_ENV,
+	removeJailConfig,
 	removeSessionDir,
 	waitForSocket,
 	writeSessionScript,
@@ -53,7 +56,7 @@ import {
 	type NsjailConfig,
 	type SessionDir
 } from './dap_websocket_server_bun'
-import { sessionEnv } from './env_passthrough'
+import { installerEnv, sessionEnv } from './env_passthrough'
 import { fetchRegistryConfig, type RegistryConfig } from './registry_config'
 
 // ============================================================================
@@ -126,6 +129,17 @@ function parseConfig(): ServiceConfig {
 				config.debug = true
 				break
 		}
+	}
+
+	if (config.nsjail.enabled && !isAbsolute(config.nsjail.binaryPath)) {
+		// Resolved once against the launcher's own fixed PATH, so the binary run is the one
+		// found here whatever environment a spawn is given.
+		const resolved = Bun.which(config.nsjail.binaryPath, { PATH: LAUNCHER_ENV.PATH })
+		if (!resolved) {
+			console.error(`ERROR: nsjail binary not found: ${config.nsjail.binaryPath}`)
+			process.exit(1)
+		}
+		config.nsjail.binaryPath = resolved
 	}
 
 	return config
@@ -364,17 +378,13 @@ interface SpawnOptions {
 	env?: Record<string, string>
 	stdin?: Blob
 	/**
-	 * Hand the child this process's whole environment rather than the minimal set below. Only
-	 * the dependency installer wants it: the registry credentials and CA settings it reads are
-	 * precisely what the minimal set exists to keep away from a debugged script.
-	 */
-	inheritEnv?: boolean
-	/**
 	 * Start the child in its own process group, so killProcessTree can signal what it spawns.
 	 */
 	detached?: boolean
-	/** Paths bound into the jail; see nsjailWrap. */
+	/** Paths bound into the jail; see jailedCommand. */
 	mounts?: JailMounts
+	/** Where the jail's config is written; see jailedCommand. The caller removes it. */
+	configFile?: string
 	stdout?: 'pipe' | 'inherit'
 	stderr?: 'pipe' | 'inherit'
 }
@@ -390,16 +400,17 @@ const PREPARE_DEPS_TIMEOUT_MS = Number(process.env.DAP_PREPARE_DEPS_TIMEOUT_MS) 
  * This is the key function for sandboxed execution.
  */
 function spawnProcess(options: SpawnOptions): Subprocess {
-	const cmd = nsjailWrap(options.cmd, config.nsjail, options.cwd, options.mounts)
+	const { cmd, env } = jailedCommand(
+		options.cmd,
+		config.nsjail,
+		options.env ?? {},
+		options.cwd,
+		options.mounts,
+		options.configFile
+	)
 
-	if (config.nsjail.enabled) {
-		logger.info(`Spawning with nsjail: ${cmd.join(' ')}`)
-	} else {
-		logger.info(`Spawning: ${cmd.join(' ')}`)
-	}
+	logger.info(`Spawning${config.nsjail.enabled ? ' with nsjail' : ''}: ${cmd.join(' ')}`)
 
-	// Only include essential env vars + caller-provided ones
-	// Don't inherit all of process.env to keep debugger environment clean
 	return spawn({
 		cmd,
 		cwd: options.cwd || process.cwd(),
@@ -407,15 +418,7 @@ function spawnProcess(options: SpawnOptions): Subprocess {
 		...(options.detached ? { detached: true } : {}),
 		stdout: options.stdout || 'pipe',
 		stderr: options.stderr || 'pipe',
-		env: {
-			...(options.inheritEnv ? process.env : {}),
-			// Essential system vars
-			PATH: process.env.PATH || '/usr/bin:/bin',
-			HOME: process.env.HOME,
-			// Caller-provided env vars
-			// Note: WM_BASE_URL is already overridden by BASE_INTERNAL_URL if set
-			...options.env
-		}
+		env
 	})
 }
 
@@ -666,8 +669,7 @@ class PythonDebugSession extends BaseDebugSession {
 	 *
 	 * It still goes through spawnProcess so nsjail confines it on the same terms as the debuggee:
 	 * `uv pip install` builds source distributions, which executes their build backend's arbitrary
-	 * Python. Those same credentials are what `inheritEnv` is for — the jail config keeps the
-	 * environment across the boundary, so nothing else has to carry them in.
+	 * Python.
 	 */
 	private async prepareDependencies(code: string, registry: RegistryConfig): Promise<string | null> {
 		if (!this.windmillPath) {
@@ -691,6 +693,7 @@ class PythonDebugSession extends BaseDebugSession {
 		}
 
 		const depsDir = this.sessionDir?.deps
+		const configFile = this.sessionDir ? join(this.sessionDir.jail, 'installer.cfg') : undefined
 		try {
 			const proc = spawnProcess({
 				cmd: [this.windmillPath, 'prepare-deps'],
@@ -709,7 +712,8 @@ class PythonDebugSession extends BaseDebugSession {
 						deps_dir: depsDir
 					}) + '\n'
 				]),
-				inheritEnv: true,
+				env: installerEnv(),
+				configFile,
 				detached: true
 			})
 			this.prepareDepsProcess = proc
@@ -767,6 +771,8 @@ class PythonDebugSession extends BaseDebugSession {
 			return response.venv_path || null
 		} catch (error) {
 			return warn(String(error))
+		} finally {
+			removeJailConfig(configFile)
 		}
 	}
 
@@ -808,22 +814,29 @@ class PythonDebugSession extends BaseDebugSession {
 			cmd.push('--debug')
 		}
 
-		this.process = spawnProcess({
-			cmd,
-			cwd,
-			env: {
-				PYTHONUNBUFFERED: '1',
-				...sessionEnv(),
-				...this.envVars,
-				WM_DAP_SESSION_SECRET: secret
-			},
-			mounts: debuggeeMounts(this.sessionDir, this.scriptPath)
-		})
+		const configFile = join(this.sessionDir.jail, 'debuggee.cfg')
+		try {
+			this.process = spawnProcess({
+				cmd,
+				cwd,
+				env: {
+					PYTHONUNBUFFERED: '1',
+					...sessionEnv(),
+					...this.envVars,
+					WM_DAP_SESSION_SECRET: secret
+				},
+				mounts: debuggeeMounts(this.sessionDir, this.scriptPath),
+				configFile
+			})
 
-		// Read stderr to capture startup messages
-		this.readPythonStderr(this.process.stderr)
+			// Read stderr to capture startup messages
+			this.readPythonStderr(this.process.stderr)
 
-		await waitForSocket(socketPath, this.process)
+			// The socket exists only once the jail is up, so nsjail has read its config.
+			await waitForSocket(socketPath, this.process)
+		} finally {
+			removeJailConfig(configFile)
+		}
 		await this.connectToDebugpy(`ws+unix://${socketPath}`, secret)
 
 		this.process.exited.then(async (exitCode) => {
@@ -1073,6 +1086,12 @@ class PythonDebugSession extends BaseDebugSession {
 
 		if (Object.keys(this.envVars).length > 0) {
 			logger.info(`Python launch with env vars: ${Object.keys(this.envVars).join(', ')}`)
+		}
+		try {
+			checkEnv(this.envVars)
+		} catch (error) {
+			this.sendResponse(request, false, {}, String(error))
+			return
 		}
 
 		if (!this.scriptPath && !code) {
