@@ -262,7 +262,7 @@ def main():
             name: None, // Default/unnamed
             description: None,
         }
-        .create(("".to_owned(), "".to_owned(), "".to_owned()), db.clone())
+        .create(db.clone())
         .await
         .unwrap();
 
@@ -294,7 +294,7 @@ def main():
             name: None,
             description: None,
         }
-        .create(("".to_owned(), "".to_owned(), "".to_owned()), db.clone())
+        .create(db.clone())
         .await
         .unwrap();
 
@@ -315,7 +315,7 @@ def main():
             name: None,
             description: None,
         }
-        .create(("".to_owned(), "".to_owned(), "".to_owned()), db.clone())
+        .create(db.clone())
         .await
         .unwrap();
 
@@ -342,7 +342,7 @@ def main():
             name: Some("test".to_owned()),
             description: None,
         }
-        .create(("".to_owned(), "".to_owned(), "".to_owned()), db.clone())
+        .create(db.clone())
         .await
         .unwrap();
 
@@ -368,7 +368,7 @@ def main():
             name: Some("test".to_owned()),
             description: None,
         }
-        .create(("".to_owned(), "".to_owned(), "".to_owned()), db.clone())
+        .create(db.clone())
         .await
         .unwrap();
 
@@ -395,7 +395,7 @@ def main():
             name: Some("test".to_owned()),
             description: None,
         }
-        .create(("".to_owned(), "".to_owned(), "".to_owned()), db.clone())
+        .create(db.clone())
         .await
         .unwrap();
 

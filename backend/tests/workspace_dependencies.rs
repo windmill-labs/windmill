@@ -41,7 +41,7 @@ mod workspace_dependencies {
             name: None,
             description: None,
         }
-        .create(("".to_owned(), "".to_owned(), "".to_owned()), db.clone())
+        .create(db.clone())
         .await
         .unwrap();
 

@@ -28,9 +28,6 @@ pub async fn trigger_dependents_to_recompute_dependencies(
     importers: Vec<DependencyDependent>,
     deployment_message: Option<String>,
     parent_path: Option<String>,
-    email: &str,
-    created_by: &str,
-    permissioned_as: &str,
     db: &sqlx::Pool<sqlx::Postgres>,
     already_visited: Vec<String>,
     skip_ci_tests: bool,
@@ -76,9 +73,11 @@ pub async fn trigger_dependents_to_recompute_dependencies(
         };
 
         let mut tag = None;
-        let job_payload = match importer_kind.as_str() {
+        // Each relock runs as whoever deployed the importer's latest version, as its own lock
+        // did: it processes that author's code, not the code of the import that triggered it.
+        let (job_payload, author) = match importer_kind.as_str() {
             "script" => match sqlx::query!(
-                "SELECT hash, codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
+                "SELECT hash, created_by, codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
                 importer_path,
                 w_id
             )
@@ -100,13 +99,16 @@ pub async fn trigger_dependents_to_recompute_dependencies(
                         windmill_common::get_script_info_for_hash(None, db, w_id, hash).await?;
                     tag = windmill_common::scripts::dependency_job_tag(info.tag, &info.language);
 
-                    JobPayload::Dependencies {
-                        path: importer_path.clone(),
-                        hash: ScriptHash(hash),
-                        language: info.language,
-                        dedicated_worker: info.dedicated_worker,
-                        debouncing_settings,
-                    }
+                    (
+                        JobPayload::Dependencies {
+                            path: importer_path.clone(),
+                            hash: ScriptHash(hash),
+                            language: info.language,
+                            dedicated_worker: info.dedicated_worker,
+                            debouncing_settings,
+                        },
+                        row.created_by,
+                    )
                 }
                 None => {
                     ScopedDependencyMap::clear_map_for_item(
@@ -123,15 +125,15 @@ pub async fn trigger_dependents_to_recompute_dependencies(
                 }
             },
 
-            "flow" => match sqlx::query_scalar!(
-                "SELECT id FROM flow_version WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
+            "flow" => match sqlx::query!(
+                "SELECT id, created_by FROM flow_version WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
                 importer_path,
                 w_id
             )
             .fetch_optional(&mut *tx)
             .await?
             {
-                Some(version) => {
+                Some(row) => {
                     tracing::debug!("Handling flow dependency update for: {}", importer_path);
 
                     args.insert(
@@ -141,12 +143,15 @@ pub async fn trigger_dependents_to_recompute_dependencies(
 
                     debouncing_settings.debounce_args_to_accumulate = Some(vec!["nodes_to_relock".into()]);
 
-                    JobPayload::FlowDependencies {
-                        path: importer_path.clone(),
-                        version,
-                        dedicated_worker: None,
-                        debouncing_settings,
-                    }
+                    (
+                        JobPayload::FlowDependencies {
+                            path: importer_path.clone(),
+                            version: row.id,
+                            dedicated_worker: None,
+                            debouncing_settings,
+                        },
+                        row.created_by,
+                    )
                 }
                 None => {
                     ScopedDependencyMap::clear_map_for_item(importer_path, w_id, "flow", tx, &None)
@@ -157,16 +162,17 @@ pub async fn trigger_dependents_to_recompute_dependencies(
                 }
             },
 
-            "app" => match sqlx::query_scalar!(
-                "SELECT versions[array_upper(versions, 1)] FROM app WHERE path = $1 AND workspace_id = $2",
+            "app" => match sqlx::query!(
+                "SELECT app_version.id, app_version.created_by FROM app
+                 JOIN app_version ON app_version.id = app.versions[array_upper(app.versions, 1)]
+                 WHERE app.path = $1 AND app.workspace_id = $2",
                 importer_path,
                 w_id
             )
             .fetch_optional(&mut *tx)
             .await?
-            .flatten()
             {
-                Some(version) => {
+                Some(row) => {
                     tracing::debug!("Handling app dependency update for: {}", importer_path);
 
                     args.insert(
@@ -176,7 +182,10 @@ pub async fn trigger_dependents_to_recompute_dependencies(
 
                     debouncing_settings.debounce_args_to_accumulate = Some(vec!["components_to_relock".into()]);
 
-                    JobPayload::AppDependencies { path: importer_path.clone(), version, debouncing_settings }
+                    (
+                        JobPayload::AppDependencies { path: importer_path.clone(), version: row.id, debouncing_settings },
+                        row.created_by,
+                    )
                 }
                 None => {
                     ScopedDependencyMap::clear_map_for_item(importer_path, w_id, "app", tx, &None)
@@ -197,6 +206,15 @@ pub async fn trigger_dependents_to_recompute_dependencies(
             }
         };
 
+        let Some(email) =
+            windmill_common::users::resolve_username_to_email(w_id, &author, &mut *tx).await?
+        else {
+            tracing::warn!(
+                "not relocking {importer_path}: its author {author} is no longer a member of {w_id}"
+            );
+            continue;
+        };
+
         tracing::debug!("Pushing dependency job for: {}", importer_path);
         let (job_uuid, new_tx) = windmill_queue::push(
             db,
@@ -204,9 +222,9 @@ pub async fn trigger_dependents_to_recompute_dependencies(
             &w_id,
             job_payload,
             windmill_queue::PushArgs { args: &args, extra: None },
-            &created_by,
-            email,
-            permissioned_as.to_string(),
+            &author,
+            &email,
+            format!("u/{author}"),
             Some("trigger.dependents.to.recompute.dependencies"),
             None,
             Some(Utc::now() + Duration::seconds(*DEPENDENCY_JOB_DEBOUNCE_DELAY as i64)),

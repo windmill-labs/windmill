@@ -173,9 +173,6 @@ pub async fn process_relative_imports(
     deployment_message: Option<String>,
     code: &str,
     script_lang: &Option<ScriptLang>,
-    permissioned_as_email: &str,
-    created_by: &str,
-    permissioned_as: &str,
 ) -> error::Result<()> {
     use scoped_dependency_map::ScopedDependencyMap;
     use trigger_dependents::trigger_dependents_to_recompute_dependencies;
@@ -202,9 +199,6 @@ pub async fn process_relative_imports(
                 importers,
                 deployment_message,
                 parent_path,
-                permissioned_as_email,
-                created_by,
-                permissioned_as,
                 db,
                 already_visited,
                 args.and_then(|x| x.get("skip_ci_tests"))

@@ -574,9 +574,6 @@ def main():
             importers,
             None,
             None,
-            "test@windmill.dev",
-            "test-user",
-            "u/test-user",
             &db,
             vec![],
             false,
@@ -594,6 +591,61 @@ def main():
                 ("f/tags/plain".to_string(), "python3".to_string()),
                 ("f/tags/tagged".to_string(), "mytag".to_string()),
             ]
+        );
+        Ok(())
+    }
+
+    /// A relock runs as the importer's author, whoever deployed the import that triggered it,
+    /// and is skipped when that author is no longer a member.
+    #[sqlx::test(fixtures("base"))]
+    async fn relock_of_importer_runs_as_its_author(db: Pool<Postgres>) -> anyhow::Result<()> {
+        for (path, hash, author) in [
+            ("f/authors/kept", 7_000_011_i64, "test-user-2"),
+            ("f/authors/gone", 7_000_012_i64, "former-member"),
+        ] {
+            sqlx::query(
+                "INSERT INTO script(workspace_id, created_by, content, schema, summary, description, path, hash, language)
+                 VALUES ('test-workspace', $3, 'def main(): pass', '{}', '', '', $1, $2, 'python3')",
+            )
+            .bind(path)
+            .bind(hash)
+            .bind(author)
+            .execute(&db)
+            .await?;
+        }
+        let importers = ["f/authors/kept", "f/authors/gone"]
+            .map(
+                |p| windmill_dep_map::scoped_dependency_map::DependencyDependent {
+                    importer_path: p.to_string(),
+                    importer_kind: "script".to_string(),
+                    importer_node_ids: None,
+                },
+            )
+            .to_vec();
+        windmill_dep_map::trigger_dependents::trigger_dependents_to_recompute_dependencies(
+            "test-workspace",
+            importers,
+            None,
+            None,
+            &db,
+            vec![],
+            false,
+        )
+        .await?;
+
+        let jobs: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT runnable_path, permissioned_as, permissioned_as_email FROM v2_job
+             WHERE kind = 'dependencies'",
+        )
+        .fetch_all(&db)
+        .await?;
+        assert_eq!(
+            jobs,
+            vec![(
+                "f/authors/kept".to_string(),
+                "u/test-user-2".to_string(),
+                "test2@windmill.dev".to_string()
+            )]
         );
         Ok(())
     }
@@ -629,9 +681,6 @@ def main():
             ],
             None,
             None,
-            "test@windmill.dev",
-            "test-user",
-            "u/test-user",
             &db,
             vec![],
             false,

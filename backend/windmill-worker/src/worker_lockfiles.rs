@@ -653,9 +653,6 @@ pub async fn handle_dependency_job(
                 deployment_message,
                 &script_data.code,
                 &job.script_lang,
-                &job.permissioned_as_email,
-                &job.created_by,
-                &job.permissioned_as,
             )
             .await?;
 
@@ -883,9 +880,6 @@ async fn requeue_relock(
         vec![dependent],
         deployment_message,
         parent_path,
-        &job.permissioned_as_email,
-        &job.created_by,
-        &job.permissioned_as,
         db,
         already_visited,
         arg_is_true(job.args.as_ref(), "skip_ci_tests"),
