@@ -370,7 +370,15 @@ pub struct McpRoleSetting {
     pub scripts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flows: Vec<String>,
+    /// Sent to the AI client on connect by the tools server, with `runnables` only. A request to
+    /// the model, not enforcement: whoever edits the role steers its members' clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
+
+/// Clients cut server instructions (Claude Code at 4096 characters); this leaves room for the
+/// tools server's own text.
+pub const MCP_ROLE_INSTRUCTIONS_MAX_CHARS: usize = 2000;
 
 impl McpRoleSetting {
     fn off() -> Self {
@@ -391,6 +399,18 @@ impl McpRoleSetting {
                     "role `{role}`: MCP scripts and flows are only set with the `runnables` access"
                 )
             }));
+        }
+        if let Some(text) = &self.instructions {
+            if !runnables {
+                return Err(Error::BadRequest(format!(
+                    "role `{role}`: MCP instructions are only set with the `runnables` access"
+                )));
+            }
+            if text.trim().chars().count() > MCP_ROLE_INSTRUCTIONS_MAX_CHARS {
+                return Err(Error::BadRequest(format!(
+                    "role `{role}`: MCP instructions are limited to {MCP_ROLE_INSTRUCTIONS_MAX_CHARS} characters"
+                )));
+            }
         }
         for path in self.scripts.iter().chain(&self.flows) {
             let base = path.strip_suffix("/*").unwrap_or(path);

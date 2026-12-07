@@ -443,8 +443,13 @@ impl AllowedPrivateHost {
     }
 }
 
-fn port_allowed(allowed: Option<u16>, port: u16) -> bool {
-    allowed.map_or(true, |p| p == port)
+/// `port` is `None` where the caller cannot see the port, which only an entry without one admits.
+fn port_allowed(allowed: Option<u16>, port: Option<u16>) -> bool {
+    match (allowed, port) {
+        (None, _) => true,
+        (Some(a), Some(p)) => a == p,
+        (Some(_), None) => false,
+    }
 }
 
 impl PrivateHostAllowance {
@@ -486,13 +491,13 @@ impl PrivateHostAllowance {
         allowance
     }
 
-    fn allows_name(&self, name: &str, port: u16) -> bool {
+    fn allows_name(&self, name: &str, port: Option<u16>) -> bool {
         let name = name.trim_end_matches('.');
         matches!(self, Self::Hosts(hosts) if hosts.iter().any(|h| matches!(h,
             AllowedPrivateHost::Name { name: n, port: p } if n == name && port_allowed(*p, port))))
     }
 
-    fn allows_ip(&self, ip: &IpAddr, port: u16) -> bool {
+    fn allows_ip(&self, ip: &IpAddr, port: Option<u16>) -> bool {
         // Judged by where it is delivered: an allowed v6 range such as an operator's NAT64
         // prefix must not carry a request on to an embedded private v4 like 169.254.169.254.
         let ip = &match ip {
@@ -508,6 +513,25 @@ impl PrivateHostAllowance {
         };
         matches!(self, Self::Hosts(hosts) if hosts.iter().any(|h| matches!(h,
             AllowedPrivateHost::Net { net, port: p } if net.contains(ip) && port_allowed(*p, port))))
+    }
+
+    /// Whether a connection to the host `name` is trusted whatever it resolves to. A `port` of
+    /// `None` is one the caller cannot see, which only an entry without a port admits.
+    pub fn admits_name(&self, name: &str, port: Option<u16>) -> bool {
+        *self == Self::All || self.allows_name(name, port)
+    }
+
+    /// Whether a connection may reach the private address `ip`, `port` read as in
+    /// [`Self::admits_name`].
+    pub fn admits_ip(&self, ip: &IpAddr, port: Option<u16>) -> bool {
+        *self == Self::All || self.allows_ip(ip, port)
+    }
+
+    /// Whether some entry names the host `name`, whatever port it is held to.
+    pub fn names_host(&self, name: &str) -> bool {
+        let name = name.trim_end_matches('.');
+        matches!(self, Self::Hosts(hosts) if hosts.iter().any(|h| matches!(h,
+            AllowedPrivateHost::Name { name: n, .. } if n == name)))
     }
 }
 
@@ -539,7 +563,7 @@ pub async fn validate_url_for_ssrf_allowing(
 
     let ip = match parsed.host().ok_or(SsrfValidationError::MissingHost)? {
         url::Host::Domain(name) => {
-            if allowance.allows_name(name, port) {
+            if allowance.allows_name(name, Some(port)) {
                 return Ok(ValidatedTarget::unpinned(host_str));
             }
             None
@@ -549,7 +573,7 @@ pub async fn validate_url_for_ssrf_allowing(
     };
 
     if let Some(ip) = ip {
-        if is_private_ip(&ip) && !allowance.allows_ip(&ip, port) {
+        if is_private_ip(&ip) && !allowance.allows_ip(&ip, Some(port)) {
             return Err(SsrfValidationError::Private { resolved: false });
         }
         return Ok(ValidatedTarget::unpinned(host_str));
@@ -566,7 +590,7 @@ pub async fn validate_url_for_ssrf_allowing(
         return Err(SsrfValidationError::NoAddresses(host_str.to_string()));
     }
     for addr in &addrs {
-        if is_private_ip(&addr.ip()) && !allowance.allows_ip(&addr.ip(), port) {
+        if is_private_ip(&addr.ip()) && !allowance.allows_ip(&addr.ip(), Some(port)) {
             return Err(SsrfValidationError::Private { resolved: true });
         }
     }
@@ -597,6 +621,9 @@ fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
         || ip.is_documentation()  // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
         // CGNAT / shared address space
         || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64) // 100.64.0.0/10
+        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 0) // 192.0.0.0/24
+        || (ip.octets()[0] == 198 && (ip.octets()[1] & 0xFE) == 18) // 198.18.0.0/15
+        || ip.octets()[0] >= 240 // 240.0.0.0/4 (reserved)
 }
 
 fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
@@ -719,6 +746,10 @@ mod tests {
             "192.168.1.1",
             "169.254.169.254",
             "100.64.0.1",
+            "192.0.0.170",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
             // The whole 0.0.0.0/8 block, not just the unspecified address.
             "0.0.0.0",
             "0.0.0.1",
@@ -746,6 +777,9 @@ mod tests {
         for s in [
             "8.8.8.8",
             "1.1.1.1",
+            "192.0.1.1",
+            "198.20.0.1",
+            "223.255.255.1",
             "2001:4860:4860::8888",
             "2606:4700:4700::1111",
             "64:ff9b::808:808",      // NAT64 of 8.8.8.8

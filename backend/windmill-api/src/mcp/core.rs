@@ -585,25 +585,15 @@ impl McpBackend for WindmillBackend {
         auth: &ApiAuthed,
         workspace_id: &str,
         access: SessionAccess,
+        cut: bool,
     ) -> BackendResult<String> {
         let ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         let profile = session::prompt_profile(&self.db, auth, workspace_id, ctx.access).await;
-        Ok(session::session_instructions(&ctx, &profile).await)
+        Ok(session::session_instructions(&ctx, &profile, cut).await)
     }
 
     fn generic_session_instructions(&self, access: SessionAccess) -> String {
         session::generic_session_instructions(session::access(access))
-    }
-
-    async fn workspace_context(
-        &self,
-        auth: &ApiAuthed,
-        workspace_id: &str,
-        access: SessionAccess,
-    ) -> BackendResult<String> {
-        let ctx = self.session_ctx_with(auth, workspace_id, access).await?;
-        let profile = session::prompt_profile(&self.db, auth, workspace_id, ctx.access).await;
-        Ok(session::workspace_context(&ctx, &profile, session::access(access)).await)
     }
 
     fn session_tools(&self, access: SessionAccess) -> Vec<Tool> {

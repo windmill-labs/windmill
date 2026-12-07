@@ -180,7 +180,10 @@ async fn get_common_deno_proc_envs(
 /// A spawn failure only names Deno when Deno itself is the spawned executable; behind an
 /// isolation wrapper or a dedicated worker it surfaces as an opaque exit. A bare `DENO_PATH`
 /// is resolved through PATH at spawn time, so it is left to the spawn error.
-fn ensure_deno_installed() -> Result<()> {
+/// Every path that spawns Deno goes through here, so it also refuses a workspace where
+/// `DISABLE_DENO` turns the runtime off.
+fn ensure_deno_available(w_id: &str) -> Result<()> {
+    windmill_common::worker::check_deno_enabled(w_id)?;
     let path = std::path::Path::new(DENO_PATH.as_str());
     if path.is_absolute() && !path.exists() {
         return Err(deno_not_installed_error());
@@ -200,7 +203,7 @@ pub async fn generate_deno_lock(
     base_internal_url: &str,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
 ) -> error::Result<String> {
-    ensure_deno_installed()?;
+    ensure_deno_available(w_id)?;
     let _ = write_file(job_dir, "main.ts", code)?;
 
     let import_map_path = format!("{job_dir}/import_map.json");
@@ -276,10 +279,11 @@ pub async fn generate_deno_lock(
 /// directory are not safe either: Deno collapses `..` textually before the
 /// check while the kernel applies it to the resolved target. So nothing but
 /// regular files and directories may be in there when the job starts.
+/// The same holds for `./_volumes`, whose content (links included) comes from
+/// the workspace's object storage and is written by jobs of any language.
 /// `DirEntry::file_type` reports a link's own type without following it.
-async fn refuse_links_in_shared_dir(job_dir: &str) -> error::Result<()> {
-    let shared = format!("{job_dir}/shared");
-    let mut dirs = vec![std::path::PathBuf::from(&shared)];
+async fn refuse_links_in_job_subdir(job_dir: &str, subdir: &str, what: &str) -> error::Result<()> {
+    let mut dirs = vec![std::path::PathBuf::from(format!("{job_dir}/{subdir}"))];
     while let Some(dir) = dirs.pop() {
         let mut entries = tokio::fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -289,7 +293,7 @@ async fn refuse_links_in_shared_dir(job_dir: &str) -> error::Result<()> {
             } else if !file_type.is_file() {
                 let path = entry.path();
                 return Err(error::Error::ExecutionErr(format!(
-                    "the flow's shared directory contains ./{}, which is not a regular file \
+                    "{what} contains ./{}, which is not a regular file \
                      or directory: a sandboxed deno step cannot run with it",
                     path.strip_prefix(job_dir).unwrap_or(&path).display()
                 )));
@@ -326,11 +330,19 @@ pub async fn handle_deno_job(
     occupancy_metrics: &mut OccupancyMetrics,
     has_stream: &mut bool,
 ) -> error::Result<Box<RawValue>> {
-    ensure_deno_installed()?;
+    ensure_deno_available(&job.workspace_id)?;
     let annotations = TypeScriptAnnotations::parse(inner_content);
 
-    if job.same_worker && (is_sandboxing_enabled() || annotations.sandbox) {
-        refuse_links_in_shared_dir(job_dir).await?;
+    if is_sandboxing_enabled() || annotations.sandbox {
+        if job.same_worker {
+            refuse_links_in_job_subdir(job_dir, "shared", "the flow's shared directory").await?;
+        }
+        if tokio::fs::symlink_metadata(format!("{job_dir}/_volumes"))
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            refuse_links_in_job_subdir(job_dir, "_volumes", "a mounted volume").await?;
+        }
     }
 
     // let mut start = Instant::now();
@@ -894,7 +906,7 @@ pub async fn start_worker(
 
     use crate::common::build_envs_map;
 
-    ensure_deno_installed()?;
+    ensure_deno_available(w_id)?;
     let _ = write_file(job_dir, "main.ts", inner_content)?;
     let common_deno_proc_envs = get_common_deno_proc_envs(
         &token,

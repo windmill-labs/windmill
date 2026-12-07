@@ -1149,5 +1149,161 @@ async fn test_reserved_group_names_admin_only(db: Pool<Postgres>) -> anyhow::Res
             resp.text().await?
         );
     }
+
+    let resp = authed(client().delete(format!(
+        "{base}/delete/{}",
+        windmill_common::WM_DEPLOYERS_GROUP
+    )))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 400, "deleting the deployers group");
+    Ok(())
+}
+
+/// A workspace group and an instance group of the same name are one principal, `g/<name>`: the
+/// instance group takes over, and no workspace group can be created under its name.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_instance_group_takes_over_workspace_group(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/groups",
+        server.addr.port()
+    );
+    let create_as_member = |name: &'static str| {
+        client()
+            .post(format!("{base}/create"))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .json(&json!({ "name": name }))
+            .send()
+    };
+    let groups_of_member = || {
+        windmill_common::auth::get_groups_for_user(
+            "test-workspace",
+            "test-user-2",
+            "test2@windmill.dev",
+            &db,
+        )
+    };
+
+    sqlx::query("INSERT INTO instance_group (name) VALUES ('finance')")
+        .execute(&db)
+        .await?;
+    let resp = create_as_member("finance").await?;
+    assert_eq!(resp.status(), 400, "{}", resp.text().await?);
+
+    let resp = create_as_member("picnic").await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    sqlx::query(
+        "INSERT INTO usr_to_group (workspace_id, usr, group_) VALUES ('test-workspace', 'test-user-2', 'all')",
+    )
+    .execute(&db)
+    .await?;
+    assert!(groups_of_member().await?.contains(&"picnic".to_string()));
+
+    sqlx::query("INSERT INTO instance_group (name) VALUES ('picnic'), ('all')")
+        .execute(&db)
+        .await?;
+    let groups = groups_of_member().await?;
+    assert!(!groups.contains(&"picnic".to_string()), "{groups:?}");
+    assert!(groups.contains(&"all".to_string()), "{groups:?}");
+    Ok(())
+}
+
+/// A table that grants access by folder or group name must be counted when the name is reused,
+/// or be excluded on purpose.
+#[sqlx::test(migrations = "../migrations")]
+async fn test_name_leftover_tables_cover_schema(db: Pool<Postgres>) -> anyhow::Result<()> {
+    use windmill_api_groups::{
+        NAME_LEFTOVER_EXCLUDED, NAME_LEFTOVER_EXTRA_PERMS_TABLES, NAME_LEFTOVER_PATH_TABLES,
+    };
+    let by_name: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT tablename::text FROM pg_policies WHERE schemaname = 'public'
+         AND coalesce(qual, '') || coalesce(with_check, '') ~ 'session\\.(folders|groups)'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let with_perms: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT table_name::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND column_name = 'extra_perms'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let missing: Vec<_> = by_name
+        .iter()
+        .filter(|t| !NAME_LEFTOVER_PATH_TABLES.contains(&t.as_str()))
+        .chain(
+            with_perms
+                .iter()
+                .filter(|t| !NAME_LEFTOVER_EXTRA_PERMS_TABLES.contains(&t.as_str())),
+        )
+        .filter(|t| !NAME_LEFTOVER_EXCLUDED.contains(&t.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "add {missing:?} to the lists in windmill-api-groups/src/lib.rs"
+    );
+    let with_path: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT table_name::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND column_name = 'path'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let unknown: Vec<_> = NAME_LEFTOVER_PATH_TABLES
+        .iter()
+        .filter(|t| !with_path.iter().any(|p| p == *t))
+        .chain(
+            NAME_LEFTOVER_EXTRA_PERMS_TABLES
+                .iter()
+                .filter(|t| !with_perms.iter().any(|p| p == *t)),
+        )
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "{unknown:?} in windmill-api-groups/src/lib.rs lack the column they are listed for"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_name_reuse_refused_while_referenced(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+    let create = |token: &'static str, url: String, name: &'static str| {
+        client()
+            .post(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "name": name }))
+            .send()
+    };
+
+    // what a deleted folder and a deleted group leave behind
+    sqlx::raw_sql(
+        "INSERT INTO variable (workspace_id, path, value, is_secret, description)
+            VALUES ('test-workspace', 'f/gone/secret', 'v', true, '');
+         INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
+            VALUES ('test-workspace', 'u/test-user/shared', 'v', true, '', '{\"g/gone_group\": false}');
+         INSERT INTO folder (workspace_id, name, display_name, owners, default_permissioned_as)
+            VALUES ('test-workspace', 'kept', 'kept', '{}',
+                    '[{\"path_glob\": \"**\", \"permissioned_as\": \"g/rule_group\"}]');",
+    )
+    .execute(&db)
+    .await?;
+
+    let non_admin = "SECRET_TOKEN_2";
+    for (url, name) in [
+        (format!("{ws}/folders/create"), "gone"),
+        (format!("{ws}/groups/create"), "gone_group"),
+        (format!("{ws}/groups/create"), "rule_group"),
+    ] {
+        let resp = create(non_admin, url, name).await?;
+        assert_eq!(resp.status(), 400, "{name}: {}", resp.text().await?);
+    }
+    let resp = create(non_admin, format!("{ws}/groups/create"), "fresh_group").await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let resp = create("SECRET_TOKEN", format!("{ws}/folders/create"), "gone").await?;
+    assert_eq!(resp.status(), 200, "admin: {}", resp.text().await?);
     Ok(())
 }

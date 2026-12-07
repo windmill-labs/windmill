@@ -238,6 +238,7 @@ import {
 	flushGlobalDraftSaves,
 	getGlobalDraft,
 	getGlobalDraftStoragePath,
+	hasClassicAppDraft,
 	itemKindFor,
 	readLocalDraftCellByKind,
 	resolveGlobalDraftStoragePathByKind,
@@ -1643,7 +1644,7 @@ function externalSkills(skills: AiSkillListItem[]): string {
 		? `
 
 Skills:
-- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with the tools above.
+- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with your tools.
 ${skills.map((s) => `- ${s.path}: ${s.description}`).join('\n')}`
 		: ''
 }
@@ -7398,6 +7399,12 @@ async function deployDraft(
 
 	const draft = await getGlobalDraft(workspace, type, path, triggerKind)
 	if (!draft) {
+		// A low-code app's draft lives under the `app` kind, which this tool does not deploy.
+		if (type === 'app' && (await hasClassicAppDraft(workspace, path))) {
+			throw new Error(
+				`App "${path}" is a low-code app, and deploy_workspace_item deploys full-code apps only. Its draft exists: the user deploys it from the app's editor in Windmill.`
+			)
+		}
 		throw new Error(`No draft found for ${type} "${path}".`)
 	}
 	if (draft.value === undefined) {

@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.897.0
+  version: 1.903.1
   title: Windmill API
 
   contact:
@@ -568,7 +568,10 @@ paths:
 
       responses:
         "200":
-          description: clear cookies and clear token (if applicable)
+          description: >
+            clear cookies and clear token (if applicable). When the session signed in
+            through an SSO provider configured with a `logout_url`, the body is that
+            provider's sign-out URL (OIDC RP-initiated logout) for the browser to open
           headers:
             Set-Cookie:
               schema:
@@ -31110,7 +31113,7 @@ components:
         type: integer
     PerPage:
       name: per_page
-      description: number of items to return for a given page (default 30, max 100)
+      description: number of items to return for a given page (default 1000, max 10000 on most listings)
       in: query
       schema:
         type: integer
@@ -33123,6 +33126,12 @@ components:
             workspace's own settings like `copilot_disabled`.
         web_search:
           $ref: "#/components/schemas/AIWebSearchConfig"
+        workspace_models_in_flows_disabled:
+          type: boolean
+          description: >-
+            Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents
+            and eval judges included); other callers of the AI proxy are not restricted. Set on
+            the instance, it applies to the workspaces running on the instance's providers.
 
     AIWebSearchConfig:
       type: object
@@ -33463,6 +33472,8 @@ components:
           $ref: "#/components/schemas/AIProviderModel"
         code_completion_model:
           $ref: "#/components/schemas/AIProviderModel"
+        workspace_models_in_flows_disabled:
+          type: boolean
       required:
         - providers
 
@@ -34817,6 +34828,9 @@ components:
         group:
           type: string
           description: "The instance group name (when source is 'instance_group')"
+        self_joined:
+          type: boolean
+          description: "False when another person added the user (source is 'manual'); apps then render isolated for them unless they are an admin of the workspace or the app's author"
       required:
         - source
 
@@ -42496,6 +42510,10 @@ components:
           description: With `runnables`, flow paths, as for scripts.
           items:
             type: string
+        instructions:
+          type: string
+          maxLength: 2000
+          description: With `runnables`, sent to the AI client when it connects, after the server's own instructions. A request to the model, not a permission.
       required: [access]
 
     RoleDefinition:

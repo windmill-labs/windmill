@@ -434,6 +434,8 @@ pub struct InstanceAISummary {
     pub metadata_model: Option<InstanceAIModelSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_completion_model: Option<InstanceAIModelSummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_models_in_flows_disabled: bool,
 }
 
 /// #[derive(sqlx::Type, Serialize, Deserialize, Debug)]
@@ -994,7 +996,7 @@ async fn list_workspaces(
     let mut tx = user_db.begin(&authed).await?;
     let workspaces = sqlx::query_as!(
         Workspace,
-        "SELECT workspace.id, workspace.name, workspace.owner, workspace.deleted, workspace.premium, workspace_settings.color, workspace.parent_workspace_id, workspace.is_dev_workspace, workspace.dev_workspace_label
+        "SELECT workspace.id, workspace.name, workspace.owner::text AS \"owner!\", workspace.deleted, workspace.premium, workspace_settings.color, workspace.parent_workspace_id, workspace.is_dev_workspace, workspace.dev_workspace_label
          FROM workspace
          LEFT JOIN workspace_settings ON workspace.id = workspace_settings.workspace_id
          JOIN usr ON usr.workspace_id = workspace.id
@@ -1208,7 +1210,7 @@ async fn get_settings(
             slack_name,
             slack_command_script,
             teams_command_script,
-            slack_email,
+            slack_email::text AS "slack_email!",
             slack_oauth_client_id,
             slack_oauth_client_secret,
             customer_id,
@@ -1640,6 +1642,7 @@ pub fn build_instance_ai_summary(config: Option<&serde_json::Value>) -> Option<I
         default_model: extract_instance_ai_model_summary(config, "default_model"),
         metadata_model: extract_instance_ai_model_summary(config, "metadata_model"),
         code_completion_model: extract_instance_ai_model_summary(config, "code_completion_model"),
+        workspace_models_in_flows_disabled: config["workspace_models_in_flows_disabled"] == true,
     })
 }
 
@@ -1749,6 +1752,7 @@ async fn run_slack_message_test_job(
     Path(w_id): Path<String>,
     Json(req): Json<RunSlackMessageTestJobRequest>,
 ) -> JsonResult<RunSlackMessageTestJobResponse> {
+    require_admin(authed.is_admin, &authed.username)?;
     // Runs as the error handler identity, handed the Slack bot token.
     let handler = RunnableRef::from_path(&req.hub_script_path, false)?;
     if !handler
@@ -1764,7 +1768,13 @@ async fn run_slack_message_test_job(
     fake_result.insert("success_result".to_string(), to_raw_value(&req.test_msg));
 
     let mut extra_args = HashMap::new();
-    extra_args.insert("channel".to_string(), to_raw_value(&req.channel));
+    // `slack` below is the only arg that may resolve a reference.
+    extra_args.insert(
+        "channel".to_string(),
+        to_raw_value(&windmill_common::variables::omit_untrusted_text(
+            &req.channel,
+        )),
+    );
     extra_args.insert(
         "slack".to_string(),
         to_raw_value(&format!("$res:{WORKSPACE_SLACK_BOT_TOKEN_PATH}")),
@@ -2382,6 +2392,25 @@ async fn edit_large_file_storage_config(
                     return Err(Error::BadRequest(format!(
                         "{name}: {}",
                         windmill_common::workspaces::FILESYSTEM_STORAGE_DEV_ONLY_MSG
+                    )));
+                }
+            }
+        }
+
+        // Workload identity authenticates as the server, which a cloud-hosted instance never
+        // lends to a workspace's storage (`check_workspace_storage_credentials`).
+        if *windmill_common::worker::CLOUD_HOSTED {
+            let named = std::iter::once(("primary storage", &lfs_config.large_file_storage)).chain(
+                lfs_config
+                    .secondary_storage
+                    .iter()
+                    .map(|(name, storage)| (name.as_str(), storage)),
+            );
+            for (name, storage) in named {
+                if matches!(storage, LargeFileStorage::AzureWorkloadIdentity(_)) {
+                    return Err(Error::BadRequest(format!(
+                        "{name}: Azure workload identity is not available on this instance; use \
+                         an Azure Blob resource with an account key"
                     )));
                 }
             }
@@ -7316,7 +7345,7 @@ async fn get_workspace_as_superadmin(
         "SELECT
             workspace.id AS \"id!\",
             workspace.name AS \"name!\",
-            workspace.owner AS \"owner!\",
+            workspace.owner::text AS \"owner!\",
             workspace.deleted AS \"deleted!\",
             workspace.premium AS \"premium!\",
             workspace_settings.color AS \"color\",
@@ -7351,7 +7380,7 @@ async fn list_workspaces_as_super_admin(
         "SELECT
             workspace.id AS \"id!\",
             workspace.name AS \"name!\",
-            workspace.owner AS \"owner!\",
+            workspace.owner::text AS \"owner!\",
             workspace.deleted AS \"deleted!\",
             workspace.premium AS \"premium!\",
             workspace_settings.color AS \"color\",
@@ -7377,7 +7406,7 @@ async fn user_workspaces(
     let rows = sqlx::query!(
         "SELECT workspace.id, workspace.name, usr.username, workspace_settings.color, workspace.parent_workspace_id,
                 workspace.is_dev_workspace, workspace.dev_workspace_label,
-                workspace.owner AS \"created_by?\",
+                workspace.owner::text AS \"created_by?\",
                 usr.is_admin, usr.operator, usr.workspace_role,
                 usr.disabled, usr.is_service_account
          FROM workspace
@@ -7814,13 +7843,7 @@ async fn create_workspace(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        "INSERT INTO group_
-            VALUES ($1, 'wm_deployers', 'Members can preserve the original author when deploying to this workspace')",
-        nw.id
-    )
-    .execute(&mut *tx)
-    .await?;
+    insert_deployers_group(&mut tx, &nw.id).await?;
 
     sqlx::query!(
         "INSERT INTO usr_to_group
@@ -8465,12 +8488,15 @@ async fn copy_workspace_members(
     // reconciliation delete them and their data. The role is written by name even when unmapped:
     // `operator` is recomputed from it, and a NULL role would then read as whatever that flag
     // names. A role the parent no longer defines is carried as is, and resolves to no
-    // capabilities in the fork as it does in the parent.
+    // capabilities in the fork as it does in the parent. A `manual` provenance is kept, so a
+    // member someone else added to the parent is still marked so in the fork.
     sqlx::query!(
         "WITH m AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bool[]) AS m(from_role, to_role, to_operator))
          INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, is_service_account, added_via, workspace_role)
          SELECT $1, u.username, u.email, u.is_admin, u.created_at, COALESCE(m.to_operator, u.operator), u.disabled, u.role,
-                u.is_service_account, CASE WHEN $3 OR $7::text IS NOT NULL THEN NULL ELSE u.added_via END,
+                u.is_service_account,
+                CASE WHEN ($3 OR $7::text IS NOT NULL) AND u.added_via->>'source' IS DISTINCT FROM 'manual'
+                     THEN NULL ELSE u.added_via END,
                 COALESCE(m.to_role, u.workspace_role)
          FROM usr u
          LEFT JOIN m ON m.from_role = COALESCE(u.workspace_role, CASE WHEN u.operator THEN 'operator' ELSE 'developer' END)
@@ -11771,16 +11797,7 @@ async fn attach_dev_workspace(
     .await?;
 
     // The caller must be admin of the dev workspace too (or a superadmin).
-    let is_admin_of_dev = sqlx::query_scalar!(
-        "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2",
-        &dev_w_id,
-        &authed.email
-    )
-    .fetch_optional(&db)
-    .await?
-    .unwrap_or(false)
-        && !authed.admin_withheld;
-    if !is_admin_of_dev && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
+    if !windmill_api_auth::is_own_admin_of_other_workspace(&db, &authed, &dev_w_id).await? {
         return Err(Error::PermissionDenied(format!(
             "Attaching workspace '{dev_w_id}' as a dev requires being an admin of it (or a superadmin)"
         )));
@@ -12300,16 +12317,7 @@ async fn archive_workspace(
     .await?
     .flatten();
     if let Some(ref prod) = dev_lock_parent {
-        let is_prod_admin = sqlx::query_scalar!(
-            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2",
-            prod,
-            &authed.email
-        )
-        .fetch_optional(&db)
-        .await?
-        .unwrap_or(false)
-        && !authed.admin_withheld;
-        if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
+        if !windmill_api_auth::is_own_admin_of_other_workspace(&db, &authed, prod).await? {
             return Err(Error::PermissionDenied(format!(
                 "Archiving dev workspace '{w_id}' requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
             )));
@@ -12438,6 +12446,8 @@ async fn unarchive_workspace(
     sqlx::query!("UPDATE workspace SET deleted = false WHERE id = $1", &w_id)
         .execute(&mut *tx)
         .await?;
+    // A workspace archived when the group was introduced never got it.
+    insert_deployers_group(&mut tx, &w_id).await?;
 
     audit_log(
         &mut *tx,
@@ -12465,6 +12475,19 @@ async fn unarchive_workspace(
     reset_tag_lineage(&db, &w_id).await;
 
     Ok(format!("Unarchived workspace {}", &w_id))
+}
+
+async fn insert_deployers_group(tx: &mut Transaction<'_, Postgres>, w_id: &str) -> Result<()> {
+    sqlx::query!(
+        "INSERT INTO group_ (workspace_id, name, summary, extra_perms)
+            VALUES ($1, $2, 'Members can preserve the original author when deploying to this workspace', '{}'::jsonb)
+            ON CONFLICT DO NOTHING",
+        w_id,
+        windmill_common::WM_DEPLOYERS_GROUP,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Drops the tag lineage cached for `w_id` and every fork resolving through it, here and on every
@@ -12518,6 +12541,7 @@ async fn invite_user(
     }
 
     nu.email = nu.email.to_lowercase();
+    windmill_common::users::refuse_reserved_email(&nu.email)?;
 
     #[cfg(feature = "enterprise")]
     if let Some(msg) = windmill_common::ee_oss::check_seat_cap_for_new_user(
@@ -12696,6 +12720,7 @@ async fn add_user(
     }
 
     nu.email = nu.email.to_lowercase();
+    windmill_common::users::refuse_reserved_email(&nu.email)?;
 
     let fork_owner_username = if !authed.is_admin {
         Some(authorize_fork_owner_add_user(&db, &w_id, &authed, &nu).await?)
@@ -12764,16 +12789,23 @@ async fn add_user(
     windmill_common::workspaces::check_new_member_sso(&mut *tx, &w_id, &nu.email, Some(&username))
         .await?;
 
+    // A membership someone else created is marked `self_joined: false`: an app renders
+    // isolated for such a member (`viewer_gets_unsandboxed_render` in windmill-api's apps.rs)
+    // until they are an admin of the workspace or the app's author.
+    let added_via = (nu.email != authed.email)
+        .then(|| serde_json::json!({ "source": "manual", "self_joined": false }));
+
     sqlx::query!(
         "INSERT INTO usr
-            (workspace_id, email, username, is_admin, operator, workspace_role)
-            VALUES ($1, $2, $3, $4, $5, $6)",
+            (workspace_id, email, username, is_admin, operator, workspace_role, added_via)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)",
         &w_id,
         nu.email,
         username,
         nu.is_admin,
         role_operator,
-        &role
+        &role,
+        added_via
     )
     .execute(&mut *tx)
     .await?;
@@ -13368,12 +13400,10 @@ async fn list_password_login_members(
     let members = sqlx::query_as!(
         PasswordLoginMember,
         r#"SELECT u.username, u.email,
-                  COALESCE(array_agg(g.group_) FILTER (WHERE g.group_ IS NOT NULL), '{}') AS "groups!"
+                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS "groups!"
            FROM usr u
            JOIN password p ON p.email = u.email AND p.login_type = 'password'
-           LEFT JOIN usr_to_group g ON g.workspace_id = u.workspace_id AND g.usr = u.username
            WHERE u.workspace_id = $1 AND NOT u.is_service_account
-           GROUP BY u.username, u.email
            ORDER BY u.username"#,
         &w_id,
     )
@@ -14923,25 +14953,15 @@ async fn load_workspace_authed(
     base_authed: &ApiAuthed,
     workspace_id: &str,
 ) -> Result<ApiAuthed> {
+    // Refuses a job token, whose email is chosen by the admins of its own workspace.
+    let user_row =
+        windmill_api_auth::own_membership_in_other_workspace(db, base_authed, workspace_id).await?;
+    let is_super_admin = windmill_api_auth::is_super_admin_authed(db, base_authed).await?;
+
     let mut conn = db
         .acquire()
         .await
         .map_err(|e| Error::internal_err(e.to_string()))?;
-
-    // Job-aware: this grants an admin claim in a workspace the caller may have no
-    // relationship with, and `job_id` is carried into the result — so a `WM_TOKEN`
-    // whose on-behalf identity is a superadmin would hold admin everywhere
-    // (GHSA-hfh4-cx4h-3fcr). It then falls through to its real membership below.
-    let is_super_admin = windmill_api_auth::is_super_admin_authed(db, base_authed).await?;
-
-    let user_row = sqlx::query!(
-        "SELECT username, is_admin, operator, workspace_role FROM usr
-         WHERE workspace_id = $1 AND email = $2 AND disabled = false",
-        workspace_id,
-        &base_authed.email
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
 
     let Some(user_row) = user_row else {
         return Ok(ApiAuthed {
@@ -14985,7 +15005,7 @@ async fn load_workspace_authed(
     Ok(ApiAuthed {
         email: base_authed.email.clone(),
         username: user_row.username,
-        is_admin: is_super_admin || (user_row.is_admin && !base_authed.admin_withheld),
+        is_admin: is_super_admin || user_row.is_admin,
         is_operator: !user_row.is_admin
             && windmill_common::roles::member_is_restricted(
                 &mut conn,

@@ -1,5 +1,6 @@
 //! An app its publisher left unsandboxed renders same-origin only for members of its
-//! workspace; the embed-token response tells every other viewer to isolate it.
+//! workspace who joined it themselves (or administer it, or authored the app); the
+//! embed-token response tells every other viewer to isolate it.
 //!
 //! Users from the `base` fixture:
 //!   test-user   (admin, superadmin, token SECRET_TOKEN)
@@ -34,8 +35,8 @@ async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyh
 
     // A superadmin of the instance who is not a member of the app's workspace.
     sqlx::query(
-        "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name)
-         VALUES ('outsider@windmill.dev', 'not-a-real-hash', 'password', true, true, 'Outsider')",
+        "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name, username)
+         VALUES ('outsider@windmill.dev', 'not-a-real-hash', 'password', true, true, 'Outsider', 'outsider')",
     )
     .execute(&db)
     .await?;
@@ -86,6 +87,22 @@ async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyh
     assert!(
         !embed_sandbox(&by_path, Some("SECRET_TOKEN")).await?,
         "a member keeps the publisher's choice, in-workspace viewer"
+    );
+
+    let resp = reqwest::Client::new()
+        .post(format!("{ws}/workspaces/add_user"))
+        .header("Authorization", "Bearer SECRET_TOKEN")
+        .json(&json!({ "email": "outsider@windmill.dev", "is_admin": false, "operator": false }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    assert!(
+        embed_sandbox(&by_secret, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
+        "a member added by an admin"
+    );
+    assert!(
+        embed_sandbox(&by_path, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
+        "a member added by an admin, in-workspace viewer"
     );
     Ok(())
 }

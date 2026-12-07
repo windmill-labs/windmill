@@ -1,6 +1,6 @@
 [package]
 name = "windmill"
-version = "1.897.0"
+version = "1.903.1"
 authors.workspace = true
 edition.workspace = true
 
@@ -88,7 +88,7 @@ members = [
 exclude = ["./windmill-duckdb-ffi-internal", "./parsers/windmill-parser-wasm"]
 
 [workspace.package]
-version = "1.897.0"
+version = "1.903.1"
 authors = ["Ruben Fiszel <ruben@windmill.dev>"]
 edition = "2021"
 
@@ -594,7 +594,9 @@ sqlx = { version = "0.8.0", features = [
     "json",
     "chrono",
     "postgres",
-    "runtime-tokio-rustls",
+    "runtime-tokio",
+    # not runtime-tokio-rustls: that one pins ring, which offers no post-quantum key exchange
+    "tls-rustls-aws-lc-rs",
     "bigdecimal"
 ] }
 bigdecimal = {version = "^0"}

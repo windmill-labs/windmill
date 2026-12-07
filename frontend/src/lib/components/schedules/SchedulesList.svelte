@@ -14,6 +14,7 @@
 	import { Badge, Button, EmptyState, Skeleton } from '$lib/components/common'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import ScheduleUpcomingEvents from '$lib/components/schedules/ScheduleUpcomingEvents.svelte'
@@ -86,6 +87,7 @@
 	let schedules: ScheduleWJobs[] = $state([])
 	let shareModal: ShareModal | undefined = $state()
 	let loading = $state(true)
+	let canDirectDeploy = $state(false)
 	let loadingSchedulesWithJobStats = $state(true)
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
 	let deployUiSettings: WorkspaceDeployUISettings | undefined = $state(undefined)
@@ -600,7 +602,7 @@
 						{
 							displayName: `Duplicate schedule`,
 							icon: Copy,
-							disabled: !!$scheduleLock,
+							disabled: !!$scheduleLock || !canDirectDeploy,
 							tooltip: $scheduleLock,
 							action: () => {
 								scheduleEditor?.openNew(is_flow, script_path, path)
@@ -731,19 +733,22 @@
 			tooltip="Trigger Scripts and Flows according to a cron schedule"
 			documentationLink="https://www.windmill.dev/docs/core_concepts/scheduling"
 		>
-			<Button
-				unifiedSize="md"
-				variant="accent"
-				startIcon={{ icon: Plus }}
-				disabled={!!$scheduleLock}
-				title={$scheduleLock}
-				on:click={() => scheduleEditor?.openNew(false)}
-				aiId="schedules-add-schedule"
-				aiDescription="Add schedule"
-			>
-				New schedule
-			</Button>
+			{#if canDirectDeploy}
+				<Button
+					unifiedSize="md"
+					variant="accent"
+					startIcon={{ icon: Plus }}
+					disabled={!!$scheduleLock}
+					title={$scheduleLock}
+					on:click={() => scheduleEditor?.openNew(false)}
+					aiId="schedules-add-schedule"
+					aiDescription="Add schedule"
+				>
+					New schedule
+				</Button>
+			{/if}
 		</PageHeader>
+		<NoDirectDeployAlert kind="schedule" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
 		<div class="w-full h-full flex flex-col">
 			<div class="flex flex-row flex-wrap items-center justify-end gap-x-4 gap-y-2 pb-4">
 				<TreeViewControls {tree} forceExpanded={treeForceExpanded} class="mr-auto" />
@@ -781,7 +786,7 @@
 							label: 'Add a schedule',
 							icon: Plus,
 							onClick: () => scheduleEditor?.openNew(false),
-							disabled: !!$scheduleLock,
+							disabled: !!$scheduleLock || !canDirectDeploy,
 							title: $scheduleLock,
 							aiId: 'schedules-empty-add',
 							aiDescription: 'Add schedule'

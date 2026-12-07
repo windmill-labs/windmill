@@ -35,8 +35,8 @@ use windmill_common::db::UserDbWithAuthed;
 use windmill_common::error::JsonResult;
 use windmill_common::flow_status::{JobResult, RestartedFrom};
 use windmill_common::jobs::{
-    format_completed_job_result, format_result, is_safe_log_file_path, is_valid_entrypoint_name,
-    sanitize_untrusted_args, DynamicInput, ENTRYPOINT_OVERRIDE,
+    format_completed_job_result, format_result, is_valid_entrypoint_name, sanitize_untrusted_args,
+    DynamicInput, ENTRYPOINT_OVERRIDE,
 };
 #[cfg(feature = "run_inline")]
 use windmill_common::jobs::{
@@ -132,7 +132,7 @@ use windmill_common::{
 };
 
 use windmill_common::{
-    get_flow_path_for_version_authed, get_flow_version_info_from_version,
+    get_flow_path_for_version_authed, get_flow_version_info_for_run_by_version,
     get_latest_deployed_hash_for_path, get_latest_flow_version_info_for_path,
     get_script_info_for_hash, utils::empty_as_none, ScriptHashInfo, BASE_URL,
 };
@@ -1752,6 +1752,7 @@ async fn list_selected_job_groups(
                     ) FROM normalized n2
                     LEFT JOIN script s ON s.hash = n2.effective_hash AND n2.norm_kind = 'script'
                     LEFT JOIN flow_version f ON f.id = n2.effective_hash AND n2.norm_kind = 'flow'
+                        AND f.workspace_id = $1
                     WHERE n2.id = ANY(ARRAY_AGG(n.id))
                     GROUP BY COALESCE(s.hash, f.id)
                 )
@@ -1857,6 +1858,8 @@ async fn require_job_access(
     view_token: Option<&str>,
     read_confined: bool,
 ) -> error::Result<()> {
+    // `readable_jobs` grants the same read for many jobs at once: keep the two in step.
+
     // Tag scope (`if_jobs:filter_tags:`) is an orthogonal hard restriction on a
     // scoped token: it must never read a job outside its allowed tags, regardless of
     // how authorization is otherwise satisfied (created_by / view token / RLS). Most
@@ -2191,6 +2194,104 @@ async fn require_job_within_cancel_scope(
         return Err(Error::NotFound(format!("Job {job_id} not found")));
     }
     Ok(())
+}
+
+/// A job `readable_jobs` decides on: its id, `created_by` and `permissioned_as_email`.
+struct ReadCandidate<'a> {
+    id: Uuid,
+    created_by: &'a str,
+    permissioned_as_email: &'a str,
+}
+
+/// `require_job_read_access` without a view token, for many jobs in a fixed number of queries:
+/// the ids of `jobs` the caller may read. Its grants are `require_job_access`'s, in the same
+/// order, so a change to one goes to the other. A token's tag scope is left to the caller's
+/// query, which must select only jobs of those tags.
+async fn readable_jobs(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    jobs: &[ReadCandidate<'_>],
+) -> error::Result<HashSet<Uuid>> {
+    // Path-confined tokens are rare here and their check is per job.
+    if windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref()).is_some() {
+        let mut readable = HashSet::new();
+        for job in jobs {
+            if require_job_read_access(db, user_db, authed, w_id, &job.id, job.created_by, None)
+                .await
+                .is_ok()
+            {
+                readable.insert(job.id);
+            }
+        }
+        return Ok(readable);
+    }
+
+    let mut readable: HashSet<Uuid> = jobs
+        .iter()
+        .filter(|j| j.created_by == authed.username)
+        .map(|j| j.id)
+        .collect();
+    if windmill_api_auth::scopes::has_app_embed_sentinel(authed.scopes.as_deref())
+        || windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
+    {
+        return Ok(readable);
+    }
+    readable.extend(
+        jobs.iter()
+            .filter(|j| {
+                authed.username_override.as_deref() == Some(j.created_by)
+                    && j.permissioned_as_email == authed.email
+            })
+            .map(|j| j.id),
+    );
+
+    let rest: Vec<Uuid> = jobs
+        .iter()
+        .map(|j| j.id)
+        .filter(|id| !readable.contains(id))
+        .collect();
+    if rest.is_empty() {
+        return Ok(readable);
+    }
+    // Each job with its `parent_job` ancestors, as `job_ancestor_chain_ids` walks them.
+    let chains: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "WITH RECURSIVE chain(job, id, parent_job) AS (
+             SELECT id, id, parent_job FROM v2_job WHERE id = ANY($1) AND workspace_id = $2
+             UNION ALL
+             SELECT c.job, j.id, j.parent_job FROM v2_job j
+                 JOIN chain c ON j.id = c.parent_job AND j.workspace_id = $2
+         )
+         SELECT job, id FROM chain",
+    )
+    .bind(&rest)
+    .bind(w_id)
+    .fetch_all(db)
+    .await?;
+    let chain_ids: Vec<Uuid> = chains
+        .iter()
+        .map(|(_, id)| *id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut tx = user_db.clone().begin(authed).await?;
+    let visible: HashSet<Uuid> =
+        sqlx::query_scalar("SELECT id FROM v2_job WHERE id = ANY($1) AND workspace_id = $2")
+            .bind(&chain_ids)
+            .bind(w_id)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    tx.commit().await?;
+    readable.extend(
+        chains
+            .into_iter()
+            .filter(|(_, id)| visible.contains(id))
+            .map(|(job, _)| job),
+    );
+    Ok(readable)
 }
 
 /// Self + every `parent_job` ancestor (intermediate sub-flows up to the top-level
@@ -2741,6 +2842,7 @@ impl<'a> GetQuery<'a> {
     async fn resolve_raw_values<T: JobCommon>(
         &self,
         db: &DB,
+        workspace_id: &str,
         id: Uuid,
         hash: Option<ScriptHash>,
         job: &mut JobExtended<T>,
@@ -2751,10 +2853,17 @@ impl<'a> GetQuery<'a> {
             job.raw_flow.take(),
         );
         if self.with_flow {
-            cache::job::fetch_flow_or_preview(db, job.job_kind(), hash, &id, raw_flow)
-                .await
-                .ok()
-                .inspect(|data| job.raw_flow = Some(sqlx::types::Json(data.raw_flow.clone())));
+            cache::job::fetch_flow_or_preview(
+                db,
+                workspace_id,
+                job.job_kind(),
+                hash,
+                &id,
+                raw_flow,
+            )
+            .await
+            .ok()
+            .inspect(|data| job.raw_flow = Some(sqlx::types::Json(data.raw_flow.clone())));
         }
         if self.with_code
             && matches!(
@@ -2766,7 +2875,7 @@ impl<'a> GetQuery<'a> {
             // `fetch_script` resolves FlowScript / AppScript via their runnable_id; for
             // Preview jobs it returns early and we fall through to `fetch_preview_script`.
             let conn = Connection::from(db.clone());
-            cache::job::fetch_script(db.clone(), job.job_kind(), hash)
+            cache::job::fetch_script(db.clone(), workspace_id, job.job_kind(), hash)
                 .or_else(|_| cache::job::fetch_preview_script(&conn, &id, raw_lock, raw_code))
                 .await
                 .ok()
@@ -2796,7 +2905,7 @@ impl<'a> GetQuery<'a> {
 
         self.check_auth(job.as_ref().map(|job| job.created_by.as_str()))?;
         if let Some(job) = job.as_mut() {
-            self.resolve_raw_values(&db, job.id, job.script_hash, job)
+            self.resolve_raw_values(&db, workspace_id, job.id, job.script_hash, job)
                 .await;
         }
         if self.with_flow {
@@ -2830,7 +2939,7 @@ impl<'a> GetQuery<'a> {
 
         self.check_auth(cjob.as_ref().map(|job| job.created_by.as_str()))?;
         if let Some(job) = cjob.as_mut() {
-            self.resolve_raw_values(db, job.id, job.script_hash, job)
+            self.resolve_raw_values(db, workspace_id, job.id, job.script_hash, job)
                 .await;
         }
 
@@ -3113,64 +3222,37 @@ async fn send_email_with_instance_smtp(
     return Err(anyhow::anyhow!("SMTP is not enabled").into());
 }
 
+const REMOVE_ANSI_HINT: &str = r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
+"#;
+
 #[cfg(all(feature = "enterprise", feature = "parquet"))]
 async fn get_logs_from_store(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<error::Result<Body>> {
     use futures::StreamExt;
     let stream =
-        windmill_object_store::get_logs_from_store(log_offset, logs, log_file_index).await?;
-    let header = bytes::Bytes::from(
-        r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
-"#
-        .to_string(),
-    );
+        windmill_object_store::get_logs_from_store(job_id, log_offset, logs, log_file_index)
+            .await?;
+    let header = bytes::Bytes::from_static(REMOVE_ANSI_HINT.as_bytes());
     let prefixed_stream = futures::stream::once(async { Ok(header) }).chain(stream);
     Some(Ok(Body::from_stream(prefixed_stream)))
 }
 
 async fn get_logs_from_disk(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<error::Result<Body>> {
-    if log_offset > 0 {
-        if let Some(file_index) = log_file_index.clone() {
-            for file_p in &file_index {
-                if !is_safe_log_file_path(file_p) {
-                    return None;
-                }
-                let local_file = format!("{}/{file_p}", *WINDMILL_DIR);
-                // Defense in depth: refuse to read through a symlink so a planted
-                // symlink under the log directory cannot exfiltrate arbitrary files.
-                match tokio::fs::symlink_metadata(&local_file).await {
-                    Ok(meta) if meta.file_type().is_symlink() => return None,
-                    Ok(_) => {}
-                    Err(_) => return None,
-                }
-            }
-
-            let logs = logs.to_string();
-            let stream = async_stream::stream! {
-                yield Ok(bytes::Bytes::from(
-                    r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
-            "#.to_string(),
-                ));
-                for file_p in file_index.clone() {
-                    let mut file = tokio::fs::File::open(format!("{}/{file_p}", *WINDMILL_DIR)).await.map_err(to_anyhow)?;
-                    let mut buffer = Vec::new();
-                    file.read_to_end(&mut buffer).await.map_err(to_anyhow)?;
-                    yield Ok(bytes::Bytes::from(buffer)) as anyhow::Result<bytes::Bytes>;
-                }
-
-                yield Ok(bytes::Bytes::from(logs))
-            };
-            return Some(Ok(Body::from_stream(stream)));
-        }
-    }
-    return None;
+    use futures::StreamExt;
+    let stream =
+        windmill_common::jobs::get_logs_from_disk(job_id, log_offset, logs, log_file_index).await?;
+    let header = bytes::Bytes::from_static(REMOVE_ANSI_HINT.as_bytes());
+    let prefixed_stream = futures::stream::once(async { Ok(header) }).chain(stream);
+    Some(Ok(Body::from_stream(prefixed_stream)))
 }
 
 async fn get_completed_job_logs_tail(
@@ -3281,6 +3363,7 @@ async fn get_job_logs(
 
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
         if let Some(r) = get_logs_from_store(
+            &id,
             record.log_offset.unwrap_or(0),
             &logs,
             &record.log_file_index,
@@ -3290,6 +3373,7 @@ async fn get_job_logs(
             return r.map(content_plain);
         }
         if let Some(r) = get_logs_from_disk(
+            &id,
             record.log_offset.unwrap_or(0),
             &logs,
             &record.log_file_index,
@@ -3343,13 +3427,23 @@ async fn get_job_logs(
         .await?;
 
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
-        if let Some(r) =
-            get_logs_from_store(text.log_offset.unwrap_or(0), &logs, &text.log_file_index).await
+        if let Some(r) = get_logs_from_store(
+            &id,
+            text.log_offset.unwrap_or(0),
+            &logs,
+            &text.log_file_index,
+        )
+        .await
         {
             return r.map(content_plain);
         }
-        if let Some(r) =
-            get_logs_from_disk(text.log_offset.unwrap_or(0), &logs, &text.log_file_index).await
+        if let Some(r) = get_logs_from_disk(
+            &id,
+            text.log_offset.unwrap_or(0),
+            &logs,
+            &text.log_file_index,
+        )
+        .await
         {
             return r.map(content_plain);
         }
@@ -3363,6 +3457,7 @@ async fn get_job_logs(
 }
 
 async fn resolve_logs_to_string(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
@@ -3371,7 +3466,7 @@ async fn resolve_logs_to_string(
 
     #[cfg(all(feature = "enterprise", feature = "parquet"))]
     if let Some(stream) =
-        windmill_object_store::get_logs_from_store(log_offset, logs, log_file_index).await
+        windmill_object_store::get_logs_from_store(job_id, log_offset, logs, log_file_index).await
     {
         let mut result = String::new();
         futures::pin_mut!(stream);
@@ -3382,7 +3477,7 @@ async fn resolve_logs_to_string(
     }
 
     if let Some(stream) =
-        windmill_common::jobs::get_logs_from_disk(log_offset, logs, log_file_index).await
+        windmill_common::jobs::get_logs_from_disk(job_id, log_offset, logs, log_file_index).await
     {
         let mut result = String::new();
         futures::pin_mut!(stream);
@@ -3601,9 +3696,11 @@ async fn collect_flow_log_entries(
                        FROM v2_job parent_j
                        LEFT JOIN flow_version fv ON fv.id = parent_j.runnable_id
                            AND parent_j.kind::text = 'flow'
+                           AND fv.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow f ON f.path = parent_j.runnable_path
                            AND f.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
+                           AND fn.workspace_id = parent_j.workspace_id
                        CROSS JOIN LATERAL jsonb_array_elements(
                            COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                        ) m
@@ -3688,9 +3785,18 @@ async fn collect_flow_log_entries(
 
         let job_id = record.id.map(|u| u.to_string()).unwrap_or_default();
         let logs = record.logs.as_deref().unwrap_or("");
-        let resolved =
-            resolve_logs_to_string(record.log_offset.unwrap_or(0), logs, &record.log_file_index)
-                .await;
+        let resolved = match record.id {
+            Some(id) => {
+                resolve_logs_to_string(
+                    &id,
+                    record.log_offset.unwrap_or(0),
+                    logs,
+                    &record.log_file_index,
+                )
+                .await
+            }
+            None => logs.to_string(),
+        };
 
         entries.push(FlowLogEntry {
             job_id,
@@ -3980,9 +4086,11 @@ async fn resolve_flow_step_job(
                         FROM v2_job parent_j
                         LEFT JOIN flow_version fv ON fv.id = parent_j.runnable_id
                             AND parent_j.kind::text = 'flow'
+                            AND fv.workspace_id = parent_j.workspace_id
                         LEFT JOIN flow f ON f.path = parent_j.runnable_path
                             AND f.workspace_id = parent_j.workspace_id
                         LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
+                            AND fn.workspace_id = parent_j.workspace_id
                         CROSS JOIN LATERAL jsonb_array_elements(
                             COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                         ) m
@@ -4252,9 +4360,11 @@ async fn get_flow_all_results(
                        FROM v2_job parent_j
                        LEFT JOIN flow_version fv ON fv.id = parent_j.runnable_id
                            AND parent_j.kind::text = 'flow'
+                           AND fv.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow f ON f.path = parent_j.runnable_path
                            AND f.workspace_id = parent_j.workspace_id
                        LEFT JOIN flow_node fn ON fn.id = parent_j.runnable_id
+                           AND fn.workspace_id = parent_j.workspace_id
                        CROSS JOIN LATERAL jsonb_array_elements(
                            COALESCE(parent_j.raw_flow, fv.value, f.value, fn.flow)->'modules'
                        ) m
@@ -5189,8 +5299,10 @@ struct ResumeSuspendedBody {
 }
 
 async fn resume_suspended(
+    OptViewToken(view_token): OptViewToken,
     OptAuthed(opt_authed): OptAuthed,
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, job_id)): Path<(String, Uuid)>,
     Json(body): Json<ResumeSuspendedBody>,
 ) -> error::Result<StatusCode> {
@@ -5211,6 +5323,14 @@ async fn resume_suspended(
             "Must be logged in or provide a valid approval token".to_string(),
         ));
     }
+
+    // `job_id` is the suspended flow `get_suspended_flow_info` resolves below.
+    let reads_run = match opt_authed.as_ref() {
+        Some(authed) if !has_token && !authed.is_admin => {
+            caller_reads_run(&db, &user_db, view_token.as_deref(), authed, &w_id, &job_id).await?
+        }
+        _ => false,
+    };
 
     let mut tx = db.begin().await?;
 
@@ -5264,6 +5384,17 @@ async fn resume_suspended(
                 approval_conditions.clone(),
                 trigger_email,
             )?;
+            if !has_token {
+                if !approval_open_without_link(
+                    reads_run,
+                    authed,
+                    &approval_conditions,
+                    flow.script_path.as_deref(),
+                    trigger_email,
+                ) {
+                    return Err(Error::NotFound(format!("Job {job_id} not found")));
+                }
+            }
         }
     } else if !has_token {
         return Err(Error::NotAuthorized(
@@ -5377,6 +5508,63 @@ struct ApprovalInfo {
     view_token: Option<String>,
 }
 
+/// Whether the step names groups of approvers. Requiring a login without naming any only
+/// narrows who may answer: it never opens the approval to members who could not reach it
+/// without that setting.
+fn names_approver_groups(approval_conditions: &Option<ApprovalConditions>) -> bool {
+    approval_conditions
+        .as_ref()
+        .is_some_and(|ac| ac.user_auth_required && !ac.user_groups_required.is_empty())
+}
+
+/// Whether a signed-in caller without the approval link may see or answer this approval. A step
+/// that names groups of approvers is open to their members; any other is open to whoever holds
+/// its link, and without the link only to those who can read the run (a run share link
+/// included, as the approval page hands one out), as on Home's waiting approvals list.
+fn approval_open_without_link(
+    reads_run: bool,
+    authed: &ApiAuthed,
+    approval_conditions: &Option<ApprovalConditions>,
+    script_path: Option<&str>,
+    trigger_email: &str,
+) -> bool {
+    if names_approver_groups(approval_conditions) {
+        return can_approve_step(
+            &Some(authed.clone()),
+            approval_conditions,
+            script_path,
+            trigger_email,
+        );
+    }
+    reads_run
+}
+
+/// The `reads_run` of `approval_open_without_link`. It takes pooled connections of its own, so
+/// `resume_suspended` asks before locking the queue row.
+async fn caller_reads_run(
+    db: &DB,
+    user_db: &UserDB,
+    view_token: Option<&str>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    job_id: &Uuid,
+) -> error::Result<bool> {
+    let created_by: Option<String> =
+        sqlx::query_scalar("SELECT created_by FROM v2_job WHERE id = $1 AND workspace_id = $2")
+            .bind(job_id)
+            .bind(w_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(created_by) = created_by else {
+        return Ok(false);
+    };
+    Ok(
+        require_job_read_access(db, user_db, authed, w_id, job_id, &created_by, view_token)
+            .await
+            .is_ok(),
+    )
+}
+
 /// Whether `opt_authed` is allowed to approve — and therefore view — this approval step.
 /// Mirrors the authorization performed at the resume boundary: workspace admins always qualify;
 /// self_approval_disabled then bars the triggerer even when they own the runnable; otherwise
@@ -5441,7 +5629,7 @@ fn last_reached_approval_step<'a>(
 /// The approval conditions a step's own settings give, as the worker records them when the step
 /// suspends. The worker drops them from the run once the step is approved, so a run that has
 /// moved on is gated by these. Groups computed by an expression can't be re-evaluated outside
-/// the run, so such a step falls back to any signed-in user.
+/// the run, so such a step falls back to naming none.
 fn approval_conditions_from_settings(suspend: &Suspend) -> Option<ApprovalConditions> {
     let user_auth_required = suspend.user_auth_required.unwrap_or(false);
     let self_approval_disabled = suspend.self_approval_disabled.unwrap_or(false);
@@ -5468,8 +5656,10 @@ struct ApprovalStepView {
 }
 
 async fn get_approval_info(
+    OptViewToken(view_token): OptViewToken,
     OptAuthed(opt_authed): OptAuthed,
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, job_id)): Path<(String, Uuid)>,
     Query(query): Query<ApprovalInfoQuery>,
 ) -> error::Result<Json<ApprovalInfo>> {
@@ -5487,8 +5677,7 @@ async fn get_approval_info(
             "Must be logged in or provide a valid approval token".to_string(),
         ));
     }
-    // Nothing below goes through `require_job_read_access`, and an approval token is no
-    // way around a scoped token's confinement.
+    // An approval token is no way around a scoped token's confinement.
     if let Some(authed) = opt_authed.as_ref() {
         require_job_within_read_scope(&db, authed, &w_id, &job_id).await?;
     }
@@ -5499,6 +5688,7 @@ async fn get_approval_info(
         id: Uuid,
         script_path: Option<String>,
         email: String,
+        created_by: String,
         flow_status: Option<serde_json::Value>,
         // `v2_job_status` only holds a run that hasn't finished, so the fields below also read
         // the completed run's status: a finished run's page keeps its skin and, for workflows as
@@ -5511,7 +5701,7 @@ async fn get_approval_info(
     }
     let row = sqlx::query_as::<_, ApprovalJobRow>(
         "SELECT j.id, j.runnable_path as script_path, j.permissioned_as_email as email,
-                s.flow_status,
+                j.created_by, s.flow_status,
                 c.flow_status AS completed_flow_status,
                 COALESCE(s.workflow_as_code_status, c.workflow_as_code_status) IS NOT NULL
                     AS is_wac,
@@ -5584,7 +5774,7 @@ async fn get_approval_info(
                     // Deployed flow: fetch from flow_version using runnable_id
                     let from_version: Option<serde_json::Value> = sqlx::query_scalar(
                         "SELECT fv.value FROM v2_job j JOIN flow_version fv ON fv.id = j.runnable_id \
-                         WHERE j.id = $1 AND j.workspace_id = $2",
+                         AND fv.workspace_id = j.workspace_id WHERE j.id = $1 AND j.workspace_id = $2",
                     )
                     .bind(&job_id)
                     .bind(&w_id)
@@ -5598,7 +5788,7 @@ async fn get_approval_info(
                         // in v2_job for newer versions, fetch from flow_node table
                         let from_node: Option<serde_json::Value> = sqlx::query_scalar(
                             "SELECT fn.flow FROM v2_job j \
-                             JOIN flow_node fn ON fn.id = j.runnable_id \
+                             JOIN flow_node fn ON fn.id = j.runnable_id AND fn.workspace_id = j.workspace_id \
                              WHERE j.id = $1 AND j.workspace_id = $2",
                         )
                         .bind(&job_id)
@@ -5691,7 +5881,27 @@ async fn get_approval_info(
     // When the step requires auth, the approval details must be revealed only to authorized
     // approvers — a valid token alone is not sufficient. Return a stripped response that lets
     // the frontend render the sign-in / not-authorized state without leaking the form,
-    // description, prefilled args, or other approvers' identities.
+    // description, prefilled args, or other approvers' identities. Without the link, a caller
+    // reaches the approval only as a member of a group it names or as a reader of the run
+    // (`approval_open_without_link`); anyone else is told the run doesn't exist.
+    let names_groups = names_approver_groups(&approval_conditions);
+    let reads_run = match opt_authed.as_ref() {
+        Some(authed) if !has_token && !names_groups => require_job_read_access(
+            &db,
+            &user_db,
+            authed,
+            &w_id,
+            &row.id,
+            &row.created_by,
+            view_token.as_deref(),
+        )
+        .await
+        .is_ok(),
+        _ => false,
+    };
+    if !has_token && !names_groups && !reads_run {
+        return Err(Error::NotFound(format!("Job {job_id} not found")));
+    }
     let can_view = !user_auth_required || can_approve;
     if !can_view {
         return Ok(Json(ApprovalInfo {
@@ -5732,8 +5942,9 @@ async fn get_approval_info(
     .collect();
 
     // Possession of view rights over this approval is sufficient to mint a
-    // share-read-link token for the flow: it only grants read (no resume), and only to
-    // an authenticated workspace member, so it never widens what the approver can do.
+    // share-read-link token for the flow: it grants an authenticated workspace member read
+    // of the run, and with it the answer to an approval without conditions, which the
+    // holder of this approval could give already.
     // Not for a token whose reads are confined: the link would outlive it and serve any
     // member, which is why `job_view_token` is refused to it too.
     let confined = opt_authed.as_ref().is_some_and(|authed| {
@@ -5866,7 +6077,13 @@ fn approval_holders(modules: &[serde_json::Value], out: &mut HashSet<String>) {
         let v = &m["value"];
         let nested = std::iter::once(&v["modules"])
             .chain(std::iter::once(&v["default"]))
-            .chain(v["branches"].as_array().into_iter().flatten().map(|b| &b["modules"]));
+            .chain(
+                v["branches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|b| &b["modules"]),
+            );
         for body in nested {
             approval_holders(body.as_array().map(Vec::as_slice).unwrap_or_default(), out);
         }
@@ -5933,8 +6150,10 @@ async fn list_nested_approvals(
                LEFT JOIN v2_job_completed c ON c.id = j.id
                LEFT JOIN flow_version fv
                    ON j.raw_flow IS NULL AND j.kind = 'flow' AND fv.id = j.runnable_id
+                   AND fv.workspace_id = j.workspace_id
                LEFT JOIN flow_node fn
                    ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
+                   AND fn.workspace_id = j.workspace_id
                WHERE j.id = ANY($1) AND j.workspace_id = $2"#,
             &ids,
             w_id
@@ -5957,7 +6176,9 @@ async fn list_nested_approvals(
             // The read check admitted the flow run on its own tag only. A nested run outside
             // the caller's tag scope is still walked through, so it cannot hide a descendant
             // the caller could read directly, but its approvals are not returned.
-            let in_scope = scope_tags.as_ref().map_or(true, |t| t.contains(&r.tag.as_str()));
+            let in_scope = scope_tags
+                .as_ref()
+                .map_or(true, |t| t.contains(&r.tag.as_str()));
             if let (Some(subflows), true) = (&at, in_scope) {
                 let flow_step = r.flow_status.as_ref().and_then(|f| f["step"].as_u64());
                 for (i, m) in statuses.iter().enumerate() {
@@ -6028,9 +6249,9 @@ async fn list_nested_approvals(
 }
 
 /// The runs waiting on an approval step set to show on Home that the caller can approve, by the
-/// same check the resume boundary runs. A step anyone holding its link can approve is listed
-/// only to those who can read its run, or every member would learn the names of flows they
-/// have no access to.
+/// same check the resume boundary runs. A step that names no groups of approvers is listed only
+/// to those who can read its run, or every member would learn the names of flows they have no
+/// access to.
 async fn list_waiting_approvals(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -6098,42 +6319,35 @@ async fn list_waiting_approvals(
                 .as_ref()
                 .and_then(|v| serde_json::from_value::<ApprovalConditions>(v.clone()).ok());
             let opt_authed = Some(authed.clone());
-            can_approve_step(&opt_authed, &ac, r.runnable_path.as_deref(), &r.email).then(|| {
-                let auth_required = ac.as_ref().is_some_and(|ac| ac.user_auth_required);
-                (r, auth_required)
-            })
+            can_approve_step(&opt_authed, &ac, r.runnable_path.as_deref(), &r.email)
+                .then(|| (r, names_approver_groups(&ac)))
         })
         .collect();
 
-    let root_ids: Vec<Uuid> = candidates
+    // The same read check as the approval page and its resume, so Home lists exactly the
+    // approvals they would let the caller answer.
+    let to_check: Vec<ReadCandidate> = candidates
         .iter()
-        .filter(|(_, auth_required)| !auth_required)
-        .map(|(r, _)| r.root_job_id)
+        .filter(|(_, names_groups)| !names_groups)
+        .map(|(r, _)| ReadCandidate {
+            id: r.id,
+            created_by: &r.created_by,
+            permissioned_as_email: &r.email,
+        })
         .collect();
-    let readable: std::collections::HashSet<Uuid> = if root_ids.is_empty() {
-        Default::default()
-    } else {
-        let mut tx = user_db.begin(&authed).await?;
-        let ids = sqlx::query_scalar!("SELECT id FROM v2_job WHERE id = ANY($1)", &root_ids)
-            .fetch_all(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        ids.into_iter().collect()
-    };
-
+    let readable = readable_jobs(&db, &user_db, &authed, &w_id, &to_check).await?;
     let listed: Vec<WaitingApproval> = candidates
         .into_iter()
-        .filter_map(|(r, auth_required)| {
-            (auth_required || readable.contains(&r.root_job_id)).then(|| WaitingApproval {
-                job_id: r.id,
-                flow_path: r.flow_path,
-                flow_summary: r.flow_summary,
-                step_summary: r.step_summary,
-                started_by: r.created_by,
-                created_at: r.created_at,
-                approvals: r.approvals,
-                required_approvals: r.required_approvals,
-            })
+        .filter(|(r, names_groups)| *names_groups || readable.contains(&r.id))
+        .map(|(r, _)| WaitingApproval {
+            job_id: r.id,
+            flow_path: r.flow_path,
+            flow_summary: r.flow_summary,
+            step_summary: r.step_summary,
+            started_by: r.created_by,
+            created_at: r.created_at,
+            approvals: r.approvals,
+            required_approvals: r.required_approvals,
         })
         .collect();
     let total = listed.len();
@@ -6298,8 +6512,10 @@ async fn get_approval_step_detail(
          LEFT JOIN v2_job_queue q ON q.id = j.id
          LEFT JOIN flow_version fv
              ON j.raw_flow IS NULL AND j.kind = 'flow' AND fv.id = j.runnable_id
+             AND fv.workspace_id = j.workspace_id
          LEFT JOIN flow_node fn
              ON j.raw_flow IS NULL AND j.kind = 'flownode' AND fn.id = j.runnable_id
+             AND fn.workspace_id = j.workspace_id
          LEFT JOIN LATERAL (
              SELECT e.module,
                     COALESCE(s.flow_status, c.flow_status)->'modules'->(e.idx::int) AS next_module,
@@ -7019,8 +7235,9 @@ pub async fn get_suspended_job_flow(
     .await?;
 
     // Possession of a valid approval secret is sufficient to mint a share-read-link
-    // token for the parent flow: it only grants read (no resume), and only to an
-    // authenticated workspace member, so it never widens what the approver can do.
+    // token for the parent flow: it grants an authenticated workspace member read of the
+    // run, and with it the answer to an approval without conditions, which the secret's
+    // holder could give already.
     let hmac = generate_view_token(&w_id, flow_id, VIEW_TOKEN_DOMAIN, &db).await?;
     let view_token = Some(format!("{flow_id}.{hmac}"));
 
@@ -7445,7 +7662,7 @@ pub async fn get_resume_urls_internal(
 /// whose run lineage claims the suspended job ([`unclaimable_run_lineage`]), may mint one, and
 /// a scoped token also needs run scope on the flow. The job must be in `w_id`, whose key signs
 /// the result.
-async fn require_resume_mint_authority(
+pub(crate) async fn require_resume_mint_authority(
     db: &DB,
     w_id: &str,
     authed: &ApiAuthed,
@@ -7754,6 +7971,7 @@ fn batch_rerun_jobs_inner(
                     FROM norm n
                     LEFT JOIN script s ON s.hash = n.runnable_id AND n.kind = 'script'
                     LEFT JOIN flow_version f ON f.id = n.runnable_id AND f.path = n.runnable_path AND n.kind = 'flow'
+                        AND f.workspace_id = $2
                     LEFT JOIN v2_job_completed jc ON jc.id = n.id
                     LEFT JOIN v2_job_queue jq ON jq.id = n.id
                     WHERE n.norm_kind IS NOT NULL
@@ -8105,7 +8323,7 @@ pub async fn run_flow_by_version_inner(
     check_scopes(&authed, || format!("jobs:run:flows:{flow_path}"))?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (uuid, early_return, has_failure_module, _) = run_flow(
         &authed,
@@ -8230,6 +8448,7 @@ async fn resolve_nested_restart(
     } else {
         cache::job::fetch_flow_or_preview(
             db,
+            workspace_id,
             &row.job_kind,
             row.runnable_id,
             &parent_job_id,
@@ -9105,11 +9324,22 @@ pub async fn run_wait_result_job_by_path_get(
         )
         .await?;
 
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_authed.as_ref(),
+        RunSchema::of(&job_payload),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) =
         if let Some(on_behalf_of) = on_behalf_authed.as_ref() {
@@ -9277,11 +9507,22 @@ pub async fn run_wait_result_script_by_path_internal(
         )
         .await?;
 
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_of.as_ref(),
+        RunSchema::of(&job_payload),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) =
         if let Some(on_behalf_of) = on_behalf_of.as_ref() {
@@ -9398,11 +9639,22 @@ pub async fn run_wait_result_script_by_hash(
     }
     check_scopes(&authed, || format!("jobs:run:scripts:{path}"))?;
 
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_of.as_ref(),
+        Some(RunSchema::Script(hash)),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) = if let Some(obo) = on_behalf_of.as_ref() {
         (
@@ -9816,7 +10068,7 @@ pub async fn run_wait_result_flow_by_version_get(
         .await?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (result, success) = run_flow_and_wait_result(
         &authed,
@@ -9860,7 +10112,7 @@ pub async fn run_wait_result_flow_by_version(
         .await?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (result, success) = run_flow_and_wait_result(
         &authed,
@@ -10114,6 +10366,12 @@ async fn run_preview_script(
     // code. Require the broad jobs:run scope, like other arbitrary-execution endpoints.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &preview.path)?;
+    if let Some(modules) = preview.modules.as_ref() {
+        windmill_common::scripts::check_module_paths(
+            Some(preview.language.unwrap_or(ScriptLang::Deno)),
+            modules,
+        )?;
+    }
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tag = run_query.tag.clone().or(preview.tag.clone());
     let obo = preview_on_behalf_of(&authed, preview.on_behalf_of.as_deref(), &w_id, &db).await?;
@@ -11314,6 +11572,8 @@ pub(crate) async fn push_preview_flow_job(
     // jobs:run scope so a narrowly-scoped token cannot escape its scope. See run_preview_script.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
+    windmill_common::flows::check_no_flow_node_refs(&raw_flow.value)?;
+    windmill_common::worker::check_deno_enabled_in_flow(&w_id, &raw_flow.value)?;
     // Step restrictions apply to a preview as they do to a deployed run, so they are checked
     // the same way: an invalid entry or an older worker would leave a step unrestricted.
     if windmill_common::scopes::validate_flow_step_job_token_scopes(&raw_flow.value)? {
@@ -11792,12 +12052,23 @@ pub async fn run_job_by_hash_inner(
         cache_ignore_s3_path = run_query.cache_ignore_s3_path;
     }
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
+    let mut run_query = run_query;
+    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
+    let args = caller_run_args(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        on_behalf_of.as_ref(),
+        Some(RunSchema::Script(hash)),
+        &mut run_query,
+        args,
+    )
+    .await?;
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
 
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
-    let mut run_query = run_query;
-    drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
 
     let (email, permissioned_as, push_authed, tx) = if let Some(obo) = on_behalf_of.as_ref() {
         (

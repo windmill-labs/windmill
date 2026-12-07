@@ -1,6 +1,7 @@
 use crate::{
     ai_providers::AIProvider,
     ai_types::{ContentPart, OpenAIContent, OpenAIMessage},
+    credentials::ProviderCredentials,
 };
 use windmill_common::utils::configure_client;
 
@@ -109,6 +110,17 @@ pub async fn pinned_ai_client_for(
         .build()
         .map_err(to_anyhow)?;
     Ok(Cow::Owned(client))
+}
+
+/// The client for a request to `credentials.base_url`: [`pinned_ai_client_for`], except for
+/// this instance's own AI proxy, whose address is usually private.
+pub async fn ai_client_for(
+    credentials: &ProviderCredentials,
+) -> windmill_common::error::Result<std::borrow::Cow<'static, reqwest::Client>> {
+    if credentials.windmill_ai_proxy {
+        return Ok(std::borrow::Cow::Borrowed(&AI_HTTP_CLIENT));
+    }
+    pinned_ai_client_for(&credentials.base_url).await
 }
 
 /// AWS Bedrock do not handle structured output query param, so we use a tool for structured output. Same for every Claude models.

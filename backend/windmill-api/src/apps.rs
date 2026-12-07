@@ -13,7 +13,9 @@ use crate::job_helpers_oss::{
     spawn_storage_usage_recount_floored,
 };
 use crate::{
-    app_icon::{check_stored_image, get_app_icon, icon_columns, AppIcon, IconImage, WHOLE_ICON_SQL},
+    app_icon::{
+        check_stored_image, get_app_icon, icon_columns, AppIcon, IconImage, WHOLE_ICON_SQL,
+    },
     apps_raw_bundle,
     auth::{get_end_user_email, AuthCache, OptTokened},
     db::{ApiAuthed, DB},
@@ -56,6 +58,8 @@ use sqlx::{types::Uuid, FromRow};
 use std::str;
 use windmill_audit::audit_oss::{audit_log, AuditAuthorable};
 use windmill_audit::ActionKind;
+#[cfg(feature = "parquet")]
+use windmill_common::db::DbWithOptAuthed;
 use windmill_common::roles::{caller_capabilities, AuthorLevel};
 use windmill_common::{
     apps::{
@@ -64,10 +68,10 @@ use windmill_common::{
     },
     auth::{APP_EMBED_TOKEN_LABEL_PREFIX, RAW_APP_SDK_TOKEN_LABEL_PREFIX, TOKEN_PREFIX_LEN},
     cache,
-    db::{DbWithOptAuthed, UserDB},
+    db::{UserDB, UserDbWithAuthed},
     error::{to_anyhow, Error, JsonResult, Result},
     jobs::{
-        normalize_nul_in_args, resolve_delete_after_secs, runnable_ref_to_payload,
+        normalize_nul_in_args, resolve_delete_after_secs, runnable_ref_to_payload_with_rls,
         sanitize_untrusted_args, schedule_job_deletion, JobPayload, JobTriggerKind, RawCode,
         RunOrigin,
     },
@@ -90,7 +94,6 @@ use windmill_common::{
 };
 #[cfg(feature = "parquet")]
 use windmill_object_store::object_store_reexports::{Attribute, Attributes};
-use windmill_store::resources::get_resource_value_interpolated_internal;
 
 use windmill_api_auth::{
     create_token_internal, ensure_scopes_within_caller, forbid_elevated_job_token, NewToken,
@@ -1510,16 +1513,16 @@ async fn get_app_by_id(
 ) -> JsonResult<AppWithLastVersion> {
     let mut tx = user_db.begin(&authed).await?;
 
-    let app_o = sqlx::query_as::<_, AppWithLastVersion>(
-        const_format::concatcp!(
-            "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
+    let app_o = sqlx::query_as::<_, AppWithLastVersion>(const_format::concatcp!(
+        "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
         app.extra_perms, app_version.value,
         app_version.created_at, app_version.created_by, app_version.raw_app, app.labels,
-            ", WHOLE_ICON_SQL, " AS icon
+            ",
+        WHOLE_ICON_SQL,
+        " AS icon
         FROM app, app_version
         WHERE app_version.id = $1 AND app.id = app_version.app_id AND app.workspace_id = $2"
-        ),
-    )
+    ))
     .bind(&id)
     .bind(&w_id)
     .fetch_optional(&mut *tx)
@@ -1867,8 +1870,8 @@ pub async fn build_embed_token_response(
     sdk_consent: bool,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
-    let sandbox =
-        policy.sandbox || !viewer_is_workspace_member(db, w_id, opt_authed, viewer_token).await?;
+    let sandbox = policy.sandbox
+        || !viewer_gets_unsandboxed_render(db, w_id, app_path, opt_authed, viewer_token).await?;
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
     // visitor has no identity to mint against.
@@ -1929,13 +1932,11 @@ pub async fn build_embed_token_response(
         .flatten();
     // Whoever may view the app sees its icon, image included: a public page's tab draws it, and
     // a visitor with no workspace access cannot fetch it from the workspace's icon route.
-    let icon: Option<serde_json::Value> = sqlx::query_scalar(
-        const_format::concatcp!(
-            "SELECT ",
-            WHOLE_ICON_SQL,
-            " FROM app WHERE path = $1 AND workspace_id = $2"
-        ),
-    )
+    let icon: Option<serde_json::Value> = sqlx::query_scalar(const_format::concatcp!(
+        "SELECT ",
+        WHOLE_ICON_SQL,
+        " FROM app WHERE path = $1 AND workspace_id = $2"
+    ))
     .bind(app_path)
     .bind(w_id)
     .fetch_optional(db)
@@ -1954,16 +1955,21 @@ pub async fn build_embed_token_response(
     })
 }
 
-/// Whether the viewer belongs to the app's workspace, the only audience for whom an
-/// author's `sandbox: false` holds. Anyone else (anonymous, a guest, a superadmin of
-/// another workspace) holds a session the author has no business running code with,
+/// Whether an author's `sandbox: false` holds for this viewer. It does only for members of the
+/// app's workspace who are within its trust boundary: its admins, the app's author (who deployed
+/// its live version; not `on_behalf_of`, which a deployer may set to someone else), and members
+/// who joined themselves (accepted an invite, created the workspace, auto-added by domain or
+/// instance group). A membership another person created (`added_via.self_joined = false`, set
+/// by `add_user`) does not count, nor does any non-member (anonymous, a guest, a superadmin of
+/// another workspace): those sessions reach what the author has no business running code with,
 /// so the app renders isolated for them whatever its policy says.
 ///
 /// An external JWT (`jwt_ext_`) is a member without a `usr` row: the issuer vouches
 /// for it in this workspace, and its auth already refused it for any other.
-async fn viewer_is_workspace_member(
+async fn viewer_gets_unsandboxed_render(
     db: &DB,
     w_id: &str,
+    app_path: &str,
     opt_authed: Option<&ApiAuthed>,
     viewer_token: Option<&str>,
 ) -> Result<bool> {
@@ -1976,14 +1982,20 @@ async fn viewer_is_workspace_member(
     if is_ext_jwt_bearer(viewer_token) {
         return Ok(true);
     }
-    let member: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled)",
+    let trusted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM usr u WHERE u.workspace_id = $1 AND u.email = $2 AND NOT u.disabled
+            AND (u.is_admin
+                OR (u.added_via->>'self_joined') IS DISTINCT FROM 'false'
+                OR u.username = (SELECT av.created_by FROM app a
+                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
+                    WHERE a.workspace_id = $1 AND a.path = $3)))",
     )
     .bind(w_id)
     .bind(&authed.email)
+    .bind(app_path)
     .fetch_one(db)
     .await?;
-    Ok(member)
+    Ok(trusted)
 }
 
 #[derive(Deserialize)]
@@ -2986,7 +2998,7 @@ async fn list_paths_from_workspace_runnable(
     Path((w_id, runnable_kind, path)): Path<(String, RunnableKind, StripPath)>,
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
-    let runnables = sqlx::query_scalar!(
+    let mut runnables = sqlx::query_scalar!(
         r#"SELECT a.path
             FROM workspace_runnable_dependencies wru 
             JOIN app a
@@ -2999,6 +3011,8 @@ async fn list_paths_from_workspace_runnable(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    let allowed = build_scope_path_predicate(&authed, "apps", "read");
+    runnables.retain(|p| allowed(p));
     Ok(Json(runnables))
 }
 
@@ -3128,6 +3142,7 @@ async fn create_app_internal<'a>(
     if raw_app {
         validate_raw_app_path_keys(&app.value.0)?;
     }
+    windmill_common::worker::check_deno_enabled_in_app(w_id, &app.value.0)?;
     if caller_capabilities(&db, w_id, &authed).await?.apps == AuthorLevel::Compose {
         validate_operator_composed_app(
             &authed,
@@ -4141,6 +4156,9 @@ async fn update_app_internal<'a>(
         if let Some(value) = ns.value.as_ref() {
             validate_raw_app_path_keys(&value.0)?;
         }
+    }
+    if let Some(value) = ns.value.as_ref() {
+        windmill_common::worker::check_deno_enabled_in_app(w_id, &value.0)?;
     }
     let new_icon = ns
         .icon
@@ -5511,16 +5529,25 @@ async fn execute_component(
             }
             // flow or script:
             (Some(runnable), None, None) => {
-                let origin = match opt_authed.as_ref() {
-                    Some(viewer) if caller_named_path => RunOrigin::NamedBy(viewer.to_authed_ref()),
+                let viewer = match opt_authed.as_ref() {
+                    Some(viewer) if caller_named_path => Some(viewer.to_authed_ref()),
                     None if caller_named_path => {
                         return Err(Error::NotAuthorized(
                             "Required to be authed in viewer mode".to_string(),
                         ))
                     }
-                    _ => RunOrigin::Deployed,
+                    _ => None,
                 };
-                runnable_ref_to_payload(&runnable, origin, &db, &w_id).await?
+                // A path the caller named is read through their RLS, as `/jobs/run/p` reads it:
+                // the app's policy vouches only for the runnables it declares.
+                let (origin, db_authed) = match viewer.as_ref() {
+                    Some(viewer) => (
+                        RunOrigin::NamedBy(viewer.clone()),
+                        Some(UserDbWithAuthed { db: user_db.clone(), authed: viewer }),
+                    ),
+                    None => (RunOrigin::Deployed, None),
+                };
+                runnable_ref_to_payload_with_rls(&runnable, origin, db_authed, &db, &w_id).await?
             }
             // inline script: "preview" mode, or run mode without an entry in the
             // `app_script` table (legacy `rawscript/<sha>`-keyed triggerables).
@@ -6111,9 +6138,11 @@ async fn upload_s3_file_from_app(
         // backward compatibility (no policy)
         // if no policy but logged in, use the user's auth to get the s3 resource. A guest
         // has no standing of its own to upload with, so without a policy it is refused
-        // exactly as an anonymous caller is.
-        if let Some(authed) = opt_authed
-            .filter(|a| !windmill_api_auth::scopes::has_guest_sentinel(a.scopes.as_deref()))
+        // exactly as an anonymous caller is. A scope-restricted token is refused too: it
+        // would write a key of its choosing with its owner's full S3 perms, which
+        // `job_helpers/*` refuses it.
+        if let Some(authed) =
+            opt_authed.filter(|a| windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref()))
         {
             let file_key = query
                 .file_key
@@ -6449,11 +6478,17 @@ async fn check_if_allowed_to_access_s3_file_from_app(
         }
     }
 
-    if matches!(policy.execution_mode(), ExecutionMode::Viewer) && !is_app_embed {
+    if matches!(policy.execution_mode(), ExecutionMode::Viewer)
+        && opt_authed.as_ref().map_or(true, |a| {
+            windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref())
+        })
+    {
         // Viewer mode: the on-behalf identity IS the viewer, so the downstream
         // get_workspace_s3_resource_and_check_paths already bounds the read by
-        // their own perms — no provenance gate (it would over-restrict). Embed
-        // tokens are excluded (untrusted app JS stays confined below).
+        // their own perms — no provenance gate (it would over-restrict). A
+        // scope-restricted token (embed, guest, `apps:read`/`apps:run`) is not its
+        // owner's full identity: the viewer's perms would exceed its scopes, so it
+        // stays confined by the gate below, as on `job_helpers/*`.
         return Ok(AppS3ReadIdentity::OnBehalf);
     }
 
@@ -6996,12 +7031,15 @@ async fn get_on_behalf_of(policy: &Policy, w_id: &str, db: &DB) -> Result<(Strin
 }
 
 async fn exists_app(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("apps:read:{}", path))?;
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM app WHERE path = $1 AND workspace_id = $2)",
-        path.to_path(),
+        path,
         w_id
     )
     .fetch_one(&db)
@@ -7114,36 +7152,18 @@ async fn build_args(
                 key.and_then(|x| x.clone().strip_prefix("$res:").map(|x| x.to_string()))
             {
                 if let Some(authed) = authed {
-                    let viewer = policy_granted_viewer(authed);
-                    let db_with_opt_authed =
-                        DbWithOptAuthed::from_authed(&viewer, db.clone(), Some(user_db.clone()));
-                    let res = get_resource_value_interpolated_internal(
-                        &db_with_opt_authed,
+                    let job_id = *job_id.get_or_insert_with(|| ulid::Ulid::new().into());
+                    let value = windmill_api_jobs::execution::resource_for_job(
+                        db,
+                        user_db,
+                        &policy_granted_viewer(authed),
                         w_id,
                         &path,
                         None,
-                        None,
-                        false,
+                        job_id,
                     )
                     .await?;
-                    if res.is_none() {
-                        return Err(Error::BadRequest(format!(
-                            "Resource {} not found or not allowed for viewer",
-                            path
-                        )));
-                    }
-                    let job_id = if let Some(job_id) = job_id {
-                        job_id
-                    } else {
-                        job_id = Some(ulid::Ulid::new().into());
-                        job_id.unwrap()
-                    };
-                    let mc = build_crypt_with_key_suffix(&db, &w_id, &job_id.to_string()).await?;
-                    let encrypted = encrypt(&mc, to_raw_value(&res.unwrap()).get());
-                    safe_args.insert(
-                        k.to_string(),
-                        to_raw_value(&format!("$encrypted:{encrypted}")),
-                    );
+                    safe_args.insert(k.to_string(), value);
                 } else {
                     return Err(Error::BadRequest(
                         "User resources are not allowed without being logged in".to_string(),

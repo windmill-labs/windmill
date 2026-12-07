@@ -354,12 +354,16 @@ async fn list_paths(
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
 
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
     let flows = sqlx::query_scalar!(
         "SELECT distinct(path) FROM flow WHERE  workspace_id = $1",
         w_id
     )
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|p| allowed(p))
+    .collect::<Vec<_>>();
     tx.commit().await?;
 
     Ok(Json(flows))
@@ -555,7 +559,13 @@ async fn list_paths_from_workspace_runnable(
     };
 
     tx.commit().await?;
-    Ok(Json(runnables))
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
+    Ok(Json(
+        runnables
+            .into_iter()
+            .filter(|p| allowed(p))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Flows with a step linked to the `ai_agent` resource at `path`, as of their last deploy.
@@ -579,7 +589,10 @@ async fn list_paths_linking_agent(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(flows))
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
+    Ok(Json(
+        flows.into_iter().filter(|p| allowed(p)).collect::<Vec<_>>(),
+    ))
 }
 
 async fn validate_flow(
@@ -600,9 +613,14 @@ async fn validate_flow(
 
     guard_flow_from_debounce_data(new_flow).await?;
 
+    let value = new_flow.parse_flow_value();
+    if let Ok(value) = &value {
+        windmill_common::flows::check_no_flow_node_refs(value)?;
+        windmill_common::worker::check_deno_enabled_in_flow(w_id, value)?;
+    }
     if flows_level == AuthorLevel::Compose {
         validate_operator_flow(
-            &new_flow.parse_flow_value()?,
+            &value?,
             &new_flow.tag,
             new_flow.schema.as_ref().map(|s| s.0.get()),
             authed,
@@ -2018,10 +2036,12 @@ async fn get_flow_by_path(
 }
 
 async fn exists_flow_by_path(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("flows:read:{}", path))?;
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM flow WHERE path = $1 AND workspace_id = $2)",

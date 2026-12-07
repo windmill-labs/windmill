@@ -186,7 +186,7 @@ async fn handle_build_binary_job(
     // hold what a run's would. Same call, same `base_dir` (only Python takes one), so the
     // compiler sees the layout it sees at run time.
     if let Some(modules) = script_data.modules.as_ref() {
-        crate::worker::write_module_files(job_dir, modules, None).await?;
+        crate::worker::write_module_files(job_dir, modules, None, Some(lang)).await?;
     }
 
     let conn = Connection::from(db.clone());
@@ -671,11 +671,11 @@ pub async fn handle_dependency_job(
                 let email2 = job.permissioned_as_email.clone();
                 let username2 = job.created_by.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
+                    if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_after_lock(
                         &db2,
                         &w_id2,
                         &script_path2,
-                        "script",
+                        triggered_by_relative_import,
                         &email2,
                         &username2,
                     )
@@ -1042,7 +1042,7 @@ pub async fn handle_flow_dependency_job(
     // - Preview raw flow in the `queue` or `job` table.
     let (mut flow, mut extras) = match job.runnable_id {
         Some(ScriptHash(id)) => {
-            let flow = cache::flow::fetch_version(db, id).await?;
+            let flow = cache::flow::fetch_version(db, &job.workspace_id, id).await?;
             (flow.value().clone(), flow.extras())
         }
         _ => match preview_data {
@@ -3651,7 +3651,7 @@ async fn capture_dependency_job(
                 // The lock has to cover what the modules import, and the loader resolves a
                 // relative import against these files before asking for a deployed script.
                 if let Some(modules) = modules {
-                    crate::worker::write_module_files(job_dir, modules, None).await?;
+                    crate::worker::write_module_files(job_dir, modules, None, Some(*job_language)).await?;
                 }
             }
             if let Some(lock) = gen_bun_lockfile(

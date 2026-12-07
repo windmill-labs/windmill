@@ -175,19 +175,19 @@ async fn get_offboard_preview(
     username: &str,
     email: &str,
 ) -> Result<OffboardPreview> {
-    let user_prefix = format!("u/{}/%", username);
+    let user_prefix = format!("u/{}/", username);
     let user_owner = format!("u/{}", username);
     // Same form the mutation reassigns, so preview and execution cannot disagree.
     let departing = departing_principal(username);
 
     // ---- Owned objects (under u/{username}/) ----
     let scripts = sqlx::query_scalar!(
-        "SELECT path FROM script WHERE path LIKE $1 AND workspace_id = $2 AND NOT archived AND NOT deleted",
+        "SELECT path FROM script WHERE starts_with(path, $1) AND workspace_id = $2 AND NOT archived AND NOT deleted",
         &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let flows = sqlx::query_scalar!(
-        "SELECT path FROM flow WHERE path LIKE $1 AND workspace_id = $2 AND NOT archived",
+        "SELECT path FROM flow WHERE starts_with(path, $1) AND workspace_id = $2 AND NOT archived",
         &user_prefix,
         w_id
     )
@@ -195,7 +195,7 @@ async fn get_offboard_preview(
     .await?;
 
     let apps = sqlx::query_scalar!(
-        "SELECT path FROM app WHERE path LIKE $1 AND workspace_id = $2",
+        "SELECT path FROM app WHERE starts_with(path, $1) AND workspace_id = $2",
         &user_prefix,
         w_id
     )
@@ -203,7 +203,7 @@ async fn get_offboard_preview(
     .await?;
 
     let resources = sqlx::query_scalar!(
-        "SELECT path FROM resource WHERE path LIKE $1 AND workspace_id = $2",
+        "SELECT path FROM resource WHERE starts_with(path, $1) AND workspace_id = $2",
         &user_prefix,
         w_id
     )
@@ -211,7 +211,7 @@ async fn get_offboard_preview(
     .await?;
 
     let eval_datasets = sqlx::query_scalar!(
-        "SELECT path FROM eval_dataset WHERE path LIKE $1 AND workspace_id = $2",
+        "SELECT path FROM eval_dataset WHERE starts_with(path, $1) AND workspace_id = $2",
         &user_prefix,
         w_id
     )
@@ -219,7 +219,7 @@ async fn get_offboard_preview(
     .await?;
 
     let variables = sqlx::query_scalar!(
-        "SELECT path FROM variable WHERE path LIKE $1 AND workspace_id = $2",
+        "SELECT path FROM variable WHERE starts_with(path, $1) AND workspace_id = $2",
         &user_prefix,
         w_id
     )
@@ -227,7 +227,7 @@ async fn get_offboard_preview(
     .await?;
 
     let schedules = sqlx::query_scalar!(
-        "SELECT path FROM schedule WHERE path LIKE $1 AND workspace_id = $2",
+        "SELECT path FROM schedule WHERE starts_with(path, $1) AND workspace_id = $2",
         &user_prefix,
         w_id
     )
@@ -239,7 +239,7 @@ async fn get_offboard_preview(
     for table in &trigger_tables {
         // SAFETY: `table` comes from a hardcoded allowlist `trigger_tables`, not user input.
         let paths: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT path FROM {table} WHERE path LIKE $1 AND workspace_id = $2"
+            "SELECT path FROM {table} WHERE starts_with(path, $1) AND workspace_id = $2"
         ))
         .bind(&user_prefix)
         .bind(w_id)
@@ -270,17 +270,17 @@ async fn get_offboard_preview(
 
     // ---- Operator references (not under user's path) ----
     let obo_scripts = sqlx::query_scalar!(
-        "SELECT path FROM script WHERE on_behalf_of = $1 AND NOT path LIKE $2 AND workspace_id = $3 AND NOT archived AND NOT deleted",
+        "SELECT path FROM script WHERE on_behalf_of = $1 AND NOT starts_with(path, $2) AND workspace_id = $3 AND NOT archived AND NOT deleted",
         departing.as_deref(), &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let obo_flows = sqlx::query_scalar!(
-        "SELECT path FROM flow WHERE on_behalf_of = $1 AND NOT path LIKE $2 AND workspace_id = $3 AND NOT archived",
+        "SELECT path FROM flow WHERE on_behalf_of = $1 AND NOT starts_with(path, $2) AND workspace_id = $3 AND NOT archived",
         departing.as_deref(), &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let obo_apps = sqlx::query_scalar!(
-        "SELECT path FROM app WHERE policy->>'on_behalf_of' = $1 AND NOT path LIKE $2 AND workspace_id = $3",
+        "SELECT path FROM app WHERE policy->>'on_behalf_of' = $1 AND NOT starts_with(path, $2) AND workspace_id = $3",
         departing.as_deref(), &user_prefix, w_id
     ).fetch_all(db).await?;
 
@@ -296,7 +296,7 @@ async fn get_offboard_preview(
     .await?;
 
     let obo_schedules = sqlx::query_scalar!(
-        "SELECT path FROM schedule WHERE permissioned_as = $1 AND NOT path LIKE $2 AND workspace_id = $3",
+        "SELECT path FROM schedule WHERE permissioned_as = $1 AND NOT starts_with(path, $2) AND workspace_id = $3",
         &user_owner, &user_prefix, w_id
     ).fetch_all(db).await?;
 
@@ -304,7 +304,7 @@ async fn get_offboard_preview(
     // SAFETY: `table` comes from a hardcoded allowlist `trigger_tables`, not user input.
     for table in &trigger_tables {
         let paths: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT path FROM {table} WHERE permissioned_as = $1 AND NOT path LIKE $2 AND workspace_id = $3"
+            "SELECT path FROM {table} WHERE permissioned_as = $1 AND NOT starts_with(path, $2) AND workspace_id = $3"
         ))
         .bind(&user_owner)
         .bind(&user_prefix)
@@ -317,26 +317,26 @@ async fn get_offboard_preview(
     }
 
     // ---- Objects whose content/value references u/{username}/ paths ----
-    let ref_pattern = format!("%u/{}/%", username);
+    let ref_pattern = format!("%u/{}/%", crate::runnables::escape_like(username));
 
     let ref_scripts = sqlx::query_scalar!(
-        "SELECT DISTINCT path FROM script WHERE content LIKE $1 AND NOT path LIKE $2 AND workspace_id = $3 AND NOT archived AND NOT deleted",
+        "SELECT DISTINCT path FROM script WHERE content LIKE $1 AND NOT starts_with(path, $2) AND workspace_id = $3 AND NOT archived AND NOT deleted",
         &ref_pattern, &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let ref_flows = sqlx::query_scalar!(
-        "SELECT DISTINCT path FROM flow WHERE value::text LIKE $1 AND NOT path LIKE $2 AND workspace_id = $3 AND NOT archived",
+        "SELECT DISTINCT path FROM flow WHERE value::text LIKE $1 AND NOT starts_with(path, $2) AND workspace_id = $3 AND NOT archived",
         &ref_pattern, &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let ref_apps = sqlx::query_scalar!(
-        "SELECT DISTINCT path FROM app WHERE (policy::text LIKE $1 OR extra_perms::text LIKE $1) AND NOT path LIKE $2 AND workspace_id = $3",
+        "SELECT DISTINCT path FROM app WHERE (policy::text LIKE $1 OR extra_perms::text LIKE $1) AND NOT starts_with(path, $2) AND workspace_id = $3",
         &ref_pattern, &user_prefix, w_id
     ).fetch_all(db).await?;
 
     let ref_eval_datasets = sqlx::query_scalar!(
         "SELECT path FROM eval_dataset
-         WHERE scorers::text LIKE $1 AND NOT path LIKE $2 AND workspace_id = $3",
+         WHERE scorers::text LIKE $1 AND NOT starts_with(path, $2) AND workspace_id = $3",
         &ref_pattern,
         &user_prefix,
         w_id
@@ -345,13 +345,13 @@ async fn get_offboard_preview(
     .await?;
 
     let ref_resources = sqlx::query_scalar!(
-        "SELECT DISTINCT path FROM resource WHERE value::text LIKE $1 AND NOT path LIKE $2 AND workspace_id = $3",
+        "SELECT DISTINCT path FROM resource WHERE value::text LIKE $1 AND NOT starts_with(path, $2) AND workspace_id = $3",
         &ref_pattern, &user_prefix, w_id
     ).fetch_all(db).await?;
 
     // ---- Specific trigger warnings ----
     let http_triggers = sqlx::query_scalar!(
-        "SELECT COUNT(*) FROM http_trigger WHERE path LIKE $1 AND workspace_id = $2",
+        "SELECT COUNT(*) FROM http_trigger WHERE starts_with(path, $1) AND workspace_id = $2",
         &user_prefix,
         w_id
     )
@@ -360,7 +360,7 @@ async fn get_offboard_preview(
     .unwrap_or(0);
 
     let email_triggers = sqlx::query_scalar!(
-        "SELECT COUNT(*) FROM email_trigger WHERE path LIKE $1 AND workspace_id = $2",
+        "SELECT COUNT(*) FROM email_trigger WHERE starts_with(path, $1) AND workspace_id = $2",
         &user_prefix,
         w_id
     )
@@ -894,7 +894,7 @@ async fn offboard_user_from_workspace<'c>(
     let scripts_reassigned = sqlx::query_scalar!(
         r#"WITH updated AS (
             UPDATE script SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1')
-            WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
+            WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
         ) SELECT COUNT(*) FROM updated"#,
         &new_prefix,
@@ -922,24 +922,24 @@ async fn offboard_user_from_workspace<'c>(
                 (workspace_id, path, summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, labels, lock_error_logs, job_token_scopes)
             SELECT workspace_id, REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1'), summary, description, archived, extra_perms, dependency_job, tag, ws_error_handler_muted, dedicated_worker, timeout, visible_to_runner_only, on_behalf_of, on_behalf_of_email, concurrency_key, versions, value, schema, edited_by, edited_at, labels, lock_error_logs, job_token_scopes
                 FROM flow
-                WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
+                WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
         ) SELECT COUNT(*) FROM inserted"#,
         &new_prefix, username, w_id
     ).fetch_one(&mut **tx).await?.unwrap_or(0);
 
     sqlx::query!(
-        r#"UPDATE flow_version SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE flow_version SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        r#"UPDATE flow_node SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3 AND NOT EXISTS (SELECT 1 FROM flow_node d WHERE d.workspace_id = $3 AND d.hash_v2 = flow_node.hash_v2 AND d.path = REGEXP_REPLACE(flow_node.path, 'u/' || $2 || '/(.*)', $1 || '/\1'))"#,
+        r#"UPDATE flow_node SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3 AND NOT EXISTS (SELECT 1 FROM flow_node d WHERE d.workspace_id = $3 AND d.hash_v2 = flow_node.hash_v2 AND d.path = REGEXP_REPLACE(flow_node.path, 'u/' || $2 || '/(.*)', $1 || '/\1'))"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        "DELETE FROM flow WHERE path LIKE ('u/' || $1 || '/%') AND workspace_id = $2",
+        "DELETE FROM flow WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $2",
         username,
         w_id
     )
@@ -973,7 +973,7 @@ async fn offboard_user_from_workspace<'c>(
     let apps_reassigned = sqlx::query_scalar!(
         r#"WITH updated AS (
             UPDATE app SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1')
-            WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
+            WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
         ) SELECT COUNT(*) FROM updated"#,
         &new_prefix,
@@ -1012,7 +1012,7 @@ async fn offboard_user_from_workspace<'c>(
     // ---- raw_app (mirrors app paths) ----
     sqlx::query!(
         r#"UPDATE raw_app SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1')
-        WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix,
         username,
         w_id
@@ -1024,7 +1024,7 @@ async fn offboard_user_from_workspace<'c>(
     let resources_reassigned = sqlx::query_scalar!(
         r#"WITH updated AS (
             UPDATE resource SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1')
-            WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
+            WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
         ) SELECT COUNT(*) FROM updated"#,
         &new_prefix,
@@ -1052,7 +1052,7 @@ async fn offboard_user_from_workspace<'c>(
     let eval_datasets_reassigned = sqlx::query_scalar!(
         r#"WITH updated AS (
             UPDATE eval_dataset SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1')
-            WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
+            WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
         ) SELECT COUNT(*) FROM updated"#,
         &new_prefix,
@@ -1063,7 +1063,7 @@ async fn offboard_user_from_workspace<'c>(
     .await?
     .unwrap_or(0);
     sqlx::query!(
-        r#"UPDATE eval_experiment SET subject = jsonb_set(subject, '{path}', to_jsonb(REGEXP_REPLACE(subject->>'path', 'u/' || $2 || '/(.*)', $1 || '/\1'))) WHERE subject->>'path' LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE eval_experiment SET subject = jsonb_set(subject, '{path}', to_jsonb(REGEXP_REPLACE(subject->>'path', 'u/' || $2 || '/(.*)', $1 || '/\1'))) WHERE starts_with(subject->>'path', 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix,
         username,
         w_id
@@ -1073,12 +1073,12 @@ async fn offboard_user_from_workspace<'c>(
     sqlx::query!(
         r#"UPDATE eval_dataset SET scorers = COALESCE((
                 SELECT jsonb_agg(
-                    CASE WHEN elem->>'path' LIKE ('u/' || $2 || '/%')
+                    CASE WHEN starts_with(elem->>'path', 'u/' || $2 || '/')
                     THEN jsonb_set(elem, '{path}', to_jsonb(REGEXP_REPLACE(elem->>'path', 'u/' || $2 || '/(.*)', $1 || '/\1')))
                     ELSE elem END)
                 FROM jsonb_array_elements(scorers) elem), '[]'::jsonb)
            WHERE workspace_id = $3
-             AND EXISTS (SELECT 1 FROM jsonb_array_elements(scorers) e WHERE e->>'path' LIKE ('u/' || $2 || '/%'))"#,
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements(scorers) e WHERE starts_with(e->>'path', 'u/' || $2 || '/'))"#,
         &new_prefix,
         username,
         w_id
@@ -1093,7 +1093,7 @@ async fn offboard_user_from_workspace<'c>(
 
     let vault_secrets: Vec<(String, String)> = sqlx::query!(
         r#"SELECT path, value::text AS "value!" FROM variable
-           WHERE path LIKE ('u/' || $1 || '/%')
+           WHERE starts_with(path, 'u/' || $1 || '/')
            AND workspace_id = $2
            AND is_secret = true
            AND (value LIKE '$vault:%' OR value LIKE '$azure_kv:%')"#,
@@ -1124,7 +1124,7 @@ async fn offboard_user_from_workspace<'c>(
     let variables_reassigned = sqlx::query_scalar!(
         r#"WITH updated AS (
             UPDATE variable SET path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1')
-            WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
+            WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
         ) SELECT COUNT(*) FROM updated"#,
         &new_prefix,
@@ -1140,9 +1140,8 @@ async fn offboard_user_from_workspace<'c>(
         r#"WITH updated AS (
             UPDATE schedule SET
                 path = REGEXP_REPLACE(path, 'u/' || $2 || '/(.*)', $1 || '/\1'),
-                script_path = REGEXP_REPLACE(script_path, 'u/' || $2 || '/(.*)', $1 || '/\1'),
                 permissioned_as = $4
-            WHERE path LIKE ('u/' || $2 || '/%') AND workspace_id = $3
+            WHERE starts_with(path, 'u/' || $2 || '/') AND workspace_id = $3
             RETURNING 1
         ) SELECT COUNT(*) FROM updated"#,
         &new_prefix,
@@ -1156,7 +1155,7 @@ async fn offboard_user_from_workspace<'c>(
 
     sqlx::query!(
         r#"UPDATE schedule SET script_path = REGEXP_REPLACE(script_path, 'u/' || $2 || '/(.*)', $1 || '/\1')
-        WHERE script_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        WHERE starts_with(script_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
@@ -1175,9 +1174,8 @@ async fn offboard_user_from_workspace<'c>(
             "WITH updated AS ( \
                 UPDATE {table} SET \
                     path = REGEXP_REPLACE(path, 'u/' || $1 || '/(.*)', $2 || '/\\1'), \
-                    script_path = REGEXP_REPLACE(script_path, 'u/' || $1 || '/(.*)', $2 || '/\\1'), \
                     permissioned_as = $4 \
-                WHERE path LIKE ('u/' || $1 || '/%') AND workspace_id = $3 \
+                WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $3 \
                 RETURNING 1 \
             ) SELECT COUNT(*) FROM updated"
         ))
@@ -1191,7 +1189,7 @@ async fn offboard_user_from_workspace<'c>(
 
         sqlx::query(&format!(
             "UPDATE {table} SET script_path = REGEXP_REPLACE(script_path, 'u/' || $1 || '/(.*)', $2 || '/\\1') \
-             WHERE script_path LIKE ('u/' || $1 || '/%') AND workspace_id = $3"
+             WHERE starts_with(script_path, 'u/' || $1 || '/') AND workspace_id = $3"
         ))
         .bind(username)
         .bind(&new_prefix)
@@ -1223,27 +1221,27 @@ async fn offboard_user_from_workspace<'c>(
 
     // ---- Related path tables ----
     sqlx::query!(
-        r#"UPDATE native_trigger SET connection_path = REGEXP_REPLACE(connection_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE connection_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE native_trigger SET connection_path = REGEXP_REPLACE(connection_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(connection_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        r#"UPDATE workspace_integrations SET resource_path = REGEXP_REPLACE(resource_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE resource_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE workspace_integrations SET resource_path = REGEXP_REPLACE(resource_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(resource_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        r#"UPDATE workspace_runnable_dependencies SET flow_path = REGEXP_REPLACE(flow_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE flow_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE workspace_runnable_dependencies SET flow_path = REGEXP_REPLACE(flow_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(flow_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        r#"UPDATE workspace_runnable_dependencies SET app_path = REGEXP_REPLACE(app_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE app_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE workspace_runnable_dependencies SET app_path = REGEXP_REPLACE(app_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(app_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        r#"UPDATE workspace_runnable_dependencies SET runnable_path = REGEXP_REPLACE(runnable_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE runnable_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE workspace_runnable_dependencies SET runnable_path = REGEXP_REPLACE(runnable_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(runnable_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
@@ -1263,7 +1261,7 @@ async fn offboard_user_from_workspace<'c>(
     .await?;
 
     sqlx::query!(
-        r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE usage_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(usage_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
@@ -1289,19 +1287,19 @@ async fn offboard_user_from_workspace<'c>(
     }
 
     sqlx::query!(
-        r#"UPDATE dependency_map SET importer_path = REGEXP_REPLACE(importer_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE importer_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE dependency_map SET importer_path = REGEXP_REPLACE(importer_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(importer_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     sqlx::query!(
-        r#"UPDATE dependency_map SET imported_path = REGEXP_REPLACE(imported_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE imported_path LIKE ('u/' || $2 || '/%') AND workspace_id = $3"#,
+        r#"UPDATE dependency_map SET imported_path = REGEXP_REPLACE(imported_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(imported_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
     ).execute(&mut **tx).await?;
 
     // ---- Drafts (stale after path reassignment) ----
     let drafts_deleted = sqlx::query_scalar!(
         r#"WITH deleted AS (
-            DELETE FROM draft WHERE path LIKE ('u/' || $1 || '/%') AND workspace_id = $2
+            DELETE FROM draft WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $2
             RETURNING 1
         ) SELECT COUNT(*) FROM deleted"#,
         username,

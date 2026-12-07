@@ -2,6 +2,7 @@
 	import ResourceDescriptionField from '$lib/components/ResourceDescriptionField.svelte'
 	import { Button, Drawer, DrawerContent } from '$lib/components/common'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
+	import { isWorkspaceModels } from '$lib/components/copilot/workspaceModels'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
 	import Path from '$lib/components/Path.svelte'
 	import Label from '$lib/components/Label.svelte'
@@ -182,8 +183,9 @@
 			}
 			const tools = (cfg.tools ?? []) as AgentTool[]
 			const providerRef = cfg.provider?.resource
+			// Workspace models need no access to the key's resource.
 			const providerPath =
-				typeof providerRef === 'string' && providerRef
+				typeof providerRef === 'string' && providerRef && !isWorkspaceModels(providerRef)
 					? providerRef.replace(/^\$res:/, '').replace(/^res:\/\//, '')
 					: undefined
 			let providerOk = true

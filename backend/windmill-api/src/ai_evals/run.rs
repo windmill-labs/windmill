@@ -226,7 +226,7 @@ fn build_run_flow(
         }));
     }
 
-    Ok(serde_json::from_value(serde_json::json!({
+    let flow: windmill_common::flows::FlowValue = serde_json::from_value(serde_json::json!({
         "modules": [
             {
                 "id": CASES_NODE_ID,
@@ -243,7 +243,9 @@ fn build_run_flow(
             // After the loop, so every case has both answered and been scored by the time it runs.
             collect_module(experiment_id),
         ]
-    }))?)
+    }))?;
+    windmill_common::flows::check_no_flow_node_refs(&flow)?;
+    Ok(flow)
 }
 
 /// The agent step, reading its case from the iteration rather than from the flow's arguments.

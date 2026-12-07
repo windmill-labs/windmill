@@ -158,6 +158,27 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
 pub fn invalidate_workspace_from_cache(w_id: &str) {
     AUTH_CACHE.retain(|(workspace_id, _), _| workspace_id != w_id);
     crate::API_AUTHED_CACHE.retain(|(workspace_id, _, _), _| workspace_id != w_id);
+    // Keyed by job id alone, so all of it goes: no job of the freed workspace may stay live.
+    JOB_LIVE_CACHE.clear();
+}
+
+/// A read the caller's identity is built from (membership, role, groups, folders) failed. The
+/// request is refused with a server error rather than a 401, so clients retry instead of
+/// signing out, and nothing is cached: no identity may be built from a partial read.
+pub(crate) struct AuthLookupFailed;
+
+fn lookup_failed(
+    what: &str,
+    w_id: Option<&str>,
+    token: &str,
+    e: impl std::fmt::Display,
+) -> AuthLookupFailed {
+    tracing::error!(
+        workspace_id = w_id.unwrap_or(""),
+        token_prefix = %safe_token_prefix(token),
+        "could not read the caller's {what}, refusing the request: {e:#}"
+    );
+    AuthLookupFailed
 }
 
 #[derive(Clone)]
@@ -245,6 +266,8 @@ impl AuthCache {
     ) -> Option<OptJobAuthed> {
         self.get_opt_job_authed_lazy_ip(w_id, token, move || client_ip, log_ip_refusal)
             .await
+            .ok()
+            .flatten()
     }
 
     /// `client_ip` is resolved only for a token that has `allowed_ips`, so the hot path pays
@@ -256,8 +279,11 @@ impl AuthCache {
         token: &str,
         client_ip: impl FnOnce() -> Option<IpAddr>,
         on_refused: impl FnOnce(&str, Option<IpAddr>),
-    ) -> Option<OptJobAuthed> {
-        let mut opt_job_authed = self.get_opt_job_authed_inner(w_id.clone(), token).await?;
+    ) -> Result<Option<OptJobAuthed>, AuthLookupFailed> {
+        let Some(mut opt_job_authed) = self.get_opt_job_authed_inner(w_id.clone(), token).await?
+        else {
+            return Ok(None);
+        };
         // Checked per request, outside the cache: the cached identity carries the list, and each
         // request brings its own address.
         if let Some(allowed) = opt_job_authed.authed.allowed_ips.as_deref() {
@@ -267,7 +293,7 @@ impl AuthCache {
                     opt_job_authed.authed.token_prefix.as_deref().unwrap_or(""),
                     client_ip,
                 );
-                return None;
+                return Ok(None);
             }
         }
         // Single source of truth: mirror the resolved job_id onto the authed so
@@ -289,31 +315,34 @@ impl AuthCache {
         // so an account provisioned after the mint ends the guest session, and every
         // token derived from one, on its next request.
         if crate::scopes::has_guest_sentinel(opt_job_authed.authed.scopes.as_deref()) {
-            let Some(w_id) = w_id else { return None };
+            let Some(w_id) = w_id else { return Ok(None) };
             let email = &opt_job_authed.authed.email;
             match windmill_common::workspaces::guest_session_stands(&self.db, &w_id, email).await {
                 Ok(true) => {}
-                Ok(false) => return None,
+                Ok(false) => return Ok(None),
                 Err(e) => {
                     tracing::error!("guest session check failed for {w_id}: {e:#}");
-                    return None;
+                    return Ok(None);
                 }
             }
         }
-        Some(opt_job_authed)
+        Ok(Some(opt_job_authed))
     }
 
     async fn get_opt_job_authed_inner(
         &self,
         w_id: Option<String>,
         token: &str,
-    ) -> Option<OptJobAuthed> {
+    ) -> Result<Option<OptJobAuthed>, AuthLookupFailed> {
         // In no-auth mode there are no real tokens: resolve directly as the
         // admin superadmin so direct cache callers (e.g. get_all_runnables,
         // which re-validates the request token per workspace) don't reject the
         // fabricated token.
         if is_no_auth() {
-            return Some(OptJobAuthed { authed: no_auth_admin_authed(), job_id: None });
+            return Ok(Some(OptJobAuthed {
+                authed: no_auth_admin_authed(),
+                job_id: None,
+            }));
         }
         // Reject an oversized guest bearer before the cache key is built from it: the key
         // copies and hashes the whole token, so the cap should bound that work too. Log it
@@ -325,14 +354,14 @@ impl AuthCache {
                 "guest JWT refused: bearer is longer than {} bytes",
                 windmill_common::guest_jwt::MAX_GUEST_JWT_LEN
             );
-            return None;
+            return Ok(None);
         }
         let key = (
             w_id.as_ref().unwrap_or(&"".to_string()).to_string(),
             token.to_string(),
         );
         let s = AUTH_CACHE.get(&key).map(|c| c.to_owned());
-        match s {
+        Ok(match s {
             Some(ExpiringAuthCache { authed, expiry, job_id }) if expiry > chrono::Utc::now() => {
                 Some(OptJobAuthed { authed, job_id })
             }
@@ -372,7 +401,7 @@ impl AuthCache {
                 // A workspace-less route never accepts a guest JWT: the identity is
                 // pinned to the workspace its claim names, like a DB guest session.
                 let Some(w_id) = w_id.as_deref() else {
-                    return None;
+                    return Ok(None);
                 };
                 // Strip exactly one prefix: `trim_start_matches` would strip repeated prefixes,
                 // so `jwt_guest_jwt_guest_<jwt>` would reduce to a valid token that verifies and
@@ -387,7 +416,7 @@ impl AuthCache {
                         Ok(c) => c,
                         Err(e) => {
                             tracing::error!("guest JWT auth error for {w_id}: {e:#}");
-                            return None;
+                            return Ok(None);
                         }
                     };
                 // The app being in guest mode (guest_app_admits). The door re-reads the
@@ -401,10 +430,10 @@ impl AuthCache {
                 .await
                 {
                     Ok(true) => {}
-                    Ok(false) => return None,
+                    Ok(false) => return Ok(None),
                     Err(e) => {
                         tracing::error!("guest JWT admit check failed for {w_id}: {e:#}");
-                        return None;
+                        return Ok(None);
                     }
                 }
                 // Resolve on the lowercased email: accounts are stored lowercased, so a
@@ -416,17 +445,17 @@ impl AuthCache {
                 // never downgraded (the same rule as the signed-in guest mint).
                 match windmill_common::users::has_any_account(&self.db, &email).await {
                     Ok(false) => {}
-                    Ok(true) => return None,
+                    Ok(true) => return Ok(None),
                     Err(e) => {
                         tracing::error!("guest JWT account check failed: {e:#}");
-                        return None;
+                        return Ok(None);
                     }
                 }
                 // The instance allowance, checked and recorded transactionally. A stranger
                 // past the cap on a capped instance is refused here; a returning guest
                 // always passes. Recording an account holder is avoided by the check above.
                 if !admit_and_record_guest_jwt(&self.db, w_id, &email, &claims.app_path).await {
-                    return None;
+                    return Ok(None);
                 }
                 // guest_session_scopes already carries the sentinel, and it is the whole
                 // grant; a JWT has no label, so the sentinel is what governs it. It also
@@ -435,7 +464,7 @@ impl AuthCache {
                     Ok(s) => Some(s),
                     Err(e) => {
                         tracing::error!("guest JWT app_path cannot be scoped for {w_id}: {e:#}");
-                        return None;
+                        return Ok(None);
                     }
                 };
                 // The JWT's own expiry caps a token minted from this session. The auth
@@ -485,7 +514,7 @@ impl AuthCache {
                     Ok(claims) => {
                         if w_id.is_some_and(|w_id| !claims.allowed_in_workspace(&w_id)) {
                             tracing::error!("JWT auth error: workspace_id mismatch");
-                            return None;
+                            return Ok(None);
                         }
                         let is_session_token = is_session_label(claims.label.as_deref());
                         let (username_override, username_override_is_token_label) =
@@ -524,7 +553,7 @@ impl AuthCache {
                                 Ok(job_id) => Some(job_id),
                                 Err(_) => {
                                     tracing::error!("JWT auth error: job_id claim is not a uuid");
-                                    return None;
+                                    return Ok(None);
                                 }
                             },
                             None => None,
@@ -533,7 +562,7 @@ impl AuthCache {
                             chrono::Utc.timestamp_nanos(claims.exp as i64 * 1_000_000_000);
                         if let Some(job_id) = job_id {
                             if !job_token_job_live(&self.db, job_id).await {
-                                return None;
+                                return Ok(None);
                             }
                             expiry = expiry.min(chrono::Utc::now() + JOB_LIVE_TTL);
                         }
@@ -552,11 +581,17 @@ impl AuthCache {
             }
             _ => {
                 let t_hash = hash_token(token);
+                // A service-account session is bound to its workspace but also answers global
+                // routes (whoami, the workspace list) as its own email, which the UI needs. It is
+                // told apart by its owner, which no caller can set, not by its label alone, which
+                // `/users/tokens/create` does not reserve.
                 let user_o = sqlx::query!(
                     "UPDATE token SET last_used_at = now() WHERE
                         token_hash = $1
                         AND (expiration > NOW() OR expiration IS NULL)
-                        AND (workspace_id IS NULL OR workspace_id = $2)
+                        AND (workspace_id IS NULL OR workspace_id = $2
+                            OR ($2::text IS NULL AND owner IS NOT NULL
+                                AND starts_with(label, 'impersonation:')))
                     RETURNING owner, email, super_admin, scopes, label, read_only,
                         allowed_ips::text[] AS allowed_ips, admin",
                     t_hash,
@@ -602,18 +637,18 @@ impl AuthCache {
                                         } else {
                                             let row = sqlx::query!(
                                                 "SELECT is_admin, operator, workspace_role FROM usr where username = $1 AND \
-                                                 workspace_id = $2 AND disabled = false",
+                                                 workspace_id = $2 AND email = $3 AND disabled = false",
                                                 name,
-                                                &w_id.as_ref().unwrap()
+                                                &w_id.as_ref().unwrap(),
+                                                &email
                                             )
                                             .fetch_optional(&self.db)
                                             .await
-                                            .ok()
-                                            .flatten();
+                                            .map_err(|e| {
+                                                lookup_failed("membership", w_id.as_deref(), token, e)
+                                            })?;
                                             match row {
                                                 Some(r) => {
-                                                    // Fails closed: an unreadable role config
-                                                    // gates the member rather than freeing it.
                                                     let restricted =
                                                         windmill_common::roles::member_is_restricted_db(
                                                             &self.db,
@@ -622,7 +657,9 @@ impl AuthCache {
                                                             r.operator,
                                                         )
                                                         .await
-                                                        .unwrap_or(true);
+                                                        .map_err(|e| {
+                                                            lookup_failed("role", w_id.as_deref(), token, e)
+                                                        })?;
                                                     // A withheld admin acts as a member that
                                                     // is not restricted, not as an operator.
                                                     Some((
@@ -639,15 +676,27 @@ impl AuthCache {
                                             let groups =
                                                 get_groups_for_user(w_id, &name, &email, &self.db)
                                                     .await
-                                                    .ok()
-                                                    .unwrap_or_default();
+                                                    .map_err(|e| {
+                                                        lookup_failed(
+                                                            "groups",
+                                                            Some(w_id.as_str()),
+                                                            token,
+                                                            e,
+                                                        )
+                                                    })?;
 
                                             let folders = get_folders_for_user(
                                                 w_id, &name, &groups, &self.db,
                                             )
                                             .await
-                                            .ok()
-                                            .unwrap_or_default();
+                                            .map_err(|e| {
+                                                lookup_failed(
+                                                    "folders",
+                                                    Some(w_id.as_str()),
+                                                    token,
+                                                    e,
+                                                )
+                                            })?;
 
                                             Some(ApiAuthed {
                                                 email: email,
@@ -689,22 +738,24 @@ impl AuthCache {
                                             )
                                             .fetch_one(&self.db)
                                             .await
-                                            .ok()
-                                            .flatten()
+                                            .map_err(|e| {
+                                                lookup_failed("group", w_id.as_deref(), token, e)
+                                            })?
                                             .unwrap_or(false)
                                         };
 
                                         if group_exists {
                                             let groups = vec![name.to_string()];
                                             let folders = get_folders_for_user(
-                                                &w_id.unwrap(),
+                                                w_id.as_deref().unwrap(),
                                                 "",
                                                 &groups,
                                                 &self.db,
                                             )
                                             .await
-                                            .ok()
-                                            .unwrap_or_default();
+                                            .map_err(|e| {
+                                                lookup_failed("folders", w_id.as_deref(), token, e)
+                                            })?;
                                             Some(ApiAuthed {
                                                 email: email,
                                                 username: format!(
@@ -769,10 +820,11 @@ impl AuthCache {
                                     .map(|x| (x.username, x.is_admin, x.operator, x.workspace_role))
                                     .fetch_optional(&self.db)
                                     .await
-                                    .unwrap_or(Some(("error".to_string(), false, false, None)));
+                                    .map_err(|e| {
+                                        lookup_failed("membership", w_id.as_deref(), token, e)
+                                    })?;
                                     let row_o = match row_o {
                                         Some((username, is_admin, operator, workspace_role)) => {
-                                            // Fails closed, as above.
                                             let restricted =
                                                 windmill_common::roles::member_is_restricted_db(
                                                     &self.db,
@@ -781,7 +833,9 @@ impl AuthCache {
                                                     operator,
                                                 )
                                                 .await
-                                                .unwrap_or(true);
+                                                .map_err(|e| {
+                                                    lookup_failed("role", w_id.as_deref(), token, e)
+                                                })?;
                                             Some((
                                                 username,
                                                 is_admin,
@@ -800,18 +854,20 @@ impl AuthCache {
                                                 &self.db,
                                             )
                                             .await
-                                            .ok()
-                                            .unwrap_or_default();
+                                            .map_err(|e| {
+                                                lookup_failed("groups", w_id.as_deref(), token, e)
+                                            })?;
 
                                             let folders = get_folders_for_user(
-                                                &w_id.unwrap(),
+                                                w_id.as_deref().unwrap(),
                                                 &username,
                                                 &groups,
                                                 &self.db,
                                             )
                                             .await
-                                            .ok()
-                                            .unwrap_or_default();
+                                            .map_err(|e| {
+                                                lookup_failed("folders", w_id.as_deref(), token, e)
+                                            })?;
                                             Some(ApiAuthed {
                                                 email,
                                                 username,
@@ -987,7 +1043,7 @@ impl AuthCache {
                     None
                 }
             }
-        }
+        })
     }
 }
 
@@ -1563,6 +1619,12 @@ pub async fn resolve_opt_job_authed(
                     |prefix, ip| ip_refused = Some((prefix.to_string(), ip)),
                 )
                 .await;
+            let Ok(resolved) = resolved else {
+                return Err((
+                    Error::InternalErr("Could not resolve the caller, retry later".to_string()),
+                    parts,
+                ));
+            };
             if let Some((prefix, ip)) = ip_refused {
                 if parts.extensions.get::<IpRefusalLogged>().is_none() {
                     log_ip_refusal(&prefix, ip);

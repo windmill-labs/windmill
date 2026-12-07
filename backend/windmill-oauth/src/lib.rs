@@ -80,6 +80,16 @@ pub struct ClientWithScopes {
     pub shares_client_credentials: bool,
     /// [`OAuthClient::pkce`] resolved; only the login flow reads it.
     pub pkce: bool,
+    /// Set on a login client whose entry has a [`OAuthClient::logout_url`].
+    pub sso_logout: Option<SsoLogout>,
+}
+
+/// Where Windmill's sign-out sends a user who signed in through this provider
+/// (OIDC RP-initiated logout).
+#[derive(Debug, Clone)]
+pub struct SsoLogout {
+    pub url: String,
+    pub client_id: String,
 }
 
 /// Map of OAuth client names to their configurations
@@ -386,6 +396,14 @@ pub struct OAuthClient {
     /// `true` when a provider is first set up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pkce: Option<bool>,
+    /// The provider's `end_session_endpoint`. When set, signing out of Windmill also
+    /// signs a user who logged in through this provider out of it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "windmill_common::utils::empty_as_none"
+    )]
+    pub logout_url: Option<String>,
 }
 
 impl OAuthClient {
@@ -479,6 +497,10 @@ pub struct TokenResponse {
     #[serde(serialize_with = "helpers::serialize_space_delimited_vec")]
     #[serde(default)]
     pub scope: Option<Vec<Scope>>,
+    /// Returned by OIDC providers when the `openid` scope was requested. Read by the SSO
+    /// login only; never serialized, so connect responses don't hand it on.
+    #[serde(default, skip_serializing)]
+    pub id_token: Option<String>,
 }
 
 /// Slack team info from OAuth v2 response
@@ -684,6 +706,7 @@ pub async fn build_client_credentials_oauth_client(
         share_client_credentials: None,
         signing_secret: None,
         pkce: None,
+        logout_url: None,
     };
 
     let base_url = (**BASE_URL.load()).clone();
@@ -921,6 +944,115 @@ pub async fn resolve_cc_token_url(
              OAuth provider or an instance entry that enables the client_credentials grant"
         ))),
     }
+}
+
+/// Remembers which provider a browser signed in through, and its ID token, for
+/// [`take_sso_login`]. Scoped to the logout route so it rides on no other request, which
+/// also keeps it off session renewal: it outlives the session instead of following it.
+/// Every other login clears it ([`clear_sso_logout_cookie`]), and the logout checks it
+/// against the account (see [`SsoLogin::email`]).
+const SSO_LOGOUT_COOKIE: &str = "wm_sso_logout";
+const SSO_LOGOUT_COOKIE_PATH: &str = "/api/auth/logout";
+const SSO_LOGOUT_COOKIE_DAYS: i64 = 400;
+/// Leaves room for the client name under the 4096-byte cookie limit; a longer ID token
+/// is dropped and the logout goes out without `id_token_hint`.
+const MAX_ID_TOKEN_LEN: usize = 3500;
+
+fn sso_logout_cookie(value: String) -> Cookie<'static> {
+    let mut cookie = Cookie::new(SSO_LOGOUT_COOKIE, value);
+    cookie.set_path(SSO_LOGOUT_COOKIE_PATH);
+    cookie.set_http_only(true);
+    cookie.set_secure(IS_SECURE.load(std::sync::atomic::Ordering::Relaxed));
+    cookie.set_same_site(Some(tower_cookies::cookie::SameSite::Lax));
+    cookie
+}
+
+pub fn set_sso_logout_cookie(
+    cookies: &Cookies,
+    client_name: &str,
+    email: &str,
+    id_token: Option<&str>,
+) {
+    let id_token = id_token.filter(|t| {
+        t.len() <= MAX_ID_TOKEN_LEN
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    });
+    let value = format!(
+        "{}:{}:{}",
+        hex::encode(client_name),
+        hex::encode(email),
+        id_token.unwrap_or_default()
+    );
+    let mut cookie = sso_logout_cookie(value);
+    cookie.set_max_age(tower_cookies::cookie::time::Duration::days(
+        SSO_LOGOUT_COOKIE_DAYS,
+    ));
+    cookies.add(cookie);
+}
+
+/// Every new login but the SSO one that sets the cookie again: the cookie must describe
+/// how the browser is signed in now, and only session renewal may keep it.
+/// A login request never carries the cookie (its path is the logout route), so this sends
+/// an expired one rather than `remove`, which only expires cookies the request carried.
+pub fn clear_sso_logout_cookie(cookies: &Cookies) {
+    let mut cookie = sso_logout_cookie(String::new());
+    cookie.make_removal();
+    cookies.add(cookie);
+}
+
+/// What [`set_sso_logout_cookie`] remembered.
+pub struct SsoLogin {
+    client_name: String,
+    /// The cookie may be left from an earlier login in the same browser: only follow it
+    /// when the account signing out is the one that signed in through the provider.
+    pub email: String,
+    id_token: Option<String>,
+}
+
+/// Clears the cookie [`set_sso_logout_cookie`] set and returns what it held.
+pub fn take_sso_login(cookies: &Cookies) -> Option<SsoLogin> {
+    let value = cookies.get(SSO_LOGOUT_COOKIE)?.value().to_string();
+    cookies.remove(sso_logout_cookie(String::new()));
+    let mut parts = value.splitn(3, ':');
+    let mut unhex = || String::from_utf8(hex::decode(parts.next()?).ok()?).ok();
+    let client_name = unhex()?;
+    let email = unhex()?;
+    let id_token = parts.next().filter(|t| !t.is_empty()).map(str::to_string);
+    Some(SsoLogin { client_name, email, id_token })
+}
+
+impl SsoLogin {
+    /// The provider's logout URL (OIDC RP-initiated logout), when its entry still has a
+    /// `logout_url`.
+    pub fn logout_url(&self, base_url: &str) -> Option<String> {
+        let logout = OAUTH_CLIENTS
+            .load()
+            .logins
+            .get(&self.client_name)?
+            .sso_logout
+            .clone()?;
+        Some(sso_logout_url(&logout, base_url, self.id_token.as_deref())?.to_string())
+    }
+}
+
+fn sso_logout_url(logout: &SsoLogout, base_url: &str, id_token: Option<&str>) -> Option<Url> {
+    let mut url = Url::parse(&logout.url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("client_id", &logout.client_id);
+        q.append_pair(
+            "post_logout_redirect_uri",
+            &format!("{}/user/login", base_url.trim_end_matches('/')),
+        );
+        if let Some(t) = id_token {
+            q.append_pair("id_token_hint", t);
+        }
+    }
+    Some(url)
 }
 
 /// Exchange authorization code for tokens
@@ -1685,6 +1817,26 @@ mod tests {
         // an override, so neither is reported as instance-templated.
         assert!(!is_instance_templated_cc(CC_REGISTRY, "visma"));
         assert!(!is_instance_templated_cc(CC_REGISTRY, "my_custom_thing"));
+    }
+
+    #[test]
+    fn sso_logout_url_keeps_provider_params_and_refuses_non_web_schemes() {
+        let logout = |url: &str| SsoLogout { url: url.to_string(), client_id: "wm".to_string() };
+        let url = sso_logout_url(
+            &logout("https://idp.example.com/logout?ui_locales=fr"),
+            "https://wm.example.com/",
+            Some("a.b.c"),
+        )
+        .unwrap();
+        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["ui_locales"], "fr");
+        assert_eq!(q["client_id"], "wm");
+        assert_eq!(
+            q["post_logout_redirect_uri"],
+            "https://wm.example.com/user/login"
+        );
+        assert_eq!(q["id_token_hint"], "a.b.c");
+        assert!(sso_logout_url(&logout("javascript:alert(1)"), "https://wm", None).is_none());
     }
 
     #[test]
