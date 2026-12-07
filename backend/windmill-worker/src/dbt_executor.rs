@@ -1344,6 +1344,7 @@ pub(crate) async fn prepare_project(
             .filter(|l| l.engine == descriptor.engine().as_str())
             .and_then(|l| l.adapter_version.as_deref())
             .filter(|v| !v.is_empty()),
+        job_dir,
         job_id,
         w_id,
         conn,
