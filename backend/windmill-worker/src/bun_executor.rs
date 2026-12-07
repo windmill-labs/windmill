@@ -899,7 +899,7 @@ fn expand_npmrc_value(value: &str, home: &str, envs: &HashMap<String, String>) -
 /// names one: the worker's env, its HOME config, and `registry_file`, the job dir file the
 /// worker just wrote from the registry settings. Any other `.npmrc` or `bunfig.toml` in the
 /// job dir is the job's own and is never read for mounts.
-fn install_ca_mounts(
+pub(crate) fn install_ca_mounts(
     job_dir: &str,
     registry_file: Option<&str>,
     home: &str,
