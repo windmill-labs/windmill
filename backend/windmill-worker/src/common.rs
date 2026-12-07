@@ -2016,18 +2016,23 @@ pub(crate) struct NsjailTmp {
 
 impl NsjailTmp {
     pub(crate) fn mount_block(&self) -> String {
+        self.mount().0
+    }
+
+    /// The mount block, and the directory backing it when it is on disk.
+    fn mount(&self) -> (String, Option<String>) {
         let Some(root) = &self.disk_root else {
-            return tmpfs_mount_block(&self.size_bytes);
+            return (tmpfs_mount_block(&self.size_bytes), None);
         };
         let dir = format!("{root}/{}", uuid::Uuid::new_v4().simple());
         match std::fs::create_dir(&dir) {
-            Ok(()) => bind_mount_block(&dir),
+            Ok(()) => (bind_mount_block(&dir), Some(dir)),
             Err(e) => {
                 tracing::error!(
                     "Failed to create nsjail disk-backed /tmp at {dir}: {e:?}; \
                      falling back to tmpfs for this jail."
                 );
-                tmpfs_mount_block(&self.size_bytes)
+                (tmpfs_mount_block(&self.size_bytes), None)
             }
         }
     }
@@ -2040,6 +2045,19 @@ pub(crate) async fn resolve_nsjail_tmp(job_dir: &str) -> NsjailTmp {
         .as_deref()
         .map(|v| v.eq_ignore_ascii_case(NSJAIL_TMP_BACKING_DISK))
         .unwrap_or(false);
+    resolve_nsjail_tmp_backing(job_dir, disk_backed).await
+}
+
+/// The `/tmp` of a dedicated worker's long-lived jail: on the worker's disk whatever the
+/// `nsjail_tmp_backing` setting, since what its jobs leave there adds up over the life of
+/// the process instead of going with each job. Returns the mount block and the directory
+/// backing it, for the caller to remove when the process ends.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_nsjail_tmp(job_dir: &str) -> (String, Option<String>) {
+    resolve_nsjail_tmp_backing(job_dir, true).await.mount()
+}
+
+async fn resolve_nsjail_tmp_backing(job_dir: &str, disk_backed: bool) -> NsjailTmp {
     let size_bytes = resolve_nsjail_tmpfs_size_bytes().await;
     let tmpfs = |size_bytes| NsjailTmp { size_bytes, disk_root: None };
     if !disk_backed {

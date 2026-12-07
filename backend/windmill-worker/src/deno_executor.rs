@@ -981,7 +981,7 @@ pub(crate) async fn build_import_map(
 }
 
 #[cfg(feature = "private")]
-use crate::dedicated_worker_oss::{dedicated_envars, DedicatedCommand};
+use crate::dedicated_worker_oss::DedicatedCommand;
 #[cfg(feature = "private")]
 use crate::{dedicated_worker_oss::handle_dedicated_process, JobCompletedSender};
 /// Generate the dedicated worker wrapper for Deno.
@@ -1163,9 +1163,28 @@ pub async fn start_worker(
     )
     .await;
     let context_envs = build_envs_map(context.to_vec()).await;
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
 
     {
         let wrapper_content = generate_dedicated_worker_wrapper(inner_content)?;
+        // Jailed, the script's env is set by a module, as for a regular sandboxed job: on
+        // deno's process it would also configure the runtime itself.
+        let wrapper_content = if jailed {
+            let proxy_envs = crate::job_proxy_envs();
+            let module_envs: HashMap<String, String> = envs
+                .iter()
+                .filter(|(k, _)| {
+                    !proxy_envs.iter().any(|(p, _)| *p == k.as_str())
+                        && !context_envs.contains_key(*k)
+                        && !common_deno_proc_envs.contains_key(*k)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            write_file(job_dir, "wm_envs.ts", &deno_env_module(&module_envs)?)?;
+            format!("import \"./wm_envs.ts\";\n{wrapper_content}")
+        } else {
+            wrapper_content
+        };
         write_file(job_dir, "wrapper.ts", &wrapper_content)?;
     }
 
@@ -1174,9 +1193,16 @@ pub async fn start_worker(
     let import_map = format!("{job_dir}/import_map.json");
     let reload = format!("--reload={base_internal_url}");
     let wrapper = format!("{job_dir}/wrapper.ts");
-    let mut deno_args = vec!["run", "--no-check", "--import-map", &import_map, &reload];
+    let mut deno_args = vec!["run", "--no-check"];
+    if jailed
+        && !DENO_FLAGS
+            .as_ref()
+            .is_some_and(|flags| deno_flags_choose_config(flags))
+    {
+        deno_args.push("--no-config");
+    }
+    deno_args.extend_from_slice(&["--import-map", &import_map, &reload]);
     deno_args.extend_from_slice(DENO_UNSTABLE_ARGS);
-    let jailed = cfg!(unix) && is_sandboxing_enabled();
     let allow_read = format!(
         "--allow-read=./,{}/,{}",
         deno_cache_dir(w_id),
@@ -1202,7 +1228,8 @@ pub async fn start_worker(
     let mut common_deno_proc_envs = common_deno_proc_envs;
     let cmd = if jailed {
         common_deno_proc_envs.insert("HOME".to_string(), job_dir.to_string());
-        let cmd = DedicatedCommand::jailed(&DENO_PATH, deno_args)?;
+        let mut cmd = DedicatedCommand::jailed(&DENO_PATH, deno_args)?;
+        let tmp_mount = cmd.jail_tmp(job_dir).await;
         write_file(
             job_dir,
             "run.config.proto",
@@ -1222,15 +1249,9 @@ pub async fn start_worker(
                 .replace("{SHARED_MOUNT}", "")
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                 .replace("#{DEV}", DEV_CONF_NSJAIL)
-                .replace(
-                    "{TMP_MOUNT_BLOCK}",
-                    &resolve_nsjail_tmp_mount_block(job_dir).await,
-                )
+                .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
                 .replace("{TIMEOUT}", "0")
-                .replace(
-                    "{ENVARS}",
-                    &dedicated_envars(&envs, [&context_envs, &common_deno_proc_envs]),
-                ),
+                .replace("{ENVARS}", ""),
         )?;
         cmd
     } else {

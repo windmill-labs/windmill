@@ -11,6 +11,48 @@ pub struct DedicatedCommand {
     pub program: String,
     pub args: Vec<String>,
     pub envs: std::collections::HashMap<String, String>,
+    /// The jail's `/tmp` on the worker's disk, removed with the command, once the process
+    /// it started has exited.
+    tmp_dir: Option<String>,
+}
+
+#[cfg(feature = "private")]
+impl Drop for DedicatedCommand {
+    fn drop(&mut self) {
+        let Some(dir) = self.tmp_dir.take() else {
+            return;
+        };
+        let remove = move || {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("could not remove the dedicated worker's /tmp at {dir}: {e}");
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(remove)),
+            Err(_) => remove(),
+        }
+    }
+}
+
+/// With sandboxing on, a dedicated process only ever runs in a jail. Where nsjail cannot run
+/// one, none is started and the worker stays up, reporting no nsjail isolation: the jobs it
+/// would have handed over run as regular jobs, which need the jail as well and fail.
+#[cfg(feature = "private")]
+pub(crate) fn dedicated_jail_unavailable() -> bool {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let unavailable =
+        cfg!(unix) && crate::is_sandboxing_enabled() && crate::NSJAIL_AVAILABLE.is_none();
+    if unavailable && !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(
+            "sandboxing is on but nsjail ({}) cannot run a jail on this worker: no dedicated \
+             worker process is started, and the jobs of its dedicated scripts and flows run as \
+             regular jobs, which fail for the same reason",
+            crate::NSJAIL_PATH.as_str()
+        );
+    }
+    unavailable
 }
 
 #[cfg(feature = "private")]
@@ -20,7 +62,7 @@ impl DedicatedCommand {
         args: Vec<String>,
         envs: std::collections::HashMap<String, String>,
     ) -> Self {
-        Self { program: program.to_string(), args, envs }
+        Self { program: program.to_string(), args, envs, tmp_dir: None }
     }
 
     /// `run.config.proto` in `job_dir` is the profile. A sandboxed worker never starts the
@@ -54,7 +96,15 @@ impl DedicatedCommand {
             program: crate::NSJAIL_PATH.to_string(),
             args: nsjail_args,
             envs: Default::default(),
+            tmp_dir: None,
         })
+    }
+
+    /// The profile's `/tmp` mount block, kept by this command for removal.
+    pub(crate) async fn jail_tmp(&mut self, job_dir: &str) -> String {
+        let (block, dir) = crate::common::dedicated_nsjail_tmp(job_dir).await;
+        self.tmp_dir = dir;
+        block
     }
 
     pub fn args(&self) -> Vec<&str> {
@@ -118,4 +168,29 @@ pub async fn delete_dedicated_worker_tokens(
     _db: &windmill_common::db::DB,
 ) -> windmill_common::error::Result<(u64, bool)> {
     Ok((0, false))
+}
+
+#[cfg(all(test, feature = "private"))]
+mod tests {
+    use super::DedicatedCommand;
+
+    #[tokio::test]
+    async fn dedicated_jail_tmp_is_on_disk_and_removed_with_the_command() {
+        let job_dir = tempfile::tempdir().unwrap();
+        let job_dir = job_dir.path().to_str().unwrap();
+        let mut cmd = DedicatedCommand::direct("python3", vec![], Default::default());
+        let block = cmd.jail_tmp(job_dir).await;
+        let dir = cmd.tmp_dir.clone().expect("a /tmp on disk");
+        assert!(dir.starts_with(&format!("{job_dir}/jail_tmp/")));
+        assert!(block.contains(&format!("src: \"{dir}\"")) && block.contains("is_bind: true"));
+        std::fs::write(format!("{dir}/left_by_a_job"), "x").unwrap();
+        drop(cmd);
+        for _ in 0..100 {
+            if !std::path::Path::new(&dir).exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{dir} was not removed");
+    }
 }

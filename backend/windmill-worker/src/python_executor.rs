@@ -3758,8 +3758,9 @@ const RUN_PROFILE_RLIMIT_CPU: &str = "rlimit_cpu: 1000";
 
 /// The command of a dedicated python process running `wrapper` from `job_dir`, whose
 /// `modules` (paths relative to `job_dir`, the first being the main script) it imports.
-/// Jailed, the run profile binds them under `/tmp`, sets no time or CPU limit, and gives
-/// the process `additional_python_paths` read-only as its `PYTHONPATH`.
+/// Jailed, the run profile binds them under a `/tmp` on the worker's disk, sets no time,
+/// CPU, address-space or file-size limit, and gives the process `additional_python_paths`
+/// read-only as its `PYTHONPATH`.
 #[cfg(feature = "private")]
 pub(crate) async fn dedicated_python_command<'a>(
     job_dir: &str,
@@ -3775,8 +3776,16 @@ pub(crate) async fn dedicated_python_command<'a>(
     if !(cfg!(unix) && is_sandboxing_enabled()) {
         return Ok(DedicatedCommand::direct(python_path, args, envs));
     }
-    let cmd = DedicatedCommand::jailed(python_path, args)?;
+    let mut cmd = DedicatedCommand::jailed(python_path, args)?;
     touch_job_io_files(job_dir)?;
+    let tmp_mount = cmd.jail_tmp(job_dir).await;
+    // Sized for one job, not for a process serving the script's jobs, with a /tmp on disk,
+    // for days: lifted unless the operator set one.
+    let lifted = |env_override: Option<&'static str>| {
+        env_override
+            .filter(|v| !v.trim().is_empty())
+            .or(Some("unlimited"))
+    };
     let bind = |src: &str, dst: &str| {
         format!(
             "mount {{\n    src: {}\n    dst: {}\n    is_bind: true\n}}\n",
@@ -3802,11 +3811,11 @@ pub(crate) async fn dedicated_python_command<'a>(
             .replace(RUN_PROFILE_RLIMIT_CPU, "rlimit_cpu_type: INF")
             .replace(
                 "{RLIMIT_AS}",
-                &render_nsjail_rlimit_as(NSJAIL_PY_RLIMIT_AS_MB.as_deref(), 4096),
+                &render_nsjail_rlimit_as(lifted(NSJAIL_PY_RLIMIT_AS_MB.as_deref()), 4096),
             )
             .replace(
                 "{RLIMIT_FSIZE}",
-                &render_nsjail_rlimit_fsize(NSJAIL_RLIMIT_FSIZE_MB.as_deref(), 1000),
+                &render_nsjail_rlimit_fsize(lifted(NSJAIL_RLIMIT_FSIZE_MB.as_deref()), 1000),
             )
             .replace("{JOB_DIR}", job_dir)
             .replace("{PY_INSTALL_DIR}", &*PY_INSTALL_DIR)
@@ -3827,10 +3836,7 @@ pub(crate) async fn dedicated_python_command<'a>(
             )
             .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
             .replace("#{DEV}", DEV_CONF_NSJAIL)
-            .replace(
-                "{TMP_MOUNT_BLOCK}",
-                &resolve_nsjail_tmp_mount_block(job_dir).await,
-            )
+            .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
             .replace("{TIMEOUT}", "0")
             .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
     )?;
