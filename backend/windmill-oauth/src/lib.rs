@@ -948,8 +948,9 @@ pub async fn resolve_cc_token_url(
 
 /// Remembers which provider a browser signed in through, and its ID token, for
 /// [`take_sso_login`]. Scoped to the logout route so it rides on no other request, which
-/// also keeps it off session renewal: it outlives the session instead of following it, and
-/// the logout checks it against the account (see [`SsoLogin::email`]).
+/// also keeps it off session renewal: it outlives the session instead of following it.
+/// Every other login clears it ([`clear_sso_logout_cookie`]), and the logout checks it
+/// against the account (see [`SsoLogin::email`]).
 const SSO_LOGOUT_COOKIE: &str = "wm_sso_logout";
 const SSO_LOGOUT_COOKIE_PATH: &str = "/api/auth/logout";
 const SSO_LOGOUT_COOKIE_DAYS: i64 = 400;
@@ -987,6 +988,16 @@ pub fn set_sso_logout_cookie(
     cookie.set_max_age(tower_cookies::cookie::time::Duration::days(
         SSO_LOGOUT_COOKIE_DAYS,
     ));
+    cookies.add(cookie);
+}
+
+/// Every new login but the SSO one that sets the cookie again: the cookie must describe
+/// how the browser is signed in now, and only session renewal may keep it.
+/// A login request never carries the cookie (its path is the logout route), so this sends
+/// an expired one rather than `remove`, which only expires cookies the request carried.
+pub fn clear_sso_logout_cookie(cookies: &Cookies) {
+    let mut cookie = sso_logout_cookie(String::new());
+    cookie.make_removal();
     cookies.add(cookie);
 }
 

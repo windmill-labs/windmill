@@ -3328,7 +3328,8 @@ async fn refresh_token(
     }
     let super_admin = account.is_some_and(|a| a.super_admin);
 
-    let new_token = create_session_token(
+    // Renewal, not a new login: keeps the browser's SSO logout cookie.
+    let new_token = new_session_token(
         &authed.email,
         super_admin,
         authed.scopes.as_deref(),
@@ -3363,7 +3364,27 @@ lazy_static::lazy_static! {
     static ref INVALIDATE_OLD_SESSIONS: bool = std::env::var("INVALIDATE_OLD_SESSIONS").ok().unwrap_or_else(|| String::new()).parse::<bool>().unwrap_or(false);
 }
 
+/// A new login: the browser's earlier SSO login no longer describes how it is signed in.
 pub async fn create_session_token<'c>(
+    email: &str,
+    super_admin: bool,
+    scopes: Option<&[String]>,
+    read_only: bool,
+    tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
+    cookies: Cookies,
+) -> Result<String> {
+    forget_sso_login(&cookies);
+    new_session_token(email, super_admin, scopes, read_only, tx, cookies).await
+}
+
+fn forget_sso_login(cookies: &Cookies) {
+    #[cfg(feature = "oauth2")]
+    windmill_oauth::clear_sso_logout_cookie(cookies);
+    #[cfg(not(feature = "oauth2"))]
+    let _ = cookies;
+}
+
+async fn new_session_token<'c>(
     email: &str,
     super_admin: bool,
     scopes: Option<&[String]>,
@@ -3549,6 +3570,7 @@ pub async fn create_guest_session_token<'c>(
     )
     .await?;
 
+    forget_sso_login(&cookies);
     set_session_cookie(&cookies, &token, *GUEST_SESSION_VALIDITY_SECONDS);
     Ok(token)
 }
