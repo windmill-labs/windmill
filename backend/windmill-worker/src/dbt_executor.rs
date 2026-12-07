@@ -810,11 +810,9 @@ pub(crate) async fn dbt_dep(
         resolve_selection(&prepared, &descriptor, &inv, &mut ctx, job_id, w_id, &conn).await?;
     let manifest = read_manifest(&prepared.project_dir).await?;
     let manifest_digest = digest(
-        &tokio::fs::read_to_string(
-            prepared
-                .project_dir
-                .join(ARTIFACTS_DIR)
-                .join("manifest.json"),
+        &read_job_file(
+            &prepared.project_dir,
+            Path::new(ARTIFACTS_DIR).join("manifest.json"),
         )
         .await
         .unwrap_or_default(),
@@ -1545,7 +1543,7 @@ async fn resolve_env(
 }
 
 async fn package_lock_digest(project_dir: &Path) -> error::Result<Option<String>> {
-    match tokio::fs::read_to_string(project_dir.join("package-lock.yml")).await {
+    match read_job_file(project_dir, "package-lock.yml").await {
         Ok(lock) => Ok(Some(digest(&lock))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::internal_err(format!(
@@ -1617,9 +1615,8 @@ async fn install_packages(
     // setting, and assuming the default means a project that moved it gets no
     // cache at all: the publish finds nothing to copy and every job resolves
     // its dependencies over the network again.
-    let target = p
-        .project_dir
-        .join(packages_install_path(&p.project_dir, &p.template_env()).await?);
+    let install_path = packages_install_path(&p.project_dir, &p.template_env()).await?;
+    let target = p.project_dir.join(&install_path);
     let cached = expected_lock_digest.map(|lock| {
         PathBuf::from(&*DBT_CACHE_DIR)
             .join("packages")
@@ -1686,7 +1683,9 @@ async fn install_packages(
             ));
         }
     }
-    if target.exists() {
+    // `dbt deps` ran in the jail, so the tree is cached only when it is a real
+    // directory of the job, not a link to one elsewhere.
+    if is_real_job_dir(&p.project_dir, Path::new(&install_path)).await {
         let cached = PathBuf::from(&*DBT_CACHE_DIR)
             .join("packages")
             .join(package_cache_key(&key, &resolved_lock_digest));
@@ -1733,6 +1732,7 @@ async fn publish_to_cache(
     )
     .await
     .is_err()
+        || !links_stay_inside_blocking(&staging).await
         || strip_git_remotes(&staging).await.is_err()
         || tokio::fs::rename(&staging, cached).await.is_err()
     {
@@ -1756,10 +1756,38 @@ async fn strip_git_remotes(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copy a job-directory file read as `open_job_file` reads it into `to`, a path
+/// the worker owns.
+async fn copy_job_file(root: &Path, rel: &Path, to: &Path) -> std::io::Result<u64> {
+    let mut from = open_job_file(root, rel).await?;
+    let mut to = tokio::fs::File::create(to).await?;
+    tokio::io::copy(&mut from, &mut to).await
+}
+
+async fn links_stay_inside_blocking(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || links_stay_inside(&dir).unwrap_or(false))
+        .await
+        .unwrap_or(false)
+}
+
+/// Rewrites `.git/config` only as a regular file under a real `.git` directory;
+/// a link at either refuses the tree rather than being followed.
 async fn strip_git_remote(dir: &Path) -> std::io::Result<()> {
-    let config = dir.join(".git").join("config");
-    if !config.exists() {
-        return Ok(());
+    let git = dir.join(".git");
+    match tokio::fs::symlink_metadata(&git).await {
+        Ok(m) if m.is_dir() => {}
+        Ok(m) if m.is_file() => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => return Err(not_a_regular_file()),
+        Err(e) => return Err(e),
+    }
+    let config = git.join("config");
+    match tokio::fs::symlink_metadata(&config).await {
+        Ok(m) if m.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => return Err(not_a_regular_file()),
+        Err(e) => return Err(e),
     }
     let content = tokio::fs::read_to_string(&config).await?;
     let mut out = String::with_capacity(content.len());
@@ -2024,6 +2052,139 @@ async fn fresh_dir(dir: &Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dir).await
 }
 
+fn not_a_regular_file() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "not a regular file of the job directory",
+    )
+}
+
+/// Open `root/rel` for reading without following a link at any component below
+/// `root`. The jailed dbt phases can write the whole job directory, so what they
+/// leave there is read as a regular file or not at all: anything else, a link
+/// included, reads as `NotFound`, which every caller already handles as a
+/// missing artifact.
+pub(crate) async fn open_job_file(root: &Path, rel: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut at = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(c) = components.next() {
+        let std::path::Component::Normal(c) = c else {
+            return Err(not_a_regular_file());
+        };
+        at.push(c);
+        if components.peek().is_some() && !tokio::fs::symlink_metadata(&at).await?.is_dir() {
+            return Err(not_a_regular_file());
+        }
+    }
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    // NONBLOCK so a FIFO cannot hold the open; it is then refused below.
+    #[cfg(unix)]
+    opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    let f = opts.open(&at).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => e,
+        // ELOOP: the last component is a link.
+        _ => not_a_regular_file(),
+    })?;
+    if !f.metadata().await?.is_file() {
+        return Err(not_a_regular_file());
+    }
+    Ok(f)
+}
+
+pub(crate) async fn read_job_file(root: &Path, rel: impl AsRef<Path>) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut s = String::new();
+    open_job_file(root, rel.as_ref())
+        .await?
+        .read_to_string(&mut s)
+        .await?;
+    Ok(s)
+}
+
+/// `root/rel` as a directory the worker may write into. A component that is not
+/// a real directory is unlinked and recreated, never followed.
+pub(crate) async fn real_job_dir(root: &Path, rel: &Path) -> std::io::Result<PathBuf> {
+    let mut at = root.to_path_buf();
+    for c in rel.components() {
+        let std::path::Component::Normal(c) = c else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a plain relative path", rel.display()),
+            ));
+        };
+        at.push(c);
+        match tokio::fs::symlink_metadata(&at).await {
+            Ok(m) if m.is_dir() => continue,
+            Ok(_) => tokio::fs::remove_file(&at).await?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        tokio::fs::create_dir(&at).await?;
+    }
+    Ok(at)
+}
+
+/// Create `dir/name` afresh for writing. Whatever entry was there is removed
+/// first, and `create_new` refuses rather than follows one that reappears.
+pub(crate) async fn create_job_file(dir: &Path, name: &str) -> std::io::Result<tokio::fs::File> {
+    let path = dir.join(name);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(m) if m.is_dir() => tokio::fs::remove_dir_all(&path).await?,
+        Ok(_) => tokio::fs::remove_file(&path).await?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+}
+
+/// Whether `root/rel` is a directory reached through real directories only.
+async fn is_real_job_dir(root: &Path, rel: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    for c in rel.components() {
+        let std::path::Component::Normal(c) = c else {
+            return false;
+        };
+        at.push(c);
+        match tokio::fs::symlink_metadata(&at).await {
+            Ok(m) if m.is_dir() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether every link in the tree at `root` stays inside it: its target is
+/// relative and descends only (no `..`, no root). Each step then lands on a real
+/// directory of the tree or on another such link, so no chain of them leaves it.
+fn links_stay_inside(root: &Path) -> std::io::Result<bool> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            let ty = e.file_type()?;
+            if ty.is_symlink() {
+                let target = std::fs::read_link(e.path())?;
+                if !target.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                }) {
+                    return Ok(false);
+                }
+            } else if ty.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Where a workspace warehouse name points: its resource path and, if the
 /// workspace names one, its target.
 async fn resolve_warehouse(
@@ -2252,7 +2413,7 @@ fn render_env_vars(value: &str, env: &HashMap<String, String>) -> String {
 /// dbt takes the profile to use from `dbt_project.yml`, so a rendered
 /// `profiles.yml` has to answer to that name rather than one of our choosing.
 async fn project_profile_name(project_dir: &Path, env: &HashMap<String, String>) -> String {
-    let Ok(content) = tokio::fs::read_to_string(project_dir.join("dbt_project.yml")).await else {
+    let Ok(content) = read_job_file(project_dir, "dbt_project.yml").await else {
         return FALLBACK_PROFILE_NAME.to_string();
     };
     serde_yml::from_str::<serde_yml::Value>(&content)
@@ -2278,7 +2439,7 @@ async fn packages_install_path(
     env: &HashMap<String, String>,
 ) -> error::Result<String> {
     const DEFAULT: &str = "dbt_packages";
-    let Ok(content) = tokio::fs::read_to_string(project_dir.join("dbt_project.yml")).await else {
+    let Ok(content) = read_job_file(project_dir, "dbt_project.yml").await else {
         return Ok(DEFAULT.to_string());
     };
     let declared = serde_yml::from_str::<serde_yml::Value>(&content)
@@ -3283,8 +3444,11 @@ async fn run_show(
 }
 
 async fn read_run_results(project_dir: &Path) -> Vec<DbtNodeResult> {
-    let Ok(content) =
-        tokio::fs::read_to_string(project_dir.join(ARTIFACTS_DIR).join("run_results.json")).await
+    let Ok(content) = read_job_file(
+        project_dir,
+        Path::new(ARTIFACTS_DIR).join("run_results.json"),
+    )
+    .await
     else {
         return vec![];
     };
@@ -4244,8 +4408,7 @@ async fn run_dbt_parse(
 pub(crate) async fn read_manifest(
     project_dir: &Path,
 ) -> error::Result<windmill_common::dbt_manifest::Manifest> {
-    let path = project_dir.join(ARTIFACTS_DIR).join("manifest.json");
-    let content = tokio::fs::read_to_string(&path)
+    let content = read_job_file(project_dir, Path::new(ARTIFACTS_DIR).join("manifest.json"))
         .await
         .map_err(|e| Error::internal_err(format!("dbt produced no manifest.json: {e}")))?;
     serde_json::from_str(&content)
@@ -4357,10 +4520,12 @@ async fn save_run_state(
     // The durable copy, so a retry works from any worker of the group. Only
     // `run_results.json`: the manifest is a pure function of what `identity`
     // already pins, so the resuming worker re-derives it with a `dbt parse`.
-    let results =
-        tokio::fs::read_to_string(p.project_dir.join(ARTIFACTS_DIR).join("run_results.json"))
-            .await
-            .ok();
+    let results = read_job_file(
+        &p.project_dir,
+        Path::new(ARTIFACTS_DIR).join("run_results.json"),
+    )
+    .await
+    .ok();
     // No `run_results.json` means nothing resumable happened — cancelled, timed
     // out, dead before dbt wrote one. The previous run's state must not stay
     // authoritative, or `dbt retry` resumes ITS failed nodes, which are not what
@@ -4441,9 +4606,13 @@ async fn save_run_state(
         return abandon_local().await;
     }
     for f in ["run_results.json", "manifest.json"] {
-        if tokio::fs::copy(p.project_dir.join(ARTIFACTS_DIR).join(f), staging.join(f))
-            .await
-            .is_err()
+        if copy_job_file(
+            &p.project_dir,
+            &Path::new(ARTIFACTS_DIR).join(f),
+            &staging.join(f),
+        )
+        .await
+        .is_err()
         {
             tokio::fs::remove_dir_all(&staging).await.ok();
             return abandon_local().await;
@@ -4702,7 +4871,8 @@ async fn restore_from_db(
         return Err(nothing_to_retry());
     }
     write_state_dir(
-        &p.project_dir.join(ARTIFACTS_DIR),
+        &p.project_dir,
+        ARTIFACTS_DIR,
         Some(&row.run_results),
         StateManifest::None,
     )
@@ -4943,7 +5113,8 @@ async fn restore_run_state(
     // `run_results.json` went missing rebuilds nothing and reports success. The
     // manifest has no such copy, so a failure there falls back to a `dbt parse`.
     let needs_parse = !write_state_dir(
-        &p.project_dir.join(ARTIFACTS_DIR),
+        &p.project_dir,
+        ARTIFACTS_DIR,
         Some(&saved_results),
         StateManifest::CopyOf(snapshot.join("manifest.json")),
     )
@@ -5035,8 +5206,11 @@ async fn job_is_canceled(job_id: &Uuid, conn: &Connection) -> bool {
 
 /// Whether the artifacts in the job directory still name something to retry.
 async fn current_results_are_retryable(p: &PreparedProject) -> bool {
-    match tokio::fs::read_to_string(p.project_dir.join(ARTIFACTS_DIR).join("run_results.json"))
-        .await
+    match read_job_file(
+        &p.project_dir,
+        Path::new(ARTIFACTS_DIR).join("run_results.json"),
+    )
+    .await
     {
         Ok(s) => has_retryable_node(&s),
         Err(_) => false,
@@ -5833,6 +6007,78 @@ mod tests {
             std::fs::read_to_string(host.join("profiles.yml")).unwrap(),
             "host file"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_state_is_read_and_written_as_regular_files_only() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("host");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::write(host.join("manifest.json"), "host file").unwrap();
+        let job = root.path().join("job");
+        let target = job.join(ARTIFACTS_DIR);
+        std::fs::create_dir_all(&target).unwrap();
+        let manifest = Path::new(ARTIFACTS_DIR).join("manifest.json");
+
+        std::fs::write(target.join("manifest.json"), "{}").unwrap();
+        assert_eq!(read_job_file(&job, &manifest).await.unwrap(), "{}");
+
+        // A linked file, and a linked directory above a regular one.
+        std::fs::remove_file(target.join("manifest.json")).unwrap();
+        symlink(host.join("manifest.json"), target.join("manifest.json")).unwrap();
+        let e = read_job_file(&job, &manifest).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&target).unwrap();
+        symlink(&host, &target).unwrap();
+        let e = read_job_file(&job, &manifest).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+
+        // Writing replaces the linked directory, then the linked file, in place.
+        crate::dbt_state::write_state_dir(
+            &job,
+            ARTIFACTS_DIR,
+            Some("results"),
+            crate::dbt_state::StateManifest::Bytes("manifest".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
+        std::fs::remove_file(target.join("run_results.json")).unwrap();
+        symlink(host.join("manifest.json"), target.join("run_results.json")).unwrap();
+        crate::dbt_state::write_state_dir(
+            &job,
+            ARTIFACTS_DIR,
+            Some("results"),
+            crate::dbt_state::StateManifest::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("run_results.json")).unwrap(),
+            "results"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host.join("manifest.json")).unwrap(),
+            "host file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_package_trees_keep_their_links_inside() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let pkgs = root.path().join("dbt_packages");
+        std::fs::create_dir_all(pkgs.join("a/macros")).unwrap();
+        symlink("macros", pkgs.join("a/m")).unwrap();
+        assert!(links_stay_inside(&pkgs).unwrap());
+        symlink("../../..", pkgs.join("a/macros/up")).unwrap();
+        assert!(!links_stay_inside(&pkgs).unwrap());
+        std::fs::remove_file(pkgs.join("a/macros/up")).unwrap();
+        symlink("/etc", pkgs.join("a/abs")).unwrap();
+        assert!(!links_stay_inside(&pkgs).unwrap());
     }
 
     // The jail profile is protobuf text format, and the project path and the
