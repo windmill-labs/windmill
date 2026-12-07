@@ -1128,6 +1128,8 @@ async fn delete_variable(
     check_proper_path(path)?;
 
     check_scopes(&authed, || format!("variables:write:{}", path))?;
+    // Deleting a variable deletes its linked resource.
+    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -1300,6 +1302,8 @@ async fn delete_variables_bulk(
     for path in &request.paths {
         check_scopes(&authed, || format!("variables:write:{}", path))?;
     }
+    let paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
+    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -1520,6 +1524,16 @@ async fn update_variable(
     if let Some(npath) = ns.path.as_deref() {
         check_scopes(&authed, || format!("variables:write:{}", npath))?;
         check_proper_path(npath)?;
+        // A rename moves the linked resource along.
+        if npath != path {
+            crate::resources::require_admin_for_settings_resources(
+                &authed,
+                &w_id,
+                &[path, npath],
+                &db,
+            )
+            .await?;
+        }
     }
     let authed = maybe_refresh_folders(&path, &w_id, authed, &db).await;
 

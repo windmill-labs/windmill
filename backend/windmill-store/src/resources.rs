@@ -1331,6 +1331,7 @@ async fn create_resource(
         }
     }
     let authed = maybe_refresh_folders(&resource.path, &w_id, authed, &db).await;
+    require_admin_for_settings_resources(&authed, &w_id, &[&resource.path], &db).await?;
 
     authorize_azure_devops_reference(
         &authed,
@@ -1533,6 +1534,7 @@ async fn delete_resource(
     let path = path.to_path();
 
     check_scopes(&authed, || format!("resources:write:{}", path))?;
+    require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
 
     // Ahead of the deploy rules: nothing is deployed at a draft-only path, so
     // gating this discard on them would strand the row in a protected workspace.
@@ -2005,6 +2007,8 @@ async fn delete_resources_bulk(
     for path in &request.paths {
         check_scopes(&authed, || format!("resources:write:{}", path))?;
     }
+    let paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
+    require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -2191,6 +2195,8 @@ async fn update_resource(
         check_scopes(&authed, || format!("resources:write:{}", npath))?;
         check_proper_path(npath)?;
     }
+    let paths: Vec<&str> = std::iter::once(path).chain(ns.path.as_deref()).collect();
+    require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
     if let Some(nrt) = ns.resource_type.as_deref() {
         check_proper_type_name(nrt)?;
     }
@@ -2546,6 +2552,7 @@ async fn update_resource_value(
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:write:{}", path))?;
     check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
+    require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
     set_resource_value(
         &authed,
         &db,
@@ -3055,6 +3062,7 @@ async fn restore_resource_version(
     tx.commit().await?;
 
     check_scopes(&authed, || format!("resources:write:{}", row.path))?;
+    require_admin_for_settings_resources(&authed, &w_id, &[&row.path], &db).await?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -4609,6 +4617,42 @@ async fn resolve_azure_devops_url(
     .await?;
 
     Ok(url.replace(placeholder, &token))
+}
+
+/// Refuse a non-admin change to a resource a workspace setting names (a dbt warehouse, a data
+/// table, Windmill AI, DuckLake, object storage, git sync), or in `admins` an instance setting.
+/// Such a resource is used on the workspace's behalf, so it stays the admin's to edit, as the
+/// setting itself is.
+pub async fn require_admin_for_settings_resources<'e>(
+    authed: &ApiAuthed,
+    w_id: &str,
+    paths: &[&str],
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let named = sqlx::query_scalar!(
+        r#"SELECT p AS "path!" FROM unnest($2::text[]) AS p WHERE EXISTS (
+            SELECT 1 FROM workspace_settings s WHERE s.workspace_id = $1 AND jsonb_path_exists(
+                jsonb_build_array(s.ai_config, s.datatable, s.dbt_warehouses, s.ducklake,
+                    s.large_file_storage, s.git_sync),
+                '$.** ? (@ == $p || @ == $r)', jsonb_build_object('p', p, 'r', '$res:' || p)))
+        OR ($1 = 'admins' AND EXISTS (
+            SELECT 1 FROM global_settings g WHERE jsonb_path_exists(g.value,
+                '$.** ? (@ == $p || @ == $r)', jsonb_build_object('p', p, 'r', '$res:' || p))))
+        LIMIT 1"#,
+        w_id,
+        paths as &[&str],
+    )
+    .fetch_optional(db)
+    .await?;
+    match named {
+        Some(path) => Err(Error::PermissionDenied(format!(
+            "{path} is configured in the workspace settings; only an admin can modify it"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Gate writing an `AZURE_DEVOPS_TOKEN(...)` reference into a resource value.

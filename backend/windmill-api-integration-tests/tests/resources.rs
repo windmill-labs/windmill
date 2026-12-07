@@ -1159,3 +1159,91 @@ async fn test_mcp_client_get_job_and_logs(db: Pool<Postgres>) -> anyhow::Result<
     client.cancel().await?;
     Ok(())
 }
+
+/// A resource a workspace setting names is the admin's to change, even under a path its owner
+/// otherwise writes.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_settings_named_resource_is_admin_only(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let post = |token: &str, path: &str, body: serde_json::Value| {
+        client()
+            .post(format!("{base}/{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+    };
+
+    for path in ["u/test-user-2/wh", "u/test-user-2/other"] {
+        let resp = post(
+            "SECRET_TOKEN_2",
+            "resources/create",
+            json!({ "path": path, "resource_type": "postgresql", "value": { "host": "a" } }),
+        )
+        .await?;
+        assert_eq!(resp.status(), 201, "create {path}: {}", resp.text().await?);
+    }
+    let resp = post(
+        "SECRET_TOKEN",
+        "workspaces/edit_dbt_warehouses",
+        json!({ "dbt_warehouses": { "main": { "resource_path": "u/test-user-2/wh" } } }),
+    )
+    .await?;
+    assert_eq!(resp.status(), 200, "settings: {}", resp.text().await?);
+
+    let value = json!({ "value": { "host": "b" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/wh",
+        value.clone(),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "owner edits named: {}",
+        resp.text().await?
+    );
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update/u/test-user-2/other",
+        json!({ "path": "u/test-user-2/wh" }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "rename onto named: {}",
+        resp.text().await?
+    );
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/other",
+        value.clone(),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "owner edits other: {}",
+        resp.text().await?
+    );
+    let resp = post(
+        "SECRET_TOKEN",
+        "resources/update_value/u/test-user-2/wh",
+        value,
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "admin edits named: {}",
+        resp.text().await?
+    );
+
+    Ok(())
+}
