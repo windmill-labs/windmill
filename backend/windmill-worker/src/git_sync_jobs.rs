@@ -311,10 +311,10 @@ fn format_change_list(items: &[ChangedItem]) -> String {
         let mut lines = Vec::new();
         for item in section {
             let l = line(item);
-            if l.len() > budget {
+            let Some(left) = budget.checked_sub(l.len() + 1) else {
                 break;
-            }
-            budget -= l.len() + 1;
+            };
+            budget = left;
             lines.push(l);
         }
         let omitted = section.len() - lines.len();
