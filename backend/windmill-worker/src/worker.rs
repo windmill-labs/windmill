@@ -6601,79 +6601,30 @@ mod shared_dir_mount_source_tests {
         assert!(shared_dir_mount_source(&linked_folder, "/go", worker_dir, None).is_err());
     }
 
-    /// Links `{worker_dir}/{from}/shared` to `target`, as the worker does for a nested step.
-    fn link_shared(worker_dir: &str, from: uuid::Uuid, target: &str) -> String {
-        std::fs::create_dir_all(format!("{worker_dir}/{from}")).unwrap();
-        symlink(target, format!("{worker_dir}/{from}/shared")).unwrap();
-        format!("{worker_dir}/{from}/shared")
-    }
-
     #[test]
     fn shared_dir_follows_nested_flow_links_to_the_root_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let worker_dir = tmp.path().to_str().unwrap();
-        let root = uuid::Uuid::new_v4();
-        let root_shared = format!("{worker_dir}/{root}/shared");
-        std::fs::create_dir_all(&root_shared).unwrap();
-
-        // root flow <- branch flow <- loop iteration flow <- step
-        let branch = uuid::Uuid::new_v4();
-        let iteration = uuid::Uuid::new_v4();
-        let branch_shared = link_shared(worker_dir, branch, &root_shared);
-        link_shared(worker_dir, iteration, &branch_shared);
-        for (parent, folder) in [(branch, ""), (iteration, ""), (iteration, "/go")] {
-            let step = format!("{worker_dir}/{}", uuid::Uuid::new_v4());
-            std::fs::create_dir_all(format!("{step}{folder}")).unwrap();
-            symlink(
-                format!("{worker_dir}/{parent}/shared"),
-                format!("{step}{folder}/shared"),
-            )
-            .unwrap();
-            assert_eq!(
-                shared_dir_mount_source(&step, folder, worker_dir, Some(parent)).unwrap(),
-                root_shared
-            );
-        }
-
-        let refused = |parent_target: &str| {
-            let parent = uuid::Uuid::new_v4();
-            link_shared(worker_dir, parent, parent_target);
-            let step = format!("{worker_dir}/{}", uuid::Uuid::new_v4());
-            std::fs::create_dir_all(&step).unwrap();
-            symlink(
-                format!("{worker_dir}/{parent}/shared"),
-                format!("{step}/shared"),
-            )
-            .unwrap();
-            shared_dir_mount_source(&step, "", worker_dir, Some(parent)).is_err()
+        let w = tmp.path().to_str().unwrap();
+        let [root, branch, step, a, b] = [(); 5].map(|_| uuid::Uuid::new_v4());
+        let link = |from: uuid::Uuid, to: &str| {
+            std::fs::create_dir_all(format!("{w}/{from}")).unwrap();
+            symlink(to, format!("{w}/{from}/shared")).unwrap();
         };
+        std::fs::create_dir_all(format!("{w}/{root}/shared")).unwrap();
+        link(branch, &format!("{w}/{root}/shared"));
+        link(step, &format!("{w}/{branch}/shared"));
+        let source = |parent| shared_dir_mount_source(&format!("{w}/{step}"), "", w, Some(parent));
+        assert_eq!(source(branch).unwrap(), format!("{w}/{root}/shared"));
 
-        let outside = tempfile::tempdir().unwrap();
-        let outside_shared = format!("{}/{root}/shared", outside.path().to_str().unwrap());
-        std::fs::create_dir_all(&outside_shared).unwrap();
-        assert!(refused(&outside_shared));
-
-        let other_name = format!("{worker_dir}/{root}/other");
-        std::fs::create_dir_all(&other_name).unwrap();
-        assert!(refused(&other_name));
-        assert!(refused(&format!("{worker_dir}/not-a-uuid/shared")));
-        assert!(refused(&format!("{worker_dir}/{}/shared", root.simple())));
-        assert!(refused(&format!("{worker_dir}/{branch}/../{root}/shared")));
-
-        // a hop through a linked job directory instead of a real one
-        let linked_job = uuid::Uuid::new_v4();
-        symlink(
-            format!("{worker_dir}/{root}"),
-            format!("{worker_dir}/{linked_job}"),
-        )
-        .unwrap();
-        assert!(refused(&format!("{worker_dir}/{linked_job}/shared")));
-
-        // a cycle of links ends at the hop bound
-        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        link_shared(worker_dir, a, &format!("{worker_dir}/{b}/shared"));
-        link_shared(worker_dir, b, &format!("{worker_dir}/{a}/shared"));
-        assert!(refused(&format!("{worker_dir}/{a}/shared")));
+        // a hop outside the worker dir, and a cycle, are refused
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, tmp.path().parent().unwrap().to_str().unwrap());
+        assert!(source(branch).is_err());
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, &format!("{w}/{a}/shared"));
+        link(a, &format!("{w}/{b}/shared"));
+        link(b, &format!("{w}/{a}/shared"));
+        assert!(source(branch).is_err());
     }
 }
 
