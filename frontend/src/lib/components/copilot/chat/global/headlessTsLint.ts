@@ -34,6 +34,8 @@ const TYPES_DEADLINE_MS = 20_000
 const WORKER_DEADLINE_MS = 20_000
 
 let ata: ReturnType<typeof setupTypeAcquisition> | undefined
+let ataBytes = 0
+const ATA_RENEW_BYTES = 3_000_000
 let queue: Promise<unknown> = Promise.resolve()
 
 /** Type-checks code with the TypeScript worker the editor uses, on a model of its own that is
@@ -94,15 +96,24 @@ async function lint(
  * editor registers them. Workspace script imports are left out: see `uncheckedImports`. */
 async function acquireTypes(code: string, language: TsLintLanguage): Promise<true> {
 	if (language === 'nativets') return true
-	ata ??= setupTypeAcquisition({
-		projectName: 'Windmill',
-		root: '',
-		depsParser: (c) => parseTypescriptDeps(c).filter((d) => !isTypescriptRelativePath(d)),
-		delegate: {
-			receivedFile: (content, path) => typescriptDefaults.addExtraLib(content, 'file://' + path),
-			localFile: () => {}
-		}
-	})
+	// An instance stops downloading past its 5 MB budget (`isOverlimit`), which a long session
+	// reaches; replace it before then. Not one per lint: each setup clears the download queue
+	// that open editors share.
+	if (!ata || ataBytes > ATA_RENEW_BYTES) {
+		ataBytes = 0
+		ata = setupTypeAcquisition({
+			projectName: 'Windmill',
+			root: '',
+			depsParser: (c) => parseTypescriptDeps(c).filter((d) => !isTypescriptRelativePath(d)),
+			delegate: {
+				receivedFile: (content, path) => {
+					ataBytes += content.length
+					typescriptDefaults.addExtraLib(content, 'file://' + path)
+				},
+				localFile: () => {}
+			}
+		})
+	}
 	if (language === 'bun') await ata('import "bun-types"')
 	await ata(code)
 	// Registered libs reach the worker on a timer; let it fire before asking for diagnostics.
