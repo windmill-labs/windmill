@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.903.0](https://github.com/windmill-labs/windmill/compare/v1.902.5...v1.903.0) (2026-12-07)
+
+
+### Features
+
+* add DISABLE_DENO to turn the Deno runtime off on an instance ([#12962](https://github.com/windmill-labs/windmill/issues/12962)) ([2a70d08](https://github.com/windmill-labs/windmill/commit/2a70d08ae7a1a0cc0800012442e00ca8e9151db3))
+
+
+### Bug Fixes
+
+* read job output files as regular files and sync volumes from their own directory ([#12967](https://github.com/windmill-labs/windmill/issues/12967)) ([504bfc6](https://github.com/windmill-labs/windmill/commit/504bfc6409a3bb3d97fac730c2cd3215daef3ec8))
+* resolve R dependencies from the parsed package list ([#12966](https://github.com/windmill-labs/windmill/issues/12966)) ([687e5d4](https://github.com/windmill-labs/windmill/commit/687e5d4132862a853b283329ffb87a2275f88c91))
+* use a fixed environment for dependency install steps ([#12965](https://github.com/windmill-labs/windmill/issues/12965)) ([2071952](https://github.com/windmill-labs/windmill/commit/2071952f27d3752918f67be6ac5ea005dba8bc85))
+
 ## [1.902.5](https://github.com/windmill-labs/windmill/compare/v1.902.4...v1.902.5) (2026-12-07)
 
 
