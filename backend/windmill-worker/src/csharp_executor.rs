@@ -11,7 +11,7 @@ use windmill_parser_csharp::parse_csharp_reqs;
 #[cfg(feature = "csharp")]
 use itertools::Itertools;
 #[cfg(feature = "csharp")]
-use tokio::{fs::File, io::AsyncReadExt, process::Command};
+use tokio::process::Command;
 #[cfg(feature = "csharp")]
 use windmill_common::worker::write_file;
 
@@ -26,9 +26,10 @@ use windmill_queue::CanceledBy;
 #[cfg(feature = "csharp")]
 use crate::{
     common::{
-        build_command_with_isolation, check_executor_binary_exists, create_args_and_out_file,
-        ensure_regular_job_files, get_reserved_variables, read_result, resolve_nsjail_timeout,
-        resolve_nsjail_tmp_mount_block, script_envars, start_child_process, DEV_CONF_NSJAIL,
+        build_command_with_isolation, check_executor_binary_exists, copy_regular_file,
+        create_args_and_out_file, ensure_regular_job_files, get_reserved_variables,
+        read_regular_file, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
+        script_envars, start_child_process, JobStagingDir, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang,
     handle_child::handle_child,
@@ -49,6 +50,17 @@ use crate::SYSTEM_ROOT;
 const CSHARP_BUILD_OUTPUT: &str = "out/Main";
 #[cfg(all(windows, feature = "csharp"))]
 const CSHARP_BUILD_OUTPUT: &str = "out/Main.exe";
+
+/// Properties the build is published with. The restore that precedes the build takes them
+/// too, as they pick the runtime the restored assets are resolved for: `publish` infers the
+/// runtime of a single-file app on its own, `restore` only when told to.
+#[cfg(feature = "csharp")]
+const CSHARP_PUBLISH_PROPERTIES: &[&str] = &[
+    "-p:UseCurrentRuntimeIdentifier=true",
+    "-p:SelfContained=false",
+    "-p:PublishSingleFile=true",
+    "-p:IncludeNativeLibrariesForSelfExtract=true",
+];
 
 #[cfg(feature = "csharp")]
 const NSJAIL_CONFIG_RUN_CSHARP_CONTENT: &str = include_str!("../nsjail/run.csharp.config.proto");
@@ -119,6 +131,42 @@ pub async fn generate_nuget_lockfile(
 ) -> error::Result<String> {
     check_executor_binary_exists("dotnet", DOTNET_PATH.as_str(), "C#")?;
 
+    let staging = JobStagingDir::new(job_dir, "csharp-restore").await?;
+    let (reqs, _) = parse_csharp_reqs(code);
+    write_cs_proj(&staging.path, reqs)?;
+    restore_cs_proj(
+        job_id,
+        mem_peak,
+        canceled_by,
+        &staging.path,
+        conn,
+        worker_name,
+        w_id,
+        occupancy_metrics,
+        &["--use-lock-file"],
+    )
+    .await?;
+
+    read_regular_file(&staging.entry("packages.lock.json")).await
+}
+
+/// Runs `dotnet restore` in `dir`, which holds only the project file, its lock file and the
+/// registry config, filling the shared package cache. It runs outside any jail: restore
+/// imports no package build logic, and the switches below keep MSBuild from importing the
+/// `Directory.Build.*`, `.rsp` and `global.json` files it would otherwise look up in the
+/// directories above `dir`, such as module files written to the job dir.
+#[cfg(feature = "csharp")]
+async fn restore_cs_proj(
+    job_id: &Uuid,
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    dir: &str,
+    conn: &Connection,
+    worker_name: &str,
+    w_id: &str,
+    occupancy_metrics: &mut OccupancyMetrics,
+    extra_args: &[&str],
+) -> error::Result<()> {
     if let Some(nuget_config) = read_ee_registry_with_workspace_override(
         NUGET_CONFIG.read().await.clone(),
         "nuget_config",
@@ -130,20 +178,24 @@ pub async fn generate_nuget_lockfile(
     .await
     {
         if !nuget_config.trim().is_empty() {
-            write_file(job_dir, "nuget.config", &nuget_config)?;
+            write_file(dir, "nuget.config", &nuget_config)?;
         }
     }
+    // The host takes the first global.json found walking up from the working directory.
+    write_file(dir, "global.json", "{}")?;
 
-    let (reqs, lines_to_remove) = parse_csharp_reqs(code);
+    let mut args = vec![
+        "restore",
+        "-noAutoResponse",
+        "-p:ImportDirectoryBuildProps=false",
+        "-p:ImportDirectoryBuildTargets=false",
+        "-p:ImportDirectoryPackagesProps=false",
+    ];
+    args.extend_from_slice(extra_args);
 
-    gen_cs_proj(code, job_dir, reqs, lines_to_remove)?;
-
-    // `dotnet restore` resolves and downloads packages but does not import their
-    // MSBuild `build/*.targets`, so it runs no package code — only `dotnet publish`
-    // (jailed below) does — so it runs unsandboxed.
-    let mut gen_lockfile_cmd = Command::new(DOTNET_PATH.as_str());
-    gen_lockfile_cmd
-        .current_dir(job_dir)
+    let mut restore_cmd = Command::new(DOTNET_PATH.as_str());
+    restore_cmd
+        .current_dir(dir)
         .env("DOTNET_CLI_HOME", &*CSHARP_CACHE_DIR)
         .env("NUGET_PACKAGES", format!("{}/nuget", *CSHARP_CACHE_DIR))
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "true")
@@ -154,12 +206,11 @@ pub async fn generate_nuget_lockfile(
         .env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
         .env("MSBUILDDISABLENODEREUSE", "1")
         .env("DOTNET_ROOT", DOTNET_ROOT.as_str())
-        .args(vec!["restore", "--use-lock-file"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    gen_lockfile_cmd
-        .env("SystemRoot", SYSTEM_ROOT.as_str())
+    restore_cmd
         .env("SystemRoot", SYSTEM_ROOT.as_str())
         .env(
             "TMP",
@@ -181,14 +232,13 @@ pub async fn generate_nuget_lockfile(
                 .unwrap_or_else(|_| format!("{}\\AppData\\Local", HOME_ENV.as_str())),
         );
 
-    let gen_lockfile_process =
-        start_child_process(gen_lockfile_cmd, DOTNET_PATH.as_str(), true).await?;
-    handle_child(
+    let restore_process = start_child_process(restore_cmd, DOTNET_PATH.as_str(), true).await?;
+    let res = handle_child(
         job_id,
         conn,
         mem_peak,
         canceled_by,
-        gen_lockfile_process,
+        restore_process,
         false,
         worker_name,
         w_id,
@@ -199,19 +249,15 @@ pub async fn generate_nuget_lockfile(
         None,
         None,
     )
-    .await?;
+    .await;
 
-    if let Err(e) = std::fs::remove_file(Path::new(job_dir).join("nuget.config")) {
+    // The registry config can carry feed credentials, which the build does not need.
+    if let Err(e) = std::fs::remove_file(Path::new(dir).join("nuget.config")) {
         if e.kind() != io::ErrorKind::NotFound {
             Err(anyhow!("Error erasing nuget.config: {}", e))?;
         }
     }
-
-    let path_lock = format!("{job_dir}/packages.lock.json");
-    let mut file = File::open(path_lock).await?;
-    let mut req_content = String::new();
-    file.read_to_string(&mut req_content).await?;
-    Ok(req_content)
+    res.map(|_| ())
 }
 
 #[cfg(not(feature = "csharp"))]
@@ -230,14 +276,7 @@ pub async fn generate_nuget_lockfile(
 }
 
 #[cfg(feature = "csharp")]
-fn gen_cs_proj(
-    code: &str,
-    job_dir: &str,
-    reqs: Vec<(String, Option<String>)>,
-    lines_to_remove: Vec<usize>,
-) -> anyhow::Result<()> {
-    let code = remove_lines_from_text(code, lines_to_remove);
-
+fn write_cs_proj(dir: &str, reqs: Vec<(String, Option<String>)>) -> anyhow::Result<()> {
     let pkgs = reqs
         .into_iter()
         .map(|(pkg, vrsion_o)| {
@@ -261,7 +300,7 @@ fn gen_cs_proj(
 
     let target_framework = DOTNET_TARGET_FRAMEWORK.as_str();
     write_file(
-        job_dir,
+        dir,
         "Main.csproj",
         &format!(
             r#"<Project Sdk="Microsoft.NET.Sdk">
@@ -277,8 +316,13 @@ fn gen_cs_proj(
 "#
         ),
     )?;
+    Ok(())
+}
 
-    write_file(job_dir, "Script.cs", code.as_str())?;
+#[cfg(feature = "csharp")]
+fn write_cs_sources(code: &str, dir: &str, lines_to_remove: Vec<usize>) -> anyhow::Result<()> {
+    let code = remove_lines_from_text(code, lines_to_remove);
+    write_file(dir, "Script.cs", code.as_str())?;
 
     let sig_meta = windmill_parser_csharp::parse_csharp_sig_meta(code.as_str())?;
     let args = &sig_meta.main_sig.args;
@@ -383,7 +427,7 @@ fn gen_cs_proj(
     };
 
     write_file(
-        job_dir,
+        dir,
         "Wrapper.cs",
         &format!(
             r#"using System;
@@ -426,6 +470,12 @@ namespace WindmillScriptCSharpInternal {{
     Ok(())
 }
 
+/// Restores and builds the script in a staging directory under `job_dir` and puts the
+/// binary at `{job_dir}/{CSHARP_BUILD_OUTPUT}` and in the binary cache under `hash`.
+/// The build (`dotnet publish`) runs the MSBuild logic of the restored packages, so when
+/// sandboxing is on it is jailed with only the staging directory writable and the package
+/// cache read-only: the job dir and the other cached binaries are out of its reach, and the
+/// worker takes back the binary only.
 #[cfg(feature = "csharp")]
 async fn build_cs_proj(
     job_id: &Uuid,
@@ -438,70 +488,80 @@ async fn build_cs_proj(
     base_internal_url: &str,
     hash: &str,
     occupancy_metrics: &mut OccupancyMetrics,
+    code: &str,
+    lock: Option<&str>,
+    modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<String> {
-    if let Some(nuget_config) = read_ee_registry_with_workspace_override(
-        NUGET_CONFIG.read().await.clone(),
-        "nuget_config",
-        "nuget config",
+    let staging = JobStagingDir::new(job_dir, "csharp-build").await?;
+    let (reqs, lines_to_remove) = parse_csharp_reqs(code);
+    write_cs_proj(&staging.path, reqs)?;
+    if let Some(lock) = lock.filter(|l| !l.is_empty()) {
+        write_file(&staging.path, "packages.lock.json", lock)?;
+    }
+    let nuget_dir = format!("{}/nuget", *CSHARP_CACHE_DIR);
+    std::fs::create_dir_all(&nuget_dir)?;
+    restore_cs_proj(
         job_id,
-        w_id,
+        mem_peak,
+        canceled_by,
+        &staging.path,
         conn,
+        worker_name,
+        w_id,
+        occupancy_metrics,
+        CSHARP_PUBLISH_PROPERTIES,
     )
-    .await
-    {
-        if !nuget_config.trim().is_empty() {
-            write_file(job_dir, "nuget.config", &nuget_config)?;
-        }
+    .await?;
+
+    write_cs_sources(code, &staging.path, lines_to_remove)?;
+    if let Some(modules) = modules {
+        crate::worker::write_module_files(&staging.path, modules, None).await?;
     }
 
-    let out_dir = format!("{job_dir}/out");
-    let publish_args = vec![
+    let out_dir = staging.entry("out");
+    let mut publish_args = vec![
         "publish",
+        "--no-restore",
         "--configuration",
         "Release",
         "-o",
         out_dir.as_str(),
-        "--no-self-contained",
-        "-p:PublishSingleFile=true",
-        "-p:IncludeNativeLibrariesForSelfExtract=true",
     ];
-    // `dotnet publish` imports and runs the MSBuild targets/tasks of restored NuGet
-    // packages (a package's build/*.targets execute at build, not at restore), i.e.
-    // arbitrary package code. Confine it under nsjail when sandboxing is on, the same
-    // way the run step is; HOME is set to /tmp by the config, keep_env passes the
-    // explicit dotnet/proxy vars, and the job dir + shared nuget cache are writable.
-    // Without sandboxing, publish runs directly with no isolation.
+    publish_args.extend_from_slice(CSHARP_PUBLISH_PROPERTIES);
     // mut is required by the #[cfg(windows)] env block below; unused on unix.
     #[allow(unused_mut)]
     let mut build_cs_cmd = if is_sandboxing_enabled() {
-        std::fs::create_dir_all(&*CSHARP_CACHE_DIR)?;
         let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
         write_file(
-            job_dir,
+            &staging.path,
             "build.config.proto",
             NSJAIL_CONFIG_BUILD_CSHARP_CONTENT
                 .replace("{TIMEOUT}", &nsjail_timeout)
-                .replace("{JOB_DIR}", job_dir)
-                .replace("{CSHARP_CACHE_DIR}", &*CSHARP_CACHE_DIR)
+                .replace("{BUILD_DIR}", &staging.path)
+                .replace("{NUGET_PACKAGES}", &nuget_dir)
                 .replace("{DOTNET_ROOT}", DOTNET_ROOT.as_str())
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                 .replace("#{DEV}", DEV_CONF_NSJAIL)
                 .replace(
                     "{TMP_MOUNT_BLOCK}",
-                    &resolve_nsjail_tmp_mount_block(job_dir).await,
+                    &resolve_nsjail_tmp_mount_block(&staging.path).await,
                 )
                 .as_str(),
         )?;
-        let mut nsjail_args = vec!["--config", "build.config.proto", "--", DOTNET_PATH.as_str()];
+        let config = staging.entry("build.config.proto");
+        let mut nsjail_args = vec!["--config", config.as_str(), "--", DOTNET_PATH.as_str()];
         nsjail_args.extend(publish_args.iter().copied());
         let mut cmd = Command::new(NSJAIL_PATH.as_str());
-        cmd.current_dir(job_dir)
+        cmd.current_dir(&staging.path)
             .env_clear()
             .env("PATH", PATH_ENV.as_str())
             .env("BASE_INTERNAL_URL", base_internal_url)
-            .env("DOTNET_CLI_HOME", &*CSHARP_CACHE_DIR)
-            .env("NUGET_PACKAGES", format!("{}/nuget", *CSHARP_CACHE_DIR))
+            .env("DOTNET_CLI_HOME", "/tmp")
+            // The CLI home is new on every build, so the SDK's first-use workload check would
+            // run every time and warn wherever the installed manifests are not a released set.
+            .env("DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK", "true")
+            .env("NUGET_PACKAGES", &nuget_dir)
             .env("DOTNET_CLI_TELEMETRY_OPTOUT", "true")
             .env("DOTNET_NOLOGO", "true")
             .env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false")
@@ -516,13 +576,13 @@ async fn build_cs_proj(
         cmd
     } else {
         let mut cmd = Command::new(DOTNET_PATH.as_str());
-        cmd.current_dir(job_dir)
+        cmd.current_dir(&staging.path)
             .env_clear()
             .env("PATH", PATH_ENV.as_str())
             .env("BASE_INTERNAL_URL", base_internal_url)
             .env("HOME", HOME_ENV.as_str())
             .env("DOTNET_CLI_HOME", &*CSHARP_CACHE_DIR)
-            .env("NUGET_PACKAGES", format!("{}/nuget", *CSHARP_CACHE_DIR))
+            .env("NUGET_PACKAGES", &nuget_dir)
             .env("DOTNET_CLI_TELEMETRY_OPTOUT", "true")
             .env("DOTNET_NOLOGO", "true")
             .env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false")
@@ -583,27 +643,13 @@ async fn build_cs_proj(
     )
     .await?;
     append_logs(job_id, w_id, "\n\n", conn).await;
-    if let Err(e) = std::fs::remove_file(Path::new(job_dir).join("nuget.config")) {
-        if e.kind() != io::ErrorKind::NotFound {
-            Err(anyhow!("Error erasing nuget.config: {}", e))?;
-        }
-    }
+
+    ensure_regular_job_files(&staging.path, &[CSHARP_BUILD_OUTPUT])?;
+    std::fs::create_dir_all(format!("{job_dir}/out"))?;
+    let target = format!("{job_dir}/{CSHARP_BUILD_OUTPUT}");
+    copy_regular_file(&staging.entry(CSHARP_BUILD_OUTPUT), &target).await?;
 
     let bin_path = format!("{}/{hash}", *CSHARP_CACHE_DIR);
-    // The build ran package code with the job dir writable: its output is taken only if it
-    // is a regular file there, as it is then cached and mounted into the run, and so are the
-    // files the worker writes into the job dir after it.
-    ensure_regular_job_files(
-        job_dir,
-        &[
-            CSHARP_BUILD_OUTPUT,
-            "args.json",
-            "result.json",
-            "run.config.proto",
-        ],
-    )?;
-    let target = format!("{job_dir}/{CSHARP_BUILD_OUTPUT}");
-
     match save_cache(
         &bin_path,
         &format!("{CSHARP_OBJECT_STORE_PREFIX}{hash}"),
@@ -613,7 +659,7 @@ async fn build_cs_proj(
     .await
     {
         Err(e) => {
-            let em = format!("could not save {job_dir}/out/Main to C# cache: {e:?}",);
+            let em = format!("could not save {target} to C# cache: {e:?}",);
             tracing::error!(em);
             Ok(em)
         }
@@ -645,10 +691,6 @@ pub async fn prebuild_csharp_binary(
         return Ok(None);
     }
 
-    let (reqs, lines_to_remove) = parse_csharp_reqs(code);
-    gen_cs_proj(code, job_dir, reqs, lines_to_remove)?;
-    write_file(job_dir, "packages.lock.json", lock)?;
-
     let logs = build_cs_proj(
         &job.id,
         mem_peak,
@@ -660,6 +702,9 @@ pub async fn prebuild_csharp_binary(
         base_internal_url,
         &hash,
         occupancy_metrics,
+        code,
+        Some(lock),
+        modules,
     )
     .await?;
     crate::global_cache::ensure_pushed_to_object_store(&remote_path).await?;
@@ -757,7 +802,7 @@ pub async fn handle_csharp_job(
         let logs1 = format!("{cache_logs}\n\n--- DOTNET BUILD ---\n");
         append_logs(&job.id, &job.workspace_id, logs1, conn).await;
 
-        let (reqs, lines_to_remove) = parse_csharp_reqs(inner_content);
+        let (reqs, _) = parse_csharp_reqs(inner_content);
         for req in &reqs {
             append_logs(
                 &job.id,
@@ -772,14 +817,6 @@ pub async fn handle_csharp_job(
             .await;
         }
 
-        gen_cs_proj(inner_content, job_dir, reqs, lines_to_remove)?;
-
-        if let Some(reqs) = requirements_o {
-            if !reqs.is_empty() {
-                write_file(job_dir, "packages.lock.json", &reqs)?;
-            }
-        }
-
         build_cs_proj(
             &job.id,
             mem_peak,
@@ -791,6 +828,9 @@ pub async fn handle_csharp_job(
             base_internal_url,
             &hash,
             occupancy_metrics,
+            inner_content,
+            requirements_o.map(|r| r.as_str()),
+            modules,
         )
         .await?
     };

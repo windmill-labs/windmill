@@ -7,7 +7,7 @@ time_limit: {TIMEOUT}
 
 disable_rl: true
 
-cwd: "{JOB_DIR}"
+cwd: "{BUILD_DIR}"
 
 clone_newnet: false
 clone_newuser: {CLONE_NEWUSER}
@@ -99,21 +99,21 @@ mount {
 
 {TMP_MOUNT_BLOCK}
 
-# project files, nuget.config, and the published output dir are all here; cwd of dotnet
+# The staging dir holding the project, its restore output and the published output; the
+# only writable path besides /tmp. Never the job dir, which the run is assembled from.
 mount {
-    src: "{JOB_DIR}"
-    dst: "{JOB_DIR}"
+    src: "{BUILD_DIR}"
+    dst: "{BUILD_DIR}"
     is_bind: true
     rw: true
 }
 
-# DOTNET_CLI_HOME + NUGET_PACKAGES (nuget/). Writable, like the install/run jails'
-# shared caches.
+# Packages are restored into the shared cache before the build, outside this jail; the
+# build only reads them, as other builds trust what is there.
 mount {
-    src: "{CSHARP_CACHE_DIR}"
-    dst: "{CSHARP_CACHE_DIR}"
+    src: "{NUGET_PACKAGES}"
+    dst: "{NUGET_PACKAGES}"
     is_bind: true
-    rw: true
 }
 
 mount {

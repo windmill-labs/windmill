@@ -261,6 +261,42 @@ pub async fn read_regular_file(path: &str) -> error::Result<String> {
     .map_err(|e| Error::internal_err(format!("read task failed: {e}")))?
 }
 
+/// Copies `src` to `dst` (created or truncated, mode 0755 on unix), refusing anything but a
+/// regular file at `src` the way [`read_regular_file`] does. Callers check the directories
+/// leading to `src` with [`ensure_regular_job_files`].
+pub async fn copy_regular_file(src: &str, dst: &str) -> error::Result<()> {
+    let (src, dst) = (src.to_string(), dst.to_string());
+    tokio::task::spawn_blocking(move || {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        if std::fs::symlink_metadata(&src)?.file_type().is_symlink() {
+            return Err(Error::ExecutionErr(format!("{src} is not a regular file")));
+        }
+        let mut file = opts.open(&src).map_err(|e| {
+            Error::ExecutionErr(format!("{src} could not be opened as a regular file: {e}"))
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::ExecutionErr(format!("{src} is not a regular file")));
+        }
+        let mut out = std::fs::File::create(&dst)?;
+        std::io::copy(&mut file, &mut out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::internal_err(format!("copy task failed: {e}")))?
+}
+
 /// A fresh, uniquely named directory under `job_dir` for a phase that runs package code
 /// (dependency resolution, a build) to write into, so that phase never holds the job dir
 /// itself. The worker takes back only the files it expects (with [`read_regular_file`]), and
@@ -788,7 +824,10 @@ pub(crate) async fn dedicated_job_env(
         ("WM_FLOW_JOB_ID", id(job.parent_job)),
         ("WM_ROOT_FLOW_JOB_ID", id(job.flow_innermost_root_job)),
         ("WM_ROOT_JOB_ID", get_root_job_id(job).to_string()),
-        ("WM_FLOW_STEP_ID", job.flow_step_id.clone().unwrap_or_default()),
+        (
+            "WM_FLOW_STEP_ID",
+            job.flow_step_id.clone().unwrap_or_default(),
+        ),
         ("WM_FLOW_PATH", flow_path.unwrap_or_default()),
         ("WM_TOKEN", token.to_string()),
         ("WM_EMAIL", job.permissioned_as_email.clone()),

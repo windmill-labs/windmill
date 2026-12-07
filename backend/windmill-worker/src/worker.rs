@@ -2939,6 +2939,44 @@ fn start_interactive_worker_shell(
     })
 }
 
+/// The host directory a `same_worker` step's jail binds as its shared directory. nsjail
+/// resolves a linked mount source on the host, so the source is taken only as one of the two
+/// shapes the worker creates: a real `{job_dir}{folder}/shared` directory, or a link from it
+/// to the parent flow's `{worker_dir}/{parent}/shared`, in which case that directory is the
+/// source.
+fn shared_dir_mount_source(
+    job_dir: &str,
+    folder: &str,
+    worker_dir: &str,
+    parent_job: Option<Uuid>,
+) -> error::Result<String> {
+    let path = format!("{job_dir}{folder}/shared");
+    let is_real_dir = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let parents_real = |p: &str| {
+        std::path::Path::new(p)
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(worker_dir) && *a != std::path::Path::new(worker_dir))
+            .all(|a| a.to_str().is_some_and(is_real_dir))
+    };
+    if is_real_dir(&path) && parents_real(&path) {
+        return Ok(path);
+    }
+    if let Some(parent) = parent_job {
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        if std::fs::read_link(&path).is_ok_and(|t| t == std::path::Path::new(&parent_shared))
+            && parents_real(&path)
+            && is_real_dir(&parent_shared)
+            && parents_real(&parent_shared)
+        {
+            return Ok(parent_shared);
+        }
+    }
+    Err(Error::ExecutionErr(format!(
+        "{path} is not a shared directory created by the worker"
+    )))
+}
+
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
     let job_dir_path = format!("{}/{}", worker_directory, job_id);
 
@@ -6479,6 +6517,50 @@ mod byte_size_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod shared_dir_mount_source_tests {
+    use super::shared_dir_mount_source;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn shared_dir_resolves_only_to_a_worker_created_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker_dir = tmp.path().to_str().unwrap();
+        let parent = uuid::Uuid::new_v4();
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        std::fs::create_dir_all(&parent_shared).unwrap();
+        let elsewhere = format!("{worker_dir}/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let own = format!("{worker_dir}/own");
+        std::fs::create_dir_all(format!("{own}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&own, "", worker_dir, None).unwrap(),
+            format!("{own}/shared")
+        );
+
+        let child = format!("{worker_dir}/child");
+        std::fs::create_dir_all(&child).unwrap();
+        symlink(&parent_shared, format!("{child}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&child, "", worker_dir, Some(parent)).unwrap(),
+            parent_shared
+        );
+        assert!(shared_dir_mount_source(&child, "", worker_dir, None).is_err());
+
+        let other = format!("{worker_dir}/other");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(&elsewhere, format!("{other}/shared")).unwrap();
+        assert!(shared_dir_mount_source(&other, "", worker_dir, Some(parent)).is_err());
+
+        let linked_folder = format!("{worker_dir}/linked");
+        std::fs::create_dir_all(&linked_folder).unwrap();
+        std::fs::create_dir_all(format!("{elsewhere}/shared")).unwrap();
+        symlink(&elsewhere, format!("{linked_folder}/go")).unwrap();
+        assert!(shared_dir_mount_source(&linked_folder, "/go", worker_dir, None).is_err());
+    }
+}
+
 #[cfg(test)]
 mod write_module_files_tests {
     use super::*;
@@ -7028,10 +7110,15 @@ pub async fn run_language_executor(
         } else {
             ""
         };
+        let src = if crate::is_sandboxing_enabled() {
+            shared_dir_mount_source(job_dir, folder, worker_dir, job.parent_job)?
+        } else {
+            format!("{job_dir}{folder}/shared")
+        };
         format!(
             r#"
 mount {{
-    src: "{job_dir}{folder}/shared"
+    src: "{src}"
     dst: "/tmp{folder}/shared"
     is_bind: true
     rw: true
