@@ -96,20 +96,9 @@ mount {
 }
 
 # Host DNS config layered over the image's /etc so name resolution works on the
-# job's network (mandatory:false: some minimal images have no /etc files to shadow).
-mount {
-    src: "/etc/resolv.conf"
-    dst: "/etc/resolv.conf"
-    is_bind: true
-    mandatory: false
-}
-
-mount {
-    src: "/etc/hosts"
-    dst: "/etc/hosts"
-    is_bind: true
-    mandatory: false
-}
+# job's network, each file only where the image's /etc leads to it without a link
+# (`render_etc_mounts`; mandatory:false: some minimal images have no /etc files to shadow).
+{ETC_MOUNTS}
 
 # `# volume` mounts (and the same-worker /tmp/shared folder). Placed after the
 # rootfs binds and the tmpfs /tmp so a volume target overrides any colliding image
