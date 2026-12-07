@@ -38,17 +38,26 @@ export type CodeLintResult = {
 const CATEGORY_WARNING = 0
 const CATEGORY_ERROR = 1
 
+const CANNOT_FIND_MODULE = new Set([2307, 2792])
+
+/** `skippedImports`: the imports this lint deliberately loads no types for. Whether a worker
+ * reports them missing depends on its module resolution, so their errors are dropped. */
 export function diagnosticsToLintResult(
 	diagnostics: WorkerDiagnostic[],
 	code: string,
-	ignoredCodes: readonly number[]
+	ignoredCodes: readonly number[],
+	skippedImports: readonly string[] = []
 ): CodeLintResult {
 	const result: CodeLintResult = { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
 	for (const d of diagnostics) {
 		const start = d.start ?? 0
 		// Past the code and its end of file is the resource-type namespace this lint appended.
 		if (start > code.length || ignoredCodes.includes(d.code)) continue
-		const issue = { ...lineAndColumn(code, start), message: flatten(d.messageText) }
+		const message = flatten(d.messageText)
+		if (CANNOT_FIND_MODULE.has(d.code) && skippedImports.some((i) => message.includes(`'${i}'`))) {
+			continue
+		}
+		const issue = { ...lineAndColumn(code, start), message }
 		if (d.category === CATEGORY_ERROR) result.errors.push(issue)
 		else if (d.category === CATEGORY_WARNING) result.warnings.push(issue)
 	}

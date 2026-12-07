@@ -19,7 +19,9 @@ describe('buildLintSource', () => {
 		expect(source.startsWith(code + '\n')).toBe(true)
 		// Without `export {}` a file with no import or export is a script, and its RT is global;
 		// without `declare` the namespace's types are not exported.
-		expect(source.slice(code.length)).toBe('\nexport {}\ndeclare namespace RT {\n  type Postgresql = {}\n}\n')
+		expect(source.slice(code.length)).toBe(
+			'\nexport {}\ndeclare namespace RT {\n  type Postgresql = {}\n}\n'
+		)
 	})
 })
 
@@ -27,7 +29,11 @@ describe('diagnosticsToLintResult', () => {
 	it('reports errors and warnings at their line and column, and drops the rest', () => {
 		const result = diagnosticsToLintResult(
 			[
-				at('x: number', { category: 1, code: 2322, messageText: "Type 'string' is not assignable" }),
+				at('x: number', {
+					category: 1,
+					code: 2322,
+					messageText: "Type 'string' is not assignable"
+				}),
 				at('wmill', { category: 0, code: 6133, messageText: 'unused' }),
 				// A suggestion is a hint in the editor, which the lint does not report.
 				at('main', { category: 2, code: 80006, messageText: 'suggestion' }),
@@ -61,6 +67,22 @@ describe('diagnosticsToLintResult', () => {
 		expect(result.errors).toEqual([
 			{ startLineNumber: 5, startColumn: 2, message: "'}' expected." }
 		])
+	})
+
+	it('drops a missing-module error only for an import it deliberately skipped', () => {
+		const missing = (spec: string) =>
+			at(`'${spec}'`, {
+				category: 1,
+				code: 2307,
+				messageText: `Cannot find module '${spec}' or its corresponding type declarations.`
+			})
+		const result = diagnosticsToLintResult(
+			[missing('./sibling'), missing('windmill-client')],
+			code,
+			[],
+			['./sibling']
+		)
+		expect(result.errors.map((e) => e.startLineNumber)).toEqual([2])
 	})
 
 	it('flattens a message chain', () => {
