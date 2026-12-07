@@ -5,7 +5,7 @@ use itertools::Itertools;
 use regex::Regex;
 use tokio::{
     fs::{self, File},
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     process::Command,
 };
 use url::Url;
@@ -23,8 +23,9 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 use crate::{
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables, proto_str,
-        read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars,
-        script_overrides, start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
+        read_regular_file, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
+        script_envars, script_overrides, start_child_process, JobStagingDir, OccupancyMetrics,
+        DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang,
     handle_child::{self},
@@ -309,9 +310,6 @@ Your Gemfile syntax will continue to work as-is."
         }
     }
 
-    let mut file = File::create(job_dir.to_owned() + "/Gemfile").await?;
-    file.write_all(&gemfile.as_bytes()).await?;
-
     let ws_suffix = crate::workspace_registry_cache_suffix(w_id).await;
     let req_hash = format!("ruby-{}{ws_suffix}", calculate_hash(&gemfile));
     if let Some(db) = conn.as_sql() {
@@ -334,19 +332,29 @@ Your Gemfile syntax will continue to work as-is."
         )
         .await;
 
+        // bundler evaluates the Gemfile and gemspecs in a directory of its own: only
+        // Gemfile.lock is taken back from it, so nothing it leaves there reaches job_dir.
+        let staging = JobStagingDir::new(job_dir, "bundle").await?;
+        write_file(&staging.path, "Gemfile", &gemfile)?;
+
         let mut cmd = if !cfg!(windows) && is_sandboxing_enabled() {
             let nsjail_proto = format!("{}.lock.config.proto", Uuid::new_v4());
             let _ = write_file(
                 &job_dir,
                 &nsjail_proto,
                 &NSJAIL_CONFIG_LOCK_RUBY_CONTENT
-                    .replace("{JOB_DIR}", job_dir)
+                    .replace("{STAGING_DIR}", &staging.path)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                     .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                     .replace("#{DEV}", DEV_CONF_NSJAIL), // .replace("{BUILD}", &build_dir),
             )?;
             let mut cmd = Command::new(NSJAIL_PATH.as_str());
-            cmd.args(vec!["--config", &nsjail_proto, "--", BUNDLE_PATH.as_str()]);
+            cmd.args(vec![
+                "--config",
+                &format!("{job_dir}/{nsjail_proto}"),
+                "--",
+                BUNDLE_PATH.as_str(),
+            ]);
             cmd
         } else if cfg!(windows) {
             Command::new("bundle.bat")
@@ -355,7 +363,7 @@ Your Gemfile syntax will continue to work as-is."
         };
 
         cmd.env_clear()
-            .current_dir(job_dir.to_owned())
+            .current_dir(&staging.path)
             .envs(vec![
                 ("PATH".to_owned(), PATH_ENV.clone()),
                 // Make sure there is nothing written to actual home
@@ -428,11 +436,7 @@ Your Gemfile syntax will continue to work as-is."
         )
         .await?;
 
-        let path_lock = format!("{job_dir}/Gemfile.lock");
-        let mut file = File::open(path_lock).await?;
-        let mut req_content = "".to_string();
-        file.read_to_string(&mut req_content).await?;
-        req_content
+        read_regular_file(&staging.entry("Gemfile.lock")).await?
     };
 
     if let Some(db) = conn.as_sql() {
