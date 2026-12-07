@@ -1169,13 +1169,21 @@ async fn galaxy_command(
         cmd.current_dir(job_dir);
         cmd
     };
+    // Without the sandbox, an `ansible.cfg` the job placed in its dir (its Galaxy servers and
+    // tokens, through `files:`) is the one galaxy reads, as ansible does in its working dir.
+    let job_cfg = format!("{job_dir}/ansible.cfg");
+    let config = if !sandbox_checks_apply() && std::path::Path::new(&job_cfg).is_file() {
+        job_cfg
+    } else {
+        staging.entry("ansible.cfg")
+    };
     cmd.args(args)
         .env_clear()
         .env(PYTHONUNBUFFERED_ENV, "1")
         .envs(PROXY_ENVS.clone())
         .env("PATH", PATH_ENV.as_str())
         .env("TZ", TZ_ENV.as_str())
-        .env("ANSIBLE_CONFIG", staging.entry("ansible.cfg"))
+        .env("ANSIBLE_CONFIG", config)
         .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL);
     if let Some(git_ssh_cmd) = git_ssh_cmd {
         cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
@@ -1197,7 +1205,10 @@ async fn run_galaxy_install(
     occupancy_metrics: &mut OccupancyMetrics,
     git_ssh_cmd: &str,
 ) -> anyhow::Result<()> {
-    validate_galaxy_requirements(requirements)?;
+    let checked = sandbox_checks_apply();
+    if checked {
+        validate_galaxy_requirements(requirements)?;
+    }
     let (roles_dir, collections_dir) = galaxy_install_dirs(job_dir);
     let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
     for (kind, install_path) in [("role", roles_dir.as_str()), ("collection", job_dir)] {
@@ -1234,12 +1245,22 @@ async fn run_galaxy_install(
         )
         .await?;
     }
-    tokio::task::spawn_blocking(move || {
-        check_install_dir_links(&roles_dir)?;
-        check_install_dir_links(&collections_dir)
-    })
-    .await??;
+    if checked {
+        tokio::task::spawn_blocking(move || {
+            check_install_dir_links(&roles_dir)?;
+            check_install_dir_links(&collections_dir)
+        })
+        .await??;
+    }
     Ok(())
+}
+
+/// Whether galaxy requirements, install dir links and file targets are held to what the
+/// sandboxed install and run steps need. A worker without sandboxing runs galaxy and the
+/// playbook with its own rights over the job dir, where local sources, `include`, other scm
+/// and files under `roles/` are the user's to use.
+fn sandbox_checks_apply() -> bool {
+    is_sandboxing_enabled() || *windmill_common::worker::CLOUD_HOSTED
 }
 
 fn galaxy_requirement_error(msg: String) -> error::Error {
@@ -2827,6 +2848,21 @@ async fn create_file_resources(
 ) -> error::Result<Vec<String>> {
     let mut logs = String::new();
     let mut written: Vec<String> = vec![];
+
+    if sandbox_checks_apply() {
+        for (value, field) in r
+            .inventories
+            .iter()
+            .map(|i| (&i.name, "inventory `name`"))
+            .chain(
+                r.file_resources
+                    .iter()
+                    .map(|f| (&f.target_path, "file `target`")),
+            )
+        {
+            windmill_parser_yaml::check_file_target_install_dir(value, field)?;
+        }
+    }
 
     for inventory in &r.inventories {
         let content;

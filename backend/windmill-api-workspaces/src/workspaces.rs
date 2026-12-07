@@ -7578,12 +7578,23 @@ async fn ensure_instance_alert_fallback_allowed<'c>(
     Ok(())
 }
 
-pub async fn check_w_id_conflict<'c>(tx: &mut Transaction<'c, Postgres>, w_id: &str) -> Result<()> {
-    if w_id == "global" {
-        return Err(windmill_common::error::Error::BadRequest(
-            "'global' is not allowed as a workspace ID".to_string(),
-        ));
+/// Ids the code gives a meaning of their own: `global` holds instance-wide log entries,
+/// `instance` the subject of the instance's own identity tokens, and `admins` and
+/// `starter` are special-cased workspaces. Only taking one is refused: a workspace that
+/// already has such an id keeps working.
+const RESERVED_WORKSPACE_IDS: &[&str] = &["admins", "global", "instance", "starter"];
+
+fn check_w_id_not_reserved(w_id: &str) -> Result<()> {
+    if RESERVED_WORKSPACE_IDS.contains(&w_id) {
+        return Err(Error::BadRequest(format!(
+            "'{w_id}' is reserved and cannot be used as a workspace ID"
+        )));
     }
+    Ok(())
+}
+
+pub async fn check_w_id_conflict<'c>(tx: &mut Transaction<'c, Postgres>, w_id: &str) -> Result<()> {
+    check_w_id_not_reserved(w_id)?;
     let exists = sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM workspace WHERE id = $1)", w_id)
         .fetch_one(&mut **tx)
         .await?
@@ -7601,6 +7612,7 @@ pub async fn check_w_id_conflict<'c>(tx: &mut Transaction<'c, Postgres>, w_id: &
 /// distinguishing archived workspaces: archiving is a soft delete that keeps
 /// the id reserved, which users frequently mistake for a permanent delete.
 async fn check_fork_w_id_conflict(db: &DB, w_id: &str) -> Result<()> {
+    check_w_id_not_reserved(w_id)?;
     let deleted = sqlx::query_scalar!("SELECT deleted FROM workspace WHERE id = $1", w_id)
         .fetch_optional(db)
         .await?;

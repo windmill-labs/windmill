@@ -42,8 +42,10 @@ pub fn parse_r_signature(code: &str) -> anyhow::Result<MainArgSignature> {
 
 /// Extract the packages R code depends on: `library()`, `require()`, `requireNamespace()`,
 /// `loadNamespace()` (also written `base::library()` and so on), `pkg::fun` / `pkg:::fun`,
-/// `pacman::p_load()` (or `p_load()` with pacman attached) and `box::use()`. Returns a
-/// newline-separated, sorted list.
+/// `pacman::p_load()` (or `p_load()` with pacman attached), `box::use()`, `import::from()`,
+/// `import::here()` and `import::into()`, `xfun::pkg_attach()`, `modules::import()` (and
+/// `import()` inside `modules::module()`) and `targets::tar_option_set(packages = )`, the
+/// forms renv's dependency scan also reads. Returns a newline-separated, sorted list.
 ///
 /// This list is the whole input of the worker's resolution: a package loaded any other way is
 /// not installed.
@@ -120,6 +122,38 @@ fn find_library_calls(
                         "box::use" | "box:::use" => {
                             packages.extend(box_use_packages(args_node, code))
                         }
+                        "import::from" | "import:::from" => {
+                            packages.extend(import_package(args_node, code, true))
+                        }
+                        "import::here" | "import:::here" | "import::into" | "import:::into" => {
+                            packages.extend(import_package(args_node, code, false))
+                        }
+                        "xfun::pkg_attach" | "xfun:::pkg_attach" | "xfun::pkg_attach2"
+                        | "xfun:::pkg_attach2" | "pkg_attach" | "pkg_attach2" => {
+                            let mut cursor = args_node.walk();
+                            for arg in args_node.children(&mut cursor).filter(|a| {
+                                a.kind() == "argument"
+                                    && !a
+                                        .child_by_field_name("name")
+                                        .is_some_and(|n| matches!(text(n), "install" | "message"))
+                            }) {
+                                collect_strings(arg, code, packages);
+                            }
+                        }
+                        "modules::import" | "modules:::import" => {
+                            packages.extend(modules_import_package(args_node, code))
+                        }
+                        "modules::module" | "modules:::module" | "module" => {
+                            bare_modules_imports(args_node, code, packages)
+                        }
+                        "targets::tar_option_set"
+                        | "targets:::tar_option_set"
+                        | "tar_option_set" => {
+                            packages.push("targets".to_string());
+                            if let Some(value) = named_argument(args_node, code, "packages") {
+                                collect_strings(value, code, packages);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -184,6 +218,79 @@ fn box_use_packages(args_node: Node, code: &str) -> Vec<String> {
         .map(str::to_string)
         .collect();
     packages
+}
+
+/// The package of `import::from(pkg, ...)`, or of `.from = pkg` in any of the `import`
+/// functions (`from_positional` is false for `here` and `into`, whose first argument is not
+/// the package). A bare name is a package unless `.character_only = TRUE`; a `.R` file is a
+/// module, not a package.
+fn import_package(args_node: Node, code: &str, from_positional: bool) -> Option<String> {
+    let value = if from_positional {
+        argument(args_node, code, ".from")
+    } else {
+        named_argument(args_node, code, ".from")
+    }?;
+    let character_only = named_argument(args_node, code, ".character_only")
+        .is_some_and(|v| matches!(v.utf8_text(code.as_bytes()).unwrap_or(""), "TRUE" | "T"));
+    let pkg = match value.kind() {
+        "identifier" if !character_only => value.utf8_text(code.as_bytes()).ok()?,
+        "string" => value
+            .utf8_text(code.as_bytes())
+            .ok()?
+            .trim_matches(['"', '\'']),
+        _ => return None,
+    };
+    (!pkg.is_empty() && !pkg.ends_with(".R") && !pkg.ends_with(".r")).then(|| pkg.to_string())
+}
+
+/// The package of `modules::import(from, ...)`, a bare name or a string.
+fn modules_import_package(args_node: Node, code: &str) -> Option<String> {
+    let value = argument(args_node, code, "from")?;
+    let pkg = match value.kind() {
+        "identifier" => value.utf8_text(code.as_bytes()).ok()?,
+        "string" => value
+            .utf8_text(code.as_bytes())
+            .ok()?
+            .trim_matches(['"', '\'']),
+        _ => return None,
+    };
+    (!pkg.is_empty()).then(|| pkg.to_string())
+}
+
+/// Inside `modules::module({ ... })`, `import()` is `modules::import()`.
+fn bare_modules_imports(node: Node, code: &str, packages: &mut Vec<String>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "call" {
+            if let (Some(func), Some(args)) = (
+                child.child_by_field_name("function"),
+                child.child_by_field_name("arguments"),
+            ) {
+                if func.utf8_text(code.as_bytes()).unwrap_or("") == "import" {
+                    packages.extend(modules_import_package(args, code));
+                }
+            }
+        }
+        bare_modules_imports(child, code, packages);
+    }
+}
+
+/// Every string literal under `node`, such as each package of `c("a", "b")`.
+fn collect_strings(node: Node, code: &str, out: &mut Vec<String>) {
+    if node.kind() == "string" {
+        let s = node
+            .utf8_text(code.as_bytes())
+            .unwrap_or("")
+            .trim_matches(['"', '\'']);
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_strings(child, code, out);
+    }
 }
 
 /// A `source()` of another Windmill script.
@@ -321,6 +428,20 @@ fn argument<'a>(args_node: Node<'a>, code: &str, name_wanted: &str) -> Option<No
         }
     }
     first_positional
+}
+
+/// The argument named `name_wanted`, and only that one.
+fn named_argument<'a>(args_node: Node<'a>, code: &str, name_wanted: &str) -> Option<Node<'a>> {
+    let mut cursor = args_node.walk();
+    let found = args_node
+        .children(&mut cursor)
+        .filter(|arg| arg.kind() == "argument")
+        .find(|arg| {
+            arg.child_by_field_name("name")
+                .is_some_and(|n| n.utf8_text(code.as_bytes()).unwrap_or("") == name_wanted)
+        })
+        .and_then(|arg| arg.child_by_field_name("value"));
+    found
 }
 
 fn has_character_only(args_node: Node, code: &str) -> bool {
@@ -678,6 +799,55 @@ box::use(dplyr[filter, mutate], purrr, s = stringr, ./local/mod, app/mod)
             ["glue", "pacman", "stringr"]
         );
         assert!(pkgs("p_load(glue)\n").is_empty());
+    }
+
+    #[test]
+    fn test_parse_r_requirements_attach_helpers() {
+        use super::parse_r_requirements;
+        let pkgs = |code: &str| {
+            parse_r_requirements(code)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        let code = r#"
+import::from(dplyr, select, filter)
+import::from(.from = "tidyr", pivot_longer)
+import::here(str_detect, .from = stringr)
+import::into("env", .from = purrr, map)
+import::from(helpers.R, util)
+import::from(pk, x, .character_only = TRUE)
+xfun::pkg_attach(c("glue", "withr"), install = TRUE)
+pkg_attach2("cli")
+modules::import(digest)
+m <- modules::module({
+  import("rlang")
+})
+targets::tar_option_set(packages = c("data.table", "fs"))
+"#;
+        assert_eq!(
+            pkgs(code),
+            [
+                "cli",
+                "data.table",
+                "digest",
+                "dplyr",
+                "fs",
+                "glue",
+                "import",
+                "modules",
+                "purrr",
+                "rlang",
+                "stringr",
+                "targets",
+                "tidyr",
+                "withr",
+                "xfun"
+            ]
+        );
+        assert!(pkgs("import(dplyr)\n").is_empty());
     }
 
     #[test]

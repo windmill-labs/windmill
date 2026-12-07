@@ -22,11 +22,11 @@
  */
 
 import { spawn, type Subprocess } from 'bun'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { sessionEnv } from './env_passthrough'
+import { installerEnv, sessionEnv } from './env_passthrough'
 import { fetchRegistryConfig, type RegistryConfig } from './registry_config'
 
 // Types for V8 Inspector Protocol
@@ -559,31 +559,131 @@ export interface NsjailConfig {
 	extraArgs?: string[]
 }
 
+/** The environment nsjail itself starts with. Nothing a session supplies is part of it. */
+export const LAUNCHER_ENV: Record<string, string> = {
+	PATH: '/usr/sbin:/usr/bin:/sbin:/bin',
+	HOME: '/root'
+}
+
+/** Set by the jail profile's own `envar:` lines, which a command's value does not replace. */
+const PROFILE_ENV = new Set(['PATH', 'HOME', 'TMPDIR'])
+
 /**
- * Wrap a command so nsjail runs it, or return it unchanged when sandboxing is off.
- * The environment is not filtered here: the config sets `keep_env`, so the jailed process
- * receives whatever the spawning call gives it.
- *
- * `mounts` are applied after the config's own, in argv order: `tmp` at /tmp, then `rw` and
- * last `ro`, each at its own path. The order is what lets a read-only file sit inside a
- * writable directory, and these are the only parts of the session's directory the jail sees.
+ * Quote a string as a protobuf-text-format string literal, byte for byte as the worker's
+ * `proto_str` (windmill-worker/src/common.rs) does: every UTF-8 byte becomes a printable ASCII
+ * character, a backslash sequence or a 3-digit octal code, so a value can neither end the
+ * literal nor add a directive.
  */
-export function nsjailWrap(
+export function protoStr(s: string): string {
+	let out = '"'
+	for (const b of new TextEncoder().encode(s)) {
+		if (b === 0x22) out += '\\"'
+		else if (b === 0x5c) out += '\\\\'
+		else if (b === 0x0a) out += '\\n'
+		else if (b === 0x0d) out += '\\r'
+		else if (b === 0x09) out += '\\t'
+		else if (b >= 0x20 && b <= 0x7e && b !== 0x7b && b !== 0x7d) out += String.fromCharCode(b)
+		else out += '\\' + b.toString(8).padStart(3, '0')
+	}
+	return out + '"'
+}
+
+/**
+ * Refuses a variable an environment cannot hold as given: a name that is empty or contains `=`
+ * would be read back as a different variable, a NUL ends the string early, a lone surrogate
+ * has no UTF-8 encoding, and a value must be a string. Checked in both modes, so a launch
+ * behaves the same with and without nsjail.
+ */
+export function checkEnv(env: Record<string, string | undefined>): void {
+	for (const [key, value] of Object.entries(env)) {
+		const bad =
+			key === '' ||
+			key.includes('=') ||
+			key.includes('\0') ||
+			!key.isWellFormed() ||
+			(value !== undefined &&
+				(typeof value !== 'string' || value.includes('\0') || !value.isWellFormed()))
+		if (bad) {
+			throw new Error(`environment variable ${JSON.stringify(key)} cannot be passed to the script`)
+		}
+	}
+}
+
+/** `env` as nsjail `envar:` directives, as the worker's `render_envars`. */
+export function renderEnvars(env: [string, string][]): string {
+	return env.map(([k, v]) => `envar: ${protoStr(`${k}=${v}`)}`).join('\n')
+}
+
+const baseProfiles = new Map<string, string>()
+
+export interface JailedCommand {
+	cmd: string[]
+	env: Record<string, string>
+}
+
+/**
+ * The argv and environment that run `cmd` with `env`, under nsjail when it is enabled.
+ *
+ * Under nsjail, `env` reaches only the jailed command: it is written as `envar:` lines after the
+ * base profile into `configFile`, created 0600 and read by nsjail at startup, so no value is on
+ * the launcher's command line. The profile sets `keep_env: false` and the launcher itself gets
+ * `LAUNCHER_ENV`, so none of `env` applies to nsjail or its loader. The caller removes
+ * `configFile` once the command has started. Without nsjail the command runs with `env` over the
+ * service's PATH and HOME.
+ *
+ * `mounts` are applied after the config's own, in argv order: `tmp` at /tmp, then `rw`, then
+ * `ro`, each at its own path, and last an empty tmpfs over each `hidden` path. The order is what
+ * lets a read-only file sit inside a writable directory, and these are the only parts of the
+ * session's directory the jail sees.
+ */
+export function jailedCommand(
 	cmd: string[],
 	nsjail: NsjailConfig | undefined,
+	env: Record<string, string | undefined>,
 	cwd?: string,
-	mounts?: JailMounts
-): string[] {
+	mounts?: JailMounts,
+	configFile?: string
+): JailedCommand {
+	checkEnv(env)
+	const defined = Object.entries(env).filter((e): e is [string, string] => e[1] !== undefined)
 	if (!nsjail?.enabled) {
-		return cmd
+		const base: Record<string, string> = { PATH: process.env.PATH || '/usr/bin:/bin' }
+		if (process.env.HOME) {
+			base.HOME = process.env.HOME
+		}
+		return { cmd, env: { ...base, ...Object.fromEntries(defined) } }
 	}
-	const wrapped = [nsjail.binaryPath]
+	if (!configFile) {
+		throw new Error('a jailed command needs a config file for its environment')
+	}
+	let base = ''
 	if (nsjail.configPath) {
-		wrapped.push('--config', nsjail.configPath)
+		base = baseProfiles.get(nsjail.configPath) ?? readFileSync(nsjail.configPath, 'utf8')
+		baseProfiles.set(nsjail.configPath, base)
 	}
+	const envars = renderEnvars(defined.filter(([key]) => !PROFILE_ENV.has(key)))
+	// `wx` refuses a file, or a link, already at that path.
+	writeFileSync(configFile, `${base}\n${envars}\n`, { mode: 0o600, flag: 'wx' })
+
+	const wrapped = [nsjail.binaryPath, '--config', configFile]
 	if (nsjail.extraArgs) {
 		wrapped.push(...nsjail.extraArgs)
 	}
+	return { cmd: [...wrapped, ...jailArgs(cmd, cwd, mounts)], env: { ...LAUNCHER_ENV } }
+}
+
+export function removeJailConfig(configFile: string | undefined): void {
+	if (configFile) {
+		try {
+			rmSync(configFile, { force: true })
+		} catch (error) {
+			logger.warn(`Failed to remove ${configFile}: ${error}`)
+		}
+	}
+}
+
+function jailArgs(cmd: string[], cwd?: string, mounts?: JailMounts): string[] {
+	const wrapped: string[] = []
 	if (mounts?.tmp) {
 		wrapped.push('--bindmount', `${mounts.tmp}:/tmp`)
 	}
@@ -592,6 +692,9 @@ export function nsjailWrap(
 	}
 	for (const path of mounts?.ro ?? []) {
 		wrapped.push('--bindmount_ro', path)
+	}
+	for (const path of mounts?.hidden ?? []) {
+		wrapped.push('--tmpfsmount', path)
 	}
 	if (cwd) {
 		wrapped.push('--cwd', cwd)
@@ -605,6 +708,8 @@ export interface JailMounts {
 	tmp?: string
 	rw?: string[]
 	ro?: string[]
+	/** Covered by an empty tmpfs */
+	hidden?: string[]
 }
 
 /**
@@ -613,6 +718,7 @@ export interface JailMounts {
  * - `deps` is where the session's installer writes, its package cache included
  * - `run` holds the debuggee's control socket
  * - `tmp` is /tmp in both of the session's jails
+ * - `jail` holds the nsjail configs the service writes (see jailedCommand), in neither jail
  * A jail is given only these, so a session reaches neither another session's files nor a
  * cache another session's installer wrote.
  */
@@ -621,14 +727,22 @@ export interface SessionDir {
 	deps: string
 	run: string
 	tmp: string
+	jail: string
 }
 
 export async function createSessionDir(): Promise<SessionDir> {
 	const root = await mkdtemp(join(tmpdir(), 'windmill_debug_'))
-	const dir = { root, deps: join(root, 'deps'), run: join(root, 'run'), tmp: join(root, 'tmp') }
+	const dir = {
+		root,
+		deps: join(root, 'deps'),
+		run: join(root, 'run'),
+		tmp: join(root, 'tmp'),
+		jail: join(root, 'jail')
+	}
 	await mkdir(dir.deps, { mode: 0o700 })
 	await mkdir(dir.run, { mode: 0o700 })
 	await mkdir(dir.tmp, { mode: 0o700 })
+	await mkdir(dir.jail, { mode: 0o700 })
 	return dir
 }
 
@@ -644,7 +758,10 @@ export function debuggeeMounts(dir: SessionDir, scriptPath: string): JailMounts 
 	return {
 		tmp: dir.tmp,
 		rw: [dir.root],
-		ro: [isInSessionDir(dir, scriptPath) ? scriptPath : dirname(scriptPath)]
+		ro: [isInSessionDir(dir, scriptPath) ? scriptPath : dirname(scriptPath)],
+		// Covered rather than left visible under the writable root: the installer's config,
+		// with the registry settings, is written there before this jail starts.
+		hidden: [dir.jail]
 	}
 }
 
@@ -1662,6 +1779,12 @@ export class DebugSession {
 		if (Object.keys(this.envVars).length > 0) {
 			logger.info(`Launch with env vars: ${Object.keys(this.envVars).join(', ')}`)
 		}
+		try {
+			checkEnv(this.envVars)
+		} catch (error) {
+			this.sendResponse(request, false, {}, String(error))
+			return
+		}
 
 		if (!this.scriptPath && !code) {
 			this.sendResponse(request, false, {}, 'No program or code specified')
@@ -1819,26 +1942,26 @@ export class DebugSession {
 		}, 5000)
 		let killTimer: ReturnType<typeof setTimeout> | undefined
 		let timedOut = false
+		const configFile = this.sessionDir ? join(this.sessionDir.jail, 'installer.cfg') : undefined
 
 		try {
 			const depsDir = this.sessionDir?.deps
 			const input = JSON.stringify({ code, language, registry, deps_dir: depsDir }) + '\n'
 			logger.info(`prepare-deps input length: ${input.length}`)
 
-			// Spawn the windmill binary with prepare-deps command. Its environment is inherited
-			// rather than filtered, which is what gives prepare-deps the container's index and
-			// certificate settings; the allowlist above is what keeps them from the debugged
-			// script, and the jail keeps them across its own boundary. The jail can write to the
-			// session's deps directory and nothing else that outlives it.
-			const cmd = nsjailWrap(
+			// The jail can write to the session's deps directory and nothing else that outlives it.
+			const { cmd, env } = jailedCommand(
 				[this.windmillPath, 'prepare-deps'],
 				this.nsjailConfig,
+				installerEnv(),
 				undefined,
-				this.sessionDir ? installerMounts(this.sessionDir) : undefined
+				this.sessionDir ? installerMounts(this.sessionDir) : undefined,
+				configFile
 			)
 			logger.info(`Spawning${this.nsjailConfig?.enabled ? ' with nsjail' : ''}: ${cmd.join(' ')}`)
 			const proc = spawn({
 				cmd,
+				env,
 				stdin: new Blob([input]),  // Use Blob for complete stdin data
 				stdout: 'pipe',
 				stderr: 'pipe',
@@ -1949,6 +2072,7 @@ export class DebugSession {
 			clearInterval(progress)
 			clearTimeout(killTimer)
 			this.prepareDepsProcess = null
+			removeJailConfig(configFile)
 		}
 	}
 
@@ -1967,25 +2091,7 @@ export class DebugSession {
 		// The inspector serves a unix socket in the session's own directory rather than a
 		// loopback port, which every process sharing the container's network could connect to.
 		const inspectorSocket = join(this.sessionDir.run, 'inspector.sock')
-		const cmd = nsjailWrap(
-			[this.bunPath, `--inspect-wait=ws+unix://${inspectorSocket}`, this.scriptPath],
-			this.nsjailConfig,
-			cwd,
-			debuggeeMounts(this.sessionDir, this.scriptPath)
-		)
-
-		if (this.nsjailConfig?.enabled) {
-			logger.info(`Starting Bun with nsjail: ${cmd.join(' ')}`)
-		} else {
-			logger.info(`Starting Bun with --inspect-wait on ${inspectorSocket}`)
-		}
-
-		// Only include essential env vars + the network-config allowlist + client-provided ones.
-		// Don't inherit all of process.env to keep debugger environment clean
 		const envVars: Record<string, string | undefined> = {
-			// Essential system vars
-			PATH: process.env.PATH || '/usr/bin:/bin',
-			HOME: process.env.HOME,
 			// Proxy / TLS settings inherited from the container, before the client's env so an
 			// explicit override still wins. Package-index settings are deliberately absent: this
 			// runs user-supplied code and index URLs carry registry credentials.
@@ -2001,21 +2107,42 @@ export class DebugSession {
 			logger.info(`Setting NODE_PATH=${this.nodeModulesPath}`)
 		}
 
-		this.process = spawn({
-			cmd,
-			cwd,
-			stdout: 'pipe',
-			stderr: 'pipe',
-			env: envVars
-		})
+		const configFile = join(this.sessionDir.jail, 'debuggee.cfg')
+		try {
+			const { cmd, env } = jailedCommand(
+				[this.bunPath, `--inspect-wait=ws+unix://${inspectorSocket}`, this.scriptPath],
+				this.nsjailConfig,
+				envVars,
+				cwd,
+				debuggeeMounts(this.sessionDir, this.scriptPath),
+				configFile
+			)
 
-		// Note: We don't read stdout directly because Console.messageAdded events
-		// from the WebKit inspector handle console.log output. Reading stdout
-		// would cause duplicate output.
+			if (this.nsjailConfig?.enabled) {
+				logger.info(`Starting Bun with nsjail: ${cmd.join(' ')}`)
+			} else {
+				logger.info(`Starting Bun with --inspect-wait on ${inspectorSocket}`)
+			}
 
-		this.forwardStderr(this.process.stderr)
+			this.process = spawn({
+				cmd,
+				cwd,
+				stdout: 'pipe',
+				stderr: 'pipe',
+				env
+			})
 
-		await waitForSocket(inspectorSocket, this.process)
+			// Note: We don't read stdout directly because Console.messageAdded events
+			// from the WebKit inspector handle console.log output. Reading stdout
+			// would cause duplicate output.
+
+			this.forwardStderr(this.process.stderr)
+
+			// The socket exists only once the jail is up, so nsjail has read its config.
+			await waitForSocket(inspectorSocket, this.process)
+		} finally {
+			removeJailConfig(configFile)
+		}
 		await this.connectToInspector(`ws+unix://${inspectorSocket}`)
 
 		// Wait for process to exit
