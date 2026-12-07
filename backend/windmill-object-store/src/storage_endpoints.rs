@@ -58,14 +58,18 @@ lazy_static::lazy_static! {
             *windmill_common::worker::CLOUD_HOSTED,
         ));
 
+    /// The settings of `windmill_common::utils::HTTP_CLIENT` (user agent, request timeout,
+    /// `FORCE_IPV4`), resolving hosts through [`StorageResolver`].
     static ref WORKSPACE_STORAGE_HTTP_CLIENT: reqwest::Client = {
         let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
-        reqwest::Client::builder()
+        windmill_common::utils::configure_client(reqwest::Client::builder())
             .dns_resolver(Arc::new(StorageResolver {
                 allowance: WORKSPACE_STORAGE_ALLOWANCE.clone(),
                 proxy_hosts,
             }))
             .redirect(reqwest::redirect::Policy::none())
+            .user_agent("windmill/beta")
+            .timeout(std::time::Duration::from_secs(20))
             .connect_timeout(std::time::Duration::from_secs(10))
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
@@ -138,9 +142,10 @@ fn private_target_message(host: &str) -> String {
         String::new()
     } else {
         format!(
-            ". To use storage on this network, add its host (host, host:port or CIDR range) to \
+            ". To use storage on this network, list its host (host, host:port or CIDR range) in \
              the comma-separated {ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV} environment \
-             variable of the Windmill servers"
+             variable of the Windmill servers and workers. Once set, the list replaces the \
+             default private networks ({DEFAULT_PRIVATE_STORAGE_NETWORKS})"
         )
     };
     format!("Storage endpoint '{host}' is not a public address{hint}")
@@ -256,11 +261,18 @@ impl object_store::client::HttpConnector for PublicOnlyConnector {
         &self,
         options: &ClientOptions,
     ) -> object_store::Result<object_store::client::HttpClient> {
-        let allow_http = options
-            .get_config_value(&object_store::ClientConfigKey::AllowHttp)
-            .is_some_and(|v| v == "true");
+        let option_set = |key| options.get_config_value(&key).is_some_and(|v| v == "true");
+        let allow_http = option_set(object_store::ClientConfigKey::AllowHttp);
         let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
-        let client = reqwest_object_store::Client::builder()
+        let mut builder = reqwest_object_store::Client::builder();
+        // object_store's own client applies these; HTTP/1 only unless the options say otherwise.
+        if option_set(object_store::ClientConfigKey::Http1Only) {
+            builder = builder.http1_only();
+        }
+        if option_set(object_store::ClientConfigKey::Http2Only) {
+            builder = builder.http2_prior_knowledge();
+        }
+        let client = builder
             .dns_resolver(Arc::new(StorageResolver {
                 allowance: self.allowance.clone(),
                 proxy_hosts: proxy_hosts.clone(),
