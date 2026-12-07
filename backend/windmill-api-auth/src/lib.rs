@@ -358,6 +358,60 @@ pub async fn is_super_admin_authed(db: &DB, authed: &ApiAuthed) -> error::Result
     is_super_admin_email(db, &authed.email).await
 }
 
+/// The caller's row in a workspace other than the one the request was authenticated against.
+pub struct OtherWorkspaceMembership {
+    pub username: String,
+    /// Already false when the presented token withholds admin rights.
+    pub is_admin: bool,
+    pub operator: bool,
+    pub workspace_role: Option<String>,
+}
+
+/// Looks up the caller's membership in `workspace_id`, a workspace other than the request's own,
+/// by their email. That membership speaks for the caller only under their own credentials: a job
+/// token carries the identity its runnable runs as, which the admins of the job's workspace
+/// choose, so it is refused here rather than matched by email in another workspace.
+pub async fn own_membership_in_other_workspace(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> error::Result<Option<OtherWorkspaceMembership>> {
+    if authed.job_id.is_some() {
+        return Err(Error::PermissionDenied(format!(
+            "A job token ($WM_TOKEN) acts only in its own workspace and cannot act on \
+             workspace '{workspace_id}'. Use a token of your own for this request."
+        )));
+    }
+    let row = sqlx::query!(
+        "SELECT username, is_admin, operator, workspace_role FROM usr
+         WHERE workspace_id = $1 AND email = $2 AND disabled = false",
+        workspace_id,
+        &authed.email
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| OtherWorkspaceMembership {
+        username: r.username,
+        is_admin: r.is_admin && !authed.admin_withheld,
+        operator: r.operator,
+        workspace_role: r.workspace_role,
+    }))
+}
+
+/// Whether the caller, under their own credentials, is an admin of `workspace_id` (a workspace
+/// other than the request's own) or a superadmin. Refuses a job token, as
+/// [`own_membership_in_other_workspace`] does.
+pub async fn is_own_admin_of_other_workspace(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> error::Result<bool> {
+    Ok(own_membership_in_other_workspace(db, authed, workspace_id)
+        .await?
+        .is_some_and(|m| m.is_admin)
+        || is_super_admin_authed(db, authed).await?)
+}
+
 /// Instance-global admin predicate, job-token-aware. `ApiAuthed::is_admin` is a
 /// *workspace*-admin claim (also true for superadmins), and a `WM_TOKEN` is capped
 /// at workspace admin (GHSA-hfh4-cx4h-3fcr). Routes with no workspace binding that
