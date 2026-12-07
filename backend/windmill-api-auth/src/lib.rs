@@ -1720,7 +1720,7 @@ pub fn get_perm_in_extra_perms_for_authed(
 }
 
 /// Write access granted by the path itself: admin, the owner of `u/<name>` or `f/<folder>`,
-/// or a writer of the folder.
+/// a member of the group of `g/<group>`, or a writer of the folder.
 async fn is_namespace_writer<'e>(
     authed: &ApiAuthed,
     path: &str,
@@ -1731,7 +1731,11 @@ async fn is_namespace_writer<'e>(
         return Ok(true);
     }
     let mut parts = path.split('/');
-    if let (Some("f"), Some(folder)) = (parts.next(), parts.next()) {
+    let (kind, name) = (parts.next(), parts.next());
+    if let (Some("g"), Some(group)) = (kind, name) {
+        return Ok(authed.groups.iter().any(|g| g == group));
+    }
+    if let (Some("f"), Some(folder)) = (kind, name) {
         let extra_perms = sqlx::query_scalar!(
             "SELECT extra_perms FROM folder WHERE name = $1 AND workspace_id = $2",
             folder,

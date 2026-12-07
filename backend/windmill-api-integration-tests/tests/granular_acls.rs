@@ -63,13 +63,23 @@ async fn test_rename_destination_follows_path_rights(db: Pool<Postgres>) -> anyh
         "http://localhost:{}/api/w/test-workspace",
         server.addr.port()
     );
-    let post = |path: &str, body: serde_json::Value| {
+    let post_as = |token: &str, path: &str, body: serde_json::Value| {
         client()
             .post(format!("{base}/{path}"))
-            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .header("Authorization", format!("Bearer {token}"))
             .json(&body)
             .send()
     };
+    let post = |path: &str, body: serde_json::Value| post_as("SECRET_TOKEN_2", path, body);
+    // Before test-user-2's first request, which caches their groups.
+    for (path, body) in [
+        ("groups/create", json!({ "name": "ops" })),
+        ("groups/create", json!({ "name": "other" })),
+        ("groups/adduser/ops", json!({ "username": "test-user-2" })),
+    ] {
+        let resp = post_as("SECRET_TOKEN", path, body).await?;
+        assert_2xx(resp.status().as_u16(), &resp.text().await?, path);
+    }
     let script = |path: &str, parent_hash: Option<&str>| {
         json!({
             "path": path, "parent_hash": parent_hash, "summary": "", "description": "",
@@ -112,6 +122,19 @@ async fn test_rename_destination_follows_path_rights(db: Pool<Postgres>) -> anyh
     )
     .await?;
     assert_2xx(resp.status().as_u16(), &resp.text().await?, "variable");
+
+    let resp = post(
+        "variables/update/u/test-user-2/v2",
+        json!({ "path": "g/other/v" }),
+    )
+    .await?;
+    assert_eq!(resp.status(), 401, "other group: {}", resp.text().await?);
+    let resp = post(
+        "variables/update/u/test-user-2/v2",
+        json!({ "path": "g/ops/v" }),
+    )
+    .await?;
+    assert_2xx(resp.status().as_u16(), &resp.text().await?, "own group");
 
     Ok(())
 }
