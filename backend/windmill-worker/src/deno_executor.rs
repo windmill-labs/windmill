@@ -74,8 +74,13 @@ const NSJAIL_CONFIG_LOCK_DENO_CONTENT: &str = include_str!("../nsjail/lock.deno.
 /// volumes reach it through `shared_mount`, at the paths the job expects.
 const DENO_JAIL_SKIPPED_ENTRIES: &[&str] = &["shared", "_volumes", "jail_tmp", "run.config.proto"];
 
-/// The files a deno run writes back: the preprocessor's args, the result and the lockfile.
-const DENO_JAIL_RW_ENTRIES: &[&str] = &["args.json", "result.json", "lock.json"];
+/// The entries a deno run writes back: the preprocessor's args, the result and the lockfile.
+const DENO_JAIL_RW_ENTRIES: &[&str] = &["args.json", "result.json", DENO_JAIL_LOCK_DIR];
+
+/// Deno replaces a lockfile it updates by renaming a new file over it, which a file bind
+/// mount refuses (EBUSY), so a jailed run's lockfile sits in a directory bound read-write.
+const DENO_JAIL_LOCK_DIR: &str = "wm_lock";
+const DENO_JAIL_LOCK_ARG: &str = "--lock=wm_lock/lock.json";
 
 /// An nsjail bind mount, or nothing for a path the proto string cannot carry verbatim.
 fn deno_bind_mount(src: &str, dst: &str, rw: bool, mandatory: bool) -> String {
@@ -298,7 +303,7 @@ pub async fn generate_deno_lock(
     let mut deno_envs =
         get_common_deno_proc_envs("", base_internal_url, JobKind::Script, job_id, w_id, db).await;
 
-    let jailed = is_sandboxing_enabled();
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
     let deno_args: Vec<&str> = ["cache"]
         .iter()
         .chain(DENO_UNSTABLE_ARGS)
@@ -366,9 +371,11 @@ pub async fn generate_deno_lock(
     } else {
         DENO_PATH.as_str()
     };
+    if jailed {
+        child_cmd.env_clear();
+    }
     child_cmd
         .current_dir(job_dir)
-        .env_clear()
         .envs(deno_envs)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -406,6 +413,31 @@ pub async fn generate_deno_lock(
     }
 }
 
+/// Without the jail, `--allow-read=./` and `--allow-write=./` are checked against the
+/// path as written while the kernel follows links, so the flow's shared directory and the
+/// volumes, written by other jobs, may hold only regular files and directories.
+#[cfg(windows)]
+async fn refuse_links_in_job_subdir(job_dir: &str, subdir: &str, what: &str) -> error::Result<()> {
+    let mut dirs = vec![std::path::PathBuf::from(format!("{job_dir}/{subdir}"))];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let file_type = entry.file_type().await?;
+            if file_type.is_dir() {
+                dirs.push(entry.path());
+            } else if !file_type.is_file() {
+                let path = entry.path();
+                return Err(error::Error::ExecutionErr(format!(
+                    "{what} contains ./{}, which is not a regular file \
+                     or directory: a sandboxed deno step cannot run with it",
+                    path.strip_prefix(job_dir).unwrap_or(&path).display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 // An admin may pass a config of their own, or --no-config, through DENO_FLAGS; deno
 // refuses --config next to --no-config or a second --config, so it then stands on its
 // own. `-c` also takes its value attached (`-c/path`, `-c=/path`).
@@ -437,18 +469,32 @@ pub async fn handle_deno_job(
     ensure_deno_available(&job.workspace_id)?;
     let annotations = TypeScriptAnnotations::parse(inner_content);
 
-    if annotations.sandbox && NSJAIL_AVAILABLE.is_none() {
+    // Without nsjail (Windows), a sandboxed job runs under Deno's permissions alone.
+    let sandboxed = is_sandboxing_enabled() || annotations.sandbox;
+    let jailed = cfg!(unix) && sandboxed;
+    if jailed && annotations.sandbox && NSJAIL_AVAILABLE.is_none() {
         return Err(error::Error::ExecutionErr(
             "Script has //sandbox annotation but nsjail is not available on this worker. \
             Please ensure nsjail is installed or remove the //sandbox annotation."
                 .to_string(),
         ));
     }
-    let jailed = is_sandboxing_enabled() || annotations.sandbox;
+    #[cfg(windows)]
+    if sandboxed {
+        if job.same_worker {
+            refuse_links_in_job_subdir(job_dir, "shared", "the flow's shared directory").await?;
+        }
+        if tokio::fs::symlink_metadata(format!("{job_dir}/_volumes"))
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            refuse_links_in_job_subdir(job_dir, "_volumes", "a mounted volume").await?;
+        }
+    }
 
     // let mut start = Instant::now();
     let mut logs1 = "\n\n--- DENO CODE EXECUTION ---\n".to_string();
-    if jailed {
+    if jailed || annotations.sandbox {
         logs1.push_str("sandbox mode (nsjail)\n");
     }
     append_logs(&job.id, &job.workspace_id, logs1, conn).await;
@@ -622,7 +668,7 @@ try {{
         Some(conn),
     )
     .await;
-    if jailed {
+    if jailed || is_sandboxing_enabled() {
         common_deno_proc_envs.insert("HOME".to_string(), job_dir.to_string());
     }
 
@@ -681,8 +727,15 @@ try {{
         if !*DISABLE_DENO_LOCK {
             if let Some(reqs) = requirements_o {
                 if !reqs.is_empty() {
-                    let _ = write_file(job_dir, "lock.json", &reqs)?;
-                    args.push("--lock=lock.json");
+                    if jailed {
+                        tokio::fs::create_dir_all(format!("{job_dir}/{DENO_JAIL_LOCK_DIR}"))
+                            .await?;
+                        write_file(job_dir, &format!("{DENO_JAIL_LOCK_DIR}/lock.json"), &reqs)?;
+                        args.push(DENO_JAIL_LOCK_ARG);
+                    } else {
+                        let _ = write_file(job_dir, "lock.json", &reqs)?;
+                        args.push("--lock=lock.json");
+                    }
                     args.push("--frozen=false");
                 }
             }
@@ -697,7 +750,7 @@ try {{
             for flag in deno_flags {
                 args.push(flag);
             }
-        } else if jailed {
+        } else if sandboxed {
             // Deno's permissions apply inside the jail too, without --allow-run: a
             // subprocess is outside them. Admins who need one (e.g. puppeteer) allow it
             // in DENO_FLAGS.
@@ -1144,6 +1197,7 @@ mod tests {
 
     /// The run jail sees the job dir's files and module dirs at their own paths, writes only
     /// the outputs, and gets neither links nor the entries mounted from `shared_mount`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_mounts_bind_job_files_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -1157,7 +1211,7 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(f), "").unwrap();
         }
-        for d in ["lib", "shared", "_volumes"] {
+        for d in ["lib", "shared", "_volumes", super::DENO_JAIL_LOCK_DIR] {
             std::fs::create_dir(dir.path().join(d)).unwrap();
         }
         std::os::unix::fs::symlink("/", dir.path().join("root")).unwrap();
@@ -1177,6 +1231,7 @@ mod tests {
             ("lib", false),
             ("args.json", true),
             ("result.json", true),
+            (super::DENO_JAIL_LOCK_DIR, true),
         ] {
             assert!(mounts.contains(&bind(name, rw)), "{name}");
         }
