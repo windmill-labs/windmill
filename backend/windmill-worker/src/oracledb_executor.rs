@@ -109,17 +109,22 @@ const LOCAL_PROGRAM_PARAMETERS: &[&str] = &["PROGRAM", "ARGV0", "ARGS", "ENVS"];
 /// Protocols that start a local program (`BEQ`) or reach a local socket (`IPC`).
 const LOCAL_PROTOCOLS: &[&str] = &["BEQ", "IPC"];
 
-/// The `KEY=value` pairs of a connect descriptor or of an Easy Connect string's `?` parameters,
-/// at any nesting depth, keys and values upper-cased. Quotes, escapes and whitespace are dropped
-/// before splitting, so a keyword is found whether or not it is quoted (Oracle Net accepts both
-/// quote characters); a quoted value containing a delimiter is split too, which only adds pairs.
-fn connect_string_parameters(target: &str) -> Vec<(String, String)> {
-    let flat: String = target
+/// `target` upper-cased without quotes, escapes or whitespace, so a keyword is found whether or
+/// not it is quoted (Oracle Net accepts both quote characters).
+fn without_quoting(target: &str) -> String {
+    target
         .chars()
         .filter(|c| !matches!(c, '"' | '\'' | '\\') && !c.is_whitespace())
         .collect::<String>()
-        .to_uppercase();
-    flat.split(['(', ')', '?', '&'])
+        .to_uppercase()
+}
+
+/// The `KEY=value` pairs of a connect descriptor or of an Easy Connect string's `?` parameters,
+/// at any nesting depth, from [`without_quoting`]: a quoted value containing a delimiter is split
+/// too, which only adds pairs.
+fn connect_string_parameters(target: &str) -> Vec<(String, String)> {
+    without_quoting(target)
+        .split(['(', ')', '?', '&'])
         .filter_map(|part| part.split_once('='))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
@@ -137,10 +142,7 @@ fn check_connect_string(target: &str) -> windmill_common::error::Result<()> {
     };
     let trimmed = target.trim();
     if let Some((scheme, _)) = trimmed.split_once("://") {
-        let scheme = scheme
-            .trim()
-            .trim_start_matches(['"', '\''])
-            .to_ascii_uppercase();
+        let scheme = without_quoting(scheme);
         if LOCAL_PROTOCOLS.contains(&scheme.as_str()) {
             return refuse(format!(
                 "the `{}://` prefix is not supported",
@@ -713,6 +715,8 @@ mod tests {
             "ipc://key/svc",
             "beq://x",
             "BEQ://x",
+            "\"beq\"://x",
+            "b\\eq://x",
         ] {
             assert!(
                 super::check_connect_string(input).is_err(),
