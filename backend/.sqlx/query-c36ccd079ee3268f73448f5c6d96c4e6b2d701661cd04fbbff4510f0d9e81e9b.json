@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT count(*) AS \"count!\" FROM variable WHERE workspace_id = $1 AND account = $2",
+  "query": "SELECT count(*) AS \"count!\" FROM (\n            SELECT 1 FROM variable WHERE workspace_id = $1 AND account = $2 FOR UPDATE\n        ) v",
   "describe": {
     "columns": [
       {
@@ -19,5 +19,5 @@
       null
     ]
   },
-  "hash": "35782a1ec815a39d24d88c2d6b8abc8ffcc46515f5e240ef88074a55ef6f17eb"
+  "hash": "c36ccd079ee3268f73448f5c6d96c4e6b2d701661cd04fbbff4510f0d9e81e9b"
 }
