@@ -1027,6 +1027,62 @@ fn ensure_plain_dir(path: &str) -> error::Result<()> {
     }
 }
 
+/// Refuses an install dir holding a link that resolves outside that dir. Collections link
+/// between their own files, which is kept. The dir is walked without following links, and a
+/// link whose target is missing is resolved lexically from where it sits.
+fn check_install_dir_links(dir: &str) -> error::Result<()> {
+    use std::path::{Component, Path};
+    let name = Path::new(dir)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(error::Error::ExecutionErr(format!(
+                "`{name}` must be a directory"
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let root = std::fs::canonicalize(dir)?;
+    let mut dirs = vec![root.clone()];
+    while let Some(current) = dirs.pop() {
+        for entry in std::fs::read_dir(&current)? {
+            let path = entry?.path();
+            let file_type = std::fs::symlink_metadata(&path)?.file_type();
+            if file_type.is_dir() {
+                dirs.push(path);
+            } else if file_type.is_symlink() {
+                let target = match std::fs::canonicalize(&path) {
+                    Ok(target) => target,
+                    Err(_) => {
+                        let mut target = PathBuf::new();
+                        for c in current.join(std::fs::read_link(&path)?).components() {
+                            match c {
+                                Component::ParentDir => {
+                                    target.pop();
+                                }
+                                Component::CurDir => {}
+                                c => target.push(c),
+                            }
+                        }
+                        target
+                    }
+                };
+                if !target.starts_with(&root) {
+                    let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+                    return Err(error::Error::ExecutionErr(format!(
+                        "`{name}/{shown}` links outside `{name}`; an installed role or collection may only link to its own files"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The ssh identities `get_git_ssh_cmd` wrote, which `GIT_SSH_COMMAND` names.
 async fn git_ssh_identity_files(job_dir: &str) -> Vec<String> {
     let mut files = vec![];
@@ -1142,7 +1198,7 @@ async fn run_galaxy_install(
     git_ssh_cmd: &str,
 ) -> anyhow::Result<()> {
     validate_galaxy_requirements(requirements)?;
-    let (roles_dir, _) = galaxy_install_dirs(job_dir);
+    let (roles_dir, collections_dir) = galaxy_install_dirs(job_dir);
     let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
     for (kind, install_path) in [("role", roles_dir.as_str()), ("collection", job_dir)] {
         let (mut cmd, _staging) = galaxy_command(
@@ -1178,6 +1234,11 @@ async fn run_galaxy_install(
         )
         .await?;
     }
+    tokio::task::spawn_blocking(move || {
+        check_install_dir_links(&roles_dir)?;
+        check_install_dir_links(&collections_dir)
+    })
+    .await??;
     Ok(())
 }
 
@@ -1606,12 +1667,18 @@ pub async fn get_role_locks(job_dir: &str) -> anyhow::Result<(HashMap<String, St
 
 pub async fn get_git_repo_full_head_commit_hash(
     repo: &GitRepo,
+    job_dir: &str,
     git_ssh_cmd: &str,
 ) -> anyhow::Result<String> {
     validate_git_repo(repo)?;
     let mut git_cmd = Command::new(GIT_PATH.as_str());
 
     git_cmd
+        .current_dir(job_dir)
+        .env_clear()
+        .envs(PROXY_ENVS.clone())
+        .env("PATH", PATH_ENV.as_str())
+        .env("TZ", TZ_ENV.as_str())
         .env("GIT_SSH_COMMAND", git_ssh_cmd)
         .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .args(["ls-remote", &repo.url, "HEAD"]);
@@ -1678,7 +1745,7 @@ pub async fn get_git_repos_lock(
         } else {
             ret.insert(
                 repo.url.to_string(),
-                get_git_repo_full_head_commit_hash(repo, git_ssh_cmd).await?,
+                get_git_repo_full_head_commit_hash(repo, job_dir, git_ssh_cmd).await?,
             );
         }
     }
@@ -2107,14 +2174,14 @@ pub async fn handle_ansible_job(
         .transpose()?
         .unwrap_or_else(|| vec![]);
 
-    let mut nsjail_extra_mounts = vec![];
+    let mut file_targets = vec![];
     let mut playbook_override = None;
     // Absolute path of a repo-provided `ansible.cfg` to use as the effective
     // config, set when `delegate_to_git_repo.ansible_cfg` is provided.
     let mut ansible_config_override: Option<String> = None;
 
     if let Some(r) = reqs.as_ref() {
-        nsjail_extra_mounts = create_file_resources(
+        file_targets = create_file_resources(
             &job.id,
             &job.workspace_id,
             job_dir,
@@ -2492,6 +2559,7 @@ pub async fn handle_ansible_job(
     let additional_python_paths_folders = additional_python_paths.join(":");
 
     let run_config = if is_sandboxing_enabled() {
+        let file_mounts = file_resource_mounts(job_dir, &file_targets)?;
         let shared_deps = additional_python_paths
             .into_iter()
             .map(|pp| {
@@ -2525,7 +2593,7 @@ mount {{
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{SHARED_MOUNT}", shared_mount)
                 .replace("{SHARED_DEPENDENCIES}", shared_deps.as_str())
-                .replace("{FILE_RESOURCES}", nsjail_extra_mounts.join("\n").as_str())
+                .replace("{FILE_RESOURCES}", &file_mounts)
                 .replace(
                     "{PYTHONPATH}",
                     &proto_str(&format!("PYTHONPATH={additional_python_paths_folders}")),
@@ -2679,12 +2747,16 @@ fn get_cmd_options(r: windmill_parser_yaml::AnsiblePlaybookOptions) -> Vec<Strin
     ret
 }
 
-fn define_nsjail_mount(job_dir: &str, path: &PathBuf) -> anyhow::Result<String> {
-    let rel = path
+fn job_dir_relative(job_dir: &str, path: &PathBuf) -> anyhow::Result<String> {
+    Ok(path
         .strip_prefix(job_dir)?
         .to_str()
-        .ok_or(anyhow!("Invalid path."))?;
-    Ok(format!(
+        .ok_or(anyhow!("Invalid path."))?
+        .to_string())
+}
+
+fn define_nsjail_mount(src: &std::path::Path, rel: &str) -> String {
+    format!(
         r#"
 mount {{
     src: {}
@@ -2694,9 +2766,54 @@ mount {{
     mandatory: false
 }}
         "#,
-        proto_str(&format!("{job_dir}/{rel}")),
+        proto_str(&src.to_string_lossy()),
         proto_str(&format!("/tmp/{rel}")),
-    ))
+    )
+}
+
+/// Bind entries for the files `create_file_resources` wrote, `rels` relative to the job dir.
+/// Built when the run sandbox is configured, after every install step: only then is a path
+/// known to still be the worker's own file. Each component under the canonical job dir must
+/// be a directory itself (not a link), the last a regular file, and none in an install dir,
+/// whose content the sandbox sees through its own bind.
+fn file_resource_mounts(job_dir: &str, rels: &[String]) -> error::Result<String> {
+    use std::path::Component;
+    let root = std::fs::canonicalize(job_dir)?;
+    let mut mounts = vec![];
+    for rel in rels {
+        let invalid = |why: &str| {
+            error::Error::ExecutionErr(format!("Cannot mount `{rel}` into the sandbox: {why}"))
+        };
+        if let Some(dir) = windmill_parser_yaml::install_dir_of(rel) {
+            return Err(invalid(&format!("it is inside `{dir}/`")));
+        }
+        let components: Vec<_> = std::path::Path::new(rel).components().collect();
+        let mut src = root.clone();
+        for (i, component) in components.iter().enumerate() {
+            let Component::Normal(c) = component else {
+                return Err(invalid("the path is not normalized"));
+            };
+            src.push(c);
+            let file_type = std::fs::symlink_metadata(&src)
+                .map_err(|e| invalid(&e.to_string()))?
+                .file_type();
+            if i + 1 == components.len() {
+                if !file_type.is_file() {
+                    return Err(invalid("it is no longer a regular file"));
+                }
+            } else if !file_type.is_dir() {
+                return Err(invalid(&format!(
+                    "`{}` is no longer a directory",
+                    c.to_string_lossy()
+                )));
+            }
+        }
+        if components.is_empty() {
+            return Err(invalid("the path is empty"));
+        }
+        mounts.push(define_nsjail_mount(&src, rel));
+    }
+    Ok(mounts.join("\n"))
 }
 
 async fn create_file_resources(
@@ -2709,7 +2826,7 @@ async fn create_file_resources(
     conn: &Connection,
 ) -> error::Result<Vec<String>> {
     let mut logs = String::new();
-    let mut nsjail_mounts: Vec<String> = vec![];
+    let mut written: Vec<String> = vec![];
 
     for inventory in &r.inventories {
         let content;
@@ -2749,8 +2866,8 @@ async fn create_file_resources(
         )
         .map_err(|e| anyhow!("Couldn't write inventory: {}", e))?;
 
-        nsjail_mounts.push(
-            define_nsjail_mount(job_dir, &validated_path)
+        written.push(
+            job_dir_relative(job_dir, &validated_path)
                 .map_err(|e| anyhow!("Inventory path (a.k.a. `name`) is invalid: {}", e))?,
         );
 
@@ -2766,8 +2883,8 @@ async fn create_file_resources(
             write_file_at_user_defined_location(job_dir, path.as_str(), &r, file_res.mode)
                 .map_err(|e| anyhow!("Couldn't write text file at {}: {}", path, e))?;
 
-        nsjail_mounts.push(
-            define_nsjail_mount(job_dir, &validated_path)
+        written.push(
+            job_dir_relative(job_dir, &validated_path)
                 .map_err(|e| anyhow!("File resource path is invalid: {}", e))?,
         );
 
@@ -2778,7 +2895,7 @@ async fn create_file_resources(
     }
     append_logs(job_id, w_id, logs, conn).await;
 
-    Ok(nsjail_mounts)
+    Ok(written)
 }
 
 async fn get_resource_or_variable_content(
@@ -2852,14 +2969,80 @@ mod tests {
     fn file_mount_quotes_its_paths() {
         let job_dir = "/tmp/windmill/w/job";
         let rel = "a\"b\n}\nmount {";
-        let block =
-            define_nsjail_mount(job_dir, &PathBuf::from(format!("{job_dir}/{rel}"))).unwrap();
+        let block = define_nsjail_mount(&PathBuf::from(format!("{job_dir}/{rel}")), rel);
         assert!(block.contains(&format!(
             "src: {}\n",
             proto_str(&format!("{job_dir}/{rel}"))
         )));
         assert!(block.contains(&format!("dst: {}\n", proto_str(&format!("/tmp/{rel}")))));
         assert_eq!(block.matches("mount {").count(), 1, "{block}");
+    }
+
+    #[test]
+    fn file_mounts_require_plain_dirs_and_a_regular_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let job_dir = dir.path().join("job");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(job_dir.join("conf")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(job_dir.join("conf/app.ini"), "x").unwrap();
+        std::fs::write(outside.join("app.ini"), "x").unwrap();
+        std::fs::create_dir_all(job_dir.join("other")).unwrap();
+        symlink(&outside, job_dir.join("linked")).unwrap();
+        symlink(outside.join("app.ini"), job_dir.join("other/app.ini")).unwrap();
+        let job_dir_s = job_dir.to_str().unwrap();
+
+        let mounts = file_resource_mounts(job_dir_s, &["conf/app.ini".to_string()]).unwrap();
+        let canonical = std::fs::canonicalize(&job_dir).unwrap();
+        assert!(mounts.contains(&format!(
+            "src: {}\n",
+            proto_str(&canonical.join("conf/app.ini").to_string_lossy())
+        )));
+        assert!(mounts.contains("dst: \"/tmp/conf/app.ini\"\n"), "{mounts}");
+
+        for rel in [
+            "linked/app.ini",
+            "other/app.ini",
+            "conf",
+            "missing.ini",
+            "roles/x/vars.yml",
+            "ansible_collections/ns/c/f",
+        ] {
+            assert!(
+                file_resource_mounts(job_dir_s, &[rel.to_string()]).is_err(),
+                "{rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_dir_links_must_stay_inside_the_dir() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let collections = dir.path().join("ansible_collections");
+        std::fs::create_dir_all(collections.join("ns/c/plugins")).unwrap();
+        std::fs::write(collections.join("ns/c/plugins/a.py"), "").unwrap();
+        symlink("plugins/a.py", collections.join("ns/c/b.py")).unwrap();
+        symlink("../c/plugins", collections.join("ns/c/p2")).unwrap();
+        symlink("missing.py", collections.join("ns/c/dangling.py")).unwrap();
+        let collections_s = collections.to_str().unwrap();
+        check_install_dir_links(collections_s).unwrap();
+        check_install_dir_links(dir.path().join("roles").to_str().unwrap()).unwrap();
+
+        for (link, target) in [
+            ("ns/c/up", PathBuf::from("../../..")),
+            ("ns/c/abs", dir.path().to_path_buf()),
+            ("ns/c/gone", PathBuf::from("/nonexistent/x")),
+        ] {
+            symlink(&target, collections.join(link)).unwrap();
+            assert!(check_install_dir_links(collections_s).is_err(), "{link}");
+            std::fs::remove_file(collections.join(link)).unwrap();
+        }
+
+        let replaced = dir.path().join("roles");
+        symlink(dir.path(), &replaced).unwrap();
+        assert!(check_install_dir_links(replaced.to_str().unwrap()).is_err());
     }
 
     #[test]

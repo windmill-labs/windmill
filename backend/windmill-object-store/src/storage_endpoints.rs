@@ -180,6 +180,22 @@ fn check_storage_target(
     Ok(())
 }
 
+/// [`check_storage_target`] on the host the request is sent to. The reqwest client re-parses the
+/// URI as a WHATWG URL, which reads hosts such as `2130706433` or `0x7f.1` as IPv4 literals and
+/// connects to them without a lookup, so the host is taken from that same parse.
+fn check_request_uri(
+    allowance: &PrivateHostAllowance,
+    proxy_hosts: &[String],
+    uri: &str,
+) -> Result<(), String> {
+    let url = reqwest::Url::parse(uri).map_err(|e| format!("Invalid storage endpoint: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Storage endpoint has no host".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    check_storage_target(allowance, proxy_hosts, host, port)
+}
+
 /// The addresses `host` resolves to, refused when one of them is private and not admitted.
 /// Judged without the port, so only allowance entries without one admit an address here.
 async fn resolve_storage_host(
@@ -286,20 +302,14 @@ impl object_store::client::HttpService for PublicOnlyClient {
         &self,
         req: object_store::client::HttpRequest,
     ) -> Result<object_store::client::HttpResponse, object_store::client::HttpError> {
-        let host = req.uri().host().unwrap_or_default();
-        let port = req
-            .uri()
-            .port_u16()
-            .unwrap_or(match req.uri().scheme_str() {
-                Some("http") => 80,
-                _ => 443,
-            });
-        if let Err(msg) = check_storage_target(&self.allowance, &self.proxy_hosts, host, port) {
-            return Err(object_store::client::HttpError::new(
-                object_store::client::HttpErrorKind::Unknown,
-                std::io::Error::other(msg),
-            ));
-        }
+        check_request_uri(&self.allowance, &self.proxy_hosts, &req.uri().to_string()).map_err(
+            |msg| {
+                object_store::client::HttpError::new(
+                    object_store::client::HttpErrorKind::Unknown,
+                    std::io::Error::other(msg),
+                )
+            },
+        )?;
         object_store::client::HttpService::call(&self.client, req).await
     }
 }
@@ -412,6 +422,32 @@ mod tests {
     }
 
     #[test]
+    fn request_host_is_judged_as_the_client_parses_it() {
+        let off = workspace_storage_allowance_from(Some("false"), false);
+        for uri in [
+            "http://127.0.0.1:9000/b/k",
+            "http://2130706433:9000/b/k",
+            "http://127.1/b/k",
+            "http://0x7f.0.0.1/b/k",
+            "http://0177.0.0.1/b/k",
+            "http://0xa9fea9fe/latest",
+            "https://0251.0376.0251.0376/latest",
+            "http://[::ffff:7f00:1]/b/k",
+        ] {
+            assert!(
+                check_request_uri(&off, &[], uri).is_err(),
+                "{uri} should be refused"
+            );
+        }
+        assert!(check_request_uri(&off, &[], "https://8.8.8.8/b/k").is_ok());
+        assert!(check_request_uri(&off, &[], "https://134744072/b/k").is_ok());
+
+        let listed = workspace_storage_allowance_from(Some("127.0.0.1:9000"), false);
+        assert!(check_request_uri(&listed, &[], "http://2130706433:9000/b/k").is_ok());
+        assert!(check_request_uri(&listed, &[], "http://2130706433:22/b/k").is_err());
+    }
+
+    #[test]
     fn resources_without_their_own_credentials_are_ambient() {
         let s3 = |access_key: Option<&str>, secret_key: Option<&str>| {
             ObjectStoreResource::S3(S3Resource {
@@ -429,6 +465,8 @@ mod tests {
         };
         assert!(uses_ambient_credentials(&s3(None, None)));
         assert!(uses_ambient_credentials(&s3(Some(""), Some(""))));
+        assert!(uses_ambient_credentials(&s3(Some("auto"), Some("s"))));
+        assert!(uses_ambient_credentials(&s3(None, Some("s"))));
         assert!(!uses_ambient_credentials(&s3(Some("k"), Some("s"))));
 
         let gcs = |key: &str| {
