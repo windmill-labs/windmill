@@ -113,7 +113,7 @@
 			HANDLER_PARENT_KINDS.includes(job.job_kind)
 				? job.id
 				: undefined,
-		async (id, _prev, { onCleanup }) => {
+		async (id, _prev, { onCleanup, signal }) => {
 			if (!id) return []
 			const workspace = job.workspace_id ?? $operatingWorkspace ?? ''
 			const completedAt = 'completed_at' in job ? job.completed_at : undefined
@@ -123,6 +123,9 @@
 				createdBy: 'error_handler,schedule_error_handler',
 				perPage: 10
 			})
+			// runed stores whatever a superseded fetch returns, which would replace the handlers
+			// of the run now shown; an AbortError is the one outcome it drops.
+			if (signal.aborted) throw new DOMException('Superseded', 'AbortError')
 			const sinceCompletion = completedAt
 				? Date.now() - new Date(completedAt).getTime()
 				: Number.POSITIVE_INFINITY
@@ -138,8 +141,8 @@
 			return runs
 		}
 	)
-	// The resource keeps whichever response lands last, and keeps it when a later fetch
-	// fails, so it can hold another run's handlers after `job` changes.
+	// The resource keeps its last value when a later fetch fails, so it can hold another run's
+	// handlers after `job` changes.
 	let shownHandlerRuns = $derived(
 		(handlerRuns.current ?? []).filter((run) => run.parent_job === job.id)
 	)
