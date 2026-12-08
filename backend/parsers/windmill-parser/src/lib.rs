@@ -251,23 +251,63 @@ fn prefix_operator_run_exceeds(source: &str, limit: usize) -> bool {
     false
 }
 
+/// A limit from the environment variable `name`, or `default` when it is unset or not a number.
+fn env_limit(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// [`MAX_PARSED_SOURCE_BYTES`], raised or lowered by `PARSER_MAX_SOURCE_BYTES`.
+pub fn max_parsed_source_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| env_limit("PARSER_MAX_SOURCE_BYTES", MAX_PARSED_SOURCE_BYTES))
+}
+
+fn max_bracket_nesting() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| env_limit("PARSER_MAX_BRACKET_NESTING", MAX_BRACKET_NESTING))
+}
+
+fn max_prefix_operator_run() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| env_limit("PARSER_MAX_PREFIX_OPERATOR_RUN", MAX_PREFIX_OPERATOR_RUN))
+}
+
 /// Why `source` is refused before it is parsed, if it is.
 pub fn check_parsed_source(source: &str) -> Result<(), String> {
-    if source.len() > MAX_PARSED_SOURCE_BYTES {
+    check_parsed_source_with(
+        source,
+        max_parsed_source_bytes(),
+        max_bracket_nesting(),
+        max_prefix_operator_run(),
+    )
+}
+
+fn check_parsed_source_with(
+    source: &str,
+    max_bytes: usize,
+    max_nesting: usize,
+    max_prefix_run: usize,
+) -> Result<(), String> {
+    if source.len() > max_bytes {
         return Err(format!(
-            "the script is {} MiB, over the {} MiB that its signature is parsed from",
-            source.len() / (1024 * 1024),
-            MAX_PARSED_SOURCE_BYTES / (1024 * 1024)
+            "the script is {} bytes, over the limit of {max_bytes} bytes its signature is parsed \
+             from (raise it with the PARSER_MAX_SOURCE_BYTES environment variable)",
+            source.len()
         ));
     }
-    if bracket_nesting_exceeds(source, MAX_BRACKET_NESTING) {
+    if bracket_nesting_exceeds(source, max_nesting) {
         return Err(format!(
-            "the script nests brackets more than {MAX_BRACKET_NESTING} levels deep"
+            "the script nests brackets more than {max_nesting} levels deep (raise the limit with \
+             the PARSER_MAX_BRACKET_NESTING environment variable)"
         ));
     }
-    if prefix_operator_run_exceeds(source, MAX_PREFIX_OPERATOR_RUN) {
+    if prefix_operator_run_exceeds(source, max_prefix_run) {
         return Err(format!(
-            "the script chains more than {MAX_PREFIX_OPERATOR_RUN} prefix operators in a row"
+            "the script chains more than {max_prefix_run} prefix operators in a row (raise the \
+             limit with the PARSER_MAX_PREFIX_OPERATOR_RUN environment variable)"
         ));
     }
     Ok(())
@@ -408,5 +448,21 @@ mod test {
     #[test]
     fn test_leading_and_trailing_spaces() {
         assert_eq!(to_snake_case("  test case  "), "test_case");
+    }
+
+    #[test]
+    fn parsed_source_limits_are_inclusive() {
+        let check = |s: &str| check_parsed_source_with(s, 64, 3, 3);
+        assert!(check(&"x".repeat(64)).is_ok());
+        assert!(check(&"x".repeat(65)).is_err());
+        assert!(check("f([{}])").is_ok());
+        assert!(check("f([{()}])").is_err());
+        assert!(check("((()))(())").is_ok());
+        assert!(check("a = - - -b").is_ok());
+        assert!(check("a = - - - -b").is_err());
+        assert!(check("a = - b; c = - - - d").is_ok());
+        assert!(check("not not await x").is_ok());
+        assert!(check("not not await typeof x").is_err());
+        assert!(check("nothing - notable - awaited").is_ok());
     }
 }

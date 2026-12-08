@@ -1416,11 +1416,12 @@ async fn create_script_internal<'c>(
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
     // The signature parsers, here and on workers, refuse code over this size.
-    if ns.content.len() > windmill_parser::MAX_PARSED_SOURCE_BYTES {
+    let max_source_bytes = windmill_parser::max_parsed_source_bytes();
+    if ns.content.len() > max_source_bytes {
         return Err(Error::BadRequest(format!(
-            "the script's code is {} MiB, over the {} MiB limit",
-            ns.content.len() / (1024 * 1024),
-            windmill_parser::MAX_PARSED_SOURCE_BYTES / (1024 * 1024)
+            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
+             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
+            ns.content.len()
         )));
     }
     if ns.language == ScriptLang::Deno {

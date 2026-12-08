@@ -717,14 +717,18 @@ impl Drop for KillExportOnDrop {
 struct CappedWriter<W> {
     inner: W,
     remaining: u64,
+    limit: u64,
 }
 
 impl<W: std::io::Write> std::io::Write for CappedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if buf.len() as u64 > self.remaining {
-            return Err(std::io::Error::other(
-                "the image's unpacked size is over the limit",
-            ));
+            return Err(std::io::Error::other(format!(
+                "the image unpacks to more than {} MB, {MAX_UNPACKED_RATIO} times the \
+                 SANDBOX_IMAGE_MAX_SIZE_MB limit; raise that instance setting, or set it to 0 \
+                 for no limit",
+                self.limit / 1_000_000
+            )));
         }
         let n = self.inner.write(buf)?;
         self.remaining -= n as u64;
@@ -781,7 +785,11 @@ fn export_rootfs_tar_inner(
     let copied = std::fs::File::create(dst).and_then(|f| {
         copy_plain_entries(
             stdout,
-            CappedWriter { inner: std::io::BufWriter::new(f), remaining: max_bytes },
+            CappedWriter {
+                inner: std::io::BufWriter::new(f),
+                remaining: max_bytes,
+                limit: max_bytes,
+            },
         )
     });
     // Cleared before the child is reaped, so a late kill cannot reach a reused pid.
@@ -1033,13 +1041,16 @@ async fn enforce_image_size_limit(
             .await?;
             if !out.status.success() {
                 return Err(Error::ExecutionErr(format!(
-                    "cannot check the size of image {pinned}: {}",
+                    "cannot check the size of image {pinned} against the \
+                     SANDBOX_IMAGE_MAX_SIZE_MB limit (set it to 0 to skip the check): {}",
                     String::from_utf8_lossy(&out.stderr)
                 )));
             }
             let manifest: CraneManifest = serde_json::from_slice(&out.stdout).map_err(|e| {
                 Error::ExecutionErr(format!(
-                    "cannot check the size of image {pinned}: unreadable manifest: {e}"
+                    "cannot check the size of image {pinned} against the \
+                     SANDBOX_IMAGE_MAX_SIZE_MB limit (set it to 0 to skip the check): \
+                     unreadable manifest: {e}"
                 ))
             })?;
             let b = manifest
@@ -1053,7 +1064,8 @@ async fn enforce_image_size_limit(
     let mb = bytes / 1_000_000;
     if mb > max {
         return Err(Error::ExecutionErr(format!(
-            "image {pinned} is {mb} MB (compressed), over the SANDBOX_IMAGE_MAX_SIZE_MB limit of {max} MB"
+            "image {pinned} is {mb} MB (compressed), over the SANDBOX_IMAGE_MAX_SIZE_MB limit of \
+             {max} MB; raise that instance setting, or set it to 0 for no limit"
         )));
     }
     Ok(())
