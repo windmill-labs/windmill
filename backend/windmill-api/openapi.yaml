@@ -16038,6 +16038,12 @@ paths:
           schema:
             type: string
             enum: [workspace, self]
+        - name: source
+          in: query
+          description: only the browser AI chat's usage, or only AI agent and decision steps'; both when omitted
+          schema:
+            type: string
+            enum: [chat, agent]
       responses:
         "200":
           description: usage buckets

@@ -40,7 +40,7 @@ use windmill_mcp::McpClient;
 use crate::ai::tools::McpClientStub as McpClient;
 use windmill_ai::{
     ai_providers::AIProvider,
-    decision::{decision_inputs, run_decision, AIDecisionArgs},
+    decision::{decision_inputs, decision_model, run_decision, AIDecisionArgs},
     image_handler::upload_image_to_s3,
     model_context::model_context_window,
     providers::{
@@ -175,7 +175,7 @@ async fn compact_if_needed(
     include_usage: bool,
     messages: &mut AgentHistory,
     trigger: CompactionTrigger,
-    final_usage: &mut Option<TokenUsage>,
+    spend: &mut AgentSpend,
 ) -> bool {
     let (Some(compactor), Some(timeout)) = (ctx.compactor, ctx.timeout) else {
         return false;
@@ -197,10 +197,7 @@ async fn compact_if_needed(
         )
         .await;
     if let Some(usage) = pass.usage {
-        match final_usage {
-            Some(existing) => existing.accumulate(&usage),
-            None => *final_usage = Some(usage),
-        }
+        spend.add(usage);
     }
     if pass.changed {
         append_logs(
@@ -1259,6 +1256,7 @@ pub async fn handle_ai_agent_job(
     /// Grace period for in-flight tool calls to complete after cancellation.
     const CANCEL_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 
+    let mut spend = AgentSpend::default();
     let outcome = {
         let agent_fut = run_agent(
             db,
@@ -1287,6 +1285,7 @@ pub async fn handle_ai_agent_job(
             cancel_rx,
             tool_abort_handles.clone(),
             job_completed_tx,
+            &mut spend,
         );
 
         let mut occupancy_opt = Some(occupancy_metrics);
@@ -1308,6 +1307,12 @@ pub async fn handle_ai_agent_job(
         .await
     };
     // agent_fut and update_job are now dropped — borrows on mcp_clients and canceled_by released
+
+    // Every exit, a park included: each segment records only what it spent.
+    if let Some(usage) = spend.segment.take() {
+        let model = args.provider.get_model();
+        record_ai_spend(db, job, &args.provider, model, usage, spend.requests).await;
+    }
 
     let format_cancel_info = |cb: &Option<CanceledBy>| {
         cb.as_ref()
@@ -1612,6 +1617,66 @@ fn approval_park(parked: Option<Error>) -> Error {
     parked.unwrap_or_else(|| Error::internal_err("AI agent approval park was skipped".to_string()))
 }
 
+/// An agent run's token spend, owned by the caller of `run_agent` so it survives a run that
+/// fails, parks or is dropped on cancel or timeout. `usage` is the running total the result
+/// and checkpoints carry; `segment` is this segment's share, the part not yet recorded.
+#[derive(Default)]
+pub(crate) struct AgentSpend {
+    usage: Option<TokenUsage>,
+    segment: Option<TokenUsage>,
+    requests: i64,
+}
+
+impl AgentSpend {
+    fn add(&mut self, usage: TokenUsage) {
+        self.requests += 1;
+        for total in [&mut self.usage, &mut self.segment] {
+            match total {
+                Some(existing) => existing.accumulate(&usage),
+                None => *total = Some(usage.clone()),
+            }
+        }
+    }
+}
+
+/// Adds tokens to the workspace's AI usage, attributed to the user the job runs as. Only a step
+/// on the workspace models counts: a step's own resource is a key and a model the AI settings
+/// neither manage nor price, so its spend does not belong in their usage.
+async fn record_ai_spend(
+    db: &DB,
+    job: &MiniPulledJob,
+    provider: &ProviderWithResource,
+    model: &str,
+    usage: TokenUsage,
+    requests: i64,
+) {
+    if !provider.resource.ai_settings {
+        return;
+    }
+    let totals = usage.billed(requests);
+    if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
+        return;
+    }
+    let Some(kind) = serde_json::to_value(&provider.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+    else {
+        return;
+    };
+    let rows = HashMap::from([((kind, model.to_string(), String::new()), totals)]);
+    if let Err(e) = windmill_ai::usage::record_token_usage(
+        db,
+        &job.workspace_id,
+        &job.permissioned_as_email,
+        "agent",
+        rows,
+    )
+    .await
+    {
+        tracing::error!("Failed to record the AI usage of {}: {e}", job.id);
+    }
+}
+
 /// OpenAI rejects a `prompt_cache_key` over 64 characters
 /// (`Invalid 'prompt_cache_key': string too long`), and a runnable path alone can pass
 /// that. Fold an over-long key into a digest of itself: same step still yields the same
@@ -1666,6 +1731,7 @@ pub async fn run_agent(
     // abort handles for spawned tool tasks
     tool_abort_handles: ToolAbortHandles,
     job_completed_tx: crate::JobCompletedSender,
+    spend: &mut AgentSpend,
 ) -> error::Result<Box<RawValue>> {
     let output_type = args.output_type.as_ref().unwrap_or(&OutputType::Text);
     if args.provider.kind.is_decision_provider() {
@@ -1946,7 +2012,7 @@ pub async fn run_agent(
     {
         background = adopt_handed_jobs(db, job, memory_id, step_id).await?;
     }
-    let (mut messages, mut actions, mut content, mut final_usage) = match resumed {
+    let (mut messages, mut actions, mut content) = match resumed {
         Some((checkpoint, answer)) => {
             final_events_str = checkpoint.events;
             final_reasoning = checkpoint.reasoning;
@@ -1956,14 +2022,14 @@ pub async fn run_agent(
             answered = checkpoint.answered;
             keep_structured_answer = checkpoint.structured_answer;
             resumed_answer = answer;
+            spend.usage = checkpoint.usage;
             (
                 AgentHistory::from_checkpoint(checkpoint.history),
                 checkpoint.actions,
                 checkpoint.content,
-                checkpoint.usage,
             )
         }
-        None => (AgentHistory::new(messages), vec![], None, None),
+        None => (AgentHistory::new(messages), vec![], None),
     };
 
     // Check if this provider supports tools with the current output type
@@ -2263,7 +2329,7 @@ pub async fn run_agent(
                 history: messages.checkpoint(),
                 actions: actions.clone(),
                 content: content.clone(),
-                usage: final_usage.clone(),
+                usage: spend.usage.clone(),
                 events: final_events_str.clone(),
                 reasoning: final_reasoning.clone(),
                 next_iteration: i,
@@ -2320,7 +2386,7 @@ pub async fn run_agent(
             include_usage,
             &mut messages,
             CompactionTrigger::Threshold,
-            &mut final_usage,
+            spend,
         )
         .await;
 
@@ -2652,7 +2718,7 @@ pub async fn run_agent(
                         include_usage,
                         &mut messages,
                         CompactionTrigger::ContextRejected,
-                        &mut final_usage,
+                        spend,
                     )
                     .await;
                     if !changed {
@@ -2736,10 +2802,7 @@ pub async fn run_agent(
 
                 // Accumulate usage from this iteration
                 if let Some(u) = usage {
-                    match &mut final_usage {
-                        Some(existing) => existing.accumulate(&u),
-                        None => final_usage = Some(u),
-                    }
+                    spend.add(u);
                 }
                 if let Some(events_str) = events_str {
                     final_events_str.push_str(&events_str);
@@ -3012,7 +3075,7 @@ pub async fn run_agent(
                         history: messages.checkpoint(),
                         actions: actions.clone(),
                         content: content.clone(),
-                        usage: final_usage.clone(),
+                        usage: spend.usage.clone(),
                         events: final_events_str,
                         reasoning: final_reasoning,
                         next_iteration: i + 1,
@@ -3147,7 +3210,7 @@ pub async fn run_agent(
             include_usage,
             &mut messages,
             CompactionTrigger::Storage { capacity_bytes },
-            &mut final_usage,
+            spend,
         )
         .await;
     }
@@ -3225,11 +3288,7 @@ pub async fn run_agent(
             None
         },
         reasoning: (!final_reasoning.is_empty()).then_some(final_reasoning),
-        usage: if final_usage.as_ref().map(|u| u.is_empty()).unwrap_or(true) {
-            None
-        } else {
-            final_usage
-        },
+        usage: spend.usage.clone().filter(|u| !u.is_empty()),
     }))
 }
 
@@ -3280,6 +3339,10 @@ async fn handle_ai_decision(
         Box::pin(futures::stream::once(async { 0 })),
     )
     .await?;
+    if let Some(usage) = result.usage.clone() {
+        let model = decision_model(&args.provider.kind, args.provider.get_model());
+        record_ai_spend(db, job, &args.provider, model, usage, 1).await;
+    }
     windmill_common::feature_usage::log_feature_usage(
         "ai_decision",
         "run",

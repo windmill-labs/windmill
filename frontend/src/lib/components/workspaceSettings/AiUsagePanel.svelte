@@ -27,9 +27,11 @@
 	} = $props()
 
 	type GroupBy = 'day' | 'user' | 'model'
+	type Source = 'all' | 'chat' | 'agent'
 
 	let days = $state(30)
 	let groupBy = $state<GroupBy>('day')
+	let source = $state<Source>('all')
 
 	const rangeOptions = [
 		{ label: 'Last 7 days', value: 7 },
@@ -38,9 +40,17 @@
 	]
 
 	let usage = resource(
-		() => ({ workspace, days, groupBy, scope }),
-		async ({ workspace, days, groupBy, scope }) =>
-			workspace ? await AiService.listAiUsage({ workspace, days, groupBy, scope }) : undefined
+		() => ({ workspace, days, groupBy, scope, source }),
+		async ({ workspace, days, groupBy, scope, source }) =>
+			workspace
+				? await AiService.listAiUsage({
+						workspace,
+						days,
+						groupBy,
+						scope,
+						source: source === 'all' ? undefined : source
+					})
+				: undefined
 	)
 
 	// The API groups by (dimension, provider, model) so every bucket resolves to a
@@ -121,16 +131,19 @@
 		}
 		return [...byKey.values()].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
 	})
+
+	const agentsNote =
+		'Agents counts AI agent and decision steps on these workspace models, including saved agents and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted.'
 </script>
 
 <SettingCard
 	label={scope === 'self' ? `Your AI usage in ${workspace}` : 'AI usage'}
 	description={scope === 'self'
-		? 'Token spend from your own AI chats in this workspace.'
-		: "Token spend across this workspace's AI chats."}
+		? 'Token spend from your own AI sessions and agents in this workspace.'
+		: "Token spend across this workspace's AI sessions and agents."}
 	tooltip={scope === 'self'
-		? "Costs are estimated from the workspace's model rates unless the provider reported one."
-		: "Grouped by day, user or model. Costs are estimated from the workspace's effective model rates unless the provider reported one."}
+		? `${agentsNote} Costs are estimated from the workspace's model rates unless the provider reported one.`
+		: `Grouped by day, user or model. ${agentsNote} Costs are estimated from the workspace's effective model rates unless the provider reported one.`}
 >
 	<div class="flex flex-col gap-3">
 		<div class="flex flex-row items-center justify-between gap-3 flex-wrap">
@@ -145,6 +158,13 @@
 							<ToggleButton value="user" label="By user" {item} />
 						{/if}
 						<ToggleButton value="model" label="By model" {item} />
+					{/snippet}
+				</ToggleButtonGroup>
+				<ToggleButtonGroup noWFull bind:selected={source}>
+					{#snippet children({ item })}
+						<ToggleButton value="all" label="All" {item} />
+						<ToggleButton value="chat" label="Sessions" {item} />
+						<ToggleButton value="agent" label="Agents" {item} />
 					{/snippet}
 				</ToggleButtonGroup>
 			</div>

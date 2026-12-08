@@ -23,15 +23,21 @@ async fn model(Json(body): Json<Value>) -> ([(&'static str, &'static str); 1], S
     };
     let event = json!({"choices":[{"index":0, "delta":delta, "finish_reason":null}]});
     let end = json!({"choices":[{"index":0, "delta":{}, "finish_reason":if answered {"stop"} else {"tool_calls"}}]});
+    let usage = json!({"choices":[], "usage":{"prompt_tokens":100, "completion_tokens":10,
+        "prompt_tokens_details":{"cached_tokens":40}}});
     (
         [("content-type", "text/event-stream")],
-        format!("data: {event}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+        format!("data: {event}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
     )
 }
 
 /// The agent parks on a call that requires approval, is answered through the endpoint the run
 /// page and the chat use, and resumes: an approved call runs, a rejected one never does.
-async fn answer(db: Pool<Postgres>, approved: bool) -> anyhow::Result<Value> {
+async fn answer(
+    db: Pool<Postgres>,
+    approved: bool,
+    on_workspace_models: bool,
+) -> anyhow::Result<Value> {
     std::env::set_var("ALLOW_PRIVATE_AI_BASE_URLS", "true");
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
@@ -45,6 +51,29 @@ async fn answer(db: Pool<Postgres>, approved: bool) -> anyhow::Result<Value> {
         .await
         .unwrap();
     });
+    // On the workspace models: only their spend is recorded in the AI usage.
+    sqlx::query(
+        "INSERT INTO resource (workspace_id, path, value, resource_type)
+         VALUES ('test-workspace', 'u/test-user/stub', $1, 'customai')",
+    )
+    .bind(json!({"base_url": format!("{base}/v1")}))
+    .execute(&db)
+    .await?;
+    // Through the settings route, which clears the proxy's cached settings of an earlier test.
+    let saved = reqwest::Client::new()
+        .post(format!(
+            "http://localhost:{port}/api/w/test-workspace/workspaces/edit_copilot_config"
+        ))
+        .bearer_auth("SECRET_TOKEN")
+        .json(&json!({"providers": {"customai": {"resource_path": "u/test-user/stub", "models": ["approval-test"]}}}))
+        .send()
+        .await?;
+    assert!(saved.status().is_success(), "{}", saved.text().await?);
+    let resource = if on_workspace_models {
+        json!("$ai_settings")
+    } else {
+        json!({"base_url": format!("{base}/v1")})
+    };
     let flow: FlowValue = serde_json::from_value(json!({"modules":[{"id":"agent","value":{
         "type":"aiagent",
         "tools":[{"id":"t0", "summary":"delete_database", "requires_approval":true, "value":{
@@ -52,7 +81,7 @@ async fn answer(db: Pool<Postgres>, approved: bool) -> anyhow::Result<Value> {
             "content":"export async function main() { return 'ran' }"
         }}],
         "input_transforms":{
-            "provider":{"type":"static","value":{"kind":"customai","model":"approval-test","resource":{"base_url":format!("{base}/v1")}}},
+            "provider":{"type":"static","value":{"kind":"customai","model":"approval-test","resource":resource}},
             "user_message":{"type":"static","value":"delete it"},
             "max_iterations":{"type":"static","value":3}
         }
@@ -122,6 +151,20 @@ async fn answer(db: Pool<Postgres>, approved: bool) -> anyhow::Result<Value> {
     .fetch_one(&db)
     .await?;
     assert_eq!(tool_jobs, approved as i64, "only an approved call runs");
+    // One request before the park, one after: the resumed segment adds only its own. A step
+    // on its own resource is not on the models the usage view prices, so it records nothing.
+    let usage: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT source, input_tokens, cache_read_tokens, output_tokens, requests FROM ai_token_usage
+        WHERE workspace_id = 'test-workspace'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let expected = if on_workspace_models {
+        vec![("agent".to_string(), 120, 80, 20, 2)]
+    } else {
+        vec![]
+    };
+    assert_eq!(usage, expected);
     stub.abort();
     server.close().await?;
     let result = result.json_result().expect("agent result");
@@ -137,14 +180,14 @@ async fn answer(db: Pool<Postgres>, approved: bool) -> anyhow::Result<Value> {
 #[sqlx::test(fixtures("base"))]
 #[serial_test::serial]
 async fn approved_call_runs_after_the_agent_resumes(db: Pool<Postgres>) -> anyhow::Result<()> {
-    assert_eq!(answer(db, true).await?, "\"ran\"");
+    assert_eq!(answer(db, true, true).await?, "\"ran\"");
     Ok(())
 }
 
 #[sqlx::test(fixtures("base"))]
 #[serial_test::serial]
 async fn rejected_call_reaches_the_model_as_not_run(db: Pool<Postgres>) -> anyhow::Result<()> {
-    let content = answer(db, false).await?;
+    let content = answer(db, false, false).await?;
     let content = content.as_str().unwrap();
     assert!(
         content.starts_with("Not run") && content.contains("not today"),
