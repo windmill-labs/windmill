@@ -1246,6 +1246,25 @@ async fn git_ssh_identity_files(job_dir: &str) -> Vec<String> {
     files
 }
 
+/// The `[galaxy]` and `[galaxy_server.<name>]` sections of an `ansible.cfg`: which Galaxy
+/// servers to use and their tokens, and none of the paths `[defaults]` sets.
+fn galaxy_server_sections(cfg: &str) -> String {
+    let mut keep = false;
+    let mut out = String::new();
+    for line in cfg.lines() {
+        let trimmed = line.trim();
+        if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let section = section.trim();
+            keep = section == "galaxy" || section.starts_with("galaxy_server.");
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// `ansible-galaxy <args>` with the worker's settings only: a config the worker writes in a
 /// staging dir of its own (ansible requires the file to exist and end in `.cfg`, so
 /// `/dev/null` does not do) and, when given, the requirements as `-r`. With sandboxing on it
@@ -1262,12 +1281,21 @@ async fn galaxy_command(
     let (roles_dir, collections_dir) = galaxy_install_dirs(job_dir);
     ensure_plain_dir(&roles_dir)?;
     ensure_plain_dir(&collections_dir)?;
+    let job_cfg = format!("{job_dir}/ansible.cfg");
+    let job_galaxy_servers = if sandbox_checks_apply() {
+        crate::common::read_regular_file(&job_cfg)
+            .await
+            .map(|cfg| galaxy_server_sections(&cfg))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     write_file(
         &staging.path,
         "ansible.cfg",
         &format!(
             "[defaults]\ncollections_path = {job_dir}\nroles_path = {roles_dir}\n\
-             home = {0}/home\nlocal_tmp = {0}/home/tmp\n",
+             home = {0}/home\nlocal_tmp = {0}/home/tmp\n{job_galaxy_servers}",
             staging.path
         ),
     )?;
@@ -1316,7 +1344,7 @@ async fn galaxy_command(
     };
     // Without the sandbox, an `ansible.cfg` the job placed in its dir (its Galaxy servers and
     // tokens, through `files:`) is the one galaxy reads, as ansible does in its working dir.
-    let job_cfg = format!("{job_dir}/ansible.cfg");
+    // With it, only its Galaxy server sections are carried into the worker's config above.
     let config = if !sandbox_checks_apply() && std::path::Path::new(&job_cfg).is_file() {
         job_cfg
     } else {
@@ -3107,6 +3135,18 @@ async fn get_resource_or_variable_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn galaxy_server_sections_keep_only_galaxy_servers() {
+        let cfg = "[defaults]\nroles_path = /etc/roles\n\n[galaxy]\nserver_list = priv\n\n\
+                   [galaxy_server.priv]\nurl = https://hub.example/api/\ntoken = t\n\
+                   [ssh_connection]\npipelining = True\n";
+        assert_eq!(
+            galaxy_server_sections(cfg),
+            "[galaxy]\nserver_list = priv\n\n[galaxy_server.priv]\n\
+             url = https://hub.example/api/\ntoken = t\n"
+        );
+    }
 
     fn no_job_envs() -> HashMap<String, String> {
         HashMap::new()

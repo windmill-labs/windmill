@@ -162,7 +162,7 @@ fn is_requirement_version(s: &str) -> bool {
 }
 
 /// Checks a `//requirements:` line is a dependency for Coursier to resolve and nothing else:
-/// `group:artifact:version` (or Scala's `group::artifact:version`), the version possibly a
+/// `group:artifact:version` (or Scala's `group::artifact:version` / `group:::artifact:version`), the version possibly a
 /// range, optionally followed by `,classifier=<c>`, `,type=<t>` or `,ext=<e>`. Repositories
 /// come only from the instance and workspace settings.
 fn validate_requirement(line: &str) -> Result<(), Error> {
@@ -178,7 +178,9 @@ fn validate_requirement(line: &str) -> Result<(), Error> {
     let mut attributes = attributes.split(',').skip(1);
     let parts = coordinate.split(':').collect_vec();
     let (group, artifact, version) = match parts[..] {
-        [group, artifact, version] | [group, "", artifact, version] => (group, artifact, version),
+        [group, artifact, version]
+        | [group, "", artifact, version]
+        | [group, "", "", artifact, version] => (group, artifact, version),
         _ => ("", "", ""),
     };
     let valid = is_coordinate_part(group)
@@ -194,7 +196,7 @@ fn validate_requirement(line: &str) -> Result<(), Error> {
     } else {
         Err(Error::ExecutionErr(format!(
             "invalid requirement `{line}`: expected a Maven coordinate `group:artifact:version` \
-            (or `group::artifact:version`, the version possibly a range such as `[1.0,2.0)`), \
+            (or `group::artifact:version` / `group:::artifact:version`, the version possibly a range such as `[1.0,2.0)`), \
             optionally followed by `,classifier=<classifier>`, `,type=<type>` or `,ext=<extension>`"
         )))
     }
@@ -1512,6 +1514,7 @@ mod tests {
             "org.foo:bar:(,2.0],classifier=c",
             "org.foo:bar:[1.5]",
             "org.typelevel::cats-core:2.10.0",
+            "org.scalameta:::semanticdb-scalac:4.8.15",
         ] {
             assert!(
                 parse_requirements(&code(&format!("//{line}"))).is_ok(),
@@ -1530,7 +1533,6 @@ mod tests {
             "org.foo:bar:1.0,exclude=org.baz:*",
             "org.foo:bar:..",
             "org.foo:-bar:1.0",
-            "org.foo:::bar:1.0",
             "org.foo:bar:[1.0,2.0),url=http://host/bar.jar",
             "org.foo:bar:[..,2.0)",
             "org.foo:bar:[,)",
