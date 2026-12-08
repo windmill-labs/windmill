@@ -13,17 +13,15 @@
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { disableHubStore, hubBaseUrlStore } from '$lib/stores'
 	import type { HubAccess, HubAccessList } from '$lib/gen'
+	import { HUB_DEFAULT_KEY, hubLevel } from '$lib/workspaceRoles'
 	import { ChevronDown, ExternalLink } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { untrack, type Snippet } from 'svelte'
 
-	type Level = HubAccess | 'none'
-
 	interface Props {
-		/** `null` is every integration at Write, those the Hub adds later included. */
-		value: HubAccessList | null
+		value: HubAccessList
 		/** The list as saved, which a row that differs from it shows struck through. */
-		saved: HubAccessList | null
+		saved: HubAccessList
 		onchange: (value: HubAccessList) => void
 		/** Buttons at the right end of the search line. */
 		actions?: Snippet
@@ -48,10 +46,10 @@
 	// A listed integration shows even if the Hub is down or no longer has it. The saved ones come
 	// first, and a row does not move while its level changes.
 	const all = $derived.by(() => {
-		const first = new Set(Object.keys(saved ?? {}))
-		const listed = Object.keys(value ?? {})
-		const names = [...first, ...listed, ...hubNames]
+		const first = new Set(Object.keys(saved))
+		const names = [...first, ...Object.keys(value), ...hubNames]
 		return Array.from(new Set(names))
+			.filter((name) => name !== HUB_DEFAULT_KEY)
 			.map((name) => ({ name, label: integrationDisplayName(name) }))
 			.sort(
 				(a, b) =>
@@ -59,14 +57,11 @@
 			)
 	})
 
-	const levelIn = (list: HubAccessList | null, name: string): Level =>
-		list ? (list[name] ?? 'none') : 'write'
-	const level = (name: string): Level => levelIn(value, name)
-	const savedLevel = (name: string): Level => levelIn(saved, name)
-	// Turning "all integrations" into a list needs every integration's name, which only the Hub knows.
-	const locked = $derived(value === null && hubUnavailable)
-	const LEVEL_LABELS: Record<Level, string> = { none: 'None', read: 'Read', write: 'Write' }
-	const LEVEL_TOOLTIPS: Record<Level, string> = {
+	const level = (name: string): HubAccess => hubLevel(value, name)
+	const savedLevel = (name: string): HubAccess => hubLevel(saved, name)
+	const otherLevel = $derived(level(HUB_DEFAULT_KEY))
+	const LEVEL_LABELS: Record<HubAccess, string> = { none: 'None', read: 'Read', write: 'Write' }
+	const LEVEL_TOOLTIPS: Record<HubAccess, string> = {
 		none: 'No script',
 		read: 'Only the scripts that do not change data',
 		write: 'Every approved script'
@@ -107,9 +102,6 @@
 
 	let listEl: HTMLElement | undefined = $state()
 	const selection = new MultiSelection<{ key: string }>(() => listEl)
-	$effect(() => {
-		selection.available = !locked
-	})
 	// Follows `shown` alone: registering reads the selection, which must not re-run this.
 	$effect(() => {
 		const keys = shown.map((i) => i.name)
@@ -129,20 +121,26 @@
 		return levels.size === 1 ? [...levels][0] : undefined
 	})
 
-	function apply(names: string[], to: Level) {
-		const copy: HubAccessList = value
-			? { ...value }
-			: Object.fromEntries(all.map(({ name }) => [name, 'write' as const]))
+	// A row set to the level of the other integrations follows it from then on.
+	function apply(names: string[], to: HubAccess) {
+		const copy: HubAccessList = { ...value }
 		for (const n of names) {
-			if (to === 'none') delete copy[n]
+			if (to === otherLevel) delete copy[n]
 			else copy[n] = to
 		}
 		onchange(copy)
 	}
 
+	function applyOther(to: HubAccess) {
+		const copy: HubAccessList = { ...value }
+		if (to === 'none') delete copy[HUB_DEFAULT_KEY]
+		else copy[HUB_DEFAULT_KEY] = to
+		onchange(copy)
+	}
+
 	const changes = $derived.by(() => {
 		const names = all.map(({ name }) => name)
-		const count = (f: (was: Level, now: Level) => boolean) =>
+		const count = (f: (was: HubAccess, now: HubAccess) => boolean) =>
 			names.filter((n) => f(savedLevel(n), level(n))).length
 		return [
 			[count((was, now) => was === 'none' && now !== 'none'), 'added'],
@@ -155,18 +153,27 @@
 	})
 
 	const summary = $derived.by(() => {
-		const levels = value ? Object.values(value) : all.map(({ name }) => level(name))
+		const levels = all.map(({ name }) => level(name)).filter((l) => l !== 'none')
 		const read = levels.filter((l) => l === 'read').length
 		return levels.length === 0
 			? 'No Hub scripts are allowed'
 			: `${levels.length} allowed: ${read} read, ${levels.length - read} write`
 	})
-	// Unlike "all integrations", a list never takes the integrations the Hub adds later.
-	const leavesAll = $derived(
-		value !== null && (saved === null || all.every(({ name }) => level(name) !== 'none'))
-	)
 	const allShownSelected = $derived(shown.length > 0 && selected.length === shown.length)
 </script>
+
+{#snippet levelButtons(item: any, onActivate?: (to: HubAccess) => void)}
+	{#each ['none', 'read', 'write'] as const as to (to)}
+		<ToggleButton
+			value={to}
+			label={LEVEL_LABELS[to]}
+			tooltip={LEVEL_TOOLTIPS[to]}
+			small
+			{item}
+			onActivate={onActivate && (() => onActivate(to))}
+		/>
+	{/each}
+{/snippet}
 
 {#snippet icon(name: string)}
 	<div class="shrink-0">
@@ -208,6 +215,26 @@
 		{/if}
 	</div>
 
+	<div class="flex items-center gap-3 px-3 py-1.5 rounded-md border border-border-light">
+		<div class="grow min-w-0 flex flex-col">
+			<span class="text-xs font-semibold text-emphasis">Every other integration</span>
+			<span class="text-2xs text-secondary">Including those the Hub adds later</span>
+		</div>
+		{#if otherLevel !== savedLevel(HUB_DEFAULT_KEY)}
+			<span class="shrink-0 text-2xs text-secondary" title="Saved value">
+				<span class="line-through">{LEVEL_LABELS[savedLevel(HUB_DEFAULT_KEY)]}</span> →
+			</span>
+		{/if}
+		<ToggleButtonGroup
+			noWFull
+			bind:selected={() => otherLevel, (v) => v !== otherLevel && applyOther(v as HubAccess)}
+		>
+			{#snippet children({ item })}
+				{@render levelButtons(item)}
+			{/snippet}
+		</ToggleButtonGroup>
+	</div>
+
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
 		class="flex h-[320px] rounded-md border border-border-light overflow-hidden"
@@ -221,7 +248,7 @@
 		}}
 	>
 		<div class="relative flex flex-col grow min-w-0 min-h-0 bg-surface-tertiary">
-			{#if !locked && !loading}
+			{#if !loading}
 				<label
 					class="flex items-center gap-3 px-3 py-1.5 border-b border-border-light text-xs text-secondary cursor-pointer"
 				>
@@ -242,7 +269,7 @@
 				tabindex={0}
 				aria-label="Integrations"
 				onkeydown={(e) => {
-					if (!locked && (e.ctrlKey || e.metaKey) && e.key === 'a') {
+					if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
 						e.preventDefault()
 						selection.selectRendered()
 					}
@@ -308,15 +335,12 @@
 									     prop and misses a bulk change. The setter also hears bulk changes. -->
 									<ToggleButtonGroup
 										noWFull
-										disabled={locked}
 										bind:selected={
-											() => level(name), (v) => v !== level(name) && apply([name], v as Level)
+											() => level(name), (v) => v !== level(name) && apply([name], v as HubAccess)
 										}
 									>
 										{#snippet children({ item })}
-											<ToggleButton value="none" label="None" small {item} />
-											<ToggleButton value="read" label="Read" small {item} />
-											<ToggleButton value="write" label="Write" small {item} />
+											{@render levelButtons(item)}
 										{/snippet}
 									</ToggleButtonGroup>
 								</div>
@@ -342,16 +366,7 @@
 					<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
 					<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
 						{#snippet children({ item })}
-							{#each ['none', 'read', 'write'] as const as to (to)}
-								<ToggleButton
-									value={to}
-									label={LEVEL_LABELS[to]}
-									tooltip={LEVEL_TOOLTIPS[to]}
-									small
-									{item}
-									onActivate={() => apply(selected, to)}
-								/>
-							{/each}
+							{@render levelButtons(item, (to) => apply(selected, to))}
 						{/snippet}
 					</ToggleButtonGroup>
 				</SelectionBar>
@@ -359,11 +374,10 @@
 		</div>
 	</div>
 
-	<!-- Without the Hub's list the counts would be wrong, "all" counting as nothing. -->
+	<!-- Without the Hub's list the counts would miss the integrations the role does not name. -->
 	{#if !hubUnavailable}
 		<span class="text-xs text-secondary">
-			{summary}{#if changes !== ''}. <span class="font-semibold text-emphasis">{changes}</span
-				>{#if leavesAll}. New Hub integrations start at None{/if}{/if}
+			{summary}{#if changes !== ''}. <span class="font-semibold text-emphasis">{changes}</span>{/if}
 		</span>
 	{/if}
 </div>

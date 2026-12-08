@@ -42518,17 +42518,17 @@ components:
 
     HubAccess:
       type: string
-      enum: [read, write]
-      description: What a role without code may do with the Hub scripts of one integration. `read` allows only the scripts an approver marked read-only on the Hub; `write` implies `read`.
+      enum: [none, read, write]
+      description: What a role without code may do with the Hub scripts of one integration. `read` allows only the scripts an approver marked read-only on the Hub; `write` implies `read`; `none` excludes an integration under a `*` default.
 
     HubAccessList:
       type: object
-      description: Hub integrations (lowercased) with the level allowed. A key may not contain `/`.
+      description: Hub integrations (lowercased) with the level allowed. The `*` key sets the level of every integration the list does not name, those the Hub adds later included; without it, they get nothing. A key may not contain `/`.
       additionalProperties:
         $ref: "#/components/schemas/HubAccess"
 
     RoleHub:
-      description: What members of a role without `code` may use from the Hub, applied only to a role that composes flows or apps or manages schedules or triggers. `all` is every integration at `write`, those the Hub adds later included; a list allows its integrations; `{}` allows nothing. Unset falls through to the layer below, and with none set the role allows nothing.
+      description: What members of a role without `code` may use from the Hub, applied only to a role that composes flows or apps or manages schedules or triggers. `all` is every integration at `write`, those the Hub adds later included, like a list with `*` at `write`; a list allows its integrations; `{}` allows nothing. Unset falls through to the layer below, and with none set the role allows nothing.
       oneOf:
         - type: string
           enum: [all]

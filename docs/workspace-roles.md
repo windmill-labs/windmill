@@ -40,7 +40,9 @@ and so is deleting an instance role that a workspace still overrides (the overri
 A role without `code` may not name a Hub script or flow (`check_can_name_runnable`), except the
 Hub scripts its role allows (`EffectiveRole::hub_allowance`). A role carries a setting beside its
 capabilities, `hub`: `"all"` (every integration at `write`, those the Hub adds later included) or
-a list `{ <integration>: read | write }`, the integration being the script's `app`, layered like
+a list `{ <integration>: none | read | write }`, the integration being the script's `app`. The
+`*` key is the level of every integration the list does not name, those the Hub adds later
+included, so `"all"` is `{"*": "write"}`, and `none` excludes one under it. Layered like
 the MCP setting: a workspace override's list replaces the instance definition's as a
 whole, and is not license-gated (a workspace-only role's, like the role, is frozen without one).
 Keys are lowercased on read, since the Hub has both `Slack` and `slack`, and one containing `/` is

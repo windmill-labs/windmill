@@ -30,17 +30,22 @@ pub const DEVELOPER_ROLE: &str = "developer";
 pub const OPERATOR_ROLE: &str = "operator";
 
 /// What a role without `code` may do with the Hub scripts of one integration. `Write` implies
-/// `Read`: `Read` allows only the scripts an approver marked read-only. See
-/// [`crate::jobs::check_can_name_runnable`].
+/// `Read`: `Read` allows only the scripts an approver marked read-only. `None` excludes an
+/// integration under a [`HUB_DEFAULT_KEY`] default. See [`crate::jobs::check_can_name_runnable`].
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum HubAccess {
+    None,
     Read,
     Write,
 }
 
 /// Hub integrations, lowercased, whose approved scripts a role without `code` may name.
 pub type HubAccessList = BTreeMap<String, HubAccess>;
+
+/// The key of a list's level for every integration it does not name, those the Hub adds later
+/// included. A list without it allows nothing else.
+pub const HUB_DEFAULT_KEY: &str = "*";
 
 /// What members of a role without `code` may use from the Hub: `"all"`, every integration at
 /// `write` (those the Hub adds later included), or a list. A role with none set allows nothing,
@@ -58,12 +63,15 @@ impl HubAllowance {
     pub fn get(&self, integration: &str) -> Option<HubAccess> {
         match self {
             Self::All => Some(HubAccess::Write),
-            Self::List(l) => l.get(integration).copied(),
+            Self::List(l) => l
+                .get(integration)
+                .or_else(|| l.get(HUB_DEFAULT_KEY))
+                .copied(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        matches!(self, Self::List(l) if l.is_empty())
+        matches!(self, Self::List(l) if l.values().all(|a| *a == HubAccess::None))
     }
 }
 
@@ -1042,11 +1050,9 @@ pub async fn caller_hub_allowance<A: Authable + ?Sized>(
     let Some(name) = member_role(db, workspace_id, authed.username()).await? else {
         return Ok(HubAllowance::NOTHING);
     };
-    Ok(workspace_roles(db, workspace_id)
+    Ok(find_role(db, workspace_id, &name)
         .await?
-        .iter()
-        .find(|r| r.name == name)
-        .map_or(HubAllowance::NOTHING, EffectiveRole::hub_allowance))
+        .map_or(HubAllowance::NOTHING, |r| r.hub_allowance()))
 }
 
 /// The MCP setting limiting the caller in `workspace_id`, `None` when nothing does. An error means
@@ -1446,18 +1452,29 @@ mod tests {
             {"name": "builder", "capabilities": {"flows": "compose"}, "hub": {"Slack": "read"}},
         ]))
         .unwrap();
-        assert_eq!(instance[0].hub.as_ref().unwrap().get("slack"), Some(HubAccess::Read));
+        assert_eq!(
+            instance[0].hub.as_ref().unwrap().get("slack"),
+            Some(HubAccess::Read)
+        );
         let overrides: RoleOverrides =
             serde_json::from_value(serde_json::json!({"builder": {"hub": {}}})).unwrap();
         let roles = effective_roles(&instance, &overrides).unwrap();
         assert_eq!(roles[0].hub_allowance(), HubAllowance::NOTHING);
         let all: RoleOverride = serde_json::from_value(serde_json::json!({"hub": "all"})).unwrap();
         assert_eq!(all.hub, Some(HubAllowance::All));
+        let default: HubAllowance =
+            serde_json::from_value(serde_json::json!({"*": "read", "Stripe": "none"})).unwrap();
+        assert_eq!(default.get("slack"), Some(HubAccess::Read));
+        assert_eq!(default.get("stripe"), Some(HubAccess::None));
+        assert!(!default.is_empty());
+        let closed: HubAllowance =
+            serde_json::from_value(serde_json::json!({"*": "none"})).unwrap();
+        assert!(closed.is_empty());
         for bad in [
             serde_json::json!({"slack/12": "read"}),
             serde_json::json!({"": "read"}),
             serde_json::json!({"Slack": "read", "slack": "write"}),
-            serde_json::json!({"slack": "none"}),
+            serde_json::json!({"slack": "never"}),
             serde_json::json!("every"),
         ] {
             let o = serde_json::from_value::<RoleOverride>(serde_json::json!({"hub": bad}));

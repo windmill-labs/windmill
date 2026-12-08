@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { Alert, Badge, Button } from '$lib/components/common'
+	import { Badge, Button } from '$lib/components/common'
 	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
 	import IconedResourceType from '$lib/components/IconedResourceType.svelte'
 	import type { HubAccessList, RoleCapabilities, RoleHub } from '$lib/gen'
-	import { hubAllowance, picksScripts } from '$lib/workspaceRoles'
+	import { HUB_DEFAULT_KEY, hubAllowance, picksScripts } from '$lib/workspaceRoles'
 	import { LockOpen, RotateCcw } from 'lucide-svelte'
 	import { deepEqual } from 'fast-equals'
 	import HubAccessEditor from './HubAccessEditor.svelte'
@@ -41,23 +41,31 @@
 
 	const shown = $derived(!caps.code && picksScripts(caps))
 	const allowed = $derived(hubAllowance(caps, hub ?? inherited))
-	// "All integrations" shows the Hub's own, which only the Hub can list.
+	const other = $derived(allowed[HUB_DEFAULT_KEY] ?? 'none')
+	// The integrations set apart from the others' level.
+	const exceptions = $derived(
+		Object.entries(allowed).filter(([k, l]) => k !== HUB_DEFAULT_KEY && l !== other)
+	)
+	// With every integration allowed, the icons are the Hub's own, which only the Hub can list.
 	let hubNames: string[] = $state([])
 	$effect(() => {
-		if (allowed !== null || $disableHubStore) return
+		if (other === 'none' || $disableHubStore) return
 		listHubIntegrationsShared().then(
 			(i) => (hubNames = i.map((e) => e.name.toLowerCase())),
 			() => {}
 		)
 	})
-	const names = $derived(allowed ? Object.keys(allowed) : hubNames)
-	const summary = $derived(
-		allowed === null
-			? 'All integrations'
-			: names.length === 0
-				? 'Allow integrations'
-				: `${names.length} integration${names.length > 1 ? 's' : ''}`
+	const names = $derived(
+		other === 'none' ? exceptions.map(([k]) => k) : hubNames.filter((n) => allowed[n] !== 'none')
 	)
+	const summary = $derived.by(() => {
+		const n = exceptions.length
+		if (other !== 'none') {
+			const all = other === 'read' ? 'All integrations at Read' : 'All integrations'
+			return n === 0 ? all : `${all}, ${n} exception${n > 1 ? 's' : ''}`
+		}
+		return n === 0 ? 'Allow integrations' : `${n} integration${n > 1 ? 's' : ''}`
+	})
 
 	let open = $state(false)
 	const saved = $derived(hubAllowance(caps, savedHub ?? inherited))
@@ -65,8 +73,10 @@
 	// page's Save, so an earlier opening's are still unsaved and the modal has no Save of its own.
 	// A pick is kept even when it matches the layer below, as a capability switch is: dropped, an
 	// all-None list would read as never set and become "all" when the role starts picking scripts again.
-	function set(list: HubAccessList | null) {
-		onchange(list ?? 'all')
+	const allowsAll = (list: HubAccessList) =>
+		Object.keys(list).length === 1 && list[HUB_DEFAULT_KEY] === 'write'
+	function set(list: HubAccessList) {
+		onchange(allowsAll(list) ? 'all' : list)
 	}
 </script>
 
@@ -140,12 +150,6 @@
 				Members of this role can use the approved Hub scripts of the integrations allowed here, and
 				nothing else from the Hub. Read allows only the scripts the Hub marks read-only.
 			</span>
-			{#if allowed === null}
-				<Alert type="info" size="xs" title="All integrations">
-					Every integration at Write, including those the Hub adds later. Changing one makes a list
-					of this role's own.
-				</Alert>
-			{/if}
 			<HubAccessEditor value={allowed} {saved} onchange={set}>
 				{#snippet actions()}
 					{#if inherited && hub !== undefined}
@@ -163,12 +167,12 @@
 							Discard changes
 						</Button>
 					{/if}
-					{#if allowed !== null}
+					{#if !allowsAll(allowed)}
 						<Button
 							variant="default"
 							unifiedSize="sm"
 							startIcon={{ icon: LockOpen }}
-							onclick={() => set(null)}
+							onclick={() => set({ [HUB_DEFAULT_KEY]: 'write' })}
 						>
 							Allow all integrations
 						</Button>
