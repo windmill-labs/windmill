@@ -1096,15 +1096,22 @@ pub async fn handle_flow_dependency_job(
     // version is relocked by a job of its own. Otherwise read the current flow value
     // from the flow table to avoid overwriting it with a stale one.
     let version = if triggered_by_relative_import && !skip_flow_update {
-        let latest_version = sqlx::query_scalar!(
-            "SELECT id FROM flow_version WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
+        // One statement, so the value read is the latest version's: a deploy writes both in one
+        // transaction, and the relock runs as the identity its queued version calls for.
+        let current = sqlx::query!(
+            "SELECT value AS \"value!: Json<Box<RawValue>>\",
+                (SELECT id FROM flow_version WHERE path = $1 AND workspace_id = $2
+                 ORDER BY created_at DESC LIMIT 1) AS latest_version
+             FROM flow WHERE path = $1 AND workspace_id = $2",
             job_path,
             job.workspace_id
         )
         .fetch_optional(db)
         .await?;
 
-        if let Some(latest_version) = latest_version {
+        if let Some((raw_flow_value, Some(latest_version))) =
+            current.map(|r| (r.value, r.latest_version))
+        {
             if version != Some(latest_version) {
                 let dependent = DependencyDependent {
                     importer_path: job_path.clone(),
@@ -1116,17 +1123,8 @@ pub async fn handle_flow_dependency_job(
                     json!({ "status": NEWER_VERSION_REQUEUED }),
                 ));
             }
-            // Read the current flow value from the flow table (not version cache).
-            // This ensures we have the latest committed state, including any locks
-            // computed by a concurrent FlowDependencies job from a direct flow update.
-            let raw_flow_value = sqlx::query_scalar!(
-                "SELECT value AS \"value!: Json<Box<RawValue>>\" FROM flow WHERE path = $1 AND workspace_id = $2",
-                job_path,
-                job.workspace_id
-            )
-            .fetch_one(db)
-            .await?;
-
+            // The flow table rather than the version cache: it holds the locks a concurrent
+            // FlowDependencies job from a direct flow update may have computed.
             let flow_data = cache::FlowData::from_raw(raw_flow_value.0)?;
             flow = flow_data.value().clone();
             extras = flow_data.extras();
@@ -2821,9 +2819,6 @@ pub async fn handle_app_dependency_job(
             "Cannot resolve app dependencies for app without path".to_string(),
         )
     })?;
-    if let Some(reason) = refused_relock(&job) {
-        return Err(Error::ExecutionErr(reason));
-    }
 
     let id = job
         .runnable_id
@@ -2875,6 +2870,9 @@ pub async fn handle_app_dependency_job(
             }
             _ => {}
         }
+    }
+    if let Some(reason) = refused_relock(&job) {
+        return Err(Error::ExecutionErr(reason));
     }
 
     sqlx::query!(
