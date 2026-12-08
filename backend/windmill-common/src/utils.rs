@@ -1809,6 +1809,92 @@ pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// The origin of the window that started an OAuth connect, when this instance may hand it the
+/// connect's result: an `http(s)` origin on the base URL's host (any port), or on
+/// `cookie_domain` or a host under it. Those are the origins a browser already sends this
+/// instance's session cookie from; any wider set would hand provider tokens to a page that
+/// never held the session.
+pub fn connect_opener_origin(
+    raw: &str,
+    base_url: &str,
+    cookie_domain: Option<&str>,
+) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    if origin != raw.trim_end_matches('/') {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let base_host = url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let under_cookie_domain = cookie_domain
+        .map(|d| d.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .is_some_and(|d| host == d || host.ends_with(&format!(".{d}")));
+    (base_host.as_deref() == Some(host.as_str()) || under_cookie_domain).then_some(origin)
+}
+
+#[cfg(test)]
+mod connect_opener_origin_tests {
+    use super::connect_opener_origin;
+
+    #[test]
+    fn accepts_origins_that_share_the_instance_session() {
+        let base = "https://windmill.example.com";
+        let ok = |raw: &str, domain| connect_opener_origin(raw, base, domain);
+        assert_eq!(ok(base, None).as_deref(), Some(base));
+        assert_eq!(
+            ok("https://windmill.example.com/", None).as_deref(),
+            Some(base)
+        );
+        // A proxy or dev server on another port of the same host.
+        assert_eq!(
+            ok("http://windmill.example.com:3000", None).as_deref(),
+            Some("http://windmill.example.com:3000")
+        );
+        assert_eq!(
+            ok("https://app.example.com", Some(".example.com")).as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            ok("https://example.com", Some("example.com")).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            connect_opener_origin("http://localhost:3000", "http://localhost:8000", None)
+                .as_deref(),
+            Some("http://localhost:3000")
+        );
+    }
+
+    #[test]
+    fn refuses_everything_else() {
+        let base = "https://windmill.example.com";
+        for raw in [
+            "https://app.example.com",
+            "https://windmill.example.com.other.net",
+            "https://otherexample.com",
+            "https://windmill.example.com/path",
+            "https://windmill.example.com?x=1",
+            "https://user@windmill.example.com",
+            "file:///etc",
+            "javascript:alert(1)",
+            "null",
+            "",
+        ] {
+            assert_eq!(connect_opener_origin(raw, base, None), None, "{raw}");
+        }
+        assert_eq!(
+            connect_opener_origin("https://badexample.com", base, Some("example.com")),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

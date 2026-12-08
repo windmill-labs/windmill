@@ -56,6 +56,25 @@ export function sendOAuthChannel(
 	})
 }
 
+/**
+ * Posts to `window.opener` when the message can reach it: an opener on this origin, or one on
+ * `openerOrigin`, the origin the server confirmed when the connect started (the callback runs
+ * on the base URL, which can differ from where Windmill was opened). False when neither holds,
+ * since a message to any other target origin is dropped without an error.
+ */
+export function postToOpener(message: unknown, openerOrigin?: string | null): boolean {
+	const opener = window.opener as Window | null
+	if (!opener || opener.closed) return false
+	let sameOrigin = false
+	try {
+		sameOrigin = opener.location.origin === window.location.origin
+	} catch {}
+	const target = sameOrigin ? window.location.origin : openerOrigin
+	if (!target) return false
+	opener.postMessage(message, target)
+	return true
+}
+
 /** Results earlier versions left in localStorage when a popup had no opener. */
 export function clearStoredOAuthResults() {
 	try {

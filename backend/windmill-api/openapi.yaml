@@ -41295,6 +41295,12 @@ components:
             The result channel the opening window named when it started the
             connect, for the callback page to answer on when it has no
             `window.opener`.
+        opener_origin:
+          type: string
+          description: >
+            The origin of the window that started the connect, which can
+            differ from the base URL's the callback page runs on, for the
+            callback page to post the result to.
 
       required:
         - access_token

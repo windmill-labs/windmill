@@ -7,7 +7,7 @@
 	import { Loader2 } from 'lucide-svelte'
 	import { page } from '$app/state'
 	import { urlParamsToObject } from '$lib/utils'
-	import { sendOAuthChannel } from '$lib/oauthChannel'
+	import { postToOpener, sendOAuthChannel } from '$lib/oauthChannel'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
 	import { decodeNativeOAuthState } from '$lib/components/triggers/native/utils'
 
@@ -23,7 +23,11 @@
 	/** Shown when the result reached no window, which then has nothing to show for it. */
 	let undelivered: Outcome | undefined = $state(undefined)
 
-	async function outcome(): Promise<{ message: Outcome; channel?: string }> {
+	async function outcome(): Promise<{
+		message: Outcome
+		channel?: string
+		openerOrigin?: string
+	}> {
 		if (error) {
 			return {
 				message: { type: 'error', error: `Error trying to add ${client_name} connection: ${error}` }
@@ -38,11 +42,15 @@
 			)
 		)
 		try {
-			const { channel, ...res } = await OauthService.connectCallback({
+			const { channel, opener_origin, ...res } = await OauthService.connectCallback({
 				clientName: client_name ?? '',
 				requestBody: { code, state: oauthState, params }
 			})
-			return { message: { type: 'success', res, resource_type: client_name }, channel }
+			return {
+				message: { type: 'success', res, resource_type: client_name },
+				channel,
+				openerOrigin: opener_origin
+			}
 		} catch (e) {
 			return {
 				message: {
@@ -55,12 +63,11 @@
 
 	onMount(async () => {
 		if (nativeTrigger) return
-		const { message, channel } = await outcome()
+		const { message, channel, openerOrigin } = await outcome()
 		// The success message carries the provider's tokens: it goes to the opening window on
-		// this origin, or, when the provider severed `window.opener`, to the channel that window
-		// named when it started the connect.
-		if (window.opener) {
-			window.opener.postMessage(message, window.location.origin)
+		// this origin or on the one the server confirmed, or, when the provider severed
+		// `window.opener`, to the channel that window named when it started the connect.
+		if (postToOpener(message, openerOrigin)) {
 			close()
 		} else if (await sendOAuthChannel(channel, message)) {
 			close()

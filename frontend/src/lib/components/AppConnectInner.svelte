@@ -41,6 +41,7 @@
 	import { apiTokenApps, forceSecretValue, linkedSecretValue } from './app_connect'
 	import type { SchemaProperty } from '$lib/common'
 	import TextInput from './text_input/TextInput.svelte'
+	import { connectResultOrigin } from '$lib/cookies'
 	import {
 		clearStoredOAuthResults,
 		listenOAuthChannel,
@@ -714,7 +715,8 @@
 
 	function popupListener(event: MessageEvent) {
 		let data = event.data
-		if (event.origin !== window.location.origin || event.source !== connectPopup) return
+		if (!connectResultOrigin(event.origin, window.location.origin)) return
+		if (event.source !== connectPopup) return
 
 		if (data.type == 'success' || data.type == 'error') {
 			stopListening()
@@ -942,6 +944,7 @@
 					extra_params.forEach(([key, value]) => instanceUrl.searchParams.append(key, value))
 					resultChannel = newOAuthChannel()
 					instanceUrl.searchParams.set('channel', resultChannel)
+					instanceUrl.searchParams.set('opener', window.location.origin)
 					url = instanceUrl.toString()
 				}
 				stopListening()

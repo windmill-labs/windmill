@@ -28,11 +28,38 @@ export function sameTopDomainOrigin(origin: string | null, ownOrigin: string): b
 		return false
 	}
 	if (a.protocol !== b.protocol || a.port !== b.port) return false
-	const ha = a.hostname.toLowerCase()
-	const hb = b.hostname.toLowerCase()
+	return sameDomainHost(a.hostname, b.hostname)
+}
+
+function sameDomainHost(x: string, y: string): boolean {
+	const ha = x.toLowerCase()
+	const hb = y.toLowerCase()
 	const isNamed = (h: string) => h.includes('.') && !/^[\d.]+$/.test(h) && !h.includes(':')
 	if (!isNamed(ha) || !isNamed(hb)) return false
 	if (ha.endsWith('.' + hb) || hb.endsWith('.' + ha)) return true
 	const parent = (h: string) => h.slice(h.indexOf('.') + 1)
 	return parent(ha) === parent(hb) && parent(ha).split('.').length >= 2
+}
+
+/**
+ * Whether a connect popup's result may come from `origin`: the provider returns it to the
+ * instance's base URL, which can be served over another scheme or port of this host (a proxy,
+ * a dev server) or from a host of this domain (see `sameTopDomainOrigin`). The server hands
+ * the result only to an opener origin that shares the instance's sign-in.
+ */
+export function connectResultOrigin(origin: string | null, ownOrigin: string): boolean {
+	if (origin == null) return false
+	if (origin === ownOrigin) return true
+	let a: URL, b: URL
+	try {
+		a = new URL(origin)
+		b = new URL(ownOrigin)
+	} catch {
+		return false
+	}
+	const web = (u: URL) => u.protocol === 'http:' || u.protocol === 'https:'
+	if (!web(a) || !web(b)) return false
+	return (
+		a.hostname.toLowerCase() === b.hostname.toLowerCase() || sameDomainHost(a.hostname, b.hostname)
+	)
 }

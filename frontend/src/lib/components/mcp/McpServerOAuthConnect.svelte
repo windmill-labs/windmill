@@ -5,6 +5,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import { upsertSecretVariable } from './secretVariable'
 	import { onDestroy, onMount } from 'svelte'
+	import { connectResultOrigin } from '$lib/cookies'
 	import { clearStoredOAuthResults, listenOAuthChannel, newOAuthChannel } from '$lib/oauthChannel'
 
 	interface Props {
@@ -69,6 +70,7 @@
 		url.searchParams.set('scopes', selectedScopes.join(','))
 		const channel = newOAuthChannel()
 		url.searchParams.set('channel', channel)
+		url.searchParams.set('opener', window.location.origin)
 
 		cleanup()
 		popup = window.open(url.toString(), '_blank', 'popup=true')
@@ -88,7 +90,7 @@
 	let closeResultChannel: (() => void) | undefined = undefined
 
 	function handleOAuthMessage(event: MessageEvent) {
-		if (event.origin !== window.location.origin) return
+		if (!connectResultOrigin(event.origin, window.location.origin)) return
 
 		// Every connector on the page hears this, so one only takes the completion
 		// for the window it opened — both ways: another connector's completion must

@@ -8,6 +8,7 @@
 	import McpServerOAuthConnect from './McpServerOAuthConnect.svelte'
 	import OauthScopes from '$lib/components/OauthScopes.svelte'
 	import { onDestroy, untrack } from 'svelte'
+	import { connectResultOrigin } from '$lib/cookies'
 	import { clearStoredOAuthResults, listenOAuthChannel, newOAuthChannel } from '$lib/oauthChannel'
 	import { ExternalLink, Pen } from 'lucide-svelte'
 	import { MCP_REGISTRY, findMcpEntry, findMcpEntryByUrl } from './registry'
@@ -216,6 +217,7 @@
 		connectUrl.searchParams.set('scopes', pending.scopes.join('+'))
 		const channel = newOAuthChannel()
 		connectUrl.searchParams.set('channel', channel)
+		connectUrl.searchParams.set('opener', window.location.origin)
 		cleanupOAuth()
 		popup = window.open(connectUrl.toString(), '_blank', 'popup=true')
 		if (!popup) {
@@ -233,7 +235,7 @@
 	let closeResultChannel: (() => void) | undefined = undefined
 
 	function onOAuthMessage(event: MessageEvent) {
-		if (event.origin !== window.location.origin) return
+		if (!connectResultOrigin(event.origin, window.location.origin)) return
 		// The callback page is shared by every connect on this origin, and every open
 		// card listens on the same window: without identifying the popup, another
 		// card's success would be stored as this server's credential and another
