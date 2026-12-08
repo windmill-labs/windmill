@@ -3263,6 +3263,7 @@ mod tests {
     /// Give `dir` the on-disk shape of a git directory whose config names a command for a
     /// transport helper, so that a git process which discovered it as its repository would run
     /// that command.
+    #[cfg(unix)]
     fn make_repository_shaped(dir: &std::path::Path, marker: &std::path::Path) {
         std::fs::create_dir_all(dir.join("objects")).unwrap();
         std::fs::create_dir_all(dir.join("refs")).unwrap();
@@ -3280,6 +3281,7 @@ mod tests {
     // The lock-phase git configuration runs from an empty directory and does not treat
     // repository-shaped content sitting around it as the repository to read configuration
     // from, even though plain git would.
+    #[cfg(unix)]
     #[tokio::test]
     async fn git_command_ignores_repository_shaped_working_dir_content() {
         let tmp = tempfile::tempdir().unwrap();
