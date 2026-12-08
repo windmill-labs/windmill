@@ -1331,20 +1331,21 @@ async fn create_resource(
         }
     }
     let authed = maybe_refresh_folders(&resource.path, &w_id, authed, &db).await;
-    require_admin_for_settings_resources(&authed, &w_id, &[&resource.path], &db).await?;
 
-    authorize_azure_devops_reference(
+    let parsed_value = resource
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        resource
-            .value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        &resource.path,
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1544,7 +1545,6 @@ async fn delete_resource(
     {
         return Ok(format!("draft-only resource {} deleted", path));
     }
-    require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -2007,8 +2007,6 @@ async fn delete_resources_bulk(
     for path in &request.paths {
         check_scopes(&authed, || format!("resources:write:{}", path))?;
     }
-    let paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
-    require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -2195,8 +2193,6 @@ async fn update_resource(
         check_scopes(&authed, || format!("resources:write:{}", npath))?;
         check_proper_path(npath)?;
     }
-    let paths: Vec<&str> = std::iter::once(path).chain(ns.path.as_deref()).collect();
-    require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
     if let Some(nrt) = ns.resource_type.as_deref() {
         check_proper_type_name(nrt)?;
     }
@@ -2230,17 +2226,20 @@ async fn update_resource(
     sqlb.returning("path");
     let authed = maybe_refresh_folders(path, &w_id, authed, &db).await;
 
-    authorize_azure_devops_reference(
+    let parsed_value = ns
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        ns.value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        ns.path.as_deref().unwrap_or(path),
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2552,7 +2551,6 @@ async fn update_resource_value(
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:write:{}", path))?;
     check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
-    require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
     set_resource_value(
         &authed,
         &db,
@@ -2695,6 +2693,7 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
+    authorize_value_references(authed, db, user_db, w_id, path, value.as_ref()).await?;
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
@@ -3062,7 +3061,6 @@ async fn restore_resource_version(
     tx.commit().await?;
 
     check_scopes(&authed, || format!("resources:write:{}", row.path))?;
-    require_admin_for_settings_resources(&authed, &w_id, &[&row.path], &db).await?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -4619,41 +4617,41 @@ async fn resolve_azure_devops_url(
     Ok(url.replace(placeholder, &token))
 }
 
-/// Refuse a non-admin change to a resource a workspace setting names (a dbt warehouse, a data
-/// table, Windmill AI, DuckLake, object storage, git sync), or in `admins` an instance setting.
-/// Such a resource is used on the workspace's behalf, so it stays the admin's to edit, as the
-/// setting itself is.
-pub async fn require_admin_for_settings_resources<'e>(
+/// A resource value may only hold `$var:`/`$res:` references its writer can resolve. Some
+/// resources are resolved by the workspace rather than a user (those named in the workspace
+/// settings, and what they reference in turn), so the check runs on every write of a value,
+/// not only on what the write adds: a kept reference rides along with the rest of the value.
+pub async fn authorize_value_references(
     authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
     w_id: &str,
-    paths: &[&str],
-    db: impl sqlx::PgExecutor<'e>,
+    path: &str,
+    value: Option<&serde_json::Value>,
 ) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
     if authed.is_admin {
         return Ok(());
     }
-    let named = sqlx::query_scalar!(
-        r#"SELECT p AS "path!" FROM unnest($2::text[]) AS p WHERE EXISTS (
-            SELECT 1 FROM workspace_settings s WHERE s.workspace_id = $1 AND jsonb_path_exists(
-                jsonb_build_array(s.ai_config, s.datatable, s.dbt_warehouses, s.ducklake,
-                    s.large_file_storage, jsonb_path_query_array(s.git_sync,
-                        '$.repositories[*].git_repo_resource_path')),
-                '$.** ? (@ == $p || @ == $r)', jsonb_build_object('p', p, 'r', '$res:' || p)))
-        OR ($1 = 'admins' AND EXISTS (
-            SELECT 1 FROM global_settings g WHERE jsonb_path_exists(g.value,
-                '$.** ? (@ == $p || @ == $r)', jsonb_build_object('p', p, 'r', '$res:' || p))))
-        LIMIT 1"#,
+    let dba = DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
+    let used_job_context = std::sync::atomic::AtomicBool::new(false);
+    transform_json_value_tracked(
+        &dba,
         w_id,
-        paths as &[&str],
+        value.clone(),
+        &None,
+        None,
+        0,
+        &used_job_context,
+        Some(path),
     )
-    .fetch_optional(db)
-    .await?;
-    match named {
-        Some(path) => Err(Error::PermissionDenied(format!(
-            "{path} is configured in the workspace settings; only an admin can modify it"
-        ))),
-        None => Ok(()),
-    }
+    .await
+    .map_err(|e| {
+        Error::PermissionDenied(format!("Cannot resolve a reference in the value: {e}"))
+    })?;
+    Ok(())
 }
 
 /// Gate writing an `AZURE_DEVOPS_TOKEN(...)` reference into a resource value.

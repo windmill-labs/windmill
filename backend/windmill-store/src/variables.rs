@@ -861,7 +861,6 @@ pub async fn replace_variable_account(
     account: NewOAuthAccount,
 ) -> Result<i32> {
     check_scopes(&authed, || format!("variables:write:{path}"))?;
-    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &[&path], db).await?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -1129,8 +1128,6 @@ async fn delete_variable(
     check_proper_path(path)?;
 
     check_scopes(&authed, || format!("variables:write:{}", path))?;
-    // Deleting a variable deletes its linked resource.
-    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &[path], &db).await?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -1303,8 +1300,6 @@ async fn delete_variables_bulk(
     for path in &request.paths {
         check_scopes(&authed, || format!("variables:write:{}", path))?;
     }
-    let paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
-    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -1526,9 +1521,6 @@ async fn update_variable(
         check_scopes(&authed, || format!("variables:write:{}", npath))?;
         check_proper_path(npath)?;
     }
-    // A resource keeps its credentials in the variable at its own path, which a rename also moves.
-    let paths: Vec<&str> = std::iter::once(path).chain(ns.path.as_deref()).collect();
-    crate::resources::require_admin_for_settings_resources(&authed, &w_id, &paths, &db).await?;
     let authed = maybe_refresh_folders(&path, &w_id, authed, &db).await;
 
     let mut sqlb = SqlBuilder::update_table("variable");

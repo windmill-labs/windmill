@@ -609,11 +609,8 @@ async fn test_interpolated_references_need_the_token_scopes(
 
     let read_probe = |value: serde_json::Value, token: String| {
         let base = base.clone();
-        let probe_only = probe_only.clone();
         async move {
-            let resp = client()
-                .post(format!("{base}/resources/create?update_if_exists=true"))
-                .bearer_auth(&probe_only)
+            let resp = authed(client().post(format!("{base}/resources/create?update_if_exists=true")))
                 .json(&json!({"path": "u/test-user/probe", "value": value, "resource_type": "object", "description": ""}))
                 .send()
                 .await
@@ -1160,10 +1157,12 @@ async fn test_mcp_client_get_job_and_logs(db: Pool<Postgres>) -> anyhow::Result<
     Ok(())
 }
 
-/// A resource a workspace setting names is the admin's to change, even under a path its owner
-/// otherwise writes.
+/// A non-admin can only save a resource value whose references they can resolve, including the
+/// references an edit keeps.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
-async fn test_settings_named_resource_is_admin_only(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn test_resource_value_references_follow_writer_reads(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let base = format!(
@@ -1177,98 +1176,44 @@ async fn test_settings_named_resource_is_admin_only(db: Pool<Postgres>) -> anyho
             .json(&body)
             .send()
     };
+    let with_ref = json!({ "host": "a", "password": "$var:u/test-user/pw" });
 
-    for path in ["u/test-user-2/wh", "u/test-user-2/other"] {
-        let resp = post(
-            "SECRET_TOKEN_2",
-            "resources/create",
-            json!({ "path": path, "resource_type": "postgresql", "value": { "host": "a" } }),
-        )
-        .await?;
-        assert_eq!(resp.status(), 201, "create {path}: {}", resp.text().await?);
-    }
     let resp = post(
-        "SECRET_TOKEN_2",
+        "SECRET_TOKEN",
         "variables/create",
-        json!({ "path": "u/test-user-2/wh", "value": "x", "is_secret": true, "description": "" }),
+        json!({ "path": "u/test-user/pw", "value": "x", "is_secret": true, "description": "" }),
     )
     .await?;
     assert_eq!(resp.status(), 201, "variable: {}", resp.text().await?);
-    // Only the repository resource of git sync is named; its path filters are not.
-    sqlx::query(
-        r#"UPDATE workspace_settings SET git_sync = '{"repositories": [{"git_repo_resource_path": "u/test-user/repo", "script_path": "", "settings": {"exclude_path": ["u/test-user-2/other"]}}], "exclude_path": ["u/test-user-2/other"]}' WHERE workspace_id = 'test-workspace'"#,
-    )
-    .execute(&db)
-    .await?;
-    let resp = post(
-        "SECRET_TOKEN",
-        "workspaces/edit_dbt_warehouses",
-        json!({ "dbt_warehouses": { "main": { "resource_path": "u/test-user-2/wh" } } }),
-    )
-    .await?;
-    assert_eq!(resp.status(), 200, "settings: {}", resp.text().await?);
 
-    let value = json!({ "value": { "host": "b" } });
-    let resp = post(
-        "SECRET_TOKEN_2",
-        "resources/update_value/u/test-user-2/wh",
-        value.clone(),
-    )
-    .await?;
+    let create =
+        json!({ "path": "u/test-user-2/db", "resource_type": "postgresql", "value": with_ref });
+    let resp = post("SECRET_TOKEN_2", "resources/create", create.clone()).await?;
     assert_eq!(
         resp.status(),
         403,
-        "owner edits named: {}",
+        "non-admin create: {}",
         resp.text().await?
     );
-    let resp = post(
-        "SECRET_TOKEN_2",
-        "resources/update/u/test-user-2/other",
-        json!({ "path": "u/test-user-2/wh" }),
-    )
-    .await?;
-    assert_eq!(
-        resp.status(),
-        403,
-        "rename onto named: {}",
-        resp.text().await?
-    );
-    let resp = post(
-        "SECRET_TOKEN_2",
-        "variables/update/u/test-user-2/wh",
-        json!({ "value": "y" }),
-    )
-    .await?;
-    assert_eq!(
-        resp.status(),
-        403,
-        "linked variable: {}",
-        resp.text().await?
-    );
-    let resp = post(
-        "SECRET_TOKEN_2",
-        "resources/update_value/u/test-user-2/other",
-        value.clone(),
-    )
-    .await?;
-    assert_eq!(
-        resp.status(),
-        200,
-        "owner edits other: {}",
-        resp.text().await?
-    );
-    let resp = post(
-        "SECRET_TOKEN",
-        "resources/update_value/u/test-user-2/wh",
-        value,
-    )
-    .await?;
-    assert_eq!(
-        resp.status(),
-        200,
-        "admin edits named: {}",
-        resp.text().await?
-    );
+    let resp = post("SECRET_TOKEN", "resources/create", create).await?;
+    assert_eq!(resp.status(), 201, "admin create: {}", resp.text().await?);
 
+    let kept = json!({ "value": { "host": "b", "password": "$var:u/test-user/pw" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        kept,
+    )
+    .await?;
+    assert_eq!(resp.status(), 403, "kept reference: {}", resp.text().await?);
+
+    let plain = json!({ "value": { "host": "b", "password": "y" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        plain,
+    )
+    .await?;
+    assert_eq!(resp.status(), 200, "plain value: {}", resp.text().await?);
     Ok(())
 }
