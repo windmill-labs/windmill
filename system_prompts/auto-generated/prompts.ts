@@ -1319,6 +1319,11 @@ A draft app is reachable by nobody; deploying is what exposes it, and its backen
 Either one lets those people run the app's backend runnables, so never open an app up unless the user asks.
 When a deploy widens who may open the app, tell the user in plain words.
 
+## App icon
+
+An app can have an icon, a Lucide icon on a color or an image, shown in place of the app glyph wherever the app is listed, in its page header and in its browser tab.
+You cannot set it; the user clicks the icon before the app's summary, in the editor's header or settings, or on the app's own page.
+
 ## Sandbox isolation and frontend API access
 
 New apps are sandboxed: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs. With isolation turned off, the frontend runs with the viewer's full session. The scopes are \`jobs:run\`, \`jobs:read\`, \`resources:read\`, \`variables:read\`, \`flow_conversations:read\` and \`flow_conversations:write\`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in \`window.ctx\`, and whoami works with any of them.

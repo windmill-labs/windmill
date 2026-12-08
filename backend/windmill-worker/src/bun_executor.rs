@@ -3,6 +3,7 @@ use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    path::Path,
     process::Stdio,
     sync::Arc,
 };
@@ -24,7 +25,7 @@ use crate::{
         get_reserved_and_workspace_variables, get_reserved_variables, parse_npm_config, read_file,
         read_file_content, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
         resolve_nsjail_tmpfs_size_bytes, script_envars, start_child_process, write_file_binary,
-        MaybeLock, OccupancyMetrics, StreamNotifier, DEV_CONF_NSJAIL,
+        JobStagingDir, MaybeLock, OccupancyMetrics, StreamNotifier, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::handle_child,
@@ -104,6 +105,7 @@ fn render_relative_loader(
 
 const NSJAIL_CONFIG_RUN_BUN_CONTENT: &str = include_str!("../nsjail/run.bun.config.proto");
 const NSJAIL_CONFIG_INSTALL_BUN_CONTENT: &str = include_str!("../nsjail/install.bun.config.proto");
+const NSJAIL_CONFIG_BUILD_BUN_CONTENT: &str = include_str!("../nsjail/build.bun.config.proto");
 
 pub const BUN_LOCK_SPLIT: &str = "\n//bun.lock\n";
 pub const BUN_LOCKB_SPLIT: &str = "\n//bun.lockb\n";
@@ -537,19 +539,17 @@ pub async fn gen_bun_lockfile(
 
         gen_bunfig(job_dir, job_id, w_id, db).await?;
 
-        let mut child_cmd = Command::new(&*BUN_PATH);
-        child_cmd
-            .current_dir(job_dir)
-            .env_clear()
-            .envs(common_bun_proc_envs.clone())
-            .args(vec!["run", "build.js"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        child_cmd.env("SystemRoot", SYSTEM_ROOT.as_str());
-
-        let child_process = start_child_process(child_cmd, &*BUN_PATH, false).await?;
+        let build = bun_build_command(
+            job_dir,
+            "build.js",
+            &common_bun_proc_envs,
+            job_id,
+            w_id,
+            db,
+            None,
+        )
+        .await?;
+        let child_process = start_child_process(build.cmd, &build.program, false).await?;
 
         if let Some(db) = db {
             let mut quiet_buf = String::new();
@@ -559,7 +559,7 @@ pub async fn gen_bun_lockfile(
                 mem_peak,
                 canceled_by,
                 child_process,
-                false,
+                build.jailed,
                 worker_name,
                 w_id,
                 "bun build",
@@ -591,6 +591,7 @@ pub async fn gen_bun_lockfile(
                 )));
             }
         }
+        take_bun_build_outputs(build.staging, job_dir, &["package.json", "out/main.js"]).await?;
 
         let new_package_json = read_file_content(&format!("{job_dir}/package.json")).await?;
         empty_deps = new_package_json
@@ -811,15 +812,26 @@ fn optional_bind_mount(path: &str, rw: bool) -> String {
     )
 }
 
-/// node-gyp's header cache under HOME. Kept across jailed installs like the package
-/// caches: without it every native build downloads the headers again, which a worker
-/// with no internet access cannot.
+/// node-gyp's header cache under HOME.
 const NODE_GYP_CACHE: &str = ".cache/node-gyp";
 
+/// The node-gyp cache of one jailed install, in the job dir: a copy of the worker's, so that
+/// headers already there (a worker with no internet access cannot download them) serve
+/// every install, while what one install writes there reaches no other.
+const INSTALL_NODE_GYP_CACHE: &str = ".wm-node-gyp";
+/// npm's cache of one jailed install, in the job dir, starting empty like
+/// [`BUN_JAIL_CACHE`].
+const INSTALL_NPM_CACHE: &str = ".wm-npm-cache";
+
 /// The install jail's HOME: a private tmpfs at the worker's HOME path, with the
-/// package manager's user config read-only and the caches kept there writable (npm's
-/// `~/.npm` in npm mode, node-gyp's headers in both).
-fn install_home_mount_block(home: &str, npm_mode: bool, tmpfs_size_bytes: &str) -> String {
+/// package manager's user config read-only and this install's own caches (npm's `~/.npm`
+/// in npm mode, node-gyp's headers in both) bound there from `job_dir`.
+fn install_home_mount_block(
+    home: &str,
+    job_dir: &str,
+    npm_mode: bool,
+    tmpfs_size_bytes: &str,
+) -> String {
     let home = home.trim_end_matches('/');
     let mut block = String::new();
     // A HOME under /tmp is already private: the jail's /tmp is.
@@ -834,12 +846,26 @@ fn install_home_mount_block(home: &str, npm_mode: bool, tmpfs_size_bytes: &str) 
     }
     block.push_str(&optional_bind_mount(&format!("{home}/.npmrc"), false));
     block.push_str(&optional_bind_mount(&format!("{home}/.bunfig.toml"), false));
-    block.push_str(&optional_bind_mount(
-        &format!("{home}/{NODE_GYP_CACHE}"),
-        true,
+    let bind = |src: String, dst: String| {
+        if [&src, &dst]
+            .iter()
+            .any(|p| p.contains(['"', '\\', '\n', '\r']))
+        {
+            return String::new();
+        }
+        format!(
+            "mount {{\n    src: \"{src}\"\n    dst: \"{dst}\"\n    is_bind: true\n    rw: true\n}}\n"
+        )
+    };
+    block.push_str(&bind(
+        format!("{job_dir}/{INSTALL_NODE_GYP_CACHE}"),
+        format!("{home}/{NODE_GYP_CACHE}"),
     ));
     if npm_mode {
-        block.push_str(&optional_bind_mount(&format!("{home}/.npm"), true));
+        block.push_str(&bind(
+            format!("{job_dir}/{INSTALL_NPM_CACHE}"),
+            format!("{home}/.npm"),
+        ));
     }
     block
 }
@@ -873,7 +899,7 @@ fn expand_npmrc_value(value: &str, home: &str, envs: &HashMap<String, String>) -
 /// names one: the worker's env, its HOME config, and `registry_file`, the job dir file the
 /// worker just wrote from the registry settings. Any other `.npmrc` or `bunfig.toml` in the
 /// job dir is the job's own and is never read for mounts.
-fn install_ca_mounts(
+pub(crate) fn install_ca_mounts(
     job_dir: &str,
     registry_file: Option<&str>,
     home: &str,
@@ -1524,9 +1550,14 @@ pub async fn install_bun_lockfile(
     if sandboxed {
         // Bind-mounted into the jail, so they must exist before nsjail builds the mount
         // tree.
-        let _ = std::fs::create_dir_all(format!("{home}/{NODE_GYP_CACHE}"));
+        let gyp_cache = format!("{job_dir}/{INSTALL_NODE_GYP_CACHE}");
+        new_empty_dir(&gyp_cache)?;
+        let worker_gyp_cache = format!("{home}/{NODE_GYP_CACHE}");
+        if fs::symlink_metadata(&worker_gyp_cache).is_ok_and(|m| m.is_dir()) {
+            copy_for_install(worker_gyp_cache.as_ref(), gyp_cache.as_ref(), &[])?;
+        }
         if npm_mode {
-            let _ = std::fs::create_dir_all(format!("{home}/.npm"));
+            new_empty_dir(&format!("{job_dir}/{INSTALL_NPM_CACHE}"))?;
         } else {
             new_empty_dir(&jail_cache)?;
             staging = bun_staging_dir(&jail_cache, job_dir);
@@ -1558,7 +1589,13 @@ pub async fn install_bun_lockfile(
                 copy_for_install(
                     job_dir.as_ref(),
                     copy.as_ref(),
-                    &[BUN_INSTALL_COPY, BUN_JAIL_CACHE, "node_modules"],
+                    &[
+                        BUN_INSTALL_COPY,
+                        BUN_JAIL_CACHE,
+                        INSTALL_NODE_GYP_CACHE,
+                        INSTALL_NPM_CACHE,
+                        "node_modules",
+                    ],
                 )?;
                 if !npm_mode {
                     let _ = fs::remove_dir_all(&jail_cache);
@@ -1586,6 +1623,7 @@ pub async fn install_bun_lockfile(
                     "{HOME_MOUNT_BLOCK}",
                     &install_home_mount_block(
                         &home,
+                        job_dir,
                         npm_mode,
                         &resolve_nsjail_tmpfs_size_bytes().await,
                     ),
@@ -1692,6 +1730,11 @@ pub async fn install_bun_lockfile(
     if npm_mode {
         let _ = tokio::fs::remove_dir_all(&npm_logs_dir).await;
     }
+    if sandboxed {
+        for d in [INSTALL_NODE_GYP_CACHE, INSTALL_NPM_CACHE] {
+            let _ = tokio::fs::remove_dir_all(format!("{job_dir}/{d}")).await;
+        }
+    }
     result?;
 
     // The jail never had the job dir. Leave it as an install in place would have: what the
@@ -1714,6 +1757,162 @@ pub async fn install_bun_lockfile(
         tokio::fs::remove_file(format!("{job_dir}/.npmrc")).await?;
     }
 
+    Ok(())
+}
+
+/// What a builder script (`build.js`, `node_builder.ts`) reads from the job dir besides
+/// `node_modules` and the root `package.json`: the entrypoint, the wrapper, the builder and
+/// the module files.
+const BUN_BUILD_SOURCE_EXTENSIONS: [&str; 8] =
+    ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// Copy the job dir's source files (and its root `package.json`) into `dst`, keeping their
+/// layout. Dot entries, `node_modules` and the previous build's `out` are left out, a
+/// symlink is never followed.
+fn copy_bun_build_sources(src: &Path, dst: &Path, root: bool) -> std::io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let (name, typ) = (entry.file_name(), entry.file_type()?);
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || (root && (name_str == "node_modules" || name_str == "out"))
+        {
+            continue;
+        }
+        if typ.is_dir() {
+            fs::create_dir(dst.join(&name))?;
+            copy_bun_build_sources(&entry.path(), &dst.join(&name), false)?;
+        } else if typ.is_file() {
+            let is_source = name_str.rsplit_once('.').is_some_and(|(_, ext)| {
+                BUN_BUILD_SOURCE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+            });
+            if is_source || (root && name_str == "package.json") {
+                fs::copy(entry.path(), dst.join(&name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A `bun run` of a builder script in the job dir.
+///
+/// With sandboxing on, it runs under nsjail in a [`JobStagingDir`] holding a copy of the
+/// job's source files, bound at the job dir's path, with `node_modules` read-only: the
+/// build reaches no other file of the worker, and the worker takes back only the outputs it
+/// names ([`take_bun_build_outputs`]). Either way bun reads no `bunfig.toml` from the job dir.
+struct BunBuild {
+    cmd: Command,
+    program: String,
+    jailed: bool,
+    staging: Option<JobStagingDir>,
+}
+
+async fn bun_build_command(
+    job_dir: &str,
+    builder: &str,
+    envs: &HashMap<String, String>,
+    job_id: &Uuid,
+    w_id: &str,
+    db: Option<&Connection>,
+    timeout: Option<i32>,
+) -> Result<BunBuild> {
+    let mut bun_args = vec!["run"];
+    #[cfg(unix)]
+    bun_args.push("--config=/dev/null");
+    bun_args.push(builder);
+
+    if !is_sandboxing_enabled() {
+        let mut cmd = Command::new(&*BUN_PATH);
+        cmd.current_dir(job_dir)
+            .env_clear()
+            .envs(envs)
+            .args(&bun_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.env("SystemRoot", SYSTEM_ROOT.as_str());
+        return Ok(BunBuild { cmd, program: BUN_PATH.to_string(), jailed: false, staging: None });
+    }
+
+    let staging = JobStagingDir::new(job_dir, "bun-build").await?;
+    {
+        let (src, dst) = (job_dir.to_string(), staging.path.clone());
+        tokio::task::spawn_blocking(move || {
+            copy_bun_build_sources(Path::new(&src), Path::new(&dst), true)
+        })
+        .await
+        .map_err(|e| error::Error::internal_err(format!("copy task failed: {e}")))??;
+    }
+
+    let mut deps_mounts = String::new();
+    let node_modules = format!("{job_dir}/node_modules");
+    if fs::symlink_metadata(&node_modules).is_ok_and(|m| m.is_dir()) {
+        fs::create_dir(staging.entry("node_modules"))?;
+        deps_mounts.push_str(&format!(
+            "mount {{\n    src: \"{node_modules}\"\n    dst: \"{node_modules}\"\n    is_bind: true\n}}\n"
+        ));
+    }
+    if let Some(node_path) = NODE_PATH.as_ref() {
+        for p in node_path.split(':') {
+            deps_mounts.push_str(&optional_bind_mount(p, false));
+        }
+    }
+
+    let nsjail_timeout = match db {
+        Some(conn) => resolve_nsjail_timeout(conn, w_id, *job_id, timeout).await,
+        None => "0".to_string(),
+    };
+    write_file(
+        job_dir,
+        "build.config.proto",
+        &NSJAIL_CONFIG_BUILD_BUN_CONTENT
+            .replace("{TIMEOUT}", &nsjail_timeout)
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{STAGING_DIR}", &staging.path)
+            .replace("{DEPS_MOUNTS}", &deps_mounts)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(job_dir).await,
+            ),
+    )?;
+
+    let mut cmd = Command::new(NSJAIL_PATH.as_str());
+    cmd.current_dir(job_dir)
+        .env_clear()
+        .envs(envs)
+        .args(["--config", "build.config.proto", "--", BUN_PATH.as_str()])
+        .args(&bun_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(BunBuild { cmd, program: NSJAIL_PATH.to_string(), jailed: true, staging: Some(staging) })
+}
+
+/// Copy the files a jailed build left at `outputs` (paths relative to the job dir) back into
+/// the job dir, refusing anything but a regular file reached through real directories.
+async fn take_bun_build_outputs(
+    staging: Option<JobStagingDir>,
+    job_dir: &str,
+    outputs: &[&str],
+) -> Result<()> {
+    let Some(staging) = staging else {
+        return Ok(());
+    };
+    crate::common::ensure_regular_job_files(&staging.path, outputs)?;
+    for rel in outputs {
+        let src = staging.entry(rel);
+        if fs::symlink_metadata(&src).is_err() {
+            continue;
+        }
+        let dst = format!("{job_dir}/{rel}");
+        if let Some(parent) = Path::new(&dst).parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        // Never written through: a cached bundle is linked into the job dir under its name.
+        let _ = tokio::fs::remove_file(&dst).await;
+        crate::common::copy_regular_file(&src, &dst).await?;
+    }
     Ok(())
 }
 
@@ -1767,9 +1966,10 @@ try {{
         entrypoints: ["{job_dir_js}/wrapper.mjs"],
         outdir: "./",
         target: "node",
-        plugins: [p],
+        plugins: [wmBuildSourceGuard, p],
         external: fileNames,
         minify: true,
+        macros: false,
     }});
 }} catch(err) {{
     console.log(err);
@@ -1815,8 +2015,9 @@ try {{
         entrypoints: ["{job_dir_js}/main.ts"],
         outdir: "./",
         target: "{}",
-        plugins: [p],
+        plugins: [wmBuildSourceGuard, p],
         external: ["electron"],
+        macros: false,
         minify: {{
             identifiers: false,
             syntax: true,
@@ -1859,27 +2060,24 @@ pub async fn generate_wrapper_mjs(
     common_bun_proc_envs: &HashMap<String, String>,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
 ) -> Result<()> {
-    let mut child = Command::new(&*BUN_PATH);
-    child
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(common_bun_proc_envs.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .args(vec!["run", "node_builder.ts"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    child.env("SystemRoot", SYSTEM_ROOT.as_str());
-
-    let child_process = start_child_process(child, &*BUN_PATH, false).await?;
+    let build = bun_build_command(
+        job_dir,
+        "node_builder.ts",
+        common_bun_proc_envs,
+        job_id,
+        w_id,
+        Some(db),
+        timeout,
+    )
+    .await?;
+    let child_process = start_child_process(build.cmd, &build.program, false).await?;
     handle_child(
         job_id,
         db,
         mem_peak,
         canceled_by,
         child_process,
-        false,
+        build.jailed,
         worker_name,
         w_id,
         "bun build",
@@ -1890,6 +2088,7 @@ pub async fn generate_wrapper_mjs(
         None,
     )
     .await?;
+    take_bun_build_outputs(build.staging, job_dir, &["wrapper.js"]).await?;
     fs::rename(
         format!("{job_dir}/wrapper.js"),
         format!("{job_dir}/wrapper.mjs"),
@@ -1910,20 +2109,17 @@ pub async fn generate_bun_bundle(
     common_bun_proc_envs: &HashMap<String, String>,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
 ) -> Result<()> {
-    let mut child = Command::new(&*BUN_PATH);
-    child
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(common_bun_proc_envs.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .args(vec!["run", "node_builder.ts"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    child.env("SystemRoot", SYSTEM_ROOT.as_str());
-
-    let child_process = start_child_process(child, &*BUN_PATH, false).await?;
+    let build = bun_build_command(
+        job_dir,
+        "node_builder.ts",
+        common_bun_proc_envs,
+        job_id,
+        w_id,
+        db,
+        timeout,
+    )
+    .await?;
+    let child_process = start_child_process(build.cmd, &build.program, false).await?;
     if let Some(db) = db {
         handle_child(
             job_id,
@@ -1931,7 +2127,7 @@ pub async fn generate_bun_bundle(
             mem_peak,
             canceled_by,
             child_process,
-            false,
+            build.jailed,
             worker_name,
             w_id,
             "bun build",
@@ -1956,7 +2152,7 @@ pub async fn generate_bun_bundle(
             )));
         }
     }
-    Ok(())
+    take_bun_build_outputs(build.staging, job_dir, &["main.js"]).await
 }
 
 /// [`generate_bun_bundle`], built once more with the version pins dropped from the import
@@ -2036,6 +2232,8 @@ async fn generate_bun_bundle_unpinning_imports(
 
 struct PulledCodebase {
     is_esm: bool,
+    /// The cache file `{job_dir}/main.js` was linked to, when it was.
+    linked_main_js: Option<String>,
 }
 async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCodebase> {
     let path = windmill_object_store::bundle(&w_id, &id);
@@ -2053,9 +2251,11 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
         if is_tar { "codebase.tar" } else { "main.js" }
     );
 
+    let mut linked = false;
     if std::fs::metadata(&bun_cache_path).is_ok() {
         tracing::info!("loading {bun_cache_path} from cache");
         extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+        linked = true;
     } else {
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
         let object_store = windmill_object_store::get_object_store().await;
@@ -2105,11 +2305,12 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
                     false,
                 )?;
                 extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+                linked = true;
             }
         }
     }
 
-    Ok(PulledCodebase { is_esm })
+    Ok(PulledCodebase { is_esm, linked_main_js: (linked && !is_tar).then_some(bun_cache_path) })
 }
 
 /// Unpack a codebase tar into the job dir, refusing anything but regular files and
@@ -2368,7 +2569,9 @@ pub async fn compute_bundle_local_and_remote_path(
     // The loader inlines workspace scripts the import list cannot see (`import()`,
     // `require()`, bare specifiers) from the job's workspace, relative to its path: a bundle
     // is only ever the one of that workspace and path.
-    let mut input_src = format!("{w_id}\0{script_path}\0{inner_content}{lock}");
+    // The leading version names how bundles are built: bump it when a change to the build
+    // must not serve bundles built before it.
+    let mut input_src = format!("v2\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
         // The bundle inlines the whole transitive relative-import closure, so a
@@ -2623,7 +2826,9 @@ pub async fn handle_bun_job(
     let inner_content = inner_content.as_str();
 
     let mut format = BundleFormat::Cjs;
+    let mut linked_main_js = None;
     if has_bundle_cache {
+        linked_main_js = Some(local_path.clone());
         let target;
         let symlink;
 
@@ -2648,6 +2853,7 @@ pub async fn handle_bun_job(
         if pulled_codebase.is_esm {
             format = BundleFormat::Esm;
         }
+        linked_main_js = pulled_codebase.linked_main_js;
     } else {
         match &maybe_lock {
             MaybeLock::Resolved { lock } => {
@@ -3283,6 +3489,7 @@ try {{
     if annotation.native {
         #[cfg(not(feature = "deno_core"))]
         {
+            let _ = linked_main_js;
             tracing::error!(
                 r#""deno_core" feature is not activated, but "//native" annotation used. Returning empty value..."#
             );
@@ -3296,7 +3503,11 @@ try {{
                 &reserved_variables,
                 annotation.no_network,
             );
-            let js_code = read_file_content(&format!("{job_dir}/main.js")).await?;
+            // A cached bundle or codebase is linked in as main.js, which read_file_content
+            // refuses: read the cache file the worker linked rather than follow a link in the
+            // job dir.
+            let main_js = linked_main_js.unwrap_or_else(|| format!("{job_dir}/main.js"));
+            let js_code = read_file_content(&main_js).await?;
             let started_at = Instant::now();
             let args = crate::common::build_args_map(job, client, conn)
                 .await?
@@ -4811,7 +5022,11 @@ pub fn build_nativets_env_code(
 
 #[cfg(feature = "private")]
 use crate::{
-    common::build_envs_map, dedicated_worker_oss::handle_dedicated_process, JobCompletedSender,
+    common::{build_envs_map, proto_str},
+    dedicated_worker_oss::{
+        dedicated_envars, handle_dedicated_process, touch_job_io_files, DedicatedCommand,
+    },
+    JobCompletedSender,
 };
 #[cfg(feature = "private")]
 use tokio::sync::mpsc::Receiver;
@@ -5381,64 +5596,179 @@ pub async fn start_worker(
         .await?;
     }
 
-    if annotation.nodejs {
-        let wrapper_path = format!("{job_dir}/wrapper.mjs");
+    let cmd = dedicated_bun_command(
+        job_dir,
+        annotation.nodejs,
+        annotation.no_network,
+        &[],
+        envs,
+        [&context_envs, &common_bun_proc_envs],
+    )
+    .await?;
+    handle_dedicated_process(
+        &cmd.program,
+        job_dir,
+        context_envs,
+        cmd.envs.clone(),
+        context,
+        common_bun_proc_envs,
+        cmd.args(),
+        killpill_rx,
+        job_completed_tx,
+        base_internal_url,
+        jobs_rx,
+        worker_name,
+        db,
+        script_path,
+        if annotation.nodejs { "nodejs" } else { "bun" },
+        false,
+        concurrency_semaphore,
+    )
+    .await
+}
 
-        handle_dedicated_process(
-            &*NODE_BIN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![&wrapper_path],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "nodejs",
-            false,
-            concurrency_semaphore,
-        )
-        .await
+/// The command of a dedicated bun (or node) process running `wrapper.mjs` from `job_dir`.
+/// Jailed, the run profile binds the job dir's files under `/tmp/<lang>`, plus `extra_files`
+/// (a runner group's scripts), over a `/tmp` on the worker's disk, and sets no time limit.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_bun_command<'a>(
+    job_dir: &str,
+    nodejs: bool,
+    no_network: bool,
+    extra_files: &[String],
+    envs: HashMap<String, String>,
+    launcher_envs: impl IntoIterator<Item = &'a HashMap<String, String>>,
+) -> Result<DedicatedCommand> {
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
+    let lang = if nodejs { "nodejs" } else { "bun" };
+    let root = if jailed {
+        format!("/tmp/{lang}")
     } else {
-        handle_dedicated_process(
-            &*BUN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![
+        job_dir.to_string()
+    };
+    let (program, args): (&str, Vec<String>) = if nodejs {
+        (&NODE_BIN_PATH, vec![format!("{root}/wrapper.mjs")])
+    } else {
+        (
+            &BUN_PATH,
+            [
                 "run",
                 "--preserve-symlinks",
                 "-i",
                 "--prefer-offline",
                 "-r",
                 "./loader.bun.js",
-                &format!("{job_dir}/wrapper.mjs"),
-            ],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "bun",
-            false,
-            concurrency_semaphore,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .chain([format!("{root}/wrapper.mjs")])
+            .collect(),
         )
-        .await
+    };
+    if !jailed {
+        return Ok(DedicatedCommand::direct(program, args, envs));
     }
+    let mut cmd = DedicatedCommand::jailed(program, args)?;
+    touch_job_io_files(job_dir)?;
+    let tmp_mount = cmd.jail_tmp(job_dir).await;
+    let extra_mounts = extra_files
+        .iter()
+        .map(|f| {
+            format!(
+                "mount {{\n    src: {}\n    dst: {}\n    is_bind: true\n}}\n",
+                proto_str(&format!("{job_dir}/{f}")),
+                proto_str(&format!("{root}/{f}"))
+            )
+        })
+        .collect::<String>();
+    write_file(
+        job_dir,
+        "run.config.proto",
+        &NSJAIL_CONFIG_RUN_BUN_CONTENT
+            .replace("{LANG}", lang)
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{CLONE_NEWNET}", nsjail_clone_newnet(no_network))
+            .replace("{UIDGIDMAP}", if *DISABLE_NUSER { "" } else {
+                "uidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}\n\ngidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}"
+            })
+            .replace("{SHARED_MOUNT}", &extra_mounts)
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
+            .replace("{TIMEOUT}", "0")
+            .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
+    )?;
+    Ok(cmd)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every builder disables macros and loads the source guard first, and bun is run with
+    /// no config file from the job dir.
+    #[tokio::test]
+    async fn bun_builds_disable_macros_and_cwd_config() {
+        assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
+        assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
+        for loader in [
+            include_str!("../loader.bun.js"),
+            include_str!("../loader.bun.windows.js"),
+        ] {
+            assert!(loader.contains("const wmBuildSourceGuard"));
+        }
+
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+        for mode in [
+            LoaderMode::Node,
+            LoaderMode::BunBundle,
+            LoaderMode::NodeBundle,
+            LoaderMode::BrowserBundle,
+        ] {
+            build_loader(job_dir, "http://x", "", "w", "u/a/s", mode, &None)
+                .await
+                .unwrap();
+            let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
+            assert!(builder.contains("macros: false"), "{builder}");
+            assert!(
+                builder.contains("plugins: [wmBuildSourceGuard, p]"),
+                "{builder}"
+            );
+        }
+
+        if !is_sandboxing_enabled() {
+            let build = bun_build_command(
+                job_dir,
+                "build.js",
+                &HashMap::new(),
+                &Uuid::nil(),
+                "w",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let args: Vec<_> = build.cmd.as_std().get_args().collect();
+            let expected: &[&str] = if cfg!(unix) {
+                &["run", "--config=/dev/null", "build.js"]
+            } else {
+                &["run", "build.js"]
+            };
+            assert_eq!(args, expected);
+        }
+    }
+
+    /// A jailed install's caches are its own, in the job dir, never the worker's.
+    #[test]
+    fn install_caches_are_bound_from_the_job_dir() {
+        let block = install_home_mount_block("/home/w", "/job", true, "1");
+        assert!(block.contains("src: \"/job/.wm-node-gyp\"\n    dst: \"/home/w/.cache/node-gyp\""));
+        assert!(block.contains("src: \"/job/.wm-npm-cache\"\n    dst: \"/home/w/.npm\""));
+        assert!(!block.contains("src: \"/home/w/.npm\""));
+        assert!(!block.contains("src: \"/home/w/.cache/node-gyp\""));
+    }
 
     #[test]
     fn bun_install_stages_only_self_contained_manifests() {

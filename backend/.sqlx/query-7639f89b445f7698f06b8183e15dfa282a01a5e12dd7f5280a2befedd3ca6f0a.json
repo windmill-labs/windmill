@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Jsonb",
+        "Int8Array",
+        "Jsonb",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7639f89b445f7698f06b8183e15dfa282a01a5e12dd7f5280a2befedd3ca6f0a"
+}

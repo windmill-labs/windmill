@@ -186,7 +186,7 @@ async fn handle_build_binary_job(
     // hold what a run's would. Same call, same `base_dir` (only Python takes one), so the
     // compiler sees the layout it sees at run time.
     if let Some(modules) = script_data.modules.as_ref() {
-        crate::worker::write_module_files(job_dir, modules, None).await?;
+        crate::worker::write_module_files(job_dir, modules, None, Some(lang)).await?;
     }
 
     let conn = Connection::from(db.clone());
@@ -3458,6 +3458,11 @@ async fn capture_dependency_job(
     // Map of script path -> content hash for resolving imports from temp storage (CLI).
     temp_script_refs: &Option<HashMap<String, String>>,
 ) -> error::Result<String> {
+    // Before the requirements are parsed or `git`/`ansible-galaxy` is started, for scripts,
+    // flow steps and app inline scripts alike.
+    if *job_language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     // Check if we can skip relocking:
     // - Must be triggered by relative import
     // - Debug flag must not be set
@@ -3651,7 +3656,7 @@ async fn capture_dependency_job(
                 // The lock has to cover what the modules import, and the loader resolves a
                 // relative import against these files before asking for a deployed script.
                 if let Some(modules) = modules {
-                    crate::worker::write_module_files(job_dir, modules, None).await?;
+                    crate::worker::write_module_files(job_dir, modules, None, Some(*job_language)).await?;
                 }
             }
             if let Some(lock) = gen_bun_lockfile(

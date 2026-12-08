@@ -20,6 +20,7 @@ use crate::worker::HUB_CACHE_DIR;
 use anyhow::Context;
 use backon::ConstantBuilder;
 use backon::{BackoffBuilder, Retryable};
+use itertools::Itertools;
 use regex::Regex;
 
 use crate::utils::{parse_hub_id, StripPath};
@@ -503,9 +504,149 @@ pub async fn deploy_relocked_version(
     Ok(new_hash)
 }
 
+/// The file extensions a companion module of `lang` may take: that language's source files.
+fn module_source_extensions(lang: ScriptLang) -> &'static [&'static str] {
+    match lang {
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
+            &["ts"]
+        }
+        ScriptLang::Python3 => &["py"],
+        ScriptLang::Go => &["go"],
+        ScriptLang::Bash => &["sh"],
+        ScriptLang::Powershell => &["ps1"],
+        ScriptLang::Postgresql
+        | ScriptLang::Mysql
+        | ScriptLang::Bigquery
+        | ScriptLang::Snowflake
+        | ScriptLang::Mssql
+        | ScriptLang::OracleDB
+        | ScriptLang::DuckDb => &["sql"],
+        ScriptLang::Graphql => &["gql"],
+        ScriptLang::Php => &["php"],
+        ScriptLang::Rust => &["rs"],
+        ScriptLang::Ansible => &["yml", "yaml"],
+        ScriptLang::CSharp => &["cs"],
+        ScriptLang::Nu => &["nu"],
+        ScriptLang::Java => &["java"],
+        ScriptLang::Ruby => &["rb"],
+        ScriptLang::Rlang => &["r"],
+        ScriptLang::Dbt => &[],
+    }
+}
+
+/// Source-file names a toolchain still treats as its own build input.
+const MODULE_RESERVED_NAMES: [&str; 1] = ["build.rs"];
+
+/// Whether `path` may name a companion module of a `main_lang` script: a source file of that
+/// language or of the module's own, never a dotfile or dot directory. The job dir also holds
+/// the files package managers and bundlers read their configuration from (`bunfig.toml`,
+/// `.npmrc`, `package.json`, ...), so a module name must not be one of them.
+///
+/// A dbt script's modules are its project, whose files dbt itself reads, so any name is
+/// accepted there.
+pub fn check_module_path(
+    main_lang: Option<ScriptLang>,
+    path: &str,
+    module_lang: ScriptLang,
+) -> std::result::Result<(), String> {
+    if main_lang == Some(ScriptLang::Dbt) {
+        return Ok(());
+    }
+    let segments = path.split('/').filter(|s| !s.is_empty() && *s != ".");
+    if segments.clone().any(|s| s.starts_with('.')) {
+        return Err(format!(
+            "module file `{path}` is not allowed: names starting with `.` are reserved"
+        ));
+    }
+    let Some(name) = segments.last() else {
+        return Err("module file name cannot be empty".to_string());
+    };
+    if MODULE_RESERVED_NAMES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "module file `{path}` is not allowed: reserved name"
+        ));
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    let allowed = main_lang
+        .into_iter()
+        .chain(std::iter::once(module_lang))
+        .filter(|l| *l != ScriptLang::Dbt)
+        .flat_map(|l| module_source_extensions(l).iter().copied())
+        .collect::<Vec<_>>();
+    if ext.as_deref().is_some_and(|e| allowed.contains(&e)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "module file `{path}` is not allowed: expected a source file ending in {}",
+            allowed.iter().unique().map(|e| format!(".{e}")).join(", ")
+        ))
+    }
+}
+
+/// [`check_module_path`] for every module of a `main_lang` script.
+pub fn check_module_paths(
+    main_lang: Option<ScriptLang>,
+    modules: &std::collections::HashMap<String, ScriptModule>,
+) -> crate::error::Result<()> {
+    for (path, module) in modules {
+        check_module_path(main_lang, path, module.language)
+            .map_err(crate::error::Error::BadRequest)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_names_are_source_files_of_the_script_language() {
+        let bun = Some(ScriptLang::Bun);
+        let ok = |main, p: &str, l| check_module_path(main, p, l).is_ok();
+        assert!(ok(bun, "helper.ts", ScriptLang::Bun));
+        assert!(ok(bun, "lib/util.ts", ScriptLang::Bun));
+        assert!(ok(bun, "./lib/util.TS", ScriptLang::Bun));
+        // A module declared in another language keeps that language's extension.
+        assert!(ok(bun, "queries/q.sql", ScriptLang::Postgresql));
+        assert!(ok(
+            Some(ScriptLang::Python3),
+            "pkg/mod.py",
+            ScriptLang::Python3
+        ));
+        assert!(ok(Some(ScriptLang::Go), "go/inner/x.go", ScriptLang::Go));
+
+        for name in [
+            "bunfig.toml",
+            ".npmrc",
+            "package.json",
+            "tsconfig.json",
+            "deno.json",
+            "ansible.cfg",
+            "Cargo.toml",
+            "go.mod",
+            "Directory.Build.props",
+            "pyproject.toml",
+            "Gemfile",
+            ".Rprofile",
+            "lib/.hidden.ts",
+            ".config/x.ts",
+            "helper",
+        ] {
+            assert!(!ok(bun, name, ScriptLang::Bun), "{name}");
+            assert!(!ok(bun, name, ScriptLang::Dbt), "{name}");
+        }
+        assert!(!ok(Some(ScriptLang::Rust), "build.rs", ScriptLang::Rust));
+
+        // A dbt project carries its own files, configuration included.
+        let dbt = Some(ScriptLang::Dbt);
+        assert!(ok(dbt, "dbt_project.yml", ScriptLang::Dbt));
+        assert!(ok(dbt, ".gitignore", ScriptLang::Dbt));
+    }
 
     #[test]
     fn hub_script_id_is_the_first_segment_only() {

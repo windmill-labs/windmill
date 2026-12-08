@@ -2846,32 +2846,46 @@ async fn transform_s3_uris(query: &str) -> Result<String> {
     Ok(transformed_query.unwrap_or(query.to_string()))
 }
 
-// BigQuery extension requires a json file as credentials
-// The file path is set as an env var by do_duckdb
-// It is created by transform_attach_db_resource_query (when bigquery is detected)
-// and deleted by do_duckdb after the query is executed.
+// The BigQuery extension reads its credentials from the json file named by
+// GOOGLE_APPLICATION_CREDENTIALS. The job's file is written while a
+// `TYPE bigquery` ATTACH is in use and deleted once the query is done; the
+// runner is given that file only, never the worker's own variable of the same
+// name.
 //
 // This relies on the fact that DuckDB does not run in native worker, so
 // a worker will only run a single job at a time.
+static JOB_BIGQUERY_CREDENTIALS: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn job_bigquery_credentials_path() -> Option<String> {
+    JOB_BIGQUERY_CREDENTIALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 pub struct UseBigQueryCredentialsFile {
     path: String,
 }
 impl UseBigQueryCredentialsFile {
     fn new(job_id: Uuid, bigquery_resource: &str) -> Result<Self> {
         let path = format!("/tmp/service-account-credentials-{}.json", job_id);
-        unsafe {
-            env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &path);
-        }
         std::fs::write(&path, bigquery_resource)
             .map_err(|e| Error::ExecutionErr(format!("Failed to write BigQuery creds: {e}")))?;
+        *JOB_BIGQUERY_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
         Ok(Self { path })
     }
 }
 impl Drop for UseBigQueryCredentialsFile {
     fn drop(&mut self) {
-        unsafe {
-            env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        let mut current = JOB_BIGQUERY_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() == Some(self.path.as_str()) {
+            *current = None;
         }
+        drop(current);
         if matches!(std::fs::exists(&self.path), Ok(true)) {
             let _ = std::fs::remove_file(&self.path);
         }

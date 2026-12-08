@@ -6798,15 +6798,21 @@ export async function push(
                   });
                   break;
                 }
-                case "group":
-                  await wmill.deleteGroup({
-                    workspace: workspaceId,
-                    name: removeSuffix(
-                      removePathPrefix(change.path, "groups"),
-                      ".group.json",
-                    ),
-                  });
+                case "group": {
+                  const name = removeSuffix(
+                    removePathPrefix(change.path, "groups"),
+                    ".group.json",
+                  );
+                  // Defined by Windmill in every workspace: the server refuses to delete it.
+                  if (name === "wm_deployers") {
+                    log.info(
+                      `Keeping group ${name}: it cannot be deleted, only emptied`,
+                    );
+                    break;
+                  }
+                  await wmill.deleteGroup({ workspace: workspaceId, name });
                   break;
+                }
                 case "workspace_dependencies":
                   const relativePath = removePathPrefix(
                     change.path,

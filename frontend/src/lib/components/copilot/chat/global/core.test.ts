@@ -1414,6 +1414,21 @@ describe('global AI tools', () => {
 		})
 	})
 
+	it('refuses a low-code app draft by saying it deploys from the editor', async () => {
+		seedBackendDraft(
+			'app',
+			'f/apps/grid',
+			{ grid: [], hiddenInlineScripts: [], summary: 'Grid' },
+			{ workspace: WORKSPACE }
+		)
+
+		await expect(
+			callGlobalTool('deploy_workspace_item', { type: 'app', path: 'f/apps/grid' })
+		).rejects.toThrow(/is a low-code app.*deploys it from the app's editor/)
+		expect(AppService.createAppRaw).not.toHaveBeenCalled()
+		expect(AppService.updateAppRaw).not.toHaveBeenCalled()
+	})
+
 	it('deploys a new raw app draft by bundling files and creating a raw app', async () => {
 		seedBackendDraft(
 			'raw_app',

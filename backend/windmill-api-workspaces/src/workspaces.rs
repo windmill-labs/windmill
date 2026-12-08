@@ -1752,6 +1752,7 @@ async fn run_slack_message_test_job(
     Path(w_id): Path<String>,
     Json(req): Json<RunSlackMessageTestJobRequest>,
 ) -> JsonResult<RunSlackMessageTestJobResponse> {
+    require_admin(authed.is_admin, &authed.username)?;
     // Runs as the error handler identity, handed the Slack bot token.
     let handler = RunnableRef::from_path(&req.hub_script_path, false)?;
     if !handler
@@ -1767,7 +1768,13 @@ async fn run_slack_message_test_job(
     fake_result.insert("success_result".to_string(), to_raw_value(&req.test_msg));
 
     let mut extra_args = HashMap::new();
-    extra_args.insert("channel".to_string(), to_raw_value(&req.channel));
+    // `slack` below is the only arg that may resolve a reference.
+    extra_args.insert(
+        "channel".to_string(),
+        to_raw_value(&windmill_common::variables::omit_untrusted_text(
+            &req.channel,
+        )),
+    );
     extra_args.insert(
         "slack".to_string(),
         to_raw_value(&format!("$res:{WORKSPACE_SLACK_BOT_TOKEN_PATH}")),
@@ -2385,6 +2392,25 @@ async fn edit_large_file_storage_config(
                     return Err(Error::BadRequest(format!(
                         "{name}: {}",
                         windmill_common::workspaces::FILESYSTEM_STORAGE_DEV_ONLY_MSG
+                    )));
+                }
+            }
+        }
+
+        // Workload identity authenticates as the server, which a cloud-hosted instance never
+        // lends to a workspace's storage (`check_workspace_storage_credentials`).
+        if *windmill_common::worker::CLOUD_HOSTED {
+            let named = std::iter::once(("primary storage", &lfs_config.large_file_storage)).chain(
+                lfs_config
+                    .secondary_storage
+                    .iter()
+                    .map(|(name, storage)| (name.as_str(), storage)),
+            );
+            for (name, storage) in named {
+                if matches!(storage, LargeFileStorage::AzureWorkloadIdentity(_)) {
+                    return Err(Error::BadRequest(format!(
+                        "{name}: Azure workload identity is not available on this instance; use \
+                         an Azure Blob resource with an account key"
                     )));
                 }
             }
@@ -3553,6 +3579,20 @@ fn ensure_cli_password_auth(pg_db: &PgDatabase) -> Result<()> {
     }
 }
 
+/// A Postgres client CLI started with an empty environment but for `PATH` and the system trust
+/// store's location, so only the `PG*` settings the caller sets steer it: none of the server's
+/// own (`PGSERVICE`, `PGPASSFILE`, `PSQLRC`, `PGHOST`, ...) reaches a database a resource names.
+fn pg_cli(program: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.env_clear();
+    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd
+}
+
 /// A pg_dump invocation against `pg_db` writing to `dump_path`, carrying the connection settings
 /// the CLI reads from the environment. The returned file, when there is one, holds the root
 /// certificate the command points at and must outlive it.
@@ -3566,7 +3606,7 @@ fn pg_dump_command(
     let port = pg_db.port.unwrap_or(5432).to_string();
     let user = pg_db.login_name();
 
-    let mut cmd = tokio::process::Command::new("pg_dump");
+    let mut cmd = pg_cli("pg_dump");
     cmd.arg(if opts.archive {
         "--format=custom"
     } else {
@@ -3612,7 +3652,7 @@ fn pg_dump_command(
 
 /// `--filter` is pg_dump 17's: an older client would refuse it as an unknown option.
 async fn ensure_pg_dump_filters() -> Result<()> {
-    let output = tokio::process::Command::new("pg_dump")
+    let output = pg_cli("pg_dump")
         .arg("--version")
         .output()
         .await
@@ -3661,7 +3701,7 @@ pub(crate) async fn pg_dump_database(
 /// What a [`PgDumpOptions::archive`] dump holds, one entry a line as `pg_restore --list` prints
 /// it: `<id>; <catalog oid> <object oid> <type> <schema> <name> <owner>`, `;` starting a comment.
 pub(crate) async fn pg_restore_list(archive: &DumpFile) -> Result<String> {
-    let output = tokio::process::Command::new("pg_restore")
+    let output = pg_cli("pg_restore")
         .arg("--list")
         .arg(&archive.path)
         .output()
@@ -3687,7 +3727,7 @@ pub(crate) async fn pg_restore_script(
     no_acl: bool,
 ) -> Result<DumpFile> {
     let script = DumpFile::new()?;
-    let mut cmd = tokio::process::Command::new("pg_restore");
+    let mut cmd = pg_cli("pg_restore");
     cmd.arg("--file").arg(&script.path);
     if let Some(list) = list {
         cmd.arg("--use-list").arg(list);
@@ -3818,7 +3858,7 @@ async fn comment_out_unsupported_settings(
 /// from the environment.
 fn psql_command(pg_db: &PgDatabase) -> Result<(tokio::process::Command, Option<DumpFile>)> {
     ensure_cli_password_auth(pg_db)?;
-    let mut cmd = tokio::process::Command::new("psql");
+    let mut cmd = pg_cli("psql");
     cmd.arg("--host")
         .arg(&pg_db.host)
         .arg("--port")
@@ -4014,6 +4054,26 @@ mod pg_dbname_env_tests {
     }
 }
 
+#[cfg(test)]
+mod restricted_replay_tests {
+    use super::{dump_opens_restricted, DumpFile};
+
+    async fn opens_restricted(dump: &str) -> bool {
+        let file = DumpFile::new().unwrap();
+        std::fs::write(&file.path, dump).unwrap();
+        dump_opens_restricted(&file).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_dump_opening_with_restrict_is_replayed() {
+        let body = "SET statement_timeout = 0;\n\nCREATE TABLE public.t (id integer);\n";
+        assert!(opens_restricted(&format!("--\n-- dump\n--\n\n\\restrict k1\n\n{body}")).await);
+        assert!(!opens_restricted(&format!("--\n-- dump\n--\n\n{body}")).await);
+        // The line counts only in the preamble, where pg_dump writes it.
+        assert!(!opens_restricted(&format!("{body}\\restrict k1\n")).await);
+    }
+}
+
 /// GUC names the server backing `pg_db` knows about.
 ///
 /// Asked through psql rather than a tokio-postgres connection so the lookup reaches
@@ -4046,6 +4106,64 @@ async fn server_setting_names(pg_db: &PgDatabase) -> Result<HashSet<String>> {
         .collect())
 }
 
+/// The dump's text comes from a server a resource names, so psql must replay it in restricted
+/// mode: pg_dump and pg_restore (17.6, 16.10, 15.14, 14.19, 13.22 and later) open the script with
+/// `\restrict <key>`, and a psql that knows the command then runs no other meta-command before the
+/// matching `\unrestrict`. Both halves are required: an older psql would not honor the line, and a
+/// script without it is not restricted at all.
+async fn ensure_restricted_replay(dump_file: &DumpFile) -> Result<()> {
+    static PSQL_RESTRICTS: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    let psql_restricts = *PSQL_RESTRICTS
+        .get_or_try_init(|| async {
+            let output = pg_cli("psql")
+                .arg("--help=commands")
+                .output()
+                .await
+                .map_err(|e| Error::internal_err(format!("Failed to execute psql: {}", e)))?;
+            Ok::<_, Error>(String::from_utf8_lossy(&output.stdout).contains("\\restrict"))
+        })
+        .await?;
+    if !psql_restricts {
+        return Err(Error::BadRequest(
+            "Importing a database needs a psql supporting \\restrict (17.6, 16.10, 15.14, 14.19, \
+             13.22 or later) on the Windmill server"
+                .to_string(),
+        ));
+    }
+    if !dump_opens_restricted(dump_file).await? {
+        return Err(Error::BadRequest(
+            "The dump does not start with \\restrict: importing a database needs pg_dump and \
+             pg_restore 17.6, 16.10, 15.14, 14.19, 13.22 or later on the Windmill server"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the preamble of `dump_file` holds a `\restrict` line.
+async fn dump_opens_restricted(dump_file: &DumpFile) -> Result<bool> {
+    use tokio::io::AsyncBufReadExt;
+
+    let file = tokio::fs::File::open(&dump_file.path)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to open dump file: {}", e)))?;
+    let mut reader = tokio::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| Error::internal_err(format!("Failed to read dump file: {}", e)))?;
+        if read == 0 || !is_dump_preamble_line(&line) {
+            return Ok(false);
+        }
+        if line.trim_ascii_start().starts_with(b"\\restrict ") {
+            return Ok(true);
+        }
+    }
+}
+
 /// Import a pg_dump file into a target database using psql.
 ///
 /// Left to its defaults psql reports a failed statement, carries on and still exits 0,
@@ -4056,6 +4174,7 @@ async fn server_setting_names(pg_db: &PgDatabase) -> Result<HashSet<String>> {
 /// Authorization: none. Writes into `target_db` with the credentials it carries; callers MUST have
 /// authorized writing to that database.
 pub(crate) async fn pg_import_dump(target_db: &PgDatabase, dump_file: &DumpFile) -> Result<()> {
+    ensure_restricted_replay(dump_file).await?;
     let supported_settings = server_setting_names(target_db).await?;
     comment_out_unsupported_settings(dump_file, &supported_settings).await?;
 
@@ -7552,12 +7671,26 @@ async fn ensure_instance_alert_fallback_allowed<'c>(
     Ok(())
 }
 
-pub async fn check_w_id_conflict<'c>(tx: &mut Transaction<'c, Postgres>, w_id: &str) -> Result<()> {
-    if w_id == "global" {
-        return Err(windmill_common::error::Error::BadRequest(
-            "'global' is not allowed as a workspace ID".to_string(),
-        ));
+/// Ids the code gives a meaning of their own: `global` holds instance-wide log entries,
+/// `instance` the subject of the instance's own identity tokens, and `admins` is the instance's
+/// own workspace. Only taking one is refused, in any letter case: a workspace that already has
+/// such an id keeps working.
+const RESERVED_WORKSPACE_IDS: &[&str] = &["admins", "global", "instance"];
+
+fn check_w_id_not_reserved(w_id: &str) -> Result<()> {
+    if RESERVED_WORKSPACE_IDS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(w_id))
+    {
+        return Err(Error::BadRequest(format!(
+            "'{w_id}' is reserved and cannot be used as a workspace ID"
+        )));
     }
+    Ok(())
+}
+
+pub async fn check_w_id_conflict<'c>(tx: &mut Transaction<'c, Postgres>, w_id: &str) -> Result<()> {
+    check_w_id_not_reserved(w_id)?;
     let exists = sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM workspace WHERE id = $1)", w_id)
         .fetch_one(&mut **tx)
         .await?
@@ -7575,6 +7708,7 @@ pub async fn check_w_id_conflict<'c>(tx: &mut Transaction<'c, Postgres>, w_id: &
 /// distinguishing archived workspaces: archiving is a soft delete that keeps
 /// the id reserved, which users frequently mistake for a permanent delete.
 async fn check_fork_w_id_conflict(db: &DB, w_id: &str) -> Result<()> {
+    check_w_id_not_reserved(w_id)?;
     let deleted = sqlx::query_scalar!("SELECT deleted FROM workspace WHERE id = $1", w_id)
         .fetch_optional(db)
         .await?;
@@ -7817,13 +7951,7 @@ async fn create_workspace(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        "INSERT INTO group_
-            VALUES ($1, 'wm_deployers', 'Members can preserve the original author when deploying to this workspace')",
-        nw.id
-    )
-    .execute(&mut *tx)
-    .await?;
+    insert_deployers_group(&mut tx, &nw.id).await?;
 
     sqlx::query!(
         "INSERT INTO usr_to_group
@@ -8468,12 +8596,15 @@ async fn copy_workspace_members(
     // reconciliation delete them and their data. The role is written by name even when unmapped:
     // `operator` is recomputed from it, and a NULL role would then read as whatever that flag
     // names. A role the parent no longer defines is carried as is, and resolves to no
-    // capabilities in the fork as it does in the parent.
+    // capabilities in the fork as it does in the parent. A `manual` provenance is kept, so a
+    // member someone else added to the parent is still marked so in the fork.
     sqlx::query!(
         "WITH m AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bool[]) AS m(from_role, to_role, to_operator))
          INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, is_service_account, added_via, workspace_role)
          SELECT $1, u.username, u.email, u.is_admin, u.created_at, COALESCE(m.to_operator, u.operator), u.disabled, u.role,
-                u.is_service_account, CASE WHEN $3 OR $7::text IS NOT NULL THEN NULL ELSE u.added_via END,
+                u.is_service_account,
+                CASE WHEN ($3 OR $7::text IS NOT NULL) AND u.added_via->>'source' IS DISTINCT FROM 'manual'
+                     THEN NULL ELSE u.added_via END,
                 COALESCE(m.to_role, u.workspace_role)
          FROM usr u
          LEFT JOIN m ON m.from_role = COALESCE(u.workspace_role, CASE WHEN u.operator THEN 'operator' ELSE 'developer' END)
@@ -9243,7 +9374,8 @@ async fn clone_apps(
     let preserve_identity = windmill_common::can_preserve_on_behalf_of(authed);
     // Get all apps from source workspace
     let apps = sqlx::query!(
-        "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels
+        "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels,
+                icon, icon_image
          FROM app
          WHERE workspace_id = $1",
         source_workspace_id
@@ -9280,8 +9412,8 @@ async fn clone_apps(
             None
         };
         let new_app_id = sqlx::query_scalar!(
-            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id",
             target_workspace_id,
             app.path,
@@ -9291,6 +9423,8 @@ async fn clone_apps(
             app.extra_perms,
             custom_path,
             app.labels.as_deref(),
+            app.icon,
+            app.icon_image,
         )
         .fetch_one(&mut **tx)
         .await?;
@@ -11771,16 +11905,7 @@ async fn attach_dev_workspace(
     .await?;
 
     // The caller must be admin of the dev workspace too (or a superadmin).
-    let is_admin_of_dev = sqlx::query_scalar!(
-        "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled",
-        &dev_w_id,
-        &authed.email
-    )
-    .fetch_optional(&db)
-    .await?
-    .unwrap_or(false)
-        && !authed.admin_withheld;
-    if !is_admin_of_dev && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
+    if !windmill_api_auth::is_own_admin_of_other_workspace(&db, &authed, &dev_w_id).await? {
         return Err(Error::PermissionDenied(format!(
             "Attaching workspace '{dev_w_id}' as a dev requires being an admin of it (or a superadmin)"
         )));
@@ -12300,16 +12425,7 @@ async fn archive_workspace(
     .await?
     .flatten();
     if let Some(ref prod) = dev_lock_parent {
-        let is_prod_admin = sqlx::query_scalar!(
-            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled",
-            prod,
-            &authed.email
-        )
-        .fetch_optional(&db)
-        .await?
-        .unwrap_or(false)
-        && !authed.admin_withheld;
-        if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
+        if !windmill_api_auth::is_own_admin_of_other_workspace(&db, &authed, prod).await? {
             return Err(Error::PermissionDenied(format!(
                 "Archiving dev workspace '{w_id}' requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
             )));
@@ -12438,6 +12554,8 @@ async fn unarchive_workspace(
     sqlx::query!("UPDATE workspace SET deleted = false WHERE id = $1", &w_id)
         .execute(&mut *tx)
         .await?;
+    // A workspace archived when the group was introduced never got it.
+    insert_deployers_group(&mut tx, &w_id).await?;
 
     audit_log(
         &mut *tx,
@@ -12465,6 +12583,19 @@ async fn unarchive_workspace(
     reset_tag_lineage(&db, &w_id).await;
 
     Ok(format!("Unarchived workspace {}", &w_id))
+}
+
+async fn insert_deployers_group(tx: &mut Transaction<'_, Postgres>, w_id: &str) -> Result<()> {
+    sqlx::query!(
+        "INSERT INTO group_ (workspace_id, name, summary, extra_perms)
+            VALUES ($1, $2, 'Members can preserve the original author when deploying to this workspace', '{}'::jsonb)
+            ON CONFLICT DO NOTHING",
+        w_id,
+        windmill_common::WM_DEPLOYERS_GROUP,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Drops the tag lineage cached for `w_id` and every fork resolving through it, here and on every
@@ -12518,6 +12649,7 @@ async fn invite_user(
     }
 
     nu.email = nu.email.to_lowercase();
+    windmill_common::users::refuse_reserved_email(&nu.email)?;
 
     #[cfg(feature = "enterprise")]
     if let Some(msg) = windmill_common::ee_oss::check_seat_cap_for_new_user(
@@ -12696,6 +12828,7 @@ async fn add_user(
     }
 
     nu.email = nu.email.to_lowercase();
+    windmill_common::users::refuse_reserved_email(&nu.email)?;
 
     let fork_owner_username = if !authed.is_admin {
         Some(authorize_fork_owner_add_user(&db, &w_id, &authed, &nu).await?)
@@ -12764,16 +12897,23 @@ async fn add_user(
     windmill_common::workspaces::check_new_member_sso(&mut *tx, &w_id, &nu.email, Some(&username))
         .await?;
 
+    // A membership someone else created is marked `self_joined: false`: an app renders
+    // isolated for such a member (`viewer_gets_unsandboxed_render` in windmill-api's apps.rs)
+    // until they are an admin of the workspace or the app's author.
+    let added_via = (nu.email != authed.email)
+        .then(|| serde_json::json!({ "source": "manual", "self_joined": false }));
+
     sqlx::query!(
         "INSERT INTO usr
-            (workspace_id, email, username, is_admin, operator, workspace_role)
-            VALUES ($1, $2, $3, $4, $5, $6)",
+            (workspace_id, email, username, is_admin, operator, workspace_role, added_via)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)",
         &w_id,
         nu.email,
         username,
         nu.is_admin,
         role_operator,
-        &role
+        &role,
+        added_via
     )
     .execute(&mut *tx)
     .await?;
@@ -14921,25 +15061,15 @@ async fn load_workspace_authed(
     base_authed: &ApiAuthed,
     workspace_id: &str,
 ) -> Result<ApiAuthed> {
+    // Refuses a job token, whose email is chosen by the admins of its own workspace.
+    let user_row =
+        windmill_api_auth::own_membership_in_other_workspace(db, base_authed, workspace_id).await?;
+    let is_super_admin = windmill_api_auth::is_super_admin_authed(db, base_authed).await?;
+
     let mut conn = db
         .acquire()
         .await
         .map_err(|e| Error::internal_err(e.to_string()))?;
-
-    // Job-aware: this grants an admin claim in a workspace the caller may have no
-    // relationship with, and `job_id` is carried into the result — so a `WM_TOKEN`
-    // whose on-behalf identity is a superadmin would hold admin everywhere
-    // (GHSA-hfh4-cx4h-3fcr). It then falls through to its real membership below.
-    let is_super_admin = windmill_api_auth::is_super_admin_authed(db, base_authed).await?;
-
-    let user_row = sqlx::query!(
-        "SELECT username, is_admin, operator, workspace_role FROM usr
-         WHERE workspace_id = $1 AND email = $2 AND disabled = false",
-        workspace_id,
-        &base_authed.email
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
 
     let Some(user_row) = user_row else {
         return Ok(ApiAuthed {
@@ -14983,7 +15113,7 @@ async fn load_workspace_authed(
     Ok(ApiAuthed {
         email: base_authed.email.clone(),
         username: user_row.username,
-        is_admin: is_super_admin || (user_row.is_admin && !base_authed.admin_withheld),
+        is_admin: is_super_admin || user_row.is_admin,
         is_operator: !user_row.is_admin
             && windmill_common::roles::member_is_restricted(
                 &mut conn,
@@ -15397,7 +15527,7 @@ async fn compare_two_apps(
     // conversion is a change even when nothing else moved.
     // Get app with its latest version data from source workspace
     let source_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels, app.icon
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15409,7 +15539,7 @@ async fn compare_two_apps(
     .await?;
 
     let target_app = sqlx::query!(
-        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels
+        "SELECT app.summary, app.policy, app_version.value, app_version.raw_app, app.labels, app.icon
          FROM app
          JOIN app_version
          ON app_version.id = app.versions[array_upper(app.versions, 1)]
@@ -15429,6 +15559,7 @@ async fn compare_two_apps(
             || source.value != target.value
             || source.raw_app != target.raw_app
             || labels_differ(&source.labels, &target.labels)
+            || source.icon != target.icon
         {
             has_changes = true;
         }

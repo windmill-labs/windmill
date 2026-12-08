@@ -381,7 +381,7 @@ async fn list_resources(
             "resource_type",
             "resource.extra_perms",
             "(now() > account.expires_at) as is_expired",
-            "variable.path IS NOT NULL as is_linked",
+            "CASE WHEN variable.path IS NULL THEN false ELSE COALESCE(strpos(resource.value::text, to_jsonb('$var:' || resource.path)::text) > 0, false) END as is_linked",
             "account.refresh_token != '' as is_refreshed",
             "variable.is_oauth",
             "variable.account",
@@ -631,7 +631,7 @@ async fn get_resource(
         (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,
         account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",
         account.is_workspace_integration as \"is_workspace_integration?\",
-        variable.path IS NOT NULL as is_linked,
+        CASE WHEN variable.path IS NULL THEN false ELSE COALESCE(strpos(resource.value::text, to_jsonb('$var:' || resource.path)::text) > 0, false) END as is_linked,
         variable.is_oauth as \"is_oauth?\",
         variable.account,
         ws_specific.path IS NOT NULL as ws_specific,
@@ -2243,10 +2243,23 @@ async fn update_resource(
             check_path_conflict(&mut tx, &w_id, &npath).await?;
 
             require_owner_of_path(&authed, path)?;
+            windmill_api_auth::require_rename_destination_writer(&authed, &npath, &w_id, &mut *tx)
+                .await?;
 
-            // Handle Vault secret rename if the linked variable is a Vault-stored secret
+            // A linked secret is moved in the secret backend before the rows, so both rows are
+            // locked through the caller's transaction first: that applies the UPDATE policies,
+            // and a row the caller may not write is not found.
+            let resource = sqlx::query_scalar!(
+                "SELECT path FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+                path,
+                w_id
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            not_found_if_none(resource, "Resource", path)?;
             let linked_var = sqlx::query!(
-                "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
+                "SELECT value::text AS \"value!\", is_secret FROM variable
+                 WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
                 path,
                 w_id
             )

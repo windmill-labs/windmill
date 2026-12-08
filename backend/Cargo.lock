@@ -1415,7 +1415,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 0.4.6",
  "hyper 0.14.32",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls 0.24.2",
  "hyper-rustls 0.27.10",
  "hyper-util",
@@ -1582,7 +1582,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "itoa",
  "matchit 0.8.4",
@@ -1902,9 +1902,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.1"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
 dependencies = [
  "hybrid-array",
 ]
@@ -1961,7 +1961,7 @@ dependencies = [
  "hex",
  "http 1.6.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-named-pipe",
  "hyper-util",
  "hyperlocal",
@@ -2016,9 +2016,9 @@ dependencies = [
 
 [[package]]
 name = "borsh"
-version = "1.8.1"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
+checksum = "8a1f4a482976d8fcdf7c3077aace5d52caadd1a736cd79dbceeb339a934c6706"
 dependencies = [
  "borsh-derive",
  "bytes",
@@ -2027,9 +2027,9 @@ dependencies = [
 
 [[package]]
 name = "borsh-derive"
-version = "1.8.1"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
+checksum = "b1a69e8200f49ed7aa75b19107fae0a78aaf87356cb2383f959e4933a22f44c5"
 dependencies = [
  "once_cell",
  "proc-macro-crate",
@@ -3318,9 +3318,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -3377,7 +3377,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "parquet",
  "rand 0.8.5",
  "regex",
@@ -3412,7 +3412,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tokio",
 ]
 
@@ -3585,7 +3585,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "parquet",
  "rand 0.8.5",
  "tokio",
@@ -3610,7 +3610,7 @@ dependencies = [
  "futures",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.8.5",
  "tempfile",
  "url",
@@ -3746,7 +3746,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-plan",
- "parking_lot",
+ "parking_lot 0.12.5",
  "paste",
 ]
 
@@ -3887,7 +3887,7 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.14.0",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "tokio",
 ]
@@ -3912,7 +3912,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tokio",
 ]
 
@@ -4020,7 +4020,7 @@ dependencies = [
  "inventory",
  "libc",
  "num-bigint",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "pin-project",
  "serde",
@@ -4151,7 +4151,7 @@ dependencies = [
  "hickory-resolver",
  "http 1.6.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls 0.27.10",
  "hyper-util",
  "ipnet",
@@ -4211,7 +4211,7 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "os_pipe",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "rand 0.8.5",
  "tokio",
@@ -4332,7 +4332,7 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "serde",
  "serde_json",
  "sys_traits",
@@ -4383,7 +4383,7 @@ dependencies = [
  "deno_tls",
  "flate2",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls 0.27.10",
  "hyper-util",
  "log",
@@ -4457,7 +4457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6742a724e8becb372a74c650a1aefb8924a5b8107f7d75b3848763ea24b27a87"
 dependencies = [
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tokio",
 ]
 
@@ -4758,7 +4758,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer 0.12.2",
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
@@ -5697,8 +5697,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
 dependencies = [
  "futures-core",
- "lock_api",
- "parking_lot",
+ "lock_api 0.4.14",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -6492,7 +6492,7 @@ dependencies = [
  "ipconfig",
  "moka",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.9.5",
  "resolv-conf",
  "serde",
@@ -6646,7 +6646,7 @@ dependencies = [
  "futures",
  "http 1.6.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls 0.26.0",
  "hyper-tls",
  "hyper-tungstenite",
@@ -6707,9 +6707,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -6737,7 +6737,7 @@ dependencies = [
  "futures-util",
  "headers",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls 0.27.10",
  "hyper-util",
  "pin-project-lite",
@@ -6753,7 +6753,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fab3637d6b04a8037af8a266fdf6cf92ea957e8c53981a2bf6136572531025bf"
 dependencies = [
  "hex",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -6784,7 +6784,7 @@ checksum = "a0bea761b46ae2b24eb4aef630d8d1c398157b6fc29e6350ecf090a0b70c952c"
 dependencies = [
  "futures-util",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "log",
  "rustls 0.22.4",
@@ -6802,7 +6802,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
 dependencies = [
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "log",
  "rustls 0.23.40",
@@ -6819,7 +6819,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
 dependencies = [
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -6834,7 +6834,7 @@ checksum = "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
 dependencies = [
  "bytes",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "native-tls",
  "tokio",
@@ -6849,7 +6849,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a343d17fe7885302ed7252767dc7bb83609a874b6ff581142241ec4b73957ad"
 dependencies = [
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -6870,7 +6870,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "httparse",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "ipnet",
  "libc",
  "percent-encoding",
@@ -6891,7 +6891,7 @@ checksum = "986c5ce3b994526b3cd75578e62554abd09f0899d6206de48b3e96ab34ccc8c7"
 dependencies = [
  "hex",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -7668,7 +7668,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-http-proxy",
  "hyper-rustls 0.27.10",
  "hyper-timeout",
@@ -7740,7 +7740,7 @@ dependencies = [
  "json-patch",
  "k8s-openapi",
  "kube-client",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "serde",
  "serde_json",
@@ -7764,7 +7764,7 @@ dependencies = [
  "flume",
  "futures-core",
  "futures-io",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pinky-swear",
  "reactor-trait",
  "serde",
@@ -7998,6 +7998,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -8421,7 +8430,7 @@ dependencies = [
  "equivalent",
  "event-listener 5.4.2",
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -9012,10 +9021,10 @@ dependencies = [
  "http-body-util",
  "httparse",
  "humantime",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "itertools 0.14.0",
  "md-5 0.10.6",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "quick-xml",
  "rand 0.9.5",
@@ -9610,8 +9619,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -9623,6 +9642,18 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -10001,7 +10032,7 @@ checksum = "b1ea6e230dd3a64d61bcb8b79e597d3ab6b4c94ec7a234ce687dd718b4f2e657"
 dependencies = [
  "doc-comment",
  "flume",
- "parking_lot",
+ "parking_lot 0.12.5",
  "tracing",
 ]
 
@@ -10404,7 +10435,7 @@ dependencies = [
  "fnv",
  "lazy_static",
  "memchr",
- "parking_lot",
+ "parking_lot 0.12.5",
  "thiserror 2.0.21",
 ]
 
@@ -10584,14 +10615,14 @@ dependencies = [
 
 [[package]]
 name = "quick_cache"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "403c1a912fec895cafb223201e368234842acb9220aaf08ab042ae89ba5f135c"
+checksum = "61a4aa7efb13601e9a34f75e34003ebd96843e69c7bd0c6c82a2177b67a2eef5"
 dependencies = [
  "equivalent",
  "foldhash 0.2.0",
  "hashbrown 0.17.2",
- "parking_lot",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
@@ -11114,7 +11145,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls 0.27.10",
  "hyper-tls",
  "hyper-util",
@@ -11162,7 +11193,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls 0.27.10",
  "hyper-util",
  "js-sys",
@@ -11218,7 +11249,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "reqwest 0.13.5",
  "reqwest-middleware",
  "retry-policies",
@@ -12446,7 +12477,7 @@ dependencies = [
  "futures-util",
  "log",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "serial_test_derive",
 ]
 
@@ -12628,11 +12659,10 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"
-version = "1.2.0"
+version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
+checksum = "51d61a816cde498a2e06c57cadc42c3f2f149eadcaf9e18ab388d4190d683873"
 dependencies = [
- "rustc_version",
  "simdutf8",
 ]
 
@@ -12790,7 +12820,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -14304,7 +14334,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.5",
@@ -14370,7 +14400,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "phf 0.13.1",
  "pin-project-lite",
@@ -14620,7 +14650,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-timeout",
  "hyper-util",
  "percent-encoding",
@@ -14652,7 +14682,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-timeout",
  "hyper-util",
  "percent-encoding",
@@ -14719,7 +14749,7 @@ dependencies = [
  "cookie",
  "futures-util",
  "http 1.6.0",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "tower-layer",
  "tower-service",
@@ -15602,7 +15632,7 @@ checksum = "c62b7f338e4397a45d054c15a2b36a93d57cccdda7be11a7d7b045d47b5e70ce"
 dependencies = [
  "futures",
  "js-sys",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "slab",
  "wasm-bindgen",
@@ -15766,7 +15796,7 @@ dependencies = [
 
 [[package]]
 name = "windmill"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -15856,7 +15886,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-ai"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -15891,7 +15921,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-alerting"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -15904,7 +15934,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -15933,7 +15963,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "image",
  "image-webp",
  "indexmap 2.14.2",
@@ -16048,12 +16078,12 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-agent-workers"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "lazy_static",
  "quick_cache",
  "serde",
@@ -16072,7 +16102,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-assets"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16089,11 +16119,12 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-auth"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "constant_time_eq 0.3.1",
  "http 1.6.0",
  "itertools 0.14.0",
  "jsonwebtoken 10.4.0",
@@ -16117,7 +16148,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-client"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -16127,7 +16158,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-configs"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16144,7 +16175,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-debug"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -16166,7 +16197,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-embeddings"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16189,7 +16220,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-flow-conversations"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16205,11 +16236,11 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-flows"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "serde",
  "serde_json",
  "sql-builder",
@@ -16227,7 +16258,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-groups"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16249,7 +16280,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-inputs"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16263,7 +16294,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-integration-tests"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -16300,14 +16331,14 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-jobs"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "chrono",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "lazy_static",
  "serde",
  "serde_json",
@@ -16328,7 +16359,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-npm-proxy"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16356,7 +16387,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-openapi"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16378,7 +16409,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-schedule"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16397,14 +16428,14 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-scripts"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
  "futures",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "itertools 0.14.0",
  "lazy_static",
  "prometheus",
@@ -16439,7 +16470,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-settings"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16470,7 +16501,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-sse"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "lazy_static",
  "serde",
@@ -16482,7 +16513,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-users"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "argon2",
  "axum",
@@ -16490,7 +16521,7 @@ dependencies = [
  "chrono",
  "hmac 0.12.1",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "lazy_static",
  "rand 0.9.5",
  "serde",
@@ -16511,7 +16542,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-workers"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16526,7 +16557,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-workspaces"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16534,7 +16565,7 @@ dependencies = [
  "futures",
  "hex",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "lazy_static",
  "magic-crypt",
  "regex",
@@ -16565,7 +16596,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-audit"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "chrono",
  "lazy_static",
@@ -16580,7 +16611,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-autoscaling"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16599,7 +16630,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-common"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -16637,7 +16668,7 @@ dependencies = [
  "hkdf",
  "hmac 0.12.1",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "indexmap 2.14.2",
  "ipnet",
  "itertools 0.14.0",
@@ -16720,7 +16751,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-dep-map"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "chrono",
  "futures",
@@ -16740,7 +16771,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-git-sync"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "regex",
  "serde",
@@ -16757,7 +16788,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-indexer"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "astral-tokio-tar",
@@ -16784,7 +16815,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-jseval"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -16801,7 +16832,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-macros"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "itertools 0.14.0",
  "lazy_static",
@@ -16817,7 +16848,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-mcp"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -16839,7 +16870,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-native-triggers"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -16871,7 +16902,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-oauth"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -16896,7 +16927,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-object-store"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -16932,7 +16963,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-operator"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -16951,7 +16982,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "convert_case 0.6.0",
  "serde",
@@ -16960,7 +16991,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-bash"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -16972,7 +17003,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-csharp"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -16984,7 +17015,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-go"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "gosyn",
@@ -16996,7 +17027,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-graphql"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17008,7 +17039,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-java"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -17020,7 +17051,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-nu"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "nu-parser",
@@ -17031,7 +17062,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-php"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -17042,7 +17073,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -17054,7 +17085,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py-asset"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "ruff_python_ast",
@@ -17065,7 +17096,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py-imports"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17088,7 +17119,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-r"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -17100,7 +17131,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ruby"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17114,7 +17145,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-rust"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "convert_case 0.6.0",
@@ -17131,7 +17162,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-sql"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17144,7 +17175,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-sql-asset"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -17156,7 +17187,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ts"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17174,7 +17205,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ts-asset"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "serde-wasm-bindgen",
@@ -17190,7 +17221,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-wac"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "ruff_python_ast",
@@ -17207,7 +17238,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-yaml"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17221,7 +17252,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-queue"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17259,7 +17290,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-runtime-nativets"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "const_format",
@@ -17297,7 +17328,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-sql-datatype-parser-wasm"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "getrandom 0.3.4",
  "wasm-bindgen",
@@ -17308,7 +17339,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-store"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17319,7 +17350,7 @@ dependencies = [
  "futures",
  "hex",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "lazy_static",
  "magic-crypt",
  "quick_cache",
@@ -17343,7 +17374,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-test-utils"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17367,14 +17398,14 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "chrono",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "itertools 0.14.0",
  "lazy_static",
  "rand 0.9.5",
@@ -17400,7 +17431,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-amqp"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17427,7 +17458,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-azure"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17460,7 +17491,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-email"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17480,7 +17511,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-gcp"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17514,7 +17545,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-http"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17526,7 +17557,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http 1.6.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "itertools 0.14.0",
  "lazy_static",
  "matchit 0.7.3",
@@ -17551,7 +17582,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-kafka"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17574,7 +17605,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-mqtt"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17598,7 +17629,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-nats"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -17622,7 +17653,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-postgres"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17657,7 +17688,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-sqs"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17685,7 +17716,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-websocket"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17711,7 +17742,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-types"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -17731,7 +17762,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-worker"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "anyhow",
  "async-once-cell",
@@ -17849,13 +17880,14 @@ dependencies = [
 
 [[package]]
 name = "windmill-worker-volumes"
-version = "1.902.0"
+version = "1.904.1"
 dependencies = [
  "bytes",
  "fs4",
  "futures",
  "lazy_static",
  "md-5 0.10.6",
+ "nix 0.27.1",
  "object_store",
  "regex",
  "serde",

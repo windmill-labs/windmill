@@ -1394,6 +1394,12 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
+    if ns.language == ScriptLang::Deno {
+        windmill_common::worker::check_deno_enabled(&w_id)?;
+    }
+    if ns.language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     if !authed.is_admin {
         let mut paths = vec![ns.path.clone()];
         paths.extend(supersede_head_at.clone());
@@ -1864,6 +1870,10 @@ async fn create_script_internal<'c>(
                 // and re-registering them under that token's identity.
                 check_scopes(&authed, || format!("scripts:write:{}", ps.path))?;
                 require_owner_of_path(&authed, &ps.path)?;
+                windmill_api_auth::require_rename_destination_writer(
+                    &authed, &ns.path, &w_id, &mut *tx,
+                )
+                .await?;
             }
 
             let ph = {
@@ -1919,6 +1929,9 @@ async fn create_script_internal<'c>(
     // script's manifest graph. Honouring a supplied one would skip it, leaving
     // the script with no graph — including on the UI paths that round-trip an
     // existing lock, like rename and unarchive.
+    if let Some(modules) = ns.modules.as_ref() {
+        windmill_common::scripts::check_module_paths(Some(ns.language), modules)?;
+    }
     if matches!(ns.language, ScriptLang::Dbt) {
         ns.lock = None;
         // A codebase is a bundle of JS/TS sources; a dbt script's project is

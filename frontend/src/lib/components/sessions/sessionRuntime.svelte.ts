@@ -1,4 +1,5 @@
 import type { PendingRun } from '$lib/components/details/pendingRun'
+import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { get } from 'svelte/store'
 import { invalidate as invalidateWorkspaceItems } from '$lib/components/workspacePicker'
 import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
@@ -177,6 +178,7 @@ export interface RawAppRuntimeValue {
 	path: string
 	custom_path?: string
 	labels?: string[]
+	icon?: AppIcon | null
 	draft_path?: string
 	/** The app_version this cell's content forked from, carried so the editor's deploy
 	 *  guard and diff drawer compare the same pair the full-page editor does. */
@@ -230,6 +232,7 @@ function tabUsageKey(slot: PreviewSlot): string {
 	if (slot.kind === 'viewer') return `view_${slot.viewerKind}`
 	if (slot.kind === 'artifact') return 'artifact'
 	if (slot.kind === 'image') return 'image'
+	if (slot.kind === 's3file') return 's3file'
 	return slot.kind === 'runform' ? 'run_form' : 'page'
 }
 
@@ -757,6 +760,9 @@ function createRuntime(session: Session): SessionRuntime {
 		previewTabs.open({ type: 'artifact', id, name, version })
 	}
 	manager.closeArtifact = (id) => previewTabs.closeArtifact(id)
+	manager.openS3File = (file) => {
+		previewTabs.open({ type: 's3file', file })
+	}
 	manager.openImage = (source, label) => {
 		previewTabs.open({ type: 'image', source, label })
 	}
@@ -1176,6 +1182,7 @@ function createRuntime(session: Session): SessionRuntime {
 					path: result.path,
 					custom_path: draftValue?.custom_path ?? result.custom_path,
 					labels: draftValue?.labels ?? result.labels,
+					icon: draftIcon(draftValue, result.icon) ?? null,
 					draft_path: draftValue?.draft_path,
 					// Only a fresh checkout forks from the head; a draft keeps its own base,
 					// unknown included, or it would read as up to date. See loadScript.

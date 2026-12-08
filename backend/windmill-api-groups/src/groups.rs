@@ -867,6 +867,14 @@ async fn delete_group(
                 .to_string(),
         ));
     }
+    // Answered as a success that deletes nothing: a `wmill sync push` from a CLI that predates
+    // the reserved group deletes it when the repo has no file for it, and a refusal would fail
+    // the whole push.
+    if name == windmill_common::WM_DEPLOYERS_GROUP {
+        return Ok(format!(
+            "The group '{name}' is defined by Windmill and was kept; remove its members instead"
+        ));
+    }
 
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;

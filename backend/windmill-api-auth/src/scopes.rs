@@ -553,7 +553,7 @@ fn is_version_route(route_path: &str) -> bool {
 
 /// Tokens that stand for an app's viewer, who may be no member of the workspace at all.
 /// They see what a logged-out caller sees on routes outside the app surface.
-fn is_app_surface_token(token_scopes: &[String]) -> bool {
+pub fn is_app_surface_token(token_scopes: &[String]) -> bool {
     let scopes = Some(token_scopes);
     has_app_embed_sentinel(scopes) || has_guest_sentinel(scopes) || has_raw_app_sdk_sentinel(scopes)
 }

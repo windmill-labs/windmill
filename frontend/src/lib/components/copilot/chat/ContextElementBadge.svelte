@@ -20,6 +20,8 @@
 	import FlowModuleIcon from '$lib/components/flows/FlowModuleIcon.svelte'
 	import type { FlowModule } from '$lib/gen'
 	import { getFileIcon } from '$lib/components/icons/fileIcon'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	interface Props {
 		contextElement: ContextElement
@@ -46,6 +48,7 @@
 		'attached_file'
 	])
 	const icon = ContextIconMap[untrack(() => contextElement).type]
+	const operatingWorkspace = useOperatingWorkspace()
 	let showDelete = $state(false)
 
 	const isDeletable = $derived(deletable && contextElement.deletable !== false)
@@ -81,6 +84,19 @@
 					{@const fileIcon = getFileIcon(contextElement.title)}
 					{@const FileIconComponent = fileIcon.icon}
 					<FileIconComponent size={iconSize} class={fileIcon.className ?? ''} />
+				{:else if contextElement.type === 'workspace_app'}
+					<ItemIcon
+						kind="raw_app"
+						path={contextElement.path}
+						icon={contextElement.icon}
+						workspace={$operatingWorkspace}
+						size={iconSize}
+					>
+						{#snippet fallback()}
+							{@const SvelteComponent = icon}
+							<SvelteComponent size={iconSize} />
+						{/snippet}
+					</ItemIcon>
 				{:else}
 					{@const SvelteComponent = icon}
 					<SvelteComponent size={iconSize} />

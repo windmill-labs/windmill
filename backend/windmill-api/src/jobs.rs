@@ -35,8 +35,8 @@ use windmill_common::db::UserDbWithAuthed;
 use windmill_common::error::JsonResult;
 use windmill_common::flow_status::{JobResult, RestartedFrom};
 use windmill_common::jobs::{
-    format_completed_job_result, format_result, is_safe_log_file_path, is_valid_entrypoint_name,
-    sanitize_untrusted_args, DynamicInput, ENTRYPOINT_OVERRIDE,
+    format_completed_job_result, format_result, is_valid_entrypoint_name, sanitize_untrusted_args,
+    DynamicInput, ENTRYPOINT_OVERRIDE,
 };
 #[cfg(feature = "run_inline")]
 use windmill_common::jobs::{
@@ -132,7 +132,7 @@ use windmill_common::{
 };
 
 use windmill_common::{
-    get_flow_path_for_version_authed, get_flow_version_info_from_version,
+    get_flow_path_for_version_authed, get_flow_version_info_for_run_by_version,
     get_latest_deployed_hash_for_path, get_latest_flow_version_info_for_path,
     get_script_info_for_hash, utils::empty_as_none, ScriptHashInfo, BASE_URL,
 };
@@ -3222,64 +3222,37 @@ async fn send_email_with_instance_smtp(
     return Err(anyhow::anyhow!("SMTP is not enabled").into());
 }
 
+const REMOVE_ANSI_HINT: &str = r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
+"#;
+
 #[cfg(all(feature = "enterprise", feature = "parquet"))]
 async fn get_logs_from_store(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<error::Result<Body>> {
     use futures::StreamExt;
     let stream =
-        windmill_object_store::get_logs_from_store(log_offset, logs, log_file_index).await?;
-    let header = bytes::Bytes::from(
-        r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
-"#
-        .to_string(),
-    );
+        windmill_object_store::get_logs_from_store(job_id, log_offset, logs, log_file_index)
+            .await?;
+    let header = bytes::Bytes::from_static(REMOVE_ANSI_HINT.as_bytes());
     let prefixed_stream = futures::stream::once(async { Ok(header) }).chain(stream);
     Some(Ok(Body::from_stream(prefixed_stream)))
 }
 
 async fn get_logs_from_disk(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<error::Result<Body>> {
-    if log_offset > 0 {
-        if let Some(file_index) = log_file_index.clone() {
-            for file_p in &file_index {
-                if !is_safe_log_file_path(file_p) {
-                    return None;
-                }
-                let local_file = format!("{}/{file_p}", *WINDMILL_DIR);
-                // Defense in depth: refuse to read through a symlink so a planted
-                // symlink under the log directory cannot exfiltrate arbitrary files.
-                match tokio::fs::symlink_metadata(&local_file).await {
-                    Ok(meta) if meta.file_type().is_symlink() => return None,
-                    Ok(_) => {}
-                    Err(_) => return None,
-                }
-            }
-
-            let logs = logs.to_string();
-            let stream = async_stream::stream! {
-                yield Ok(bytes::Bytes::from(
-                    r#"to remove ansi colors, use: | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g'
-            "#.to_string(),
-                ));
-                for file_p in file_index.clone() {
-                    let mut file = tokio::fs::File::open(format!("{}/{file_p}", *WINDMILL_DIR)).await.map_err(to_anyhow)?;
-                    let mut buffer = Vec::new();
-                    file.read_to_end(&mut buffer).await.map_err(to_anyhow)?;
-                    yield Ok(bytes::Bytes::from(buffer)) as anyhow::Result<bytes::Bytes>;
-                }
-
-                yield Ok(bytes::Bytes::from(logs))
-            };
-            return Some(Ok(Body::from_stream(stream)));
-        }
-    }
-    return None;
+    use futures::StreamExt;
+    let stream =
+        windmill_common::jobs::get_logs_from_disk(job_id, log_offset, logs, log_file_index).await?;
+    let header = bytes::Bytes::from_static(REMOVE_ANSI_HINT.as_bytes());
+    let prefixed_stream = futures::stream::once(async { Ok(header) }).chain(stream);
+    Some(Ok(Body::from_stream(prefixed_stream)))
 }
 
 async fn get_completed_job_logs_tail(
@@ -3390,6 +3363,7 @@ async fn get_job_logs(
 
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
         if let Some(r) = get_logs_from_store(
+            &id,
             record.log_offset.unwrap_or(0),
             &logs,
             &record.log_file_index,
@@ -3399,6 +3373,7 @@ async fn get_job_logs(
             return r.map(content_plain);
         }
         if let Some(r) = get_logs_from_disk(
+            &id,
             record.log_offset.unwrap_or(0),
             &logs,
             &record.log_file_index,
@@ -3452,13 +3427,23 @@ async fn get_job_logs(
         .await?;
 
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
-        if let Some(r) =
-            get_logs_from_store(text.log_offset.unwrap_or(0), &logs, &text.log_file_index).await
+        if let Some(r) = get_logs_from_store(
+            &id,
+            text.log_offset.unwrap_or(0),
+            &logs,
+            &text.log_file_index,
+        )
+        .await
         {
             return r.map(content_plain);
         }
-        if let Some(r) =
-            get_logs_from_disk(text.log_offset.unwrap_or(0), &logs, &text.log_file_index).await
+        if let Some(r) = get_logs_from_disk(
+            &id,
+            text.log_offset.unwrap_or(0),
+            &logs,
+            &text.log_file_index,
+        )
+        .await
         {
             return r.map(content_plain);
         }
@@ -3472,6 +3457,7 @@ async fn get_job_logs(
 }
 
 async fn resolve_logs_to_string(
+    job_id: &Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
@@ -3480,7 +3466,7 @@ async fn resolve_logs_to_string(
 
     #[cfg(all(feature = "enterprise", feature = "parquet"))]
     if let Some(stream) =
-        windmill_object_store::get_logs_from_store(log_offset, logs, log_file_index).await
+        windmill_object_store::get_logs_from_store(job_id, log_offset, logs, log_file_index).await
     {
         let mut result = String::new();
         futures::pin_mut!(stream);
@@ -3491,7 +3477,7 @@ async fn resolve_logs_to_string(
     }
 
     if let Some(stream) =
-        windmill_common::jobs::get_logs_from_disk(log_offset, logs, log_file_index).await
+        windmill_common::jobs::get_logs_from_disk(job_id, log_offset, logs, log_file_index).await
     {
         let mut result = String::new();
         futures::pin_mut!(stream);
@@ -3799,9 +3785,18 @@ async fn collect_flow_log_entries(
 
         let job_id = record.id.map(|u| u.to_string()).unwrap_or_default();
         let logs = record.logs.as_deref().unwrap_or("");
-        let resolved =
-            resolve_logs_to_string(record.log_offset.unwrap_or(0), logs, &record.log_file_index)
-                .await;
+        let resolved = match record.id {
+            Some(id) => {
+                resolve_logs_to_string(
+                    &id,
+                    record.log_offset.unwrap_or(0),
+                    logs,
+                    &record.log_file_index,
+                )
+                .await
+            }
+            None => logs.to_string(),
+        };
 
         entries.push(FlowLogEntry {
             job_id,
@@ -8249,6 +8244,7 @@ pub async fn run_flow_by_path(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
+    let run_query = caller_run_query(&authed, run_query)?;
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let (args, trigger_metadata) = match get_args_and_trigger_metadata(
         &db,
@@ -8292,6 +8288,7 @@ pub async fn run_flow_by_version(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
+    let run_query = caller_run_query(&authed, run_query)?;
     let args = args
         .to_args_from_runnable(
             &authed,
@@ -8328,7 +8325,7 @@ pub async fn run_flow_by_version_inner(
     check_scopes(&authed, || format!("jobs:run:flows:{flow_path}"))?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (uuid, early_return, has_failure_module, _) = run_flow(
         &authed,
@@ -8650,7 +8647,20 @@ pub async fn restart_flow(
         .script_path
         .with_context(|| "No flow path set for completed flow job")?;
     check_scopes(&authed, || format!("jobs:run:flows:{flow_path}"))?;
+    // A token scoped to the flow's path runs what is deployed there, not a preview's own value.
+    if completed_job.kind == JobKind::FlowPreview && restricted_caller(&authed) {
+        return Err(Error::PermissionDenied(format!(
+            "a token scoped to {flow_path} cannot restart a flow preview"
+        )));
+    }
+    let run_query = caller_run_query(&authed, run_query)?;
     let mut run_query = run_query;
+    if completed_job.kind != JobKind::FlowPreview {
+        // A restart runs as its caller, never as the flow's on-behalf-of identity.
+        let runner_only = flow_runner_only(&db, &w_id, &flow_path).await?;
+        let as_other = restricted_caller(&authed);
+        apply_deployed_visibility(&authed, runner_only, as_other, &mut run_query)?;
+    }
     drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
     // A restarted flow preview reruns the value its request supplied, while a flow preview
     // under a parent is read (by job provenance) as that parent's own definition.
@@ -8747,6 +8757,7 @@ pub async fn run_script_by_path(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
+    let run_query = caller_run_query(&authed, run_query)?;
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let (args, trigger_metadata) = match get_args_and_trigger_metadata(
         &db,
@@ -8801,6 +8812,10 @@ pub async fn get_args_and_trigger_metadata(
     args: RawWebhookArgs,
 ) -> error::Result<WebhookRun> {
     use windmill_common::triggers::TriggerMetadata;
+
+    // Before the native-trigger branch, whose prepared args skip the ordinary conversion.
+    args::refuse_preprocessor_skip(authed, db, w_id, &runnable_id, run_query.skip_preprocessor)
+        .await?;
 
     // Build trigger metadata if this is a native trigger request
     #[cfg(feature = "native_trigger")]
@@ -9295,6 +9310,7 @@ pub async fn run_wait_result_job_by_path_get(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let script_path = script.path();
@@ -9311,7 +9327,13 @@ pub async fn run_wait_result_job_by_path_get(
     args.body = args::Body::HashMap(payload_as_args);
 
     let args = args
-        .to_args_from_runnable(&db, &w_id, runnable_id, run_query.skip_preprocessor)
+        .to_args_from_runnable(
+            &authed,
+            &db,
+            &w_id,
+            runnable_id,
+            run_query.skip_preprocessor,
+        )
         .await?;
 
     check_queue_too_long(&db, QUEUE_LIMIT_WAIT_RESULT.or(run_query.queue_limit)).await?;
@@ -9416,6 +9438,7 @@ pub async fn run_wait_result_flow_by_path_get(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let path = flow.path();
@@ -9431,6 +9454,7 @@ pub async fn run_wait_result_flow_by_path_get(
 
     let args = args
         .to_args_from_runnable(
+            &authed,
             &db,
             &w_id,
             RunnableId::from_ref(&flow),
@@ -9461,6 +9485,7 @@ pub async fn run_wait_result_script_by_path(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let path = script.path();
@@ -9599,6 +9624,7 @@ pub async fn run_wait_result_script_by_hash(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let args = args
         .to_args_from_runnable(
@@ -9638,10 +9664,6 @@ pub async fn run_wait_result_script_by_hash(
         ..
     } = script_info;
 
-    if let Some(run_query_cache_ttl) = run_query.cache_ttl {
-        cache_ttl = Some(run_query_cache_ttl);
-        cache_ignore_s3_path = run_query.cache_ignore_s3_path;
-    }
     check_scopes(&authed, || format!("jobs:run:scripts:{path}"))?;
 
     let mut run_query = run_query;
@@ -9657,6 +9679,10 @@ pub async fn run_wait_result_script_by_hash(
         args,
     )
     .await?;
+    if let Some(run_query_cache_ttl) = run_query.cache_ttl {
+        cache_ttl = Some(run_query_cache_ttl);
+        cache_ignore_s3_path = run_query.cache_ignore_s3_path;
+    }
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
     check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, &authed).await?;
@@ -9743,6 +9769,7 @@ pub async fn run_wait_result_flow_by_path(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let path = flow.path();
@@ -9872,6 +9899,7 @@ pub async fn stream_job(
     run_query: RunJobQuery,
     is_get: bool,
 ) -> error::Result<Response> {
+    let run_query = caller_run_query(&authed, run_query)?;
     if run_query.retry.is_some() {
         return Err(error::Error::BadRequest(
             "retry is only supported when running a script asynchronously".to_string(),
@@ -9884,7 +9912,13 @@ pub async fn stream_job(
         args.body = args::Body::HashMap(payload_as_args);
 
         let args = args
-            .to_args_from_runnable(&db, &w_id, runnable_id.clone(), run_query.skip_preprocessor)
+            .to_args_from_runnable(
+                &authed,
+                &db,
+                &w_id,
+                runnable_id.clone(),
+                run_query.skip_preprocessor,
+            )
             .await?;
         args
     } else {
@@ -10048,6 +10082,7 @@ pub async fn run_wait_result_flow_by_version_get(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let userdb_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
     let flow_path = get_flow_path_for_version_authed(&userdb_authed, &db, version, &w_id).await?;
@@ -10065,6 +10100,7 @@ pub async fn run_wait_result_flow_by_version_get(
 
     let args = args
         .to_args_from_runnable(
+            &authed,
             &db,
             &w_id,
             RunnableId::from_flow_version(version),
@@ -10073,7 +10109,7 @@ pub async fn run_wait_result_flow_by_version_get(
         .await?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (result, success) = run_flow_and_wait_result(
         &authed,
@@ -10100,6 +10136,7 @@ pub async fn run_wait_result_flow_by_version(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let userdb_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
     let flow_path = get_flow_path_for_version_authed(&userdb_authed, &db, version, &w_id).await?;
@@ -10117,7 +10154,7 @@ pub async fn run_wait_result_flow_by_version(
         .await?;
 
     let flow_version_info =
-        get_flow_version_info_from_version(&db, version, &w_id, &flow_path).await?;
+        get_flow_version_info_for_run_by_version(&db, version, &w_id, &flow_path).await?;
 
     let (result, success) = run_flow_and_wait_result(
         &authed,
@@ -10371,6 +10408,12 @@ async fn run_preview_script(
     // code. Require the broad jobs:run scope, like other arbitrary-execution endpoints.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &preview.path)?;
+    if let Some(modules) = preview.modules.as_ref() {
+        windmill_common::scripts::check_module_paths(
+            Some(preview.language.unwrap_or(ScriptLang::Deno)),
+            modules,
+        )?;
+    }
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tag = run_query.tag.clone().or(preview.tag.clone());
     let obo = preview_on_behalf_of(&authed, preview.on_behalf_of.as_deref(), &w_id, &db).await?;
@@ -11572,6 +11615,8 @@ pub(crate) async fn push_preview_flow_job(
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
     windmill_common::flows::check_no_flow_node_refs(&raw_flow.value)?;
+    windmill_common::worker::check_deno_enabled_in_flow(&w_id, &raw_flow.value)?;
+    windmill_common::worker::check_ansible_enabled_in_flow(&raw_flow.value)?;
     // Step restrictions apply to a preview as they do to a deployed run, so they are checked
     // the same way: an invalid entry or an older worker would leave a step unrestricted.
     if windmill_common::scopes::validate_flow_step_job_token_scopes(&raw_flow.value)? {
@@ -11800,7 +11845,7 @@ async fn run_dynamic_select(
                     user_db.clone(),
                     w_id.clone(),
                     &RunnableRef::from_path(&path, false)?,
-                    run_query.clone(),
+                    RunJobQuery { dynamic_select: true, ..run_query.clone() },
                     push_args,
                     None,
                 )
@@ -11980,6 +12025,7 @@ pub async fn run_job_by_hash(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
+    let run_query = caller_run_query(&authed, run_query)?;
     let args = args
         .to_args_from_runnable(
             &authed,
@@ -12045,10 +12091,6 @@ pub async fn run_job_by_hash_inner(
     } = script_info;
 
     check_scopes(&authed, || format!("jobs:run:scripts:{path}"))?;
-    if let Some(run_query_cache_ttl) = run_query.cache_ttl {
-        cache_ttl = Some(run_query_cache_ttl);
-        cache_ignore_s3_path = run_query.cache_ignore_s3_path;
-    }
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let mut run_query = run_query;
     drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
@@ -12063,6 +12105,10 @@ pub async fn run_job_by_hash_inner(
         args,
     )
     .await?;
+    if let Some(run_query_cache_ttl) = run_query.cache_ttl {
+        cache_ttl = Some(run_query_cache_ttl);
+        cache_ignore_s3_path = run_query.cache_ignore_s3_path;
+    }
     let tag = run_query.tag.clone().or(tag);
     let push_args = PushArgs { args: &args.args, extra: args.extra };
 

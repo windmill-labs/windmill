@@ -611,7 +611,129 @@ lazy_static::lazy_static! {
     // Features flags:
     pub static ref DISABLE_FLOW_SCRIPT: bool = std::env::var("DISABLE_FLOW_SCRIPT").ok().is_some_and(|x| x == "1" || x == "true");
 
+    pub static ref DISABLE_DENO: bool = std::env::var("DISABLE_DENO").ok().is_some_and(|x| x == "1" || x == "true");
+    static ref DISABLE_DENO_EXCEPT_WORKSPACES: Vec<String> = std::env::var("DISABLE_DENO_EXCEPT_WORKSPACES")
+        .map(|x| x.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect())
+        .unwrap_or_default();
+
+    pub static ref DISABLE_ANSIBLE: bool = std::env::var("DISABLE_ANSIBLE").ok().is_some_and(|x| x == "1" || x == "true");
+
     pub static ref ROOT_STANDALONE_BUNDLE_DIR: String = format!("{}/.windmill/standalone_bundle", std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()));
+}
+
+/// Refuses Deno in `w_id` when `DISABLE_DENO` turns the runtime off, unless the workspace is
+/// listed in `DISABLE_DENO_EXCEPT_WORKSPACES` (exact ids: a fork is not covered by its parent).
+pub fn check_deno_enabled(w_id: &str) -> error::Result<()> {
+    if *DISABLE_DENO && !DISABLE_DENO_EXCEPT_WORKSPACES.iter().any(|w| w == w_id) {
+        let msg = if *CLOUD_HOSTED {
+            "Deno is no longer supported on this instance. Convert this script to Bun (TypeScript), \
+             or contact support@windmill.dev for help migrating."
+        } else {
+            "Deno is disabled on this instance (DISABLE_DENO). Convert this script to Bun \
+             (TypeScript) or ask your instance administrator."
+        };
+        return Err(error::Error::BadRequest(msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Refuses Ansible when `DISABLE_ANSIBLE` turns the runtime off.
+pub fn check_ansible_enabled() -> error::Result<()> {
+    if *DISABLE_ANSIBLE {
+        let msg = if *CLOUD_HOSTED {
+            "Ansible is not available on this instance. Contact support@windmill.dev if you need it."
+        } else {
+            "Ansible is disabled on this instance (DISABLE_ANSIBLE). Ask your instance administrator."
+        };
+        return Err(error::Error::BadRequest(msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Whether a step, agent tool, failure or preprocessor module of a flow is an inline script
+/// in `lang`. Walked by type, so a step's argument data is never read as a script.
+fn flow_has_inline_script(
+    value: &crate::flows::FlowValue,
+    lang: crate::scripts::ScriptLang,
+) -> error::Result<bool> {
+    use crate::flows::{FlowModule, FlowModuleValue};
+    let mut found = false;
+    let mut check = |module: &FlowModule| -> anyhow::Result<()> {
+        if let Ok(FlowModuleValue::RawScript { language, .. }) = module.get_value() {
+            found |= language == lang;
+        }
+        Ok(())
+    };
+    let extra: Vec<FlowModule> = value
+        .failure_module
+        .iter()
+        .chain(value.preprocessor_module.iter())
+        .map(|m| (**m).clone())
+        .collect();
+    FlowModule::traverse_modules(&value.modules, &mut check)
+        .and_then(|()| FlowModule::traverse_modules(&extra, &mut check))
+        .map_err(|e| error::Error::BadRequest(e.to_string()))?;
+    Ok(found)
+}
+
+/// `check_deno_enabled` for a flow: refuses it when it holds a Deno inline script.
+pub fn check_deno_enabled_in_flow(
+    w_id: &str,
+    value: &crate::flows::FlowValue,
+) -> error::Result<()> {
+    if check_deno_enabled(w_id).is_err()
+        && flow_has_inline_script(value, crate::scripts::ScriptLang::Deno)?
+    {
+        return check_deno_enabled(w_id);
+    }
+    Ok(())
+}
+
+/// `check_ansible_enabled` for a flow: refuses it when it holds an Ansible inline script.
+pub fn check_ansible_enabled_in_flow(value: &crate::flows::FlowValue) -> error::Result<()> {
+    if check_ansible_enabled().is_err()
+        && flow_has_inline_script(value, crate::scripts::ScriptLang::Ansible)?
+    {
+        return check_ansible_enabled();
+    }
+    Ok(())
+}
+
+/// Whether an app value holds an inline script in `lang`: an object stored under an
+/// `inlineScript` key, which is where low-code and raw apps keep their runnables' code.
+fn app_has_inline_script(v: &serde_json::Value, lang: &str) -> bool {
+    match v {
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| {
+            (k == "inlineScript" && v.get("language").and_then(|l| l.as_str()) == Some(lang))
+                || app_has_inline_script(v, lang)
+        }),
+        serde_json::Value::Array(a) => a.iter().any(|v| app_has_inline_script(v, lang)),
+        _ => false,
+    }
+}
+
+fn parse_app_value(value: &RawValue) -> error::Result<serde_json::Value> {
+    serde_json::from_str(value.get())
+        .map_err(|e| error::Error::BadRequest(format!("invalid app value: {e}")))
+}
+
+/// `check_deno_enabled` for an app value: refuses it when it holds a Deno inline script.
+pub fn check_deno_enabled_in_app(w_id: &str, value: &RawValue) -> error::Result<()> {
+    if check_deno_enabled(w_id).is_err() && app_has_inline_script(&parse_app_value(value)?, "deno")
+    {
+        return check_deno_enabled(w_id);
+    }
+    Ok(())
+}
+
+/// `check_ansible_enabled` for an app value: refuses it when it holds an Ansible inline script.
+pub fn check_ansible_enabled_in_app(value: &RawValue) -> error::Result<()> {
+    if check_ansible_enabled().is_err()
+        && app_has_inline_script(&parse_app_value(value)?, "ansible")
+    {
+        return check_ansible_enabled();
+    }
+    Ok(())
 }
 
 lazy_static::lazy_static! {
@@ -1667,6 +1789,176 @@ pub fn copy_dir_recursively(src: &Path, dst: &Path) -> error::Result<()> {
     Ok(())
 }
 
+/// Whether a symlink at `link` (relative to the root of its tree) resolves inside that tree.
+/// Only relative targets made of `..` components followed by plain names qualify: the leading
+/// `..` climb through the link's own ancestors, which must be real directories, and a plain
+/// name is a real entry or another link held to this rule. A `..` after a name could climb out
+/// of a directory reached through another link, so it is refused.
+pub fn symlink_stays_inside(link: &Path, target: &Path) -> bool {
+    let mut depth = 0usize;
+    for c in link.parent().map(|p| p.components()).into_iter().flatten() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    let mut seen_name = false;
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if !seen_name => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            Component::Normal(_) => seen_name = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Appends the contents of `root` to `builder` without following links: the trees archived
+/// here are written by dependency installs and this runs outside any jail. Directories and
+/// regular files are stored as they are, a symlink only as a link and only when
+/// [`symlink_stays_inside`] holds, and anything else is left out.
+pub fn append_dir_to_tar<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    root: &Path,
+) -> error::Result<()> {
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(error::Error::InternalErr(format!(
+            "refusing to archive {root:?}: not a directory"
+        )));
+    }
+    builder.follow_symlinks(false);
+    append_tree_to_tar(builder, root, Path::new(""))
+}
+
+fn append_tree_to_tar<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    root: &Path,
+    rel: &Path,
+) -> error::Result<()> {
+    for entry in fs::read_dir(root.join(rel))? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel_path = rel.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            builder.append_dir(&rel_path, &path)?;
+            append_tree_to_tar(builder, root, &rel_path)?;
+        } else if file_type.is_file() {
+            let mut file = fs::File::open(&path)?;
+            // The entry must still be the file read_dir listed, not a link put in its place.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (listed, opened) = (entry.metadata()?, file.metadata()?);
+                if !opened.is_file() || listed.ino() != opened.ino() || listed.dev() != opened.dev()
+                {
+                    tracing::warn!("not archiving {path:?}: it changed while being archived");
+                    continue;
+                }
+            }
+            builder.append_file(&rel_path, &mut file)?;
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(&path)?;
+            if symlink_stays_inside(&rel_path, &target) {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                builder.append_link(&mut header, &rel_path, &target)?;
+            } else {
+                tracing::warn!(
+                    "not archiving link {path:?} -> {target:?}: it resolves outside {root:?}"
+                );
+            }
+        } else {
+            tracing::warn!("not archiving {path:?}: neither a directory, a file nor a link");
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks a dependency cache archive into `dst`. Only directories, regular files and links
+/// that [`symlink_stays_inside`] accepts are unpacked, and no entry may sit beneath a link, so
+/// every entry is written inside `dst` and every link it leaves resolves inside it.
+/// `tar::Archive::unpack` already keeps entry names inside `dst`, but creates links with
+/// whatever target they carry.
+pub fn unpack_dependency_tar<R: std::io::Read>(
+    archive: &mut tar::Archive<R>,
+    dst: &Path,
+) -> error::Result<()> {
+    let reject = |path: &Path, why: &str| {
+        error::Error::ExecutionErr(format!(
+            "dependency archive entry {}: {why}",
+            path.display()
+        ))
+    };
+    let check_ancestors = |rel: &Path| -> error::Result<()> {
+        let mut ancestor = dst.to_path_buf();
+        for c in rel.parent().into_iter().flat_map(|p| p.components()) {
+            ancestor.push(c);
+            if fs::symlink_metadata(&ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(reject(rel, "it is beneath a link"));
+            }
+        }
+        Ok(())
+    };
+    // Directories are created last, deepest first, as `tar::Archive::unpack` does, so a
+    // read-only directory does not block writing its own contents.
+    let mut directories = vec![];
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        let path = entry.path()?.into_owned();
+        let mut rel = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::CurDir => {}
+                Component::Normal(name) => rel.push(name),
+                _ => {
+                    return Err(reject(
+                        &path,
+                        "only relative paths without `..` are allowed",
+                    ))
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        if kind.is_dir() {
+            directories.push((rel, entry));
+            continue;
+        }
+        if kind.is_symlink() {
+            let target = entry
+                .link_name()?
+                .map(|t| t.into_owned())
+                .unwrap_or_default();
+            if target.as_os_str().is_empty() || !symlink_stays_inside(&rel, &target) {
+                return Err(reject(
+                    &rel,
+                    &format!("link to {target:?} resolves outside the archive"),
+                ));
+            }
+        } else if !kind.is_file() {
+            return Err(reject(&rel, &format!("{kind:?} entries are not allowed")));
+        }
+        check_ancestors(&rel)?;
+        entry.unpack_in(dst)?;
+    }
+    directories.sort_by(|a, b| b.0.cmp(&a.0));
+    for (rel, mut entry) in directories {
+        check_ancestors(&rel)?;
+        entry.unpack_in(dst)?;
+    }
+    Ok(())
+}
+
 /// Write `bytes` to `final_path` atomically: write to a sibling temp file then
 /// `rename` into place. A concurrent reader that gates on `metadata(final_path)`
 /// therefore only ever observes a fully-written file (`rename` is atomic on a
@@ -1779,7 +2071,7 @@ pub async fn extract_tar(tar: bytes::Bytes, folder: &str) -> error::Result<()> {
 
     let mut ar = tar::Archive::new(tar.reader());
 
-    if let Err(e) = ar.unpack(folder) {
+    if let Err(e) = unpack_dependency_tar(&mut ar, Path::new(folder)) {
         tracing::info!("Failed to untar to {folder}. Error: {:?}", e);
         fs::remove_dir_all(&folder).await?;
         return Err(error::Error::ExecutionErr(format!(
@@ -3475,6 +3767,50 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    fn inline_script_is_found_only_where_code_runs() {
+        let flow_has = |v: serde_json::Value, lang| {
+            flow_has_inline_script(&serde_json::from_value(v).unwrap(), lang).unwrap()
+        };
+        let flow = |v| flow_has(v, crate::scripts::ScriptLang::Deno);
+        let ansible_step = json!({"type": "rawscript", "language": "ansible", "content": "x",
+            "input_transforms": {}});
+        let ansible_flow = json!({"modules": [{"id": "a", "value": ansible_step}]});
+        assert!(flow_has(
+            ansible_flow.clone(),
+            crate::scripts::ScriptLang::Ansible
+        ));
+        assert!(!flow(ansible_flow));
+        let deno_step = json!({"type": "rawscript", "language": "deno", "content": "x",
+            "input_transforms": {}});
+        assert!(flow(
+            json!({"modules": [{"id": "a", "value": {"type": "forloopflow",
+            "iterator": {"type": "javascript", "expr": "[]"}, "skip_failures": false,
+            "modules": [{"id": "b", "value": deno_step}]}}]})
+        ));
+        assert!(flow(
+            json!({"modules": [], "failure_module": {"id": "failure", "value": deno_step}})
+        ));
+        // Argument data shaped like a script runs nothing.
+        assert!(!flow(
+            json!({"modules": [{"id": "a", "value": {"type": "rawscript",
+            "language": "bun", "content": "x", "input_transforms": {"arg": {"type": "static",
+            "value": {"language": "deno", "content": "example"}}}}}]})
+        ));
+
+        assert!(app_has_inline_script(
+            &json!({"grid": [], "hiddenInlineScripts": [
+                {"inlineScript": {"language": "deno", "content": "x"}}
+            ]}),
+            "deno"
+        ));
+        assert!(!app_has_inline_script(
+            &json!({"grid": [{"data": {"componentInput":
+            {"type": "static", "value": {"language": "deno", "content": "example"}}}}]}),
+            "deno"
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn copy_dir_recursively_does_not_follow_symlinks() {
@@ -3494,6 +3830,104 @@ mod tests {
         let link = src.path().join("link");
         std::os::unix::fs::symlink(outside.path(), &link).unwrap();
         assert!(copy_dir_recursively(&link, dst.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_tar_keeps_only_links_inside_the_dir() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other"), "o").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("pkg/bin")).unwrap();
+        std::fs::write(src.path().join("pkg/main.py"), "m").unwrap();
+        symlink("../main.py", src.path().join("pkg/bin/main")).unwrap();
+        symlink(outside.path().join("other"), src.path().join("pkg/abs")).unwrap();
+        symlink("../../other", src.path().join("pkg/up")).unwrap();
+        symlink(outside.path(), src.path().join("dir")).unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_dir_to_tar(&mut builder, src.path()).unwrap();
+        let bytes = builder.into_inner().unwrap();
+
+        let mut entries: Vec<(String, tar::EntryType)> = tar::Archive::new(bytes.as_slice())
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.path().unwrap().display().to_string(),
+                    e.header().entry_type(),
+                )
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            entries,
+            vec![
+                ("pkg".to_string(), tar::EntryType::Directory),
+                ("pkg/bin".to_string(), tar::EntryType::Directory),
+                ("pkg/bin/main".to_string(), tar::EntryType::Symlink),
+                ("pkg/main.py".to_string(), tar::EntryType::Regular),
+            ]
+        );
+
+        let dst = tempfile::tempdir().unwrap();
+        unpack_dependency_tar(&mut tar::Archive::new(bytes.as_slice()), dst.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("pkg/bin/main")).unwrap(),
+            "m"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_tar_unpack_rejects_links_leaving_the_dir() {
+        fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (path, kind, target) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*kind);
+                header.set_size(0);
+                header.set_mode(0o755);
+                if kind.is_symlink() || kind.is_hard_link() {
+                    builder.append_link(&mut header, path, target).unwrap();
+                } else {
+                    builder
+                        .append_data(&mut header, path, std::io::empty())
+                        .unwrap();
+                }
+            }
+            builder.into_inner().unwrap()
+        }
+        use tar::EntryType::{Directory, Link, Regular, Symlink};
+        let rejected = [
+            vec![("a", Symlink, "/etc/hostname")],
+            vec![("a", Symlink, "..")],
+            vec![("d/a", Symlink, "../../x")],
+            vec![("d/a", Symlink, "b/../../x")],
+            vec![
+                ("d", Directory, ""),
+                ("d/e", Directory, ""),
+                ("d/l", Symlink, "e"),
+                ("d/l/f", Regular, ""),
+            ],
+            vec![("a", Link, "/etc/hostname")],
+        ];
+        for entries in rejected {
+            let dst = tempfile::tempdir().unwrap();
+            let bytes = archive(&entries);
+            assert!(
+                unpack_dependency_tar(&mut tar::Archive::new(bytes.as_slice()), dst.path())
+                    .is_err(),
+                "{entries:?} should be rejected"
+            );
+        }
+
+        let dst = tempfile::tempdir().unwrap();
+        let bytes = archive(&[("d/e/f", Regular, ""), ("d/e/l", Symlink, "../../d/./e/f")]);
+        unpack_dependency_tar(&mut tar::Archive::new(bytes.as_slice()), dst.path()).unwrap();
+        assert!(dst.path().join("d/e/l").is_file());
     }
 
     #[test]

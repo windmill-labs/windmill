@@ -33,6 +33,8 @@
 		description?: string
 		onArgsUpdate?: (args: Record<string, any>) => void
 		onDescriptionUpdate?: (description: string) => void
+		/** The repository was picked: its URL carries no secret, git gets its token from the app. */
+		onCredentialStored?: () => void
 	}
 
 	let {
@@ -40,7 +42,8 @@
 		args = {},
 		description = '',
 		onArgsUpdate,
-		onDescriptionUpdate
+		onDescriptionUpdate,
+		onCredentialStored
 	}: Props = $props()
 
 	// GitHub App state using the service utilities
@@ -114,6 +117,7 @@
 					}
 				}
 			)
+			onCredentialStored?.()
 			close(null)
 		} catch (error) {
 			console.error('Failed to apply repository URL:', error)

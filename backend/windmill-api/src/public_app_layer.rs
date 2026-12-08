@@ -91,45 +91,28 @@ fn is_public_route_whitelisted(path: &str) -> bool {
     false
 }
 
+/// A `*` segment matches exactly one path segment, except as the pattern's last segment,
+/// where it matches the rest of the path: many routes end in a path argument of their own,
+/// which must not be read as the tail of an allowed route.
 fn matches_pattern(path: &str, pattern: &str) -> bool {
-    // Handle exact match
-    if path == pattern {
-        return true;
-    }
-
-    // Handle wildcard patterns
-    if !pattern.contains('*') {
-        return false;
-    }
-
-    let parts: Vec<&str> = pattern.split('*').collect();
-
-    // Start from the beginning - path must start with first part
-    if !path.starts_with(parts[0]) {
-        return false;
-    }
-
-    let mut remaining = &path[parts[0].len()..];
-
-    // Check each part in between wildcards
-    for i in 1..parts.len() - 1 {
-        let part = parts[i];
-        if let Some(pos) = remaining.find(part) {
-            remaining = &remaining[pos + part.len()..];
-        } else {
+    let mut path_segs = path.split('/');
+    let mut pattern_segs = pattern.split('/').peekable();
+    while let Some(p) = pattern_segs.next() {
+        let Some(s) = path_segs.next() else {
+            return false;
+        };
+        if p == "*" {
+            if pattern_segs.peek().is_none() {
+                return true;
+            }
+            if s.is_empty() {
+                return false;
+            }
+        } else if p != s {
             return false;
         }
     }
-
-    // Check the last part
-    let last = parts[parts.len() - 1];
-    if last.is_empty() {
-        // Wildcard at the end, already matched
-        return true;
-    } else {
-        // Must end with the last part
-        return remaining.ends_with(last);
-    }
+    path_segs.next().is_none()
 }
 
 #[cfg(test)]
@@ -229,6 +212,21 @@ mod tests {
         assert!(matches_pattern(
             "/api/w/ws/s3_proxy/",
             "/api/w/*/s3_proxy/*"
+        ));
+    }
+
+    #[test]
+    fn test_inner_wildcard_matches_one_segment() {
+        assert!(!is_public_route_whitelisted(
+            "/api/w/ws/variables/get/f/users/whoami"
+        ));
+        assert!(!is_public_route_whitelisted(
+            "/api/w/ws/scripts/get/p/f/apps_u/x"
+        ));
+        assert!(!is_public_route_whitelisted("/api/w//users/whoami"));
+        assert!(!is_public_route_whitelisted("/api/w/ws/users/whoami/x"));
+        assert!(is_public_route_whitelisted(
+            "/api/w/ws/resources/type/get/c/my_type"
         ));
     }
 }

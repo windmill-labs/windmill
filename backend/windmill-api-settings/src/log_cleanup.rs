@@ -605,18 +605,16 @@ async fn delete_expired_jobs_batch(
         tracing::error!("log cleanup: error deleting job stats: {e:?}");
     }
 
-    let log_paths: Vec<String> = match sqlx::query_scalar!(
-        "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING log_file_index",
+    let log_paths: Vec<String> = match sqlx::query!(
+        "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING job_id, log_file_index",
         &deleted_jobs
     )
     .fetch_all(&mut *tx)
     .await
     {
-        Ok(log_file_index) => log_file_index
-            .into_iter()
-            .filter_map(|opt| opt)
-            .flat_map(|inner_vec| inner_vec.into_iter())
-            .collect(),
+        Ok(rows) => windmill_common::jobs::job_log_file_paths(
+            rows.into_iter().map(|r| (r.job_id, r.log_file_index)),
+        ),
         Err(e) => {
             tracing::error!("log cleanup: error deleting job logs: {e:?}");
             Vec::new()

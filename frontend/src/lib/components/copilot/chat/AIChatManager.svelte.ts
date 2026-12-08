@@ -215,7 +215,11 @@ import { scopedKey, onUserChange, migrateLegacyLocalStorage } from '$lib/userSco
 import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 import { AttachedFilesStore } from './files/attachedFiles.svelte'
 import { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
-import type { ArtifactVersionTarget, ImageSource } from '$lib/components/sessions/previewRouter'
+import type {
+	ArtifactVersionTarget,
+	ImageSource,
+	S3FileRef
+} from '$lib/components/sessions/previewRouter'
 import { appendAttachedFilesRoster } from './files/fileTools'
 import { ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL } from './planMode'
 import { PlanModeController, type PlanModeHost } from './planModeController.svelte'
@@ -691,6 +695,7 @@ export class AIChatManager implements ChatViewHost {
 	/** Show an image in the session's preview panel. Set by a session runtime only. */
 	openImage?: (source: ImageSource, label: string) => void
 	closeArtifact?: (artifactId: string) => void
+	openS3File?: (file: S3FileRef) => void
 	#loading = $state<boolean>(false)
 	get loading(): boolean {
 		return this.#loading
@@ -3222,6 +3227,7 @@ export class AIChatManager implements ChatViewHost {
 						access: this.#toolAccess,
 						getChatId: () => this.historyManager.getCurrentChatId(),
 						openArtifact: this.openArtifact,
+						openS3File: this.openS3File,
 						openImage: this.openImage
 					}
 				: {}),
