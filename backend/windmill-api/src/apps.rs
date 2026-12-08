@@ -1839,7 +1839,7 @@ pub async fn build_embed_token_response(
 ) -> Result<EmbedTokenResponse> {
     let sandbox = policy.sandbox
         || query.isolate
-        || !viewer_gets_unsandboxed_render(db, w_id, app_path, opt_authed, viewer_token).await?;
+        || !viewer_gets_unsandboxed_render(db, w_id, opt_authed, viewer_token).await?;
     // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
     let trust_prompt = match opt_authed {
         Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => sqlx::query!(
@@ -1926,20 +1926,16 @@ pub async fn build_embed_token_response(
 }
 
 /// Whether an author's `sandbox: false` holds for this viewer. It does only for members of the
-/// app's workspace who are within its trust boundary: its admins, the app's author (who deployed
-/// its live version; not `on_behalf_of`, which a deployer may set to someone else), and members
-/// who joined themselves (accepted an invite, created the workspace, auto-added by domain or
-/// instance group). A membership another person created (`added_via.self_joined = false`, set
-/// by `add_user`) does not count, nor does any non-member (anonymous, a guest, a superadmin of
-/// another workspace): those sessions reach what the author has no business running code with,
-/// so the app renders isolated for them whatever its policy says.
+/// app's workspace, who are asked to trust its live version first (`trust_prompt`). A non-member
+/// (anonymous, a guest, a superadmin of another workspace) has no session there to consent with,
+/// and an unsandboxed bundle could wait for one, so the app renders isolated for them whatever
+/// its policy says.
 ///
 /// An external JWT (`jwt_ext_`) is a member without a `usr` row: the issuer vouches
 /// for it in this workspace, and its auth already refused it for any other.
 async fn viewer_gets_unsandboxed_render(
     db: &DB,
     w_id: &str,
-    app_path: &str,
     opt_authed: Option<&ApiAuthed>,
     viewer_token: Option<&str>,
 ) -> Result<bool> {
@@ -1953,16 +1949,10 @@ async fn viewer_gets_unsandboxed_render(
         return Ok(true);
     }
     let trusted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM usr u WHERE u.workspace_id = $1 AND u.email = $2 AND NOT u.disabled
-            AND (u.is_admin
-                OR (u.added_via->>'self_joined') IS DISTINCT FROM 'false'
-                OR u.username = (SELECT av.created_by FROM app a
-                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
-                    WHERE a.workspace_id = $1 AND a.path = $3)))",
+        "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled)",
     )
     .bind(w_id)
     .bind(&authed.email)
-    .bind(app_path)
     .fetch_one(db)
     .await?;
     Ok(trusted)

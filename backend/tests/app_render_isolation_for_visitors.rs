@@ -1,6 +1,5 @@
 //! An app its publisher left unsandboxed renders same-origin only for members of its
-//! workspace who joined it themselves (or administer it, or authored the app); the
-//! embed-token response tells every other viewer to isolate it.
+//! workspace; the embed-token response tells every other viewer to isolate it.
 //!
 //! Users from the `base` fixture:
 //!   test-user   (admin, superadmin, token SECRET_TOKEN)
@@ -97,12 +96,8 @@ async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyh
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
     assert!(
-        embed_sandbox(&by_secret, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
+        !embed_sandbox(&by_secret, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
         "a member added by an admin"
-    );
-    assert!(
-        embed_sandbox(&by_path, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
-        "a member added by an admin, in-workspace viewer"
     );
     Ok(())
 }

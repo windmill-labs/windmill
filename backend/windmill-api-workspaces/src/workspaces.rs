@@ -12802,9 +12802,7 @@ async fn add_user(
     windmill_common::workspaces::check_new_member_sso(&mut *tx, &w_id, &nu.email, Some(&username))
         .await?;
 
-    // A membership someone else created is marked `self_joined: false`: an app renders
-    // isolated for such a member (`viewer_gets_unsandboxed_render` in windmill-api's apps.rs)
-    // until they are an admin of the workspace or the app's author.
+    // A membership someone else created is marked `self_joined: false`.
     let added_via = (nu.email != authed.email)
         .then(|| serde_json::json!({ "source": "manual", "self_joined": false }));
 
