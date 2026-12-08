@@ -185,6 +185,27 @@ pub struct WorkspaceGitSyncSettings {
     pub extra_include_path: Option<Vec<String>>,
 }
 
+impl WorkspaceGitSyncSettings {
+    /// The object types the repository at `resource_path` (with or without its
+    /// `$res:` prefix) syncs: its own include types, else the workspace's. Empty
+    /// for a repository these settings do not list.
+    pub fn repo_include_types(&self, resource_path: &str) -> Vec<ObjectType> {
+        let wanted = resource_path.strip_prefix("$res:").unwrap_or(resource_path);
+        let Some(repo) = self.repositories.iter().find(|r| {
+            r.git_repo_resource_path
+                .strip_prefix("$res:")
+                .unwrap_or(&r.git_repo_resource_path)
+                == wanted
+        }) else {
+            return vec![];
+        };
+        match repo.settings.as_ref() {
+            Some(s) if !s.include_type.is_empty() => s.include_type.clone(),
+            _ => self.include_type.clone().unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct WorkspaceDeploymentUISettings {
     pub include_path: Vec<String>,

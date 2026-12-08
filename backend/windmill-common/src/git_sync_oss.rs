@@ -177,6 +177,177 @@ pub async fn approve_github_app_repo(
     Ok(())
 }
 
+/// Validates a git branch/ref name before it is passed to git.
+pub fn validate_git_ref(ref_name: &str) -> crate::error::Result<()> {
+    use crate::error::Error;
+    let ref_name = ref_name.trim();
+    if ref_name.is_empty() {
+        return Err(Error::BadRequest("Git ref cannot be empty".to_string()));
+    }
+    if ref_name.starts_with('-') {
+        return Err(Error::BadRequest(
+            "Git ref cannot start with '-'".to_string(),
+        ));
+    }
+    if ref_name.contains('\0')
+        || ref_name.contains('\n')
+        || ref_name.contains('\r')
+        || ref_name.contains("..")
+        || ref_name.contains("@{")
+        || ref_name.ends_with('.')
+        || ref_name.ends_with('/')
+        || ref_name.contains("//")
+    {
+        return Err(Error::BadRequest(
+            "Git ref contains invalid characters or patterns".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Longest deployment message a git sync commit message keeps, in characters.
+pub const GIT_SYNC_MESSAGE_MAX_CHARS: usize = 2000;
+
+/// The commit message a git sync job is given for a deployment: at most
+/// [`GIT_SYNC_MESSAGE_MAX_CHARS`] characters, line breaks and tabs kept, other
+/// control characters turned into spaces, and `"`, `` ` ``, `$` and `\` replaced
+/// by look-alikes. Repositories can pin a git sync script version that builds
+/// the commit command line from this text, so it carries none of those.
+pub fn git_sync_commit_message(msg: &str) -> String {
+    msg.replace("\r\n", "\n")
+        .chars()
+        .take(GIT_SYNC_MESSAGE_MAX_CHARS)
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '"' | '`' => '\'',
+            '$' => '\u{FF04}',
+            '\\' => '/',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+fn git_sync_input_error(what: &str, value: &str, rule: &str) -> crate::error::Error {
+    crate::error::Error::BadRequest(format!(
+        "Git sync cannot use the {what} '{}': {rule}",
+        value.escape_default()
+    ))
+}
+
+/// The characters a repository's branch, folder or directory name may hold for
+/// git sync: what a git sync script passes to git as a single word.
+fn is_git_sync_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | '=' | ',' | '@' | '%' | '-')
+}
+
+/// Checks the deployer a git sync job commits as.
+pub fn check_git_sync_author(username: &str, email: &str) -> crate::error::Result<()> {
+    for (what, value) in [("author name", username), ("author email", email)] {
+        if value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '`' | '$' | '\\' | '<' | '>'))
+        {
+            return Err(git_sync_input_error(
+                what,
+                value,
+                "it must not contain control characters or any of \" ` $ \\ < >",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the repository path of a deployed item, as git sync stages it.
+pub fn check_git_sync_item_path(path: &str) -> crate::error::Result<()> {
+    let rule = "it must be a relative path without control characters or any of \
+                ' \" ` $ \\ ; | & < > ( ) { } [ ] * ? !";
+    if path.starts_with('-')
+        || path.starts_with(':')
+        || path.starts_with('/')
+        || path.split('/').any(|s| s == "..")
+        || path.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{'
+                        | '}' | '[' | ']' | '*' | '?' | '!'
+                )
+        })
+    {
+        return Err(git_sync_input_error("item path", path, rule));
+    }
+    Ok(())
+}
+
+/// Checks a git ref a git sync job clones or fetches.
+pub fn check_git_sync_ref(what: &str, value: &str) -> crate::error::Result<()> {
+    validate_git_ref(value)?;
+    if !value.chars().all(is_git_sync_word_char) {
+        return Err(git_sync_input_error(
+            what,
+            value,
+            "it may only contain letters, digits and . _ / + = , @ % -",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the `url` (with any `$var:` already resolved), `branch` and `folder` of
+/// the repository resource a git sync job uses, and the directory name the job
+/// clones into (the url's last path segment). A url naming a local path is
+/// accepted only where local git remotes are allowed.
+pub fn check_git_sync_repo(
+    url: &str,
+    branch: Option<&str>,
+    folder: Option<&str>,
+) -> crate::error::Result<()> {
+    lazy_static::lazy_static! {
+        static ref AZURE_TOKEN_PLACEHOLDER: regex::Regex =
+            regex::Regex::new(r"AZURE_DEVOPS_TOKEN\([^)]*\)").unwrap();
+    }
+    let url = url.trim();
+    let bare = AZURE_TOKEN_PLACEHOLDER.replace(url, "token");
+    let local = bare.starts_with('/');
+    if !(local && crate::ssrf::local_git_remotes_allowed()) {
+        validate_git_repo_url(&bare)?;
+    }
+    if !bare
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | ':' | '/' | '@' | '%' | '+' | '=' | ',' | '-'))
+    {
+        return Err(crate::error::Error::BadRequest(
+            "Git sync cannot use this repository url: it may only contain letters, digits and \
+             . _ ~ : / @ % + = , - (percent-encode any other character)"
+                .to_string(),
+        ));
+    }
+    let name = bare.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or("");
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    if name.is_empty() || name == "." || name == ".." || name.starts_with('-') {
+        return Err(crate::error::Error::BadRequest(
+            "Git sync cannot derive a directory name from the repository url".to_string(),
+        ));
+    }
+    if let Some(branch) = branch.filter(|b| !b.is_empty()) {
+        check_git_sync_ref("branch", branch)?;
+    }
+    if let Some(folder) = folder.filter(|f| !f.is_empty()) {
+        if folder.starts_with('-')
+            || folder.starts_with('/')
+            || folder.split('/').any(|s| s == "..")
+            || !folder.chars().all(is_git_sync_word_char)
+        {
+            return Err(git_sync_input_error(
+                "folder",
+                folder,
+                "it must be a relative path of letters, digits and . _ / + = , @ % -",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::sanitize_git_url;
@@ -258,6 +429,101 @@ mod tests {
             "   ",
         ] {
             assert!(validate_git_repo_url(url).is_err(), "should reject {url:?}");
+        }
+    }
+
+    #[test]
+    fn commit_message_keeps_plain_text_and_line_breaks() {
+        use super::git_sync_commit_message;
+        assert_eq!(git_sync_commit_message("Fix it\n\nwith details"), "Fix it\n\nwith details");
+        assert_eq!(git_sync_commit_message("a\r\nb"), "a\nb");
+    }
+
+    #[test]
+    fn commit_message_with_quotes_dollar_backtick_and_control_characters() {
+        use super::git_sync_commit_message;
+        assert_eq!(
+            git_sync_commit_message("say \"hi\" `x` $(y) a\\b\u{7}c"),
+            "say 'hi' 'x' \u{FF04}(y) a/b c"
+        );
+    }
+
+    #[test]
+    fn commit_message_is_capped() {
+        use super::{git_sync_commit_message, GIT_SYNC_MESSAGE_MAX_CHARS};
+        let long = "\u{e9}".repeat(GIT_SYNC_MESSAGE_MAX_CHARS + 10);
+        assert_eq!(
+            git_sync_commit_message(&long).chars().count(),
+            GIT_SYNC_MESSAGE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn author_with_quote_or_dollar_is_rejected() {
+        use super::check_git_sync_author;
+        assert!(check_git_sync_author("alice", "alice+ops@example.com").is_ok());
+        assert!(check_git_sync_author("al\"ice", "alice@example.com").is_err());
+        assert!(check_git_sync_author("alice", "a$(b)@example.com").is_err());
+        assert!(check_git_sync_author("alice", "a`b`@example.com").is_err());
+    }
+
+    #[test]
+    fn item_paths() {
+        use super::check_git_sync_item_path;
+        for ok in [
+            "f/folder/script",
+            "u/alice/my-flow",
+            "users/alice+ops@example.com",
+            "groups/data team",
+            "settings.yaml",
+            "migrations/datatable/main/0001_init",
+        ] {
+            assert!(check_git_sync_item_path(ok).is_ok(), "should accept {ok}");
+        }
+        for bad in [
+            "f/x'y",
+            "f/$(id)",
+            "f/a;b",
+            "-f/x",
+            ":(top)x",
+            "/abs",
+            "f/../x",
+            "f/x\ny",
+        ] {
+            assert!(check_git_sync_item_path(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn repository_settings() {
+        use super::check_git_sync_repo;
+        assert!(check_git_sync_repo("https://github.com/org/repo.git", Some("main"), Some("ws/prod")).is_ok());
+        assert!(check_git_sync_repo("git@github.com:org/repo.git", Some("release/v2"), None).is_ok());
+        assert!(check_git_sync_repo(
+            "https://AZURE_DEVOPS_TOKEN(u/admin/azure)@dev.azure.com/org/project/_git/repo",
+            None,
+            None
+        )
+        .is_ok());
+        assert!(check_git_sync_repo("https://x-access-token:abc@github.com/org/repo", None, None).is_ok());
+        for (url, branch, folder) in [
+            ("https://github.com/org/repo;id", None, None),
+            ("https://github.com/org/$(id).git", None, None),
+            ("https://github.com/org/repo with space", None, None),
+            ("https://github.com/org/..", None, None),
+            ("https://github.com/org/-repo", None, None),
+            ("file:///srv/repo.git", None, None),
+            ("https://github.com/org/repo", Some("main branch"), None),
+            ("https://github.com/org/repo", Some("-b"), None),
+            ("https://github.com/org/repo", Some("a$(b)"), None),
+            ("https://github.com/org/repo", None, Some("my folder")),
+            ("https://github.com/org/repo", None, Some("../x")),
+            ("https://github.com/org/repo", None, Some("-x")),
+        ] {
+            assert!(
+                check_git_sync_repo(url, branch, folder).is_err(),
+                "should reject {url:?} {branch:?} {folder:?}"
+            );
         }
     }
 }

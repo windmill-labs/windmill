@@ -577,6 +577,51 @@ struct SettingsRow {
     slack_command_script: Option<String>,
 }
 
+/// A git sync job exports the workspace key only for a repository whose git sync
+/// settings on the server include it; what the job's checkout asks for does not
+/// change that.
+async fn check_git_sync_job_key_export(db: &DB, w_id: &str, job_id: uuid::Uuid) -> Result<()> {
+    let job: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind::text, args->>'repo_url_resource_path' FROM v2_job \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(job_id)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((kind, repo)) = job else {
+        return Ok(());
+    };
+    if kind != "deploymentcallback" {
+        return Ok(());
+    }
+    let git_sync: Option<Value> =
+        sqlx::query_scalar("SELECT git_sync FROM workspace_settings WHERE workspace_id = $1")
+            .bind(w_id)
+            .fetch_optional(db)
+            .await?
+            .flatten();
+    let includes_key = git_sync
+        .and_then(|v| {
+            serde_json::from_value::<windmill_common::workspaces::WorkspaceGitSyncSettings>(v).ok()
+        })
+        .zip(repo)
+        .is_some_and(|(settings, repo)| {
+            settings
+                .repo_include_types(&repo)
+                .contains(&windmill_common::workspaces::ObjectType::Key)
+        });
+    if includes_key {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(
+            "A git sync job exports the workspace encryption key only for a repository whose \
+             git sync settings include the encryption key"
+                .to_string(),
+        ))
+    }
+}
+
 pub(crate) async fn tarball_workspace(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -620,6 +665,9 @@ pub(crate) async fn tarball_workspace(
     if include_key.unwrap_or(false) {
         require_admin(authed.is_admin, &authed.username)?;
         windmill_api_auth::forbid_scoped_token_workspace_key(&authed)?;
+        if let Some(job_id) = authed.job_id {
+            check_git_sync_job_key_export(&db, &w_id, job_id).await?;
+        }
     }
 
     // settings.json carries the admin-managed integration config that `get_settings`

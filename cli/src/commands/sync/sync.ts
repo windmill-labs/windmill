@@ -10,6 +10,10 @@ import {
   mkdir,
 } from "node:fs/promises";
 import { existsSync, type Dirent } from "node:fs";
+import {
+  assertPlainTargetInside,
+  isReadableLinkInside,
+} from "../../utils/checkout_paths.ts";
 import { colors } from "@cliffy/ansi/colors";
 import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
@@ -515,6 +519,21 @@ function mergeCliWithEffectiveOptions<
   return Object.assign({}, effectiveOpts, cliOpts) as T;
 }
 
+// In git-deploy mode, what the export carries besides the deployed items (the
+// workspace key, settings, users, groups, secret values) follows only the flags
+// the server builds from the repository's git sync settings: the checkout's
+// wmill.yaml does not change it.
+export function gitDeployServerOptions(cliOpts: SyncOptions) {
+  return {
+    includeKey: !!cliOpts.includeKey,
+    includeSettings: !!cliOpts.includeSettings,
+    includeUsers: !!cliOpts.includeUsers,
+    includeGroups: !!cliOpts.includeGroups,
+    plainSecrets: false,
+    skipSecrets: !!cliOpts.skipSecrets,
+  };
+}
+
 // Resolve effective sync options using workspace-based configuration
 async function resolveEffectiveSyncOptions(
   workspace: Workspace,
@@ -711,6 +730,15 @@ export async function FSFSElement(
         try {
           const entries = await readdir(localP, { withFileTypes: true });
           for (const e of entries) {
+            if (
+              e.isSymbolicLink() &&
+              !(await isReadableLinkInside(p, path.join(localP, e.name)))
+            ) {
+              log.warn(
+                `Skipping ${path.join(localP, e.name)}: symbolic links are only read when they point to a file inside ${p}`,
+              );
+              continue;
+            }
             yield _internal_element(
               path.join(localP, e.name),
               e.isDirectory(),
@@ -3999,6 +4027,9 @@ export async function pull(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
+  if (opts.gitDeployItems !== undefined) {
+    Object.assign(opts, gitDeployServerOptions(originalCliOpts));
+  }
 
   if (opts.stateful) {
     await mkdir(path.join(process.cwd(), ".wmill"), { recursive: true });
@@ -4175,6 +4206,10 @@ export async function pull(
 
       const target = path.join(process.cwd(), targetPath);
       const stateTarget = path.join(process.cwd(), ".wmill", targetPath);
+      await assertPlainTargetInside(process.cwd(), target);
+      if (opts.stateful) {
+        await assertPlainTargetInside(process.cwd(), stateTarget);
+      }
       // ABSENCE is the state to reach, never an empty file: writing one would
       // put a Windmill file inside a project that has none. So both copies are
       // removed if present, and their being missing — a project pulled for the
@@ -5321,7 +5356,9 @@ export async function push(
     dropDeletions(changes, "remote");
   }
 
-  const autoRegenerate = !!(opts as any).autoMetadata;
+  // A dry run only reports: regenerating metadata uploads scripts and runs
+  // dependency jobs on the server, so it is left to the real push.
+  const autoRegenerate = !!(opts as any).autoMetadata && !opts.dryRun;
   const staleScripts: string[] = [];
   const staleFlows: string[] = [];
   const staleApps: string[] = [];
@@ -6106,6 +6143,7 @@ export async function push(
               try {
                 stateTarget = path.join(process.cwd(), ".wmill", change.path);
                 await stat(stateTarget);
+                await assertPlainTargetInside(process.cwd(), stateTarget);
               } catch {
                 stateTarget = undefined;
               }
@@ -7253,6 +7291,16 @@ const command = new Command()
     "Environment label of the parent dev workspace; roots a fork-of-dev branch on it",
   )
   .option("--skip-secrets", "Skip syncing only secrets variables")
+  .option("--include-users", "Include users, as the repository's settings do")
+  .option("--include-groups", "Include groups, as the repository's settings do")
+  .option(
+    "--include-settings",
+    "Include workspace settings, as the repository's settings do",
+  )
+  .option(
+    "--include-key",
+    "Include the workspace encryption key, as the repository's settings do",
+  )
   .option(
     "--git-committer-email <email:string>",
     "Committer email for the deploy commit (GPG-signed repos pass the GPG key email; defaults to WM_EMAIL)",
