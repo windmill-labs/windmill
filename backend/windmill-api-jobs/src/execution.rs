@@ -539,22 +539,17 @@ async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<b
     Ok(runner_only.unwrap_or(false))
 }
 
-/// [`runner_only`] of the flow at `path`, and its on-behalf-of identity (`u/<name>`), read
-/// without the caller's permissions: the caller MUST have checked that it may run that flow.
-pub async fn flow_runner_only(
-    db: &DB,
-    w_id: &str,
-    path: &str,
-) -> error::Result<(bool, Option<String>)> {
-    let row: Option<(Option<bool>, Option<String>)> = sqlx::query_as(
-        "SELECT visible_to_runner_only, on_behalf_of FROM flow WHERE path = $1 AND workspace_id = $2",
+/// [`runner_only`] of the flow at `path`, read without the caller's permissions: the caller
+/// MUST have checked that it may run that flow.
+pub async fn flow_runner_only(db: &DB, w_id: &str, path: &str) -> error::Result<bool> {
+    let runner_only: Option<Option<bool>> = sqlx::query_scalar(
+        "SELECT visible_to_runner_only FROM flow WHERE path = $1 AND workspace_id = $2",
     )
     .bind(path)
     .bind(w_id)
     .fetch_optional(db)
     .await?;
-    let (runner_only, on_behalf_of) = row.unwrap_or_default();
-    Ok((runner_only.unwrap_or(false), on_behalf_of))
+    Ok(runner_only.flatten().unwrap_or(false))
 }
 
 /// Sets the run's `invisible_to_owner` from the deployment: a run of a runnable deployed visible

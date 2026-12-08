@@ -8656,10 +8656,9 @@ pub async fn restart_flow(
     let run_query = caller_run_query(&authed, run_query)?;
     let mut run_query = run_query;
     if completed_job.kind != JobKind::FlowPreview {
-        let (runner_only, on_behalf_of) = flow_runner_only(&db, &w_id, &flow_path).await?;
-        let as_other = on_behalf_of
-            .is_some_and(|o| o != username_to_permissioned_as(&authed.username))
-            || restricted_caller(&authed);
+        // A restart runs as its caller, never as the flow's on-behalf-of identity.
+        let runner_only = flow_runner_only(&db, &w_id, &flow_path).await?;
+        let as_other = restricted_caller(&authed);
         apply_deployed_visibility(&authed, runner_only, as_other, &mut run_query)?;
     }
     drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
