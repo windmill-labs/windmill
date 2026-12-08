@@ -125,7 +125,25 @@ pub fn check_workspace_storage_credentials(resource: &ObjectStoreResource) -> er
         ));
     }
     if let ObjectStoreResource::Azure(az) = resource {
+        check_ambient_azure_account_name(&az.account_name)?;
         check_ambient_azure_endpoint(az.endpoint.as_deref(), az.use_ssl.unwrap_or(false))?;
+    }
+    Ok(())
+}
+
+/// Without an endpoint the host is built from the account name
+/// (`https://{account}.blob.core.windows.net`), so a name like `attacker.example/` would move the
+/// token elsewhere: hold it to Azure's own rule, 3 to 24 lowercase letters and digits.
+fn check_ambient_azure_account_name(account_name: &str) -> error::Result<()> {
+    let valid = (3..=24).contains(&account_name.len())
+        && account_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !valid {
+        return Err(error::Error::BadRequest(format!(
+            "Azure Blob resource without an account key: account name {account_name:?} must be 3 \
+             to 24 lowercase letters and digits."
+        )));
     }
     Ok(())
 }
@@ -626,5 +644,30 @@ mod tests {
         ));
         assert!(!ok(Some("https://169.254.169.254"), true));
         assert!(!ok(Some("http://127.0.0.1:10000/acct"), false));
+    }
+
+    #[test]
+    fn ambient_azure_account_name_cannot_move_the_host() {
+        let check = |account: &str, key: Option<&str>| {
+            check_workspace_storage_credentials(&ObjectStoreResource::Azure(AzureBlobResource {
+                endpoint: None,
+                use_ssl: None,
+                account_name: account.to_string(),
+                tenant_id: None,
+                client_id: None,
+                container_name: "c".to_string(),
+                access_key: key.map(str::to_string),
+                federated_token_file: None,
+            }))
+            .is_ok()
+        };
+        assert!(check("acct01", None));
+        assert!(!check("attacker.example/", None));
+        assert!(!check("attacker.example?", None));
+        assert!(!check("attacker.example#", None));
+        assert!(!check("Acct", None));
+        assert!(!check("ab", None));
+        // An account key signs requests instead of sending a token: not this check's concern.
+        assert!(check("attacker.example/", Some("key")));
     }
 }
