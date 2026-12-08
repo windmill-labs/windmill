@@ -6585,4 +6585,108 @@ mod debounce {
         }
         Ok(())
     }
+
+    /// Queues a flow step of `ws` under `shared_key_settings`, then moves its key row back to
+    /// the unprefixed form flow step keys had before they carried their workspace.
+    async fn queue_step_under_unprefixed_key(
+        db: &Pool<Postgres>,
+        ws: &str,
+        item: i64,
+    ) -> anyhow::Result<(Uuid, Uuid)> {
+        let (flow_id, child_id) = queue_step(db, ws, item).await?;
+        sqlx::query("UPDATE debounce_key SET key = 'shared_key' WHERE job_id = $1")
+            .bind(child_id)
+            .execute(db)
+            .await?;
+        Ok((flow_id, child_id))
+    }
+
+    async fn debounce_step(
+        db: &Pool<Postgres>,
+        ws: &str,
+        flow_id: Uuid,
+        child_id: Uuid,
+        args_val: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let args_hm: HashMap<String, Box<RawValue>> = serde_json::from_value(args_val.clone())?;
+        let mut tx = db.begin().await?;
+        windmill_queue::jobs_ee::maybe_debounce_flow_node(
+            &shared_key_settings(),
+            child_id,
+            flow_id,
+            "f/test/runnable",
+            "a",
+            ws,
+            &PushArgs::from(&args_hm),
+            &mut tx,
+            db,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn queue_step(db: &Pool<Postgres>, ws: &str, item: i64) -> anyhow::Result<(Uuid, Uuid)> {
+        let (flow_id, child_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let args_val = serde_json::json!({ "items": [item] });
+        insert_flow_job(db, flow_id, ws, "f/test/runnable").await;
+        insert_script_job_with_args(db, child_id, ws, "f/test/step", &args_val).await;
+        sqlx::query("UPDATE v2_job SET parent_job = $1 WHERE id = $2")
+            .bind(flow_id)
+            .bind(child_id)
+            .execute(db)
+            .await?;
+        debounce_step(db, ws, flow_id, child_id, &args_val).await?;
+        Ok((flow_id, child_id))
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base"))]
+    async fn test_flow_step_queued_under_unprefixed_key_still_debounces(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        let (flow1, _) = queue_step_under_unprefixed_key(&db, "test-workspace", 1).await?;
+        let (flow2, child2) = queue_step(&db, "test-workspace", 2).await?;
+
+        assert!(
+            !is_queued(&db, &flow1).await,
+            "the earlier flow is debounced"
+        );
+        assert!(is_queued(&db, &flow2).await);
+        let (holder, previous, _) = get_debounce_key(&db, "shared_key").await.expect("key");
+        assert_eq!(holder, child2);
+        assert!(
+            previous.is_some(),
+            "the later step chains onto the earlier one"
+        );
+        assert_eq!(
+            pull_items(&db, child2, "test-workspace", &[2], JobKind::Script).await,
+            vec![1, 2]
+        );
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base"))]
+    async fn test_unprefixed_flow_step_key_of_another_workspace_is_left_alone(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        create_second_workspace(&db, "ws2").await;
+        let (flow1, child1) = queue_step_under_unprefixed_key(&db, "ws2", 1).await?;
+        let (flow2, child2) = queue_step(&db, "test-workspace", 2).await?;
+
+        assert!(
+            is_queued(&db, &flow1).await,
+            "the other workspace's flow stays queued"
+        );
+        assert!(is_queued(&db, &flow2).await);
+        let holder: Uuid =
+            sqlx::query_scalar("SELECT job_id FROM debounce_key WHERE key = 'shared_key'")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(holder, child1);
+        assert_eq!(
+            pull_items(&db, child2, "test-workspace", &[2], JobKind::Script).await,
+            vec![2]
+        );
+        Ok(())
+    }
 }
