@@ -11495,7 +11495,7 @@ paths:
           schema:
             type: string
         - name: allowed
-          description: 'a role''s Hub setting as JSON, {"<integration>": "read" | "write"} (ignored by a Hub that predates it); returns only the scripts it allows, a "read" integration admitting only read-only scripts'
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts. A Hub that predates it ignores it, and one up to windmillhub#245 accepts only named integrations at "read" or "write"'
           in: query
           required: false
           schema:
@@ -11577,7 +11577,7 @@ paths:
           schema:
             type: string
         - name: allowed
-          description: 'a role''s Hub setting as JSON, {"<integration>": "read" | "write"}; returns only the scripts it allows, a "read" integration admitting only read-only scripts'
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts'
           in: query
           required: false
           schema:

@@ -60,8 +60,8 @@ struct HubScriptsQuery {
     limit: Option<i64>,
     kind: Option<String>,
     app: Option<String>,
-    /// A role's Hub setting, `{"<integration>": "read" | "write"}`, for a picker that offers only
-    /// the scripts that role may use.
+    /// A role's Hub list, `{"<integration>" | "*": "none" | "read" | "write"}`, for a picker that
+    /// offers only the scripts that role may use.
     allowed: Option<String>,
 }
 
@@ -73,7 +73,7 @@ struct HubScriptsQuery {
 struct ScriptFilter {
     kind: Option<String>,
     app: Option<String>,
-    allowed: Option<windmill_common::roles::HubAccessList>,
+    allowed: Option<windmill_common::roles::HubAllowance>,
 }
 
 #[cfg(feature = "embedding")]
@@ -89,7 +89,7 @@ impl ScriptFilter {
                 match field("app").and_then(|a| allowed.get(&a.to_lowercase())) {
                     Some(HubAccess::Write) => true,
                     Some(HubAccess::Read) => field("read_only") == Some("true"),
-                    None => false,
+                    Some(HubAccess::None) | None => false,
                 }
             })
     }
@@ -117,13 +117,11 @@ async fn query_hub_scripts(
     let allowed = query
         .allowed
         .map(|a| {
-            serde_json::from_str::<windmill_common::roles::HubAccessList>(&a)
-                .map(|l| l.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect())
-                .map_err(|e| {
-                    windmill_common::error::Error::BadRequest(format!(
-                        "`allowed` must map integrations to \"read\" or \"write\": {e}"
-                    ))
-                })
+            serde_json::from_str::<windmill_common::roles::HubAllowance>(&a).map_err(|e| {
+                windmill_common::error::Error::BadRequest(format!(
+                    "`allowed` must be \"all\" or map integrations to \"none\", \"read\" or \"write\": {e}"
+                ))
+            })
         })
         .transpose()?;
     let filter = ScriptFilter { kind: query.kind, app: query.app, allowed };
@@ -1048,11 +1046,15 @@ mod tests {
         };
 
         assert_eq!(ids(&ScriptFilter::default()), vec![(1, false)]);
-        let at_read = ScriptFilter {
-            allowed: Some([("slack".to_string(), windmill_common::roles::HubAccess::Read)].into()),
+        use windmill_common::roles::{HubAccess, HubAllowance};
+        let at_read = |key: &str| ScriptFilter {
+            allowed: Some(HubAllowance::List(
+                [(key.to_string(), HubAccess::Read)].into(),
+            )),
             ..Default::default()
         };
-        assert_eq!(ids(&at_read), vec![(2, true)]);
+        assert_eq!(ids(&at_read("slack")), vec![(2, true)]);
+        assert_eq!(ids(&at_read("*")), vec![(2, true)]);
     }
 
     #[test]

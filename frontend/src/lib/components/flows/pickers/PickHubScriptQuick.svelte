@@ -7,12 +7,14 @@
 			filter,
 			kind,
 			appFilter,
-			allowed
+			allowed,
+			hubAllowed
 		}: {
 			filter: string
 			kind: HubScriptKind & string
 			appFilter: string | undefined
 			allowed?: string
+			hubAllowed?: string
 			refreshCount?: number
 		}) => {
 			try {
@@ -25,8 +27,14 @@
 								app: appFilter,
 								allowed
 							})
-						: ((await ScriptService.getTopHubScripts({ limit: 20, kind, app: appFilter, allowed }))
-								.asks ?? [])
+						: ((
+								await ScriptService.getTopHubScripts({
+									limit: 20,
+									kind,
+									app: appFilter,
+									allowed: hubAllowed
+								})
+							).asks ?? [])
 					: undefined
 			} catch (err) {
 				console.error('Failed to fetch hub scripts:', err)
@@ -141,11 +149,18 @@
 
 	let hubScriptsFilteredPromise = usePromise(
 		() =>
-			listHubScriptsCached({ appFilter, filter, kind, allowed: $hubPicks.allowed, refreshCount }),
+			listHubScriptsCached({
+				appFilter,
+				filter,
+				kind,
+				allowed: $hubPicks.allowed,
+				hubAllowed: $hubPicks.hubAllowed,
+				refreshCount
+			}),
 		{ loadInit: false }
 	)
 	$effect(() => {
-		;[filter, kind, appFilter, refreshCount, $hubPicks.allowed]
+		;[filter, kind, appFilter, refreshCount, $hubPicks.allowed, $hubPicks.hubAllowed]
 		if (!$disableHubStore) {
 			hubScriptsFilteredPromise.refresh()
 		}
@@ -176,7 +191,8 @@
 				})
 			)
 
-			// The server filters by `allowed` already; a Hub or search index that predates it does not.
+			// The server filters already, except when `hubAllowed` is unset, or a Hub or search index
+			// predates the filter.
 			items = mappedItems.filter(
 				(x) => (!appFilter || x.app === appFilter) && picks.allows(x.app, x.read_only)
 			)
