@@ -177,6 +177,13 @@ fn is_public_route_whitelisted(path: &str) -> bool {
         "/api/w/*/apps_u/*",
         "/api/w/*/resources/list",
         "/api/w/*/jobs_u/getupdate_sse/*",
+        // What an app reads of the jobs it started: raw apps wait on results by polling, and
+        // low-code apps fall back to polling where SSE does not get through.
+        "/api/w/*/jobs_u/getupdate/*",
+        "/api/w/*/jobs_u/get/*",
+        "/api/w/*/jobs_u/completed/get_result_maybe/*",
+        "/api/w/*/jobs_u/get_completed_logs_tail/*",
+        "/api/w/*/jobs_u/queue/cancel/*",
         "/api/auth/login",
         "/api/w/*/folders/listnames",
         "/api/w/*/resources/exists/*",
@@ -280,6 +287,13 @@ mod tests {
             "/api/w/workspace/resources/list"
         ));
         assert!(is_public_route_whitelisted("/Inter-Variable-Italic.woff2"));
+        // A raw app's `backend.*` call never resolves without its result polling.
+        assert!(is_public_route_whitelisted(
+            "/api/w/ws/jobs_u/completed/get_result_maybe/0192"
+        ));
+        assert!(!is_public_route_whitelisted(
+            "/api/w/ws/jobs_u/get_logs/0192"
+        ));
 
         // Non-whitelisted routes
         assert!(!is_public_route_whitelisted("/api/version"));
