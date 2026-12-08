@@ -1006,11 +1006,11 @@ pub async fn rearm_schedule(db: &DB, w_id: &str, path: &str) -> Result<RearmOutc
         // cannot be resolved) is reported on the schedule, not acted on — see the note above
         // on why this never disables.
         Err(err @ (error::Error::NotFound(_) | error::Error::QuotaExceeded(_))) => {
-            tracing::error!(
-                "Could not re-arm schedule {path} in {w_id}: {err}. Leaving it enabled; it will not run until the cause is fixed."
-            );
-            if let Err(e) = sqlx::query!(
-                "UPDATE schedule SET error = $1 WHERE workspace_id = $2 AND path = $3 AND enabled IS TRUE",
+            // The reconciler retries this every pass: only a changed error is written and
+            // logged, so a schedule that stays broken costs no row update per pass.
+            match sqlx::query!(
+                "UPDATE schedule SET error = $1 WHERE workspace_id = $2 AND path = $3 AND enabled IS TRUE \
+                 AND error IS DISTINCT FROM $1",
                 err.to_string(),
                 w_id,
                 path
@@ -1018,7 +1018,13 @@ pub async fn rearm_schedule(db: &DB, w_id: &str, path: &str) -> Result<RearmOutc
             .execute(db)
             .await
             {
-                tracing::error!("Could not record the error of schedule {path} in {w_id}: {e}");
+                Ok(r) if r.rows_affected() > 0 => tracing::error!(
+                    "Could not re-arm schedule {path} in {w_id}: {err}. Leaving it enabled; it will not run until the cause is fixed."
+                ),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!("Could not record the error of schedule {path} in {w_id}: {e}")
+                }
             }
             Ok(RearmOutcome::NoOp)
         }

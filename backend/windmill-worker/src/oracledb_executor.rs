@@ -104,86 +104,57 @@ fn connect_target(target: &str) -> windmill_common::error::Result<String> {
     Ok(format!("{scheme}{host}{port}/{service}"))
 }
 
-/// Parameters naming a file or directory the client reads (wallets, `tnsnames.ora`, token and
-/// cloud configuration files, credential caches), or a local program (`BEQ`) or socket key
-/// (`IPC`) it reaches. Keys are compared upper-cased.
-const LOCAL_RESOURCE_PARAMETERS: &[&str] = &[
-    "ARGS",
-    "ARGV0",
-    "DIRECTORY",
-    "KEY",
-    "KERBEROS5_CC_NAME",
-    "METHOD_DATA",
-    "MY_WALLET_DIRECTORY",
-    "OCI_CONFIG_FILE",
-    "OCI_PROFILE",
-    "PROGRAM",
-    "TNS_ADMIN",
-    "TOKEN_AUTH",
-    "TOKEN_LOCATION",
-    "WALLET_LOCATION",
-];
-const LOCAL_RESOURCE_SUFFIXES: &[&str] = &["_LOCATION", "_DIRECTORY", "_DIR", "_FILE", "_PATH"];
+/// Parameters of the `BEQ` protocol, which starts a local program instead of connecting.
+const LOCAL_PROGRAM_PARAMETERS: &[&str] = &["PROGRAM", "ARGV0", "ARGS", "ENVS"];
+/// Protocols that start a local program (`BEQ`) or reach a local socket (`IPC`).
+const LOCAL_PROTOCOLS: &[&str] = &["BEQ", "IPC"];
 
-/// The `KEY=value` pairs of a connect descriptor or of an Easy Connect string's `?` parameters,
-/// at any nesting depth, keys upper-cased and values trimmed. `None` when a quote is left open.
-fn connect_string_parameters(target: &str) -> Option<Vec<(String, String)>> {
-    let mut pairs = vec![];
-    let (mut buf, mut key, mut quoted) = (String::new(), None::<String>, false);
-    let mut chars = target.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => quoted = !quoted,
-            '\\' => buf.extend(chars.next()),
-            _ if quoted => buf.push(c),
-            '(' | ')' | '?' | '&' => {
-                if let Some(k) = key.take() {
-                    pairs.push((k, buf.trim().to_string()));
-                }
-                buf.clear();
-            }
-            '=' if key.is_none() => key = Some(std::mem::take(&mut buf).trim().to_uppercase()),
-            _ => buf.push(c),
-        }
-    }
-    if quoted {
-        return None;
-    }
-    if let Some(k) = key {
-        pairs.push((k, buf.trim().to_string()));
-    }
-    Some(pairs)
+/// `target` upper-cased without quotes, escapes or whitespace, so a keyword is found whether or
+/// not it is quoted (Oracle Net accepts both quote characters).
+fn without_quoting(target: &str) -> String {
+    target
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\') && !c.is_whitespace())
+        .collect::<String>()
+        .to_uppercase()
 }
 
-/// The connect strings a self-hosted instance passes to the client: TNS descriptors, aliases
-/// and Easy Connect strings, over TCP or TCPS only, with no parameter naming a local file,
-/// program or socket; client files are configured on the worker itself.
+/// The `KEY=value` pairs of a connect descriptor or of an Easy Connect string's `?` parameters,
+/// at any nesting depth, from [`without_quoting`]: a quoted value containing a delimiter is split
+/// too, which only adds pairs.
+fn connect_string_parameters(target: &str) -> Vec<(String, String)> {
+    without_quoting(target)
+        .split(['(', ')', '?', '&'])
+        .filter_map(|part| part.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The connect strings a self-hosted instance passes to the client: TNS descriptors, aliases and
+/// Easy Connect strings, wallets and client configuration included, but nothing that starts a
+/// local program or reaches a local socket.
 fn check_connect_string(target: &str) -> windmill_common::error::Result<()> {
     let refuse = |what: String| {
         Err(Error::BadRequest(format!(
-            "Invalid Oracle connection string: {what}. Use a TNS descriptor, an alias or an Easy \
-             Connect string over TCP or TCPS; client files such as wallets are configured on \
-             the worker (TNS_ADMIN, sqlnet.ora)"
+            "Invalid Oracle connection string: {what}. Connections that start a local program \
+             (BEQ) or use a local socket (IPC) are not supported"
         )))
     };
     let trimmed = target.trim();
-    if !trimmed.starts_with('(') {
-        if let Some((scheme, _)) = trimmed.split_once("://") {
-            if !matches!(scheme.to_ascii_lowercase().as_str(), "tcp" | "tcps") {
-                return refuse(format!("the `{scheme}://` prefix is not supported"));
-            }
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        let scheme = without_quoting(scheme);
+        if LOCAL_PROTOCOLS.contains(&scheme.as_str()) {
+            return refuse(format!(
+                "the `{}://` prefix is not supported",
+                scheme.to_lowercase()
+            ));
         }
     }
-    let Some(parameters) = connect_string_parameters(trimmed) else {
-        return refuse("a quote is not closed".to_string());
-    };
-    for (key, value) in parameters {
-        if key == "PROTOCOL" && !matches!(value.to_ascii_uppercase().as_str(), "TCP" | "TCPS") {
+    for (key, value) in connect_string_parameters(trimmed) {
+        if key == "PROTOCOL" && LOCAL_PROTOCOLS.contains(&value.as_str()) {
             return refuse(format!("the {value} protocol is not supported"));
         }
-        if LOCAL_RESOURCE_PARAMETERS.contains(&key.as_str())
-            || LOCAL_RESOURCE_SUFFIXES.iter().any(|s| key.ends_with(s))
-        {
+        if LOCAL_PROGRAM_PARAMETERS.contains(&key.as_str()) {
             return refuse(format!("the {key} parameter is not supported"));
         }
     }
@@ -706,31 +677,46 @@ mod tests {
             "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=on)\
              (ADDRESS=(PROTOCOL=tcps)(HOST=a)(PORT=2484))(ADDRESS=(PROTOCOL=TCP)(HOST=b)(PORT=1521)))\
              (CONNECT_DATA=(SERVICE_NAME=svc))(SECURITY=(SSL_SERVER_CERT_DN=\"CN=a\"))))",
+            // Wallets, client configuration and token files, as mTLS setups use them.
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=svc))\
+             (SECURITY=(MY_WALLET_DIRECTORY=/opt/wallet)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=2484))(CONNECT_DATA=(SID=x))\
+             (SECURITY=(wallet_location=(SOURCE=(METHOD=FILE)(METHOD_DATA=(DIRECTORY=/opt/w))))))",
+            "tcps://adb.eu-frankfurt-1.oraclecloud.com:1522/svc_high?wallet_location=/opt/wallet",
+            "db:1521/svc?ssl_server_dn_match=on&tns_admin=/opt/tns",
+            "db:1521/svc?token_auth=oci_token",
+            "ldaps://ldap.example.com:636/sales,cn=OracleContext,dc=example,dc=com",
+            "config-file:///opt/oracle/cfg.json",
+            "config-ociobject://objectstorage.example.com/n/ns/b/cfg/o/payload.json",
+            // A value naming a keyword is not a parameter named by it.
+            "db:1521/svc?application_name=PROGRAM",
         ] {
             assert!(super::check_connect_string(input).is_ok(), "{input}");
         }
     }
 
     #[test]
-    fn connect_strings_naming_local_programs_sockets_or_files_are_rejected() {
+    fn connect_strings_starting_local_programs_or_using_local_ipc_are_rejected() {
         for input in [
             "(DESCRIPTION=(ADDRESS=(PROTOCOL=BEQ)(PROGRAM=/bin/true))(CONNECT_DATA=(SID=x)))",
             "( description = ( address = ( protocol = beq ) ) ( connect_data = ( sid = x ) ) )",
             "(DESCRIPTION=(ADDRESS=(PROTOCOL=\"ipc\")(KEY=k))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL='ipc')(KEY=k))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=i\\pc)(KEY=k))(CONNECT_DATA=(SID=x)))",
             "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=a)(PORT=1))\
              (ADDRESS=(PROTOCOL=IpC)(KEY=k)))(CONNECT_DATA=(SID=x))))",
-            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=2484))(CONNECT_DATA=(SID=x))\
-             (SECURITY=(MY_WALLET_DIRECTORY=/tmp/w)))",
-            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=2484))(CONNECT_DATA=(SID=x))\
-             (SECURITY=(wallet_location=(SOURCE=(METHOD=FILE)(METHOD_DATA=(DIRECTORY=/tmp/w))))))",
-            "tcps://db:2484/svc?wallet_location=/tmp/w",
-            "db:1521/svc? WALLET_LOCATION =/tmp/w",
-            "db:1521/svc?ssl_server_dn_match=on&tns_admin=/tmp/tns",
-            "db:1521/svc?token_auth=oci_token",
+            // Quoting does not hide a parameter name, with either quote character.
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST='db)(PROGRAM=/bin/sh')(PORT=1))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"db)(ARGV0=x\")(PORT=1))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)('ARGS'=x)(PORT=1)))",
+            "(DESCRIPTION=(ADDRESS=(\"ENVS\"=X=1)(PROTOCOL=TCP)(HOST=db)(PORT=1)))",
+            "db:1521/svc?program=/bin/sh",
+            "db:1521/svc?x=1&'Args'=y",
             "ipc://key/svc",
             "beq://x",
-            "config-file:///tmp/cfg.json",
-            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"db)(PORT=1))",
+            "BEQ://x",
+            "\"beq\"://x",
+            "b\\eq://x",
         ] {
             assert!(
                 super::check_connect_string(input).is_err(),

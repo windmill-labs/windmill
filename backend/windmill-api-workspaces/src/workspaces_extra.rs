@@ -1088,15 +1088,11 @@ pub(crate) async fn delete_workspace(
     authed: ApiAuthed,
     Query(dwq): Query<DeleteWorkspaceQuery>,
 ) -> Result<String> {
-    let w_id = match w_id.as_str() {
-        "starter" => Err(Error::BadRequest(
-            "starter workspace cannot be deleted".to_string(),
-        )),
-        "admins" => Err(Error::BadRequest(
+    if w_id == "admins" {
+        return Err(Error::BadRequest(
             "admins workspace cannot be deleted".to_string(),
-        )),
-        _ => Ok(w_id),
-    }?;
+        ));
+    }
 
     let is_fork = workspace_is_fork(&db, &w_id).await?;
     if dwq.only_delete_forks.unwrap_or(false) && !is_fork {
