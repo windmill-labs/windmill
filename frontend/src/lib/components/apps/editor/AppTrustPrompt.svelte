@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation'
 	import { Alert, Button } from '$lib/components/common'
 	import { ShieldAlert } from 'lucide-svelte'
 
@@ -40,7 +39,7 @@
 				type="info"
 				size="xs"
 				title="Turn on Sandbox isolation"
-				actions={[{ label: 'Edit app', onClick: () => goto(editHref) }]}
+				actions={[{ label: 'Edit app', onClick: () => window.open(editHref, '_blank') }]}
 			>
 				You can edit this app. With Sandbox isolation on in its settings, everyone opens it
 				isolated, without this prompt.
