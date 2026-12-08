@@ -300,6 +300,61 @@ struct CaptureResponse {
     main_args: serde_json::Value,
 }
 
+/// A capture config is kept active only by pings from its owner: an admin's ping leaves it idle.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_capture_ping_config_owner(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/capture",
+        server.addr.port()
+    );
+    let path = "u/test-user-2/my_script";
+    let post = |url: String, token: &str| {
+        reqwest::Client::new()
+            .post(url)
+            .header("Authorization", format!("Bearer {token}"))
+    };
+    let last_ping = || {
+        sqlx::query!(
+            "SELECT last_client_ping FROM capture_config WHERE workspace_id = $1 AND path = $2",
+            "test-workspace",
+            path,
+        )
+        .fetch_one(&db)
+    };
+
+    let resp = post(format!("{base}/set_config"), "SECRET_TOKEN_2")
+        .json(&json!({ "path": path, "is_flow": false, "trigger_kind": "webhook" }))
+        .send()
+        .await?;
+    assert!(
+        resp.status().is_success(),
+        "set_config: {}",
+        resp.text().await?
+    );
+
+    let ping = format!("{base}/ping_config/webhook/script/{path}");
+    let resp = post(ping.clone(), "SECRET_TOKEN").send().await?;
+    assert!(
+        resp.status().is_success(),
+        "admin ping: {}",
+        resp.text().await?
+    );
+    assert!(last_ping().await?.last_client_ping.is_none());
+
+    let resp = post(ping, "SECRET_TOKEN_2").send().await?;
+    assert!(
+        resp.status().is_success(),
+        "owner ping: {}",
+        resp.text().await?
+    );
+    assert!(last_ping().await?.last_client_ping.is_some());
+
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_capture_api_set_config_and_list(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;

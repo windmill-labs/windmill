@@ -6,7 +6,8 @@ use crate::{db::DB, error::Result, item_digest, jobs::JobKind, scripts::ScriptHa
 /// Where a job's code comes from, as far as its chain of parents can prove it.
 pub struct JobProvenance {
     /// True only when the job and every ancestor run code at a path taken from a
-    /// deployed version, never from the request that created the job.
+    /// deployed version, never from the request that created the job. A chain rooted at a
+    /// hub script is never deployed.
     pub deployed: bool,
     /// Deployed, and every script and flow in the chain runs the version its path
     /// currently resolves to. Any past version still counts as deployed, and a run started
@@ -259,7 +260,14 @@ pub async fn job_provenance(db: &DB, job_id: &Uuid, w_id: &str) -> Result<Option
         parent = Some((job, stored));
     }
 
-    let deployed = !unproven_ancestry && all_stored;
+    // Hub code counts as stored for the jobs under it, but a chain rooted at a hub script was
+    // never deployed here: any member may start one, with whatever arguments they choose.
+    let hub_root = root.kind == JobKind::Script_Hub
+        || root
+            .runnable_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("hub/"));
+    let deployed = !unproven_ancestry && all_stored && !hub_root;
     if deployed && all_current {
         for origin in restart_origins {
             if !restart_origin_is_current(db, &origin, w_id).await? {

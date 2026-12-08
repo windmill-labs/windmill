@@ -886,6 +886,13 @@ async fn update_trigger<T: TriggerCrud>(
     .await?;
     if edit_trigger.base.path != path {
         check_proper_path(&edit_trigger.base.path)?;
+        windmill_api_auth::require_rename_destination_writer(
+            &authed,
+            &edit_trigger.base.path,
+            &workspace_id,
+            &db,
+        )
+        .await?;
     }
     ensure_available_on_instance::<T>()?;
 

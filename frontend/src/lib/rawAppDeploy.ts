@@ -10,6 +10,7 @@
  * files, then createAppRaw/updateAppRaw. The source→AppDraftValue projection is
  * shared via `rawAppDraftValue` so the two deploy paths can't drift.
  */
+import { iconField } from '$lib/components/apps/appIcon'
 import { AppService } from '$lib/gen'
 import type { Policy } from '$lib/gen'
 import { bundleRawAppDraft } from '$lib/components/copilot/chat/global/rawAppBundlerBridge'
@@ -134,6 +135,7 @@ export async function deployRawAppDraft(
 					deployment_message: deploymentMessage,
 					custom_path: undefined,
 					labels: value.labels,
+					...iconField(value.icon, true),
 					// Preserve the policy's on_behalf_of: this draft-deploy path has no
 					// on-behalf-of selector, so without the flag the backend resets it to
 					// the deploying user (gated server-side by can_preserve_on_behalf_of).
@@ -155,6 +157,7 @@ export async function deployRawAppDraft(
 					deployment_message: deploymentMessage,
 					custom_path: value.custom_path,
 					labels: value.labels,
+					...iconField(value.icon, false),
 					// Preserve the policy's on_behalf_of (see update branch above).
 					preserve_on_behalf_of: policy.on_behalf_of ? true : undefined
 				},

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use windmill_common::scripts::ScriptLang;
 
 pub const MAX_VOLUMES_PER_JOB: usize = 10;
 
@@ -174,20 +175,21 @@ const ALLOWED_ABSOLUTE_PREFIXES: &[&str] = &["/tmp/", "/mnt/", "/opt/", "/home/"
 
 const MAX_VOLUME_TARGET_LEN: usize = 512;
 
-/// A target is held to a plain path: ASCII letters, digits, `.`, `_`, `-` and `/`
-/// separators, with no empty, `.` or `..` segments.
+/// A target is held to a plain path: ASCII letters, digits, space, `.`, `_`, `-`, `+`, `@`, `~`
+/// and `/` separators, with no empty, `.` or `..` segments. None of these needs escaping in
+/// the quoted sandbox config, and none is expanded where the target is used.
 pub fn validate_volume_target(target: &str) -> Result<(), String> {
     if target.is_empty() || target.len() > MAX_VOLUME_TARGET_LEN {
         return Err(format!(
             "Volume target must be 1-{MAX_VOLUME_TARGET_LEN} characters long"
         ));
     }
-    if let Some(c) = target
-        .chars()
-        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
-    {
+    if let Some(c) = target.chars().find(|c| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ' ' | '+' | '@' | '~'))
+    }) {
         return Err(format!(
-            "Volume target {target:?} contains {c:?}: only ASCII letters, digits, '/', '.', '_' and '-' are allowed"
+            "Volume target {target:?} contains {c:?}: only ASCII letters, digits, spaces, '/', \
+             '.', '_', '-', '+', '@' and '~' are allowed"
         ));
     }
     let segments = target.strip_prefix('/').unwrap_or(target).split('/');
@@ -199,7 +201,7 @@ pub fn validate_volume_target(target: &str) -> Result<(), String> {
         }
         if seg.is_empty() || seg == "." {
             return Err(format!(
-                "Volume target '{target}' must not contain empty or '.' path segments (no '//', './' or trailing '/')"
+                "Volume target '{target}' must not contain empty or '.' path segments (no '//' or './')"
             ));
         }
     }
@@ -227,13 +229,15 @@ pub fn validate_volume_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `path` is `dir` or lies under it.
+fn under_dir(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Whether `a` and `b` are the same path or one lies under the other.
 fn overlaps_dir(a: &str, b: &str) -> bool {
-    let under = |x: &str, y: &str| {
-        x.strip_prefix(y)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
-    under(a, b) || under(b, a)
+    under_dir(a, b) || under_dir(b, a)
 }
 
 /// Quote a string as an nsjail (protobuf text format) string literal, with the same
@@ -257,6 +261,60 @@ pub fn nsjail_str(s: &str) -> String {
     out
 }
 
+/// Where a target is mounted in the jail: an absolute target as is, a relative one under the
+/// directory the job's language runs its scripts from.
+pub fn volume_mount_destination(target: &str, language: ScriptLang) -> String {
+    if target.starts_with('/') {
+        return target.to_string();
+    }
+    let cwd = match language {
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Nativets => "/tmp/bun",
+        ScriptLang::Deno => "/tmp/deno",
+        _ => "/tmp",
+    };
+    format!("{cwd}/{target}")
+}
+
+/// Where a same-worker flow's shared folder is mounted for a job of `language`. Bun's run
+/// config rewrites every `/tmp/shared` of the mounts it is given to its own folder (`/tmp/bun`
+/// or `/tmp/nodejs`), so for Bun a volume under any of the three lands in the shared folder.
+pub fn shared_folder_destinations(language: ScriptLang) -> &'static [&'static str] {
+    match language {
+        ScriptLang::Deno => &[],
+        ScriptLang::Go => &["/tmp/go/shared"],
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Nativets => {
+            &["/tmp/bun/shared", "/tmp/nodejs/shared", "/tmp/shared"]
+        }
+        _ => &["/tmp/shared"],
+    }
+}
+
+/// Refuses a target mounted at or under the job's shared folder, whose content earlier flow
+/// steps may have written: the mount destination would be resolved through it.
+/// `has_shared_folder` is whether the job's working directory holds that folder.
+pub fn check_shared_folder_targets(
+    mounts: &[VolumeMount],
+    language: ScriptLang,
+    has_shared_folder: bool,
+) -> Result<(), String> {
+    if !has_shared_folder {
+        return Ok(());
+    }
+    for v in mounts {
+        let dst = volume_mount_destination(&v.target, language);
+        if let Some(shared) = shared_folder_destinations(language)
+            .iter()
+            .find(|shared| under_dir(&dst, shared))
+        {
+            return Err(format!(
+                "Volume target '{}' is in {shared}, the job's shared folder: choose another path",
+                v.target
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_volume_mounts(mounts: &[VolumeMount]) -> Result<(), String> {
     if mounts.len() > MAX_VOLUMES_PER_JOB {
         return Err(format!(
@@ -276,6 +334,18 @@ pub fn validate_volume_mounts(mounts: &[VolumeMount]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Orders mounts so that a volume whose target lies inside another's is mounted after it: the
+/// later mount is placed on top, so an inner volume mounted first would be hidden by the outer.
+/// The inner one is placed through the outer volume's content, whose restored links all resolve
+/// inside that volume.
+pub fn order_volume_mounts(mounts: &mut [VolumeMount], language: ScriptLang) {
+    mounts.sort_by_key(|v| {
+        volume_mount_destination(&v.target, language)
+            .split('/')
+            .count()
+    });
 }
 
 pub fn interpolate_volume_name(
@@ -346,8 +416,14 @@ pub fn split_read_only_flag(after_colon: &str) -> (bool, &str) {
 /// one; otherwise the block would end before reaching any annotation. The whole line
 /// goes, since the tag may carry code (`<?php declare(strict_types=1);`) — so an
 /// annotation must sit on its own line, below the opener.
+///
+/// A language without a line-comment prefix has no annotations: an empty prefix would make
+/// every line part of the comment block.
 pub fn parse_volume_annotations(content: &str, comment_prefix: &str) -> Vec<VolumeMount> {
     let mut volumes = Vec::new();
+    if comment_prefix.is_empty() {
+        return volumes;
+    }
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || is_php_open_tag(trimmed) {
@@ -363,6 +439,21 @@ pub fn parse_volume_annotations(content: &str, comment_prefix: &str) -> Vec<Volu
             if let (Some(name), Some(target)) = (parts.next(), parts.next()) {
                 let name = name.trim();
                 let target = target.trim();
+                // `/tmp/data/` names the same directory as `/tmp/data`, and `./data` as `data`;
+                // what is left empty (`/`, `./`) is kept for validation to refuse.
+                let target = match target.trim_end_matches('/') {
+                    "" => target,
+                    trimmed => trimmed,
+                };
+                let mut relative = target;
+                while let Some(rest) = relative.strip_prefix("./") {
+                    relative = rest.trim_start_matches('/');
+                }
+                let target = if relative.is_empty() {
+                    target
+                } else {
+                    relative
+                };
                 if !name.is_empty() && !target.is_empty() {
                     volumes.push(VolumeMount {
                         name: name.to_string(),
@@ -379,6 +470,12 @@ pub fn parse_volume_annotations(content: &str, comment_prefix: &str) -> Vec<Volu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_empty_prefix_has_no_annotations() {
+        let content = "volume: mydata /tmp/data\nvars:\n  volume: other /tmp/other";
+        assert!(parse_volume_annotations(content, "").is_empty());
+    }
 
     #[test]
     fn parse_python_single_volume() {
@@ -789,10 +886,10 @@ mod tests {
     #[test]
     fn validate_target_accepts_only_plain_paths() {
         assert!(validate_volume_target("/tmp/my-data_v2.0/cache").is_ok());
+        assert!(validate_volume_target("/home/me/my data/c++@2~old").is_ok());
         for target in [
             "/tmp/a\"b",
             "/tmp/a}b",
-            "/tmp/a b",
             "/tmp/a\tb",
             "/tmp/a\nb",
             "/tmp/a\\b",
@@ -858,6 +955,64 @@ mod tests {
             },
         ];
         assert!(validate_volume_mounts(&mounts).is_err());
+    }
+
+    #[test]
+    fn nested_targets_mount_the_outer_volume_first() {
+        let mount = |name: &str, target: &str| VolumeMount {
+            name: name.to_string(),
+            target: target.to_string(),
+            read_only: false,
+        };
+        let nested = [
+            ("/mnt/data", "/mnt/data/cache"),
+            ("data", "data/cache"),
+            ("/tmp/data", "data/cache"),
+        ];
+        for (outer, inner) in nested {
+            let mut mounts = vec![mount("v1", inner), mount("v2", outer)];
+            assert!(validate_volume_mounts(&mounts).is_ok());
+            order_volume_mounts(&mut mounts, ScriptLang::Python3);
+            assert_eq!(
+                mounts.iter().map(|m| m.target.as_str()).collect::<Vec<_>>(),
+                [outer, inner]
+            );
+        }
+    }
+
+    #[test]
+    fn shared_folder_targets_depend_on_language_and_flow() {
+        let check = |target: &str, language: ScriptLang, shared: bool| {
+            let mounts = [VolumeMount {
+                name: "v1".to_string(),
+                target: target.to_string(),
+                read_only: false,
+            }];
+            check_shared_folder_targets(&mounts, language, shared)
+        };
+        assert!(check("shared", ScriptLang::Python3, false).is_ok());
+        assert!(check("shared", ScriptLang::Python3, true).is_err());
+        assert!(check("/tmp/shared/x", ScriptLang::Python3, true).is_err());
+        assert!(check("shared-data", ScriptLang::Python3, true).is_ok());
+        assert!(check("shared/x", ScriptLang::Bun, true).is_err());
+        assert!(check("/tmp/shared/x", ScriptLang::Bun, true).is_err());
+        assert!(check("go/shared/x", ScriptLang::Go, true).is_err());
+        assert!(check("shared", ScriptLang::Go, true).is_ok());
+        assert!(check("shared", ScriptLang::Deno, true).is_ok());
+    }
+
+    #[test]
+    fn parse_target_trailing_slash_is_trimmed() {
+        let content = "# volume: data /tmp/data/\n# volume: cache models//\n# volume: root /\n\
+                       # volume: rel ./data\n# volume: rel2 .//./data/\n# volume: cwd ./\n";
+        let targets: Vec<String> = parse_volume_annotations(content, "#")
+            .into_iter()
+            .map(|v| v.target)
+            .collect();
+        assert_eq!(targets, ["/tmp/data", "models", "/", "data", "data", "."]);
+        assert!(validate_volume_target(&targets[0]).is_ok());
+        assert!(validate_volume_target(&targets[2]).is_err());
+        assert!(validate_volume_target(&targets[5]).is_err());
     }
 
     #[test]

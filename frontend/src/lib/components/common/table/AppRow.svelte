@@ -116,6 +116,7 @@
 		? `/apps${app.raw_app ? '_raw' : ''}/edit/${app.path}`
 		: `/apps${app.raw_app ? '_raw' : ''}/get/${app.path}`}
 	kind="app"
+	icon={app.icon}
 	{keyboardSelected}
 	{marked}
 	path={(app as any).draft_path ?? app.path}
@@ -147,7 +148,13 @@
 	{/snippet}
 	{#snippet actions()}
 		<span class="hidden md:inline-flex">
-			<AskAiRowButton kind="app" path={app.path} summary={app.summary} rawApp={!!app.raw_app} />
+			<AskAiRowButton
+				kind="app"
+				path={app.path}
+				summary={app.summary}
+				rawApp={!!app.raw_app}
+				icon={app.icon}
+			/>
 			{#if showEditButton && app.canWrite}
 				<div>
 					<Button
