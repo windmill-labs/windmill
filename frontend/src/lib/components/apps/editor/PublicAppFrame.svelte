@@ -30,7 +30,7 @@
 	import { onDestroy, onMount, setContext, type Snippet } from 'svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import { goto } from '$app/navigation'
-	import { parseHttpUrl } from '$lib/navigationTarget'
+	import { APP_VIEW_PREFIXES, appNavigationTarget } from '$lib/components/apps/appNavigation'
 	import {
 		applyRawAppStorageOp,
 		rawAppStorageKey,
@@ -597,18 +597,6 @@
 		return readRawAppStorage(lsKey())
 	}
 
-	/** Same-origin pages a sandboxed app may send its viewer to: app views. */
-	const APP_VIEW_PREFIXES = ['/apps/get/', '/a/', '/public/']
-
-	function appNavigationTarget(href: string): URL | undefined {
-		if (!href.startsWith('/') && !/^https?:\/\//i.test(href)) return undefined
-		if (href.startsWith('//') || href.startsWith('/\\')) return undefined
-		const url = parseHttpUrl(new URL(href, window.location.origin).href)
-		if (!url || url.origin !== window.location.origin) return url
-		// The parsed pathname has its dot segments resolved, so `/apps/get/../edit` is `/apps/edit`.
-		return APP_VIEW_PREFIXES.some((p) => url.pathname.startsWith(p)) ? url : undefined
-	}
-
 	function handleEmbedderMessage(e: MessageEvent) {
 		// The viewer is opaque-origin (e.origin === 'null'), so we authenticate
 		// the message by source identity only. Storage messages come from the opaque
@@ -646,12 +634,27 @@
 			// Within this instance it goes only to another app's view: any other page here
 			// (an editor, settings, OAuth) would run with the viewer's session on a request
 			// the app's code made. Other http(s) sites load in place.
-			if (navigator.userActivation && !navigator.userActivation.isActive) return
-			const target = appNavigationTarget(typeof e.data.href === 'string' ? e.data.href : '')
+			const href = typeof e.data.href === 'string' ? e.data.href : ''
+			// Sticky, not transient, activation: a button's `gotoUrl` runs once its job is done,
+			// often after the few seconds a transient activation lasts.
+			if (navigator.userActivation && !navigator.userActivation.hasBeenActive) {
+				console.warn(
+					`This app asked to navigate to ${href.slice(0, 200)} before any click; it was not followed. ` +
+						'An app navigates this page only once the user has interacted with it.'
+				)
+				return
+			}
+			const target = appNavigationTarget(href, window.location.origin)
 			if (target?.origin === window.location.origin) {
 				goto(target.pathname + target.search + target.hash)
 			} else if (target) {
 				window.location.href = target.href
+			} else {
+				console.warn(
+					`This app asked to navigate to ${href.slice(0, 200)}; it was not followed. In this page an ` +
+						`app navigates only to app views (${APP_VIEW_PREFIXES.join(', ')}) and http(s) URLs. ` +
+						'Open other pages in a new tab, with a link whose target is "_blank".'
+				)
 			}
 		}
 	}

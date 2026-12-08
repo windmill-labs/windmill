@@ -39,6 +39,7 @@
 	import EditInForkButton from './EditInForkButton.svelte'
 	import { isCloudHosted } from '$lib/cloud'
 	import { appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	interface Props {
 		app: ListableApp & { draft_only?: boolean; canWrite: boolean }
@@ -275,6 +276,7 @@
 							displayName: 'Duplicate/Fork',
 							icon: GitFork,
 							href: `/apps${app.raw_app ? '_raw' : ''}/add?template=${path}`,
+							action: () => consentToSeed(seedKey('template', path, $workspaceStore)),
 							disabled: !showEditButton,
 							hide: !fullApps
 						},

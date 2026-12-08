@@ -92,6 +92,7 @@
 	import { classicAppDraftParts } from '$lib/appDiffSides'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	interface Props {
 		policy: Policy
@@ -1487,7 +1488,8 @@
 						{
 							label: 'Fork',
 							href: `/apps/add?template=${encodeURIComponent($appPath)}`,
-							hrefTarget: '_blank'
+							hrefTarget: '_blank',
+							onClick: () => consentToSeed(seedKey('template', $appPath, $workspaceStore))
 						},
 						...(!isCloudHosted() && editInForkAllowed($workspaceStore, $userWorkspaces)
 							? [

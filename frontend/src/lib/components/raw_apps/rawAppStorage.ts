@@ -32,7 +32,14 @@ export function applyRawAppStorageOp(storeKey: string, d: any): boolean {
 		else if (d?.op === 'clear') for (const k in s) delete s[k]
 		else return false
 		const serialized = JSON.stringify(s)
-		if (d.op === 'set' && serialized.length > RAW_APP_STORAGE_MAX_CHARS) return false
+		if (d.op === 'set' && serialized.length > RAW_APP_STORAGE_MAX_CHARS) {
+			console.warn(
+				`localStorage.setItem("${String(d.key).slice(0, 100)}") was not stored: this app's storage would hold ` +
+					`${serialized.length} characters, over its limit of ${RAW_APP_STORAGE_MAX_CHARS}. ` +
+					'Remove keys it no longer needs, or keep large data in a data table or object storage.'
+			)
+			return false
+		}
 		localStorage.setItem(storeKey, serialized)
 		return true
 	} catch (_) {

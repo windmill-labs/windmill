@@ -54,6 +54,7 @@
 	import { onDestroy, onMount, untrack } from 'svelte'
 	import { homeSnapshotShown, releaseHomeSnapshot, watchHomeForSnapshot } from '$lib/homeSnapshot'
 	import OperatorTour from '$lib/components/tutorials/OperatorTour.svelte'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 	import {
 		hasSeenOperatorTour,
 		TOUR_PARAM,
@@ -321,6 +322,7 @@
 
 			<Button
 				href="/apps/add?hub={appViewerApp?.app?.id}"
+				onClick={() => consentToSeed(seedKey('hub', appViewerApp?.app?.id ?? ''))}
 				startIcon={{ icon: GitFork }}
 				variant="accent"
 				disabled={appViewerApp == undefined}

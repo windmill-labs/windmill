@@ -20,6 +20,7 @@
 	import { Pencil, ArrowRight, X, Loader2 } from 'lucide-svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -278,6 +279,10 @@
 								size="xs"
 								href={`${selected?.raw_app ? '/apps_raw' : '/apps'}/add?template_id=${selectedVersion?.version}`}
 								target="_blank"
+								onClick={() =>
+									consentToSeed(
+										seedKey('template_id', selectedVersion?.version ?? '', $operatingWorkspace)
+									)}
 							>
 								Restore as fork
 							</Button>

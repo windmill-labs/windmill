@@ -16,6 +16,7 @@
 	import { stateSnapshot } from '$lib/svelte5Utils.svelte'
 	import { emptyApp } from '$lib/components/apps/editor/appUtils'
 	import { importStore } from '$lib/components/apps/store'
+	import { seedKey, takeSeedConsent } from '$lib/components/apps/seedConsent'
 	import { onDestroy, untrack } from 'svelte'
 	import { page } from '$app/state'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
@@ -38,7 +39,9 @@
 	let seedSource = $state<string | undefined>(undefined)
 	/** Remounts the gate per seeded load, so running one seed does not run the next. */
 	let seedLoad = $state(0)
-	function seededFrom(source: string) {
+	function seededFrom(source: string, consentKey?: string) {
+		// The product's own Fork / Duplicate / Restore controls were the user's action already.
+		if (consentKey && takeSeedConsent(consentKey)) return
 		seedSource = source
 		seedLoad++
 	}
@@ -156,7 +159,7 @@
 					})
 					if (tok !== loadAppToken) return
 					seedValue = template.value
-					seededFrom(`the app ${templatePath}`)
+					seededFrom(`the app ${templatePath}`, seedKey('template', templatePath, $workspaceStore!))
 					sendUserToast('App loaded from template')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -171,7 +174,10 @@
 					})
 					if (tok !== loadAppToken) return
 					seedValue = template.value
-					seededFrom(`version ${templateId} of the app ${template.path}`)
+					seededFrom(
+						`version ${templateId} of the app ${template.path}`,
+						seedKey('template_id', templateId, $workspaceStore!)
+					)
 					sendUserToast('App loaded from template')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -190,7 +196,7 @@
 					}
 					seedSummary = hub.app.summary
 					fromHub = true
-					seededFrom(`the Hub (app ${hubId})`)
+					seededFrom(`the Hub (app ${hubId})`, seedKey('hub', hubId))
 					sendUserToast('App loaded from Hub')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return

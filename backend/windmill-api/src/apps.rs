@@ -3612,7 +3612,10 @@ fn refuse_unapproved_hub_app(raw: &serde_json::value::RawValue, kind: &str, id: 
     if hub_app_is_approved(raw) {
         Ok(())
     } else {
-        Err(Error::NotFound(format!("no approved hub {kind} with id {id}")))
+        Err(Error::NotFound(format!(
+            "hub {kind} {id} has not been approved on the Hub, so it cannot be opened from it here. \
+             To use it anyway, export its JSON from the Hub and import it as a new app"
+        )))
     }
 }
 
@@ -3633,9 +3636,15 @@ mod hub_app_review_tests {
 
     #[test]
     fn only_reviewed_hub_apps_seed_an_editor() {
-        assert!(approved(r#"{"app":{"approved":true,"project_id":null,"value":{}}}"#));
-        assert!(approved(r#"{"app":{"approved":false,"project_id":7,"value":{}}}"#));
-        assert!(!approved(r#"{"app":{"approved":false,"project_id":null,"value":{}}}"#));
+        assert!(approved(
+            r#"{"app":{"approved":true,"project_id":null,"value":{}}}"#
+        ));
+        assert!(approved(
+            r#"{"app":{"approved":false,"project_id":7,"value":{}}}"#
+        ));
+        assert!(!approved(
+            r#"{"app":{"approved":false,"project_id":null,"value":{}}}"#
+        ));
         assert!(!approved(r#"{"app":{"value":{}}}"#));
         assert!(!approved(r#"{"error":"Raw app not found"}"#));
     }
@@ -3673,7 +3682,9 @@ pub async fn get_hub_raw_app_by_id(
     Path(id): Path<i32>,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Box<serde_json::value::RawValue>> {
-    Ok(Json(get_hub_app_json(&db, "raw app", "raw_apps", id).await?))
+    Ok(Json(
+        get_hub_app_json(&db, "raw app", "raw_apps", id).await?,
+    ))
 }
 
 async fn delete_app(

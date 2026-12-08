@@ -1682,7 +1682,12 @@ addEventListener('message', function (e) {
 			// this on its own.
 			if (!inspectorEnabled) return
 			const element = parseInspectorElement(e.data.element)
-			if (!element) return
+			if (!element) {
+				console.warn(
+					'The preview reported a picked element of an unexpected shape or size; it was not attached.'
+				)
+				return
+			}
 			inspectorElement = element
 			// Session preview: forward the pick so it can be attached to the chat as a
 			// selector context chip (the app-mode SelectedContext path is separate).

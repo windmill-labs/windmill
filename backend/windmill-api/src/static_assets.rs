@@ -75,7 +75,11 @@ fn asset_path(original_path: &str) -> String {
             s => segments.push(s),
         }
     }
-    segments.join("/")
+    let mut path = segments.join("/");
+    if !path.is_empty() && original_path.ends_with('/') {
+        path.push('/');
+    }
+    path
 }
 
 #[cfg(feature = "static_frontend")]
@@ -234,6 +238,8 @@ mod asset_path_tests {
             assert_eq!(asset_path(p), "ui_builder/app-preview.html", "{p}");
         }
         assert_eq!(asset_path("/_app/../api/version"), "api/version");
+        assert_eq!(asset_path("/api/"), "api/");
+        assert_eq!(asset_path("/apps/get/u/a/b/"), "apps/get/u/a/b/");
         assert_eq!(asset_path("/"), "");
     }
 }
