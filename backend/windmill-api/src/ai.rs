@@ -2092,6 +2092,7 @@ async fn global_proxy(
 fn forwarded_response_headers(upstream: &http::HeaderMap) -> http::HeaderMap {
     const NAMES: &[&str] = &[
         "content-type",
+        "content-encoding",
         "cache-control",
         "retry-after",
         "retry-after-ms",
@@ -2483,6 +2484,41 @@ mod tests {
             request_overrides: Default::default(),
             windmill_ai_proxy: false,
         }
+    }
+
+    #[test]
+    fn provider_response_headers_that_describe_the_body_or_limits_are_kept() {
+        let mut upstream = http::HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "text/event-stream"),
+            ("content-encoding", "br"),
+            ("retry-after", "3"),
+            ("x-ratelimit-remaining-requests", "9"),
+            ("anthropic-ratelimit-tokens-remaining", "100"),
+            ("request-id", "req_1"),
+            ("set-cookie", "token=x"),
+            ("location", "https://elsewhere"),
+            ("clear-site-data", "\"*\""),
+        ] {
+            upstream.insert(
+                http::HeaderName::from_static(name),
+                http::HeaderValue::from_static(value),
+            );
+        }
+        let kept = super::forwarded_response_headers(&upstream);
+        let mut names: Vec<_> = kept.keys().map(|n| n.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "anthropic-ratelimit-tokens-remaining",
+                "content-encoding",
+                "content-type",
+                "request-id",
+                "retry-after",
+                "x-ratelimit-remaining-requests",
+            ]
+        );
     }
 
     #[test]
