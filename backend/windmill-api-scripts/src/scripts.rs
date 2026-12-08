@@ -551,6 +551,30 @@ fn reregister_moved_native_triggers(
     let _ = (db, authed, w_id, moved);
 }
 
+/// Carries what a deploy saved without, one header per warning, so the body stays the bare
+/// hash every client already parses. Percent-encoded (as `decodeURIComponent` reads it)
+/// because a path may hold non-ASCII letters, which a header value cannot; `,` is encoded too
+/// so a client reading the joined header can split it on ", ".
+const DEPLOY_WARNING_HEADER: &str = "x-windmill-warning";
+
+fn deploy_response(hash: String, warnings: &[String]) -> (StatusCode, http::HeaderMap, String) {
+    let mut headers = http::HeaderMap::new();
+    for w in warnings {
+        let mut enc = String::with_capacity(w.len());
+        for b in w.bytes() {
+            if (0x20..0x7f).contains(&b) && b != b'%' && b != b',' {
+                enc.push(b as char);
+            } else {
+                enc.push_str(&format!("%{b:02X}"));
+            }
+        }
+        if let Ok(v) = http::HeaderValue::from_str(&enc) {
+            headers.append(DEPLOY_WARNING_HEADER, v);
+        }
+    }
+    (StatusCode::CREATED, headers, hash)
+}
+
 async fn create_snapshot_script(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -559,13 +583,14 @@ async fn create_snapshot_script(
     Path(w_id): Path<String>,
     Query(query): Query<CreateScriptQuery>,
     mut multipart: Multipart,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     // TODO: Check for debouncing here as well.
     let mut script_hash = None;
     let mut tx = None;
     let mut uploaded = false;
     let mut handle_deployment_metadata = None;
     let mut moved_native_triggers = Vec::new();
+    let mut ci_test_warnings = Vec::new();
     let mut deployed_path = None;
     let mut deployed_perpetual = false;
     while let Some(field) = multipart.next_field().await.unwrap() {
@@ -577,7 +602,7 @@ async fn create_snapshot_script(
             let use_esm = ns.codebase.as_ref().is_some_and(|x| x.contains(".esm"));
             deployed_path = Some(ns.path.clone());
             deployed_perpetual = ns.restart_unless_cancelled == Some(true);
-            let (new_hash, ntx, hdm, moved) = create_script_internal(
+            let (new_hash, ntx, hdm, moved, warnings) = create_script_internal(
                 ns,
                 w_id.clone(),
                 authed.clone(),
@@ -600,6 +625,7 @@ async fn create_snapshot_script(
             tx = Some(ntx);
             handle_deployment_metadata = hdm;
             moved_native_triggers = moved;
+            ci_test_warnings = warnings;
         }
         if name == "file" {
             let hash = script_hash.as_ref().ok_or_else(|| {
@@ -650,7 +676,7 @@ async fn create_snapshot_script(
         }
         hdm.handle(&db).await?;
     }
-    return Ok((StatusCode::CREATED, format!("{}", script_hash.unwrap())));
+    return Ok(deploy_response(script_hash.unwrap(), &ci_test_warnings));
 }
 
 async fn list_paths_from_workspace_runnable(
@@ -704,7 +730,7 @@ async fn create_script(
     Path(w_id): Path<String>,
     Query(query): Query<CreateScriptQuery>,
     Json(ns): Json<NewScript>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     deploy_script(
         authed,
         user_db,
@@ -734,7 +760,7 @@ async fn update_script(
     Path((w_id, path)): Path<(String, StripPath)>,
     Query(query): Query<CreateScriptQuery>,
     Json(mut ns): Json<NewScript>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     let path = path.to_path();
     // Superseding the version at this path is a write to it, checked before anything
     // reads the row so a path outside the token's scope answers the same whether or
@@ -771,7 +797,7 @@ async fn deploy_script(
     skip_ci_tests: bool,
     ns: NewScript,
     supersede_head_at: Option<String>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -789,7 +815,7 @@ async fn deploy_script(
     let perpetual = ns.restart_unless_cancelled == Some(true);
     let username = authed.username.clone();
     let authed_for_triggers = authed.clone();
-    let (hash, tx, hdm, moved_native_triggers) = create_script_internal(
+    let (hash, tx, hdm, moved_native_triggers, ci_test_warnings) = create_script_internal(
         ns,
         w_id.clone(),
         authed,
@@ -840,7 +866,7 @@ async fn deploy_script(
             });
         }
     }
-    Ok((StatusCode::CREATED, format!("{}", hash)))
+    Ok(deploy_response(hash.to_string(), &ci_test_warnings))
 }
 
 /// Drop the path -> hash entries a just-committed deploy made stale, so this process resolves the
@@ -1388,6 +1414,7 @@ async fn create_script_internal<'c>(
     Transaction<'c, Postgres>,
     Option<PostCommitDeploy>,
     Vec<MovedNativeTrigger>,
+    Vec<String>,
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
@@ -1856,7 +1883,7 @@ async fn create_script_internal<'c>(
                 if let Some(lock) = ps.lock.as_deref() {
                     record_lock_hashes(&mut tx, &w_id, &lock_hash_entry(&ns.path, lock)).await?;
                 }
-                return Ok((p_hash.clone(), tx, None, Vec::new()));
+                return Ok((p_hash.clone(), tx, None, Vec::new(), Vec::new()));
             }
 
             if ps.path != ns.path {
@@ -2075,23 +2102,34 @@ async fn create_script_internal<'c>(
         auto_kind
     };
 
-    let ci_test_refs =
+    let mut ci_test_refs =
         windmill_common::schema::parse_ci_test_annotation(&ns.content, &lang.as_comment_lit());
-    // Refused rather than dropped: a test that silently stops running for one target reads as
-    // passing. Runs are checked again against the identity they run as.
-    for item in ci_test_refs.iter().flatten() {
-        if !windmill_dep_map::ci_tests::can_name_ci_test_target(
-            &authed, &db, &w_id, &item.kind, &item.path,
-        )
-        .await?
-        {
-            return Err(Error::BadRequest(format!(
-                "This test names {}/{}, which {} cannot write. A CI test can only name items \
-                 its deployer can write, and a wildcard must stay within a user or folder they \
-                 can write, as in f/<folder>/**.",
-                item.kind, item.path, authed.username
-            )));
+    // A reference the deployer cannot write is not stored, and the deploy answers with a warning
+    // naming it, so the script still saves but the dropped target is never silent. Runs are
+    // checked again against the identity they run as.
+    let mut ci_test_warnings = Vec::new();
+    if let Some(refs) = ci_test_refs.take() {
+        let mut kept = Vec::with_capacity(refs.len());
+        for item in refs {
+            if windmill_dep_map::ci_tests::can_name_ci_test_target(
+                &authed, &db, &w_id, &item.kind, &item.path,
+            )
+            .await?
+            {
+                kept.push(item);
+            } else {
+                ci_test_warnings.push(format!(
+                    "The test reference {}/{} was not saved: {} cannot write it. A CI test can \
+                     only name items its deployer can write, and a wildcard must stay within a \
+                     user or folder they can write, as in f/<folder>/**.",
+                    item.kind, item.path, authed.username
+                ));
+            }
         }
+        ci_test_refs = Some(kept);
+    }
+    for w in &ci_test_warnings {
+        tracing::warn!(workspace_id = %w_id, script_path = %ns.path, "{w}");
     }
     // `pipeline` wins over `test` and any client-supplied auto_kind. The
     // bare `// pipeline` marker is the opt-in signal for pipeline
@@ -3268,7 +3306,13 @@ async fn create_script_internal<'c>(
                         parent_path: None,
                     },
                 });
-        Ok((hash, new_tx, vacated, moved_native_triggers))
+        Ok((
+            hash,
+            new_tx,
+            vacated,
+            moved_native_triggers,
+            ci_test_warnings,
+        ))
     } else {
         if codebase.is_none() {
             let db2 = db.clone();
@@ -3393,6 +3437,7 @@ async fn create_script_internal<'c>(
                 renamed_from: p_path_opt,
             }),
             moved_native_triggers,
+            ci_test_warnings,
         ))
     }
 }

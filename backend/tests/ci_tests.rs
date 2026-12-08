@@ -140,20 +140,39 @@ mod ci_tests {
         )
         .await?
         .error_for_status()?;
-        let refused = deploy(
+        let dropped = deploy(
             "SECRET_TOKEN_2",
             "// test: script/u/test-user/admin_item\nexport function main() { return true }",
-            test_path,
+            "u/test-user-2/ci_dropped",
         )
+        .await?
+        .error_for_status()?;
+        let warning = dropped
+            .headers()
+            .get("x-windmill-warning")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            warning.contains("script/u/test-user/admin_item"),
+            "{warning}"
+        );
+        let stored = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM ci_test_reference WHERE workspace_id = $1 AND tested_item_path = $2",
+        )
+        .bind(W)
+        .bind(admin_item)
+        .fetch_one(&db)
         .await?;
-        assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
-        deploy(
+        assert_eq!(stored, 0, "stored a reference its deployer cannot write");
+        let kept = deploy(
             "SECRET_TOKEN_2",
             "// test: script/u/test-user-2/**\nexport function main() { return true }",
             test_path,
         )
         .await?
         .error_for_status()?;
+        assert!(kept.headers().get("x-windmill-warning").is_none());
 
         sqlx::query(
             "INSERT INTO ci_test_reference \

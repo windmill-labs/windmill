@@ -12169,6 +12169,13 @@ paths:
       responses:
         "201":
           description: script created
+          headers:
+            x-windmill-warning:
+              description: >-
+                What the deploy saved the script without, such as a CI test reference to an item
+                the deployer cannot write. One header per warning, percent-encoded, commas included.
+              schema:
+                type: string
           content:
             text/plain:
               schema:
@@ -12214,6 +12221,13 @@ paths:
       responses:
         "201":
           description: new script version created
+          headers:
+            x-windmill-warning:
+              description: >-
+                What the deploy saved the script without, such as a CI test reference to an item
+                the deployer cannot write. One header per warning, percent-encoded, commas included.
+              schema:
+                type: string
           content:
             text/plain:
               schema:
