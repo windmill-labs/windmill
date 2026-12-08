@@ -8244,7 +8244,7 @@ pub async fn run_flow_by_path(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let (args, trigger_metadata) = match get_args_and_trigger_metadata(
         &db,
@@ -8288,7 +8288,7 @@ pub async fn run_flow_by_version(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let args = args
         .to_args_from_runnable(
             &authed,
@@ -8653,8 +8653,12 @@ pub async fn restart_flow(
             "a token scoped to {flow_path} cannot restart a flow preview"
         )));
     }
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let mut run_query = run_query;
+    if completed_job.kind != JobKind::FlowPreview {
+        let runner_only = flow_runner_only(&db, &w_id, &flow_path).await?;
+        apply_deployed_visibility(&authed, runner_only, &mut run_query)?;
+    }
     drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
     // A restarted flow preview reruns the value its request supplied, while a flow preview
     // under a parent is read (by job provenance) as that parent's own definition.
@@ -8751,7 +8755,7 @@ pub async fn run_script_by_path(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let (args, trigger_metadata) = match get_args_and_trigger_metadata(
         &db,
@@ -9300,7 +9304,7 @@ pub async fn run_wait_result_job_by_path_get(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let script_path = script.path();
@@ -9422,7 +9426,7 @@ pub async fn run_wait_result_flow_by_path_get(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let path = flow.path();
@@ -9468,7 +9472,7 @@ pub async fn run_wait_result_script_by_path(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let path = script.path();
@@ -9607,7 +9611,7 @@ pub async fn run_wait_result_script_by_hash(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let args = args
         .to_args_from_runnable(
@@ -9752,7 +9756,7 @@ pub async fn run_wait_result_flow_by_path(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let path = flow.path();
@@ -9882,7 +9886,7 @@ pub async fn stream_job(
     run_query: RunJobQuery,
     is_get: bool,
 ) -> error::Result<Response> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     if run_query.retry.is_some() {
         return Err(error::Error::BadRequest(
             "retry is only supported when running a script asynchronously".to_string(),
@@ -10059,7 +10063,7 @@ pub async fn run_wait_result_flow_by_version_get(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let userdb_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
     let flow_path = get_flow_path_for_version_authed(&userdb_authed, &db, version, &w_id).await?;
@@ -10112,7 +10116,7 @@ pub async fn run_wait_result_flow_by_version(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let userdb_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
     let flow_path = get_flow_path_for_version_authed(&userdb_authed, &db, version, &w_id).await?;
@@ -11821,7 +11825,7 @@ async fn run_dynamic_select(
                     user_db.clone(),
                     w_id.clone(),
                     &RunnableRef::from_path(&path, false)?,
-                    run_query.clone(),
+                    RunJobQuery { dynamic_select: true, ..run_query.clone() },
                     push_args,
                     None,
                 )
@@ -12001,7 +12005,7 @@ pub async fn run_job_by_hash(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let args = args
         .to_args_from_runnable(
             &authed,
