@@ -759,6 +759,17 @@ async fn only_a_webhook_token_cannot_skip_the_preprocessor(
         assert_eq!(run.status, 400, "{route} {}", run.body);
         assert!(run.body.contains("`skip_preprocessor`"), "{}", run.body);
     }
+    // A token not scoped to that script learns nothing about its preprocessor.
+    let other = scoped_token(&db, &[plain_path]).await?;
+    let run = post(
+        &ws,
+        &other,
+        "run/h/000000000004ef4c?skip_preprocessor=true",
+        json!({}),
+    )
+    .await?;
+    assert_ne!(run.status, 201, "{}", run.body);
+    assert!(!run.body.contains("`skip_preprocessor`"), "{}", run.body);
     for route in ["run_wait_result", "run_and_stream"] {
         let resp = authed(
             client().get(format!("{ws}/jobs/{route}/p/{path}?skip_preprocessor=true")),

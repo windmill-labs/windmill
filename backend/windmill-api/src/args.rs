@@ -25,7 +25,8 @@ use windmill_queue::PushArgsOwned;
 use crate::{
     db::ApiAuthed,
     jobs::runs_only_named_runnables,
-    triggers::trigger_helpers::{get_runnable_format, RunnableId},
+    triggers::trigger_helpers::{get_runnable_format, FlowId, RunnableId, ScriptId},
+    utils::check_scopes,
 };
 
 #[derive(Debug)]
@@ -358,6 +359,9 @@ impl RawWebhookArgs {
 /// A token that may run only named runnables is the credential a webhook caller holds, and a
 /// preprocessor may be what authenticates that caller (a signature check, for instance), so
 /// such a token cannot skip one. Skipping is a no-op on a runnable without a preprocessor.
+///
+/// Reads the runnable without the caller's permissions, so it first refuses a token whose run
+/// scopes do not name that runnable: some routes build their args before their own scope check.
 pub async fn refuse_preprocessor_skip(
     authed: &ApiAuthed,
     db: &DB,
@@ -368,6 +372,10 @@ pub async fn refuse_preprocessor_skip(
     if !skip_preprocessor.unwrap_or(false) || !runs_only_named_runnables(authed) {
         return Ok(());
     }
+    let Some(scope) = run_scope(db, w_id, runnable_id).await? else {
+        return Ok(());
+    };
+    check_scopes(authed, || scope)?;
     let format = get_runnable_format(runnable_id.clone(), w_id, db, &TriggerKind::Webhook).await?;
     if format.has_preprocessor {
         return Err(Error::BadRequest(
@@ -377,6 +385,33 @@ pub async fn refuse_preprocessor_skip(
         ));
     }
     Ok(())
+}
+
+/// The `jobs:run:<kind>:<path>` scope a token needs to run `runnable_id`, or `None` for a hub
+/// script or a version or hash this workspace does not have (the route refuses those itself).
+async fn run_scope(db: &DB, w_id: &str, runnable_id: &RunnableId) -> Result<Option<String>, Error> {
+    let (kind, path) = match runnable_id {
+        RunnableId::HubScript(_) => return Ok(None),
+        RunnableId::FlowId(FlowId::FlowPath(r)) => ("flows", Some(r.path().to_string())),
+        RunnableId::ScriptId(ScriptId::ScriptPath(r)) => ("scripts", Some(r.path().to_string())),
+        RunnableId::FlowId(FlowId::FlowVersion(version)) => (
+            "flows",
+            sqlx::query_scalar("SELECT path FROM flow_version WHERE id = $1 AND workspace_id = $2")
+                .bind(version)
+                .bind(w_id)
+                .fetch_optional(db)
+                .await?,
+        ),
+        RunnableId::ScriptId(ScriptId::ScriptHash(hash)) => (
+            "scripts",
+            sqlx::query_scalar("SELECT path FROM script WHERE hash = $1 AND workspace_id = $2")
+                .bind(hash.0)
+                .bind(w_id)
+                .fetch_optional(db)
+                .await?,
+        ),
+    };
+    Ok(path.map(|path| format!("jobs:run:{kind}:{path}")))
 }
 
 #[derive(Serialize)]
