@@ -38,8 +38,8 @@ use crate::{
     universal_pkg_installer::{
         par_install_language_dependencies_seq, DependencyGraph, InstallDeps, RequiredDependency,
     },
-    CRAN_REPO_URL, DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, R_CACHE_DIR,
-    TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
+    CRAN_REPO_URL, DISABLE_NUSER, HOME_ENV, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS,
+    R_CACHE_DIR, TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
 };
 use windmill_common::scripts::ScriptLang;
 
@@ -896,6 +896,8 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
             .current_dir(&resolve_dir)
             .env("PATH", PATH_ENV.as_str())
             .envs((!jailed).then(|| ("RENV_PATHS_ROOT", format!("{}/renv", *R_CACHE_DIR))))
+            .envs((!jailed).then(|| ("HOME", HOME_ENV.as_str())))
+            .envs(&*crate::worker::WHITELIST_ENVS)
             .envs(WIN_ENVS.to_vec())
             .envs(R_PROXY_ENVS.clone())
             .arg("resolve.r")

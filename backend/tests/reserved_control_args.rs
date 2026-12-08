@@ -462,10 +462,10 @@ async fn deploy_owned_script(db: &Pool<Postgres>, path: &str) -> anyhow::Result<
 }
 
 /// A caller running a script that executes as its owner gets the deployment's entrypoint,
-/// worker tag, visibility and cache policy: only a dynamic-select function the schema declares
-/// may be named in place of `main`.
+/// visibility and cache policy: only a dynamic-select function the schema declares may be named
+/// in place of `main`.
 #[sqlx::test(fixtures("base"))]
-async fn run_as_owner_uses_the_deployed_entrypoint_and_tag(
+async fn run_as_owner_uses_the_deployed_entrypoint_and_cache_policy(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -517,11 +517,6 @@ async fn run_as_owner_uses_the_deployed_entrypoint_and_tag(
     assert!(visible);
     assert_eq!(cache_ttl, None);
 
-    let resp = run("tag=deno", json!({ "action": "refund" })).await?;
-    assert_eq!(resp.status(), 201);
-    let (_, _, tag, _, _) = job(resp.text().await?).await?;
-    assert_eq!(tag, "bun");
-
     let resp = run(
         "",
         json!({ "_ENTRYPOINT_OVERRIDE": "region", "filterText": "eu" }),
@@ -530,5 +525,383 @@ async fn run_as_owner_uses_the_deployed_entrypoint_and_tag(
     assert_eq!(resp.status(), 201);
     let (_, entrypoint, _, _, _) = job(resp.text().await?).await?;
     assert_eq!(entrypoint.as_deref(), Some("region"));
+    Ok(())
+}
+
+/// A script `test-user-2` may run but not edit, deployed with the given language, settings
+/// and schema.
+struct Deployed<'a> {
+    hash: i64,
+    path: &'a str,
+    language: &'a str,
+    content: &'a str,
+    schema: Value,
+    on_behalf_of: bool,
+    runner_only: bool,
+    has_preprocessor: bool,
+}
+
+async fn deploy(db: &Pool<Postgres>, s: Deployed<'_>) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO script (workspace_id, hash, path, content, language, kind, created_by,
+             schema, summary, description, lock, extra_perms, on_behalf_of, on_behalf_of_email,
+             visible_to_runner_only, has_preprocessor)
+           VALUES ('test-workspace', $1, $2, $3, $4::script_lang, 'script', 'test-user', $5, '',
+             '', E'{}\n//bun.lock\n<empty>', '{"u/test-user-2": false}',
+             CASE WHEN $6 THEN 'u/test-user' END, CASE WHEN $6 THEN 'test@windmill.dev' END,
+             $7, $8)"#,
+    )
+    .bind(s.hash)
+    .bind(s.path)
+    .bind(s.content)
+    .bind(s.language)
+    .bind(s.schema)
+    .bind(s.on_behalf_of)
+    .bind(s.runner_only)
+    .bind(s.has_preprocessor)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+fn plain(hash: i64, path: &str) -> Deployed<'_> {
+    Deployed {
+        hash,
+        path,
+        language: "bun",
+        content: "export async function main() { return 1 }",
+        schema: json!({}),
+        on_behalf_of: true,
+        runner_only: false,
+        has_preprocessor: false,
+    }
+}
+
+/// A token of `test-user-2` that may only run the scripts at `paths`.
+/// A token per scope set: the server caches a token's scopes process-wide, so two tests sharing
+/// one token string would read each other's scopes.
+async fn scoped_token(db: &Pool<Postgres>, paths: &[&str]) -> anyhow::Result<String> {
+    let scopes: Vec<String> = paths
+        .iter()
+        .map(|p| format!("jobs:run:scripts:{p}"))
+        .collect();
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let token = format!("SCOPED_{}", paths.join("_").replace('/', "_"));
+    token_with_scopes(db, &token, &scopes).await
+}
+
+async fn token_with_scopes(
+    db: &Pool<Postgres>,
+    token: &str,
+    scopes: &[&str],
+) -> anyhow::Result<String> {
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes)
+         VALUES (encode(sha256($1::bytea), 'hex'), left($1, 10), $1,
+           'test2@windmill.dev', 'scoped', false, $2)",
+    )
+    .bind(token)
+    .bind(scopes)
+    .execute(db)
+    .await?;
+    Ok(token.to_string())
+}
+
+struct Run {
+    status: reqwest::StatusCode,
+    body: String,
+}
+
+async fn post(ws: &str, token: &str, route: &str, body: Value) -> anyhow::Result<Run> {
+    let resp = authed(client().post(format!("{ws}/jobs/{route}")), token)
+        .json(&body)
+        .send()
+        .await?;
+    Ok(Run { status: resp.status(), body: resp.text().await? })
+}
+
+/// `(args, entrypoint, tag, visible_to_owner, preprocessed)` of the job a run queued.
+async fn queued(
+    db: &Pool<Postgres>,
+    run: &Run,
+) -> anyhow::Result<(Value, Option<String>, String, bool, Option<bool>)> {
+    assert_eq!(run.status, 201, "{}", run.body);
+    let id = uuid::Uuid::parse_str(run.body.trim().trim_matches('"'))?;
+    Ok(sqlx::query_as(
+        "SELECT args, script_entrypoint_override, tag, visible_to_owner, preprocessed
+         FROM v2_job WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn server_ws(db: &Pool<Postgres>) -> anyhow::Result<(ApiServer, String)> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let ws = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    Ok((server, ws))
+}
+
+/// A member running a script that executes as its owner still picks the worker tag, within the
+/// tags available to them.
+#[sqlx::test(fixtures("base"))]
+async fn caller_of_an_owner_run_keeps_its_tag(db: Pool<Postgres>) -> anyhow::Result<()> {
+    use windmill_common::worker::{CustomTags, CUSTOM_TAGS_PER_WORKSPACE};
+    let (_server, ws) = server_ws(&db).await?;
+    deploy(&db, plain(323401, "u/test-user/tagged")).await?;
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "gpu".to_string()
+    ])));
+
+    let run = post(
+        &ws,
+        "SECRET_TOKEN_2",
+        "run/p/u/test-user/tagged?tag=gpu",
+        json!({}),
+    )
+    .await;
+    let refused = post(
+        &ws,
+        "SECRET_TOKEN_2",
+        "run/p/u/test-user/tagged?tag=nope",
+        json!({}),
+    )
+    .await;
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
+    assert_eq!(queued(&db, &run?).await?.2, "gpu");
+    assert_eq!(refused?.status, 400);
+    Ok(())
+}
+
+/// A run of a script deployed visible to its runner only is hidden from its owner whichever route
+/// started it; a caller's own choice counts only for a run that executes as that caller.
+#[sqlx::test(fixtures("base"))]
+async fn runs_take_the_deployed_visibility(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let (_server, ws) = server_ws(&db).await?;
+    deploy(
+        &db,
+        Deployed { runner_only: true, ..plain(323402, "u/test-user/private") },
+    )
+    .await?;
+    deploy(&db, plain(323403, "u/test-user/public")).await?;
+
+    for route in ["run/p/u/test-user/private", "run/h/000000000004ef4a"] {
+        let run = post(&ws, "SECRET_TOKEN_2", route, json!({})).await?;
+        assert!(!queued(&db, &run).await?.3, "{route}");
+    }
+    let run = post(
+        &ws,
+        "SECRET_TOKEN_2",
+        "run/p/u/test-user/private?invisible_to_owner=false",
+        json!({}),
+    )
+    .await?;
+    assert!(!queued(&db, &run).await?.3);
+    let run = post(
+        &ws,
+        "SECRET_TOKEN_2",
+        "run/p/u/test-user/public?invisible_to_owner=true",
+        json!({}),
+    )
+    .await?;
+    assert!(queued(&db, &run).await?.3);
+
+    // A run that executes as its caller is still the caller's to hide.
+    deploy(
+        &db,
+        Deployed { on_behalf_of: false, ..plain(323408, "u/test-user/own") },
+    )
+    .await?;
+    let route = "run/p/u/test-user/own?invisible_to_owner=true";
+    let run = post(&ws, "SECRET_TOKEN_2", route, json!({})).await?;
+    assert!(!queued(&db, &run).await?.3);
+    let run = post(&ws, "SECRET_TOKEN_2", "run/p/u/test-user/own", json!({})).await?;
+    assert!(queued(&db, &run).await?.3);
+    Ok(())
+}
+
+/// A token that may run only named runnables cannot skip a preprocessor, which may be what
+/// authenticates its holder; it may send the flag to a runnable without one. A token with a
+/// bare `jobs:run`, as a raw app's frontend SDK (and so chat-sdk) gets, may skip it.
+#[sqlx::test(fixtures("base"))]
+async fn only_a_webhook_token_cannot_skip_the_preprocessor(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let (_server, ws) = server_ws(&db).await?;
+    let path = "u/test-user/pre";
+    deploy(
+        &db,
+        Deployed {
+            has_preprocessor: true,
+            on_behalf_of: false,
+            content: "export async function preprocessor(event: any) { return { x: 1 } }
+                      export async function main(x: number) { return x }",
+            ..plain(323404, path)
+        },
+    )
+    .await?;
+    let plain_path = "u/test-user/nopre";
+    deploy(
+        &db,
+        Deployed { on_behalf_of: false, ..plain(323409, plain_path) },
+    )
+    .await?;
+    let webhook = scoped_token(&db, &[path, plain_path]).await?;
+    let run_any = token_with_scopes(&db, "SCOPED_RUN_ANY", &["jobs:run"]).await?;
+
+    let skip = format!("run/p/{path}?skip_preprocessor=true");
+    for route in [skip.clone(), format!("{skip}&service_name=github")] {
+        let run = post(&ws, &webhook, &route, json!({ "x": 2 })).await?;
+        assert_eq!(run.status, 400, "{route} {}", run.body);
+        assert!(run.body.contains("`skip_preprocessor`"), "{}", run.body);
+    }
+    // A token not scoped to that script learns nothing about its preprocessor.
+    let other = scoped_token(&db, &[plain_path]).await?;
+    let run = post(
+        &ws,
+        &other,
+        "run/h/000000000004ef4c?skip_preprocessor=true",
+        json!({}),
+    )
+    .await?;
+    assert_ne!(run.status, 201, "{}", run.body);
+    assert!(!run.body.contains("`skip_preprocessor`"), "{}", run.body);
+    for route in ["run_wait_result", "run_and_stream"] {
+        let resp = authed(
+            client().get(format!("{ws}/jobs/{route}/p/{path}?skip_preprocessor=true")),
+            &webhook,
+        )
+        .send()
+        .await?;
+        assert_eq!(resp.status(), 400, "{route}");
+        assert!(
+            resp.text().await?.contains("`skip_preprocessor`"),
+            "{route}"
+        );
+    }
+
+    let run = post(
+        &ws,
+        &webhook,
+        &format!("run/p/{plain_path}?skip_preprocessor=true"),
+        json!({}),
+    )
+    .await?;
+    assert_eq!(run.status, 201, "{}", run.body);
+
+    let run = post(&ws, &run_any, &skip, json!({ "x": 2 })).await?;
+    let (args, _, _, _, preprocessed) = queued(&db, &run).await?;
+    assert_eq!(args, json!({ "x": 2 }));
+    assert_eq!(preprocessed, None);
+    Ok(())
+}
+
+/// What a scoped token may not set is refused by name rather than dropped.
+#[sqlx::test(fixtures("base"))]
+async fn scoped_token_is_told_which_field_it_cannot_set(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let (_server, ws) = server_ws(&db).await?;
+    let path = "u/test-user/scoped";
+    deploy(&db, plain(323405, path)).await?;
+    let token = scoped_token(&db, &[path]).await?;
+
+    for (query, body, field) in [
+        ("tag=bun", json!({}), "`tag`"),
+        ("cache_ttl=60", json!({}), "`cache_ttl`"),
+        ("invisible_to_owner=true", json!({}), "`invisible_to_owner`"),
+        ("suspended_mode=true", json!({}), "`suspended_mode`"),
+        ("", json!({ "_MODULES": {} }), "`_MODULES`"),
+        (
+            "",
+            json!({ "_wm_ps_error_action": "Continue" }),
+            "`_wm_ps_error_action`",
+        ),
+        (
+            "",
+            json!({ "_ENTRYPOINT_OVERRIDE": "apply" }),
+            "`_ENTRYPOINT_OVERRIDE`",
+        ),
+    ] {
+        let run = post(&ws, &token, &format!("run/p/{path}?{query}"), body).await?;
+        assert_eq!(run.status, 400, "{query} {}", run.body);
+        assert!(run.body.contains(field), "{field}: {}", run.body);
+    }
+    // The run form's own default for a script deployed visible to everyone.
+    let run = post(
+        &ws,
+        &token,
+        &format!("run/p/{path}?invisible_to_owner=false"),
+        json!({}),
+    )
+    .await?;
+    assert!(queued(&db, &run).await?.3);
+    Ok(())
+}
+
+/// PowerShell's verbose and debug switches only add output, so they reach a script that runs as
+/// its owner; the error action changes how it fails and does not.
+#[sqlx::test(fixtures("base"))]
+async fn powershell_output_switches_reach_an_owner_run(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let (_server, ws) = server_ws(&db).await?;
+    let path = "u/test-user/ps";
+    deploy(
+        &db,
+        Deployed { language: "powershell", content: "param($name)\n$name", ..plain(323406, path) },
+    )
+    .await?;
+    let run = post(
+        &ws,
+        "SECRET_TOKEN_2",
+        &format!("run/p/{path}"),
+        json!({
+            "name": "a",
+            "_wm_ps_verbose": true,
+            "_wm_ps_debug": true,
+            "_wm_ps_error_action": "SilentlyContinue"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        queued(&db, &run).await?.0,
+        json!({ "name": "a", "_wm_ps_verbose": true, "_wm_ps_debug": true })
+    );
+    Ok(())
+}
+
+/// Dynamic select on a script that runs as its owner calls the function a nested input
+/// declares, and refuses one the schema does not declare instead of running `main`.
+#[sqlx::test(fixtures("base"))]
+async fn dynamic_select_never_falls_back_to_main(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let (_server, ws) = server_ws(&db).await?;
+    let path = "u/test-user/dyn";
+    deploy(
+        &db,
+        Deployed {
+            content: "export async function main(opts: { zone: DynSelect_zone }) { return opts }
+                      export async function zone() { return [] }
+                      export async function apply() { return 1 }",
+            schema: json!({ "type": "object", "properties": { "opts": { "type": "object",
+                "properties": { "zone": { "type": "object", "format": "dynselect-zone" } },
+                // Data, not a declared input: it must not let `apply` run.
+                "default": { "format": "dynselect-apply" } } } }),
+            ..plain(323407, path)
+        },
+    )
+    .await?;
+    let select = |function: &str| {
+        json!({
+            "entrypoint_function": function,
+            "args": {},
+            "runnable_ref": { "source": "deployed", "path": path, "runnable_kind": "script" }
+        })
+    };
+    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select("zone")).await?;
+    assert_eq!(queued(&db, &run).await?.1.as_deref(), Some("zone"));
+    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select("apply")).await?;
+    assert_eq!(run.status, 400, "{}", run.body);
+    assert!(run.body.contains("_ENTRYPOINT_OVERRIDE"), "{}", run.body);
     Ok(())
 }

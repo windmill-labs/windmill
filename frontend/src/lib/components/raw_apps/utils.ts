@@ -6,6 +6,14 @@ import type { InlineScript } from '../apps/sharedTypes'
 import { stateSnapshot } from '$lib/stateSnapshot.svelte'
 import { appSourceToDraftValue, normalizeRawAppData } from './rawAppDraftValue'
 import { urlParamsToObject } from '$lib/utils/queryParams'
+import {
+	applyEdits as applyJsoncEdits,
+	findNodeAtLocation as findJsoncNode,
+	modify as modifyJsonc,
+	parse as parseJsonc,
+	parseTree as parseJsoncTree,
+	type ParseError
+} from 'jsonc-parser'
 
 // export type RunnableWithFields = any
 
@@ -479,16 +487,236 @@ function isNodeModulesPath(path: string): boolean {
 		.includes('node_modules')
 }
 
+function pathSegments(path: string): string[] {
+	return path.replace(/^(\.?\/)+/, '').split(/[/\\]/)
+}
+
+function isEditorSettingsPath(path: string): boolean {
+	return pathSegments(path).slice(0, -1).includes('.vscode')
+}
+
+function isTsProjectConfigPath(path: string): boolean {
+	return /^[tj]sconfig[^/\\]*\.json$/i.test(pathSegments(path).at(-1) ?? '')
+}
+
+const JSONC_OPTIONS = { allowTrailingComma: true, disallowComments: false }
+const LEADING_JSONC_TRIVIA = /^(?:﻿|\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/
+/** Repeated `plugins` keys are removed one at a time; past this many the file is kept out. */
+const MAX_PLUGINS_KEYS = 8
+
+function compilerPlugins(value: unknown): unknown {
+	const options = (value as { compilerOptions?: unknown } | null)?.compilerOptions
+	return typeof options === 'object' && options !== null && 'plugins' in options
+		? (options as { plugins: unknown }).plugins
+		: undefined
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+	const errors: ParseError[] = []
+	const value = parseJsonc(text, errors, JSONC_OPTIONS)
+	return errors.length === 0 && typeof value === 'object' && value !== null && !Array.isArray(value)
+		? value
+		: undefined
+}
+
+/**
+ * `text` without its `compilerOptions.plugins` property, every other byte kept, and the
+ * property's own text: it goes up to the next property, or from the end of the previous one when
+ * it is last.
+ */
+function withoutCompilerPlugins(text: string): { text: string; property: string } | undefined {
+	const root = parseJsoncTree(text, [], JSONC_OPTIONS)
+	const property = root && findJsoncNode(root, ['compilerOptions', 'plugins'])?.parent
+	const siblings = property?.parent?.children
+	if (property?.type !== 'property' || !siblings) return undefined
+	const i = siblings.indexOf(property)
+	const next = siblings[i + 1]
+	const previous = siblings[i - 1]
+	const end = property.offset + property.length
+	const removed = next
+		? text.slice(0, property.offset) + text.slice(next.offset)
+		: previous
+			? text.slice(0, previous.offset + previous.length) + text.slice(end)
+			: text.slice(0, property.parent!.offset + 1) + text.slice(end)
+	return { text: removed, property: text.slice(property.offset, end) }
+}
+
+type EditorConfig = { text: string; plugins?: string } | 'unparsed' | 'unremovable'
+
+/**
+ * A TypeScript project config as the editor's language service may read it: the text unchanged
+ * but for `compilerOptions.plugins`, which is removed (its text returned). Any JSON object qualifies,
+ * since `extends` can name a file of any name; other files come back as they are.
+ */
+function editorTsConfig(path: string, content: string): EditorConfig {
+	const isConfig = isTsProjectConfigPath(path)
+	if (!isConfig && content.slice(content.match(LEADING_JSONC_TRIVIA)?.[0].length ?? 0)[0] !== '{') {
+		return { text: content }
+	}
+	let text = content
+	let plugins: string | undefined
+	for (let attempt = 0; attempt < MAX_PLUGINS_KEYS; attempt++) {
+		const value = parseJsonObject(text)
+		if (value === undefined) return isConfig ? 'unparsed' : { text: content }
+		if (compilerPlugins(value) === undefined) return { text, plugins }
+		const removed = withoutCompilerPlugins(text)
+		if (removed === undefined) return 'unremovable'
+		text = removed.text
+		plugins = removed.property
+	}
+	return 'unremovable'
+}
+
+/**
+ * What the editor took out of each config: the author's `plugins`, and the last stored text
+ * rebuilt from an editor edit with the `editor` text it came from, so sending it back gives the
+ * editor exactly what it holds.
+ */
+export const UNPARSED_CONFIG_NOTICE =
+	'not opened in the editor: it is not valid JSON. Fix it to open it'
+
+export type EditorConfigMemory = Record<
+	string,
+	{ plugins?: string; stored?: string; editor?: string }
+>
+
+export type UiBuilderFileOptions = {
+	/** What the builder already holds. */
+	held?: Record<string, string>
+	/** The builder runs no TS server plugins (it says so when it starts): a config that does not
+	 * parse can be opened and fixed there. Otherwise it stays out of the editor. */
+	unparsedConfigs?: boolean
+	configs?: EditorConfigMemory
+	/** Told about every file kept out of the editor or changed for it. */
+	notice?: (path: string, message: string) => void
+}
+
 /**
  * The app's stored files as the UI Builder bundler is given them. Its packages come from its
  * own install into `node_modules/`, so a stored file under any `node_modules` segment would
  * be imported in place of the installed package: such keys, like directory entries, are not
  * app sources and stay out.
  */
-export function uiBuilderFiles(files: Record<string, string>): Record<string, string> {
+export function uiBuilderSources(files: Record<string, string>): Record<string, string> {
 	return Object.fromEntries(
 		Object.entries(files).filter(([path]) => !path.endsWith('/') && !isNodeModulesPath(path))
 	)
+}
+
+/**
+ * The app's sources (`uiBuilderSources`) as the UI Builder editor is given them. Its editor runs a
+ * language service, which reads TypeScript project configs (see `editorTsConfig`) and is
+ * configured by the builder alone, so `.vscode/` files stay out too.
+ *
+ * A file the builder holds with exactly the stored content is its own edit coming back and is
+ * passed as is, so the editor never rewrites a file the user is typing in.
+ */
+export function uiBuilderFiles(
+	files: Record<string, string>,
+	options: UiBuilderFileOptions = {}
+): Record<string, string> {
+	const { held, unparsedConfigs, configs, notice } = options
+	const out: Record<string, string> = {}
+	for (const [path, content] of Object.entries(uiBuilderSources(files))) {
+		if (held !== undefined && held[path] === content) {
+			out[path] = content
+			continue
+		}
+		const memo = configs?.[path]
+		if (memo?.editor !== undefined && memo.stored === content) {
+			out[path] = memo.editor
+			continue
+		}
+		if (isEditorSettingsPath(path)) {
+			notice?.(path, 'not opened in the editor: its settings come from the editor itself')
+			continue
+		}
+		const config = editorTsConfig(path, content)
+		if (config === 'unparsed') {
+			if (unparsedConfigs) out[path] = content
+			else notice?.(path, UNPARSED_CONFIG_NOTICE)
+			continue
+		}
+		if (config === 'unremovable') {
+			notice?.(
+				path,
+				'not opened in the editor: its compilerOptions.plugins could not be taken out ' +
+					'(repeated compilerOptions or plugins keys). Keep one of each to open it'
+			)
+			continue
+		}
+		if (config.plugins !== undefined) {
+			notice?.(
+				path,
+				'compilerOptions.plugins is not shown in the editor and not loaded by its language ' +
+					'service; it stays in the stored file'
+			)
+			if (configs) configs[path] = { ...configs[path], plugins: config.plugins }
+		}
+		out[path] = config.text
+	}
+	return out
+}
+
+/**
+ * `text` with the author's `plugins` property put back as they wrote it, after the last of its
+ * `compilerOptions`, when it parses and names no plugins of its own.
+ */
+function withPlugins(text: string, property: string): string | undefined {
+	const value = parseJsonObject(text)
+	const root = parseJsoncTree(text, [], JSONC_OPTIONS)
+	if (value === undefined || !root || compilerPlugins(value) !== undefined) return undefined
+	const options = findJsoncNode(root, ['compilerOptions'])
+	if (!options) {
+		const plugins = parseJsonObject(`{${property}}`)?.plugins
+		return applyJsoncEdits(text, modifyJsonc(text, ['compilerOptions', 'plugins'], plugins, {}))
+	}
+	if (options.type !== 'object') return undefined
+	const last = options.children?.at(-1)
+	if (!last) {
+		return text.slice(0, options.offset + 1) + property + text.slice(options.offset + 1)
+	}
+	const lineStart = text.lastIndexOf('\n', last.offset) + 1
+	const indent = text.slice(lineStart, last.offset)
+	const separator = /^[ \t]+$/.test(indent)
+		? `${text.includes('\r\n') ? '\r\n' : '\n'}${indent}`
+		: ' '
+	const at = last.offset + last.length
+	return `${text.slice(0, at)},${separator}${property}${text.slice(at)}`
+}
+
+/**
+ * The app's files after the UI Builder reports its own: `received` is the builder's whole file
+ * map and `sent` what it was last given (`uiBuilderFiles(stored, …)`). A file the builder left as
+ * it was given keeps its stored text, and a stored file it was never given stays, so neither the
+ * rewritten configs nor the files kept out of the editor replace what the author stored. A config
+ * edited in the editor gets back the `plugins` the editor never showed (`configs`).
+ */
+export function filesFromUiBuilder(
+	received: Record<string, string>,
+	sent: Record<string, string> | undefined,
+	stored: Record<string, string> | undefined,
+	configs?: EditorConfigMemory
+): Record<string, string> {
+	if (!stored) return received
+	const given = sent ?? uiBuilderFiles(stored)
+	const out = { ...received }
+	for (const [path, content] of Object.entries(stored)) {
+		if (path in given) {
+			if (path in received && received[path] === given[path]) out[path] = content
+		} else if (!(path in received)) {
+			out[path] = content
+		}
+	}
+	for (const [path, memo] of Object.entries(configs ?? {})) {
+		const editor = received[path]
+		if (memo.plugins === undefined || editor === undefined || editor === given[path]) continue
+		const restored = withPlugins(editor, memo.plugins)
+		if (restored === undefined) continue
+		out[path] = restored
+		configs![path] = { ...memo, stored: restored, editor }
+	}
+	return out
 }
 
 /** Shown in the file tree, generated by `genWmillTs` — never a key of `files`. */

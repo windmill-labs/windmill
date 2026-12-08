@@ -267,7 +267,7 @@ async fn prepare_socket_root(root: &str, stale_after: std::time::Duration) {
 /// positional/option arguments, so a leading `-` would let git parse them as options (argument
 /// injection). Called at each entry point that spawns `git` with these fields.
 fn validate_git_repo(repo: &GitRepo) -> error::Result<()> {
-    validate_git_repo_url(&repo.url)?;
+    validate_ansible_git_url(&repo.url)?;
     validate_git_repo_target(&repo.target_path)?;
     for (field, value) in [("branch", &repo.branch), ("commit", &repo.commit)] {
         if let Some(value) = value {
@@ -277,6 +277,20 @@ fn validate_git_repo(repo: &GitRepo) -> error::Result<()> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// [`validate_git_repo_url`], without the `git://` transport it accepts: every git the executor
+/// starts runs under [`GIT_ALLOW_PROTOCOL`], so such a URL would only fail later, at the clone.
+fn validate_ansible_git_url(url: &str) -> error::Result<()> {
+    validate_git_repo_url(url)?;
+    let scheme = url.trim().split_once("://").map(|(s, _)| s);
+    if scheme.is_some_and(|s| s.eq_ignore_ascii_case("git")) {
+        return Err(error::Error::BadRequest(format!(
+            "Invalid git repository URL `{url}`: the `git://` transport is not supported for \
+             Ansible repositories, use an https or ssh URL"
+        )));
     }
     Ok(())
 }
@@ -386,8 +400,7 @@ async fn lock_phase_git_command(
     if !is_sandboxing_enabled() {
         let mut cmd = ansible_git_command(cwd, git_ssh_cmd);
         if config_isolation {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
         }
         return Ok((cmd, None, GIT_PATH.as_str()));
     }
@@ -436,8 +449,7 @@ async fn lock_phase_git_command(
         .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .env("GIT_CEILING_DIRECTORIES", cwd.base.as_os_str());
     if config_isolation {
-        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     }
     Ok((cmd, Some(staging), NSJAIL_PATH.as_str()))
 }
@@ -1246,6 +1258,42 @@ async fn git_ssh_identity_files(job_dir: &str) -> Vec<String> {
     files
 }
 
+/// The `[galaxy]` and `[galaxy_server.<name>]` sections of an `ansible.cfg`: which Galaxy
+/// servers to use and their tokens, and none of the paths `[defaults]` sets. Any line opening
+/// with `[` ends a kept section, as configparser reads `[defaults] ; c` or `[DEFAULT]x` as
+/// headers too; a kept header is written back bare, so it cannot continue the line before it.
+fn galaxy_server_sections(cfg: &str) -> String {
+    let mut keep = false;
+    let mut out = String::new();
+    for line in cfg.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            keep = false;
+            if line.starts_with('[') {
+                if let Some((section, rest)) = trimmed[1..].split_once(']') {
+                    let rest = rest.trim_start();
+                    let section = section.trim();
+                    if (rest.is_empty() || rest.starts_with([';', '#']))
+                        && (section == "galaxy"
+                            || section
+                                .strip_prefix("galaxy_server.")
+                                .is_some_and(|name| !name.is_empty() && !name.contains('[')))
+                    {
+                        keep = true;
+                        out.push_str(&format!("[{section}]\n"));
+                    }
+                }
+            }
+            continue;
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// `ansible-galaxy <args>` with the worker's settings only: a config the worker writes in a
 /// staging dir of its own (ansible requires the file to exist and end in `.cfg`, so
 /// `/dev/null` does not do) and, when given, the requirements as `-r`. With sandboxing on it
@@ -1262,12 +1310,21 @@ async fn galaxy_command(
     let (roles_dir, collections_dir) = galaxy_install_dirs(job_dir);
     ensure_plain_dir(&roles_dir)?;
     ensure_plain_dir(&collections_dir)?;
+    let job_cfg = format!("{job_dir}/ansible.cfg");
+    let job_galaxy_servers = if is_sandboxing_enabled() {
+        crate::common::read_regular_file(&job_cfg)
+            .await
+            .map(|cfg| galaxy_server_sections(&cfg))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     write_file(
         &staging.path,
         "ansible.cfg",
         &format!(
             "[defaults]\ncollections_path = {job_dir}\nroles_path = {roles_dir}\n\
-             home = {0}/home\nlocal_tmp = {0}/home/tmp\n",
+             home = {0}/home\nlocal_tmp = {0}/home/tmp\n{job_galaxy_servers}",
             staging.path
         ),
     )?;
@@ -1316,7 +1373,7 @@ async fn galaxy_command(
     };
     // Without the sandbox, an `ansible.cfg` the job placed in its dir (its Galaxy servers and
     // tokens, through `files:`) is the one galaxy reads, as ansible does in its working dir.
-    let job_cfg = format!("{job_dir}/ansible.cfg");
+    // In nsjail, only its Galaxy server sections are carried into the worker's config above.
     let config = if !sandbox_checks_apply() && std::path::Path::new(&job_cfg).is_file() {
         job_cfg
     } else {
@@ -1461,7 +1518,7 @@ fn check_role_src(src: &str, scm: Option<&str>) -> error::Result<()> {
         _ => (scm, src),
     };
     match scm {
-        Some("git") => Ok(validate_git_repo_url(url)?),
+        Some("git") => Ok(validate_ansible_git_url(url)?),
         Some(other) => Err(galaxy_requirement_error(format!(
             "scm `{other}` is not supported, use `git`"
         ))),
@@ -1558,7 +1615,7 @@ fn validate_git_url_with_version(spec: &str) -> error::Result<()> {
         Some((url, version)) => (url, Some(version)),
         None => (spec, None),
     };
-    validate_git_repo_url(url)?;
+    validate_ansible_git_url(url)?;
     if let Some(version) = version {
         check_not_option(version, "version")?;
     }
@@ -1840,10 +1897,10 @@ pub async fn get_git_repo_full_head_commit_hash(
     validate_git_repo(repo)?;
     let cwd = NeutralGitCwd::new()?;
 
-    // `ls-remote` only queries the remote, so it writes nothing and needs no local, global or
-    // system configuration: run it from the empty working directory with the global and system
-    // configuration pinned away, so nothing outside it contributes a transport helper or
-    // credential command.
+    // `ls-remote` only queries the remote, so it needs no local or global configuration: run it
+    // from the empty working directory with the global configuration pinned away. The system
+    // configuration is the operator's (a CA bundle, a proxy, an `insteadOf`) and must reach it
+    // as it reaches the clone, or a remote the clone reaches fails here.
     let (mut git_cmd, _staging, _program) =
         lock_phase_git_command(&cwd, job_dir, git_ssh_cmd, None, true, nsjail_timeout).await?;
     git_cmd.args(["ls-remote", &repo.url, "HEAD"]);
@@ -3108,6 +3165,30 @@ async fn get_resource_or_variable_content(
 mod tests {
     use super::*;
 
+    #[test]
+    fn galaxy_server_sections_keep_only_galaxy_servers() {
+        let cfg = "[defaults]\nroles_path = /etc/roles\n\n[galaxy]\nserver_list = priv\n\n\
+                   [galaxy_server.priv]\nurl = https://hub.example/api/\ntoken = t\n\
+                   [ssh_connection]\npipelining = True\n";
+        assert_eq!(
+            galaxy_server_sections(cfg),
+            "[galaxy]\nserver_list = priv\n\n[galaxy_server.priv]\n\
+             url = https://hub.example/api/\ntoken = t\n"
+        );
+        for cfg in [
+            "[galaxy]\nserver_list = priv\n[defaults] ; c\nlog_path = /x\n",
+            "[galaxy]\nserver_list = priv\n[DEFAULT]x\nlog_path = /x\n",
+            "[galaxy]\nserver_list = priv\n  [defaults]\nlog_path = /x\n",
+            "  [galaxy]\nlog_path = /x\n[galaxy_server.]\nlog_path = /x\n",
+        ] {
+            assert!(!galaxy_server_sections(cfg).contains("log_path"), "{cfg:?}");
+        }
+        assert_eq!(
+            galaxy_server_sections("[galaxy] ; servers\nserver_list = priv\n"),
+            "[galaxy]\nserver_list = priv\n"
+        );
+    }
+
     fn no_job_envs() -> HashMap<String, String> {
         HashMap::new()
     }
@@ -3123,6 +3204,37 @@ mod tests {
 
     fn no_abort() -> std::sync::atomic::AtomicBool {
         std::sync::atomic::AtomicBool::new(false)
+    }
+
+    #[test]
+    fn git_transport_url_is_refused_when_validated() {
+        let repo = |url: &str| GitRepo {
+            url: url.to_string(),
+            commit: None,
+            branch: None,
+            target_path: "repo".to_string(),
+        };
+        let err = validate_git_repo(&repo("git://example.com/r.git")).unwrap_err();
+        assert!(err.to_string().contains("`git://`"), "{err}");
+        assert!(validate_git_repo(&repo("GIT://example.com/r.git")).is_err());
+        assert!(validate_git_repo(&repo("https://example.com/r.git")).is_ok());
+        assert!(validate_git_repo(&repo("git@example.com:o/r.git")).is_ok());
+    }
+
+    /// The operator's `/etc/gitconfig` (CA bundle, proxy, `insteadOf`) applies to the head lookup
+    /// as it does to the clone; only the global configuration is pinned away.
+    #[tokio::test]
+    async fn lock_phase_git_reads_the_system_config() {
+        let cwd = NeutralGitCwd::new().unwrap();
+        let (cmd, _, _) = lock_phase_git_command(&cwd, "/tmp", "ssh", None, true, "60")
+            .await
+            .unwrap();
+        let envs: HashMap<_, _> = cmd.as_std().get_envs().collect();
+        assert!(!envs.contains_key(std::ffi::OsStr::new("GIT_CONFIG_NOSYSTEM")));
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_CONFIG_GLOBAL")),
+            Some(&Some(std::ffi::OsStr::new("/dev/null")))
+        );
     }
 
     /// Build a gzipped tar whose entries are `(path, contents)`, laid out the
@@ -3151,6 +3263,7 @@ mod tests {
     /// Give `dir` the on-disk shape of a git directory whose config names a command for a
     /// transport helper, so that a git process which discovered it as its repository would run
     /// that command.
+    #[cfg(unix)]
     fn make_repository_shaped(dir: &std::path::Path, marker: &std::path::Path) {
         std::fs::create_dir_all(dir.join("objects")).unwrap();
         std::fs::create_dir_all(dir.join("refs")).unwrap();
@@ -3168,6 +3281,7 @@ mod tests {
     // The lock-phase git configuration runs from an empty directory and does not treat
     // repository-shaped content sitting around it as the repository to read configuration
     // from, even though plain git would.
+    #[cfg(unix)]
     #[tokio::test]
     async fn git_command_ignores_repository_shaped_working_dir_content() {
         let tmp = tempfile::tempdir().unwrap();

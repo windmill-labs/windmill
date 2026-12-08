@@ -89,6 +89,26 @@ fn needs_noindex(original_path: &str, cloud_hosted: bool) -> bool {
             && (original_path.starts_with("/public/") || original_path.starts_with("/a/")))
 }
 
+/// The raw app editor's documents (the editor page and VS Code's frames) run on this origin.
+/// Scripts load from it alone, and connections go to it and to the fixed hosts the editor uses:
+/// unpkg and the npm registry for package installs, unpkg for the svelte language server's wasm,
+/// schemastore for JSON schemas. Mirrors `EXTENSION_HOST_CONNECT_HOSTS` in the UI builder's
+/// `vite.config.ts`. Inline scripts are left to each frame's own hash-pinned meta policy.
+#[cfg(feature = "static_frontend")]
+const UI_BUILDER_CSP: &str = "script-src 'self' 'unsafe-inline' 'unsafe-eval' \
+     'wasm-unsafe-eval' data: blob: extension-file:; \
+     connect-src 'self' data: blob: extension-file: https://unpkg.com \
+     https://registry.npmjs.org https://www.schemastore.org https://json.schemastore.org; \
+     worker-src 'self' data: blob:";
+
+/// `app-preview.html` runs the app's own code and gets its sandbox policy instead.
+#[cfg(feature = "static_frontend")]
+fn is_ui_builder_document(path: &str) -> bool {
+    path.starts_with("ui_builder/")
+        && path.ends_with(".html")
+        && path != "ui_builder/app-preview.html"
+}
+
 fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<Body> {
     if path.starts_with("api/") {
         return Response::builder().status(404).body(Body::empty()).unwrap();
@@ -134,6 +154,8 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
                 if let Ok(header_value) = HeaderValue::try_from(CSP_POLICY.as_str()) {
                     res = res.header("Content-Security-Policy", header_value);
                 }
+            } else if is_ui_builder_document(path) {
+                res = res.header(header::CONTENT_SECURITY_POLICY, UI_BUILDER_CSP);
             }
             if mime.as_ref() == mime::APPLICATION_JAVASCRIPT
                 || mime.as_ref() == mime::TEXT_JAVASCRIPT
@@ -250,5 +272,17 @@ mod tests {
             // nor `/users...` by `/user/`
             assert!(!needs_noindex("/users", cloud));
         }
+    }
+
+    #[test]
+    fn test_ui_builder_documents_get_the_editor_policy() {
+        assert!(is_ui_builder_document("ui_builder/index.html"));
+        assert!(is_ui_builder_document(
+            "ui_builder/assets/webWorkerExtensionHostIframe-abc.html"
+        ));
+        assert!(!is_ui_builder_document("ui_builder/app-preview.html"));
+        assert!(!is_ui_builder_document("ui_builder/assets/index-abc.js"));
+        assert!(!is_ui_builder_document("200.html"));
+        assert!(!UI_BUILDER_CSP.contains("https:;") && !UI_BUILDER_CSP.contains("https: "));
     }
 }

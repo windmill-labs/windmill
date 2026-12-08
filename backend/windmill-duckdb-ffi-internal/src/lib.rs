@@ -1527,18 +1527,47 @@ fn string_to_duckdb_timestamp(s: &str) -> Result<duckdb::types::Value, String> {
     ))
 }
 
+/// `Date32` counts days from the Unix epoch.
 fn string_to_duckdb_date(s: &str) -> Result<duckdb::types::Value, String> {
-    use chrono::Datelike;
     let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .map_err(|e| format!("Invalid date format: {}", e))?;
-    Ok(duckdb::types::Value::Date32(date.num_days_from_ce()))
+    let days = date
+        .signed_duration_since(chrono::DateTime::UNIX_EPOCH.date_naive())
+        .num_days();
+    Ok(duckdb::types::Value::Date32(
+        i32::try_from(days).map_err(|_| format!("Date out of range: {s}"))?,
+    ))
 }
 
 fn string_to_duckdb_time(s: &str) -> Result<duckdb::types::Value, String> {
-    use chrono::Timelike;
-    let time = chrono::NaiveTime::parse_from_str(s, "%H:%M:%S").unwrap();
-    Ok(duckdb::types::Value::Time64(
-        TimeUnit::Microsecond,
-        time.num_seconds_from_midnight() as i64,
-    ))
+    let time = chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
+        .map_err(|e| format!("Invalid time format: {}", e))?;
+    let micros = time
+        .signed_duration_since(chrono::NaiveTime::MIN)
+        .num_microseconds()
+        .ok_or_else(|| format!("Time out of range: {s}"))?;
+    Ok(duckdb::types::Value::Time64(TimeUnit::Microsecond, micros))
+}
+
+#[cfg(test)]
+mod date_time_arg_tests {
+    use super::*;
+
+    fn bound_as_text(value: &str, arg_type: &str) -> String {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let v = json_value_to_duckdb_value(&serde_json::json!(value), arg_type).unwrap();
+        conn.query_row("SELECT CAST(? AS VARCHAR)", [v], |r| {
+            r.get::<usize, String>(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn date_and_time_args_bind_as_given() {
+        assert_eq!(bound_as_text("2024-03-15", "date"), "2024-03-15");
+        assert_eq!(bound_as_text("1969-12-31", "date"), "1969-12-31");
+        assert_eq!(bound_as_text("12:34:56", "time"), "12:34:56");
+        assert_eq!(bound_as_text("23:59:59.25", "time"), "23:59:59.25");
+        assert!(json_value_to_duckdb_value(&serde_json::json!("noon"), "time").is_err());
+    }
 }

@@ -34,6 +34,7 @@
 		workspaceSettingsSectionId
 	} from '$lib/components/workspaceSettings/workspaceSettingsSections'
 	import {
+		FolderService,
 		OauthService,
 		SlackAgentsService,
 		WorkspaceService,
@@ -210,6 +211,23 @@
 		() => (slackAgents ? $workspaceStore : undefined),
 		async (workspace) =>
 			workspace ? await SlackAgentsService.getSlackAgentsStatus({ workspace }) : undefined
+	)
+
+	// Anyone the slack_bot folder is shared with, past the groups Windmill itself grants it to,
+	// can read the bot token.
+	const SLACK_BOT_PRODUCT_GROUPS = ['g/slack', 'g/error_handler', 'g/variable_expiration_handler']
+	const slackBotTokenReaders = resource(
+		() => (slack_team_name && $workspaceStore ? $workspaceStore : undefined),
+		async (workspace) => {
+			if (!workspace) return []
+			try {
+				const folder = await FolderService.getFolder({ workspace, name: 'slack_bot' })
+				const names = [...folder.owners, ...Object.keys(folder.extra_perms ?? {})]
+				return [...new Set(names)].filter((n) => !SLACK_BOT_PRODUCT_GROUPS.includes(n))
+			} catch {
+				return []
+			}
+		}
 	)
 
 	// Keep slackAppType and useCustomSlackApp in sync
@@ -2070,6 +2088,14 @@
 											{/if}
 										{/snippet}
 									</ConnectionSection>
+									{#if slack_team_name && slackBotTokenReaders.current?.length}
+										<Alert type="warning" title="The Slack bot token is shared beyond Windmill's own groups">
+											The <a href="/folders#f/slack_bot">slack_bot</a> folder, which holds this
+											workspace's Slack bot token, is also shared with
+											{slackBotTokenReaders.current.join(', ')}. Remove them from the folder unless
+											they need to use the bot token.
+										</Alert>
+									{/if}
 									{#if slack_team_name && $workspaceStore}
 										<SlackChannelAgents workspace={$workspaceStore} />
 									{/if}
