@@ -4653,10 +4653,25 @@ async fn resolve_azure_devops_url(
     Ok(url.replace(placeholder, &token))
 }
 
+fn collect_value_refs<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::String(s)
+            if s.starts_with("$var:") || s.starts_with("$jsonvar:") || s.starts_with("$res:") =>
+        {
+            out.push(s)
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_value_refs(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| collect_value_refs(x, out)),
+        _ => {}
+    }
+}
+
 /// A resource value may only hold `$var:`/`$res:` references its writer can resolve. Some
 /// resources are resolved by the workspace rather than a user (those named in the workspace
 /// settings, and what they reference in turn), so the check runs on every write of a value,
 /// not only on what the write adds: a kept reference rides along with the rest of the value.
+/// A reference to a path that does not exist yet is allowed where the writer could create it,
+/// so nothing created there later is out of the writer's reach.
 pub async fn authorize_value_references(
     authed: &ApiAuthed,
     db: &DB,
@@ -4671,22 +4686,56 @@ pub async fn authorize_value_references(
     if authed.is_admin {
         return Ok(());
     }
+    let mut refs = vec![];
+    collect_value_refs(value, &mut refs);
+    if refs.is_empty() {
+        return Ok(());
+    }
     let dba = DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
-    let used_job_context = std::sync::atomic::AtomicBool::new(false);
-    transform_json_value_tracked(
-        &dba,
-        w_id,
-        value.clone(),
-        &None,
-        None,
-        0,
-        &used_job_context,
-        Some(path),
-    )
-    .await
-    .map_err(|e| {
-        Error::PermissionDenied(format!("Cannot resolve a reference in the value: {e}"))
-    })?;
+    for r in refs {
+        let used_job_context = std::sync::atomic::AtomicBool::new(false);
+        let Err(e) = transform_json_value_tracked(
+            &dba,
+            w_id,
+            serde_json::Value::String(r.to_string()),
+            &None,
+            None,
+            0,
+            &used_job_context,
+            Some(path),
+        )
+        .await
+        else {
+            continue;
+        };
+        let (kind, ref_path) = r.split_once(':').unwrap_or_default();
+        let exists = if kind == "$res" {
+            sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
+                ref_path,
+                w_id
+            )
+            .fetch_one(db)
+            .await?
+        } else {
+            sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                ref_path,
+                w_id
+            )
+            .fetch_one(db)
+            .await?
+        };
+        let creatable = exists == Some(false)
+            && windmill_api_auth::require_rename_destination_writer(authed, ref_path, w_id, db)
+                .await
+                .is_ok();
+        if !creatable {
+            return Err(Error::PermissionDenied(format!(
+                "Cannot resolve a reference in the value: {e}"
+            )));
+        }
+    }
     Ok(())
 }
 

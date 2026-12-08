@@ -1266,6 +1266,35 @@ async fn test_resource_value_references_follow_writer_reads(
     .await?;
     assert_eq!(resp.status(), 403, "kept reference: {}", resp.text().await?);
 
+    // A reference to a path that does not exist yet is allowed only where the writer could
+    // create it.
+    let ahead = json!({ "value": { "conn": "$res:u/test-user-2/later" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        ahead,
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "own missing path: {}",
+        resp.text().await?
+    );
+    let squat = json!({ "value": { "password": "$var:u/test-user/later" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        squat,
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "other's missing path: {}",
+        resp.text().await?
+    );
+
     let plain = json!({ "value": { "host": "b", "password": "y" } });
     let resp = post(
         "SECRET_TOKEN_2",
