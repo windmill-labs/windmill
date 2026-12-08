@@ -791,6 +791,7 @@ export const settings: Record<string, Setting[]> = {
 			key: 'trusted_keyless_storage_resources',
 			fieldType: 'trusted_keyless_storage_resources',
 			storage: 'setting',
+			ee_only: '',
 			hideInQuickSetup: true
 		}
 	],

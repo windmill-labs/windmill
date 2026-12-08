@@ -7,9 +7,10 @@
 
 	interface Props {
 		values: Writable<Record<string, any>>
+		disabled?: boolean
 	}
 
-	let { values }: Props = $props()
+	let { values, disabled = false }: Props = $props()
 
 	const KEY = 'trusted_keyless_storage_resources'
 
@@ -65,13 +66,14 @@
 		<div class="flex items-center gap-2">
 			<TextInput
 				bind:value={row.entry}
-				inputProps={{ placeholder: 'workspace_id:f/storage/*', 'aria-label': 'Entry' }}
+				inputProps={{ placeholder: 'workspace_id:f/storage/*', 'aria-label': 'Entry', disabled }}
 			/>
 			<Button
 				variant="subtle"
 				unifiedSize="xs"
 				startIcon={{ icon: X }}
 				iconOnly
+				{disabled}
 				aria-label="Remove entry"
 				onclick={() => rows.splice(i, 1)}
 			/>
@@ -82,6 +84,7 @@
 			variant="default"
 			unifiedSize="sm"
 			startIcon={{ icon: Plus }}
+			{disabled}
 			onclick={() => rows.push({ id: nextId++, entry: '' })}
 		>
 			Add entry
@@ -90,6 +93,7 @@
 	<Toggle
 		size="xs"
 		bind:checked={requireListingForAdmins}
+		{disabled}
 		options={{
 			right: 'Workspace admins need a listed entry too',
 			rightTooltip:

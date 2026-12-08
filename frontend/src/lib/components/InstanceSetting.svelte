@@ -649,7 +649,7 @@
 				{:else if setting.fieldType == 'agent_workload_identity_issuers'}
 					<AgentWorkloadIdentityIssuers {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'trusted_keyless_storage_resources'}
-					<TrustedKeylessStorageResources {values} />
+					<TrustedKeylessStorageResources {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'mcp_external_idp'}
 					<McpExternalIdp {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'instance_ip_allowlist'}
