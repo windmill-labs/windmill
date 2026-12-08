@@ -2324,6 +2324,42 @@ fn leading_url(s: &str) -> &str {
         .unwrap_or(s.len())]
 }
 
+/// The name a worker before 1.902.3 gave a pinned requirement's wheel entry, which it kept in
+/// the version directory: the line without its spaces, which is also its object-store tarball
+/// name. Only `name==version` lines: an entry for any other line could be shared by distinct
+/// requirements that wrote the same name once stripped, so it is not trusted.
+fn legacy_wheel_dir_name(req: &str) -> Option<String> {
+    let name = req.replace(' ', "");
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-=[],".contains(c));
+    let pinned = name
+        .split_once("==")
+        .is_some_and(|(n, v)| !n.is_empty() && !v.is_empty() && !v.contains('='));
+    (plain && pinned).then_some(name)
+}
+
+/// A complete entry for `req` in a cache warmed before 1.902.3 (an image, a volume). It is
+/// read from there, never written or repaired.
+async fn verified_legacy_wheel_entry(
+    py_version: &PyV,
+    req: &str,
+    ws_dir_suffix: &str,
+) -> Option<String> {
+    let name = legacy_wheel_dir_name(req)?;
+    let p = cache_entry_path(
+        &py_version.to_cache_dir(false),
+        &format!("{name}{ws_dir_suffix}"),
+    )
+    .ok()?;
+    metadata(format!("{p}/.valid.windmill")).await.ok()?;
+    if !VERIFIED_VENVS.lock().await.contains(&p) {
+        verify_wheel_record(&p).await.ok()?;
+        VERIFIED_VENVS.lock().await.insert(p.clone());
+    }
+    Some(p)
+}
+
 /// The wheel cache directory name of one lockfile requirement, after checking it is one: a
 /// package name, then optional extras and either version specifiers, `@ <url>` or an
 /// environment marker; or a bare URL. A requirement pinned to one version (`name==version`,
@@ -2972,6 +3008,11 @@ pub async fn handle_python_reqs(
                     req_with_penv.push((req.to_string(), venv_p));
                 }
             }
+        } else if let Some(legacy_p) =
+            verified_legacy_wheel_entry(&py_version, req, &ws_dir_suffix).await
+        {
+            req_paths.push(legacy_p);
+            in_cache.push(req.to_string());
         } else {
             // There is no valid or no wheel at all. Regardless of if there is content or not, we will overwrite it with --reinstall flag
             req_with_penv.push((req.to_string(), venv_p));
@@ -3183,6 +3224,8 @@ pub async fn handle_python_reqs(
         let w_id = w_id.to_owned();
         let req = req.clone();
         let venv_p = venv_p.clone();
+        #[cfg(all(feature = "enterprise", feature = "parquet"))]
+        let ws_dir_suffix = ws_dir_suffix.clone();
         let counter_arc = counter_arc.clone();
         let pip_indexes = pip_indexes.clone();
         let py_path = py_path.clone();
@@ -3304,7 +3347,17 @@ pub async fn handle_python_reqs(
                     tokio::select! {
                         // Cancel was called on the job
                         _ = kill_rx.recv() => return Err(Error::from(anyhow::anyhow!("S3 pull was canceled"))),
-                        pull = pull_from_tar(os, venv_p.clone(), py_version.to_cache_dir_top_level(false), None, false) => {
+                        pull = async {
+                            let lang = py_version.to_cache_dir_top_level(false);
+                            let pulled = pull_from_tar(os.clone(), venv_p.clone(), lang.clone(), None, false).await;
+                            // A tarball pushed before 1.902.3 is named after the legacy entry.
+                            match legacy_wheel_dir_name(&req).map(|n| format!("{n}{ws_dir_suffix}")) {
+                                Some(legacy) if pulled.is_err() && venv_p.rsplit('/').next() != Some(legacy.as_str()) => {
+                                    pull_from_tar(os, venv_p.clone(), lang, Some(legacy), false).await
+                                }
+                                _ => pulled,
+                            }
+                        } => {
                             if let Err(e) = pull {
                                 tracing::info!(
                                     workspace_id = %w_id,
@@ -4076,6 +4129,24 @@ mod tests {
             let dir = super::wheel_dir_name(req).unwrap();
             let name = req.split(['>', '=', '[']).next().unwrap();
             assert!(dir.starts_with(&format!("{name}@")), "{req} -> {dir}");
+        }
+    }
+
+    #[test]
+    fn legacy_wheel_names_only_for_pinned_lines() {
+        let name = super::legacy_wheel_dir_name;
+        assert_eq!(name("six==1.16.0").as_deref(), Some("six==1.16.0"));
+        assert_eq!(name("PyYAML == 6.0.1").as_deref(), Some("PyYAML==6.0.1"));
+        assert_eq!(name("a[x,y]==1").as_deref(), Some("a[x,y]==1"));
+        for req in [
+            "six",
+            "six>=1",
+            "six===1.0",
+            "a @ https://h.example/a.whl",
+            "a==1 ; python_version < '3.9'",
+            "global-site-packages",
+        ] {
+            assert_eq!(name(req), None, "{req}");
         }
     }
 

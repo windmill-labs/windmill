@@ -1258,6 +1258,42 @@ async fn git_ssh_identity_files(job_dir: &str) -> Vec<String> {
     files
 }
 
+/// The `[galaxy]` and `[galaxy_server.<name>]` sections of an `ansible.cfg`: which Galaxy
+/// servers to use and their tokens, and none of the paths `[defaults]` sets. Any line opening
+/// with `[` ends a kept section, as configparser reads `[defaults] ; c` or `[DEFAULT]x` as
+/// headers too; a kept header is written back bare, so it cannot continue the line before it.
+fn galaxy_server_sections(cfg: &str) -> String {
+    let mut keep = false;
+    let mut out = String::new();
+    for line in cfg.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            keep = false;
+            if line.starts_with('[') {
+                if let Some((section, rest)) = trimmed[1..].split_once(']') {
+                    let rest = rest.trim_start();
+                    let section = section.trim();
+                    if (rest.is_empty() || rest.starts_with([';', '#']))
+                        && (section == "galaxy"
+                            || section
+                                .strip_prefix("galaxy_server.")
+                                .is_some_and(|name| !name.is_empty() && !name.contains('[')))
+                    {
+                        keep = true;
+                        out.push_str(&format!("[{section}]\n"));
+                    }
+                }
+            }
+            continue;
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// `ansible-galaxy <args>` with the worker's settings only: a config the worker writes in a
 /// staging dir of its own (ansible requires the file to exist and end in `.cfg`, so
 /// `/dev/null` does not do) and, when given, the requirements as `-r`. With sandboxing on it
@@ -1274,12 +1310,21 @@ async fn galaxy_command(
     let (roles_dir, collections_dir) = galaxy_install_dirs(job_dir);
     ensure_plain_dir(&roles_dir)?;
     ensure_plain_dir(&collections_dir)?;
+    let job_cfg = format!("{job_dir}/ansible.cfg");
+    let job_galaxy_servers = if is_sandboxing_enabled() {
+        crate::common::read_regular_file(&job_cfg)
+            .await
+            .map(|cfg| galaxy_server_sections(&cfg))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     write_file(
         &staging.path,
         "ansible.cfg",
         &format!(
             "[defaults]\ncollections_path = {job_dir}\nroles_path = {roles_dir}\n\
-             home = {0}/home\nlocal_tmp = {0}/home/tmp\n",
+             home = {0}/home\nlocal_tmp = {0}/home/tmp\n{job_galaxy_servers}",
             staging.path
         ),
     )?;
@@ -1328,7 +1373,7 @@ async fn galaxy_command(
     };
     // Without the sandbox, an `ansible.cfg` the job placed in its dir (its Galaxy servers and
     // tokens, through `files:`) is the one galaxy reads, as ansible does in its working dir.
-    let job_cfg = format!("{job_dir}/ansible.cfg");
+    // In nsjail, only its Galaxy server sections are carried into the worker's config above.
     let config = if !sandbox_checks_apply() && std::path::Path::new(&job_cfg).is_file() {
         job_cfg
     } else {
@@ -3119,6 +3164,30 @@ async fn get_resource_or_variable_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn galaxy_server_sections_keep_only_galaxy_servers() {
+        let cfg = "[defaults]\nroles_path = /etc/roles\n\n[galaxy]\nserver_list = priv\n\n\
+                   [galaxy_server.priv]\nurl = https://hub.example/api/\ntoken = t\n\
+                   [ssh_connection]\npipelining = True\n";
+        assert_eq!(
+            galaxy_server_sections(cfg),
+            "[galaxy]\nserver_list = priv\n\n[galaxy_server.priv]\n\
+             url = https://hub.example/api/\ntoken = t\n"
+        );
+        for cfg in [
+            "[galaxy]\nserver_list = priv\n[defaults] ; c\nlog_path = /x\n",
+            "[galaxy]\nserver_list = priv\n[DEFAULT]x\nlog_path = /x\n",
+            "[galaxy]\nserver_list = priv\n  [defaults]\nlog_path = /x\n",
+            "  [galaxy]\nlog_path = /x\n[galaxy_server.]\nlog_path = /x\n",
+        ] {
+            assert!(!galaxy_server_sections(cfg).contains("log_path"), "{cfg:?}");
+        }
+        assert_eq!(
+            galaxy_server_sections("[galaxy] ; servers\nserver_list = priv\n"),
+            "[galaxy]\nserver_list = priv\n"
+        );
+    }
 
     fn no_job_envs() -> HashMap<String, String> {
         HashMap::new()
