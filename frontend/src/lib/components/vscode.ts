@@ -12,6 +12,8 @@ import {
 } from 'monaco-languageclient/vscodeApiWrapper'
 import getLanguagesServiceOverride from '@codingame/monaco-vscode-languages-service-override'
 import { getCssColor } from '$lib/utils'
+import { isOpaqueOrigin } from '$lib/opaqueOrigin'
+import extensionHostWorkerUrl from '@codingame/monaco-vscode-api/workers/extensionHost.worker?worker&url'
 
 // Monaco theme name matching the current document theme (light / dark / GitHub dark variant).
 export function getEditorTheme(): string {
@@ -22,10 +24,36 @@ export function getEditorTheme(): string {
 	return getAppliedDarkModeVariant() === 'github' ? 'github-dark' : 'nord'
 }
 
+// An opaque-origin document (an app in its sandbox iframe) may only start a worker from a
+// URL of its own origin: run each worker module through a blob that imports it. The blob is a
+// classic worker because Chromium refuses a blob module worker there. Messages are held until
+// the module has loaded, as a module worker's are: the module only listens once evaluated.
+class OpaqueOriginWorker extends globalThis.Worker {
+	constructor(url: string | URL, options?: WorkerOptions) {
+		const src = `const held = [], hold = (e) => (e.stopImmediatePropagation(), held.push(e))
+addEventListener('message', hold)
+import(${JSON.stringify(new URL(url, location.href).href)}).then(() => {
+	removeEventListener('message', hold)
+	for (const e of held) dispatchEvent(new MessageEvent('message', { data: e.data, ports: e.ports }))
+}, (e) => setTimeout(() => { throw e }))`
+		super(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), {
+			name: options?.name
+		})
+	}
+}
+
 export function buildWorkerDefinition() {
 	const envEnhanced = getEnhancedMonacoEnvironment()
+	// VS Code's extension-host iframe starts this worker itself (through a blob of its own),
+	// from the URL it asks for here.
+	envEnhanced.getWorkerUrl = (_moduleId: string, label: string) =>
+		label === 'extensionHostWorkerMain' ? extensionHostWorkerUrl : undefined
+	envEnhanced.getWorkerOptions = (_moduleId: string, label: string) =>
+		label === 'extensionHostWorkerMain' ? { type: 'module' } : undefined
 	const getWorker = (moduleId: string, label: string) => {
 		console.log(`getWorker: moduleId: ${moduleId} label: ${label}`)
+		// Shadows the global so the calls below keep the `new Worker(new URL(...))` form Vite bundles.
+		const Worker = isOpaqueOrigin() ? OpaqueOriginWorker : globalThis.Worker
 
 		let selector = label
 
@@ -150,7 +178,9 @@ export async function initializeVscode(caller?: string, htmlContainer?: HTMLElem
 					})
 				},
 				advanced: {
-					enableExtHostWorker: true
+					// The extension host's iframe starts a module blob worker, which Chromium refuses
+					// in a sandboxed app's frame; no extension is registered, so nothing is lost.
+					enableExtHostWorker: !isOpaqueOrigin()
 				},
 				monacoWorkerFactory: buildWorkerDefinition
 			})
