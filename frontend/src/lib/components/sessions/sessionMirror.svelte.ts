@@ -59,6 +59,7 @@ import {
 	jsonBytes,
 	operationsOf,
 	planSessionPush,
+	sessionFromHead,
 	splitEntry,
 	storageName,
 	type ChatSnapshot,
@@ -1174,9 +1175,9 @@ function unpackBackup(
 			sync: MirrorSyncState
 	  }
 	| undefined {
-	const head = asRecord(backup.head)
-	if (!head || head.id !== backup.id || head.workspace_id !== ws) return undefined
-	if (typeof head.createdAt !== 'number') return undefined
+	const rawHead = asRecord(backup.head)
+	const head = rawHead && sessionFromHead(rawHead, { id: backup.id, workspaceId: ws })
+	if (!head) return undefined
 	const chats: StoredChat[] = []
 	for (const c of backup.chats) {
 		const record = asRecord(c.record)
@@ -1207,7 +1208,7 @@ function unpackBackup(
 	).filter((v) => asRecord(v) && itemIds.has(v.artifactId) && typeof v.key === 'string')
 	const active = chats.find((c) => c.id === head.chatId)
 	const session: Session = {
-		...(head as unknown as Session),
+		...head,
 		// Everything in the backup has been read here: no unread badge, and the last
 		// activity is the backup's own time.
 		lastSeenCount: active?.displayMessages.length ?? 0,

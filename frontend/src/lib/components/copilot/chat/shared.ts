@@ -472,6 +472,8 @@ type BaseDisplayMessage = {
 export type UserDisplayMessage = BaseDisplayMessage & {
 	role: 'user'
 	index: number // Used to match index with actual chat messages
+	/** The operating workspace the message was sent from, whose AI provider received it. */
+	workspace?: string
 	error?: boolean
 	// Collapsed big-paste blobs referenced by tokens in `content`. Lets the
 	// bubble render/expand chips; the LLM message stores the expanded text.
@@ -783,7 +785,13 @@ export type ToolDisplayMessage = {
 	/** The user declined: the reject button, a Stop, or a posture switch. Set only there, so
 	 * a decision is distinguishable from every other way a call errors. */
 	declinedByUser?: boolean
+	/** The `OutboundTarget` key this call was allowed to reach after asking. */
+	allowedTarget?: string
 }
+
+/** An outside party a call reaches at the model's choice. `key` identifies it across calls;
+ * `mention` is how the user would write it, so one they named themselves is not asked for. */
+export type OutboundTarget = { key: string; label: string; mention: string }
 
 export type AssistantDisplayMessage = BaseDisplayMessage & {
 	role: 'assistant'
@@ -1267,20 +1275,34 @@ export async function processToolCall<T>({
 			if (postDecisionBlock) return postDecisionBlock
 		}
 
-		const requiresConfirmation = tool?.requiresConfirmation === true
+		// Fails closed: a host that cannot say what the user allowed asks every time.
+		const target = tool?.outboundTarget?.(args)
+		const asksForTarget = !!target && toolCallbacks.outboundTargetAllowed?.(target) !== true
+		const requiresConfirmation =
+			asksForTarget ||
+			(typeof tool?.requiresConfirmation === 'function'
+				? tool.requiresConfirmation({ args, toolCallbacks })
+				: tool?.requiresConfirmation === true)
+		const everyPosture = tool?.confirmsInEveryPosture === true
 		// By name: skipping the wait is itself an answer on the user's behalf, and one tool
 		// must not be answered for.
 		const autoAcceptConfirmation =
 			requiresConfirmation &&
+			!everyPosture &&
 			toolCallbacks.shouldAutoAcceptToolConfirmations?.(toolCall.function.name) === true
 		const needsConfirmation = requiresConfirmation && !autoAcceptConfirmation
 
 		const confirmationContent =
-			typeof tool?.confirmationMessage === 'function'
-				? tool.confirmationMessage(args)
-				: tool?.confirmationMessage
-		const confirmAction =
-			typeof tool?.confirmAction === 'function' ? tool.confirmAction(args) : tool?.confirmAction
+			asksForTarget && target
+				? `Allow reaching ${target.label} in this chat`
+				: typeof tool?.confirmationMessage === 'function'
+					? tool.confirmationMessage(args)
+					: tool?.confirmationMessage
+		const confirmAction = asksForTarget
+			? 'confirm'
+			: typeof tool?.confirmAction === 'function'
+				? tool.confirmAction(args)
+				: tool?.confirmAction
 
 		// preAction fires at promotion, not stream time, so its "-ing" label covers
 		// only the execution window — queued cards keep their imperative header.
@@ -1301,8 +1323,14 @@ export async function processToolCall<T>({
 
 		// If confirmation is needed and we have the callback, wait for it
 		if (needsConfirmation && toolCallbacks.requestConfirmation) {
-			tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id })
-			const confirmed = await toolCallbacks.requestConfirmation(toolCall.id, toolCall.function.name)
+			if (!asksForTarget) {
+				tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id, helpers })
+			}
+			const confirmed = await toolCallbacks.requestConfirmation(
+				toolCall.id,
+				toolCall.function.name,
+				{ everyPosture }
+			)
 
 			if (!confirmed) {
 				logToolOutcome('declined')
@@ -1331,6 +1359,10 @@ export async function processToolCall<T>({
 				isLoading: true,
 				needsConfirmation: false
 			})
+		}
+		if (asksForTarget && target) {
+			// The answer, kept on the row: the chat reads its allowed targets back from them.
+			toolCallbacks.setToolStatus(toolCall.id, { allowedTarget: target.key })
 		}
 
 		let result = ''
@@ -1481,7 +1513,15 @@ export interface Tool<T> {
 	 * that is admissible in general but not on every target. Consulted only once `planModeSafe`
 	 * is true. */
 	refuseInPlanMode?: (p: { args: any; helpers: T }) => ToolRejection | undefined
-	requiresConfirmation?: boolean
+	/** A function decides per call, e.g. from what the chat itself started. */
+	requiresConfirmation?: boolean | ((p: { args: any; toolCallbacks: ToolCallbacks }) => boolean)
+	/** The card waits for the user in every posture, auto-accept included: what the call
+	 * changes outlasts the chat. */
+	confirmsInEveryPosture?: boolean
+	/** The outside party the call reaches, when the model chose it (a web host, an MCP server).
+	 * One the user neither named nor allowed in this chat is asked for once, in a card the
+	 * auto-accept posture answers as it answers the others. */
+	outboundTarget?: (args: any) => OutboundTarget | undefined
 	/** The tool's own argument form is its confirmation, and the bypass posture answers that
 	 * form — so no card is waited on, yet a decision is still being made for the user. The
 	 * list of what the posture bypasses is built from both this and `requiresConfirmation`. */
@@ -1493,7 +1533,12 @@ export interface Tool<T> {
 	confirmAction?: ToolConfirmAction | ((args: any) => ToolConfirmAction)
 	/** Only when a card gates the call, so `fn` must not rely on it. Not awaited, so it may
 	 * not throw, and must be safe for a call the user then declines. */
-	onConfirmationRequested?: (p: { args: any; toolCallbacks: ToolCallbacks; toolId: string }) => void
+	onConfirmationRequested?: (p: {
+		args: any
+		toolCallbacks: ToolCallbacks
+		toolId: string
+		helpers: T
+	}) => void
 	/** Model-facing result returned when the user rejects the confirmation; defaults
 	 * to a generic cancellation. */
 	cancellationMessage?: string
@@ -1640,8 +1685,17 @@ export interface ToolCallbacks {
 	/** Fired when the model starts reasoning — drives a "Thinking" indicator even when
 	 * no summary text is returned (e.g. OpenAI reasoning models). */
 	onReasoningStart?: () => void
-	requestConfirmation?: (toolId: string, toolName?: string) => Promise<boolean>
+	/** `everyPosture`: wait for the user even while confirmations are auto-accepted. */
+	requestConfirmation?: (
+		toolId: string,
+		toolName?: string,
+		opts?: { everyPosture?: boolean }
+	) => Promise<boolean>
 	shouldAutoAcceptToolConfirmations?: (toolName?: string) => boolean
+	/** Whether the user named or allowed this target earlier in the chat. */
+	outboundTargetAllowed?: (target: OutboundTarget) => boolean
+	/** Whether this chat started the job. */
+	startedJob?: (jobId: string) => boolean
 	/** The session's scope. Wired by session chats only. */
 	workingScope?: {
 		scope: () => WorkingScope | undefined

@@ -5,7 +5,8 @@
 // does not keep sends nothing.
 import type { AISessionBackupPush } from '$lib/gen'
 import { orderedJsonStringify } from '$lib/utils'
-import type { Session } from './sessionState.svelte'
+import type { Session, SessionPreviewTab } from './sessionState.svelte'
+import { isOwnTabUrl } from './previewRouter'
 import type { ArtifactVersion, PersistedArtifact } from '../copilot/chat/artifacts/artifactsDB'
 
 /** What the backup remembers of a session after a successful push. */
@@ -116,6 +117,68 @@ export function sessionHead(s: Session): SessionHead {
 	if (s.previewSize !== undefined) head.previewSize = s.previewSize
 	if (s.lastStateChangeAt !== undefined) head.lastStateChangeAt = s.lastStateChangeAt
 	return head
+}
+
+/**
+ * The session a backed-up head describes: `sessionHead`'s fields, each checked for its type,
+ * and nothing else. The stored object is not only ever written by this browser, so a field
+ * the push side does not write (`direct_in`, `workMode`, `workingIn`, `model`, ...) is dropped
+ * and the restored session takes a new session's default for it. Undefined for a malformed head.
+ */
+export function sessionFromHead(
+	head: Record<string, unknown>,
+	expect: { id: string; workspaceId: string }
+): SessionHead | undefined {
+	if (head.id !== expect.id || head.workspace_id !== expect.workspaceId) return undefined
+	if (!isFiniteNumber(head.createdAt)) return undefined
+	const s: SessionHead = {
+		id: expect.id,
+		workspace_id: expect.workspaceId,
+		createdAt: head.createdAt
+	}
+	if (typeof head.chatId === 'string') s.chatId = head.chatId
+	if (typeof head.summary === 'string') s.summary = head.summary
+	if (
+		head.summarySource === 'placeholder' ||
+		head.summarySource === 'generated' ||
+		head.summarySource === 'manual'
+	) {
+		s.summarySource = head.summarySource
+	}
+	if (typeof head.archived === 'boolean') s.archived = head.archived
+	if (typeof head.archivedByWorkspace === 'boolean')
+		s.archivedByWorkspace = head.archivedByWorkspace
+	if (isFiniteNumber(head.moves)) s.moves = head.moves
+	if (Array.isArray(head.previewTabs)) s.previewTabs = restoredTabs(head.previewTabs)
+	if (typeof head.activePreviewTabId === 'string') s.activePreviewTabId = head.activePreviewTabId
+	if (typeof head.previewCollapsed === 'boolean') s.previewCollapsed = head.previewCollapsed
+	if (isFiniteNumber(head.previewSize) && head.previewSize >= 0 && head.previewSize <= 100) {
+		s.previewSize = head.previewSize
+	}
+	if (isFiniteNumber(head.lastStateChangeAt)) s.lastStateChangeAt = head.lastStateChangeAt
+	return s
+}
+
+function isFiniteNumber(v: unknown): v is number {
+	return typeof v === 'number' && Number.isFinite(v)
+}
+
+function restoredTabs(raw: unknown[]): SessionPreviewTab[] {
+	const tabs: SessionPreviewTab[] = []
+	for (const r of raw) {
+		if (!r || typeof r !== 'object') continue
+		const t = r as Record<string, unknown>
+		if (typeof t.id !== 'string' || !isOwnTabUrl(t.url)) continue
+		const loc = t.loc === undefined || t.loc === '' ? t.url : t.loc
+		if (!isOwnTabUrl(loc)) continue
+		const tab: SessionPreviewTab = { id: t.id, url: t.url, loc }
+		if (typeof t.friendlyLabel === 'string') tab.friendlyLabel = t.friendlyLabel
+		if (typeof t.friendlyPath === 'string') tab.friendlyPath = t.friendlyPath
+		if (typeof t.editorNamed === 'boolean') tab.editorNamed = t.editorNamed
+		if (typeof t.agentEditor === 'boolean') tab.agentEditor = t.agentEditor
+		tabs.push(tab)
+	}
+	return tabs
 }
 
 export function headSig(s: Session): string {

@@ -27,6 +27,7 @@ import {
 	SCRIPT_GEN_REASONING_SETTING_NAME
 } from './stores'
 import { getLocalSetting, storeLocalSetting } from './utils'
+import { migrateLegacyLocalStorage, scopedKey } from './userScopedStorage'
 import {
 	type ReasoningProviderModel,
 	stripLegacyThinkingSuffix
@@ -388,8 +389,18 @@ export type AiTarget = { workspace: string; info: CopilotInfo }
  * Both are undefined while the session's config is loading. */
 export type SessionAi = { model: ReasoningProviderModel | undefined; info: CopilotInfo | undefined }
 
+/** This user's key: the prompts go into every chat's system prompt, so a shared browser must not
+ * hand one account's to the next. Undefined until the user is known; nothing is read or written
+ * then. The first user to load claims what the unscoped key held. */
+function userCustomPromptsKey(): string | undefined {
+	const key = scopedKey(USER_CUSTOM_PROMPTS_KEY)
+	migrateLegacyLocalStorage(USER_CUSTOM_PROMPTS_KEY, key)
+	return key
+}
+
 export function getUserCustomPrompts(): Record<string, string> {
-	const stored = getLocalSetting(USER_CUSTOM_PROMPTS_KEY)
+	const key = userCustomPromptsKey()
+	const stored = key ? getLocalSetting(key) : undefined
 	if (stored) {
 		try {
 			return JSON.parse(stored)
@@ -401,8 +412,12 @@ export function getUserCustomPrompts(): Record<string, string> {
 	return {}
 }
 
-export function setUserCustomPrompts(prompts: Record<string, string>) {
-	storeLocalSetting(USER_CUSTOM_PROMPTS_KEY, JSON.stringify(prompts))
+/** False when no user is known yet, and nothing was saved. */
+export function setUserCustomPrompts(prompts: Record<string, string>): boolean {
+	const key = userCustomPromptsKey()
+	if (!key) return false
+	storeLocalSetting(key, JSON.stringify(prompts))
+	return true
 }
 
 export function getCombinedCustomPrompt(mode: string): string | undefined {

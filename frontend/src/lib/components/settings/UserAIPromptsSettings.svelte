@@ -1,8 +1,7 @@
 <script lang="ts">
-	import { storeLocalSetting } from '$lib/utils'
 	import Button from '../common/button/Button.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import { getUserCustomPrompts } from '$lib/aiStore'
+	import { getUserCustomPrompts, setUserCustomPrompts } from '$lib/aiStore'
 	import Label from '../Label.svelte'
 	import AIPromptsModal from './AIPromptsModal.svelte'
 	import { ExternalLink, Settings } from 'lucide-svelte'
@@ -11,8 +10,6 @@
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 
-	const USER_CUSTOM_PROMPTS_KEY = 'userCustomAIPrompts'
-
 	const userCustomPrompts = getUserCustomPrompts()
 
 	let initialPrompts = $state({ ...userCustomPrompts })
@@ -20,7 +17,10 @@
 	let modalOpen = $state(false)
 
 	function save() {
-		storeLocalSetting(USER_CUSTOM_PROMPTS_KEY, JSON.stringify(customPrompts))
+		if (!setUserCustomPrompts($state.snapshot(customPrompts))) {
+			sendUserToast('Could not save: your account is still loading', true)
+			return
+		}
 		initialPrompts = { ...customPrompts }
 		sendUserToast('User AI prompts saved')
 	}

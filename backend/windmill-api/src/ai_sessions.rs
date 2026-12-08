@@ -24,8 +24,10 @@ use axum::{
     Extension, Json, Router,
 };
 use futures::{StreamExt, TryStreamExt};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use sha2::Sha256;
 use std::sync::Arc;
 use windmill_api_auth::is_effectively_unscoped;
 use windmill_api_workspaces::ai_session_backups::{
@@ -146,6 +148,8 @@ enum Read {
 struct Backend {
     store: Arc<dyn ObjectStore>,
     mc: WorkspaceCrypt,
+    /// The cipher objects written before `backup_crypts` existed are under: read, never written.
+    legacy_mc: Option<WorkspaceCrypt>,
     prefix: String,
     /// Name the storage and the generation the objects are under, for the browser's sync
     /// state: a row recorded against another storage or generation is stale, a removal is
@@ -224,8 +228,19 @@ impl Backend {
     }
 
     fn seal(&self, plaintext: &[u8]) -> Vec<u8> {
-        let format = backup_format(CipherFormat::current(), process_uptime());
-        self.mc.encrypt_bytes_in(plaintext, format)
+        let uptime = process_uptime();
+        let format = backup_format(CipherFormat::current(), uptime);
+        self.sealing_crypt(uptime)
+            .encrypt_bytes_in(plaintext, format)
+    }
+
+    /// A previous-release server reads only the older cipher: the derived one waits for it
+    /// to be rolled out, as `backup_format` does.
+    fn sealing_crypt(&self, uptime: std::time::Duration) -> &WorkspaceCrypt {
+        match &self.legacy_mc {
+            Some(legacy) if uptime < PREVIOUS_RELEASE_ROLLOUT_UPTIME => legacy,
+            _ => &self.mc,
+        }
     }
 
     /// Bytes written.
@@ -262,20 +277,25 @@ impl Backend {
             return Ok(Read::Grown);
         }
         let bytes = result.bytes().await.map_err(object_store_error_to_error)?;
-        // The objects are JSON and data URLs: a wrong key's output failing UTF-8 tells it
-        // apart beyond the cipher's padding check, which a wrong key passes now and then.
-        match self
-            .mc
-            .decrypt_bytes(&bytes)
-            .ok()
-            .and_then(|plaintext| String::from_utf8(plaintext).ok())
-        {
+        match self.open(&bytes) {
             Some(text) => Ok(Read::Text(text)),
             None => {
                 tracing::warn!("AI session backup object {key} does not decrypt for its reader");
                 Ok(Read::Foreign)
             }
         }
+    }
+
+    /// The objects are JSON and data URLs: a wrong key's output failing UTF-8 tells it apart
+    /// beyond the cipher's padding check, which a wrong key passes now and then.
+    fn open(&self, bytes: &[u8]) -> Option<String> {
+        std::iter::once(&self.mc)
+            .chain(self.legacy_mc.as_ref())
+            .find_map(|mc| {
+                mc.decrypt_bytes(bytes)
+                    .ok()
+                    .and_then(|plaintext| String::from_utf8(plaintext).ok())
+            })
     }
 
     async fn delete(&self, key: &ObjectPath) -> Result<()> {
@@ -529,17 +549,47 @@ async fn backend(authed: &ApiAuthed, db: &DB, w_id: &str) -> Result<Option<Backe
     // Keyed per user, not per workspace: anyone who can write the bucket could otherwise copy
     // another member's ciphertext under their own prefix and have `pull` decrypt it for them.
     let key = get_workspace_key(w_id, db).await?;
-    let mc = crypt_from_key_with_suffix(&key, &user);
+    let secret = windmill_common::jwt::JWT_SECRET.load();
+    let (mc, legacy_mc) = backup_crypts(&key, w_id, &user, &secret);
     let prefix = format!("{}/{user}", generation_prefix(w_id, generation));
     Ok(Some(Backend {
         store,
         mc,
+        legacy_mc,
         prefix,
         storage_id,
         generation,
         retention_days,
         fallback,
     }))
+}
+
+/// The cipher a user's backups are written with, and the one objects written before it are
+/// read with. The workspace key alone is readable by a workspace admin, who also holds the
+/// bucket, so the key also takes a part derived from the instance's own secret: only this
+/// server can then write an object the user's restore reads. Without that secret, the old one.
+fn backup_crypts(
+    key: &str,
+    w_id: &str,
+    user: &str,
+    secret: &str,
+) -> (WorkspaceCrypt, Option<WorkspaceCrypt>) {
+    let legacy = crypt_from_key_with_suffix(key, user);
+    if secret.is_empty() {
+        return (legacy, None);
+    }
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return (legacy, None);
+    };
+    mac.update(b"ai_session_backup\0");
+    mac.update(w_id.as_bytes());
+    mac.update(b"\0");
+    mac.update(user.as_bytes());
+    let derived = hex::encode(mac.finalize().into_bytes());
+    (
+        crypt_from_key_with_suffix(key, &format!("{user}{derived}")),
+        Some(legacy),
+    )
 }
 
 #[derive(Serialize)]
@@ -1453,6 +1503,7 @@ async fn sweep_workspace(
         let backend = Backend {
             store: store.clone(),
             mc: crypt_from_key_with_suffix(&key, user),
+            legacy_mc: None,
             prefix: user_prefix.to_string(),
             storage_id: storage_id.clone(),
             generation,
@@ -1647,6 +1698,41 @@ async fn push(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backups_read_the_older_cipher_and_write_one_it_cannot_read() {
+        let (mc, legacy_mc) = backup_crypts("workspace-key", "ws", "user-hash", "instance-secret");
+        let legacy = legacy_mc.clone().expect("a secret is set");
+        let backend = Backend {
+            store: Arc::new(windmill_object_store::object_store_reexports::InMemory::new()),
+            mc,
+            legacy_mc,
+            prefix: String::new(),
+            storage_id: String::new(),
+            generation: 0,
+            retention_days: None,
+            fallback: false,
+        };
+        let old = legacy.encrypt_bytes_in(b"{\"old\":1}", CipherFormat::V2);
+        assert_eq!(backend.open(&old).as_deref(), Some("{\"old\":1}"));
+        let early = backend
+            .sealing_crypt(PREVIOUS_RELEASE_ROLLOUT_UPTIME - std::time::Duration::from_secs(1))
+            .encrypt_bytes_in(b"{\"early\":1}", CipherFormat::LegacyCbc);
+        let read_early_by_legacy = legacy
+            .decrypt_bytes(&early)
+            .ok()
+            .and_then(|p| String::from_utf8(p).ok());
+        assert_eq!(read_early_by_legacy.as_deref(), Some("{\"early\":1}"));
+        let new = backend
+            .sealing_crypt(PREVIOUS_RELEASE_ROLLOUT_UPTIME)
+            .encrypt_bytes_in(b"{\"new\":1}", CipherFormat::V2);
+        assert_eq!(backend.open(&new).as_deref(), Some("{\"new\":1}"));
+        let read_by_legacy = legacy
+            .decrypt_bytes(&new)
+            .ok()
+            .and_then(|p| String::from_utf8(p).ok());
+        assert_ne!(read_by_legacy.as_deref(), Some("{\"new\":1}"));
+    }
 
     #[test]
     fn backups_are_written_in_gcm_only_once_the_previous_release_is_rolled_out() {

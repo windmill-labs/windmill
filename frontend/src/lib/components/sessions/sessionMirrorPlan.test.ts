@@ -4,6 +4,8 @@ import {
 	headSig,
 	jsonBytes,
 	planSessionPush,
+	sessionFromHead,
+	sessionHead,
 	splitEntry,
 	type ChatSnapshot,
 	type MirrorSyncState
@@ -210,5 +212,52 @@ describe('splitEntry', () => {
 			chats: Array.from({ length: 250 }, (_, i) => ({ id: `c${i}`, record: {} }))
 		}
 		expect(splitEntry(many, 1_000_000).map((p) => p.chats?.length)).toEqual([100, 100, 50])
+	})
+})
+
+describe('sessionFromHead', () => {
+	const expectFor = { id: 's1', workspaceId: 'ws' }
+
+	it('restores what the push side writes, and only that', () => {
+		const pushed = sessionHead(
+			session({
+				summary: 'title',
+				previewTabs: [{ id: 't1', url: '/scripts/get/f/a/b', loc: '/scripts/get/f/a/b' }],
+				activePreviewTabId: 't1',
+				previewSize: 40
+			})
+		)
+		const head = {
+			...pushed,
+			direct_in: 'ws',
+			workMode: 'build',
+			workingIn: [],
+			model: { provider: 'openai', model: 'x' }
+		}
+		expect(sessionFromHead(head, expectFor)).toEqual(pushed)
+	})
+
+	it('drops tabs that do not open in this app', () => {
+		const head = {
+			id: 's1',
+			workspace_id: 'ws',
+			createdAt: 1,
+			previewTabs: [
+				{ id: 'a', url: '/.//example.com', loc: '/.//example.com' },
+				{ id: 'b', url: '/flows/get/f/a/b', loc: 'https://example.com/' },
+				{ id: 'c', url: 'javascript:alert(1)' },
+				{ id: 'd', url: '/flows/get/f/a/b' }
+			]
+		}
+		expect(sessionFromHead(head, expectFor)?.previewTabs).toEqual([
+			{ id: 'd', url: '/flows/get/f/a/b', loc: '/flows/get/f/a/b' }
+		])
+	})
+
+	it('refuses a head for another session or workspace', () => {
+		expect(sessionFromHead({ id: 's1', workspace_id: 'other', createdAt: 1 }, expectFor)).toBe(
+			undefined
+		)
+		expect(sessionFromHead({ id: 's1', workspace_id: 'ws' }, expectFor)).toBe(undefined)
 	})
 })

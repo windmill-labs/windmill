@@ -25,6 +25,7 @@ import {
 	type Tool,
 	type ToolCallbacks,
 	type ToolDisplayMessage,
+	type OutboundTarget,
 	type UserQuestionDisplay,
 	type SecretRequest,
 	type SecretSubmission,
@@ -212,6 +213,7 @@ import { formatChatJobCompletion } from './datatableTools'
 import { loadMcpServers, type McpServer } from './global/mcpTools'
 import type { PipelineAIChatHelpers } from './pipeline/core'
 import { scopedKey, onUserChange, migrateLegacyLocalStorage } from '$lib/userScopedStorage'
+import { getWorkspaceRole } from '$lib/user'
 import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 import { AttachedFilesStore } from './files/attachedFiles.svelte'
 import { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
@@ -1006,7 +1008,7 @@ export class AIChatManager implements ChatViewHost {
 
 	private confirmationCallbacks = new Map<
 		string,
-		{ resolve: (value: boolean) => void; toolName?: string }
+		{ resolve: (value: boolean) => void; toolName?: string; everyPosture?: boolean }
 	>()
 	private userQuestionCallbacks = new Map<string, (choices: string[] | undefined) => void>()
 	// An open secret card. The manager runs its save, so it alone settles it: the card is a
@@ -2340,7 +2342,12 @@ export class AIChatManager implements ChatViewHost {
 	 * posture inverts that. Nor does a switch between Use and Use & build, which only the user
 	 * picks. Every accept path asks here rather than carrying its own copy. */
 	private autoAcceptsTool = (toolName: string | undefined) =>
-		toolName !== ENTER_PLAN_MODE_TOOL && !isWorkModeSwitchTool(toolName)
+		!this.#outsider && toolName !== ENTER_PLAN_MODE_TOOL && !isWorkModeSwitchTool(toolName)
+
+	/** The session operates a workspace its user is not a member of (an instance superadmin
+	 * visiting it): that workspace's admin chose the model answering, so nothing it asks for is
+	 * accepted unseen. */
+	#outsider = $state(false)
 
 	/** Asked before the confirmation wait is skipped, so a tool the posture will not answer
 	 * for still gets a card rather than running unasked. */
@@ -2348,14 +2355,41 @@ export class AIChatManager implements ChatViewHost {
 		this.autoAcceptToolConfirmationsActive && this.autoAcceptsTool(toolName)
 
 	// Request confirmation from user for a tool call
-	requestConfirmation = (toolId: string, toolName?: string): Promise<boolean> => {
-		if (this.autoAcceptToolConfirmationsActive) {
+	requestConfirmation = (
+		toolId: string,
+		toolName?: string,
+		opts?: { everyPosture?: boolean }
+	): Promise<boolean> => {
+		const everyPosture = opts?.everyPosture === true
+		if (this.autoAcceptToolConfirmationsActive && !everyPosture) {
 			return Promise.resolve(this.autoAcceptsTool(toolName))
 		}
 
 		return new Promise((resolve) => {
-			this.confirmationCallbacks.set(toolId, { resolve, toolName })
+			this.confirmationCallbacks.set(toolId, { resolve, toolName, everyPosture })
 		})
+	}
+
+	/** Allowed when the user wrote it in one of their own messages, or allowed it on an earlier
+	 * card of this chat. Read from the transcript, so it lasts as long as the chat does. */
+	outboundTargetAllowed = (target: OutboundTarget): boolean => {
+		const mention = target.mention.toLowerCase()
+		return this.displayMessages.some((m) =>
+			m.role === 'tool'
+				? m.allowedTarget === target.key
+				: m.role === 'user' && !!mention && m.content.toLowerCase().includes(mention)
+		)
+	}
+
+	startedJob = (jobId: string): boolean => this.backgroundJobs.some((j) => j.jobId === jobId)
+
+	/** The transcript was last sent from another workspace than the one operated now. A
+	 * transcript whose messages name no workspace predates the record and is not judged. */
+	#transcriptHeldElsewhere(): boolean {
+		if (this.messages.length === 0) return false
+		const last = this.displayMessages.findLast((m) => m.role === 'user')
+		const sentFrom = last?.role === 'user' ? last.workspace : undefined
+		return sentFrom !== undefined && sentFrom !== this.operatingWorkspace
 	}
 
 	requestScopeDecision = (toolId: string): Promise<ScopeDecision | undefined> =>
@@ -2395,10 +2429,11 @@ export class AIChatManager implements ChatViewHost {
 	}
 
 	private acceptPendingToolConfirmations = () => {
-		for (const { resolve, toolName } of this.confirmationCallbacks.values()) {
+		for (const [toolId, { resolve, toolName, everyPosture }] of this.confirmationCallbacks) {
+			if (everyPosture) continue
 			resolve(this.autoAcceptsTool(toolName))
+			this.confirmationCallbacks.delete(toolId)
 		}
-		this.confirmationCallbacks.clear()
 	}
 
 	private acceptPendingFlowEdits = (flowHelpers = this.flowAiChatHelpers) => {
@@ -3422,11 +3457,14 @@ export class AIChatManager implements ChatViewHost {
 			return
 		}
 		const generation = ++this.sessionAccessGeneration
-		const access = await resolveSessionAccess(workspace, {
-			direct: this.directIn === workspace
-		})
+		const [access, lookup] = await Promise.all([
+			resolveSessionAccess(workspace, { direct: this.directIn === workspace }),
+			getWorkspaceRole(workspace)
+		])
 		if (generation !== this.sessionAccessGeneration) return
-		this.sessionAccess = workspace === (this.operatingWorkspace ?? '') ? access : undefined
+		const current = workspace === (this.operatingWorkspace ?? '')
+		this.sessionAccess = current ? access : undefined
+		this.#outsider = current && lookup.kind === 'resolved' && !!lookup.user.non_member
 		if (this.mode === AIMode.GLOBAL) {
 			this.configureGlobalMode()
 		}
@@ -4118,6 +4156,17 @@ export class AIChatManager implements ChatViewHost {
 			sendUserToast('This action needs the AI chat. Start an AI session to continue.', true)
 			return
 		}
+		// Each workspace answers with its own AI provider: a conversation held in one is not sent
+		// on to another's. A session is pinned to its workspace; the side panel follows the
+		// workspace picker.
+		if (!this.isSessionChat && this.#transcriptHeldElsewhere()) {
+			if (options.resendReservationKey) {
+				sendUserToast('This conversation was held in another workspace: start a new chat.', true)
+				return false
+			}
+			await this.saveAndClear()
+			sendUserToast('Started a new chat: the previous one was held in another workspace.')
+		}
 		// The workspace hid the assistant: every entry point is gone from the UI, so a turn
 		// reaching here comes from a path that missed the gate and would stream unseen.
 		if (!this.isSessionChat && get(copilotInfo).workspaceDisabled) {
@@ -4427,6 +4476,7 @@ export class AIChatManager implements ChatViewHost {
 				files: files.length > 0 ? files : undefined,
 				synthetic: options.synthetic ? true : undefined,
 				workingIn: sentScope ? (sentScope.roots ? [...sentScope.roots] : null) : undefined,
+				workspace: this.operatingWorkspace,
 				index: this.messages.length // matching with actual messages index. not -1 because it's not yet added to the messages array
 			}
 		]
@@ -4879,6 +4929,7 @@ export class AIChatManager implements ChatViewHost {
 					...(this.mode === AIMode.GLOBAL
 						? {
 								onJobStarted: (job) => this.registerJob(job),
+								startedJob: this.startedJob,
 								onJobStatus: (jobId, update) => this.updateJob(jobId, update),
 								onJobDetached: (jobId) => this.markJobDetached(jobId),
 								folderInstructions: {
@@ -4905,6 +4956,7 @@ export class AIChatManager implements ChatViewHost {
 					},
 					requestConfirmation: this.requestConfirmation,
 					shouldAutoAcceptToolConfirmations: this.shouldAutoAcceptTool,
+					outboundTargetAllowed: this.outboundTargetAllowed,
 					isPlanModeActive: () => this.planModeActive,
 					onToolBlockedByPlanMode: this.planMode.noteBlockedTool,
 					isToolWithdrawn: this.isToolWithdrawn,

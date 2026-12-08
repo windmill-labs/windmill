@@ -593,7 +593,11 @@ describe('AIChatManager secret request', () => {
 			workspace: 'test_workspace',
 			path: 'u/a/s3',
 			label: 'S3',
-			resource: { type: 's3', value: {}, secretFields: [{ field: 'secretKey', label: 'Secret key' }] }
+			resource: {
+				type: 's3',
+				value: {},
+				secretFields: [{ field: 'secretKey', label: 'Secret key' }]
+			}
 		}
 		manager.displayMessages = [
 			{ role: 'tool', tool_call_id: 'call_l', content: '', isLoading: true, secretRequest: request }
@@ -608,7 +612,10 @@ describe('AIChatManager secret request', () => {
 		land({ path: 'u/a/s3', replaced: false, variables: ['u/a/s3'] })
 		await saved
 
-		expect([...(manager.modifiedItems ?? [])].sort()).toEqual(['resource:u/a/s3', 'variable:u/a/s3'])
+		expect([...(manager.modifiedItems ?? [])].sort()).toEqual([
+			'resource:u/a/s3',
+			'variable:u/a/s3'
+		])
 		expect(note).toHaveBeenCalledWith(expect.stringContaining('InvalidAccessKeyId'))
 	})
 })
@@ -1168,6 +1175,27 @@ describe('AIChatManager plan mode posture', () => {
 		expect(await writePending).toBe(true)
 	})
 
+	it('leaves a card kept for the user open through YOLO, before and after the switch', async () => {
+		const manager = sessionManager()
+		let before: boolean | undefined
+		void manager
+			.requestConfirmation('call_a', 'update_user_instructions', { everyPosture: true })
+			.then((v) => (before = v))
+		manager.setAutonomyMode(AIAutonomyMode.YOLO)
+		let after: boolean | undefined
+		void manager
+			.requestConfirmation('call_b', 'update_user_instructions', { everyPosture: true })
+			.then((v) => (after = v))
+		await Promise.resolve()
+		expect(before).toBeUndefined()
+		expect(after).toBeUndefined()
+		manager.handleToolConfirmation('call_a', true)
+		manager.handleToolConfirmation('call_b', false)
+		await Promise.resolve()
+		expect(before).toBe(true)
+		expect(after).toBe(false)
+	})
+
 	it('declines an enter_plan_mode that arrives after the switch to YOLO', async () => {
 		// The tool set is snapshotted per iteration, so a call can still arrive once the user
 		// has moved to YOLO. Driven through processToolCall rather than requestConfirmation
@@ -1689,6 +1717,29 @@ describe('AIChatManager queued messages', () => {
 		)
 		expect(anyImage).toBe(true)
 		mocks.tryGetCurrentModel.mockReturnValue(model)
+	})
+
+	it('starts a new chat rather than send a conversation held in another workspace', async () => {
+		replyWith('done')
+		const manager = createManager(createInputMock())
+		manager.mode = AIMode.GLOBAL
+		manager.displayMessages = [
+			{ role: 'user', content: 'earlier turn', index: 0, workspace: 'other' },
+			{ role: 'assistant', content: 'ok' }
+		]
+		manager.messages = [
+			{ role: 'user', content: 'earlier turn' },
+			{ role: 'assistant', content: 'ok' }
+		]
+
+		await manager.sendRequest({ instructions: 'follow-up' })
+
+		const sent = mocks.runChatLoop.mock.calls[0][0].messages
+		expect(JSON.stringify(sent)).not.toContain('earlier turn')
+		expect(manager.displayMessages.find((m) => m.role === 'user')).toMatchObject({
+			content: 'follow-up',
+			workspace: mocks.workspace
+		})
 	})
 
 	// Empty instructions are a valid image-only send; they must override, not

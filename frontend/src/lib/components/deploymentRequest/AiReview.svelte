@@ -188,7 +188,9 @@
 					? `An AI review of this workspace's changes, before deploying them to ${scope.parentWorkspaceId}`
 					: "An AI review of this workspace's drafts, before deploying them"
 			}, found ${one ? 'this issue' : 'these issues'}. Fix ${one ? 'it' : 'them'} here:\n\n${lines.join('\n')}`,
-			autoSend: true,
+			// Left in the composer, not sent: the findings are model text about someone else's
+			// changes, and sending them makes them the reviewer's own instructions.
+			autoSend: false,
 			beforeOpen: () =>
 				logFeatureUsage('deployment_request', 'ai_fix_in_session', {
 					key: one ? 'finding' : 'all'
