@@ -31,6 +31,11 @@
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import { goto } from '$app/navigation'
 	import { parseHttpUrl } from '$lib/navigationTarget'
+	import {
+		applyRawAppStorageOp,
+		rawAppStorageKey,
+		readRawAppStorage
+	} from '$lib/components/raw_apps/rawAppStorage'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
 	import { APP_TRUSTED_CONTEXT_KEY, EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
 	import { isOpaqueOrigin } from '../markupTrust'
@@ -586,23 +591,10 @@
 	// so one sandboxed app cannot read or clobber another's storage. Updated with
 	// per-key ops so concurrent frames of the same app merge instead of clobbering.
 	function lsKey(): string {
-		return `wm_apps_localstorage:${workspaceId ?? ''}:${appPath ?? ''}`
+		return rawAppStorageKey(workspaceId ?? '', appPath ?? '')
 	}
 	function readSharedLs(): Record<string, string> {
-		try {
-			return JSON.parse(localStorage.getItem(lsKey()) || '{}')
-		} catch (_) {
-			return {}
-		}
-	}
-	function applyLsOp(d: any) {
-		const s = readSharedLs()
-		if (d.op === 'set') s[d.key] = String(d.value)
-		else if (d.op === 'remove') delete s[d.key]
-		else if (d.op === 'clear') for (const k in s) delete s[k]
-		try {
-			localStorage.setItem(lsKey(), JSON.stringify(s))
-		} catch (_) {}
+		return readRawAppStorage(lsKey())
 	}
 
 	/** Same-origin pages a sandboxed app may send its viewer to: app views. */
@@ -629,7 +621,7 @@
 		} else if (e.data?.type === 'wm_ls_req') {
 			iframeEl?.contentWindow?.postMessage({ type: 'wm_ls_hydrate', data: readSharedLs() }, '*')
 		} else if (e.data?.type === 'wm_ls_op') {
-			applyLsOp(e.data)
+			applyRawAppStorageOp(lsKey(), e.data)
 		} else if (e.data?.type === 'wm_embed_hash') {
 			// Mirror the viewer's in-app hash + query onto our own URL (shareable
 			// deep links). Keep our pathname (an app can't rewrite the address bar
