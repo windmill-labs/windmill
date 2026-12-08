@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   FSFSElement,
-  gitDeployServerOptions,
+  gitDeployRestrictedOptions,
 } from "../src/commands/sync/sync.ts";
 import { assertPlainTargetInside } from "../src/utils/checkout_paths.ts";
 
@@ -31,16 +31,20 @@ beforeEach(() => {
 afterEach(() => rmSync(base, { recursive: true, force: true }));
 
 describe("assertPlainTargetInside", () => {
-  test("regular file and missing parents inside the checkout are accepted", async () => {
+  test("files, links and linked directories inside the checkout are accepted", async () => {
+    symlinkSync(join(root, "f", "app", "a.yaml"), join(root, "f", "link.yaml"));
+    symlinkSync(join(root, "f", "app"), join(root, "f", "alias"));
     await assertPlainTargetInside(root, join(root, "f", "app", "a.yaml"));
     await assertPlainTargetInside(root, join(root, "f", "new", "dir", "c.yaml"));
+    await assertPlainTargetInside(root, join(root, "f", "link.yaml"));
+    await assertPlainTargetInside(root, join(root, "f", "alias", "c.yaml"));
   });
 
-  test("target that is a link is rejected", async () => {
-    symlinkSync(join(root, "f", "app", "a.yaml"), join(root, "f", "link.yaml"));
+  test("a link resolving outside the checkout is rejected with its path", async () => {
+    symlinkSync(join(outside, "b.yaml"), join(root, "f", "out.yaml"));
     await expect(
-      assertPlainTargetInside(root, join(root, "f", "link.yaml")),
-    ).rejects.toThrow("symbolic link");
+      assertPlainTargetInside(root, join(root, "f", "out.yaml")),
+    ).rejects.toThrow(`${join(root, "f", "out.yaml")}: it is a symbolic link`);
   });
 
   test("target under a linked directory pointing outside is rejected", async () => {
@@ -70,28 +74,40 @@ describe("local walk", () => {
     return paths.sort();
   }
 
-  test("links to files outside the checkout and to directories are skipped", async () => {
+  test("only links resolving outside the checkout are skipped", async () => {
     symlinkSync(join(outside, "b.yaml"), join(root, "f", "out.yaml"));
     symlinkSync(outside, join(root, "f", "dir.raw_app"));
     symlinkSync(join(root, "f", "app", "a.yaml"), join(root, "f", "in.yaml"));
-    expect(await walk()).toEqual(["f/app/a.yaml", "f/in.yaml"]);
+    symlinkSync(join(root, "f", "app"), join(root, "f", "alias"));
+    expect(await walk()).toEqual(["f/alias", "f/app/a.yaml", "f/in.yaml"]);
   });
 });
 
-describe("gitDeployServerOptions", () => {
-  test("options read from wmill.yaml are not carried over", () => {
-    expect(
-      gitDeployServerOptions({ skipSecrets: true }),
-    ).toEqual({
-      includeKey: false,
-      includeSettings: false,
-      includeUsers: false,
-      includeGroups: false,
-      plainSecrets: false,
-      skipSecrets: true,
-    });
-    expect(
-      gitDeployServerOptions({ includeKey: true, includeUsers: true }),
-    ).toMatchObject({ includeKey: true, includeUsers: true, skipSecrets: false });
+describe("gitDeployRestrictedOptions", () => {
+  const none = {
+    includeKey: false,
+    includeSettings: false,
+    includeUsers: false,
+    includeGroups: false,
+  };
+
+  test("wmill.yaml may narrow what the repository's settings include", () => {
+    const r = gitDeployRestrictedOptions(
+      { includeUsers: false, includeGroups: true, skipSecrets: true },
+      {},
+      { ...none, includeUsers: true, includeGroups: true },
+    );
+    expect(r).toEqual({ options: {}, ignored: [] });
+  });
+
+  test("includes beyond the settings and plainSecrets are ignored with a warning", () => {
+    const r = gitDeployRestrictedOptions(
+      { includeKey: true, includeUsers: true, plainSecrets: true },
+      { includeUsers: true },
+      none,
+    );
+    expect(r.options).toEqual({ includeKey: false, plainSecrets: false });
+    expect(r.ignored).toHaveLength(2);
+    expect(r.ignored[0]).toContain("Ignoring 'includeKey: true' from wmill.yaml");
   });
 });

@@ -205,18 +205,48 @@ pub fn validate_git_ref(ref_name: &str) -> crate::error::Result<()> {
     Ok(())
 }
 
-/// Longest deployment message a git sync commit message keeps, in characters.
-pub const GIT_SYNC_MESSAGE_MAX_CHARS: usize = 2000;
+/// Default for [`git_sync_commit_message_max_chars`]. Git sync scripts before
+/// argument lists pass the whole message as one command-line argument, which
+/// Linux caps at 128 KiB: 20 000 characters stays below it in any encoding.
+pub const GIT_SYNC_MESSAGE_MAX_CHARS: usize = 20_000;
 
-/// The commit message a git sync job is given for a deployment: at most
-/// [`GIT_SYNC_MESSAGE_MAX_CHARS`] characters, line breaks and tabs kept, other
-/// control characters turned into spaces, and `"`, `` ` ``, `$` and `\` replaced
-/// by look-alikes. Repositories can pin a git sync script version that builds
-/// the commit command line from this text, so it carries none of those.
+/// Longest deployment message a git sync commit keeps, in characters:
+/// `GIT_SYNC_COMMIT_MESSAGE_MAX_CHARS` or [`GIT_SYNC_MESSAGE_MAX_CHARS`].
+pub fn git_sync_commit_message_max_chars() -> usize {
+    lazy_static::lazy_static! {
+        static ref MAX: usize = std::env::var("GIT_SYNC_COMMIT_MESSAGE_MAX_CHARS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(GIT_SYNC_MESSAGE_MAX_CHARS);
+    }
+    *MAX
+}
+
+/// The commit message of a deployment as written, `\r\n` made `\n`. A message
+/// longer than [`git_sync_commit_message_max_chars`] is cut there and ends with
+/// a line saying so.
+pub fn git_sync_commit_text(msg: &str) -> String {
+    let max = git_sync_commit_message_max_chars();
+    let msg = msg.replace("\r\n", "\n");
+    match msg.char_indices().nth(max) {
+        None => msg,
+        Some((cut, _)) => format!(
+            "{}\n\n[deployment message cut at {max} characters; set \
+             GIT_SYNC_COMMIT_MESSAGE_MAX_CHARS to keep more]",
+            &msg[..cut]
+        ),
+    }
+}
+
+/// [`git_sync_commit_text`] for git sync scripts that build the commit command
+/// line from it inside double quotes: control characters other than line
+/// breaks and tabs become spaces, and `"`, `` ` ``, `$` and `\` become
+/// look-alikes. Scripts that take the message as one argument read
+/// [`git_sync_commit_text`] instead.
 pub fn git_sync_commit_message(msg: &str) -> String {
-    msg.replace("\r\n", "\n")
+    git_sync_commit_text(msg)
         .chars()
-        .take(GIT_SYNC_MESSAGE_MAX_CHARS)
         .map(|c| match c {
             '\n' | '\t' => c,
             '"' | '`' => '\'',
@@ -235,23 +265,33 @@ fn git_sync_input_error(what: &str, value: &str, rule: &str) -> crate::error::Er
     ))
 }
 
-/// The characters a repository's branch, folder or directory name may hold for
-/// git sync: what a git sync script passes to git as a single word.
-fn is_git_sync_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | '=' | ',' | '@' | '%' | '-')
+/// Characters that end or extend a command in `sh`. Git sync scripts before
+/// argument lists join the repository settings and item paths into one `sh`
+/// command line unquoted, so these are what such a value must not hold.
+const SH_COMMAND_CHARS: &str = "` $ \" ' \\ ; | & < > ( )";
+
+fn has_sh_command_char(value: &str) -> bool {
+    value.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '`' | '$' | '"' | '\'' | '\\' | ';' | '|' | '&' | '<' | '>' | '(' | ')'
+            )
+    })
 }
 
-/// Checks the deployer a git sync job commits as.
+/// Checks the deployer a git sync job commits as. Older git sync scripts put
+/// `--author "<name> <email>"` in double quotes, where only these characters act.
 pub fn check_git_sync_author(username: &str, email: &str) -> crate::error::Result<()> {
     for (what, value) in [("author name", username), ("author email", email)] {
         if value
             .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '`' | '$' | '\\' | '<' | '>'))
+            .any(|c| c.is_control() || matches!(c, '"' | '`' | '$' | '\\'))
         {
             return Err(git_sync_input_error(
                 what,
                 value,
-                "it must not contain control characters or any of \" ` $ \\ < >",
+                "it must not contain control characters or any of \" ` $ \\",
             ));
         }
     }
@@ -260,34 +300,32 @@ pub fn check_git_sync_author(username: &str, email: &str) -> crate::error::Resul
 
 /// Checks the repository path of a deployed item, as git sync stages it.
 pub fn check_git_sync_item_path(path: &str) -> crate::error::Result<()> {
-    let rule = "it must be a relative path without control characters or any of \
-                ' \" ` $ \\ ; | & < > ( ) { } [ ] * ? !";
     if path.starts_with('-')
-        || path.starts_with(':')
         || path.starts_with('/')
         || path.split('/').any(|s| s == "..")
-        || path.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{'
-                        | '}' | '[' | ']' | '*' | '?' | '!'
-                )
-        })
+        || has_sh_command_char(path)
     {
-        return Err(git_sync_input_error("item path", path, rule));
+        return Err(git_sync_input_error(
+            "item path",
+            path,
+            &format!(
+                "it must be a relative path not starting with '-', without control characters \
+                 or any of {SH_COMMAND_CHARS}"
+            ),
+        ));
     }
     Ok(())
 }
 
-/// Checks a git ref a git sync job clones or fetches.
+/// Checks a git ref a git sync job clones or fetches. Whitespace is refused as
+/// well: an older script would pass the words after it to `git clone` as options.
 pub fn check_git_sync_ref(what: &str, value: &str) -> crate::error::Result<()> {
     validate_git_ref(value)?;
-    if !value.chars().all(is_git_sync_word_char) {
+    if has_sh_command_char(value) || value.chars().any(char::is_whitespace) {
         return Err(git_sync_input_error(
             what,
             value,
-            "it may only contain letters, digits and . _ / + = , @ % -",
+            &format!("it must not contain spaces or any of {SH_COMMAND_CHARS}"),
         ));
     }
     Ok(())
@@ -312,17 +350,17 @@ pub fn check_git_sync_repo(
     if !(local && crate::ssrf::local_git_remotes_allowed()) {
         validate_git_repo_url(&bare)?;
     }
-    if !bare
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | ':' | '/' | '@' | '%' | '+' | '=' | ',' | '-'))
-    {
-        return Err(crate::error::Error::BadRequest(
-            "Git sync cannot use this repository url: it may only contain letters, digits and \
-             . _ ~ : / @ % + = , - (percent-encode any other character)"
-                .to_string(),
-        ));
+    if has_sh_command_char(&bare) || bare.chars().any(char::is_whitespace) {
+        return Err(crate::error::Error::BadRequest(format!(
+            "Git sync cannot use this repository url: it must not contain spaces or any of \
+             {SH_COMMAND_CHARS} (percent-encode them)"
+        )));
     }
-    let name = bare.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or("");
+    let name = bare
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("");
     let name = name.strip_suffix(".git").unwrap_or(name);
     if name.is_empty() || name == "." || name == ".." || name.starts_with('-') {
         return Err(crate::error::Error::BadRequest(
@@ -336,12 +374,15 @@ pub fn check_git_sync_repo(
         if folder.starts_with('-')
             || folder.starts_with('/')
             || folder.split('/').any(|s| s == "..")
-            || !folder.chars().all(is_git_sync_word_char)
+            || has_sh_command_char(folder)
         {
             return Err(git_sync_input_error(
                 "folder",
                 folder,
-                "it must be a relative path of letters, digits and . _ / + = , @ % -",
+                &format!(
+                    "it must be a relative path not starting with '-', without control \
+                     characters or any of {SH_COMMAND_CHARS}"
+                ),
             ));
         }
     }
@@ -435,7 +476,10 @@ mod tests {
     #[test]
     fn commit_message_keeps_plain_text_and_line_breaks() {
         use super::git_sync_commit_message;
-        assert_eq!(git_sync_commit_message("Fix it\n\nwith details"), "Fix it\n\nwith details");
+        assert_eq!(
+            git_sync_commit_message("Fix it\n\nwith details"),
+            "Fix it\n\nwith details"
+        );
         assert_eq!(git_sync_commit_message("a\r\nb"), "a\nb");
     }
 
@@ -449,19 +493,40 @@ mod tests {
     }
 
     #[test]
-    fn commit_message_is_capped() {
-        use super::{git_sync_commit_message, GIT_SYNC_MESSAGE_MAX_CHARS};
-        let long = "\u{e9}".repeat(GIT_SYNC_MESSAGE_MAX_CHARS + 10);
-        assert_eq!(
-            git_sync_commit_message(&long).chars().count(),
-            GIT_SYNC_MESSAGE_MAX_CHARS
-        );
+    fn commit_text_is_kept_as_written_up_to_the_limit() {
+        use super::{git_sync_commit_text, GIT_SYNC_MESSAGE_MAX_CHARS};
+        for msg in [
+            "Fix \"quoted\" $HOME `x` a\\b",
+            "-leading dash",
+            "emoji \u{1F680} and accents \u{e9}\nsecond line\n\n\tindented",
+        ] {
+            assert_eq!(git_sync_commit_text(msg), msg);
+        }
+        let exact = "\u{e9}".repeat(GIT_SYNC_MESSAGE_MAX_CHARS);
+        assert_eq!(git_sync_commit_text(&exact), exact);
+        let long = format!("{exact}tail");
+        let cut = git_sync_commit_text(&long);
+        assert!(cut.starts_with(&exact));
+        assert!(cut.ends_with("set GIT_SYNC_COMMIT_MESSAGE_MAX_CHARS to keep more]"));
+    }
+
+    #[test]
+    fn commit_message_for_older_scripts_keeps_ordinary_text() {
+        use super::git_sync_commit_message;
+        for msg in [
+            "Fix it: it's done, 100% (really) & more; a|b <c> 'single'",
+            "-leading dash",
+            "emoji \u{1F680} and accents \u{e9}\nsecond line",
+        ] {
+            assert_eq!(git_sync_commit_message(msg), msg);
+        }
     }
 
     #[test]
     fn author_with_quote_or_dollar_is_rejected() {
         use super::check_git_sync_author;
         assert!(check_git_sync_author("alice", "alice+ops@example.com").is_ok());
+        assert!(check_git_sync_author("O'Brien <ops>", "jos\u{e9}@example.com").is_ok());
         assert!(check_git_sync_author("al\"ice", "alice@example.com").is_err());
         assert!(check_git_sync_author("alice", "a$(b)@example.com").is_err());
         assert!(check_git_sync_author("alice", "a`b`@example.com").is_err());
@@ -477,35 +542,50 @@ mod tests {
             "groups/data team",
             "settings.yaml",
             "migrations/datatable/main/0001_init",
+            "f/\u{e9}t\u{e9}/caf\u{e9}",
+            "f/app/[id]/page*?!{x}#y:z",
+            ":top",
         ] {
             assert!(check_git_sync_item_path(ok).is_ok(), "should accept {ok}");
         }
         for bad in [
-            "f/x'y",
-            "f/$(id)",
-            "f/a;b",
-            "-f/x",
-            ":(top)x",
-            "/abs",
-            "f/../x",
-            "f/x\ny",
+            "f/x'y", "f/$(id)", "f/a;b", "-f/x", "/abs", "f/../x", "f/x\ny",
         ] {
-            assert!(check_git_sync_item_path(bad).is_err(), "should reject {bad:?}");
+            assert!(
+                check_git_sync_item_path(bad).is_err(),
+                "should reject {bad:?}"
+            );
         }
     }
 
     #[test]
     fn repository_settings() {
         use super::check_git_sync_repo;
-        assert!(check_git_sync_repo("https://github.com/org/repo.git", Some("main"), Some("ws/prod")).is_ok());
-        assert!(check_git_sync_repo("git@github.com:org/repo.git", Some("release/v2"), None).is_ok());
+        assert!(check_git_sync_repo(
+            "https://github.com/org/repo.git",
+            Some("main"),
+            Some("ws/prod")
+        )
+        .is_ok());
+        assert!(
+            check_git_sync_repo("git@github.com:org/repo.git", Some("release/v2"), None).is_ok()
+        );
         assert!(check_git_sync_repo(
             "https://AZURE_DEVOPS_TOKEN(u/admin/azure)@dev.azure.com/org/project/_git/repo",
             None,
             None
         )
         .is_ok());
-        assert!(check_git_sync_repo("https://x-access-token:abc@github.com/org/repo", None, None).is_ok());
+        assert!(
+            check_git_sync_repo("https://x-access-token:abc@github.com/org/repo", None, None)
+                .is_ok()
+        );
+        assert!(check_git_sync_repo(
+            "https://user:p!ss*w#rd~@gitlab.example/gr%C3%BCn/repo.git",
+            Some("feature/caf\u{e9}#12"),
+            Some("my folder/\u{e9}t\u{e9}")
+        )
+        .is_ok());
         for (url, branch, folder) in [
             ("https://github.com/org/repo;id", None, None),
             ("https://github.com/org/$(id).git", None, None),
@@ -516,7 +596,7 @@ mod tests {
             ("https://github.com/org/repo", Some("main branch"), None),
             ("https://github.com/org/repo", Some("-b"), None),
             ("https://github.com/org/repo", Some("a$(b)"), None),
-            ("https://github.com/org/repo", None, Some("my folder")),
+            ("https://github.com/org/repo", None, Some("a;b")),
             ("https://github.com/org/repo", None, Some("../x")),
             ("https://github.com/org/repo", None, Some("-x")),
         ] {

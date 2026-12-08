@@ -12,11 +12,9 @@ function isMissing(e: unknown): boolean {
 }
 
 /**
- * Throws unless `target` can be written or removed as a regular file inside
- * `root`: the target must not be a symbolic link, and its deepest existing
- * parent directory must resolve inside `root`. A sync writes only plain files,
- * so following a link would land the content somewhere the checkout does not
- * show.
+ * Throws unless writing or removing `target` stays inside `root`: a target that
+ * is a symbolic link must resolve to a file inside `root`, and the target's
+ * deepest existing parent directory must resolve inside `root`.
  */
 export async function assertPlainTargetInside(
   root: string,
@@ -27,12 +25,16 @@ export async function assertPlainTargetInside(
   if (!isWithin(path.resolve(root), abs)) {
     throw new Error(`Refusing to write ${target}: it is outside ${root}`);
   }
+  let isLink = false;
   try {
-    if ((await lstat(abs)).isSymbolicLink()) {
-      throw new Error(`Refusing to write ${target}: it is a symbolic link`);
-    }
+    isLink = (await lstat(abs)).isSymbolicLink();
   } catch (e) {
     if (!isMissing(e)) throw e;
+  }
+  if (isLink && !(await isReadableLinkInside(root, abs))) {
+    throw new Error(
+      `Refusing to write ${target}: it is a symbolic link that does not resolve to a file inside ${root}`,
+    );
   }
   let dir = path.dirname(abs);
   for (;;) {
@@ -53,11 +55,20 @@ export async function assertPlainTargetInside(
   }
 }
 
-/**
- * Whether a symbolic link met while walking `root` may be read as the file it
- * points to: only a link to a regular file inside `root` is. Links to
- * directories are not followed.
- */
+/** Whether the symbolic link `link` resolves to an existing path inside `root`. */
+export async function linkResolvesInside(
+  root: string,
+  link: string,
+): Promise<boolean> {
+  try {
+    const [realRoot, real] = await Promise.all([realpath(root), realpath(link)]);
+    return isWithin(realRoot, real);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the symbolic link `link` resolves to a regular file inside `root`. */
 export async function isReadableLinkInside(
   root: string,
   link: string,
