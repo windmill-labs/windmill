@@ -17,7 +17,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use hyper::StatusCode;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -38,6 +38,7 @@ use windmill_common::{
     jobs::{
         check_tag_available_for_workspace_internal, format_result, normalize_nul_in_args,
         script_path_to_payload, ChosenBy, JobPayload, OnBehalfOf, ENTRYPOINT_OVERRIDE,
+        PS_DEBUG_ARG, PS_VERBOSE_ARG, RESERVED_CONTROL_ARGS,
     },
     runnable_ref::RunnableRef,
     triggers::TriggerMetadata,
@@ -283,22 +284,34 @@ pub async fn caller_run_args(
     run_query: &mut RunJobQuery,
     args: PushArgsOwned,
 ) -> error::Result<PushArgsOwned> {
+    let restricted = restricted_caller(authed);
+    if restricted {
+        refuse_restricted_run_query(run_query)?;
+    }
+    if let Some(schema) = schema.as_ref() {
+        deployed_visibility(db, w_id, authed, schema, run_as, run_query).await?;
+    }
     if !omits_references(authed, run_as) {
         return Ok(args);
     }
-    // The runnable runs on the worker group, cache policy and visibility it was deployed with.
-    run_query.tag = None;
-    run_query.invisible_to_owner = None;
+    // A result cached by a run that executes as the runnable's identity is that identity's.
     run_query.cache_ttl = None;
     run_query.cache_ignore_s3_path = None;
     let mut args = args;
-    drop_reserved_run_args(db, w_id, schema.as_ref(), &mut args).await?;
+    drop_reserved_run_args(
+        db,
+        w_id,
+        schema.as_ref(),
+        restricted,
+        run_query.dynamic_select,
+        &mut args,
+    )
+    .await?;
     let PushArgsOwned { mut args, extra } = args;
     let mut resolved = vec![];
     // The worker decrypts with the key of the job's root, which is this job's own id only when
     // it is pushed without a parent.
     if run_query.parent_job.is_none() && run_query.root_job.is_none() {
-        let restricted = restricted_caller(authed);
         // An `mcp:all` token reads everything its user can, which the walker's scope check does
         // not know. A scoped token and a job token keep the scopes that bound what they may read.
         let caller = if restricted || authed.job_id.is_some() {
@@ -371,44 +384,217 @@ pub async fn caller_run_args(
     Ok(args)
 }
 
-/// The run's reserved control args (`RESERVED_CONTROL_ARGS`) and its asset-dispatch opt-out,
-/// dropped. An entrypoint override naming a dynamic-select function the script's schema declares
-/// (`format: dynselect-<name>`) is kept: the run form calls it to list an input's options.
+/// Reserved run args that only raise how much a PowerShell script logs, kept for every caller.
+/// `_wm_ps_error_action` is not one: it replaces the script's `Stop`, so a failing command no
+/// longer ends the run.
+const OUTPUT_PREFERENCE_ARGS: [&str; 2] = [PS_VERBOSE_ARG, PS_DEBUG_ARG];
+
+/// The run's reserved control args (`RESERVED_CONTROL_ARGS`) dropped, or with `refuse` (a
+/// [`restricted_caller`]) refused along with the asset-dispatch opt-out. An entrypoint override
+/// naming a dynamic-select function the script's schema declares is kept: the run form calls it
+/// to list an input's options. Any other one is refused with `refuse`, and with
+/// `entrypoint_required`, since the run would otherwise call `main`.
 async fn drop_reserved_run_args(
     db: &DB,
     w_id: &str,
     schema: Option<&RunSchema>,
+    refuse: bool,
+    entrypoint_required: bool,
     args: &mut PushArgsOwned,
 ) -> error::Result<()> {
     normalize_nul_in_args(&mut args.args);
-    let entrypoint = args.args.remove(ENTRYPOINT_OVERRIDE);
-    args.sanitize_untrusted();
-    for map in [Some(&mut args.args), args.extra.as_mut()]
-        .into_iter()
-        .flatten()
-    {
-        map.remove(SKIP_ASSET_DISPATCH_ARG);
+    if let Some(extra) = args.extra.as_mut() {
+        normalize_nul_in_args(extra);
     }
-    let (Some(entrypoint), Some(schema @ RunSchema::Script(_))) = (entrypoint, schema) else {
+    let entrypoint = args.args.remove(ENTRYPOINT_OVERRIDE);
+    let kept: Vec<_> = OUTPUT_PREFERENCE_ARGS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), args.args.remove(*k)?)))
+        .collect();
+    if refuse {
+        let set = [Some(&args.args), args.extra.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|map| {
+                RESERVED_CONTROL_ARGS
+                    .iter()
+                    .chain([&SKIP_ASSET_DISPATCH_ARG])
+                    .find(|k| map.contains_key(**k))
+            });
+        if let Some(k) = set {
+            return Err(Error::BadRequest(format!(
+                "a token scoped to specific runnables cannot set the `{k}` argument"
+            )));
+        }
+    }
+    args.sanitize_untrusted();
+    args.args.extend(kept);
+    let Some(entrypoint) = entrypoint else {
         return Ok(());
     };
-    let Ok(name) = serde_json::from_str::<String>(entrypoint.get()) else {
-        return Ok(());
+    let name = serde_json::from_str::<String>(entrypoint.get()).ok();
+    let declared = match (name, schema) {
+        (Some(name), Some(schema @ RunSchema::Script(_))) => {
+            dynamic_select_functions(db, w_id, schema)
+                .await?
+                .contains(&name)
+        }
+        _ => false,
     };
-    let declared = input_formats(db, w_id, schema)
-        .await?
-        .into_values()
-        .any(|format| {
-            format
-                .strip_prefix("dynselect-")
-                .or_else(|| format.strip_prefix("dynmultiselect-"))
-                == Some(name.as_str())
-        });
     if declared {
         args.args
             .insert(ENTRYPOINT_OVERRIDE.to_string(), entrypoint);
+    } else if refuse || entrypoint_required {
+        return Err(Error::BadRequest(format!(
+            "`{ENTRYPOINT_OVERRIDE}` can only name a dynamic-select function the script's \
+             deployed schema declares (an input of type `DynSelect_<name>`) when the run \
+             executes as the script's owner or comes from a token scoped to specific runnables"
+        )));
     }
     Ok(())
+}
+
+/// The dynamic-select functions `schema` declares (`format: dynselect-<name>` or
+/// `dynmultiselect-<name>`), at any depth: a property of an object input can be one.
+async fn dynamic_select_functions(
+    db: &DB,
+    w_id: &str,
+    schema: &RunSchema,
+) -> error::Result<HashSet<String>> {
+    // Only schema nodes are walked: a `format` inside a `default` or `examples` value is data
+    // the deployer wrote, not a declared input, and must not name an entrypoint.
+    fn walk(node: &serde_json::Value, out: &mut HashSet<String>) {
+        let Some(node) = node.as_object() else {
+            return;
+        };
+        if let Some(name) = node.get("format").and_then(|f| f.as_str()).and_then(|f| {
+            f.strip_prefix("dynselect-")
+                .or_else(|| f.strip_prefix("dynmultiselect-"))
+        }) {
+            out.insert(name.to_string());
+        }
+        if let Some(props) = node.get("properties").and_then(|p| p.as_object()) {
+            props.values().for_each(|p| walk(p, out));
+        }
+        if let Some(items) = node.get("items") {
+            walk(items, out);
+        }
+        for k in ["oneOf", "anyOf", "allOf"] {
+            if let Some(variants) = node.get(k).and_then(|v| v.as_array()) {
+                variants.iter().for_each(|v| walk(v, out));
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    if let Some(schema) = runnable_schema(db, w_id, schema).await? {
+        walk(&schema, &mut out);
+    }
+    Ok(out)
+}
+
+/// A path-scoped token runs the runnable on the worker group and cache policy it was deployed
+/// with, and cannot park the run as a suspended trigger's.
+fn refuse_restricted_run_query(run_query: &RunJobQuery) -> error::Result<()> {
+    let set = [
+        ("tag", run_query.tag.is_some()),
+        ("cache_ttl", run_query.cache_ttl.is_some()),
+        (
+            "cache_ignore_s3_path",
+            run_query.cache_ignore_s3_path.is_some(),
+        ),
+        ("suspended_mode", run_query.suspended_mode == Some(true)),
+    ];
+    match set.into_iter().find(|(_, set)| *set) {
+        Some((field, _)) => Err(Error::BadRequest(format!(
+            "a token scoped to specific runnables cannot set `{field}`"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether runs of the deployed runnable are visible to their runner only (its
+/// `visible_to_runner_only`). Read from the flow, not its version, for a flow.
+async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<bool> {
+    let runner_only = match schema {
+        RunSchema::Script(hash) => sqlx::query_scalar!(
+            "SELECT visible_to_runner_only FROM script WHERE hash = $1 AND workspace_id = $2",
+            hash,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten(),
+        RunSchema::Flow(version) => sqlx::query_scalar!(
+            "SELECT flow.visible_to_runner_only FROM flow_version
+             JOIN flow ON flow.workspace_id = flow_version.workspace_id
+                AND flow.path = flow_version.path
+             WHERE flow_version.id = $1 AND flow_version.workspace_id = $2",
+            version,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten(),
+    };
+    Ok(runner_only.unwrap_or(false))
+}
+
+/// [`runner_only`] of the flow at `path`, read without the caller's permissions: the caller
+/// MUST have checked that it may run that flow.
+pub async fn flow_runner_only(db: &DB, w_id: &str, path: &str) -> error::Result<bool> {
+    let runner_only: Option<Option<bool>> = sqlx::query_scalar(
+        "SELECT visible_to_runner_only FROM flow WHERE path = $1 AND workspace_id = $2",
+    )
+    .bind(path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(runner_only.flatten().unwrap_or(false))
+}
+
+/// Sets the run's `invisible_to_owner` from the deployment: a run of a runnable deployed visible
+/// to its runner only is hidden from its owner whatever the caller sent. Otherwise a caller the
+/// run executes as may still hide it, but a run executing as the runnable's on-behalf-of identity
+/// (`as_other`) is that identity's, so the caller's choice is ignored. A [`restricted_caller`]
+/// asking for anything but the deployed visibility is refused.
+pub fn apply_deployed_visibility(
+    authed: &ApiAuthed,
+    runner_only: bool,
+    as_other: bool,
+    run_query: &mut RunJobQuery,
+) -> error::Result<()> {
+    let requested = run_query.invisible_to_owner;
+    if requested.is_some_and(|v| v != runner_only) && restricted_caller(authed) {
+        return Err(Error::BadRequest(format!(
+            "a token scoped to specific runnables cannot set `invisible_to_owner`: runs of this \
+             runnable are {} its owner",
+            if runner_only {
+                "invisible to"
+            } else {
+                "visible to"
+            }
+        )));
+    }
+    let hidden_by_caller = !as_other && requested.unwrap_or(false);
+    run_query.invisible_to_owner = Some(runner_only || hidden_by_caller);
+    Ok(())
+}
+
+async fn deployed_visibility(
+    db: &DB,
+    w_id: &str,
+    authed: &ApiAuthed,
+    schema: &RunSchema,
+    run_as: Option<&OnBehalfOf>,
+    run_query: &mut RunJobQuery,
+) -> error::Result<()> {
+    let runner_only = runner_only(db, w_id, schema).await?;
+    apply_deployed_visibility(
+        authed,
+        runner_only,
+        omits_references(authed, run_as),
+        run_query,
+    )
 }
 
 /// The top-level inputs of `schema` declared as a resource (`format: resource-<type>`), by type.
@@ -430,7 +616,23 @@ async fn input_formats(
     w_id: &str,
     schema: &RunSchema,
 ) -> error::Result<HashMap<String, String>> {
-    let schema = match schema {
+    let schema = runnable_schema(db, w_id, schema).await?;
+    Ok(schema
+        .as_ref()
+        .and_then(|s| s.get("properties")?.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, p)| Some((k.clone(), p.get("format")?.as_str()?.to_string())))
+        .collect())
+}
+
+/// The deployed JSON schema of the runnable's inputs.
+async fn runnable_schema(
+    db: &DB,
+    w_id: &str,
+    schema: &RunSchema,
+) -> error::Result<Option<serde_json::Value>> {
+    Ok(match schema {
         RunSchema::Script(hash) => sqlx::query_scalar!(
             "SELECT schema::jsonb FROM script WHERE hash = $1 AND workspace_id = $2",
             hash,
@@ -447,14 +649,7 @@ async fn input_formats(
         .fetch_optional(db)
         .await?
         .flatten(),
-    };
-    Ok(schema
-        .as_ref()
-        .and_then(|s| s.get("properties")?.as_object())
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, p)| Some((k.clone(), p.get("format")?.as_str()?.to_string())))
-        .collect())
+    })
 }
 
 /// Resource `path` as `authed` reads it, as an `$encrypted:` arg only the job whose root is
@@ -524,15 +719,13 @@ pub fn omits_references(authed: &ApiAuthed, run_as: Option<&OnBehalfOf>) -> bool
         || restricted_caller(authed)
 }
 
-/// The run query of a `/jobs/run*` request as its caller may set it: a [`restricted_caller`]
-/// runs the runnable's preprocessor as deployed and cannot park the run as a suspended trigger's.
-/// Applied where the handler first reads the query, since the preprocessor choice shapes the args.
-pub fn caller_run_query(authed: &ApiAuthed, mut run_query: RunJobQuery) -> RunJobQuery {
+/// The run query of a `/jobs/run*` request, refused when it sets a field its caller may not
+/// (see [`refuse_restricted_run_query`]). Applied where the handler first reads the query.
+pub fn caller_run_query(authed: &ApiAuthed, run_query: RunJobQuery) -> error::Result<RunJobQuery> {
     if restricted_caller(authed) {
-        run_query.skip_preprocessor = None;
-        run_query.suspended_mode = None;
+        refuse_restricted_run_query(&run_query)?;
     }
-    run_query
+    Ok(run_query)
 }
 
 /// Whether `authed` is a token restricted by scopes the job it starts does not inherit, so the
@@ -542,6 +735,32 @@ pub fn restricted_caller(authed: &ApiAuthed) -> bool {
     authed.job_id.is_none()
         && !is_effectively_unscoped(scopes)
         && !scopes.is_some_and(|s| s.iter().any(|s| s == "mcp:all"))
+}
+
+/// Whether `authed` may run only the runnables its `jobs:run:<kind>[:<path>]` scopes name, as a
+/// webhook token does: a [`restricted_caller`] holding such a scope and no bare `jobs:run`. A
+/// raw app's frontend SDK token carries a bare `jobs:run`, so it is not one.
+pub fn runs_only_named_runnables(authed: &ApiAuthed) -> bool {
+    use windmill_api_auth::scopes::{ScopeAction, ScopeDefinition, ScopeDomain};
+    if !restricted_caller(authed) {
+        return false;
+    }
+    let mut named = false;
+    for scope in authed.scopes.as_deref().unwrap_or_default() {
+        let Ok(scope) = ScopeDefinition::from_scope_string(scope) else {
+            continue;
+        };
+        if ScopeDomain::from_str(&scope.domain) != Some(ScopeDomain::Jobs)
+            || ScopeAction::from_str(&scope.action) != Some(ScopeAction::Run)
+        {
+            continue;
+        }
+        if scope.kind.is_none() && scope.resource.is_none() {
+            return false;
+        }
+        named = true;
+    }
+    named
 }
 
 /// `WM_END_USER_EMAIL` of a run started through a `/jobs/run*` route. `WM_EMAIL` names the

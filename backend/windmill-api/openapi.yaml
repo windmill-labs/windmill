@@ -13236,7 +13236,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/RunRetry"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a workspace script (not a hub script), a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18107,7 +18107,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18175,7 +18175,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18290,7 +18290,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the restarted run invisible to the flow owner (a restarted flow preview keeps it as sent). A restart runs as its caller; for a deployed flow, a restart of one deployed visible to its runner only is invisible to its owner whatever this says, and a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18372,7 +18372,7 @@ paths:
         - $ref: "#/components/parameters/RunRetry"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a deployed script, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -31159,13 +31159,13 @@ components:
         format: uuid
     WorkerTag:
       name: tag
-      description: Override the tag to use
+      description: Override the tag to use. A token scoped to specific runnables cannot set it on a run route.
       in: query
       schema:
         type: string
     CacheTtl:
       name: cache_ttl
-      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl
+      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl. A token scoped to specific runnables cannot set it, and it is ignored for a runnable that runs as its deployed on-behalf-of identity rather than the caller.
       in: query
       schema:
         type: string

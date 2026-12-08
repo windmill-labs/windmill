@@ -267,7 +267,7 @@ async fn prepare_socket_root(root: &str, stale_after: std::time::Duration) {
 /// positional/option arguments, so a leading `-` would let git parse them as options (argument
 /// injection). Called at each entry point that spawns `git` with these fields.
 fn validate_git_repo(repo: &GitRepo) -> error::Result<()> {
-    validate_git_repo_url(&repo.url)?;
+    validate_ansible_git_url(&repo.url)?;
     validate_git_repo_target(&repo.target_path)?;
     for (field, value) in [("branch", &repo.branch), ("commit", &repo.commit)] {
         if let Some(value) = value {
@@ -277,6 +277,20 @@ fn validate_git_repo(repo: &GitRepo) -> error::Result<()> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// [`validate_git_repo_url`], without the `git://` transport it accepts: every git the executor
+/// starts runs under [`GIT_ALLOW_PROTOCOL`], so such a URL would only fail later, at the clone.
+fn validate_ansible_git_url(url: &str) -> error::Result<()> {
+    validate_git_repo_url(url)?;
+    let scheme = url.trim().split_once("://").map(|(s, _)| s);
+    if scheme.is_some_and(|s| s.eq_ignore_ascii_case("git")) {
+        return Err(error::Error::BadRequest(format!(
+            "Invalid git repository URL `{url}`: the `git://` transport is not supported for \
+             Ansible repositories, use an https or ssh URL"
+        )));
     }
     Ok(())
 }
@@ -386,8 +400,7 @@ async fn lock_phase_git_command(
     if !is_sandboxing_enabled() {
         let mut cmd = ansible_git_command(cwd, git_ssh_cmd);
         if config_isolation {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
         }
         return Ok((cmd, None, GIT_PATH.as_str()));
     }
@@ -436,8 +449,7 @@ async fn lock_phase_git_command(
         .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .env("GIT_CEILING_DIRECTORIES", cwd.base.as_os_str());
     if config_isolation {
-        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     }
     Ok((cmd, Some(staging), NSJAIL_PATH.as_str()))
 }
@@ -1461,7 +1473,7 @@ fn check_role_src(src: &str, scm: Option<&str>) -> error::Result<()> {
         _ => (scm, src),
     };
     match scm {
-        Some("git") => Ok(validate_git_repo_url(url)?),
+        Some("git") => Ok(validate_ansible_git_url(url)?),
         Some(other) => Err(galaxy_requirement_error(format!(
             "scm `{other}` is not supported, use `git`"
         ))),
@@ -1558,7 +1570,7 @@ fn validate_git_url_with_version(spec: &str) -> error::Result<()> {
         Some((url, version)) => (url, Some(version)),
         None => (spec, None),
     };
-    validate_git_repo_url(url)?;
+    validate_ansible_git_url(url)?;
     if let Some(version) = version {
         check_not_option(version, "version")?;
     }
@@ -1840,10 +1852,10 @@ pub async fn get_git_repo_full_head_commit_hash(
     validate_git_repo(repo)?;
     let cwd = NeutralGitCwd::new()?;
 
-    // `ls-remote` only queries the remote, so it writes nothing and needs no local, global or
-    // system configuration: run it from the empty working directory with the global and system
-    // configuration pinned away, so nothing outside it contributes a transport helper or
-    // credential command.
+    // `ls-remote` only queries the remote, so it needs no local or global configuration: run it
+    // from the empty working directory with the global configuration pinned away. The system
+    // configuration is the operator's (a CA bundle, a proxy, an `insteadOf`) and must reach it
+    // as it reaches the clone, or a remote the clone reaches fails here.
     let (mut git_cmd, _staging, _program) =
         lock_phase_git_command(&cwd, job_dir, git_ssh_cmd, None, true, nsjail_timeout).await?;
     git_cmd.args(["ls-remote", &repo.url, "HEAD"]);
@@ -3123,6 +3135,37 @@ mod tests {
 
     fn no_abort() -> std::sync::atomic::AtomicBool {
         std::sync::atomic::AtomicBool::new(false)
+    }
+
+    #[test]
+    fn git_transport_url_is_refused_when_validated() {
+        let repo = |url: &str| GitRepo {
+            url: url.to_string(),
+            commit: None,
+            branch: None,
+            target_path: "repo".to_string(),
+        };
+        let err = validate_git_repo(&repo("git://example.com/r.git")).unwrap_err();
+        assert!(err.to_string().contains("`git://`"), "{err}");
+        assert!(validate_git_repo(&repo("GIT://example.com/r.git")).is_err());
+        assert!(validate_git_repo(&repo("https://example.com/r.git")).is_ok());
+        assert!(validate_git_repo(&repo("git@example.com:o/r.git")).is_ok());
+    }
+
+    /// The operator's `/etc/gitconfig` (CA bundle, proxy, `insteadOf`) applies to the head lookup
+    /// as it does to the clone; only the global configuration is pinned away.
+    #[tokio::test]
+    async fn lock_phase_git_reads_the_system_config() {
+        let cwd = NeutralGitCwd::new().unwrap();
+        let (cmd, _, _) = lock_phase_git_command(&cwd, "/tmp", "ssh", None, true, "60")
+            .await
+            .unwrap();
+        let envs: HashMap<_, _> = cmd.as_std().get_envs().collect();
+        assert!(!envs.contains_key(std::ffi::OsStr::new("GIT_CONFIG_NOSYSTEM")));
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_CONFIG_GLOBAL")),
+            Some(&Some(std::ffi::OsStr::new("/dev/null")))
+        );
     }
 
     /// Build a gzipped tar whose entries are `(path, contents)`, laid out the
