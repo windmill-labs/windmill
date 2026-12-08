@@ -4671,7 +4671,8 @@ fn collect_value_refs<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
 /// settings, and what they reference in turn), so the check runs on every write of a value,
 /// not only on what the write adds: a kept reference rides along with the rest of the value.
 /// A reference to a path that does not exist yet is allowed where the writer could create it,
-/// so nothing created there later is out of the writer's reach.
+/// so nothing created there later is out of the writer's reach. Readability is checked by
+/// visibility rather than by resolving, so no secret is decrypted for the check.
 pub async fn authorize_value_references(
     authed: &ApiAuthed,
     db: &DB,
@@ -4691,51 +4692,84 @@ pub async fn authorize_value_references(
     if refs.is_empty() {
         return Ok(());
     }
-    let dba = DbWithOptAuthed::from_authed(authed, db.clone(), Some(user_db.clone()));
-    for r in refs {
-        let used_job_context = std::sync::atomic::AtomicBool::new(false);
-        let Err(e) = transform_json_value_tracked(
-            &dba,
-            w_id,
-            serde_json::Value::String(r.to_string()),
-            &None,
-            None,
-            0,
-            &used_job_context,
-            Some(path),
-        )
-        .await
-        else {
-            continue;
-        };
-        let (kind, ref_path) = r.split_once(':').unwrap_or_default();
-        let exists = if kind == "$res" {
-            sqlx::query_scalar!(
-                "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
-                ref_path,
-                w_id
-            )
-            .fetch_one(db)
-            .await?
-        } else {
-            sqlx::query_scalar!(
-                "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
-                ref_path,
-                w_id
-            )
-            .fetch_one(db)
-            .await?
-        };
-        let creatable = exists == Some(false)
-            && windmill_api_auth::require_rename_destination_writer(authed, ref_path, w_id, db)
-                .await
-                .is_ok();
-        if !creatable {
-            return Err(Error::PermissionDenied(format!(
-                "Cannot resolve a reference in the value: {e}"
-            )));
+    let mut tx = user_db.clone().begin(authed).await?;
+    let mut pending = vec![(
+        path.to_string(),
+        refs.into_iter().map(String::from).collect::<Vec<_>>(),
+    )];
+    let mut seen_resources = std::collections::HashSet::new();
+    while let Some((owner, refs)) = pending.pop() {
+        for r in refs {
+            let (kind, ref_path) = r.split_once(':').unwrap_or_default();
+            let is_res = kind == "$res";
+            if is_res && !seen_resources.insert(ref_path.to_string()) {
+                check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                continue;
+            }
+            let visible = if is_res {
+                let v = sqlx::query_scalar!(
+                    "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
+                    ref_path,
+                    &w_id
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(Some(v)) = &v {
+                    let mut nested = vec![];
+                    collect_value_refs(v, &mut nested);
+                    let nested = nested.into_iter().map(String::from).collect();
+                    pending.push((ref_path.to_string(), nested));
+                }
+                v.is_some()
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(&mut *tx)
+                .await?
+                .unwrap_or(false)
+            };
+            let domain = if is_res { "resources" } else { "variables" };
+            if visible {
+                if is_res {
+                    check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                } else {
+                    check_resource_var_ref_scope(authed, &owner, ref_path)?;
+                }
+                continue;
+            }
+            let exists = if is_res {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            };
+            let creatable = exists == Some(false)
+                && windmill_api_auth::require_rename_destination_writer(authed, ref_path, w_id, db)
+                    .await
+                    .is_ok();
+            if !creatable {
+                return Err(Error::PermissionDenied(format!(
+                    "The value references {r}, which you cannot read"
+                )));
+            }
+            check_scopes(authed, || format!("{domain}:write:{ref_path}"))?;
         }
     }
+    tx.commit().await?;
     Ok(())
 }
 

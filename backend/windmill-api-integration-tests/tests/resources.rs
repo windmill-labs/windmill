@@ -1281,6 +1281,10 @@ async fn test_resource_value_references_follow_writer_reads(
         "own missing path: {}",
         resp.text().await?
     );
+    let chained = json!({ "path": "u/test-user-2/chained", "resource_type": "object",
+        "value": { "conn": "$res:u/test-user-2/db" } });
+    let resp = post("SECRET_TOKEN_2", "resources/create", chained).await?;
+    assert_eq!(resp.status(), 201, "chained: {}", resp.text().await?);
     let squat = json!({ "value": { "password": "$var:u/test-user/later" } });
     let resp = post(
         "SECRET_TOKEN_2",
