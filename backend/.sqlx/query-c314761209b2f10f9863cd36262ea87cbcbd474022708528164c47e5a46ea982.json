@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO volume (workspace_id, name, size_bytes, created_by, lease_until, leased_by,\n                                 lease_writable)\n             VALUES ($1, $2, 0, $3, now() + interval '60 seconds', $4, $5)\n             ON CONFLICT (workspace_id, name) DO UPDATE\n             SET lease_until = now() + interval '60 seconds', leased_by = $4, lease_writable = $5,\n                 generation = volume.generation + volume.generation % 2\n             WHERE volume.lease_until IS NULL OR volume.lease_until < now()\n             RETURNING name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c314761209b2f10f9863cd36262ea87cbcbd474022708528164c47e5a46ea982"
+}
