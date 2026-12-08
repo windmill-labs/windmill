@@ -70,13 +70,19 @@ export async function lintTypescriptCode(
 	}
 	const gaps = packageTypeGaps(
 		[
-			// The runtime's declarations: without them, its globals read as errors in the code.
 			...(language === 'bun' ? ['bun-types'] : []),
 			...imports.filter((i) => !isTypescriptRelativePath(i)).map(mapModuleNameToModule)
 		],
 		Object.keys(typescriptDefaults.getExtraLibs()),
 		acquired.failedModules
 	)
+	// Without the runtime's declarations its globals read as errors, which the model would "fix".
+	if ([...gaps.untyped, ...gaps.incomplete].includes('bun-types')) {
+		return {
+			status: 'incomplete',
+			reason: "Bun's type declarations (bun-types) did not download; lint again to retry"
+		}
+	}
 
 	// Syntax errors come from the code alone: an unterminated block or string would otherwise
 	// swallow the appended declarations and be reported past the end of the code. One model at
