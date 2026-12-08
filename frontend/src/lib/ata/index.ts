@@ -166,15 +166,18 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		const trees = await Promise.all(
 			depsToGet.map((f) => getFileTreeForModuleWithTag(f.module, f.version, f.raw, resLimit))
 		)
-		if (isOverlimit(resLimit)) {
-			trees.forEach((t, i) => {
+		const reportOverBudget = (results: object[], names: string[]) => {
+			if (!isOverlimit(resLimit)) return
+			results.forEach((t, i) => {
 				if ('error' in t) {
-					config.logger?.error(
-						`Exceeded the types download budget: could not resolve ${depsToGet[i].raw}`
-					)
+					config.logger?.error(`Exceeded the types download budget: could not resolve ${names[i]}`)
 				}
 			})
 		}
+		reportOverBudget(
+			trees,
+			depsToGet.map((d) => d.raw)
+		)
 		const treesOnly = trees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 
 		// These are the modules which we can grab directly
@@ -198,6 +201,10 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 			)
 		)
 
+		reportOverBudget(
+			dtTrees,
+			mightBeOnDT.map((f) => `@types/${getDTName(f.raw)}`)
+		)
 		const dtTreesOnly = dtTrees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 		const dtsFilesFromDT = dtTreesOnly.map((t) =>
 			treeToDTSFiles(t, `/node_modules/@types/${getDTName(t.raw).replace('types__', '')}`)

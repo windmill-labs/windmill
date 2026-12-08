@@ -69,7 +69,11 @@ export async function lintTypescriptCode(
 		}
 	}
 	const gaps = packageTypeGaps(
-		imports.filter((i) => !isTypescriptRelativePath(i)).map(mapModuleNameToModule),
+		[
+			// The runtime's declarations: without them, its globals read as errors in the code.
+			...(language === 'bun' ? ['bun-types'] : []),
+			...imports.filter((i) => !isTypescriptRelativePath(i)).map(mapModuleNameToModule)
+		],
 		Object.keys(typescriptDefaults.getExtraLibs()),
 		acquired.failedModules
 	)
