@@ -239,6 +239,10 @@
 		condensedHeader?: boolean
 		/** True for the route's own editor: its top bar becomes the page header. */
 		ownsPageHeader?: boolean
+		/** Previews in the opaque shell whatever the app's `policy.sandbox` says. */
+		forceSandbox?: boolean
+		/** Asked before the preview starts an inline runnable as a job. */
+		confirmInlineRun?: (runnableId: string, runnable: Runnable) => Promise<boolean>
 	}
 
 	let {
@@ -283,6 +287,8 @@
 		onScreenshotRequester = undefined,
 		onRestore,
 		onSavedNewAppPath,
+		forceSandbox = false,
+		confirmInlineRun = undefined,
 		condensedHeader = false,
 		ownsPageHeader = false,
 		version = undefined,
@@ -465,7 +471,7 @@
 	// An app with sandbox isolation previews the way it runs once deployed: in the
 	// served, opaque-origin shell, framed with the deployed wrapper's flags. The nonce
 	// in its URL authenticates its `windmill:ready`, as in `RawAppPreview`.
-	const sandboxed = $derived(policy?.sandbox === true)
+	const sandboxed = $derived(forceSandbox || policy?.sandbox === true)
 	const previewStorageKey = $derived(rawAppStorageKey(opWorkspace ?? '', path, true))
 	const handshakeNonce = randomSecret()
 	const sandboxedShellUrl = `${PREVIEW_SHELL_URL}?wm_hs=${handshakeNonce}`
@@ -1857,7 +1863,7 @@ addEventListener('message', function (e) {
 	$effect(() => {
 		// Frontend SDK access is sandbox-only, so isolation off gets no credential
 		// here either, however the policy's scope list reads.
-		const scopes = sandboxed ? (policy?.frontend_sdk_scopes ?? []) : []
+		const scopes = policy?.sandbox === true ? (policy?.frontend_sdk_scopes ?? []) : []
 		const ws = opWorkspace
 		// `sandboxed` too: toggling it swaps the shell, which is a new realm.
 		const key = `${sandboxed}|${ws ?? ''}|${scopes.join(',')}`
@@ -2782,6 +2788,7 @@ addEventListener('message', function (e) {
 	{previewOnBehalfOf}
 	gateJobIds={sandboxed}
 	extraSourceWindow={() => externalPreviewWindow}
+	{confirmInlineRun}
 />
 <div
 	bind:clientWidth={rootWidth}

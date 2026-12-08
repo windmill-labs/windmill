@@ -34,6 +34,9 @@
 	import type { InspectorElementInfo } from '$lib/components/copilot/chat/app/core'
 	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
 	import AppRenderTrustGate from '$lib/components/apps/AppRenderTrustGate.svelte'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import { createAsyncConfirmationModal } from '$lib/components/common/confirmationModal/asyncConfirmationModal.svelte'
+	import type { Runnable } from '$lib/components/raw_apps/rawAppPolicy'
 
 	let {
 		runtime,
@@ -346,11 +349,39 @@
 		runtime.setScreenshotRequester(requester)
 		return () => runtime.clearScreenshotRequester(requester)
 	})
+
+	// The draft's inline code may come straight from the model, so the preview starts it as a
+	// job only as test_run_app_runnable would: once the user confirms that code, unless the
+	// session's posture accepts that tool's confirmations.
+	const confirmRunModal = createAsyncConfirmationModal()
+	const confirmedInlineCode = new Map<string, string>()
+	let pendingConfirmation: Promise<unknown> = Promise.resolve()
+	function confirmInlineRun(key: string, runnable: Runnable): Promise<boolean> {
+		if (runtime.manager.shouldAutoAcceptTool('test_run_app_runnable')) return Promise.resolve(true)
+		const inline = runnable && 'inlineScript' in runnable ? runnable.inlineScript : undefined
+		const code = JSON.stringify([inline?.language, inline?.content])
+		const asked = pendingConfirmation.then(async () => {
+			if (confirmedInlineCode.get(key) === code) return true
+			const confirmed = await confirmRunModal.ask({
+				title: `Run the backend runnable "${key}" of ${path}?`,
+				confirmationText: 'Run',
+				type: 'info',
+				alwaysPortal: true,
+				children:
+					'<p>The preview asks to run this runnable as its draft code stands, which may have been written in this session. It runs with your permissions.</p>'
+			})
+			if (confirmed) confirmedInlineCode.set(key, code)
+			return confirmed
+		})
+		pendingConfirmation = asked.catch(() => {})
+		return asked
+	}
 </script>
 
 {#if cell.saved.val}
 	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} aiChat={runtime.manager} />
 {/if}
+<ConfirmationModal {...confirmRunModal.props} />
 <SessionEditorTarget
 	{runtime}
 	kind="raw_app"
@@ -437,6 +468,8 @@
 						{onInspectorClearAll}
 						{onInlinePrompt}
 						onScreenshotRequester={registerScreenshotRequester}
+						forceSandbox
+						{confirmInlineRun}
 					/>
 				{/if}
 			</AppRenderTrustGate>

@@ -33,6 +33,15 @@
 	let app = $state(undefined as (AppWithLastVersion & { value: any }) | undefined)
 	/** Seeded from a hub app this load; AppEditor relaxes a few authoring affordances. */
 	let fromHub = $state(false)
+	/** Where this load's content came from when it is not a saved app or draft (an import,
+	 * a template, the Hub): the editor mounts it only once the user runs it. */
+	let seedSource = $state<string | undefined>(undefined)
+	/** Remounts the gate per seeded load, so running one seed does not run the next. */
+	let seedLoad = $state(0)
+	function seededFrom(source: string) {
+		seedSource = source
+		seedLoad++
+	}
 	let savedApp:
 		| {
 				value: App
@@ -74,6 +83,7 @@
 	async function loadApp(opts: { getDraft?: boolean } = {}): Promise<void> {
 		const getDraft = opts.getDraft ?? true
 		const tok = ++loadAppToken
+		seedSource = undefined
 		cleanupNewDraftFlag?.()
 		cleanupNewDraftFlag = undefined
 		// `?new_draft=true` (from `/apps/add`'s redirect): a fresh, never-saved
@@ -137,6 +147,7 @@
 				} else {
 					seedValue = importRaw
 				}
+				seededFrom('an import')
 			} else if (templatePath) {
 				try {
 					const template = await AppService.getAppByPath({
@@ -145,6 +156,7 @@
 					})
 					if (tok !== loadAppToken) return
 					seedValue = template.value
+					seededFrom(`the app ${templatePath}`)
 					sendUserToast('App loaded from template')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -159,6 +171,7 @@
 					})
 					if (tok !== loadAppToken) return
 					seedValue = template.value
+					seededFrom(`version ${templateId} of the app ${template.path}`)
 					sendUserToast('App loaded from template')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -177,6 +190,7 @@
 					}
 					seedSummary = hub.app.summary
 					fromHub = true
+					seededFrom(`the Hub (app ${hubId})`)
 					sendUserToast('App loaded from Hub')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -499,62 +513,65 @@
 />
 
 {#if app}
-	<AppRenderTrustGate
-		workspace={$workspaceStore ?? ''}
-		path={page.params.path ?? ''}
-	>
-		{#key redraw}
-			<div class="h-full">
-				<AppEditor
-					ownsPageHeader
-					{fromHub}
-					onSavedNewAppPath={(url) => {
-						goto(`/apps/edit/${url}`)
-						if (app) {
-							app.path = url
-						}
-					}}
-					{onRestore}
-					summary={app.summary}
-					app={app.value}
-					labels={app.labels}
-					icon={asAppIcon(app.icon)}
-					{deployedBaseline}
-					newPath={app.value?.draft_path ?? app.path}
-					path={page.params.path ?? ''}
-					bind:policy={app.policy}
-					bind:savedApp
-					{diffDrawer}
-					version={app.versions ? app.versions[app.versions.length - 1] : undefined}
-					newApp={isNewApp}
-					replaceStateFn={(path) => replaceState(path, page.state)}
-					gotoFn={(path, opt) => goto(path, opt)}
-					onResetToDeployed={reloadDeployed}
-					{loadedFromDraft}
-					othersDraftsCount={otherDraftsUsers.length}
-					onOpenOthersDrafts={() => (othersModalOpen = true)}
-					onDeploy={({ version, head, headBy, headAt }) => {
-						// The editor stays open across a deploy and pins what it wrote onto the value
-						// itself. Keep that as the prompt's base while this deploy is the head, so
-						// the pair still describes the draft the next edit starts; a raced deploy
-						// leaves it unknown, or the pair would differ and open the prompt on the
-						// draft this deploy consumed.
-						draftBaseVersion = version != null && version === head ? String(version) : undefined
-						draftSavedAt = undefined
-						if (head != null) {
-							// Named by whoever deployed the head, not by the page load's author.
-							deployedHeadVersion = String(head)
-							deployedBy = headBy
-							deployedAt = headAt
-						}
-						// Another deploy landed on top of this one: there is no draft for the prompt
-						// to talk about, so say what happened instead.
-						if (version != null && head != null && version !== head) {
-							sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
-						}
-					}}
-				/>
-			</div>
-		{/key}
-	</AppRenderTrustGate>
+	{#key seedLoad}
+		<AppRenderTrustGate
+			workspace={$workspaceStore ?? ''}
+			path={page.params.path ?? ''}
+			{seedSource}
+		>
+			{#key redraw}
+				<div class="h-full">
+					<AppEditor
+						ownsPageHeader
+						{fromHub}
+						onSavedNewAppPath={(url) => {
+							goto(`/apps/edit/${url}`)
+							if (app) {
+								app.path = url
+							}
+						}}
+						{onRestore}
+						summary={app.summary}
+						app={app.value}
+						labels={app.labels}
+						icon={asAppIcon(app.icon)}
+						{deployedBaseline}
+						newPath={app.value?.draft_path ?? app.path}
+						path={page.params.path ?? ''}
+						bind:policy={app.policy}
+						bind:savedApp
+						{diffDrawer}
+						version={app.versions ? app.versions[app.versions.length - 1] : undefined}
+						newApp={isNewApp}
+						replaceStateFn={(path) => replaceState(path, page.state)}
+						gotoFn={(path, opt) => goto(path, opt)}
+						onResetToDeployed={reloadDeployed}
+						{loadedFromDraft}
+						othersDraftsCount={otherDraftsUsers.length}
+						onOpenOthersDrafts={() => (othersModalOpen = true)}
+						onDeploy={({ version, head, headBy, headAt }) => {
+							// The editor stays open across a deploy and pins what it wrote onto the value
+							// itself. Keep that as the prompt's base while this deploy is the head, so
+							// the pair still describes the draft the next edit starts; a raced deploy
+							// leaves it unknown, or the pair would differ and open the prompt on the
+							// draft this deploy consumed.
+							draftBaseVersion = version != null && version === head ? String(version) : undefined
+							draftSavedAt = undefined
+							if (head != null) {
+								// Named by whoever deployed the head, not by the page load's author.
+								deployedHeadVersion = String(head)
+								deployedBy = headBy
+								deployedAt = headAt
+							}
+							// Another deploy landed on top of this one: there is no draft for the prompt
+							// to talk about, so say what happened instead.
+							if (version != null && head != null && version !== head) {
+								sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
+							}
+						}}
+					/>
+				</div>
+			{/key}
+		</AppRenderTrustGate>
+	{/key}
 {/if}

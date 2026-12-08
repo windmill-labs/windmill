@@ -30,7 +30,7 @@
 	import { onDestroy, onMount, setContext, type Snippet } from 'svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import { goto } from '$app/navigation'
-	import { parseHttpUrl, toSameOriginRelativePath } from '$lib/navigationTarget'
+	import { parseHttpUrl } from '$lib/navigationTarget'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
 	import { APP_TRUSTED_CONTEXT_KEY, EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
 	import { isOpaqueOrigin } from '../markupTrust'
@@ -605,6 +605,18 @@
 		} catch (_) {}
 	}
 
+	/** Same-origin pages a sandboxed app may send its viewer to: app views. */
+	const APP_VIEW_PREFIXES = ['/apps/get/', '/a/', '/public/']
+
+	function appNavigationTarget(href: string): URL | undefined {
+		if (!href.startsWith('/') && !/^https?:\/\//i.test(href)) return undefined
+		if (href.startsWith('//') || href.startsWith('/\\')) return undefined
+		const url = parseHttpUrl(new URL(href, window.location.origin).href)
+		if (!url || url.origin !== window.location.origin) return url
+		// The parsed pathname has its dot segments resolved, so `/apps/get/../edit` is `/apps/edit`.
+		return APP_VIEW_PREFIXES.some((p) => url.pathname.startsWith(p)) ? url : undefined
+	}
+
 	function handleEmbedderMessage(e: MessageEvent) {
 		// The viewer is opaque-origin (e.origin === 'null'), so we authenticate
 		// the message by source identity only. Storage messages come from the opaque
@@ -638,20 +650,16 @@
 			}
 		} else if (e.data?.type === 'wm_embed_navigate') {
 			// App-initiated same-window navigation (navbar app items, frontend-script
-			// `goto`, button `gotoUrl`): this page navigates itself, exactly like when
-			// the app ran on it pre-sandbox. Same-origin paths use SPA navigation;
-			// full http(s) URLs do a real load (pre-sandbox apps could already do
-			// this via window.location, so it grants nothing new). Everything else —
-			// javascript:, data:, protocol-relative `//host`, and this instance's own
-			// `/api/` routes, which this page would reach as a same-origin request — is
-			// rejected.
-			const href = typeof e.data.href === 'string' ? e.data.href : ''
-			if (href.startsWith('/')) {
-				const path = toSameOriginRelativePath(href)
-				if (path) goto(path)
-			} else if (/^https?:\/\//i.test(href)) {
-				const url = parseHttpUrl(href)
-				if (url) window.location.href = url.href
+			// `goto`, button `gotoUrl`, plain links), honoured only on a user activation.
+			// Within this instance it goes only to another app's view: any other page here
+			// (an editor, settings, OAuth) would run with the viewer's session on a request
+			// the app's code made. Other http(s) sites load in place.
+			if (navigator.userActivation && !navigator.userActivation.isActive) return
+			const target = appNavigationTarget(typeof e.data.href === 'string' ? e.data.href : '')
+			if (target?.origin === window.location.origin) {
+				goto(target.pathname + target.search + target.hash)
+			} else if (target) {
+				window.location.href = target.href
 			}
 		}
 	}
@@ -734,7 +742,7 @@
 			src={buildViewerUrl()}
 			title="App"
 			style="display: block; width: 100%; height: 100%; border: 0"
-			sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-top-navigation"
+			sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
 			allow="clipboard-read; clipboard-write; fullscreen"
 			referrerpolicy="no-referrer"
 		></iframe>

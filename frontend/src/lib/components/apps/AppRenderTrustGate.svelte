@@ -2,29 +2,37 @@
 	import { untrack, type Snippet } from 'svelte'
 	import { AppService } from '$lib/gen'
 	import { Loader2 } from 'lucide-svelte'
+	import MarkupApprovalGate from '$lib/components/MarkupApprovalGate.svelte'
 	import AppTrustPrompt from './editor/AppTrustPrompt.svelte'
 	import { hasStoredAppTrust, storeAppTrust } from './appTrust'
 
 	// Mounts an app's editor, whose expressions, frontend scripts, previews and bundle run in
 	// this page with the viewer's session, only once the viewer trusts the live version: they
 	// deployed it, or answered the viewer's trust prompt for it (here or in the viewer).
+	// An app seeded from elsewhere (`seedSource`) waits for the viewer to run it instead: its
+	// content is not the workspace's, and a link alone can seed it.
 	let {
 		workspace,
 		path,
+		seedSource,
 		children
 	}: {
 		workspace: string
 		/** Empty for an app that has no path yet: there is no deployed version to ask about. */
 		path: string
+		/** Where the editor's content came from, when it is not a saved app or draft. */
+		seedSource?: string
 		children: Snippet
 	} = $props()
+
+	let seedRun = $state(false)
 
 	// Asked once for the app this gate opened on: a later path change (a first deploy, a
 	// rename) is the same app in the same editor, which must not unmount.
 	let prompt = $state<{ version: number; deployed_by: string; email: string } | undefined>()
 	let trusted = $state<boolean | undefined>(undefined)
 	untrack(() => {
-		if (!path) {
+		if (!path || seedSource) {
 			trusted = true
 			return
 		}
@@ -53,7 +61,23 @@
 	}
 </script>
 
-{#if trusted === undefined}
+{#if seedSource && !seedRun}
+	<div class="p-4">
+		<MarkupApprovalGate
+			title="This app has not run yet"
+			approveLabel="Run this app"
+			onApprove={() => (seedRun = true)}
+		>
+			{#snippet message()}
+				<p>
+					This app was loaded from {seedSource}. Running it evaluates its expressions, starts its
+					frontend scripts and previews its runnables in this page, with your session. Run it only
+					if you trust where it comes from.
+				</p>
+			{/snippet}
+		</MarkupApprovalGate>
+	</div>
+{:else if trusted === undefined}
 	<div class="flex h-full w-full items-center justify-center">
 		<Loader2 class="animate-spin" />
 	</div>

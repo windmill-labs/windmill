@@ -3590,40 +3590,90 @@ async fn list_hub_apps(Extension(db): Extension<DB>) -> impl IntoResponse {
     Ok::<_, Error>((status_code, headers, body))
 }
 
-pub async fn get_hub_app_by_id(
-    Path(id): Path<i32>,
-    Extension(db): Extension<DB>,
-) -> JsonResult<Box<serde_json::value::RawValue>> {
-    let value = http_get_from_hub(
+#[derive(Deserialize)]
+struct HubAppReview {
+    app: Option<HubAppReviewFields>,
+}
+
+#[derive(Deserialize)]
+struct HubAppReviewFields {
+    approved: Option<bool>,
+    project_id: Option<serde::de::IgnoredAny>,
+}
+
+/// The public Hub serves an app by id whether or not a reviewer passed it. Only an approved
+/// one, or an item of a project (which the Hub serves only once its project version is
+/// approved), seeds an editor. An operator-configured Hub (`HUB_BASE_URL` set elsewhere) is
+/// the operator's own and is served as is.
+fn refuse_unapproved_hub_app(raw: &serde_json::value::RawValue, kind: &str, id: i32) -> Result<()> {
+    if **HUB_BASE_URL.load() != windmill_common::DEFAULT_HUB_BASE_URL {
+        return Ok(());
+    }
+    if hub_app_is_approved(raw) {
+        Ok(())
+    } else {
+        Err(Error::NotFound(format!("no approved hub {kind} with id {id}")))
+    }
+}
+
+fn hub_app_is_approved(raw: &serde_json::value::RawValue) -> bool {
+    matches!(
+        serde_json::from_str::<HubAppReview>(raw.get()),
+        Ok(HubAppReview { app: Some(app) }) if app.approved == Some(true) || app.project_id.is_some()
+    )
+}
+
+#[cfg(test)]
+mod hub_app_review_tests {
+    use super::hub_app_is_approved;
+
+    fn approved(json: &str) -> bool {
+        hub_app_is_approved(&serde_json::value::RawValue::from_string(json.to_string()).unwrap())
+    }
+
+    #[test]
+    fn only_reviewed_hub_apps_seed_an_editor() {
+        assert!(approved(r#"{"app":{"approved":true,"project_id":null,"value":{}}}"#));
+        assert!(approved(r#"{"app":{"approved":false,"project_id":7,"value":{}}}"#));
+        assert!(!approved(r#"{"app":{"approved":false,"project_id":null,"value":{}}}"#));
+        assert!(!approved(r#"{"app":{"value":{}}}"#));
+        assert!(!approved(r#"{"error":"Raw app not found"}"#));
+    }
+}
+
+async fn get_hub_app_json(
+    db: &DB,
+    kind: &str,
+    route: &str,
+    id: i32,
+) -> Result<Box<serde_json::value::RawValue>> {
+    let value: Box<serde_json::value::RawValue> = http_get_from_hub(
         &HTTP_CLIENT,
-        &format!("{}/apps/{}/json", **HUB_BASE_URL.load(), id),
+        &format!("{}/{route}/{id}/json", **HUB_BASE_URL.load()),
         false,
         None,
-        Some(&db),
+        Some(db),
     )
     .await?
     .json()
     .await
     .map_err(to_anyhow)?;
-    Ok(Json(value))
+    refuse_unapproved_hub_app(&value, kind, id)?;
+    Ok(value)
+}
+
+pub async fn get_hub_app_by_id(
+    Path(id): Path<i32>,
+    Extension(db): Extension<DB>,
+) -> JsonResult<Box<serde_json::value::RawValue>> {
+    Ok(Json(get_hub_app_json(&db, "app", "apps", id).await?))
 }
 
 pub async fn get_hub_raw_app_by_id(
     Path(id): Path<i32>,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Box<serde_json::value::RawValue>> {
-    let value = http_get_from_hub(
-        &HTTP_CLIENT,
-        &format!("{}/raw_apps/{}/json", **HUB_BASE_URL.load(), id),
-        false,
-        None,
-        Some(&db),
-    )
-    .await?
-    .json()
-    .await
-    .map_err(to_anyhow)?;
-    Ok(Json(value))
+    Ok(Json(get_hub_app_json(&db, "raw app", "raw_apps", id).await?))
 }
 
 async fn delete_app(
