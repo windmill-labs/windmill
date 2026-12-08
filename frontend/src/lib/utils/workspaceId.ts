@@ -16,9 +16,11 @@ export const WORKSPACE_NAME_MAX_LENGTH = 50
 /**
  * The `workspace.id` column's own check (`^\w+(-\w+)*$`, varchar(50)). Postgres reads `\w` by the
  * database's ctype, which takes non-ASCII letters under a UTF-8 locale, so ids stored before the
- * form's ASCII rule existed are accepted here too.
+ * form's ASCII rule existed are accepted here too. The class is a superset of the backend's
+ * `\p{Alphabetic}\p{Nd}_` (windmill-common `PROPER_CHAR`), so no id the backend stores is refused.
  */
-const STORED_WORKSPACE_ID_RE = /^[\p{L}\p{M}\p{N}_]+(-[\p{L}\p{M}\p{N}_]+)*$/u
+const STORED_WORKSPACE_ID_RE =
+	/^[\p{Alphabetic}\p{L}\p{M}\p{N}_]+(-[\p{Alphabetic}\p{L}\p{M}\p{N}_]+)*$/u
 
 /**
  * Whether `value` can name an existing workspace. A workspace id read from a URL, storage or a
@@ -28,7 +30,8 @@ const STORED_WORKSPACE_ID_RE = /^[\p{L}\p{M}\p{N}_]+(-[\p{L}\p{M}\p{N}_]+)*$/u
 export function isWorkspaceId(value: unknown): value is string {
 	return (
 		typeof value === 'string' &&
-		value.length <= WORKSPACE_ID_MAX_LENGTH &&
+		// varchar(50) counts code points, `length` counts UTF-16 units
+		[...value].length <= WORKSPACE_ID_MAX_LENGTH &&
 		STORED_WORKSPACE_ID_RE.test(value)
 	)
 }

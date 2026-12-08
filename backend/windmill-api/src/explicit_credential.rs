@@ -29,29 +29,6 @@ pub async fn require_explicit_credential(
     next.run(req).await
 }
 
-/// For a GET route that starts a run: refuses the session cookie only on a request another
-/// site started (`Sec-Fetch-Site`), so a link elsewhere cannot run something as the signed-in
-/// user, while the URL still works typed or opened from Windmill itself, and with a token.
-pub async fn refuse_cross_site_session_cookie(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    let from_other_site = req
-        .headers()
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == "cross-site" || v == "same-site");
-    if from_other_site && authenticates_on_session_cookie(req.headers()) {
-        return Error::PermissionDenied(
-            "a request started from another site cannot use the session cookie: pass a token"
-                .to_string(),
-        )
-        .into_response();
-    }
-    next.run(req).await
-}
-
 /// Mirrors `extract_token`: a bearer header wins, and otherwise a session cookie is used
 /// before any `token` query parameter.
 fn authenticates_on_session_cookie(headers: &axum::http::HeaderMap) -> bool {

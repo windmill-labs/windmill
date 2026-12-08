@@ -10,10 +10,14 @@ describe('encodePathParam', () => {
 		expect(encodePathParam('path', 'f/folder/a.b_c-d')).toBe('f/folder/a.b_c-d')
 	})
 
-	it('refuses query and fragment characters in a path', () => {
-		expect(() => encodePathParam('path', 'u/a/b?x=1')).toThrow()
-		expect(() => encodePathParam('path', 'u/a/b#y')).toThrow()
-		expect(encodePathParam('email', 'a#b@x.io')).toBe('a%23b%40x.io')
+	it('encodes query and fragment characters in a path', () => {
+		expect(encodePathParam('path', 'u/a/b?x=1')).toBe('u/a/b%3Fx=1')
+		expect(encodePathParam('path', 'u/a/b#y')).toBe('u/a/b%23y')
+		expect(encodePathParam('email', 'a#b@x.io')).toBe('a%23b@x.io')
+	})
+
+	it('keeps non-ASCII names', () => {
+		expect(encodePathParam('path', 'u/usér/nom')).toBe('u/us%C3%A9r/nom')
 	})
 
 	it('refuses dot segments, plain or percent-encoded', () => {
@@ -41,6 +45,10 @@ describe('apiPath', () => {
 			'/api/w/acme%2Fjobs%2Frun_wait_result%2Fp%2Fu%2Fx%3Fa%3D1/assets/graph'
 		)
 		expect(() => apiPath`/w/acme/jobs_u/get/${'id?x'}`).toThrow()
+		expect(() => apiPath`/w/acme/apps/get/p/${'u/a/b#c'}`).toThrow()
+		expect(apiPath`/w/${'Équipe'}/apps/get/p/${'f/dossier/mon app'}`).toBe(
+			'/w/%C3%89quipe/apps/get/p/f/dossier/mon%20app'
+		)
 		expect(() => apiPath`/w/${'..'}/x`).toThrow()
 		expect(() => apiPath`/w/acme/raw_apps/get_data/0/${'u/../../../settings'}`).toThrow()
 	})

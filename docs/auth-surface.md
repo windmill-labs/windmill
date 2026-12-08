@@ -12,7 +12,8 @@ Symbols, not line numbers, are cited: they drift less.
   `X-Forwarded-Host` or `BASE_URL` host (ports ignored); with none of the three the request is
   not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
   no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
-  are not covered except by `CrossSiteGetGuard` (Hub script runs). `same-site` is foreign: the
+  are not covered except by `CrossSiteGetGuard`, which refuses the cookie on every GET that
+  starts a run (`run_wait_result`, `run_and_stream`). `same-site` is foreign: the
   `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
   (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for

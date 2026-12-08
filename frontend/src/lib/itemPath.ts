@@ -1,11 +1,14 @@
 /**
  * Whether `value` can be the path of an item (script, flow, app, resource...), a hash or a job id,
  * as taken from a route. Item paths are `/`-separated names; none has an empty, `.` or `..`
- * segment, or a character that would end the path in a URL (`?`, `#`) or be decoded again (`%`).
+ * segment, or a character a URL parser would turn into a path boundary: `?`, `#`, `\`, `%` (read
+ * again as `%2e`) or a control character (tabs and newlines are dropped, so `.\n.` becomes `..`).
+ * Anything else, spaces and non-ASCII letters included, is accepted: apps and triggers have no
+ * path constraint in the database, so older rows may hold such names.
  */
 export function isItemPath(value: string): boolean {
 	if (value === '') return true
-	if (/[?#%\\\s]/.test(value)) return false
+	if (/[?#%\\\p{Cc}]/u.test(value)) return false
 	return value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
 }
 
@@ -15,11 +18,11 @@ export function isMintedDraftPath(path: string): boolean {
 	return /^u\/[^/]+\/draft_[0-9a-f]{8}(_[0-9a-f]{4}){3}_[0-9a-f]{12}$/.test(path)
 }
 
-/** The shape the backend gives a workspace item's path (`u/`, `f/` or `g/`, then at least two
- * names of word characters and dashes). `\w` takes non-ASCII letters, as Postgres's does under a
- * UTF-8 locale. */
+/** A workspace item's path: `u/`, `f/` or `g/`, then at least two names that `isItemPath` accepts.
+ * Wider than the backend's `proper_id` on purpose, so app paths stored without that check still
+ * open. */
 export function isWorkspaceItemPath(path: string): boolean {
-	return /^[ufg](\/[\p{L}\p{M}\p{N}_-]+){2,}$/u.test(path)
+	return /^[ufg]\/[^/]+\/[^/]/.test(path) && isItemPath(path)
 }
 
 export function isJobId(id: string): boolean {

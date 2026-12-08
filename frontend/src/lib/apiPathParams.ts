@@ -10,8 +10,7 @@ const SINGLE_SEGMENT_PARAMS = new Set([
 	'target_workspace_id',
 	'fork_workspace_id',
 	'client_name',
-	'client',
-	'email'
+	'client'
 ])
 
 export class InvalidPathParamError extends Error {
@@ -31,14 +30,14 @@ export function hasDotSegment(url: string): boolean {
 }
 
 function encodeSegment(segment: string): string {
-	return encodeURI(segment)
+	return encodeURI(segment).replace(/[?#]/g, (c) => encodeURIComponent(c))
 }
 
 /**
  * Builds an API path from a template, encoding every value placed in the path:
  * ``apiPath`/api/w/${workspace}/jobs_u/get/${id}?${query}` ``. The value right after `/w/` is
  * a workspace (one segment); any other value before the first literal `?` is a path whose `.`/`..`
- * segments are refused. Values after that `?` are the caller's already-encoded query.
+ * segments, `?` and `#` are refused. Values after that `?` are the caller's already-encoded query.
  */
 export function apiPath(strings: TemplateStringsArray, ...values: unknown[]): string {
 	let out = strings[0]
@@ -47,6 +46,7 @@ export function apiPath(strings: TemplateStringsArray, ...values: unknown[]): st
 		const value = String(values[i] ?? '')
 		if (inQuery) out += value
 		else if (/\/w\/$/.test(out)) out += encodePathParam('workspace', value)
+		else if (/[?#]/.test(value)) throw new InvalidPathParamError('path')
 		else out += encodePathParam('path', value)
 		out += strings[i + 1]
 		inQuery ||= strings[i + 1].includes('?')
@@ -55,14 +55,13 @@ export function apiPath(strings: TemplateStringsArray, ...values: unknown[]): st
 }
 
 /** Encodes one path parameter value. Slashes are kept for path-like values (`u/user/script`),
- * but every segment is encoded, and `.`/`..` segments, `?` and `#` are refused: no item path
- * holds them. */
+ * but every segment is encoded and `.`/`..` segments are refused. */
 export function encodePathParam(name: string, value: string): string {
 	if (SINGLE_SEGMENT_PARAMS.has(name)) {
 		if (isDotSegment(value)) throw new InvalidPathParamError(name)
 		return encodeURIComponent(value)
 	}
 	const segments = value.split('/')
-	if (segments.some(isDotSegment) || /[?#]/.test(value)) throw new InvalidPathParamError(name)
+	if (segments.some(isDotSegment)) throw new InvalidPathParamError(name)
 	return segments.map(encodeSegment).join('/')
 }

@@ -67,8 +67,13 @@
 		/* @vite-ignore */
 
 		const reactVersion = customComponent?.additionalLibs?.reactVersion
-		if (reactVersion && !/^\d+(\.\d+){0,2}(-[0-9A-Za-z.-]+)?$/.test(reactVersion)) {
-			sendUserToast(`Unsupported React version "${reactVersion}"`, true)
+		// Any npm version, range or tag unpkg resolves (`18.2.0`, `^18`, `18.x`, `latest`) stays one
+		// segment of the URL below; only a character that would leave it is refused.
+		if (reactVersion && /[/?#\\%\s]/.test(reactVersion)) {
+			sendUserToast(
+				`React version "${reactVersion}" cannot hold "/", "?", "#", "\\", "%" or spaces: set a version such as 18.2.0 in the component's settings`,
+				true
+			)
 			return
 		}
 		if (reactVersion) {

@@ -374,10 +374,17 @@
 		}
 	}
 
+	let warnedQueryWorkspace: string | undefined = undefined
 	function onQueryChange() {
 		let queryWorkspace = page.url.searchParams.get('workspace')
 		if (isWorkspaceId(queryWorkspace)) {
 			$workspaceStore = queryWorkspace
+		} else if (queryWorkspace && queryWorkspace !== warnedQueryWorkspace) {
+			warnedQueryWorkspace = queryWorkspace
+			sendUserToast(
+				`"${queryWorkspace}" in the link is not a workspace id, so the current workspace stays open`,
+				true
+			)
 		}
 
 		// Pages read the same rule (a page whose only control lives in the band has to carry it

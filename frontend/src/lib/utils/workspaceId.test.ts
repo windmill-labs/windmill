@@ -98,13 +98,39 @@ describe('validateWorkspaceId — the reserved id', () => {
 
 describe('isWorkspaceId', () => {
 	it('accepts every id the workspace table can hold', () => {
-		for (const id of ['admins', 'my_ws', 'a-b-c', 'wm-fork-x', 'Équipe', 'a'.repeat(50)]) {
+		for (const id of [
+			'admins',
+			'demo',
+			'my_ws',
+			'a-b-c',
+			'1',
+			'_',
+			'wm-fork-x',
+			'Équipe',
+			'日本-チーム',
+			'ⓐⓑ',
+			'a'.repeat(50),
+			// varchar(50) counts characters, and this one is two UTF-16 units
+			'a'.repeat(49) + '𠮷'
+		]) {
 			expect(isWorkspaceId(id), id).toBe(true)
 		}
 	})
 
 	it('rejects values that are not one path segment of word characters', () => {
-		for (const v of ['', 'a/b', 'a?b', 'a#b', '..', 'a.b', 'a%2Fb', 'a--b', '-a', 'a'.repeat(51), null]) {
+		for (const v of [
+			'',
+			'a/b',
+			'a?b',
+			'a#b',
+			'..',
+			'a.b',
+			'a%2Fb',
+			'a--b',
+			'-a',
+			'a'.repeat(51),
+			null
+		]) {
 			expect(isWorkspaceId(v), String(v)).toBe(false)
 		}
 	})
