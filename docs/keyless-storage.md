@@ -13,7 +13,9 @@ file routes in `apps.rs`.
 
 - **Cloud-hosted:** workspace admins only. The server's identity is the operator's, and workspace
   storage refuses such a resource outright (`check_workspace_storage_credentials`).
-- **Self-hosted:** anyone who can read the resource.
+- **Self-hosted:** anyone who can read the resource. That includes operators on a resource they
+  wrote themselves: they cannot run code, but may use the server's identity on whatever storage
+  endpoint it reaches. Accepted, since the endpoint rules below still apply to them.
 
 ## Where it may connect
 

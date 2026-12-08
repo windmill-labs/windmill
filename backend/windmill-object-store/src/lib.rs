@@ -62,8 +62,9 @@ mod storage_endpoints;
 #[cfg(feature = "parquet")]
 pub use storage_endpoints::{
     check_workspace_storage_credentials, check_workspace_storage_url, uses_ambient_credentials,
-    workspace_storage_http_client, PublicOnlyConnector, ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV,
-    DEFAULT_PRIVATE_STORAGE_NETWORKS,
+    workspace_storage_download_http_client, workspace_storage_http_client,
+    workspace_storage_upload_http_client, PublicOnlyConnector,
+    ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV, DEFAULT_PRIVATE_STORAGE_NETWORKS,
 };
 #[cfg(feature = "parquet")]
 pub mod fork_store;
