@@ -250,7 +250,7 @@ fn resource_matches_pattern(scope_resource: &str, accepted_resource: &str) -> bo
 
         // If the resource is longer, the next character must be '/' for a valid match
         // This prevents "u/user" from matching "u/use/*"
-        resource.chars().nth(prefix.len()) == Some('/')
+        resource.as_bytes().get(prefix.len()) == Some(&b'/')
     };
 
     // Check if either resource is a wildcard pattern and matches the other
@@ -718,6 +718,14 @@ mod job_token_scopes_tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn subtree_grant_with_non_ascii_segment_covers_only_its_children() {
+        assert!(resource_matches_pattern("f/café/*", "f/café/x"));
+        assert!(resource_matches_pattern("f/café/*", "f/café"));
+        assert!(!resource_matches_pattern("f/café/*", "f/caféx/y"));
+        assert!(!resource_matches_pattern("f/café/*", "f/cafés"));
     }
 
     #[test]

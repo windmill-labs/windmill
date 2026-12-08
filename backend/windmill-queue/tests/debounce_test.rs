@@ -96,10 +96,11 @@ mod debounce {
             .is_some()
     }
 
-    /// Helper: get the debounce_key entry for a given key.
+    /// Helper: get the debounce_key entry for a key resolved in `test-workspace`.
     async fn get_debounce_key(db: &Pool<Postgres>, key: &str) -> Option<(Uuid, Option<Uuid>, i32)> {
         sqlx::query!(
-            "SELECT job_id, previous_job_id, debounced_times FROM debounce_key WHERE key = $1",
+            "SELECT job_id, previous_job_id, debounced_times FROM debounce_key
+             WHERE key = 'test-workspace:' || $1",
             key,
         )
         .fetch_optional(db)
@@ -1431,7 +1432,8 @@ mod debounce {
 
         // Force first_started_at to 20 seconds ago to simulate time exceeding the limit
         sqlx::query!(
-            "UPDATE debounce_key SET first_started_at = now() - interval '20 seconds' WHERE key = $1",
+            "UPDATE debounce_key SET first_started_at = now() - interval '20 seconds'
+             WHERE key = 'test-workspace:' || $1",
             "pp_time_limit_key"
         )
         .execute(&db)
@@ -1505,7 +1507,8 @@ mod debounce {
 
         // Force first_started_at to 20 seconds ago
         sqlx::query!(
-            "UPDATE debounce_key SET first_started_at = now() - interval '20 seconds' WHERE key = $1",
+            "UPDATE debounce_key SET first_started_at = now() - interval '20 seconds'
+             WHERE key = 'test-workspace:' || $1",
             "push_time_limit_key"
         )
         .execute(&db)
@@ -1751,7 +1754,8 @@ mod debounce {
 
         // Force time to exceed limit (count is still 1, well under 100)
         sqlx::query!(
-            "UPDATE debounce_key SET first_started_at = now() - interval '20 seconds' WHERE key = $1",
+            "UPDATE debounce_key SET first_started_at = now() - interval '20 seconds'
+             WHERE key = 'test-workspace:' || $1",
             "pp_combined_limits_key"
         )
         .execute(&db)
@@ -4518,9 +4522,12 @@ mod debounce {
         // 50 rounds to give the interleaving a chance to land in the read/write window
         // that the old split read+UPDATE path would have failed on.
         for round in 0..50 {
-            sqlx::query!("DELETE FROM debounce_key WHERE key = $1", key)
-                .execute(&db)
-                .await?;
+            sqlx::query!(
+                "DELETE FROM debounce_key WHERE key = 'test-workspace:' || $1",
+                key
+            )
+            .execute(&db)
+            .await?;
             let holder = Uuid::new_v4();
             push_debounced_script(&db, holder, vec![round], &settings, rs_handle).await;
 
@@ -6313,7 +6320,7 @@ mod debounce {
         // After 4 jobs, debounced_times should be 3 (first job creates the entry with 0,
         // subsequent 3 jobs each increment it)
         let debounced_times = sqlx::query_scalar!(
-            "SELECT debounced_times FROM debounce_key WHERE key = $1",
+            "SELECT debounced_times FROM debounce_key WHERE key = 'test-workspace:' || $1",
             "test_flow_node_counter"
         )
         .fetch_one(&db)
@@ -6323,6 +6330,259 @@ mod debounce {
             "debounced_times should be 3 after 4 jobs"
         );
 
+        Ok(())
+    }
+
+    // =========================================================================
+    // The same custom key in two workspaces
+    // =========================================================================
+
+    async fn create_second_workspace(db: &Pool<Postgres>, workspace_id: &str) {
+        sqlx::query("INSERT INTO workspace (id, name, owner) VALUES ($1, $1, 'test-user')")
+            .bind(workspace_id)
+            .execute(db)
+            .await
+            .expect("insert workspace");
+        sqlx::query("INSERT INTO workspace_settings (workspace_id) VALUES ($1)")
+            .bind(workspace_id)
+            .execute(db)
+            .await
+            .expect("insert workspace_settings");
+    }
+
+    async fn queued_rs_handle(db: &Pool<Postgres>, job_id: Uuid) -> Option<i64> {
+        sqlx::query_scalar("SELECT runnable_settings_handle FROM v2_job_queue WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(db)
+            .await
+            .expect("read runnable_settings_handle")
+    }
+
+    /// Pulls `job_id` through `maybe_apply_debouncing` and returns its accumulated `items`.
+    async fn pull_items(
+        db: &Pool<Postgres>,
+        job_id: Uuid,
+        workspace_id: &str,
+        items: &[i64],
+        kind: JobKind,
+    ) -> Vec<i64> {
+        let mut pulled = make_pulled_job_result(
+            job_id,
+            workspace_id,
+            "f/test/runnable",
+            &serde_json::json!({ "items": items }),
+            kind,
+            "deno",
+            queued_rs_handle(db, job_id).await,
+        );
+        pulled
+            .maybe_apply_debouncing(db)
+            .await
+            .expect("apply debouncing");
+        let args = pulled.job.expect("job runs").job.args.expect("args");
+        let mut items: Vec<i64> = serde_json::from_str(args.get("items").unwrap().get()).unwrap();
+        items.sort();
+        items
+    }
+
+    fn shared_key_settings() -> DebouncingSettings {
+        DebouncingSettings {
+            debounce_delay_s: Some(5),
+            debounce_key: Some("shared_key".to_string()),
+            debounce_args_to_accumulate: Some(vec!["items".to_string()]),
+            ..Default::default()
+        }
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base"))]
+    async fn test_script_debounce_key_stays_in_its_workspace(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        create_second_workspace(&db, "ws2").await;
+        let settings = shared_key_settings();
+        let rs_handle = setup_debouncing_settings(&db, &settings).await;
+
+        let jobs = [
+            (Uuid::new_v4(), "test-workspace", 1),
+            (Uuid::new_v4(), "ws2", 2),
+        ];
+        for (id, ws, item) in jobs {
+            let args_val = serde_json::json!({ "items": [item] });
+            insert_script_job_with_args(&db, id, ws, "f/test/runnable", &args_val).await;
+            sqlx::query("UPDATE v2_job_queue SET runnable_settings_handle = $1 WHERE id = $2")
+                .bind(rs_handle)
+                .bind(id)
+                .execute(&db)
+                .await?;
+            let args_hm: HashMap<String, Box<RawValue>> = serde_json::from_value(args_val)?;
+            let mut scheduled_for = None;
+            let mut tx = db.begin().await?;
+            windmill_queue::jobs_ee::maybe_debounce(
+                &settings,
+                &mut scheduled_for,
+                &Some("f/test/runnable".to_string()),
+                ws,
+                JobKind::Script,
+                id,
+                &PushArgs::from(&args_hm),
+                &mut tx,
+            )
+            .await?;
+            tx.commit().await?;
+        }
+
+        for (id, ws, item) in jobs {
+            assert!(is_queued(&db, &id).await, "job of {ws} should stay queued");
+            assert_eq!(
+                pull_items(&db, id, ws, &[item], JobKind::Script).await,
+                vec![item]
+            );
+        }
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base"))]
+    async fn test_asset_cascade_debounce_key_stays_in_its_workspace(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        create_second_workspace(&db, "ws2").await;
+        let settings = windmill_queue::cascade::cascade_debouncing_settings(
+            "u/test-user/subscriber",
+            Some("2026-01-01"),
+            Some(5),
+            DebouncingSettings::default(),
+        );
+        let args_hm = empty_args();
+
+        let jobs = [(Uuid::new_v4(), "test-workspace"), (Uuid::new_v4(), "ws2")];
+        for (id, ws) in jobs {
+            insert_noop_job(&db, id, ws).await;
+            let mut scheduled_for = None;
+            let mut tx = db.begin().await?;
+            windmill_queue::jobs_ee::maybe_debounce(
+                &settings,
+                &mut scheduled_for,
+                &Some("u/test-user/subscriber".to_string()),
+                ws,
+                JobKind::Script,
+                id,
+                &PushArgs::from(&args_hm),
+                &mut tx,
+            )
+            .await?;
+            tx.commit().await?;
+        }
+
+        for (id, ws) in jobs {
+            assert!(
+                is_queued(&db, &id).await,
+                "subscriber run of {ws} should stay queued"
+            );
+            let key: String = sqlx::query_scalar("SELECT key FROM debounce_key WHERE job_id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await?;
+            assert!(
+                key.starts_with(&format!("{ws}:asset-cascade:")),
+                "got {key}"
+            );
+        }
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base"))]
+    async fn test_flow_debounce_key_stays_in_its_workspace(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        create_second_workspace(&db, "ws2").await;
+        let settings = shared_key_settings();
+        let rs_handle = setup_debouncing_settings(&db, &settings).await;
+
+        let jobs = [
+            (Uuid::new_v4(), "test-workspace", 1),
+            (Uuid::new_v4(), "ws2", 2),
+        ];
+        for (id, ws, item) in jobs {
+            let args_val = serde_json::json!({ "items": [item] });
+            insert_flow_job_with_args(&db, id, ws, "f/test/runnable", &args_val).await;
+            sqlx::query("UPDATE v2_job_queue SET runnable_settings_handle = $1 WHERE id = $2")
+                .bind(rs_handle)
+                .bind(id)
+                .execute(&db)
+                .await?;
+            let args_hm: HashMap<String, Box<RawValue>> = serde_json::from_value(args_val)?;
+            windmill_queue::jobs_ee::maybe_debounce_post_preprocessing(
+                &settings,
+                &Some("f/test/runnable".to_string()),
+                ws,
+                id,
+                &PushArgs::from(&args_hm),
+                &db,
+            )
+            .await?;
+        }
+
+        for (id, ws, item) in jobs {
+            assert!(is_queued(&db, &id).await, "flow of {ws} should stay queued");
+            assert_eq!(
+                pull_items(&db, id, ws, &[item], JobKind::Flow).await,
+                vec![item]
+            );
+        }
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base"))]
+    async fn test_flow_step_debounce_key_stays_in_its_workspace(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        create_second_workspace(&db, "ws2").await;
+        let settings = shared_key_settings();
+
+        let jobs = [
+            (Uuid::new_v4(), Uuid::new_v4(), "test-workspace", 1),
+            (Uuid::new_v4(), Uuid::new_v4(), "ws2", 2),
+        ];
+        for (flow_id, child_id, ws, item) in jobs {
+            let args_val = serde_json::json!({ "items": [item] });
+            insert_flow_job(&db, flow_id, ws, "f/test/runnable").await;
+            insert_script_job_with_args(&db, child_id, ws, "f/test/step", &args_val).await;
+            sqlx::query("UPDATE v2_job SET parent_job = $1 WHERE id = $2")
+                .bind(flow_id)
+                .bind(child_id)
+                .execute(&db)
+                .await?;
+            let args_hm: HashMap<String, Box<RawValue>> = serde_json::from_value(args_val)?;
+            let mut tx = db.begin().await?;
+            windmill_queue::jobs_ee::maybe_debounce_flow_node(
+                &settings,
+                child_id,
+                flow_id,
+                "f/test/runnable",
+                "a",
+                ws,
+                &PushArgs::from(&args_hm),
+                &mut tx,
+                &db,
+            )
+            .await?;
+            tx.commit().await?;
+        }
+
+        for (flow_id, child_id, ws, item) in jobs {
+            assert!(
+                is_queued(&db, &flow_id).await,
+                "flow of {ws} should stay queued"
+            );
+            assert!(
+                is_queued(&db, &child_id).await,
+                "step of {ws} should stay queued"
+            );
+            assert_eq!(
+                pull_items(&db, child_id, ws, &[item], JobKind::Script).await,
+                vec![item]
+            );
+        }
         Ok(())
     }
 }
