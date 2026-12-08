@@ -38,8 +38,8 @@ use crate::{
     universal_pkg_installer::{
         par_install_language_dependencies_seq, DependencyGraph, InstallDeps, RequiredDependency,
     },
-    CRAN_REPO_URL, DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, R_CACHE_DIR,
-    TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
+    CRAN_REPO_URL, DISABLE_NUSER, HOME_ENV, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS,
+    R_CACHE_DIR, TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
 };
 use windmill_common::scripts::ScriptLang;
 
@@ -896,6 +896,8 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
             .current_dir(&resolve_dir)
             .env("PATH", PATH_ENV.as_str())
             .envs((!jailed).then(|| ("RENV_PATHS_ROOT", format!("{}/renv", *R_CACHE_DIR))))
+            .envs((!jailed).then(|| ("HOME", HOME_ENV.as_str())))
+            .envs(&*crate::worker::WHITELIST_ENVS)
             .envs(WIN_ENVS.to_vec())
             .envs(R_PROXY_ENVS.clone())
             .arg("resolve.r")
@@ -1175,6 +1177,30 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
     Ok(result)
 }
 
+/// A repository URL as compared with the configured one: without credentials or a trailing
+/// `/`, and without the `__linux__/<distro>` segments of Posit Package Manager's binary URLs,
+/// which renv records in the source form (`/cran/__linux__/noble/latest` as `/cran/latest`).
+fn repository_identity(url: &str) -> String {
+    let normalized = normalize_repo_url(url);
+    let Ok(mut parsed) = url::Url::parse(&normalized) else {
+        return normalized;
+    };
+    let Some(segments) = parsed.path_segments() else {
+        return normalized;
+    };
+    let segments = segments.collect_vec();
+    let Some(i) = segments
+        .iter()
+        .position(|s| *s == "__linux__")
+        .filter(|i| i + 1 < segments.len())
+    else {
+        return normalized;
+    };
+    let path = [&segments[..i], &segments[i + 2..]].concat().join("/");
+    parsed.set_path(&path);
+    parsed.to_string().trim_end_matches('/').to_string()
+}
+
 /// What a lock resolved from `roots` must be before it is used or stored in the resolution
 /// cache: repository packages only, from repositories in `allowed_repos`, and only packages the
 /// roots require, following the lock's own Depends, Imports and LinkingTo. Which version of each
@@ -1188,9 +1214,9 @@ fn check_resolved_lock<'a>(
         serde_json::from_str(lockfile).map_err(|e| format!("not valid JSON ({e})"))?;
     let allowed = allowed_repos
         .iter()
-        .map(|u| normalize_repo_url(u))
+        .map(|u| repository_identity(u))
         .collect_vec();
-    let is_allowed = |url: &str| allowed.contains(&normalize_repo_url(url));
+    let is_allowed = |url: &str| allowed.contains(&repository_identity(url));
 
     let mut repo_names = HashMap::new();
     for repo in lock
@@ -1867,6 +1893,31 @@ mod tests {
         let unrequired = r#",
 "glue": {"Package": "glue", "Version": "1.8.0", "Source": "Repository", "Repository": "CRAN"}"#;
         assert!(check(&lock(DEFAULT_CRAN_REPO_URL, unrequired)).is_err());
+
+        // Posit Package Manager: the lock names the source URL of a configured binary URL, and
+        // a binary may carry its binary URL in RemoteRepos.
+        let ppm_binary = "https://packagemanager.posit.co/cran/__linux__/noble/latest";
+        let ppm_allowed = [ppm_binary, DEFAULT_CRAN_REPO_URL];
+        let ppm_check = |l: &str| check_resolved_lock(l, &roots, &ppm_allowed);
+        let ppm_source = "https://packagemanager.posit.co/cran/latest";
+        ppm_check(&lock(ppm_source, "")).unwrap();
+        ppm_check(&lock(ppm_binary, "")).unwrap();
+        let binary_dep = |repo: &str| {
+            lock(ppm_source, "").replace(
+                r#""Repository": "CRAN", "Imports": ["utils"]"#,
+                &format!(r#""Repository": "CRAN", "RemoteRepos": "{repo}", "Imports": ["utils"]"#),
+            )
+        };
+        ppm_check(&binary_dep(ppm_binary)).unwrap();
+        ppm_check(&binary_dep(ppm_source)).unwrap();
+        for other in [
+            "https://other.example.com/cran/__linux__/noble/latest",
+            "https://packagemanager.posit.co/bioconductor/__linux__/noble/latest",
+        ] {
+            assert!(ppm_check(&binary_dep(other)).is_err(), "{other}");
+            assert!(ppm_check(&lock(other, "")).is_err(), "{other}");
+        }
+        assert!(check(&lock(ppm_source, "")).is_err());
     }
 
     #[test]

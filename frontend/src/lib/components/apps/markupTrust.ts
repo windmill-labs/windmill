@@ -23,7 +23,7 @@ export type MarkupTrust = 'sanitize' | 'trusted' | 'approval'
  * same way — anyone who makes it opaque has, by doing so, given up the session
  * access this gate exists to protect.
  */
-function isOpaqueOrigin(): boolean {
+export function isOpaqueOrigin(): boolean {
 	return BROWSER && window.origin === 'null'
 }
 

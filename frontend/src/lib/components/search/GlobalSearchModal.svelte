@@ -41,6 +41,7 @@
 	import ContentSearchInner from '../ContentSearchInner.svelte'
 	import { goto } from '$app/navigation'
 	import QuickMenuItem from '../search/QuickMenuItem.svelte'
+	import ItemIcon from '../common/table/ItemIcon.svelte'
 	import { devopsRole, enterpriseLicense, roleCapabilities, workspaceStore } from '$lib/stores'
 	import uFuzzy from '@leeoniya/ufuzzy'
 	import BarsStaggered from '../icons/BarsStaggered.svelte'
@@ -789,9 +790,21 @@
 										label={(el.summary ? `${el.summary} - ` : '') +
 											el.path +
 											(el.starred ? ' ★' : '')}
-										icon={iconForWindmillItem(el.type)}
 										bind:mouseMoved
-									/>
+									>
+										{#snippet iconSnippet()}
+											{@const Glyph = iconForWindmillItem(el.type)}
+											<ItemIcon
+												kind={el.type}
+												path={el.path}
+												icon={'icon' in el ? el.icon : undefined}
+												workspace={$workspaceStore}
+												size={16}
+											>
+												{#snippet fallback()}<Glyph size={16} />{/snippet}
+											</ItemIcon>
+										{/snippet}
+									</QuickMenuItem>
 								{/each}
 							</div>
 						{/if}

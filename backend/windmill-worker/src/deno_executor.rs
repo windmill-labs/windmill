@@ -8,13 +8,15 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 use crate::{
     common::{
         build_command_with_isolation, create_args_and_out_file, deno_not_installed_error,
-        get_reserved_variables, parse_npm_config, read_file, read_result, start_child_process,
-        OccupancyMetrics, StreamNotifier,
+        get_reserved_variables, parse_npm_config, read_file, read_result, resolve_nsjail_timeout,
+        resolve_nsjail_tmp_mount_block, script_envars, start_child_process, OccupancyMetrics,
+        StreamNotifier, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang,
     handle_child::handle_child,
     is_sandboxing_enabled, read_ee_registry_with_workspace_override, DENO_CACHE_DIR, DENO_PATH,
-    HOME_ENV, NPMRC, NPM_CONFIG_REGISTRY, PATH_ENV, TZ_ENV,
+    DISABLE_NUSER, HOME_ENV, NPMRC, NPM_CONFIG_REGISTRY, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV,
+    PROXY_ENVS, TRACING_PROXY_CA_CERT_PATH, TZ_ENV,
 };
 use windmill_common::client::AuthedClient;
 use windmill_common::worker::TypeScriptAnnotations;
@@ -64,6 +66,87 @@ lazy_static::lazy_static! {
     static ref DISABLE_DENO_LOCK: bool = std::env::var("DISABLE_DENO_LOCK").is_ok();
 
 }
+
+const NSJAIL_CONFIG_RUN_DENO_CONTENT: &str = include_str!("../nsjail/run.deno.config.proto");
+const NSJAIL_CONFIG_LOCK_DENO_CONTENT: &str = include_str!("../nsjail/lock.deno.config.proto");
+
+/// Job dir entries the run jail does not bind by name: the flow's shared directory and the
+/// volumes reach it through `shared_mount`, at the paths the job expects.
+const DENO_JAIL_SKIPPED_ENTRIES: &[&str] = &["shared", "_volumes", "jail_tmp", "run.config.proto"];
+
+/// The entries a deno run writes back: the preprocessor's args, the result and the lockfile.
+const DENO_JAIL_RW_ENTRIES: &[&str] = &["args.json", "result.json", DENO_JAIL_LOCK_DIR];
+
+/// Deno replaces a lockfile it updates by renaming a new file over it, which a file bind
+/// mount refuses (EBUSY), so a jailed run's lockfile sits in a directory bound read-write.
+const DENO_JAIL_LOCK_DIR: &str = "wm_lock";
+const DENO_JAIL_LOCK_ARG: &str = "--lock=wm_lock/lock.json";
+
+/// An nsjail bind mount, or nothing for a path the proto string cannot carry verbatim.
+fn deno_bind_mount(src: &str, dst: &str, rw: bool, mandatory: bool) -> String {
+    let carries = |p: &str| p.starts_with('/') && !p.contains(['"', '\\', '\n', '\r']);
+    if !carries(src) || !carries(dst) {
+        return String::new();
+    }
+    format!(
+        "mount {{\n    src: \"{src}\"\n    dst: \"{dst}\"\n    is_bind: true\n    rw: {rw}\n    mandatory: {mandatory}\n}}\n"
+    )
+}
+
+/// The deno binary and the module cache of `w_id`, at their host paths so `DENO_DIR` and
+/// the `--allow-read` list hold inside the jail. The binary is bound at its resolved path:
+/// a link to it (`/usr/bin/deno` to a versioned install) then resolves inside the jail too.
+async fn deno_jail_mounts(w_id: &str) -> error::Result<String> {
+    let cache_dir = deno_cache_dir(w_id);
+    tokio::fs::create_dir_all(&cache_dir).await?;
+    let mut mounts = deno_bind_mount(&cache_dir, &cache_dir, true, true);
+    let deno_bin = tokio::fs::canonicalize(DENO_PATH.as_str())
+        .await
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| DENO_PATH.to_string());
+    mounts.push_str(&deno_bind_mount(&deno_bin, &deno_bin, false, false));
+    if !DENO_CERT.is_empty() {
+        mounts.push_str(&deno_bind_mount(&DENO_CERT, &DENO_CERT, false, false));
+    }
+    Ok(mounts)
+}
+
+/// Binds each regular file and directory at the top of `job_dir` (the worker's files and
+/// the script's modules) at its own path. The job dir keeps its host path in the jail: the
+/// import map's `./../` keys resolve against it, so its depth bounds how far up a relative
+/// import reaches. Links are left out: they would resolve against the jail's root.
+async fn deno_job_mounts(job_dir: &str) -> error::Result<String> {
+    let mut mounts = String::new();
+    let mut entries = tokio::fs::read_dir(job_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let file_type = entry.file_type().await?;
+        if DENO_JAIL_SKIPPED_ENTRIES.contains(&name.as_str())
+            || !(file_type.is_file() || file_type.is_dir())
+        {
+            continue;
+        }
+        let rw = DENO_JAIL_RW_ENTRIES.contains(&name.as_str());
+        let path = format!("{job_dir}/{name}");
+        mounts.push_str(&deno_bind_mount(&path, &path, rw, true));
+    }
+    Ok(mounts)
+}
+
+/// The worker's flow-shared and volume mounts, which target `/tmp/shared` and
+/// `/tmp/deno/<target>`, moved under the job dir, where the job finds them.
+fn deno_shared_mount(shared_mount: &str, job_dir: &str) -> String {
+    shared_mount
+        .replace(
+            "dst: \"/tmp/shared\"",
+            &format!("dst: \"{job_dir}/shared\""),
+        )
+        .replace("dst: \"/tmp/deno/", &format!("dst: \"{job_dir}/"))
+}
+
+const DENO_JAIL_UIDGIDMAP: &str = "uidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}\n\ngidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}";
 
 /// The module the deno wrapper imports first, so `envs` are set before the script's
 /// own modules evaluate.
@@ -217,24 +300,112 @@ pub async fn generate_deno_lock(
     write_file(job_dir, "import_map.json", &import_map)?;
     write_file(job_dir, "empty.ts", "")?;
 
-    let deno_envs =
+    let mut deno_envs =
         get_common_deno_proc_envs("", base_internal_url, JobKind::Script, job_id, w_id, db).await;
 
-    let mut child_cmd = Command::new(DENO_PATH.as_str());
-    child_cmd
-        .current_dir(job_dir)
-        .args(["cache"].iter().chain(DENO_UNSTABLE_ARGS).chain(&[
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
+    let deno_args: Vec<&str> = ["cache"]
+        .iter()
+        .chain(DENO_UNSTABLE_ARGS)
+        .chain(&[
             "--lock=lock.json",
             "--frozen=false",
             "--allow-import",
             "--import-map",
             import_map_path.as_str(),
             "main.ts",
-        ]))
+        ])
+        .copied()
+        .collect();
+
+    let mut child_cmd = if jailed {
+        // The jail's HOME is the job dir, so the registry config is written there.
+        let npmrc = match db {
+            Some(conn) => {
+                read_ee_registry_with_workspace_override(
+                    NPMRC.read().await.clone(),
+                    "npmrc",
+                    "npmrc",
+                    job_id,
+                    w_id,
+                    conn,
+                )
+                .await
+            }
+            None => NPMRC.read().await.clone(),
+        };
+        let npmrc_file = match npmrc.filter(|s| !s.trim().is_empty()) {
+            Some(npmrc) => {
+                write_file(job_dir, ".npmrc", &npmrc)?;
+                Some(".npmrc")
+            }
+            None => None,
+        };
+        // As for the other jailed installs: the worker's proxies whether or not jobs get
+        // them, and the operator's WHITELIST_ENVS (CA paths, `.npmrc` `${VAR}` values).
+        let mut lock_envs: HashMap<String, String> = PROXY_ENVS
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        lock_envs.extend(
+            crate::worker::WHITELIST_ENVS
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        lock_envs.extend(deno_envs);
+        deno_envs = lock_envs;
+        deno_envs.insert("HOME".to_string(), job_dir.to_string());
+        let nsjail_timeout = match db {
+            Some(conn) => resolve_nsjail_timeout(conn, w_id, *job_id, None).await,
+            None => "0".to_string(),
+        };
+        write_file(
+            job_dir,
+            "lock.config.proto",
+            &NSJAIL_CONFIG_LOCK_DENO_CONTENT
+                .replace("{JOB_DIR}", job_dir)
+                .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                .replace(
+                    "{DENO_MOUNTS}",
+                    &format!(
+                        "{}{}",
+                        deno_jail_mounts(w_id).await?,
+                        crate::bun_executor::install_ca_mounts(
+                            job_dir, npmrc_file, job_dir, &deno_envs
+                        )
+                    ),
+                )
+                .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                .replace("#{DEV}", DEV_CONF_NSJAIL)
+                .replace(
+                    "{TMP_MOUNT_BLOCK}",
+                    &resolve_nsjail_tmp_mount_block(job_dir).await,
+                )
+                .replace("{TIMEOUT}", &nsjail_timeout),
+        )?;
+        let mut cmd = Command::new(NSJAIL_PATH.as_str());
+        cmd.args(["--config", "lock.config.proto", "--", DENO_PATH.as_str()])
+            .args(deno_args);
+        cmd
+    } else {
+        let mut cmd = Command::new(DENO_PATH.as_str());
+        cmd.args(deno_args);
+        cmd
+    };
+    let program = if jailed {
+        NSJAIL_PATH.as_str()
+    } else {
+        DENO_PATH.as_str()
+    };
+    if jailed {
+        child_cmd.env_clear();
+    }
+    child_cmd
+        .current_dir(job_dir)
         .envs(deno_envs)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child_process = start_child_process(child_cmd, DENO_PATH.as_str(), false).await?;
+    let mut child_process = start_child_process(child_cmd, program, false).await?;
 
     if let Some(db) = db {
         handle_child(
@@ -268,20 +439,10 @@ pub async fn generate_deno_lock(
     }
 }
 
-/// SECURITY: a sandboxed deno job is not nsjail-wrapped; its confinement is
-/// `--allow-read=./` / `--allow-write=./`, which Deno checks against the path
-/// as written and then hands to the kernel, which follows symlinks. `./shared`
-/// is the worker's own link to the flow's shared directory, and every other
-/// step of a `same_worker` flow gets that directory bind-mounted read-write
-/// inside its jail. A link planted there (`ln -s / /tmp/shared/root` from a
-/// bash step) would let the following deno step read and write the whole
-/// worker host through `./shared/root/...`. Links pointing inside the
-/// directory are not safe either: Deno collapses `..` textually before the
-/// check while the kernel applies it to the resolved target. So nothing but
-/// regular files and directories may be in there when the job starts.
-/// The same holds for `./_volumes`, whose content (links included) comes from
-/// the workspace's object storage and is written by jobs of any language.
-/// `DirEntry::file_type` reports a link's own type without following it.
+/// Without the jail, `--allow-read=./` and `--allow-write=./` are checked against the
+/// path as written while the kernel follows links, so the flow's shared directory and the
+/// volumes, written by other jobs, may hold only regular files and directories.
+#[cfg(windows)]
 async fn refuse_links_in_job_subdir(job_dir: &str, subdir: &str, what: &str) -> error::Result<()> {
     let mut dirs = vec![std::path::PathBuf::from(format!("{job_dir}/{subdir}"))];
     while let Some(dir) = dirs.pop() {
@@ -326,6 +487,7 @@ pub async fn handle_deno_job(
     base_internal_url: &str,
     worker_name: &str,
     envs: HashMap<String, String>,
+    shared_mount: &str,
     new_args: &mut Option<HashMap<String, Box<RawValue>>>,
     occupancy_metrics: &mut OccupancyMetrics,
     has_stream: &mut bool,
@@ -333,7 +495,18 @@ pub async fn handle_deno_job(
     ensure_deno_available(&job.workspace_id)?;
     let annotations = TypeScriptAnnotations::parse(inner_content);
 
-    if is_sandboxing_enabled() || annotations.sandbox {
+    // Without nsjail (Windows), a sandboxed job runs under Deno's permissions alone.
+    let sandboxed = is_sandboxing_enabled() || annotations.sandbox;
+    let jailed = cfg!(unix) && sandboxed;
+    if jailed && annotations.sandbox && NSJAIL_AVAILABLE.is_none() {
+        return Err(error::Error::ExecutionErr(
+            "Script has //sandbox annotation but nsjail is not available on this worker. \
+            Please ensure nsjail is installed or remove the //sandbox annotation."
+                .to_string(),
+        ));
+    }
+    #[cfg(windows)]
+    if sandboxed {
         if job.same_worker {
             refuse_links_in_job_subdir(job_dir, "shared", "the flow's shared directory").await?;
         }
@@ -347,7 +520,7 @@ pub async fn handle_deno_job(
 
     // let mut start = Instant::now();
     let mut logs1 = "\n\n--- DENO CODE EXECUTION ---\n".to_string();
-    if annotations.sandbox {
+    if jailed || annotations.sandbox {
         logs1.push_str("sandbox mode (nsjail)\n");
     }
     append_logs(&job.id, &job.workspace_id, logs1, conn).await;
@@ -521,7 +694,7 @@ try {{
         Some(conn),
     )
     .await;
-    if is_sandboxing_enabled() {
+    if jailed || is_sandboxing_enabled() {
         common_deno_proc_envs.insert("HOME".to_string(), job_dir.to_string());
     }
 
@@ -580,8 +753,15 @@ try {{
         if !*DISABLE_DENO_LOCK {
             if let Some(reqs) = requirements_o {
                 if !reqs.is_empty() {
-                    let _ = write_file(job_dir, "lock.json", &reqs)?;
-                    args.push("--lock=lock.json");
+                    if jailed {
+                        tokio::fs::create_dir_all(format!("{job_dir}/{DENO_JAIL_LOCK_DIR}"))
+                            .await?;
+                        write_file(job_dir, &format!("{DENO_JAIL_LOCK_DIR}/lock.json"), &reqs)?;
+                        args.push(DENO_JAIL_LOCK_ARG);
+                    } else {
+                        let _ = write_file(job_dir, "lock.json", &reqs)?;
+                        args.push("--lock=lock.json");
+                    }
                     args.push("--frozen=false");
                 }
             }
@@ -596,30 +776,26 @@ try {{
             for flag in deno_flags {
                 args.push(flag);
             }
-        } else if is_sandboxing_enabled() || annotations.sandbox {
+        } else if sandboxed {
+            // Deno's permissions apply inside the jail too, without --allow-run: a
+            // subprocess is outside them. Admins who need one (e.g. puppeteer) allow it
+            // in DENO_FLAGS.
             args.push("--allow-net");
             args.push("--allow-sys");
             args.push(allow_read.as_str());
             args.push("--allow-write=./");
             args.push("--allow-env");
             args.push("--allow-import");
-            // Deliberately NO --allow-run: unlike every other language, deno jobs
-            // are never nsjail-wrapped, so the Deno permission model is the *only*
-            // sandbox boundary. Any allowed binary that can spawn a subprocess
-            // therefore escapes it entirely — git via hook configs
-            // (`-c core.fsmonitor=<cmd>`) and chromium via subprocess-launcher flags
-            // (`--renderer-cmd-prefix` / `--gpu-launcher`) both coerce /bin/sh and
-            // defeat the guarantee (GHSA-gj6h-vw66-mr8f). Omitting the flag denies
-            // all subprocess execution. Admins who accept the risk (e.g. puppeteer)
-            // can re-add specific binaries via DENO_FLAGS.
         } else {
             args.push("-A");
         }
         args.push(&script_path);
 
-        // Deno is never jailed, and env set on its process also configures the runtime
-        // itself. With sandboxing on, the script's and the workspace's env are set by the
-        // job's first module instead; a key the worker sets keeps the worker's value.
+        // Env set on deno's process also configures the runtime itself. With sandboxing on,
+        // the script's and the workspace's env are set by the job's first module instead; a
+        // key the worker sets keeps the worker's value. A job jailed by its annotation alone
+        // gets the script's env through the profile, past nsjail itself.
+        let mut script_envs = HashMap::new();
         let (process_envs, module_envs): (HashMap<_, _>, HashMap<_, _>) = if is_sandboxing_enabled()
         {
             let process_envs: HashMap<String, String> = crate::job_proxy_envs()
@@ -635,15 +811,30 @@ try {{
                 })
                 .collect();
             (process_envs, module_envs)
+        } else if jailed {
+            script_envs = envs;
+            (HashMap::new(), HashMap::new())
         } else {
             (envs, HashMap::new())
         };
         write_file(job_dir, "wm_envs.ts", &deno_env_module(&module_envs)?)?;
 
-        let mut deno_cmd = build_command_with_isolation(
-            DENO_PATH.as_str(),
-            &args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>(),
-        );
+        let program = if jailed {
+            NSJAIL_PATH.as_str()
+        } else {
+            DENO_PATH.as_str()
+        };
+        let mut deno_cmd = if jailed {
+            let mut cmd = Command::new(NSJAIL_PATH.as_str());
+            cmd.args(["--config", "run.config.proto", "--", DENO_PATH.as_str()])
+                .args(&args);
+            cmd
+        } else {
+            build_command_with_isolation(
+                DENO_PATH.as_str(),
+                &args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>(),
+            )
+        };
         deno_cmd
             .current_dir(job_dir)
             .env_clear()
@@ -653,7 +844,37 @@ try {{
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        start_child_process(deno_cmd, DENO_PATH.as_str(), false).await?
+        if jailed {
+            let nsjail_timeout =
+                resolve_nsjail_timeout(conn, &job.workspace_id, job.id, job.timeout).await;
+            write_file(
+                job_dir,
+                "run.config.proto",
+                &NSJAIL_CONFIG_RUN_DENO_CONTENT
+                    .replace("{JOB_DIR}", job_dir)
+                    .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                    .replace(
+                        "{UIDGIDMAP}",
+                        if *DISABLE_NUSER {
+                            ""
+                        } else {
+                            DENO_JAIL_UIDGIDMAP
+                        },
+                    )
+                    .replace("{JOB_MOUNTS}", &deno_job_mounts(job_dir).await?)
+                    .replace("{DENO_MOUNTS}", &deno_jail_mounts(&job.workspace_id).await?)
+                    .replace("{SHARED_MOUNT}", &deno_shared_mount(shared_mount, job_dir))
+                    .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                    .replace("#{DEV}", DEV_CONF_NSJAIL)
+                    .replace(
+                        "{TMP_MOUNT_BLOCK}",
+                        &resolve_nsjail_tmp_mount_block(job_dir).await,
+                    )
+                    .replace("{TIMEOUT}", &nsjail_timeout)
+                    .replace("{ENVARS}", &script_envars(&script_envs, &deno_cmd, &[])),
+            )?;
+        }
+        start_child_process(deno_cmd, program, false).await?
     };
 
     let stream_notifier = StreamNotifier::new(conn, job);
@@ -759,6 +980,8 @@ pub(crate) async fn build_import_map(
     Ok(()) as error::Result<()>
 }
 
+#[cfg(feature = "private")]
+use crate::dedicated_worker_oss::DedicatedCommand;
 #[cfg(feature = "private")]
 use crate::{dedicated_worker_oss::handle_dedicated_process, JobCompletedSender};
 /// Generate the dedicated worker wrapper for Deno.
@@ -940,9 +1163,28 @@ pub async fn start_worker(
     )
     .await;
     let context_envs = build_envs_map(context.to_vec()).await;
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
 
     {
         let wrapper_content = generate_dedicated_worker_wrapper(inner_content)?;
+        // Jailed, the script's env is set by a module, as for a regular sandboxed job: on
+        // deno's process it would also configure the runtime itself.
+        let wrapper_content = if jailed {
+            let proxy_envs = crate::job_proxy_envs();
+            let module_envs: HashMap<String, String> = envs
+                .iter()
+                .filter(|(k, _)| {
+                    !proxy_envs.iter().any(|(p, _)| *p == k.as_str())
+                        && !context_envs.contains_key(*k)
+                        && !common_deno_proc_envs.contains_key(*k)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            write_file(job_dir, "wm_envs.ts", &deno_env_module(&module_envs)?)?;
+            format!("import \"./wm_envs.ts\";\n{wrapper_content}")
+        } else {
+            wrapper_content
+        };
         write_file(job_dir, "wrapper.ts", &wrapper_content)?;
     }
 
@@ -951,18 +1193,79 @@ pub async fn start_worker(
     let import_map = format!("{job_dir}/import_map.json");
     let reload = format!("--reload={base_internal_url}");
     let wrapper = format!("{job_dir}/wrapper.ts");
-    let mut deno_args = vec!["run", "--no-check", "--import-map", &import_map, &reload];
+    let mut deno_args = vec!["run", "--no-check"];
+    if jailed
+        && !DENO_FLAGS
+            .as_ref()
+            .is_some_and(|flags| deno_flags_choose_config(flags))
+    {
+        deno_args.push("--no-config");
+    }
+    deno_args.extend_from_slice(&["--import-map", &import_map, &reload]);
     deno_args.extend_from_slice(DENO_UNSTABLE_ARGS);
-    deno_args.extend_from_slice(&["-A", &wrapper]);
+    let allow_read = format!(
+        "--allow-read=./,{}/,{}",
+        deno_cache_dir(w_id),
+        DENO_PATH.as_str()
+    );
+    if !jailed {
+        deno_args.push("-A");
+    } else if let Some(deno_flags) = DENO_FLAGS.as_ref() {
+        deno_args.extend(deno_flags.iter().map(String::as_str));
+    } else {
+        deno_args.extend_from_slice(&[
+            "--allow-net",
+            "--allow-sys",
+            &allow_read,
+            "--allow-write=./",
+            "--allow-env",
+            "--allow-import",
+        ]);
+    }
+    deno_args.push(&wrapper);
+    let deno_args = deno_args.into_iter().map(str::to_string).collect();
+
+    let mut common_deno_proc_envs = common_deno_proc_envs;
+    let cmd = if jailed {
+        common_deno_proc_envs.insert("HOME".to_string(), job_dir.to_string());
+        let mut cmd = DedicatedCommand::jailed(&DENO_PATH, deno_args)?;
+        let tmp_mount = cmd.jail_tmp(job_dir).await;
+        write_file(
+            job_dir,
+            "run.config.proto",
+            &NSJAIL_CONFIG_RUN_DENO_CONTENT
+                .replace("{JOB_DIR}", job_dir)
+                .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                .replace(
+                    "{UIDGIDMAP}",
+                    if *DISABLE_NUSER {
+                        ""
+                    } else {
+                        DENO_JAIL_UIDGIDMAP
+                    },
+                )
+                .replace("{JOB_MOUNTS}", &deno_job_mounts(job_dir).await?)
+                .replace("{DENO_MOUNTS}", &deno_jail_mounts(w_id).await?)
+                .replace("{SHARED_MOUNT}", "")
+                .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                .replace("#{DEV}", DEV_CONF_NSJAIL)
+                .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
+                .replace("{TIMEOUT}", "0")
+                .replace("{ENVARS}", ""),
+        )?;
+        cmd
+    } else {
+        DedicatedCommand::direct(&DENO_PATH, deno_args, envs)
+    };
 
     handle_dedicated_process(
-        &*DENO_PATH,
+        &cmd.program,
         job_dir,
         context_envs,
-        envs,
+        cmd.envs.clone(),
         context,
         common_deno_proc_envs,
-        deno_args,
+        cmd.args(),
         killpill_rx,
         job_completed_tx,
         base_internal_url,
@@ -998,6 +1301,59 @@ mod tests {
             assert!(deno_flags_choose_config(&flags(f)), "{f}");
         }
         assert!(!deno_flags_choose_config(&flags("-A --cached-only")));
+    }
+
+    /// The run jail sees the job dir's files and module dirs at their own paths, writes only
+    /// the outputs, and gets neither links nor the entries mounted from `shared_mount`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn job_mounts_bind_job_files_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let job_dir = dir.path().to_str().unwrap();
+        for f in [
+            "main.ts",
+            "wrapper.ts",
+            "args.json",
+            "result.json",
+            "run.config.proto",
+        ] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        for d in ["lib", "shared", "_volumes", super::DENO_JAIL_LOCK_DIR] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink("/", dir.path().join("root")).unwrap();
+
+        let mounts = super::deno_job_mounts(job_dir).await.unwrap();
+        let bind = |name: &str, rw: bool| {
+            super::deno_bind_mount(
+                &format!("{job_dir}/{name}"),
+                &format!("{job_dir}/{name}"),
+                rw,
+                true,
+            )
+        };
+        for (name, rw) in [
+            ("main.ts", false),
+            ("wrapper.ts", false),
+            ("lib", false),
+            ("args.json", true),
+            ("result.json", true),
+            (super::DENO_JAIL_LOCK_DIR, true),
+        ] {
+            assert!(mounts.contains(&bind(name, rw)), "{name}");
+        }
+        for name in ["shared", "_volumes", "run.config.proto", "root"] {
+            assert!(!mounts.contains(&format!("{job_dir}/{name}\"")), "{name}");
+        }
+
+        let shared = "mount {\n    src: \"/w/p/shared\"\n    dst: \"/tmp/shared\"\n}\nmount {\n    src: \"/v\"\n    dst: \"/tmp/deno/data\"\n}\nmount {\n    src: \"/a\"\n    dst: \"/abs\"\n}";
+        let moved = super::deno_shared_mount(shared, "/j");
+        assert!(
+            moved.contains("dst: \"/j/shared\"")
+                && moved.contains("dst: \"/j/data\"")
+                && moved.contains("dst: \"/abs\"")
+        );
     }
 
     /// The wrapper imports `./main.ts` through the import map: a Hub path's tail or a

@@ -6,6 +6,7 @@
 	import type { GuestEntry } from '$lib/gen/types.gen'
 	import type { UserExt } from '$lib/stores'
 	import { page } from '$app/state'
+	import { onDestroy } from 'svelte'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
 	import {
@@ -14,8 +15,12 @@
 		publicGet,
 		embedTokenQuery,
 		type EmbedTokenOpts,
+		publicAppTabIcon,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
+
+	const tabIcon = publicAppTabIcon()
+	onDestroy(tabIcon.dispose)
 
 	let app: PublicAppValue | undefined = $state(undefined)
 	let user: UserExt | undefined = $state(undefined)
@@ -131,10 +136,11 @@
 			OpenAPI.TOKEN = 'jwt_ext_' + parsedCustomPath.jwt
 		}
 		const consent = embedTokenQuery(opts)
-		const resp = await publicGet<{ token?: string; workspace_id?: string }>(
+		const resp = await publicGet<{ token?: string; workspace_id?: string; icon?: unknown }>(
 			`/apps_u/embed_token_by_custom_path/${encodePathParam('path', parsedCustomPath.path)}${consent}`
 		)
 		embedWorkspace = resp.workspace_id ?? embedWorkspace
+		tabIcon.show(resp)
 		return resp
 	}
 

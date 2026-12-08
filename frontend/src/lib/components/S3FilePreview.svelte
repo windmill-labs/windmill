@@ -18,9 +18,11 @@
 		type LoadFilePreviewData,
 		type LoadFilePreviewResponse
 	} from '$lib/gen'
-	import { displayDate, displaySize, emptyString } from '$lib/utils'
+	import { displayDate, displaySize, emptyString, isS3ImageKey } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
+	import S3ObjectTable from '$lib/components/common/fileDownload/S3ObjectTable.svelte'
+	import { serverTableFormat } from '$lib/components/s3TableOps'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import FileTextPreview, {
 		isMarkdownFile
@@ -60,6 +62,9 @@
 		markdownSource?: boolean
 		/** Merged onto the preview body, below the metadata strip. */
 		bodyClass?: string
+		/** Show a CSV, TSV, NDJSON or Parquet file as the paged table a job's result shows,
+		 * rather than its first bytes as text. Off for a caller that draws its own table. */
+		table?: boolean
 		// Bump this to force a re-fetch (metadata + preview). Used by the
 		// asset detail pane after an upstream producer run completes —
 		// without it, the "Asset not yet materialized" empty state stays
@@ -79,8 +84,14 @@
 		bodyClass = '',
 		csvOptions = undefined,
 		markdownSource = undefined,
+		table = false,
 		refreshKey
 	}: Props = $props()
+
+	/** The table reads through the workspace's storage, not a resource the caller names. */
+	function asTable(key: string | undefined): boolean {
+		return table && !s3ResourcePath && !!key && !!serverTableFormat(key)
+	}
 
 	let csvSeparatorChar: string = $state(',')
 	let csvHasHeader: boolean = $state(true)
@@ -176,7 +187,7 @@
 					lastModified: displayDate(meta.last_modified)
 				}
 			}
-			await reloadPreview(key, meta?.size_in_bytes, meta?.mime_type)
+			if (!asTable(key)) await reloadPreview(key, meta?.size_in_bytes, meta?.mime_type)
 		} catch (err: any) {
 			if (isNotFoundError(err)) {
 				notFound = true
@@ -207,11 +218,7 @@
 				filePreview = { fileKey: key, contentPreview: raw.content, contentType: raw.content_type }
 				if (fileMetadata) {
 					fileMetadata.mimeType =
-						((key.endsWith('.png') ||
-							key.endsWith('.jpg') ||
-							key.endsWith('.jpeg') ||
-							key.endsWith('.webp')) &&
-							'Image') ||
+						(isS3ImageKey(key) && 'Image') ||
 						(key.endsWith('.pdf') && 'PDF') ||
 						filePreview.contentType
 				}
@@ -240,7 +247,7 @@
 			!emptyString(filePreview?.contentPreview)
 	)
 	function isImageOrPdf(key: string | undefined) {
-		return /\.(png|jpe?g|webp|pdf)$/.test(key ?? '')
+		return !!key && (isS3ImageKey(key) || key.endsWith('.pdf'))
 	}
 
 	function onCsvControlsChanged() {
@@ -307,7 +314,11 @@
 				<div class="text-sm font-medium text-red-700 dark:text-red-400">Could not load asset</div>
 				<div class="text-2xs text-tertiary break-all">{loadError}</div>
 			</div>
-		{:else if fileMetadata?.fileKey.endsWith('.png') || fileMetadata?.fileKey.endsWith('.jpg') || fileMetadata?.fileKey.endsWith('.jpeg') || fileMetadata?.fileKey.endsWith('.webp')}
+		{:else if fileMetadata && asTable(fileMetadata.fileKey)}
+			{#key fileMetadata.fileKey}
+				<S3ObjectTable s3object={{ s3: fileMetadata.fileKey, storage }} workspaceId={ws} fill />
+			{/key}
+		{:else if fileMetadata && isS3ImageKey(fileMetadata.fileKey)}
 			<div>
 				<ExpandableImage
 					src={`/api/w/${ws}/job_helpers/load_image_preview?file_key=${encodeURIComponent(

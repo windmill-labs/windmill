@@ -41,7 +41,7 @@ use crate::{
 use std::collections::HashMap;
 
 #[cfg(feature = "native_trigger")]
-use windmill_oauth::{OClient, Url, OAUTH_HTTP_CLIENT};
+use windmill_oauth::{endpoints::WorkspaceEndpoint, OClient, Url, OAUTH_HTTP_CLIENT};
 
 #[cfg(feature = "native_trigger")]
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -275,20 +275,45 @@ fn redirect_uri_for(config: &WorkspaceOAuthConfig, service_name: ServiceName) ->
 struct BasicOAuthData {
     base_url: String,
     access_token: String,
+    #[serde(default)]
+    base_url_configured: bool,
 }
 
 #[cfg(feature = "native_trigger")]
-async fn try_delete_nextcloud_webhook(base_url: &str, access_token: &str, external_id: &str) {
+async fn try_delete_nextcloud_webhook(oauth_data: &BasicOAuthData, external_id: &str) {
     let url = format!(
         "{}/ocs/v2.php/apps/webhook_listeners/api/v1/webhooks/{}",
-        base_url, external_id
+        oauth_data.base_url, external_id
     );
-    let _ = HTTP_CLIENT
+    let checked;
+    let client = if oauth_data.base_url_configured {
+        &*HTTP_CLIENT
+    } else {
+        match crate::nextcloud_client(&url).await {
+            Ok(c) => {
+                checked = c;
+                &checked
+            }
+            Err(e) => {
+                tracing::warn!("Not deleting the Nextcloud webhook {external_id}: {e}");
+                return;
+            }
+        }
+    };
+    match client
         .delete(&url)
-        .bearer_auth(access_token)
+        .bearer_auth(&oauth_data.access_token)
         .header("OCS-APIRequest", "true")
         .send()
-        .await;
+        .await
+    {
+        Ok(r) if !r.status().is_success() => tracing::warn!(
+            "Deleting the Nextcloud webhook {external_id} answered {}",
+            r.status()
+        ),
+        Err(e) => tracing::warn!("Could not delete the Nextcloud webhook {external_id}: {e}"),
+        Ok(_) => {}
+    }
 }
 
 #[cfg(feature = "native_trigger")]
@@ -333,7 +358,8 @@ async fn try_delete_github_webhook(
 #[cfg(feature = "native_trigger")]
 async fn fetch_nextcloud_user_id(base_url: &str, access_token: &str) -> anyhow::Result<String> {
     let url = format!("{}/ocs/v2.php/cloud/user", base_url);
-    let resp = HTTP_CLIENT
+    let resp = crate::nextcloud_client(&url)
+        .await?
         .get(&url)
         .bearer_auth(access_token)
         .header("OCS-APIRequest", "true")
@@ -394,6 +420,12 @@ async fn delete_triggers_for_service(
                     trigger.connection_path.as_deref(),
                 )
                 .await
+                .inspect_err(|e| {
+                    tracing::warn!(
+                        "Not deleting the {service_name} webhooks of connection {:?}: {e}",
+                        trigger.connection_path
+                    )
+                })
                 .ok();
                 credentials.insert(trigger.connection_path.clone(), oauth_data);
             }
@@ -401,12 +433,7 @@ async fn delete_triggers_for_service(
                 continue;
             };
             if service_name == ServiceName::Nextcloud {
-                try_delete_nextcloud_webhook(
-                    &oauth_data.base_url,
-                    &oauth_data.access_token,
-                    &trigger.external_id,
-                )
-                .await;
+                try_delete_nextcloud_webhook(oauth_data, &trigger.external_id).await;
             } else {
                 try_delete_github_webhook(
                     db,
@@ -734,13 +761,29 @@ async fn exchange_code_for_token(
     redirect_uri: &str,
 ) -> Result<serde_json::Value> {
     let client = build_native_oauth_client(config, service_name, redirect_uri)?;
+    let checked_client = match service_name {
+        ServiceName::Nextcloud => Some(
+            WorkspaceEndpoint::Nextcloud
+                .client(&resolve_endpoint(
+                    &config.base_url,
+                    service_name.token_endpoint(),
+                ))
+                .await?,
+        ),
+        _ => None,
+    };
 
     let token_response: serde_json::Value = client
         .exchange_code(code.to_string())
-        .with_client(&*OAUTH_HTTP_CLIENT)
+        .with_client(checked_client.as_ref().unwrap_or(&*OAUTH_HTTP_CLIENT))
         .execute()
         .await
-        .map_err(|e| Error::InternalErr(format!("Failed to exchange code for token: {:?}", e)))?;
+        .map_err(|e| {
+            Error::BadRequest(format!(
+                "Failed to exchange code for token: {}",
+                windmill_oauth::token_error_message(&e)
+            ))
+        })?;
 
     Ok(token_response)
 }
@@ -784,6 +827,11 @@ pub async fn create_workspace_integration(
     Json(oauth_data): Json<WorkspaceOAuthConfig>,
 ) -> Result<()> {
     require_admin(authed.is_admin, &workspace_id)?;
+    if service_name == ServiceName::Nextcloud && !oauth_data.base_url.is_empty() {
+        WorkspaceEndpoint::Nextcloud
+            .check(&oauth_data.base_url)
+            .await?;
+    }
     // Only a page that finishes the connection is worth registering. The origin is whatever the
     // admin reaches the instance by, which is what they register.
     if !oauth_data.redirect_uri.is_empty() {

@@ -617,6 +617,7 @@ async fn validate_flow(
     if let Ok(value) = &value {
         windmill_common::flows::check_no_flow_node_refs(value)?;
         windmill_common::worker::check_deno_enabled_in_flow(w_id, value)?;
+        windmill_common::worker::check_ansible_enabled_in_flow(value)?;
     }
     if flows_level == AuthorLevel::Compose {
         validate_operator_flow(
@@ -1608,6 +1609,10 @@ async fn update_flow(
 
         if !authed.is_admin {
             require_owner_of_path(&authed, flow_path)?;
+            windmill_api_auth::require_rename_destination_writer(
+                &authed, &nf.path, &w_id, &mut *tx,
+            )
+            .await?;
         }
     }
 

@@ -381,7 +381,7 @@ async fn list_resources(
             "resource_type",
             "resource.extra_perms",
             "(now() > account.expires_at) as is_expired",
-            "variable.path IS NOT NULL as is_linked",
+            "CASE WHEN variable.path IS NULL THEN false ELSE COALESCE(strpos(resource.value::text, to_jsonb('$var:' || resource.path)::text) > 0, false) END as is_linked",
             "account.refresh_token != '' as is_refreshed",
             "variable.is_oauth",
             "variable.account",
@@ -631,7 +631,7 @@ async fn get_resource(
         (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,
         account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",
         account.is_workspace_integration as \"is_workspace_integration?\",
-        variable.path IS NOT NULL as is_linked,
+        CASE WHEN variable.path IS NULL THEN false ELSE COALESCE(strpos(resource.value::text, to_jsonb('$var:' || resource.path)::text) > 0, false) END as is_linked,
         variable.is_oauth as \"is_oauth?\",
         variable.account,
         ws_specific.path IS NOT NULL as ws_specific,
@@ -1370,31 +1370,6 @@ async fn create_resource(
     }
     let raw_json = sqlx::types::Json(res_value.as_ref());
 
-    if resource.path.starts_with("f/app_themes/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_themes', 'App Themes', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    } else if resource.path.starts_with("f/app_custom/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_custom', 'App Custom Components', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    } else if resource.path.starts_with("f/app_groups/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_groups', 'App Groups', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    }
     if update_if_exists {
         sqlx::query!(
             "INSERT INTO resource
@@ -1482,6 +1457,65 @@ async fn create_resource(
             .await?;
     }
     tx.commit().await?;
+
+    let app_folder = [
+        ("f/app_themes/", "app_themes", "App Themes"),
+        ("f/app_custom/", "app_custom", "App Custom Components"),
+        ("f/app_groups/", "app_groups", "App Groups"),
+    ]
+    .into_iter()
+    .find(|(prefix, _, _)| resource.path.starts_with(prefix));
+    if let Some((_, name, display_name)) = app_folder {
+        // An existing folder of that name is brought back to no owners and read for `g/all`;
+        // read grants an admin gave other groups are kept, anything that grants write is not.
+        // It runs after the commit so a write the caller is refused leaves the folder untouched.
+        let reset = sqlx::query!(
+            "WITH prev AS (SELECT owners, extra_perms FROM folder WHERE workspace_id = $1 AND name = $2)
+             INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at)
+             VALUES ($1, $2, $3, ARRAY[]::TEXT[], '{\"g/all\": false}', $4, now())
+             ON CONFLICT (workspace_id, name) DO UPDATE SET
+                 owners = EXCLUDED.owners,
+                 extra_perms = COALESCE(
+                     (SELECT jsonb_object_agg(k, v) FROM jsonb_each(folder.extra_perms) AS e(k, v)
+                      WHERE starts_with(k, 'g/') AND v = 'false'::jsonb),
+                     '{}'::jsonb
+                 ) || EXCLUDED.extra_perms
+             RETURNING (SELECT owners FROM prev) AS \"prev_owners?\",
+                       (SELECT extra_perms FROM prev) AS \"prev_extra_perms?\",
+                       owners, extra_perms",
+            w_id,
+            name,
+            display_name,
+            authed.username,
+        )
+        .fetch_one(&db)
+        .await?;
+        if let (Some(prev_owners), Some(prev_extra_perms)) =
+            (reset.prev_owners, reset.prev_extra_perms)
+        {
+            if prev_owners != reset.owners || prev_extra_perms != reset.extra_perms {
+                let prev_owners = prev_owners.join(",");
+                let prev_extra_perms = prev_extra_perms.to_string();
+                audit_log(
+                    &db,
+                    &authed,
+                    "folder.update",
+                    ActionKind::Update,
+                    &w_id,
+                    Some(name),
+                    Some(
+                        [
+                            ("reset_to_product_defaults", "true"),
+                            ("previous_owners", prev_owners.as_str()),
+                            ("previous_extra_perms", prev_extra_perms.as_str()),
+                        ]
+                        .into(),
+                    ),
+                )
+                .await?;
+            }
+        }
+    }
 
     handle_deployment_metadata(
         &authed.email,
@@ -2243,6 +2277,8 @@ async fn update_resource(
             check_path_conflict(&mut tx, &w_id, &npath).await?;
 
             require_owner_of_path(&authed, path)?;
+            windmill_api_auth::require_rename_destination_writer(&authed, &npath, &w_id, &mut *tx)
+                .await?;
 
             // A linked secret is moved in the secret backend before the rows, so both rows are
             // locked through the caller's transaction first: that applies the UPDATE policies,

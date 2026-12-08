@@ -35,7 +35,7 @@ use crate::{
     handle_child::handle_child,
     is_sandboxing_enabled, read_ee_registry_with_workspace_override, DISABLE_NUSER, HOME_ENV,
     NSJAIL_PATH, PATH_ENV, POWERSHELL_CACHE_DIR, POWERSHELL_PATH, POWERSHELL_REPO_PAT,
-    POWERSHELL_REPO_URL, TZ_ENV,
+    POWERSHELL_REPO_URL, PROXY_ENVS, TZ_ENV,
 };
 
 /// Escape a value for interpolation into a single-quoted PowerShell string literal.
@@ -177,6 +177,60 @@ try {
     }
 }
 "#.to_string()
+}
+
+/// What the module install takes from the worker's environment besides the proxy,
+/// PATH and HOME: where PowerShell looks for modules and keeps its repository
+/// registrations, the CA bundle .NET trusts, and the runtime switches an image may
+/// need to start pwsh at all.
+const INSTALL_FORWARDED_ENVS: &[&str] = &[
+    "PSModulePath",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT",
+    "POWERSHELL_TELEMETRY_OPTOUT",
+];
+
+#[cfg(windows)]
+fn windows_envs(cmd: &mut Command) {
+    cmd.env("SystemRoot", SYSTEM_ROOT.as_str())
+        .env("WINDIR", SYSTEM_ROOT.as_str())
+        .env(
+            "LOCALAPPDATA",
+            std::env::var("LOCALAPPDATA")
+                .unwrap_or_else(|_| format!("{}\\AppData\\Local", HOME_ENV.as_str())),
+        )
+        .env(
+            "ProgramData",
+            std::env::var("ProgramData").unwrap_or_else(|_| String::from("C:\\ProgramData")),
+        )
+        .env(
+            "ProgramFiles",
+            std::env::var("ProgramFiles").unwrap_or_else(|_| String::from("C:\\Program Files")),
+        )
+        .env(
+            "ProgramFiles(x86)",
+            std::env::var("ProgramFiles(x86)")
+                .unwrap_or_else(|_| String::from("C:\\Program Files (x86)")),
+        )
+        .env(
+            "ProgramW6432",
+            std::env::var("ProgramW6432").unwrap_or_else(|_| String::from("C:\\Program Files")),
+        )
+        .env(
+            "TMP",
+            std::env::var("TMP").unwrap_or_else(|_| String::from("/tmp")),
+        )
+        .env(
+            "PATHEXT",
+            std::env::var("PATHEXT").unwrap_or_else(|_| {
+                String::from(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL")
+            }),
+        )
+        .env("USERPROFILE", crate::USERPROFILE_ENV.as_str());
 }
 
 async fn scan_module_directories() -> Result<HashMap<String, String>, Error> {
@@ -583,9 +637,20 @@ pub async fn handle_powershell_job(
             )
             .replace("{modules}", &modules_list);
         let mut cmd = Command::new(POWERSHELL_PATH.as_str());
-        cmd.args(&["-Command", &install_string])
+        cmd.env_clear()
+            .envs(PROXY_ENVS.iter().cloned())
+            .envs(
+                INSTALL_FORWARDED_ENVS
+                    .iter()
+                    .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v))),
+            )
+            .env("PATH", PATH_ENV.as_str())
+            .env("HOME", HOME_ENV.as_str())
+            .args(&["-NoProfile", "-Command", &install_string])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        windows_envs(&mut cmd);
 
         let child = start_child_process(cmd, POWERSHELL_PATH.as_str(), false).await?;
 
@@ -783,46 +848,7 @@ $env:PSModulePath = \"{};$PSModulePathBackup\"",
             .stderr(Stdio::piped());
 
         #[cfg(windows)]
-        {
-            cmd.env("SystemRoot", SYSTEM_ROOT.as_str())
-                .env("WINDIR", SYSTEM_ROOT.as_str())
-                .env(
-                    "LOCALAPPDATA",
-                    std::env::var("LOCALAPPDATA")
-                        .unwrap_or_else(|_| format!("{}\\AppData\\Local", HOME_ENV.as_str())),
-                )
-                .env(
-                    "ProgramData",
-                    std::env::var("ProgramData")
-                        .unwrap_or_else(|_| String::from("C:\\ProgramData")),
-                )
-                .env(
-                    "ProgramFiles",
-                    std::env::var("ProgramFiles")
-                        .unwrap_or_else(|_| String::from("C:\\Program Files")),
-                )
-                .env(
-                    "ProgramFiles(x86)",
-                    std::env::var("ProgramFiles(x86)")
-                        .unwrap_or_else(|_| String::from("C:\\Program Files (x86)")),
-                )
-                .env(
-                    "ProgramW6432",
-                    std::env::var("ProgramW6432")
-                        .unwrap_or_else(|_| String::from("C:\\Program Files")),
-                )
-                .env(
-                    "TMP",
-                    std::env::var("TMP").unwrap_or_else(|_| String::from("/tmp")),
-                )
-                .env(
-                    "PATHEXT",
-                    std::env::var("PATHEXT").unwrap_or_else(|_| {
-                        String::from(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL")
-                    }),
-                )
-                .env("USERPROFILE", crate::USERPROFILE_ENV.as_str());
-        }
+        windows_envs(&mut cmd);
 
         start_child_process(cmd, POWERSHELL_PATH.as_str(), false).await?
     };

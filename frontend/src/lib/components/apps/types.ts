@@ -1,5 +1,6 @@
 import type { Policy } from '$lib/gen'
 import type { History } from '$lib/history.svelte'
+import type { AppIcon } from './appIcon'
 
 import type { Writable } from 'svelte/store'
 import type {
@@ -146,6 +147,8 @@ export interface AppEditorProps {
 	summary: string
 	/** Initial labels for the app, threaded from the loaded app data. */
 	labels?: string[]
+	/** Initial icon, threaded like `labels`. */
+	icon?: AppIcon
 	/** Deployed app value the autosave `discardIf` compares against, so an
 	 * edit reverting to deployed clears the draft instead of leaving a no-op.
 	 * `undefined` for draft-only paths (no deployed baseline). */
@@ -160,6 +163,7 @@ export interface AppEditorProps {
 				policy: any
 				custom_path?: string
 				labels?: string[]
+				icon?: AppIcon
 		  }
 		| undefined
 	version?: number | undefined
@@ -245,6 +249,8 @@ export type App = {
 	 */
 	policy?: Partial<Policy>
 	labels?: string[]
+	/** `null` for none, so a draft that removes the deployed icon says so. */
+	icon?: AppIcon | null
 }
 
 export type ConnectingInput = {

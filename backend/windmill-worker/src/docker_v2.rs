@@ -26,7 +26,7 @@ use tokio::process::Command;
 use windmill_common::{client::AuthedClient, scripts::ScriptLang};
 use windmill_common::{
     error::Error,
-    worker::{to_raw_value, write_file, Connection},
+    worker::{to_raw_value, write_file, Connection, CLOUD_HOSTED},
 };
 
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
@@ -161,16 +161,21 @@ fn validate_image_ref(image: &str) -> Result<(), Error> {
 
 /// If the `sandbox_registry_auth` instance setting holds a docker `auth.json` blob,
 /// write it to a per-job `DOCKER_CONFIG` dir (`{job_dir}/.docker/config.json`, 0600,
-/// removed with the job). Returns the dir, created even when the setting is unset: crane
-/// gets it as both `DOCKER_CONFIG` and `HOME`, so it never reads the worker's own docker
-/// credentials. (docker `config.json` and podman `auth.json` share the `{"auths": {...}}`
-/// schema, so the same blob works.)
-async fn write_auth_dir(job_dir: &str) -> Result<String, Error> {
+/// removed with the job), which crane gets as both `DOCKER_CONFIG` and `HOME`. (docker
+/// `config.json` and podman `auth.json` share the `{"auths": {...}}` schema, so the same
+/// blob works.) When unset, a self-hosted worker returns `None` and crane uses the worker's
+/// own docker credentials; a cloud-hosted one, whose workers serve every workspace, still
+/// returns an empty dir so they are never read.
+async fn write_auth_dir(job_dir: &str) -> Result<Option<String>, Error> {
+    let auth = SANDBOX_REGISTRY_AUTH.read().await.clone();
+    let auth = auth.filter(|a| !a.trim().is_empty());
+    if auth.is_none() && !*CLOUD_HOSTED {
+        return Ok(None);
+    }
     let dir = format!("{job_dir}/.docker");
     tokio::fs::create_dir_all(&dir).await?;
-    let auth = SANDBOX_REGISTRY_AUTH.read().await.clone();
-    let Some(auth) = auth.filter(|a| !a.trim().is_empty()) else {
-        return Ok(dir);
+    let Some(auth) = auth else {
+        return Ok(Some(dir));
     };
     let path = format!("{dir}/config.json");
     // Create 0600 from the start (registry credentials) — no world-readable window.
@@ -188,7 +193,7 @@ async fn write_auth_dir(job_dir: &str) -> Result<String, Error> {
     }
     #[cfg(not(unix))]
     tokio::fs::write(&path, auth).await?;
-    Ok(dir)
+    Ok(Some(dir))
 }
 
 /// The subset of an image's OCI config we apply to the run.
@@ -335,29 +340,31 @@ fn render_result_mount(job_dir: &str, dst: &str) -> String {
     )
 }
 
-/// `crane <args>` with a cleared environment: PATH, the proxy/CA variables, and the
-/// per-job auth dir as `DOCKER_CONFIG` and `HOME`. Callers end flags with `--` before the
-/// image reference.
-fn crane_command(args: &[&str], auth_dir: &str) -> std::process::Command {
+/// `crane <args>`. With a per-job auth dir, the environment is cleared down to PATH, the
+/// proxy/CA variables, and that dir as `DOCKER_CONFIG` and `HOME`; without one, crane runs
+/// with the worker's environment, so its docker config and credential helpers apply.
+/// Callers end flags with `--` before the image reference.
+fn crane_command(args: &[&str], auth_dir: Option<&str>) -> std::process::Command {
     let mut cmd = std::process::Command::new(CRANE_PATH.as_str());
-    cmd.env_clear()
-        .env(
-            "PATH",
-            std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string()),
-        )
-        .env("HOME", auth_dir)
-        .env("DOCKER_CONFIG", auth_dir)
-        .envs(
-            CRANE_FORWARDED_ENV
-                .iter()
-                .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v))),
-        )
-        .args(args)
-        .stdin(Stdio::null());
+    if let Some(auth_dir) = auth_dir {
+        cmd.env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string()),
+            )
+            .env("HOME", auth_dir)
+            .env("DOCKER_CONFIG", auth_dir)
+            .envs(
+                CRANE_FORWARDED_ENV
+                    .iter()
+                    .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v))),
+            );
+    }
+    cmd.args(args).stdin(Stdio::null());
     cmd
 }
 
-async fn crane(args: &[&str], auth_dir: &str) -> Result<std::process::Output, Error> {
+async fn crane(args: &[&str], auth_dir: Option<&str>) -> Result<std::process::Output, Error> {
     Command::from(crane_command(args, auth_dir))
         .output()
         .await
@@ -371,6 +378,60 @@ fn cache_stem(digest: &str) -> String {
         *ROOTFS_CACHE_DIR,
         digest_key(digest)
     )
+}
+
+/// Rewrites a cache entry stored without the format suffix (a tar `crane export` wrote
+/// unfiltered) into the current format, without a registry call: the tar goes through
+/// [`copy_plain_entries`], the same filter a fresh export does, and its config and size
+/// sidecars are copied. Returns whether the current entry now exists. The old files are
+/// left for eviction, since a worker of an earlier version may share the cache.
+async fn adopt_unversioned_cache_entry(digest: &str) -> bool {
+    let old = format!("{}/{}", *ROOTFS_CACHE_DIR, digest_key(digest));
+    let new = cache_stem(digest);
+    let (old_tar, old_cfg) = (format!("{old}.tar"), format!("{old}.json"));
+    if tokio::fs::metadata(&old_tar).await.is_err() || tokio::fs::metadata(&old_cfg).await.is_err()
+    {
+        return false;
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let publish = |ext: &'static str| {
+        let (src, dst) = (format!("{old}.{ext}"), format!("{new}.{ext}"));
+        let tmp = format!("{dst}.tmp.{token}");
+        async move {
+            tokio::fs::copy(&src, &tmp).await?;
+            tokio::fs::rename(&tmp, &dst).await
+        }
+    };
+    let _ = publish("size").await;
+    if let Err(e) = publish("json").await {
+        tracing::warn!("sandbox image cache: cannot reuse the config of {digest}: {e}");
+        return false;
+    }
+    let tar_tmp = format!("{new}.tar.tmp.{token}");
+    let (src, tmp) = (old_tar.clone(), tar_tmp.clone());
+    let filtered = tokio::task::spawn_blocking(move || {
+        let src = std::fs::File::open(&src)?;
+        let dst = std::fs::File::create(&tmp)?;
+        copy_plain_entries(std::io::BufReader::new(src), std::io::BufWriter::new(dst))
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|r| r);
+    let published = match filtered {
+        Ok(_) => tokio::fs::rename(&tar_tmp, format!("{new}.tar")).await,
+        Err(e) => Err(e),
+    };
+    match published {
+        Ok(()) => {
+            tracing::info!("sandbox image cache: reused the entry of {digest} from {old_tar}");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("sandbox image cache: cannot reuse {old_tar}: {e}");
+            let _ = tokio::fs::remove_file(&tar_tmp).await;
+            false
+        }
+    }
 }
 
 /// `crane config` output: the image config (Env/Cmd/Entrypoint/WorkingDir) is nested
@@ -408,7 +469,11 @@ fn ref_key(image: &str) -> String {
 /// Resolve the image ref to a content digest, honoring the pull policy + a ref->digest
 /// cache. `missing`/`never` reuse a cached digest without hitting the registry (`never`
 /// errors if absent); `newer`/`always` always re-resolve via `crane digest`.
-async fn resolve_digest(image: &str, policy: &str, auth_dir: &str) -> Result<String, Error> {
+async fn resolve_digest(
+    image: &str,
+    policy: &str,
+    auth_dir: Option<&str>,
+) -> Result<String, Error> {
     let refs_dir = format!("{}/refs", *ROOTFS_CACHE_DIR);
     let ref_file = format!("{refs_dir}/{}", ref_key(image));
 
@@ -416,9 +481,10 @@ async fn resolve_digest(image: &str, policy: &str, auth_dir: &str) -> Result<Str
         if let Ok(d) = tokio::fs::read_to_string(&ref_file).await {
             let d = d.trim().to_string();
             if !d.is_empty()
-                && tokio::fs::metadata(format!("{}.tar", cache_stem(&d)))
+                && (tokio::fs::metadata(format!("{}.tar", cache_stem(&d)))
                     .await
                     .is_ok()
+                    || adopt_unversioned_cache_entry(&d).await)
             {
                 return Ok(d);
             }
@@ -460,7 +526,7 @@ async fn extract_image(image: &str, job_dir: &str) -> Result<OciConfig, Error> {
     tokio::fs::create_dir_all(&*ROOTFS_CACHE_DIR).await?;
 
     let auth_dir = write_auth_dir(job_dir).await?;
-    let auth = auth_dir.as_str();
+    let auth = auth_dir.as_deref();
     let digest = resolve_digest(image, &pull_policy().await, auth).await?;
     // Pin every subsequent fetch to the resolved digest, not the (mutable) tag, so the
     // content can't diverge from the digest we cache under if the tag moves mid-fetch.
@@ -529,13 +595,17 @@ async fn fetch_into_cache(
     tar: &str,
     cfg: &str,
     token: &str,
-    auth: &str,
+    auth: Option<&str>,
 ) -> Result<(), Error> {
     let tar_tmp = format!("{tar}.tmp.{token}");
     let cfg_tmp = format!("{cfg}.tmp.{token}");
     let exported = {
-        let (pinned, auth, tar_tmp) = (pinned.to_string(), auth.to_string(), tar_tmp.clone());
-        tokio::task::spawn_blocking(move || export_rootfs_tar(&pinned, &auth, &tar_tmp))
+        let (pinned, auth, tar_tmp) = (
+            pinned.to_string(),
+            auth.map(str::to_string),
+            tar_tmp.clone(),
+        );
+        tokio::task::spawn_blocking(move || export_rootfs_tar(&pinned, auth.as_deref(), &tar_tmp))
             .await
             .map_err(|e| Error::ExecutionErr(format!("failed to export image: {e}")))
             .and_then(|r| r)
@@ -563,7 +633,7 @@ async fn fetch_into_cache(
 }
 
 /// Stream `crane export` of `pinned` through [`copy_plain_entries`] into `dst`.
-fn export_rootfs_tar(pinned: &str, auth: &str, dst: &str) -> Result<(), Error> {
+fn export_rootfs_tar(pinned: &str, auth: Option<&str>, dst: &str) -> Result<(), Error> {
     use std::io::Read;
     let err =
         |e: std::io::Error| Error::ExecutionErr(format!("failed to export image {pinned}: {e}"));
@@ -801,7 +871,7 @@ struct CraneManifest {
 async fn enforce_image_size_limit(
     pinned: &str,
     size_file: &str,
-    auth_dir: &str,
+    auth_dir: Option<&str>,
 ) -> Result<(), Error> {
     let max = max_image_size_mb().await;
     if max == 0 {
