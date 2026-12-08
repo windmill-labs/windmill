@@ -10,10 +10,13 @@
 		kind,
 		path,
 		summary,
-		rawApp
-	}: { kind: BulkKind; path: string; summary?: string; rawApp?: boolean } = $props()
+		rawApp,
+		icon
+	}: { kind: BulkKind; path: string; summary?: string; rawApp?: boolean; icon?: unknown } = $props()
 
-	let element = $derived(itemContextElement({ kind, path, summary: summary || undefined, rawApp }))
+	let element = $derived(
+		itemContextElement({ kind, path, summary: summary || undefined, rawApp, icon })
+	)
 </script>
 
 {#if element && homeComposerContext.available}

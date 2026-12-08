@@ -14,7 +14,7 @@
 	import { appOnBehalfOfTooltip } from '$lib/components/itemSettings/onBehalfOf'
 	import SettingToggle from '$lib/components/itemSettings/SettingToggle.svelte'
 	import SettingIcons from '$lib/components/itemSettings/SettingIcons.svelte'
-	import { getAppMetadataBadges, getAppPermissionBadges } from './appSettingsBadges'
+	import { getAppPermissionBadges } from './appSettingsBadges'
 	import PathMoveNote from '$lib/components/itemSettings/PathMoveNote.svelte'
 	import { FRONTEND_SDK_SCOPES, sdkScopesToConfirm } from '$lib/components/raw_apps/sdkScopes'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -23,6 +23,8 @@
 	import DeployedAppAccess from '$lib/components/itemSettings/DeployedAppAccess.svelte'
 	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
 	import { AppService, type AppWithLastVersion } from '$lib/gen'
+	import AppIconEditButton from './AppIconEditButton.svelte'
+	import type { AppIcon } from '$lib/components/apps/appIcon'
 
 	const operatingWorkspaceStore = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
@@ -39,6 +41,7 @@
 		newEditedPath = $bindable(),
 		newPath,
 		labels = $bindable(),
+		icon = $bindable(),
 		rawApp = false,
 		newApp = false,
 		operatingWorkspace = undefined,
@@ -55,6 +58,7 @@
 		newEditedPath: string
 		newPath: string
 		labels?: string[] | undefined
+		icon?: AppIcon | undefined
 		// Only raw apps are offered frontend API access, which exists for sandboxed raw apps.
 		rawApp?: boolean
 		/** True while the editor is on a draft-only URL (`/edit/u/{user}/draft_{uuid}`
@@ -119,64 +123,73 @@
 	<DrawerContent noPadding title="Settings" on:close={() => (open = false)}>
 		<div bind:this={body} class="h-full overflow-y-auto">
 			<div class="flex flex-col gap-10 p-4 pb-8">
-				<Section label="Metadata">
-					{#snippet labelExtra()}
-						<SettingIcons badges={getAppMetadataBadges(labels)} />
-					{/snippet}
-					<div class="flex flex-col gap-6">
-						<Label label="Summary" for="app-summary">
-							<!-- svelte-ignore a11y_autofocus -->
-							<TextInput
-								inputProps={{
-									id: 'app-summary',
-									autofocus: true,
-									placeholder: 'Short summary to be displayed when listed',
-									onkeydown: (e) => {
-										e.stopPropagation()
-									},
-									onkeyup: () => {
-										if (appPath == '' && summary?.length > 0 && !dirtyPath) {
-											path?.setName(
-												summary
-													.toLowerCase()
-													.replace(/[^a-z0-9_]/g, '_')
-													.replace(/-+/g, '_')
-													.replace(/^-|-$/g, '')
-											)
+				<div class="flex flex-col gap-6">
+					<Label label="Summary" for="app-summary">
+						<!-- The icon sits inside the field, before the text it names. -->
+						<div class="relative">
+							<div class="absolute left-1.5 top-1/2 z-[1] flex -translate-y-1/2">
+								<AppIconEditButton
+									bind:icon
+									workspace={opWs ?? ''}
+									path={newEditedPath}
+									size={20}
+								/>
+							</div>
+							<div>
+								<!-- svelte-ignore a11y_autofocus -->
+								<TextInput
+									class="!pl-9"
+									inputProps={{
+										id: 'app-summary',
+										autofocus: true,
+										placeholder: 'Short summary to be displayed when listed',
+										onkeydown: (e) => {
+											e.stopPropagation()
+										},
+										onkeyup: () => {
+											if (appPath == '' && summary?.length > 0 && !dirtyPath) {
+												path?.setName(
+													summary
+														.toLowerCase()
+														.replace(/[^a-z0-9_]/g, '_')
+														.replace(/-+/g, '_')
+														.replace(/^-|-$/g, '')
+												)
+											}
 										}
-									}
-								}}
-								bind:value={summary}
-							/>
-						</Label>
-						<div data-setting="labels" class="-mt-4"><LabelsInput bind:labels /></div>
-						<Label label="Path">
-							{#snippet header()}
-								<Tooltip
-									documentationLink="https://www.windmill.dev/docs/core_concepts/roles_and_permissions#path"
-								>
-									The unique identifier of the app in the workspace that defines permissions
-								</Tooltip>
-							{/snippet}
-							<Path
-								bind:this={path}
-								bind:dirty={dirtyPath}
-								bind:error={pathError}
-								bind:path={newEditedPath}
-								initialPath={newPath}
-								namePlaceholder="app"
-								kind="app"
-								autofocus={false}
-								workspaceOverride={operatingWorkspace}
-							/>
-							<PathMoveNote
-								kind="app"
-								deployedPath={newApp ? undefined : savedApp?.path}
-								path={newEditedPath}
-							/>
-						</Label>
-					</div>
-				</Section>
+									}}
+									bind:value={summary}
+								/>
+							</div>
+						</div>
+					</Label>
+					<div data-setting="labels" class="-mt-4"><LabelsInput bind:labels /></div>
+					<Label label="Path">
+						{#snippet header()}
+							<Tooltip
+								documentationLink="https://www.windmill.dev/docs/core_concepts/roles_and_permissions#path"
+							>
+								The unique identifier of the app in the workspace that defines permissions
+							</Tooltip>
+						{/snippet}
+						<Path
+							bind:this={path}
+							bind:dirty={dirtyPath}
+							bind:error={pathError}
+							bind:path={newEditedPath}
+							initialPath={newPath}
+							namePlaceholder="app"
+							kind="app"
+							autofocus={false}
+							workspaceOverride={operatingWorkspace}
+						/>
+						<PathMoveNote
+							kind="app"
+							deployedPath={newApp ? undefined : savedApp?.path}
+							path={newEditedPath}
+						/>
+					</Label>
+				</div>
 
 				<Section label="Who can open the app">
 					<div class="flex flex-col gap-2">

@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.903.0
+  version: 1.904.1
   title: Windmill API
 
   contact:
@@ -13236,7 +13236,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/RunRetry"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a workspace script (not a hub script), a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -16858,6 +16858,8 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -16911,6 +16913,8 @@ paths:
                       type: array
                       items:
                         type: string
+                    icon:
+                      $ref: "#/components/schemas/AppIcon"
                     skip_draft_deletion:
                       type: boolean
                       description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17054,6 +17058,30 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AppWithLastVersion"
+
+  /w/{workspace}/apps/icon/{path}:
+    get:
+      summary: get the app's uploaded icon image
+      description: "Kept by the browser for a year when `v` is the image's current hash, as the app list returns it; revalidated on every load otherwise."
+      operationId: getAppIcon
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+        - name: v
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the icon image
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
 
   /w/{workspace}/apps/history/p/{path}:
     get:
@@ -17325,6 +17353,11 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  description: "Absent keeps the icon; null removes it."
+                  nullable: true
+                  allOf:
+                    - $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17397,6 +17430,8 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17466,6 +17501,11 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  description: "Absent keeps the icon; null removes it."
+                  nullable: true
+                  allOf:
+                    - $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17519,6 +17559,11 @@ paths:
                       type: array
                       items:
                         type: string
+                    icon:
+                      description: "Absent keeps the icon; null removes it."
+                      nullable: true
+                      allOf:
+                        - $ref: "#/components/schemas/AppIcon"
                     skip_draft_deletion:
                       type: boolean
                       description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -18062,7 +18107,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18130,7 +18175,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18245,7 +18290,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the restarted run invisible to the flow owner (a restarted flow preview keeps it as sent). A restart runs as its caller; for a deployed flow, a restart of one deployed visible to its runner only is invisible to its owner whatever this says, and a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18327,7 +18372,7 @@ paths:
         - $ref: "#/components/parameters/RunRetry"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a deployed script, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -31114,13 +31159,13 @@ components:
         format: uuid
     WorkerTag:
       name: tag
-      description: Override the tag to use
+      description: Override the tag to use. A token scoped to specific runnables cannot set it on a run route.
       in: query
       schema:
         type: string
     CacheTtl:
       name: cache_ttl
-      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl
+      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl. A token scoped to specific runnables cannot set it, and it is ignored for a runnable that runs as its deployed on-behalf-of identity rather than the caller.
       in: query
       schema:
         type: string
@@ -33515,7 +33560,7 @@ components:
       description: |
         A row in the merged runnables listing. `type` is the discriminator;
         kind-specific fields (hash/language/kind for scripts, execution_mode/
-        version for apps, agent_memory/ws_specific for agents) are present only
+        version/icon for apps, agent_memory/ws_specific for agents) are present only
         for that kind. An agent is an `ai_agent` resource whose description is
         reported as `summary`. `edited_at` is the unified last-updated time (a
         script's created_at, a flow/app/agent's edit time).
@@ -33594,6 +33639,8 @@ components:
         version:
           type: integer
           format: int64
+        icon:
+          $ref: "#/components/schemas/AppIcon"
         agent_memory:
           description: agent-only. The agent's `memory` setting.
         ws_specific:
@@ -40650,6 +40697,32 @@ components:
             flow_conversations:write). Every such token can call whoami without
             consent, whether `users:read` is declared or not.
 
+    AppIcon:
+      type: object
+      description: |
+        The icon an app's author picks: a Lucide icon on a color, or an uploaded image.
+        An image carries `src` where the image itself is sent or read whole (create, update,
+        the full get) and `hash` where it is not (the app list, the lite get): the image is
+        then at `/apps/icon/{path}?v={hash}`. An update may name an image by `hash` alone to
+        set the image the app stores under it: setting a Lucide icon keeps the stored image,
+        and removing the icon (`null`) deletes it.
+      properties:
+        kind:
+          type: string
+          enum: [lucide, image]
+        name:
+          type: string
+          description: Lucide icon name, kebab-case.
+        color:
+          type: string
+          description: Background color, `#rrggbb`.
+        src:
+          type: string
+          description: Base64 PNG, JPEG or WebP data URL, up to 64 KB.
+        hash:
+          type: string
+      required:
+        - kind
     ListableApp:
       type: object
       properties:
@@ -40682,6 +40755,8 @@ components:
           items:
             type: string
           default: []
+        icon:
+          $ref: "#/components/schemas/AppIcon"
         is_draft:
           type: boolean
           description: |
@@ -41019,6 +41094,8 @@ components:
           items:
             type: string
           default: []
+        icon:
+          $ref: "#/components/schemas/AppIcon"
       required:
         - id
         - workspace_id
@@ -41115,6 +41192,12 @@ components:
           description: >
             The caller's own email, returned alongside sdk_scopes so the viewer
             can key its stored "do not ask again" per person.
+        icon:
+          $ref: "#/components/schemas/AppIcon"
+          description: >
+            The app's icon, an image with its `src` data URL. Returned by the
+            public and custom-path routes, for the page's tab icon; absent when
+            the app has none.
       required:
         - raw_app
         - sandbox

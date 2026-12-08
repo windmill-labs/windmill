@@ -33,6 +33,7 @@
 	import { parseHttpUrl, toSameOriginRelativePath } from '$lib/navigationTarget'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
 	import { EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
+	import { isOpaqueOrigin } from '../markupTrust'
 	import { loadAppPreview } from './loadAppPreview'
 	import { dropPrefetched, loadAppCss } from './publicAppApi'
 	import {
@@ -114,7 +115,10 @@
 	const ORIGIN_PARAM = 'wm_embedder_origin'
 
 	const framed = BROWSER && window.parent !== window
-	const isViewer = BROWSER && page.url.searchParams.get(EMBED_PARAM) === '1' && framed
+	// The viewer is only ever the embedder's sandboxed iframe; anywhere else the page
+	// renders as an embedder, as it does without `wm_embed`.
+	const isViewer =
+		BROWSER && page.url.searchParams.get(EMBED_PARAM) === '1' && framed && isOpaqueOrigin()
 
 	// ----------------------------- viewer mode -----------------------------
 	let viewerToken: string | undefined = $state(undefined)

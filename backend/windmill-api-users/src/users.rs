@@ -934,7 +934,10 @@ async fn global_whoami(
             super_admin: user.super_admin && !super_admin_withheld,
             ..user
         }))
-    } else if std::env::var("SUPERADMIN_SECRET").ok() == Some(token) {
+    } else if windmill_api_auth::is_superadmin_secret(
+        windmill_api_auth::SUPERADMIN_SECRET.as_deref(),
+        &token,
+    ) {
         Ok(Json(GlobalUserInfo {
             email: email.clone(),
             login_type: Some("superadmin_secret".to_string()),

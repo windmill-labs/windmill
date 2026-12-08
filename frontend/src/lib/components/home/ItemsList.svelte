@@ -76,6 +76,7 @@
 	import { bulkKey, HomeSelection, setHomeSelection } from './homeSelection.svelte'
 	import HomeQuickAccess from './HomeQuickAccess.svelte'
 	import { recentItems } from './recentItems.svelte'
+	import { favoriteManager } from '$lib/components/sidebar/FavoriteMenu.svelte'
 	import { cacheIdentity } from '$lib/persistedCache.svelte'
 
 	const editRights = shareEditRights(useEditRights())
@@ -855,7 +856,11 @@
 	// while searching. `cacheIdentity` makes it wait for a user whose session is confirmed.
 	$effect(() => {
 		const workspace = $workspaceStore
-		if (workspace && cacheIdentity()) untrack(() => void recentItems.prune(workspace))
+		if (workspace && cacheIdentity())
+			untrack(() => {
+				void recentItems.prune(workspace)
+				favoriteManager.reload?.().catch(() => {})
+			})
 	})
 
 	function filterItemsPathsBaseOnUserFilters(

@@ -54,6 +54,7 @@ const NSJAIL_CONFIG_RUN_JAVA_CONTENT: &str = include_str!("../nsjail/run.java.co
 const NSJAIL_CONFIG_BUILD_JAVA_CONTENT: &str = include_str!("../nsjail/build.java.config.proto");
 const JAVA_SOURCES_DIR: &str = "src/main/java/net/script";
 const JAVA_CLASSES_DIR: &str = "target";
+const JAVA_GENERATED_SOURCES_DIR: &str = "generated-sources";
 
 #[allow(dead_code)]
 pub(crate) struct JobHandlerInput<'a> {
@@ -146,15 +147,46 @@ fn is_coordinate_part(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+'))
 }
 
+/// A requirement's version: a coordinate part, or a Maven range such as `[1.0,2.0)`.
+fn is_requirement_version(s: &str) -> bool {
+    let Some(inner) = s
+        .strip_prefix(['[', '('])
+        .and_then(|s| s.strip_suffix([']', ')']))
+    else {
+        return is_coordinate_part(s);
+    };
+    let bounds = inner.split(',').collect_vec();
+    bounds.len() <= 2
+        && bounds.iter().any(|b| !b.is_empty())
+        && bounds.iter().all(|b| b.is_empty() || is_coordinate_part(b))
+}
+
 /// Checks a `//requirements:` line is a dependency for Coursier to resolve and nothing else:
-/// `group:artifact:version`, optionally followed by `,classifier=<c>`, `,type=<t>` or
-/// `,ext=<e>`. Repositories come only from the instance and workspace settings.
+/// `group:artifact:version` (or Scala's `group::artifact:version` and
+/// `group:::artifact:version`), the version possibly a range, optionally followed by
+/// `,classifier=<c>`, `,type=<t>` or `,ext=<e>`. Repositories come only from the instance and
+/// workspace settings.
 fn validate_requirement(line: &str) -> Result<(), Error> {
-    let mut attributes = line.split(',');
-    let coordinate = attributes.next().unwrap_or_default();
+    // a range's own comma is not an attribute separator
+    let coordinate_end = line
+        .find(|c| c == '[' || c == '(')
+        .and_then(|start| line[start..].find([']', ')']).map(|end| start + end + 1))
+        .unwrap_or(0);
+    let (coordinate, attributes) = match line[coordinate_end..].find(',') {
+        Some(i) => line.split_at(coordinate_end + i),
+        None => (line, ""),
+    };
+    let mut attributes = attributes.split(',').skip(1);
     let parts = coordinate.split(':').collect_vec();
-    let valid = parts.len() == 3
-        && parts.iter().all(|p| is_coordinate_part(p))
+    let (group, artifact, version) = match parts[..] {
+        [group, artifact, version]
+        | [group, "", artifact, version]
+        | [group, "", "", artifact, version] => (group, artifact, version),
+        _ => ("", "", ""),
+    };
+    let valid = is_coordinate_part(group)
+        && is_coordinate_part(artifact)
+        && is_requirement_version(version)
         && attributes.all(|attribute| {
             attribute.split_once('=').is_some_and(|(key, value)| {
                 matches!(key, "classifier" | "type" | "ext") && is_coordinate_part(value)
@@ -164,7 +196,9 @@ fn validate_requirement(line: &str) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::ExecutionErr(format!(
-            "invalid requirement `{line}`: expected a Maven coordinate `group:artifact:version`, \
+            "invalid requirement `{line}`: expected a Maven coordinate `group:artifact:version` \
+            (or `group::artifact:version` / `group:::artifact:version`, the version possibly a \
+            range such as `[1.0,2.0)`), \
             optionally followed by `,classifier=<classifier>`, `,type=<type>` or `,ext=<extension>`"
         )))
     }
@@ -652,8 +686,9 @@ fn is_artifact_of(fetch_dir: &Path, file: &Path, coordinate: &Coordinate) -> boo
         return false;
     };
     let expected_dir = coordinate.components();
-    let Some(rest) =
-        file_name.strip_prefix(&format!("{}-{}", coordinate.artifact, coordinate.version))
+    let Some(rest) = file_name
+        .strip_prefix(&format!("{}-{}", coordinate.artifact, coordinate.version))
+        .or_else(|| strip_snapshot_build(file_name, coordinate))
     else {
         return false;
     };
@@ -667,10 +702,28 @@ fn is_artifact_of(fetch_dir: &Path, file: &Path, coordinate: &Coordinate) -> boo
     named_after_coordinate && dir.len() >= expected_dir.len() + 2 && dir.ends_with(&expected_dir)
 }
 
-/// Installs each dependency from the file coursier's fetch report gives for its coordinate,
+/// What follows `<artifact>-<base>-<yyyyMMdd.HHmmss>-<build>` in the name of a `<base>-SNAPSHOT`
+/// file a repository serves under its timestamped build.
+fn strip_snapshot_build<'a>(file_name: &'a str, coordinate: &Coordinate) -> Option<&'a str> {
+    let base = coordinate.version.strip_suffix("-SNAPSHOT")?;
+    let build = file_name.strip_prefix(&format!("{}-{base}-", coordinate.artifact))?;
+    let digits = |s: &'a str, n: usize| {
+        (s.len() >= n && s.as_bytes()[..n].iter().all(u8::is_ascii_digit)).then(|| &s[n..])
+    };
+    let rest = digits(build, 8)?.strip_prefix('.')?;
+    let rest = digits(rest, 6)?.strip_prefix('-')?;
+    let number_len = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    (number_len > 0).then(|| &rest[number_len..])
+}
+
+/// Installs each dependency from the files coursier's fetch report gives for its coordinate,
 /// into the `<group as path>/<artifact>/<version>` directory the classpath is built from. Only
-/// that file is installed, and only when it sits at the coordinate's own path in the fetch dir;
-/// a dependency the report does not give such a file for fails the whole install.
+/// those files are installed, and only when each sits at the coordinate's own path in the fetch
+/// dir; a dependency with a file anywhere else fails the whole install. A module without an
+/// artifact (a pom-only module, or one relocated to the coordinate listed beside it) is
+/// installed as an empty directory.
 async fn move_to_repository(
     fetch_dir: &str,
     report_path: &str,
@@ -693,24 +746,22 @@ async fn move_to_repository(
             .filter(|fetched| {
                 Coordinate::parse(&fetched.coord).as_ref() == Some(&dep.custom_payload)
             })
-            .map(|fetched| fetched.file.as_deref().map(PathBuf::from))
-            .collect::<Option<Vec<_>>>()
-            .filter(|files| {
-                !files.is_empty()
-                    && files
-                        .iter()
-                        .all(|f| is_artifact_of(&fetch_dir, f, &dep.custom_payload))
-            });
-        match files {
-            Some(files) => installs.push((dep, files)),
-            None => missing.push(dep.display_name.as_str()),
+            .filter_map(|fetched| fetched.file.as_deref().map(PathBuf::from))
+            .collect_vec();
+        if files
+            .iter()
+            .all(|f| is_artifact_of(&fetch_dir, f, &dep.custom_payload))
+        {
+            installs.push((dep, files));
+        } else {
+            missing.push(dep.display_name.as_str());
         }
     }
     if !missing.is_empty() {
         missing.sort();
         bail!(
             "the configured maven repositories did not serve: {}. \
-            Coursier reported success but did not fetch an artifact for them at their own path.",
+            Coursier reported success but fetched their artifact outside their own path.",
             missing.join(", ")
         );
     }
@@ -836,9 +887,9 @@ async fn compile<'a>(
 
 /// Compiles the script in a staging directory under `job_dir` and puts the classes at
 /// `{job_dir}/target`. When sandboxing is on, javac is jailed with only the staging directory
-/// writable and the dependency repository read-only, and the worker takes back regular
-/// `.class` files only. Annotation processing is off (`-proc:none`): javac would otherwise
-/// run the processors it finds in the dependency jars.
+/// writable and the dependency repository read-only, and the worker takes back regular files
+/// only. Annotation processors found on the dependency classpath run, so the sources they
+/// generate go to a directory of their own rather than among the classes.
 async fn compile_in_staging_dir(
     job: &MiniPulledJob,
     conn: &Connection,
@@ -854,7 +905,8 @@ async fn compile_in_staging_dir(
     let staging = JobStagingDir::new(job_dir, "javac").await?;
     write_sources(&staging.path, inner_content).await?;
     let javac_args = [
-        "-proc:none",
+        "-s",
+        JAVA_GENERATED_SOURCES_DIR,
         "-classpath",
         classpath,
         &format!("{JAVA_SOURCES_DIR}/Main.java"),
@@ -954,8 +1006,9 @@ async fn compile_in_staging_dir(
     .await
 }
 
-/// Copies the class files javac wrote under `src` to `dst`, refusing anything that is not a
-/// directory or a regular `.class` file. Links are not followed.
+/// Copies what javac wrote under `src` to `dst`: class files, and the resources annotation
+/// processors write beside them. Anything that is not a directory or a regular file is
+/// refused, and links are not followed.
 async fn copy_class_output(src: &str, dst: &str) -> Result<(), Error> {
     fn collect(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
         for entry in std::fs::read_dir(dir)? {
@@ -964,7 +1017,7 @@ async fn copy_class_output(src: &str, dst: &str) -> Result<(), Error> {
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
                 collect(&entry.path(), &rel, out)?;
-            } else if file_type.is_file() && rel.extension().is_some_and(|e| e == "class") {
+            } else if file_type.is_file() {
                 out.push(rel);
             } else {
                 return Err(Error::ExecutionErr(format!(
@@ -1418,7 +1471,7 @@ mod tests {
         tokio::fs::write(path, content).await.unwrap();
     }
 
-    async fn write_report(path: &str, entries: &[(&str, &str)]) {
+    async fn write_report(path: &str, entries: &[(&str, Option<&str>)]) {
         let dependencies = entries
             .iter()
             .map(|(coord, file)| serde_json::json!({ "coord": coord, "file": file }))
@@ -1458,6 +1511,18 @@ mod tests {
                 "commons-cli:commons-cli:1.5.0-SNAPSHOT",
             ]
         );
+        for line in [
+            "org.foo:bar:[1.0,2.0)",
+            "org.foo:bar:(,2.0],classifier=c",
+            "org.foo:bar:[1.5]",
+            "org.typelevel::cats-core:2.10.0",
+            "org.scalameta:::semanticdb-scalac:4.8.15",
+        ] {
+            assert!(
+                parse_requirements(&code(&format!("//{line}"))).is_ok(),
+                "`{line}` was refused"
+            );
+        }
         assert!(parse_requirements("public class Main {}")
             .unwrap()
             .is_empty());
@@ -1470,7 +1535,10 @@ mod tests {
             "org.foo:bar:1.0,exclude=org.baz:*",
             "org.foo:bar:..",
             "org.foo:-bar:1.0",
-            "org.foo::bar:1.0",
+            "org.foo:bar:[1.0,2.0),url=http://host/bar.jar",
+            "org.foo:bar:[..,2.0)",
+            "org.foo:bar:[,)",
+            "org.foo:bar:[1,2,3]",
             "org.foo:bar",
             "org.foo:bar:1.0:compile",
             "org.foo:bar:1.0,classifier=",
@@ -1521,21 +1589,28 @@ mod tests {
         fetch_dir_fixture(&fetch_dir).await;
         let central = format!("{fetch_dir}/https/repo1.maven.org/maven2");
         let nexus = format!("{fetch_dir}/https/nexus.local/repository/maven-public");
+        let snapshot = format!("{nexus}/org/foo/snap/2-SNAPSHOT/snap-2-20261204.130850-5.jar");
+        write(&snapshot, "snapshot").await;
         write_report(
             &report,
             &[
                 (
                     "org.foo:bar:1",
-                    &format!("{central}/org/foo/bar/1/bar-1.jar"),
+                    Some(&format!("{central}/org/foo/bar/1/bar-1.jar")),
                 ),
                 (
                     "com.org.foo:bar:1",
-                    &format!("{nexus}/com/org/foo/bar/1/bar-1.jar"),
+                    Some(&format!("{nexus}/com/org/foo/bar/1/bar-1.jar")),
                 ),
                 (
                     "org.lwjgl:lwjgl:jar:natives-linux:3.3.3",
-                    &format!("{central}/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"),
+                    Some(&format!(
+                        "{central}/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"
+                    )),
                 ),
+                ("org.foo:snap:2-SNAPSHOT", Some(&snapshot)),
+                // pom-only
+                ("org.foo:foo-parent:3", None),
             ],
         )
         .await;
@@ -1543,6 +1618,10 @@ mod tests {
             "org.foo:bar:1",
             "com.org.foo:bar:1",
             "org.lwjgl:lwjgl:3.3.3",
+            "org.foo:snap:2-SNAPSHOT",
+            "org.foo:foo-parent:3",
+            // relocated: coursier reports only the module it moved to
+            "org.foo:relocated:1",
         ]
         .map(|c| dep(&repository_dir, c));
 
@@ -1551,14 +1630,20 @@ mod tests {
             .unwrap();
 
         let installed = [
-            ("bar-1.jar", "org.foo:bar"),
-            ("bar-1.jar", "com.org.foo:bar"),
-            ("lwjgl-3.3.3-natives-linux.jar", "natives"),
+            Some(("bar-1.jar", "org.foo:bar")),
+            Some(("bar-1.jar", "com.org.foo:bar")),
+            Some(("lwjgl-3.3.3-natives-linux.jar", "natives")),
+            Some(("snap-2-20261204.130850-5.jar", "snapshot")),
+            None,
+            None,
         ];
-        for (dep, (name, content)) in deps.iter().zip(installed) {
+        for (dep, installed) in deps.iter().zip(installed) {
             assert_eq!(
                 dir_listing(&dep.path).await,
-                vec![(name.to_owned(), content.to_owned())],
+                installed
+                    .map(|(name, content)| (name.to_owned(), content.to_owned()))
+                    .into_iter()
+                    .collect_vec(),
                 "{}",
                 dep.path
             );
@@ -1566,7 +1651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_fails_unless_every_dependency_has_a_file_at_its_own_path() {
+    async fn install_fails_when_a_file_is_not_at_its_dependency_own_path() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_str().unwrap();
         let (fetch_dir, report, repository_dir) = (
@@ -1582,50 +1667,50 @@ mod tests {
         );
 
         for (coord, file) in [
-            // not in the report
-            ("org.foo:baz:1", None),
             // the file of another artifact, version, or of a parent pom
             (
                 "org.foo:bar:2",
-                Some(format!("{central}/org/foo/bar/1/bar-1.jar")),
+                format!("{central}/org/foo/bar/1/bar-1.jar"),
             ),
             (
                 "org.foo:foo-parent:3",
-                Some(format!("{central}/org/foo/bar/1/bar-1.jar")),
+                format!("{central}/org/foo/bar/1/bar-1.jar"),
             ),
             (
                 "org.foo:bar:1",
-                Some(format!("{central}/org/foo/foo-parent/3/foo-parent-3.pom")),
+                format!("{central}/org/foo/foo-parent/3/foo-parent-3.pom"),
             ),
             // a file named after the coordinate in another group's directory
             (
                 "org.foo:bar:1",
-                Some(format!("{central}/org/foo/baz/1/bar-1.jar")),
+                format!("{central}/org/foo/baz/1/bar-1.jar"),
             ),
             // outside the fetch dir, or with no scheme and host above the maven layout
+            ("org.foo:bar:1", format!("{root}/org/foo/bar/1/bar-1.jar")),
             (
                 "org.foo:bar:1",
-                Some(format!("{root}/org/foo/bar/1/bar-1.jar")),
+                format!("{fetch_dir}/org/foo/bar/1/bar-1.jar"),
             ),
             (
                 "org.foo:bar:1",
-                Some(format!("{fetch_dir}/org/foo/bar/1/bar-1.jar")),
-            ),
-            (
-                "org.foo:bar:1",
-                Some(format!("{central}/org/foo/bar/1/../1/bar-1.jar")),
+                format!("{central}/org/foo/bar/1/../1/bar-1.jar"),
             ),
             // coursier's bookkeeping
             (
                 "org.foo:bar:1",
-                Some(format!("{central}/org/foo/bar/1/.bar-1.jar.checked")),
+                format!("{central}/org/foo/bar/1/.bar-1.jar.checked"),
+            ),
+            // a timestamped build of another version
+            (
+                "org.foo:snap:2-SNAPSHOT",
+                format!("{central}/org/foo/snap/2-SNAPSHOT/snap-3-20261204.130850-5.jar"),
             ),
         ] {
-            let mut entries = vec![(ok.0, ok.1.as_str())];
-            if let Some(file) = &file {
-                entries.push((coord, file.as_str()));
-            }
-            write_report(&report, &entries).await;
+            write_report(
+                &report,
+                &[(ok.0, Some(ok.1.as_str())), (coord, Some(file.as_str()))],
+            )
+            .await;
             let deps = [ok.0, coord].map(|c| dep(&repository_dir, c));
 
             let err = move_to_repository(&fetch_dir, &report, &deps)

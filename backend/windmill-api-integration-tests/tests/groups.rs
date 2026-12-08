@@ -1156,7 +1156,14 @@ async fn test_reserved_group_names_admin_only(db: Pool<Postgres>) -> anyhow::Res
     )))
     .send()
     .await?;
-    assert_eq!(resp.status(), 400, "deleting the deployers group");
+    assert_eq!(resp.status(), 200, "deleting the deployers group");
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_ WHERE workspace_id = 'test-workspace' AND name = $1)",
+    )
+    .bind(windmill_common::WM_DEPLOYERS_GROUP)
+    .fetch_one(&db)
+    .await?;
+    assert!(kept, "the deployers group survives a delete");
     Ok(())
 }
 

@@ -144,6 +144,21 @@ pub struct PrepareRequest {
     pub python_path: Option<String>,
     #[serde(default)]
     pub registry: RegistryConfig,
+    /// Directory the install writes everything to, its package cache included. The debug
+    /// service gives each session its own and mounts only that one into the session's jail, so
+    /// no two sessions share a writable path. Without it the install goes to a fresh directory
+    /// under `/tmp/windmill-deps` with the shared cache.
+    #[serde(default)]
+    pub deps_dir: Option<String>,
+}
+
+/// The directory one install writes to, and the cache directory to use instead of the shared
+/// one when the caller gave it a directory of its own.
+fn install_dirs(deps_dir: Option<&str>, job_id: &uuid::Uuid) -> (String, Option<String>) {
+    match deps_dir.filter(|d| !d.trim().is_empty()) {
+        Some(dir) => (dir.to_string(), Some(format!("{}/.cache", dir))),
+        None => (format!("/tmp/windmill-deps/{}", job_id), None),
+    }
 }
 
 /// A blank value means unset, as it does for the same setting on a worker.
@@ -153,10 +168,9 @@ fn configured(value: &Option<String>) -> Option<String> {
 
 /// Where the registry configuration for one `bun install` is written.
 ///
-/// Deliberately not the install directory: the debug session resolves its `node_modules`
-/// symlink into that directory, and the sandbox bind-mounts all of `/tmp` into every session,
-/// so a concurrent session could read the credentials of an install in flight. `/var/tmp` is a
-/// tmpfs private to each jail (`debugger/nsjail.debug.config.proto`), which also takes the
+/// Deliberately not the install directory: the debug session is handed that directory, and the
+/// script it runs must not be able to read the registry credentials. `/var/tmp` is a tmpfs
+/// private to each jail (`debugger/nsjail.debug.config.proto`), which also takes the
 /// credentials with it when a jailed install is killed. `bun install` reads them from here
 /// through `--config` and `HOME`.
 const REGISTRY_CONFIG_ROOT: &str = "/var/tmp/windmill-debug-registry";
@@ -365,6 +379,7 @@ async fn prepare_python_deps_standalone(
     code: &str,
     python_path: Option<&str>,
     registry: &RegistryConfig,
+    deps_dir: Option<&str>,
 ) -> PrepareResponse {
     // Parse imports from the code
     let packages = parse_python_imports(code);
@@ -382,10 +397,10 @@ async fn prepare_python_deps_standalone(
 
     tracing::debug!("Detected Python packages: {:?}", packages);
 
-    // Create a temporary directory for the virtual environment
     let job_id = uuid::Uuid::new_v4();
-    let job_dir = format!("/tmp/windmill-deps/{}", job_id);
+    let (job_dir, cache_dir) = install_dirs(deps_dir, &job_id);
     let venv_dir = format!("{}/venv", job_dir);
+    let uv_cache_dir = cache_dir.map_or_else(|| UV_CACHE_DIR.to_string(), |c| format!("{}/uv", c));
 
     if let Err(e) = std::fs::create_dir_all(&job_dir) {
         return PrepareResponse {
@@ -398,7 +413,7 @@ async fn prepare_python_deps_standalone(
         };
     }
 
-    let mut common_uv_envs = get_proc_envs(Some(("UV_CACHE_DIR", &UV_CACHE_DIR)));
+    let mut common_uv_envs = get_proc_envs(Some(("UV_CACHE_DIR", &uv_cache_dir)));
     common_uv_envs.insert(
         "UV_INDEX_STRATEGY".to_string(),
         configured(&registry.uv_index_strategy).unwrap_or_else(|| PY_INDEX_STRATEGY.to_string()),
@@ -549,8 +564,8 @@ async fn prepare_python_deps_standalone(
 }
 
 /// Get common environment variables for Bun processes
-pub fn get_simple_bun_proc_envs() -> HashMap<String, String> {
-    let mut envs = get_proc_envs(Some(("BUN_INSTALL_CACHE_DIR", &BUN_CACHE_DIR)));
+pub fn get_simple_bun_proc_envs(cache_dir: &str) -> HashMap<String, String> {
+    let mut envs = get_proc_envs(Some(("BUN_INSTALL_CACHE_DIR", cache_dir)));
     // Bun reads none of the spellings uv does, so a custom CA reaches `bun install` only here.
     if let Some(cert_path) = non_empty_env("NODE_EXTRA_CA_CERTS").or_else(index_ca_bundle) {
         envs.insert("NODE_EXTRA_CA_CERTS".to_string(), cert_path);
@@ -568,11 +583,12 @@ pub async fn prepare_deps_standalone(
     language: &str,
     python_path: Option<&str>,
     registry: &RegistryConfig,
+    deps_dir: Option<&str>,
 ) -> PrepareResponse {
     // Route to the appropriate handler based on language
     match language {
         "python3" | "python" => {
-            return prepare_python_deps_standalone(code, python_path, registry).await;
+            return prepare_python_deps_standalone(code, python_path, registry, deps_dir).await;
         }
         "bun" | "typescript" | "deno" => {
             // Continue with JS/TS handling below
@@ -592,9 +608,10 @@ pub async fn prepare_deps_standalone(
         }
     }
 
-    // Create a temporary directory for the job
     let job_id = uuid::Uuid::new_v4();
-    let job_dir = format!("/tmp/windmill-deps/{}", job_id);
+    let (job_dir, cache_dir) = install_dirs(deps_dir, &job_id);
+    let bun_cache_dir =
+        cache_dir.map_or_else(|| BUN_CACHE_DIR.to_string(), |c| format!("{}/bun", c));
 
     if let Err(e) = std::fs::create_dir_all(&job_dir) {
         return PrepareResponse {
@@ -639,7 +656,7 @@ pub async fn prepare_deps_standalone(
         };
     }
 
-    let mut common_bun_proc_envs = get_simple_bun_proc_envs();
+    let mut common_bun_proc_envs = get_simple_bun_proc_envs(&bun_cache_dir);
 
     // Step 1: Run build.js to generate package.json
     let output = Command::new(&*BUN_PATH)
@@ -868,6 +885,7 @@ pub async fn run_prepare_deps_cli() -> anyhow::Result<()> {
         &request.language,
         request.python_path.as_deref(),
         &request.registry,
+        request.deps_dir.as_deref(),
     )
     .await;
     println!("{}", serde_json::to_string(&response)?);
@@ -897,6 +915,20 @@ mod tests {
             with.registry.npm_config_registry.as_deref(),
             Some("https://npm.example")
         );
+    }
+
+    #[test]
+    fn test_install_with_deps_dir_writes_only_under_it() {
+        let id = uuid::Uuid::new_v4();
+        let (job_dir, cache_dir) = super::install_dirs(Some("/tmp/windmill_debug_a/deps"), &id);
+        assert_eq!(job_dir, "/tmp/windmill_debug_a/deps");
+        assert!(cache_dir
+            .unwrap()
+            .starts_with("/tmp/windmill_debug_a/deps/"));
+
+        let (job_dir, cache_dir) = super::install_dirs(None, &id);
+        assert_eq!(job_dir, format!("/tmp/windmill-deps/{}", id));
+        assert!(cache_dir.is_none());
     }
 
     /// The debugger (`debugger/dap_websocket_server.py`) parses this JSON out of the CLI's

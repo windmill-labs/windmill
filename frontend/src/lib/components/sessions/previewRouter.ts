@@ -105,7 +105,12 @@ export type PreviewTarget =
 	| { type: 'artifact'; id: string; name: string; version?: ArtifactVersionTarget }
 	| { type: 'runform'; toolCallId: string; label: string }
 	| { type: 'pageitem'; ref: PageItemRef }
+	| { type: 's3file'; file: S3FileRef }
 	| { type: 'image'; source: ImageSource; label: string }
+
+/** A file in the workspace's object storage: its key, in the storage it names (the primary
+ * one when none). */
+export type S3FileRef = { s3: string; storage?: string }
 
 /** Where an image tab's bytes come from: a file the session linked (addressed by its
  * name in the attached-files store), an image the user sent in a chat message (by a hash
@@ -243,6 +248,7 @@ export function canonicalizeObservedLoc(loc: string): string {
 		parseArtifactRoute(loc) ||
 		parseRunFormRoute(loc) ||
 		parsePageItemRoute(loc) ||
+		parseS3FileRoute(loc) ||
 		parseImageRoute(loc)
 	)
 		return loc
@@ -330,6 +336,8 @@ export function describeLocation(loc: string): PreviewLocation {
 	if (image) return { identity: imageUrl(image.source, ''), view: '', anchor: '' }
 	const pageItem = parsePageItemRoute(loc)
 	if (pageItem) return { identity: pageItemUrl(pageItem), view: '', anchor: '' }
+	const s3File = parseS3FileRoute(loc)
+	if (s3File) return { identity: s3FileUrl(s3File), view: '', anchor: '' }
 	// Keyed by its hash: as a bare path it would claim the live editor's tab on the same script.
 	const historical = parseHistoricalScriptEdit(loc)
 	if (historical) {
@@ -513,6 +521,8 @@ export function previewLocationLabel(url: string): string {
 	if (artifact) return artifact.name || 'Artifact'
 	const runForm = parseRunFormRoute(url)
 	if (runForm) return runForm.label || 'Run form'
+	const s3File = parseS3FileRoute(url)
+	if (s3File) return s3File.s3.split('/').pop() || s3File.s3
 	const image = parseImageRoute(url)
 	if (image) return image.label || 'Image'
 	const pageItem = parsePageItemRoute(url)
@@ -643,6 +653,25 @@ export function parseRunRoute(
 	}
 }
 
+// A file in the workspace's object storage, under a scheme as images are. `_default_` stands
+// for the primary storage, as the storage endpoints name it.
+export function parseS3FileRoute(url: string): S3FileRef | null {
+	const m = url.match(/^s3file:([^/?#]+)\/([^?#]+)$/)
+	if (!m) return null
+	try {
+		const storage = decodeURIComponent(m[1])
+		const s3 = m[2].split('/').map(decodeURIComponent).join('/')
+		return storage === '_default_' ? { s3 } : { s3, storage }
+	} catch {
+		return null
+	}
+}
+
+export function s3FileUrl(file: S3FileRef): string {
+	const key = file.s3.split('/').map(encodeURIComponent).join('/')
+	return `s3file:${encodeURIComponent(file.storage || '_default_')}/${key}`
+}
+
 // An image tab: `image:file/<name>` or `image:msg/<hash>`, the label in the hash. A scheme for
 // the same reason as artifacts — the tab mounts a viewer, there is no page to frame.
 export function parseImageRoute(url: string): { source: ImageSource; label: string } | null {
@@ -749,6 +778,7 @@ export type PreviewSlot =
 	| { kind: 'viewer'; viewerKind: SessionTargetKind | 'agent'; path: string }
 	| { kind: 'artifact'; id: string; version?: number }
 	| { kind: 'runform'; toolCallId: string }
+	| { kind: 's3file'; file: S3FileRef }
 	| { kind: 'image'; source: ImageSource }
 	| { kind: 'pageitem'; ref: PageItemRef }
 	| { kind: 'pagelist'; path: string }
@@ -772,6 +802,8 @@ export function resolvePreviewTab(url: string): PreviewSlot {
 	if (artifact) return { kind: 'artifact', id: artifact.id, version: artifact.version }
 	const runForm = parseRunFormRoute(url)
 	if (runForm) return { kind: 'runform', toolCallId: runForm.toolCallId }
+	const s3File = parseS3FileRoute(url)
+	if (s3File) return { kind: 's3file', file: s3File }
 	const image = parseImageRoute(url)
 	if (image) return { kind: 'image', source: image.source }
 	const pageItem = parsePageItemRoute(url)
@@ -814,6 +846,7 @@ export function workspacePageHref(location: string): string | undefined {
 	switch (slot.kind) {
 		case 'artifact':
 		case 'runform':
+		case 's3file':
 		case 'image':
 			return undefined
 		case 'pageitem':
