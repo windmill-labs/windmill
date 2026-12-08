@@ -2451,13 +2451,10 @@ async fn get_app_embed_token_for_path(
     Ok(Json(resp))
 }
 
-/// When the public page at `page_path` shows an anonymous app, when that app was first deployed.
+/// The id of the anonymous app the public page at `page_path` shows, if it shows one.
 /// `page_path` is `/public/<workspace>/<secret>/...` or `/a/<workspace>/<custom path>`: anonymous
 /// apps are confined only on the cloud, where custom paths always carry the workspace.
-pub async fn anonymous_app_first_deployed(
-    db: &DB,
-    page_path: &str,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+pub async fn anonymous_app_page_id(db: &DB, page_path: &str) -> Result<Option<i64>> {
     let row = if let Some(rest) = page_path.strip_prefix("/public/") {
         let mut segments = rest.split('/');
         let (Some(w_id), Some(secret)) = (segments.next(), segments.next()) else {
@@ -2467,15 +2464,14 @@ pub async fn anonymous_app_first_deployed(
             return Ok(None);
         };
         sqlx::query!(
-            "SELECT app.policy->>'execution_mode' AS mode, app_version.created_at
-             FROM app JOIN app_version ON app_version.id = app.versions[1]
-             WHERE app.id = $1 AND app.workspace_id = $2",
+            "SELECT app.id, app.policy->>'execution_mode' AS mode
+             FROM app WHERE app.id = $1 AND app.workspace_id = $2",
             id,
             w_id
         )
         .fetch_optional(db)
         .await?
-        .map(|r| (r.mode, r.created_at))
+        .map(|r| (r.id, r.mode))
     } else if let Some(rest) = page_path.strip_prefix("/a/") {
         let Some((w_id, custom_path)) = rest.split_once('/') else {
             return Ok(None);
@@ -2484,8 +2480,7 @@ pub async fn anonymous_app_first_deployed(
         // without it is tried after the whole one.
         let shorter = custom_path.rsplit_once('/').map(|(p, _)| p);
         sqlx::query!(
-            "SELECT app.policy->>'execution_mode' AS mode, app_version.created_at
-             FROM app JOIN app_version ON app_version.id = app.versions[1]
+            "SELECT app.id, app.policy->>'execution_mode' AS mode FROM app
              WHERE app.workspace_id = $1 AND (app.custom_path = $2 OR app.custom_path = $3)
              ORDER BY app.custom_path = $2 DESC LIMIT 1",
             w_id,
@@ -2494,13 +2489,27 @@ pub async fn anonymous_app_first_deployed(
         )
         .fetch_optional(db)
         .await?
-        .map(|r| (r.mode, r.created_at))
+        .map(|r| (r.id, r.mode))
     } else {
         None
     };
     Ok(row
-        .filter(|(mode, _)| mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()))
-        .map(|(_, created_at)| created_at))
+        .filter(|(_, mode)| mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()))
+        .map(|(id, _)| id))
+}
+
+/// The highest id of an app that has a version deployed before `cutover`, 0 when none does.
+pub async fn last_app_created_before(
+    db: &DB,
+    cutover: chrono::DateTime<chrono::Utc>,
+) -> Result<i64> {
+    Ok(sqlx::query_scalar!(
+        "SELECT COALESCE(MAX(app_id), 0) FROM app_version WHERE created_at < $1",
+        cutover
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(0))
 }
 
 async fn get_id_from_secret(

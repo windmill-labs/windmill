@@ -19,10 +19,10 @@ use windmill_common::db::DB;
 use windmill_common::error::{Error, Result};
 
 lazy_static::lazy_static! {
-    /// Off the public app domain, an anonymous app's page redirects there when the app was first
-    /// deployed before this instant, and is a 404 otherwise. Unset, every one redirects, so that
-    /// links shared before anonymous apps moved keep working until a cutover is set; a date in
-    /// the past ends the redirects. An RFC 3339 time or a `YYYY-MM-DD` date (UTC).
+    /// Off the public app domain, an anonymous app's page redirects there when the app was created
+    /// before this instant, and is a 404 otherwise. Unset, every one redirects, so that links
+    /// shared before anonymous apps moved keep working until a cutover is set. An RFC 3339 time or
+    /// a `YYYY-MM-DD` date (UTC).
     static ref PUBLIC_APP_REDIRECT_BEFORE: Option<DateTime<Utc>> =
         std::env::var("PUBLIC_APP_REDIRECT_BEFORE").ok().and_then(|v| {
             let parsed = DateTime::parse_from_rfc3339(&v)
@@ -39,14 +39,18 @@ lazy_static::lazy_static! {
             parsed
         });
 
-    /// Page path -> first deployment of the anonymous app it shows, `None` for any other page.
-    static ref ANONYMOUS_APP_PAGES: quick_cache::sync::Cache<String, (Instant, Option<DateTime<Utc>>)> =
+    /// Page path -> id of the anonymous app it shows, `None` for any other page.
+    static ref ANONYMOUS_APP_PAGES: quick_cache::sync::Cache<String, (Instant, Option<i64>)> =
         quick_cache::sync::Cache::new(10_000);
 }
 
 /// How long a page's app lookup is reused: a change of the app's mode reaches its page this late.
 /// The `apps_u` routes check the stored mode on every request.
 const ANONYMOUS_APP_PAGE_TTL: Duration = Duration::from_secs(60);
+
+/// Read once the cutover has passed, when no app can be created before it anymore: app ids grow
+/// with creation, and retention later prunes old versions, which would make an old app look new.
+static LAST_APP_BEFORE_CUTOVER: tokio::sync::OnceCell<i64> = tokio::sync::OnceCell::const_new();
 
 tokio::task_local! {
     static ON_PUBLIC_APP_DOMAIN: bool;
@@ -130,9 +134,9 @@ async fn main_host_app_page(
     if !(path.starts_with("/public/") || path.starts_with("/a/")) {
         return None;
     }
-    let first_deployed = match ANONYMOUS_APP_PAGES.get(path) {
+    let app_id = match ANONYMOUS_APP_PAGES.get(path) {
         Some((at, v)) if at.elapsed() < ANONYMOUS_APP_PAGE_TTL => v,
-        _ => match crate::apps::anonymous_app_first_deployed(db, path).await {
+        _ => match crate::apps::anonymous_app_page_id(db, path).await {
             Ok(v) => {
                 ANONYMOUS_APP_PAGES.insert(path.to_string(), (Instant::now(), v));
                 v
@@ -143,7 +147,22 @@ async fn main_host_app_page(
             }
         },
     }?;
-    if PUBLIC_APP_REDIRECT_BEFORE.is_none_or(|cutover| first_deployed < cutover) {
+    let redirect = match *PUBLIC_APP_REDIRECT_BEFORE {
+        Some(cutover) if Utc::now() >= cutover => {
+            match LAST_APP_BEFORE_CUTOVER
+                .get_or_try_init(|| crate::apps::last_app_created_before(db, cutover))
+                .await
+            {
+                Ok(last) => app_id <= *last,
+                Err(e) => {
+                    tracing::warn!("could not look up the apps created before the cutover: {e:#}");
+                    return None;
+                }
+            }
+        }
+        _ => true,
+    };
+    if redirect {
         let scheme = if windmill_common::BASE_URL.load().starts_with("http://") {
             "http"
         } else {
