@@ -26,9 +26,9 @@
 		</div>
 		<div class="flex flex-col gap-2">
 			<p class="text-sm text-secondary">
-				This app isn't isolated, so it can act as you anywhere in Windmill. Its current version was
-				deployed by <span class="font-medium text-primary">{deployedBy}</span>. Continue if you
-				trust them.
+				This app isn't isolated, so it can act as you. Its current version was deployed by <span
+					class="font-medium text-primary">{deployedBy}</span
+				>. Continue if you trust them.
 			</p>
 			<p class="text-xs text-tertiary">
 				Isolated, it can't act as you, but some parts may not work.
