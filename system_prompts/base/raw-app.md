@@ -301,7 +301,7 @@ icon:
   color: '#2563eb'
 ```
 
-or an image, inline as a PNG, JPEG or WebP data URL of at most 64 KB (SVG is refused): `icon: { kind: image, src: 'data:image/webp;base64,...' }`. Remove the `icon` key and the next push clears the deployed icon.
+or an image, inline as a PNG, JPEG or WebP data URL of at most 64 KB (SVG is refused): `icon: { kind: image, src: 'data:image/webp;base64,...' }`. Without an `icon` key a push keeps the deployed icon; the user removes it in the editor or on the app's page.
 <!-- /cli-only -->
 
 ## Sandbox isolation and frontend API access
