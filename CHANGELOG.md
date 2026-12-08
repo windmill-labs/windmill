@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.904.1](https://github.com/windmill-labs/windmill/compare/v1.904.0...v1.904.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **ansible:** run git_repos lock commands from a neutral directory ([#13023](https://github.com/windmill-labs/windmill/issues/13023)) ([c838e99](https://github.com/windmill-labs/windmill/commit/c838e9926dcaad62c705b2a91f86778ea26c6658))
+* **ci:** update rearm test for recorded errors, gate unix-only ansible tests ([#13019](https://github.com/windmill-labs/windmill/issues/13019)) ([eb7d8b8](https://github.com/windmill-labs/windmill/commit/eb7d8b859427c81e91830841a82ad6494d569bb0))
+* keep run fields callers may set and refuse the ones they may not ([#13025](https://github.com/windmill-labs/windmill/issues/13025)) ([8c850e5](https://github.com/windmill-labs/windmill/commit/8c850e55f4f828f75a3916c602396bb0817d5415))
+* keep UI-set app icons on CLI push, let older CLIs sync past wm_deployers ([#13033](https://github.com/windmill-labs/windmill/issues/13033)) ([3d99d58](https://github.com/windmill-labs/windmill/commit/3d99d58fc2dd606b432300576f09fd33f1a11c4f))
+* let proxied object transfers run past 20 seconds ([#13027](https://github.com/windmill-labs/windmill/issues/13027)) ([2f97c68](https://github.com/windmill-labs/windmill/commit/2f97c68288ac3a95f8b0449d12da60fc779c5c73))
+* let readers use storage resources without credentials on self-hosted, limit where they connect ([#13026](https://github.com/windmill-labs/windmill/issues/13026)) ([241cddb](https://github.com/windmill-labs/windmill/commit/241cddbc4a2afc1f1c403a3a3ce222e6063c533f))
+* let scoped tokens holding job_helpers:write upload through apps_u without an s3 policy ([#13030](https://github.com/windmill-labs/windmill/issues/13030)) ([5d23d79](https://github.com/windmill-labs/windmill/commit/5d23d79d771f1f80067150a72ffed709b5a942b2))
+* restore runtime setups that stopped working since 1.902 ([#13031](https://github.com/windmill-labs/windmill/issues/13031)) ([2994057](https://github.com/windmill-labs/windmill/commit/29940579b770bb119436640873431dad60b9f0a2))
+* restore SCIM, GCP trigger, schedule handler and SSO setups ([#13032](https://github.com/windmill-labs/windmill/issues/13032)) ([fd072d5](https://github.com/windmill-labs/windmill/commit/fd072d5e8dac0d9cb409037a152916ddc2a175b4))
+* restore wallet, keytab, login address and starter setups refused since 1.904 ([#13024](https://github.com/windmill-labs/windmill/issues/13024)) ([ebf7da7](https://github.com/windmill-labs/windmill/commit/ebf7da7991bbe4089961c91db0a545de06e7c726))
+* run deployed settings for runs not made as the caller ([#13020](https://github.com/windmill-labs/windmill/issues/13020)) ([bae130b](https://github.com/windmill-labs/windmill/commit/bae130ba9f44b18116974705d6d49316c2217653))
+* run each app component holding the same inline code in its own language ([#13022](https://github.com/windmill-labs/windmill/issues/13022)) ([e032515](https://github.com/windmill-labs/windmill/commit/e0325150771e37f7bf714132c4cb498edc3804b7))
+
 ## [1.904.0](https://github.com/windmill-labs/windmill/compare/v1.903.1...v1.904.0) (2026-12-07)
 
 
