@@ -13,7 +13,6 @@ import {
 import getLanguagesServiceOverride from '@codingame/monaco-vscode-languages-service-override'
 import { getCssColor } from '$lib/utils'
 import { isOpaqueOrigin } from '$lib/opaqueOrigin'
-import extensionHostWorkerUrl from '@codingame/monaco-vscode-api/workers/extensionHost.worker?worker&url'
 
 // Monaco theme name matching the current document theme (light / dark / GitHub dark variant).
 export function getEditorTheme(): string {
@@ -44,12 +43,6 @@ import(${JSON.stringify(new URL(url, location.href).href)}).then(() => {
 
 export function buildWorkerDefinition() {
 	const envEnhanced = getEnhancedMonacoEnvironment()
-	// VS Code's extension-host iframe starts this worker itself (through a blob of its own),
-	// from the URL it asks for here.
-	envEnhanced.getWorkerUrl = (_moduleId: string, label: string) =>
-		label === 'extensionHostWorkerMain' ? extensionHostWorkerUrl : undefined
-	envEnhanced.getWorkerOptions = (_moduleId: string, label: string) =>
-		label === 'extensionHostWorkerMain' ? { type: 'module' } : undefined
 	const getWorker = (moduleId: string, label: string) => {
 		console.log(`getWorker: moduleId: ${moduleId} label: ${label}`)
 		// Shadows the global so the calls below keep the `new Worker(new URL(...))` form Vite bundles.
@@ -178,9 +171,9 @@ export async function initializeVscode(caller?: string, htmlContainer?: HTMLElem
 					})
 				},
 				advanced: {
-					// The extension host's iframe starts a module blob worker, which Chromium refuses
-					// in a sandboxed app's frame; no extension is registered, so nothing is lost.
-					enableExtHostWorker: !isOpaqueOrigin()
+					// Runs only extensions that ship browser code, and none is registered. Its iframe also
+					// cannot start a worker in a sandboxed app's frame.
+					enableExtHostWorker: false
 				},
 				monacoWorkerFactory: buildWorkerDefinition
 			})
