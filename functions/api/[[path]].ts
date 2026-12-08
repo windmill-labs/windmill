@@ -1,5 +1,22 @@
 //this is purely for cloudflare pages redirection purposes
 
+const DEFAULT_TARGET = "app.windmill.dev";
+// Backends a `remote_url` cookie may select. Any other value falls back to the default;
+// session credentials are only ever sent to the default.
+const ALLOWED_TARGETS = new Set<string>([DEFAULT_TARGET]);
+
+function resolveTarget(cookieHeader: string): string {
+  const match = cookieHeader.match(/(?:^|;\s*)remote_url=([^;]*)/);
+  if (!match) return DEFAULT_TARGET;
+  let value: string;
+  try {
+    value = decodeURIComponent(match[1]).trim().toLowerCase();
+  } catch {
+    return DEFAULT_TARGET;
+  }
+  return ALLOWED_TARGETS.has(value) ? value : DEFAULT_TARGET;
+}
+
 export async function onRequest(context) {
   // Contents of context object
   const {
@@ -14,18 +31,17 @@ export async function onRequest(context) {
   try {
     const url = new URL(request.url);
 
-    // Check for remote_url cookie
-    const cookies = request.headers.get("cookie") || "";
-    const remoteUrlMatch = cookies.match(/remote_url=([^;]+)/);
-    const targetHostname = remoteUrlMatch
-      ? decodeURIComponent(remoteUrlMatch[1])
-      : "app.windmill.dev";
-
+    const targetHostname = resolveTarget(request.headers.get("cookie") || "");
     url.hostname = targetHostname;
+    const headers = new Headers(request.headers);
+    if (targetHostname !== DEFAULT_TARGET) {
+      headers.delete("cookie");
+      headers.delete("authorization");
+    }
     const res = await fetch(url.toString(), {
       method: request.method,
       body: request.body,
-      headers: request.headers,
+      headers,
       redirect: "manual",
     });
     const newResponse = new Response(res.body, res);
