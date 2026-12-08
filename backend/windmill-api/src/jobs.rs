@@ -9319,19 +9319,17 @@ pub async fn run_wait_result_job_by_path_get(
 
     let payload_as_args = run_query.payload_as_args()?;
 
-    args::refuse_preprocessor_skip(
-        &authed,
-        &db,
-        &w_id,
-        &runnable_id,
-        run_query.skip_preprocessor,
-    )
-    .await?;
     let mut args = args.process_args(&authed, &db, &w_id, None).await?;
     args.body = args::Body::HashMap(payload_as_args);
 
     let args = args
-        .to_args_from_runnable(&db, &w_id, runnable_id, run_query.skip_preprocessor)
+        .to_args_from_runnable(
+            &authed,
+            &db,
+            &w_id,
+            runnable_id,
+            run_query.skip_preprocessor,
+        )
         .await?;
 
     check_queue_too_long(&db, QUEUE_LIMIT_WAIT_RESULT.or(run_query.queue_limit)).await?;
@@ -9452,6 +9450,7 @@ pub async fn run_wait_result_flow_by_path_get(
 
     let args = args
         .to_args_from_runnable(
+            &authed,
             &db,
             &w_id,
             RunnableId::from_ref(&flow),
@@ -9909,7 +9908,13 @@ pub async fn stream_job(
         args.body = args::Body::HashMap(payload_as_args);
 
         let args = args
-            .to_args_from_runnable(&db, &w_id, runnable_id.clone(), run_query.skip_preprocessor)
+            .to_args_from_runnable(
+                &authed,
+                &db,
+                &w_id,
+                runnable_id.clone(),
+                run_query.skip_preprocessor,
+            )
             .await?;
         args
     } else {
@@ -10091,6 +10096,7 @@ pub async fn run_wait_result_flow_by_version_get(
 
     let args = args
         .to_args_from_runnable(
+            &authed,
             &db,
             &w_id,
             RunnableId::from_flow_version(version),
