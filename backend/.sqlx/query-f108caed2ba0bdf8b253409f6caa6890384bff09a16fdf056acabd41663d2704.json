@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1",
+  "query": "SELECT value::text AS \"value!\", is_secret, expires_at FROM variable WHERE path = $1 AND workspace_id = 'admins'",
   "describe": {
     "columns": [
       {
@@ -12,6 +12,11 @@
         "ordinal": 1,
         "name": "is_secret",
         "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "expires_at",
+        "type_info": "Timestamptz"
       }
     ],
     "parameters": {
@@ -21,8 +26,9 @@
     },
     "nullable": [
       null,
-      false
+      false,
+      true
     ]
   },
-  "hash": "698758d7ef61b3f1de00088a36fe9f2e94c1c25b02bf324a730e4f734eb61c16"
+  "hash": "f108caed2ba0bdf8b253409f6caa6890384bff09a16fdf056acabd41663d2704"
 }
