@@ -90,6 +90,10 @@ A policy names its role as text, so renaming the role breaks it.
   cluster can serve several Windmill instances.
 - **Disabling or dropping a role retires every set login holding it.** `NOLOGIN` on a role does
   not reach a login that is a member of it.
+- **A set login connects where its roles do.** It holds no `CONNECT` of its own and inherits it
+  from its roles, which a database grants only to the roles its data tables list
+  (`docs/external-instance-datatables.md`). Every role of a set comes from one data table's list,
+  so its login reaches that data table's database and any other database listing one of them.
 - **Mixed fleets.** A worker or server older than v1.831 connects as the default role alone, and
   refuses a data table with no default role, whose marker it reads as a role the data table
   lacks. One from v1.831 or v1.832 adds the recorded viewer's roles to every job that has one,

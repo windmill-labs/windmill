@@ -1370,6 +1370,24 @@ impl PgDatabase {
                         retried.password = Some(new_pwd);
                         return retried.connect_inner().await;
                     }
+                } else if err_str.contains("password authentication failed for user") {
+                    if let (Some(db), Some(user), Some(password)) =
+                        (main_db, self.user.as_deref(), self.password.as_deref())
+                    {
+                        // Boxed: restoring connects to the cluster's admin through this same path.
+                        match Box::pin(crate::datatable_roles::restore_datatable_login_password(
+                            db, user, password,
+                        ))
+                        .await
+                        {
+                            Ok(true) => return self.connect_inner().await,
+                            Ok(false) => {}
+                            Err(restore_err) => tracing::warn!(
+                                "Could not restore the password of data table login '{user}': \
+                                 {restore_err}"
+                            ),
+                        }
+                    }
                 }
                 Err(e)
             }

@@ -4829,6 +4829,12 @@ pub async fn monitor_db(
                     {
                         tracing::error!("Error sweeping unused data table role set logins: {e}");
                     }
+                    if let Err(e) =
+                        windmill_common::datatable_roles::converge_connect_grants_everywhere(&db)
+                            .await
+                    {
+                        tracing::error!("Error converging data table CONNECT grants: {e}");
+                    }
                 });
             }
         }

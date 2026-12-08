@@ -5208,6 +5208,28 @@ async fn edit_datatable_config(
         }
     }
 
+    // `CONNECT` on a managed database follows the roles of the data tables naming it, so a
+    // database an entry under roles moves onto or off is converged once this commits.
+    let under_roles = |dt: &DataTable| {
+        let database = dt.database.as_ref()?;
+        let cluster =
+            windmill_common::datatable_roles::DatatableRoleCluster::of(database.resource_type)?;
+        (dt.permissions.is_some() || dt.governed_by.is_some())
+            .then(|| (cluster.as_str(), database.resource_path.clone()))
+    };
+    let governed_before: std::collections::BTreeSet<_> =
+        old_datatables.values().filter_map(under_roles).collect();
+    let governed_after: std::collections::BTreeSet<_> = new_config
+        .settings
+        .datatables
+        .values()
+        .filter_map(under_roles)
+        .collect();
+    let reconverge: Vec<(&str, String)> = governed_before
+        .symmetric_difference(&governed_after)
+        .cloned()
+        .collect();
+
     let config: serde_json::Value = serde_json::to_value(new_config.settings)
         .map_err(|err| Error::internal_err(err.to_string()))?;
 
@@ -5271,6 +5293,15 @@ async fn edit_datatable_config(
     }
 
     tx.commit().await?;
+
+    for (cluster, dbname) in reconverge {
+        let cluster = windmill_common::datatable_roles::DatatableRoleCluster::parse(cluster)?;
+        if let Err(e) =
+            windmill_common::datatable_roles::converge_connect_grants(&db, cluster, &dbname).await
+        {
+            tracing::warn!("Could not refresh CONNECT grants on '{dbname}': {e}");
+        }
+    }
 
     for substrate in created_substrates {
         windmill_common::feature_usage::log_feature_usage("datatable", "created", substrate);
@@ -10930,6 +10961,23 @@ async fn make_workspace_fork(
     .await
     {
         Ok(message) => {
+            // A copy's `CONNECT` follows the roles of the entry naming it, which exists only now.
+            for copy in copies.iter().filter(|c| c.replayed) {
+                let Some(cluster) = windmill_common::datatable_roles::DatatableRoleCluster::of(
+                    copy.source_database.resource_type,
+                ) else {
+                    continue;
+                };
+                if let Err(e) = windmill_common::datatable_roles::converge_connect_grants(
+                    &db,
+                    cluster,
+                    &copy.dbname,
+                )
+                .await
+                {
+                    tracing::warn!("Could not set CONNECT grants on '{}': {e}", copy.dbname);
+                }
+            }
             for behavior in replayed {
                 windmill_common::feature_usage::log_feature_usage(
                     "datatable",
