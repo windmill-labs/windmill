@@ -41,6 +41,12 @@
 	import { apiTokenApps, forceSecretValue, linkedSecretValue } from './app_connect'
 	import type { SchemaProperty } from '$lib/common'
 	import TextInput from './text_input/TextInput.svelte'
+	import {
+		clearStoredOAuthResults,
+		listenOAuthChannel,
+		NATIVE_OAUTH_CHANNEL,
+		newOAuthChannel
+	} from '$lib/oauthChannel'
 	import SyncResourceTypes from './SyncResourceTypes.svelte'
 	import {
 		alphabetical,
@@ -711,30 +717,31 @@
 		if (event.origin !== window.location.origin || event.source !== connectPopup) return
 
 		if (data.type == 'success' || data.type == 'error') {
-			window.removeEventListener('message', popupListener)
+			stopListening()
 			processPopupData(data)
 		}
 	}
 
-	function handleStorageEvent(event) {
-		if (event.key === 'oauth-callback') {
-			if (event.newValue == null) return
-			localStorage.removeItem('oauth-callback')
-			window.removeEventListener('storage', handleStorageEvent)
-			try {
-				processPopupData(JSON.parse(event.newValue))
-			} catch (e) {
-				console.error('Error processing oauth-callback', e)
-			}
-		} else {
-			console.log('Storage event', event.key)
-		}
+	// Where the callback answers when the provider severed the popup's `window.opener`.
+	let closeResultChannel: (() => void) | undefined = undefined
+
+	function listenForResult(channel: string) {
+		closeResultChannel?.()
+		closeResultChannel = listenOAuthChannel(channel, (data) => {
+			if (data?.type !== 'success' && data?.type !== 'error') return
+			stopListening()
+			processPopupData(data)
+		})
 	}
 
-	onDestroy(() => {
+	function stopListening() {
 		window.removeEventListener('message', popupListener)
-		window.removeEventListener('storage', handleStorageEvent)
-	})
+		closeResultChannel?.()
+		closeResultChannel = undefined
+	}
+
+	clearStoredOAuthResults()
+	onDestroy(stopListening)
 
 	$effect(() => {
 		if (!effectiveWorkspace) {
@@ -913,6 +920,7 @@
 				 * Opens popup for user to authenticate with OAuth provider
 				 */
 				let url: string
+				let resultChannel = NATIVE_OAUTH_CHANNEL
 				if (workspaceAppService) {
 					try {
 						url = await WorkspaceIntegrationService.generateNativeTriggerServiceConnectUrl({
@@ -932,10 +940,13 @@
 						instanceUrl.searchParams.append('user_scope', scopes.join(','))
 					}
 					extra_params.forEach(([key, value]) => instanceUrl.searchParams.append(key, value))
+					resultChannel = newOAuthChannel()
+					instanceUrl.searchParams.set('channel', resultChannel)
 					url = instanceUrl.toString()
 				}
+				stopListening()
 				window.addEventListener('message', popupListener)
-				window.addEventListener('storage', handleStorageEvent)
+				listenForResult(resultChannel)
 				connectPopup = window.open(url, '_blank', 'popup=true')
 				step += 1
 			}

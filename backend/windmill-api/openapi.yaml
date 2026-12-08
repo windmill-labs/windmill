@@ -41289,6 +41289,12 @@ components:
             Resource fields the provider's `connect_fields` picked on connect
             (Salesforce's instance_url, Docusign's account_id and base_uri,
             QuickBooks' realmId), for the connect dialog to prefill.
+        channel:
+          type: string
+          description: >
+            The result channel the opening window named when it started the
+            connect, for the callback page to answer on when it has no
+            `window.opener`.
 
       required:
         - access_token

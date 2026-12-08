@@ -3,61 +3,70 @@
 	import { OauthService } from '$lib/gen'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import { Loader2 } from 'lucide-svelte'
-	import { sendUserToast } from '$lib/toast'
 	import { page } from '$app/state'
 	import { urlParamsToObject } from '$lib/utils'
+	import { sendOAuthChannel } from '$lib/oauthChannel'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
 	import { decodeNativeOAuthState } from '$lib/components/triggers/native/utils'
 
 	let client_name = page.params.client_name
 	let error = page.url.searchParams.get('error')
 	let code = page.url.searchParams.get('code') ?? undefined
-	let state = page.url.searchParams.get('state') ?? undefined
+	let oauthState = page.url.searchParams.get('state') ?? undefined
 	// Integration trigger connections made with an instance client land on its one callback too.
-	const nativeTrigger = !!state && !!decodeNativeOAuthState(state)
+	const nativeTrigger = !!oauthState && !!decodeNativeOAuthState(oauthState)
 
-	/** The connect popup is opened from this instance's own pages, and the success message
-	 * carries the provider's tokens: it is posted to this origin only. Without an opener it
-	 * goes through localStorage, which the opening page reads and removes. */
-	function relay(message: object) {
-		if (window.opener) {
-			window.opener.postMessage(message, window.location.origin)
-		} else {
-			localStorage.setItem('oauth-callback', JSON.stringify(message))
+	type Outcome = { type: 'success'; [k: string]: unknown } | { type: 'error'; error: string }
+
+	/** Shown when the result reached no window, which then has nothing to show for it. */
+	let undelivered: Outcome | undefined = $state(undefined)
+
+	async function outcome(): Promise<{ message: Outcome; channel?: string }> {
+		if (error) {
+			return {
+				message: { type: 'error', error: `Error trying to add ${client_name} connection: ${error}` }
+			}
+		}
+		if (!code || !oauthState) {
+			return { message: { type: 'error', error: 'Missing code or state as query params' } }
+		}
+		const params = Object.fromEntries(
+			Array.from(Object.entries(urlParamsToObject(page.url.searchParams))).filter(
+				([key]) => key !== 'code' && key !== 'state' && key !== 'error'
+			)
+		)
+		try {
+			const { channel, ...res } = await OauthService.connectCallback({
+				clientName: client_name ?? '',
+				requestBody: { code, state: oauthState, params }
+			})
+			return { message: { type: 'success', res, resource_type: client_name }, channel }
+		} catch (e) {
+			return {
+				message: {
+					type: 'error',
+					error: `Error trying to add ${client_name} connection: ${e.body}`
+				}
+			}
 		}
 	}
 
 	onMount(async () => {
 		if (nativeTrigger) return
-		if (error) {
-			sendUserToast(`Error trying to add ${client_name} connection: ${error}`, true)
-			relay({
-				type: 'error',
-				error: `Error trying to add ${client_name} connection: ${error}`
-			})
-		} else if (code && state) {
-			try {
-				const params = Object.fromEntries(
-					Array.from(Object.entries(urlParamsToObject(page.url.searchParams))).filter(
-						([key]) => key !== 'code' && key !== 'state' && key !== 'error'
-					)
-				)
-				const res = await OauthService.connectCallback({
-					clientName: client_name ?? '',
-					requestBody: { code, state, params }
-				})
-				sendUserToast('successful', false)
-				relay({ type: 'success', res, resource_type: client_name })
-			} catch (e) {
-				sendUserToast(`Error trying to add ${client_name} connection: ${e.body}`, true)
-				relay({ type: 'error', error: `Error parsing the response token, ${e.body}` })
-			}
+		const { message, channel } = await outcome()
+		// The success message carries the provider's tokens: it goes to the opening window on
+		// this origin, or, when the provider severed `window.opener`, to the channel that window
+		// named when it started the connect.
+		if (window.opener) {
+			window.opener.postMessage(message, window.location.origin)
+			close()
+		} else if (await sendOAuthChannel(channel, message)) {
+			close()
 		} else {
-			sendUserToast('Missing code or state as query params', true)
-			relay({ type: 'error', error: 'Missing code or state as query params' })
+			undelivered = message
 		}
-		close()
 	})
 </script>
 
@@ -65,9 +74,18 @@
 	<NativeOAuthCallback />
 {:else}
 	<CenteredPage>
-		<PageHeader title="Connection to {client_name} in progress" />
-		<div class="mx-auto w-0">
-			<Loader2 class="animate-spin" />
-		</div>
+		<PageHeader title="Connection to {client_name}" />
+		{#if undelivered?.type === 'error'}
+			<Alert type="error" title="Could not connect the account">{undelivered.error}</Alert>
+		{:else if undelivered}
+			<Alert type="warning" title="Connection not saved">
+				The window this connection was started from is no longer waiting for it. Start the
+				connection again from there.
+			</Alert>
+		{:else}
+			<div class="mx-auto w-0">
+				<Loader2 class="animate-spin" />
+			</div>
+		{/if}
 	</CenteredPage>
 {/if}

@@ -1,0 +1,65 @@
+import { randomSecret } from '$lib/utils/uuid'
+
+/**
+ * Hands an OAuth popup's result back to the window that opened it when the popup has lost
+ * `window.opener` (a provider page sending `Cross-Origin-Opener-Policy` severs it). The opener
+ * names a `BroadcastChannel` with a nonce it passes to the connect route; the server carries it
+ * to the callback, which posts there. A broadcast reaches only same-origin windows listening at
+ * that moment and is never stored, so a result nobody waits for is gone.
+ */
+const PREFIX = 'wm-oauth-result-'
+const CHANNEL_ID = /^[A-Za-z0-9-]{8,64}$/
+
+/** Workspace-app connects build their URL server-side and cannot carry a nonce. */
+export const NATIVE_OAUTH_CHANNEL = 'native-connect'
+
+export function newOAuthChannel(): string {
+	return randomSecret(16)
+}
+
+export function listenOAuthChannel(id: string, onMessage: (data: any) => void): () => void {
+	if (typeof BroadcastChannel === 'undefined') return () => {}
+	const channel = new BroadcastChannel(PREFIX + id)
+	channel.onmessage = (e) => {
+		if (!e.data || !('result' in e.data)) return
+		channel.postMessage({ received: true })
+		onMessage(e.data.result)
+	}
+	return () => channel.close()
+}
+
+/**
+ * Whether a listener took the message. A broadcast reports nothing about who heard it, so the
+ * listener answers; without that answer the callback would close and drop the result unseen.
+ * `mcp_oauth_ee.rs` speaks the same `{ result }` / `{ received }` protocol.
+ */
+export function sendOAuthChannel(
+	id: string | null | undefined,
+	message: unknown,
+	timeoutMs = 2000
+): Promise<boolean> {
+	if (!id || !CHANNEL_ID.test(id) || typeof BroadcastChannel === 'undefined') {
+		return Promise.resolve(false)
+	}
+	const channel = new BroadcastChannel(PREFIX + id)
+	return new Promise((resolve) => {
+		const done = (received: boolean) => {
+			clearTimeout(timer)
+			channel.close()
+			resolve(received)
+		}
+		const timer = setTimeout(() => done(false), timeoutMs)
+		channel.onmessage = (e) => {
+			if (e.data?.received === true) done(true)
+		}
+		channel.postMessage({ result: message })
+	})
+}
+
+/** Results earlier versions left in localStorage when a popup had no opener. */
+export function clearStoredOAuthResults() {
+	try {
+		localStorage.removeItem('oauth-callback')
+		localStorage.removeItem('mcp-oauth-callback')
+	} catch {}
+}

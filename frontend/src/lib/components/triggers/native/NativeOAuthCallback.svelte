@@ -5,6 +5,7 @@
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import { Loader2 } from 'lucide-svelte'
 	import { decodeNativeOAuthState, NATIVE_TRIGGER_SERVICES } from './utils'
+	import { NATIVE_OAUTH_CHANNEL, sendOAuthChannel } from '$lib/oauthChannel'
 
 	/** Finishes a connect made with a workspace OAuth app: exchanges the code, then hands the
 	 * token to the resource connect drawer that opened this window, which saves it. */
@@ -50,8 +51,8 @@
 		if (window.opener) {
 			window.opener.postMessage(message, window.location.origin)
 			window.close()
-		} else {
-			localStorage.setItem('oauth-callback', JSON.stringify(message))
+		} else if (await sendOAuthChannel(NATIVE_OAUTH_CHANNEL, message)) {
+			window.close()
 		}
 	})
 </script>
