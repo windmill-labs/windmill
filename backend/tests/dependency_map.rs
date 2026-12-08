@@ -607,7 +607,16 @@ def main():
             ("f/authors/kept", 7_000_011_i64, "test-user"),
             ("f/authors/gone", 7_000_012_i64, "former-member"),
             ("u/test-user-2/gone", 7_000_013_i64, "former-member"),
+            ("f/authors/by_group", 7_000_014_i64, "group-authors"),
+            (
+                "f/authors/by_superadmin",
+                7_000_015_i64,
+                "test@windmill.dev",
+            ),
         ];
+        sqlx::query("INSERT INTO group_ (workspace_id, name, summary) VALUES ('test-workspace', 'authors', '')")
+            .execute(&db)
+            .await?;
         for (path, hash, author) in importers {
             sqlx::query(
                 "INSERT INTO script(workspace_id, created_by, content, schema, summary, description, path, hash, language)
@@ -652,6 +661,8 @@ def main():
         assert_eq!(
             jobs,
             vec![
+                job("f/authors/by_group", "g/authors", false),
+                job("f/authors/by_superadmin", "test@windmill.dev", false),
                 job("f/authors/gone", "u/test-user-2", true),
                 job("f/authors/kept", "u/test-user", false),
                 job("u/test-user-2/gone", "u/test-user-2", false),

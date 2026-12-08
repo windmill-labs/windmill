@@ -8,7 +8,9 @@ use windmill_common::error;
 use windmill_common::jobs::JobPayload;
 use windmill_common::runnable_settings::DebouncingSettings;
 use windmill_common::scripts::ScriptHash;
-use windmill_common::users::username_to_permissioned_as;
+use windmill_common::users::{
+    get_email_from_permissioned_as, group_exists, username_to_permissioned_as,
+};
 use windmill_common::worker::to_raw_value;
 use windmill_queue::PushIsolationLevel;
 
@@ -28,6 +30,17 @@ lazy_static::lazy_static! {
 /// Set on a relock no identity may run: the dependency job fails with its message without reading
 /// the importer.
 pub const RELOCK_REFUSED_ARG: &str = "relock_refused";
+
+/// The (`created_by`, email, `permissioned_as`) whose deploy started a chain of relocks. Relocks
+/// of importers further down the chain run as their own authors, so the fallback in
+/// [`relock_identity`] reads the deployer from here rather than from the relock job.
+pub const RELOCK_DEPLOYER_ARG: &str = "relock_deployer";
+
+pub fn relock_deployer(
+    args: Option<&HashMap<String, Box<RawValue>>>,
+) -> Option<(String, String, String)> {
+    serde_json::from_str(args?.get(RELOCK_DEPLOYER_ARG)?.get()).ok()
+}
 
 /// Who deployed an importer, and what decides who else may relock it.
 struct ImporterOwner {
@@ -50,12 +63,22 @@ async fn relock_identity(
     trigger: &(String, String, String),
 ) -> error::Result<Option<(String, String, String)>> {
     let author = username_to_permissioned_as(&owner.author);
-    let candidates = std::iter::once((author, String::new())).chain(owner.runs_as);
-    for (principal, email) in candidates {
-        if let Ok(authed) = fetch_authed_from_permissioned_as(&principal, &email, w_id, db).await {
-            if !authed.email.is_empty() {
-                return Ok(Some((authed.username, authed.email, principal)));
-            }
+    let author_email = get_email_from_permissioned_as(&author, w_id, db).await?;
+    for (principal, email) in std::iter::once((author, author_email)).chain(owner.runs_as) {
+        let authed = match fetch_authed_from_permissioned_as(&principal, &email, w_id, db).await {
+            Ok(authed) => authed,
+            Err(error::Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        // A `u/` principal resolves only as an enabled member or a superadmin; the other
+        // forms resolve whatever they name, so check they still name someone.
+        let active = match principal.split_once('/') {
+            Some(("u", _)) => true,
+            Some(("g", group)) => group_exists(w_id, group, db).await?,
+            _ => authed.is_admin,
+        };
+        if active {
+            return Ok(Some((authed.username, authed.email, principal)));
         }
     }
     let (_, trigger_email, trigger_principal) = trigger;
@@ -63,7 +86,8 @@ async fn relock_identity(
         Ok(authed) if is_writer_of_path(&authed, path, owner.extra_perms.as_ref()) => {
             Ok(Some(trigger.clone()))
         }
-        _ => Ok(None),
+        Ok(_) | Err(error::Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -265,6 +289,7 @@ pub async fn trigger_dependents_to_recompute_dependencies(
             email.to_string(),
             permissioned_as.to_string(),
         );
+        args.insert(RELOCK_DEPLOYER_ARG.to_string(), to_raw_value(&trigger));
         let (relock_created_by, relock_email, relock_permissioned_as) =
             match relock_identity(db, w_id, importer_path, owner, &trigger).await? {
                 Some(identity) => identity,
