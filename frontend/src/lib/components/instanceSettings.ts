@@ -84,6 +84,7 @@ export interface Setting {
 		| 'instance_banner'
 		| 'accent_color'
 		| 'agent_workload_identity_issuers'
+		| 'trusted_keyless_storage_resources'
 		| 'mcp_external_idp'
 		| 'instance_ip_allowlist'
 		| 'workspace_roles'
@@ -781,6 +782,15 @@ export const settings: Record<string, Setting[]> = {
 			placeholder: 'e.g. build',
 			storage: 'setting',
 			ee_only: '',
+			hideInQuickSetup: true
+		},
+		{
+			label: 'Trusted keyless storage resources',
+			description:
+				"A storage resource (S3, Azure Blob, GCS) saved without credentials of its own makes the Windmill server authenticate as itself, with its own cloud identity (IAM role, instance profile, managed or workload identity). Workspace admins may use such a resource; anyone else only when it is listed here and they can read it. Each entry is <code>workspace_id:resource path glob</code>, where <code>*</code> also matches <code>/</code>: <code>my_ws:f/storage/*</code> lists a folder's resources, <code>my_ws:*</code> every resource of a workspace, and <code>*</code> alone every resource of every workspace. Ignored on a cloud-hosted instance, where only workspace admins may use one. It covers what the server does: workers use their own identity for such a resource.",
+			key: 'trusted_keyless_storage_resources',
+			fieldType: 'trusted_keyless_storage_resources',
+			storage: 'setting',
 			hideInQuickSetup: true
 		}
 	],

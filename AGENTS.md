@@ -39,6 +39,9 @@ Open-source platform for internal tools, workflows, API integrations, background
 - **Fork object storage**: `docs/fork-object-storage.md` — how a fork's object keys map under
   `__wm_forks/<segment>/` with read-through to its ancestors, where the mapping must be applied,
   and why `__wm_forks/` is reachable only through a workspace's own chain
+- **Storage without credentials**: `docs/keyless-storage.md` — who may use a storage resource
+  that authenticates as the server's own cloud identity (`trusted_keyless_storage_resources`),
+  and the worker paths that use the worker's identity instead
 - **Data table viewer roles**: `docs/datatable-viewer-roles.md`, on what a connection naming no
   role holds: the default role as a floor, whose roles are added (the job's own, or its viewer's
   for an inline app runnable that opts in), why an admin's roles are not added, the per-role-set

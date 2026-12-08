@@ -380,6 +380,8 @@ pub struct GlobalSettings {
     pub external_instance_pg: Option<ExternalInstancePg>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_workload_identity_issuers: Option<Vec<AgentWorkloadIdentityIssuer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_keyless_storage_resources: Option<TrustedKeylessStorageResources>,
 
     // Opaque settings (EE-private structs or no clear schema)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -802,6 +804,23 @@ pub struct AgentWorkloadIdentityRule {
     pub claims: BTreeMap<String, String>,
     pub worker_group: String,
     pub tags: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Trusted keyless storage resources
+// ---------------------------------------------------------------------------
+
+/// Storage resources without credentials of their own that may be used by callers who are not
+/// workspace admins. See [`crate::keyless_storage`].
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
+pub struct TrustedKeylessStorageResources {
+    /// `<workspace_id>:<resource path glob>`, or `*` for every resource of every workspace.
+    #[serde(default)]
+    pub entries: Vec<String>,
+    /// Workspace admins need a matching entry too. Superadmins never do.
+    #[serde(default)]
+    pub require_listing_for_workspace_admins: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,6 +1732,14 @@ pub async fn sync_global_settings_declarative(
         None | Some(serde_json::Value::Null) => {}
         Some(issuers) => crate::agent_workload_identity::validate_issuers_value(issuers)
             .map_err(|e| anyhow::anyhow!("{issuers_key}: {e}"))?,
+    }
+
+    let keyless_key = crate::global_settings::TRUSTED_KEYLESS_STORAGE_RESOURCES_SETTING;
+    match desired.get(keyless_key) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(v) => crate::keyless_storage::parse(v)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{keyless_key}: {e}"))?,
     }
 
     let suffix_key = crate::global_settings::DEV_WORKSPACE_TAG_SUFFIX_SETTING;
