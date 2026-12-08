@@ -38,27 +38,9 @@ export type HeadlessLintOutcome =
 const TYPES_DEADLINE_MS = 20_000
 const WORKER_DEADLINE_MS = 20_000
 
-let ata: ReturnType<typeof setupTypeAcquisition> | undefined
-/** The modules whose declaration files failed to download during the lint in progress. */
-let failedModules = new Set<string>()
-let queue: Promise<unknown> = Promise.resolve()
-/** Type acquisition outlives a lint that timed out waiting for it. */
-let acquiring: Promise<unknown> = Promise.resolve()
-
 /** Type-checks code with the TypeScript worker the editor uses, on a model of its own that is
- * disposed afterwards. Calls run one at a time, type acquisition included: it skips a package
- * another call is still downloading, which would leave its import untyped. */
-export function lintTypescriptCode(
-	workspace: string,
-	code: string,
-	language: TsLintLanguage
-): Promise<HeadlessLintOutcome> {
-	const run = queue.then(() => lint(workspace, code, language))
-	queue = run.catch(() => {}).then(() => acquiring)
-	return run
-}
-
-async function lint(
+ * disposed afterwards. */
+export async function lintTypescriptCode(
 	workspace: string,
 	code: string,
 	language: TsLintLanguage
@@ -76,20 +58,21 @@ async function lint(
 
 	await initWasmTs()
 	const imports = parseTypescriptDeps(code)
-	const types = acquireTypes(code, language)
-	acquiring = types.catch(() => {})
-	if (!(await withDeadline(types, TYPES_DEADLINE_MS))) {
+	const acquired = await withDeadline(acquireTypes(code, language), TYPES_DEADLINE_MS)
+	if (!acquired) {
 		return { status: 'incomplete', reason: "the imported packages' types did not load in time" }
+	}
+	if (acquired.overBudget) {
+		return {
+			status: 'incomplete',
+			reason: "the imported packages' types exceed the 5 MB download budget"
+		}
 	}
 	const gaps = packageTypeGaps(
 		imports.filter((i) => !isTypescriptRelativePath(i)).map(mapModuleNameToModule),
 		Object.keys(typescriptDefaults.getExtraLibs()),
-		failedModules
+		acquired.failedModules
 	)
-	// An instance never retries a file, and stops downloading for good past its 5 MB budget, so
-	// the next lint gets a new one. Only after a failure: each setup clears the download queue
-	// open editors share, and a package with no types at all would otherwise renew it every time.
-	if (failedModules.size) ata = undefined
 
 	// Syntax errors come from the code alone: an unterminated block or string would otherwise
 	// swallow the appended declarations and be reported past the end of the code. One model at
@@ -129,20 +112,29 @@ async function diagnosticsOf(
 }
 
 /** npm packages' types, which are the same in every workspace, so they are registered where the
- * editor registers them. Workspace script imports are left out: see `uncheckedImports`. */
-async function acquireTypes(code: string, language: TsLintLanguage): Promise<true> {
-	if (language === 'nativets') return true
-	ata ??= setupTypeAcquisition({
+ * editor registers them. Workspace script imports are left out: see `uncheckedImports`.
+ * An instance per lint: one remembers each file it fetched or failed on and the budget it spent,
+ * and reports neither, so a later lint could not tell what a shared one never loaded. */
+async function acquireTypes(
+	code: string,
+	language: TsLintLanguage
+): Promise<{ failedModules: Set<string>; overBudget: boolean }> {
+	const failedModules = new Set<string>()
+	let overBudget = false
+	if (language === 'nativets') return { failedModules, overBudget }
+	const ata = setupTypeAcquisition({
 		projectName: 'Windmill',
 		root: '',
+		keepQueue: true,
 		depsParser: (c) => parseTypescriptDeps(c).filter((d) => !isTypescriptRelativePath(d)),
 		logger: {
 			log: () => {},
 			groupCollapsed: () => {},
 			groupEnd: () => {},
-			// Each failure is reported as "... for <module>".
 			error: (message: string) => {
-				failedModules.add(/ for (\S+)$/.exec(message)?.[1] ?? message)
+				if (message.startsWith('Exceeded the types download budget')) overBudget = true
+				// A failed file is reported as "... for <module>".
+				else failedModules.add(/ for (\S+)$/.exec(message)?.[1] ?? message)
 			}
 		},
 		delegate: {
@@ -150,12 +142,11 @@ async function acquireTypes(code: string, language: TsLintLanguage): Promise<tru
 			localFile: () => {}
 		}
 	})
-	failedModules = new Set()
 	if (language === 'bun') await ata('import "bun-types"')
 	await ata(code)
 	// Registered libs reach the worker on a timer; let it fire before asking for diagnostics.
 	await new Promise((resolve) => setTimeout(resolve, 0))
-	return true
+	return { failedModules, overBudget }
 }
 
 async function workerDiagnostics(

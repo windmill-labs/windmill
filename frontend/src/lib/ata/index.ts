@@ -35,6 +35,9 @@ export interface ATABootstrapConfig {
 	depsParser: (code: string) => string[]
 	/** If you need a custom logger instead of the console global */
 	logger?: Logger
+	/** Leave queued downloads alone: by default a new instance cancels those of the previous one,
+	 * which are an open editor's when the instance is not the editor's. */
+	keepQueue?: boolean
 }
 
 type ModuleMeta = { state: 'loading' }
@@ -76,7 +79,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 	const moduleMap = new Map<string, ModuleMeta>()
 	const fsMap = new Map<string, string>()
 
-	limit.clearQueue()
+	if (!config.keepQueue) limit.clearQueue()
 	let estimatedToDownload = 0
 	let estimatedDownloaded = 0
 
@@ -163,6 +166,15 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		const trees = await Promise.all(
 			depsToGet.map((f) => getFileTreeForModuleWithTag(f.module, f.version, f.raw, resLimit))
 		)
+		if (isOverlimit(resLimit)) {
+			trees.forEach((t, i) => {
+				if ('error' in t) {
+					config.logger?.error(
+						`Exceeded the types download budget: could not resolve ${depsToGet[i].raw}`
+					)
+				}
+			})
+		}
 		const treesOnly = trees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 
 		// These are the modules which we can grab directly
