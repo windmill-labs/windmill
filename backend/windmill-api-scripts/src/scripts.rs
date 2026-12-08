@@ -1279,15 +1279,31 @@ async fn validate_dbt_relation(
         })
 }
 
+/// Runs a signature parser over a script's code, refusing code no parser takes and turning a
+/// panic in the parser into a 400 for this request alone.
+fn guard_parser<T>(content: &str, parse: impl FnOnce() -> T) -> Result<T> {
+    windmill_parser::check_parsed_source(content)
+        .map_err(|e| Error::BadRequest(format!("cannot parse the script's signature: {e}")))?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).map_err(|payload| {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Error::BadRequest(format!("cannot parse the script's signature: {msg}"))
+    })
+}
+
 /// The schema the editor would have derived from `content`, for a deploy that sends
 /// none (MCP, a bare API call). `None` for a language whose parser this build lacks,
-/// or code that does not parse.
+/// or code that does not parse; an error for code no parser takes or that the parser
+/// fails on.
 pub fn infer_main_schema(
     language: &ScriptLang,
     kind: Option<&ScriptKind>,
     content: &str,
     previous: Option<&serde_json::Value>,
-) -> Option<Schema> {
+) -> Result<Option<Schema>> {
     let entrypoint =
         matches!(kind, Some(ScriptKind::Preprocessor)).then(|| "preprocessor".to_string());
     // The database a SQL script runs against is an argument unless the code names
@@ -1307,53 +1323,58 @@ pub fn infer_main_schema(
             sig
         })
     };
-    let sig = match language {
-        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            windmill_parser_ts::parse_deno_signature(content, false, false, entrypoint)
-        }
-        #[cfg(feature = "python")]
-        ScriptLang::Python3 => {
-            windmill_parser_py::parse_python_signature(content, entrypoint, false)
-        }
-        ScriptLang::Go => windmill_parser_go::parse_go_sig(content),
-        ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
-        ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
-        ScriptLang::Postgresql => {
-            with_db(windmill_parser_sql::parse_pgsql_sig(content), "postgresql")
-        }
-        ScriptLang::Mysql => with_db(windmill_parser_sql::parse_mysql_sig(content), "mysql"),
-        ScriptLang::Bigquery => {
-            with_db(windmill_parser_sql::parse_bigquery_sig(content), "bigquery")
-        }
-        ScriptLang::Snowflake => with_db(
-            windmill_parser_sql::parse_snowflake_sig(content),
-            "snowflake",
-        ),
-        ScriptLang::Mssql => with_db(
-            windmill_parser_sql::parse_mssql_sig(content),
-            "ms_sql_server",
-        ),
-        ScriptLang::OracleDB => {
-            with_db(windmill_parser_sql::parse_oracledb_sig(content), "oracledb")
-        }
-        ScriptLang::DuckDb => windmill_parser_sql::parse_duckdb_sig(content),
-        ScriptLang::Graphql => {
-            windmill_parser_graphql::parse_graphql_sig(content).map(|mut sig| {
-                sig.args.insert(
-                    0,
-                    windmill_parser::Arg {
-                        name: "api".to_string(),
-                        typ: windmill_parser::Typ::Resource("graphql".to_string()),
-                        ..Default::default()
-                    },
-                );
-                sig
-            })
-        }
-        ScriptLang::Ansible => windmill_parser_yaml::parse_ansible_sig(content),
-        _ => return None,
+    let sig = guard_parser(content, || {
+        Some(match language {
+            ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
+                windmill_parser_ts::parse_deno_signature(content, false, false, entrypoint)
+            }
+            #[cfg(feature = "python")]
+            ScriptLang::Python3 => {
+                windmill_parser_py::parse_python_signature(content, entrypoint, false)
+            }
+            ScriptLang::Go => windmill_parser_go::parse_go_sig(content),
+            ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
+            ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
+            ScriptLang::Postgresql => {
+                with_db(windmill_parser_sql::parse_pgsql_sig(content), "postgresql")
+            }
+            ScriptLang::Mysql => with_db(windmill_parser_sql::parse_mysql_sig(content), "mysql"),
+            ScriptLang::Bigquery => {
+                with_db(windmill_parser_sql::parse_bigquery_sig(content), "bigquery")
+            }
+            ScriptLang::Snowflake => with_db(
+                windmill_parser_sql::parse_snowflake_sig(content),
+                "snowflake",
+            ),
+            ScriptLang::Mssql => with_db(
+                windmill_parser_sql::parse_mssql_sig(content),
+                "ms_sql_server",
+            ),
+            ScriptLang::OracleDB => {
+                with_db(windmill_parser_sql::parse_oracledb_sig(content), "oracledb")
+            }
+            ScriptLang::DuckDb => windmill_parser_sql::parse_duckdb_sig(content),
+            ScriptLang::Graphql => {
+                windmill_parser_graphql::parse_graphql_sig(content).map(|mut sig| {
+                    sig.args.insert(
+                        0,
+                        windmill_parser::Arg {
+                            name: "api".to_string(),
+                            typ: windmill_parser::Typ::Resource("graphql".to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    sig
+                })
+            }
+            ScriptLang::Ansible => windmill_parser_yaml::parse_ansible_sig(content),
+            _ => return None,
+        })
+    })?;
+    let Some(sig) = sig else {
+        return Ok(None);
     };
-    match sig {
+    Ok(match sig {
         Ok(sig) => serde_json::value::to_raw_value(&windmill_parser::json_schema::main_arg_schema(
             &sig,
             previous,
@@ -1371,7 +1392,7 @@ pub fn infer_main_schema(
             );
             None
         }
-    }
+    })
 }
 
 async fn create_script_internal<'c>(
@@ -1394,6 +1415,14 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
+    // The signature parsers, here and on workers, refuse code over this size.
+    if ns.content.len() > windmill_parser::MAX_PARSED_SOURCE_BYTES {
+        return Err(Error::BadRequest(format!(
+            "the script's code is {} MiB, over the {} MiB limit",
+            ns.content.len() / (1024 * 1024),
+            windmill_parser::MAX_PARSED_SOURCE_BYTES / (1024 * 1024)
+        )));
+    }
     if ns.language == ScriptLang::Deno {
         windmill_common::worker::check_deno_enabled(&w_id)?;
     }
@@ -1727,7 +1756,7 @@ async fn create_script_internal<'c>(
             ns.kind.as_ref(),
             &ns.content,
             previous.as_ref(),
-        )
+        )?
         .or_else(|| {
             previous
                 .and_then(|p| serde_json::value::to_raw_value(&p).ok())
@@ -2024,7 +2053,9 @@ async fn create_script_internal<'c>(
     } else {
         match lang {
             ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-                let args = windmill_parser_ts::parse_deno_signature(&ns.content, true, true, None);
+                let args = guard_parser(&ns.content, || {
+                    windmill_parser_ts::parse_deno_signature(&ns.content, true, true, None)
+                })?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -2042,7 +2073,9 @@ async fn create_script_internal<'c>(
             }
             #[cfg(feature = "python")]
             ScriptLang::Python3 => {
-                let args = windmill_parser_py::parse_python_signature(&ns.content, None, true);
+                let args = guard_parser(&ns.content, || {
+                    windmill_parser_py::parse_python_signature(&ns.content, None, true)
+                })?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -2085,6 +2118,9 @@ async fn create_script_internal<'c>(
     // membership; parsed writes tell us what is produced (we don't record
     // them in auto_kind itself).
     let pipeline_annotations = parse_pipeline_annotations(&ns.content).for_script(&ns.path);
+    if let Some(partition) = &pipeline_annotations.partition {
+        partition.validate().map_err(Error::BadRequest)?;
+    }
     // `// materialize` names what this script produces. Two target kinds, and the
     // runtime behind each is what constrains the annotation:
     //   • `ducklake://<name>/<table>` — the DuckDB executor generates the write

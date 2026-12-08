@@ -157,6 +157,162 @@ pub fn json_to_typ(js: &Value, precise_arrays: bool) -> Typ {
     }
 }
 
+/// Deepest a signature's types may nest. Each level is up to five levels of the signature's
+/// JSON, which downstream parsers refuse past 128.
+pub const MAX_TYP_DEPTH: usize = 24;
+
+/// Replaces what `typ` nests deeper than `max_depth` levels with `Typ::Unknown`.
+pub fn truncate_typ_depth(typ: &mut Typ, max_depth: usize) {
+    if max_depth == 0 {
+        *typ = Typ::Unknown;
+        return;
+    }
+    match typ {
+        Typ::List(inner) => truncate_typ_depth(inner, max_depth - 1),
+        Typ::Object(ObjectType { props: Some(props), .. }) => {
+            for prop in props {
+                truncate_typ_depth(&mut prop.typ, max_depth - 1);
+            }
+        }
+        Typ::OneOf(variants) => {
+            for prop in variants.iter_mut().flat_map(|v| v.properties.iter_mut()) {
+                truncate_typ_depth(&mut prop.typ, max_depth - 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Most bytes of source a signature parser takes.
+pub const MAX_PARSED_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Deepest bracket nesting a parsed source may have. The parsers spend kilobytes of memory per
+/// nesting level, so a few megabytes of brackets would cost gigabytes. Brackets inside strings
+/// and comments are counted too, which no real source comes near this limit with.
+pub const MAX_BRACKET_NESTING: usize = 2048;
+
+fn bracket_nesting_exceeds(source: &str, limit: usize) -> bool {
+    let mut depth = 0usize;
+    for byte in source.bytes() {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Most prefix operators (`- ! not await …`) a parsed source may chain in a row. Each nests one
+/// level at the cost of a bracket, but separator lines of dashes in comments count too, so the
+/// limit sits above any such run while still bounding one chain to megabytes.
+pub const MAX_PREFIX_OPERATOR_RUN: usize = 4096;
+
+/// Whether `source` chains more than `limit` prefix operators in a row.
+fn prefix_operator_run_exceeds(source: &str, limit: usize) -> bool {
+    const KEYWORDS: [&[u8]; 7] = [
+        b"not", b"await", b"typeof", b"void", b"delete", b"new", b"yield",
+    ];
+    let bytes = source.as_bytes();
+    let mut run = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(byte, b'-' | b'+' | b'~' | b'!') {
+            run += 1;
+            i += 1;
+        } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if KEYWORDS.contains(&&bytes[start..i]) {
+                run += 1;
+            } else {
+                run = 0;
+            }
+        } else {
+            run = 0;
+            i += 1;
+        }
+        if run > limit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Why `source` is refused before it is parsed, if it is.
+pub fn check_parsed_source(source: &str) -> Result<(), String> {
+    if source.len() > MAX_PARSED_SOURCE_BYTES {
+        return Err(format!(
+            "the script is {} MiB, over the {} MiB that its signature is parsed from",
+            source.len() / (1024 * 1024),
+            MAX_PARSED_SOURCE_BYTES / (1024 * 1024)
+        ));
+    }
+    if bracket_nesting_exceeds(source, MAX_BRACKET_NESTING) {
+        return Err(format!(
+            "the script nests brackets more than {MAX_BRACKET_NESTING} levels deep"
+        ));
+    }
+    if prefix_operator_run_exceeds(source, MAX_PREFIX_OPERATOR_RUN) {
+        return Err(format!(
+            "the script chains more than {MAX_PREFIX_OPERATOR_RUN} prefix operators in a row"
+        ));
+    }
+    Ok(())
+}
+
+/// Runs `parse` over `source` after [`check_parsed_source`], on a thread whose stack grows with
+/// the source's size. Parsers, the walks over their trees and dropping them recurse once per
+/// nesting level or chained operator of the source, a depth the script's author controls, and
+/// overflowing a stack aborts the whole process. The stack is reserved, not committed, so a
+/// shallow source costs no more than usual.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_parser_stack<T: Send>(
+    source: &str,
+    parse: impl FnOnce() -> T + Send,
+) -> Result<T, String> {
+    // Measured on the deepest shapes per byte of source (`T[][]…`, `a ? b : …`, `{ a: { a: …`);
+    // unoptimized builds spend several times more stack per level.
+    const STACK_BYTES_PER_SOURCE_BYTE: usize = if cfg!(debug_assertions) { 1024 } else { 256 };
+    const MIN_STACK: usize = 64 * 1024 * 1024;
+    check_parsed_source(source)?;
+    let stack = source
+        .len()
+        .saturating_mul(STACK_BYTES_PER_SOURCE_BYTE)
+        .max(MIN_STACK);
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("signature-parser".to_string())
+            .stack_size(stack)
+            .spawn_scoped(scope, parse)
+            .map_err(|e| format!("cannot start the signature parser: {e}"))?;
+        handle
+            .join()
+            .map_err(|payload| std::panic::resume_unwind(payload))
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn with_parser_stack<T: Send>(
+    source: &str,
+    parse: impl FnOnce() -> T + Send,
+) -> Result<T, String> {
+    check_parsed_source(source)?;
+    Ok(parse())
+}
+
 pub fn to_snake_case(s: &str) -> String {
     s.with_boundaries(&Boundary::defaults())
         .without_boundaries(&Boundary::letter_digit())

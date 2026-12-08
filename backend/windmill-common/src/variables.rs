@@ -589,7 +589,7 @@ pub async fn build_crypt(db: &DB, w_id: &str) -> crate::error::Result<WorkspaceC
         tracing::info!(
             "crypt for workspace {} with key {}*** expired, refetching",
             w_id,
-            &key[..key.len().min(8)]
+            crate::utils::truncate_bytes(&key, 8)
         );
         let crypt_key = if let Some(ref salt) = SECRET_SALT.as_ref() {
             format!("{}{}", key, salt)

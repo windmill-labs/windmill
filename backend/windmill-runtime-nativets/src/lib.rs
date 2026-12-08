@@ -145,14 +145,62 @@ fn isolate_permissions(no_network: bool) -> anyhow::Result<PermissionsContainer>
     Ok(PermissionsContainer::new(parser, permissions))
 }
 
+/// deno_core builtins that script code can reach through `Deno.core.ops` but nothing in the
+/// runtime calls: `op_panic` panics by design, `op_print` writes to the worker's own stdout,
+/// and the sync imports expect state only deno_core's loader sets up. A panic in an op cannot
+/// be caught: it unwinds out of an `extern "C"` callback and aborts the worker process.
+const DISABLED_BUILTIN_OPS: &[&str] = &[
+    "op_panic",
+    "op_print",
+    "op_import_sync",
+    "op_import_sync_with_source",
+];
+
+pub(crate) const MEMORY_LIMIT_MSG: &str = "Memory limit reached, killing isolate";
+
+/// Extra heap granted past the limit while a terminated isolate unwinds.
+const HEAP_LIMIT_UNWIND_HEADROOM: usize = 32 * 1024 * 1024;
+
 // ── Types ────────────────────────────────────────────────────────────
 
 pub(crate) struct MainArgs {
     pub(crate) args: Vec<Option<Box<RawValue>>>,
 }
 
+/// Most bytes an isolate may log, result stream chunks included. `op_log` is synchronous and its
+/// readers run on the isolate's own thread or later, so the sender cannot wait for them: past
+/// this budget lines are dropped, after one notice.
+const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
+
 struct LogString {
     pub s: mpsc::UnboundedSender<String>,
+    sent_bytes: usize,
+    truncated: bool,
+}
+
+impl LogString {
+    fn new(s: mpsc::UnboundedSender<String>) -> Self {
+        LogString { s, sent_bytes: 0, truncated: false }
+    }
+
+    fn send(&mut self, log: &str) {
+        if self.truncated {
+            return;
+        }
+        let line = if self.sent_bytes.saturating_add(log.len()) > MAX_LOG_BYTES {
+            self.truncated = true;
+            format!(
+                "[log output truncated: the script logged more than {} MiB]",
+                MAX_LOG_BYTES / (1024 * 1024)
+            )
+        } else {
+            self.sent_bytes += log.len();
+            log.to_string()
+        };
+        if let Err(e) = self.s.send(line) {
+            tracing::error!("failed to send log: {e}");
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -533,14 +581,7 @@ fn op_get_static_args(op_state: Rc<RefCell<OpState>>) -> Vec<Option<String>> {
 
 #[op2(fast)]
 fn op_log(op_state: Rc<RefCell<OpState>>, #[string] log: &str) {
-    if let Err(e) = op_state
-        .borrow_mut()
-        .borrow_mut::<LogString>()
-        .s
-        .send(log.to_string())
-    {
-        tracing::error!("failed to send log: {e}");
-    }
+    op_state.borrow_mut().borrow_mut::<LogString>().send(log);
 }
 
 // ── Shared V8 runtime creation ───────────────────────────────────────
@@ -565,16 +606,18 @@ pub(crate) fn create_nativets_runtime(
     // permission checks: some of its ops do I/O before checking, e.g.
     // `op_quic_endpoint_create` resolves the hostname (a DNS query that can carry
     // data out) and only then calls `check_net`. The middleware sees every
-    // extension's ops, which the snapshot does not constrain.
-    let middleware_fn: Option<Box<deno_core::OpMiddlewareFn>> = no_network.then(|| {
-        Box::new(|op: deno_core::OpDecl| {
-            if NO_NETWORK_DISABLED_OPS.contains(op.name) {
-                op.disable()
-            } else {
-                op
-            }
-        }) as Box<deno_core::OpMiddlewareFn>
+    // extension's ops, deno_core's builtins included, which the snapshot does not
+    // constrain.
+    let middleware_fn: Box<deno_core::OpMiddlewareFn> = Box::new(move |op: deno_core::OpDecl| {
+        if DISABLED_BUILTIN_OPS.contains(&op.name)
+            || (no_network && NO_NETWORK_DISABLED_OPS.contains(op.name))
+        {
+            op.disable()
+        } else {
+            op
+        }
     });
+    let middleware_fn = Some(middleware_fn);
     let ext = Extension { name: "windmill", ops: ops.into(), middleware_fn, ..Default::default() };
 
     // deno_web's setTimeout puts its delay through `webidl.converters.long`,
@@ -638,14 +681,24 @@ pub(crate) fn create_nativets_runtime(
         JsRuntime::new(options)
     };
 
-    js_runtime.add_near_heap_limit_callback(move |x, y| {
-        tracing::error!("heap limit reached: {x} {y}");
-        if memory_limit_tx.send(()).is_err() {
-            tracing::warn!(
-                "memory limit notification channel closed - isolate may already be terminating"
-            );
+    // Signalling alone does not stop a script that never yields: the receiver is polled on
+    // this same thread. Terminate the isolate from the callback; the extra heap returned only
+    // lets the termination unwind, since returning no more than the current limit is a fatal
+    // out-of-memory that aborts the process.
+    let heap_handle = js_runtime.v8_isolate().thread_safe_handle();
+    let mut heap_limit_hit = false;
+    js_runtime.add_near_heap_limit_callback(move |current, initial| {
+        tracing::error!("heap limit reached: {current} {initial}");
+        heap_handle.terminate_execution();
+        if !heap_limit_hit {
+            heap_limit_hit = true;
+            if memory_limit_tx.send(()).is_err() {
+                tracing::warn!(
+                    "memory limit notification channel closed - isolate may already be terminating"
+                );
+            }
         }
-        y * 2
+        current + HEAP_LIMIT_UNWIND_HEADROOM
     });
 
     js_runtime
@@ -671,7 +724,7 @@ pub(crate) fn create_nativets_runtime(
         let mut op_state = op_state.borrow_mut();
         op_state.put(isolate_permissions(no_network)?);
         op_state.put(MainArgs { args: initial_args });
-        op_state.put(LogString { s: log_sender });
+        op_state.put(LogString::new(log_sender));
     }
 
     // Per-isolate JS init that can't run in the snapshot (runtime.js executes at
@@ -917,7 +970,15 @@ pub async fn eval_fetch_timeout(
 
             let r = tokio::select! {
                 r = eval_fetch(&mut js_runtime, &js_expr, Some(env_code), script_entrypoint_override, load_client, &job_id, otel_initialized) => Ok(r),
-                _ = memory_limit_rx.recv() => Err(Error::ExecutionErr("Memory limit reached, killing isolate".to_string()))
+                _ = memory_limit_rx.recv() => Err(Error::ExecutionErr(MEMORY_LIMIT_MSG.to_string()))
+            };
+            // The heap callback terminates the isolate, so the script usually ends with a
+            // termination error before the signal is polled.
+            let r = match r {
+                Ok(Err(_)) if memory_limit_rx.try_recv().is_ok() => {
+                    Err(Error::ExecutionErr(MEMORY_LIMIT_MSG.to_string()))
+                }
+                r => r,
             };
             *isolate_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
             drop(js_runtime);

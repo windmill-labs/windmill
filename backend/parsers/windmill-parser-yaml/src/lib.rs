@@ -21,7 +21,7 @@ pub fn parse_ansible_sig(inner_content: &str) -> anyhow::Result<MainArgSignature
         .map_err(|e| anyhow!("Failed to parse yaml: {}", e))?;
 
     let mut delegating_to_git_repo = false;
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         if let Some(v) = doc.get(&Yaml::String("delegate_to_git_repo".to_string())) {
             delegating_to_git_repo = extract_delegate_to_git_repo_details(v).is_some();
         }
@@ -39,7 +39,7 @@ pub fn parse_ansible_sig(inner_content: &str) -> anyhow::Result<MainArgSignature
     }
 
     let mut args = vec![];
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         for (key, value) in doc {
             match key {
                 Yaml::String(key) if key == "extra_vars" => {
@@ -434,7 +434,7 @@ pub fn parse_delegate_to_git_repo(inner_content: &str) -> anyhow::Result<Delegat
 
     let mut git_ssh_identity: Vec<String> = vec![];
 
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         if let Some(v) = doc.get(&Yaml::String("git_ssh_identity".to_string())) {
             let _ = extract_ssh_identity(&v, &mut git_ssh_identity);
         }
@@ -531,7 +531,7 @@ pub fn parse_ansible_reqs(
 
     let mut ret = AnsibleRequirements::default();
 
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         if let Some(v) = doc.get(&Yaml::String("delegate_to_git_repo".to_string())) {
             ret.delegate_to_git_repo = extract_delegate_to_git_repo_details(v);
         }
@@ -541,7 +541,7 @@ pub fn parse_ansible_reqs(
         return Ok((logs, None, inner_content.to_string()));
     }
 
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         for (key, value) in doc {
             match key {
                 Yaml::String(key) if key == "dependencies" => {
@@ -1003,7 +1003,9 @@ pub fn add_versions_to_requirements_yaml(
 ) -> anyhow::Result<(String, String)> {
     let mut docs =
         YamlLoader::load_from_str(input).map_err(|e| anyhow!("YAML parse error: {}", e))?;
-    let doc = &mut docs[0];
+    let doc = docs
+        .first_mut()
+        .ok_or_else(|| anyhow!("YAML parse error: the document is empty"))?;
 
     let mut logs = String::new();
 
@@ -1034,6 +1036,18 @@ pub fn add_versions_to_requirements_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_documents_parse_without_panicking() {
+        for empty in ["", "# only a comment\n"] {
+            assert!(parse_ansible_sig(empty).is_ok());
+            assert!(parse_delegate_to_git_repo(empty).is_ok());
+            assert!(parse_ansible_reqs(empty).is_ok());
+            assert!(
+                add_versions_to_requirements_yaml(empty, &HashMap::new(), &HashMap::new()).is_err()
+            );
+        }
+    }
 
     #[test]
     fn file_target_and_inventory_name_with_quotes_are_rejected() {

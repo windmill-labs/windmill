@@ -11,6 +11,11 @@ use windmill_parser::asset_parser::{
 use AssetUsageAccessType::*;
 
 pub fn parse_assets(code: &str) -> anyhow::Result<ParseAssetsOutput> {
+    windmill_parser::with_parser_stack(code, || parse_assets_inner(code))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_assets_inner(code: &str) -> anyhow::Result<ParseAssetsOutput> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(FileName::Custom("main.ts".into()).into(), code.to_string());
     let lexer = Lexer::new(

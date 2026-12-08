@@ -157,6 +157,11 @@ pub struct ImportPin {
 }
 
 pub fn parse_code_for_imports(code: &str, path: &str) -> anyhow::Result<Vec<NImport>> {
+    windmill_parser::with_parser_stack(code, || parse_code_for_imports_inner(code, path))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_code_for_imports_inner(code: &str, path: &str) -> anyhow::Result<Vec<NImport>> {
     let full_code = code;
     // Use regex to safely find the main function definition
     let mut code = DEF_MAIN_RE

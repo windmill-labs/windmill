@@ -359,9 +359,8 @@ pub async fn handle_google_ai_models_proxy(
     let request = build_google_ai_models_proxy_request(args);
     let response = send_google_ai_proxy_request(client, request).await?;
 
-    let gemini_resp: GeminiModelsResponse = response.json().await.map_err(|e| {
-        Error::internal_err(format!("Failed to parse Gemini models response: {}", e))
-    })?;
+    let gemini_resp: GeminiModelsResponse =
+        crate::retry::read_json_capped(response, "Gemini models").await?;
 
     let data: Vec<serde_json::Value> = gemini_resp
         .models
@@ -518,7 +517,7 @@ fn convert_streaming_response(response: reqwest::Response, model: &str) -> Googl
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let model = model.to_string();
 
-    let gemini_sse_stream = response.bytes_stream().eventsource();
+    let gemini_sse_stream = crate::sse::bounded_events(response).eventsource();
     let openai_sse_stream = async_stream::stream! {
         tokio::pin!(gemini_sse_stream);
         let mut tool_call_index: usize = 0;
@@ -569,8 +568,7 @@ async fn convert_non_streaming_response(
     response: reqwest::Response,
     model: &str,
 ) -> Result<GoogleAIProxyResponse, Error> {
-    let body = response
-        .bytes()
+    let body = crate::retry::read_body_capped(response, crate::retry::MAX_RESPONSE_BODY_BYTES)
         .await
         .map_err(|e| Error::internal_err(format!("Failed to read Gemini response body: {}", e)))?;
 
@@ -629,9 +627,8 @@ impl QueryBuilder for GoogleAIQueryBuilder {
         &self,
         response: reqwest::Response,
     ) -> Result<ParsedResponse, Error> {
-        let gemini_response: GeminiImageResponse = response.json().await.map_err(|e| {
-            Error::internal_err(format!("Failed to parse Gemini image response: {}", e))
-        })?;
+        let gemini_response: GeminiImageResponse =
+            crate::retry::read_json_capped(response, "Gemini image").await?;
 
         let image_data_from_gemini = gemini_response.candidates.as_ref().and_then(|candidates| {
             candidates.iter().find_map(|candidate| {

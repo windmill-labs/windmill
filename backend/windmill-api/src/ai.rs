@@ -580,12 +580,8 @@ async fn get_token_using_oauth(
                 err
             ))
         })?;
-    let response = response.json::<OAuthTokens>().await.map_err(|err| {
-        Error::internal_err(format!(
-            "Failed to parse access token from credentials flow: {}",
-            err
-        ))
-    })?;
+    let response: OAuthTokens =
+        windmill_ai::retry::read_json_capped(response, "credentials flow access token").await?;
     Ok(response.access_token)
 }
 
@@ -2077,7 +2073,7 @@ async fn global_proxy(
 
     let response = response?;
     let status_code = response.status();
-    let headers = response.headers().clone();
+    let headers = forwarded_response_headers(response.headers());
     let stream = response.bytes_stream();
     let body = if is_sse_response(&headers) {
         axum::body::Body::from_stream(inject_keepalives(
@@ -2088,6 +2084,30 @@ async fn global_proxy(
         axum::body::Body::from_stream(stream)
     };
     Ok((status_code, headers, body))
+}
+
+/// The provider response headers passed on to the caller. The response is served from the
+/// instance's origin, and the provider sits at whatever base URL the AI resource names, so
+/// only headers that describe the body or the provider's limits are passed on.
+fn forwarded_response_headers(upstream: &http::HeaderMap) -> http::HeaderMap {
+    const NAMES: &[&str] = &[
+        "content-type",
+        "cache-control",
+        "retry-after",
+        "retry-after-ms",
+        "x-should-retry",
+        "request-id",
+        "x-request-id",
+    ];
+    const PREFIXES: &[&str] = &["x-ratelimit-", "ratelimit-", "anthropic-ratelimit-"];
+    upstream
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.as_str();
+            NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 /// A call made with a job's token names that job, so the audit logs' job filter lists the AI
@@ -2397,7 +2417,7 @@ async fn proxy(
 
     let response = response?;
     let status_code = response.status();
-    let headers = response.headers().clone();
+    let headers = forwarded_response_headers(response.headers());
     let is_sse = is_sse_response(&headers);
 
     // Free tier: reconcile the cost reserved up-front against what the response actually
