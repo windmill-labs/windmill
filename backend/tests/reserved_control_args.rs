@@ -578,20 +578,24 @@ fn plain(hash: i64, path: &str) -> Deployed<'_> {
 }
 
 /// A token of `test-user-2` that may only run the scripts at `paths`.
-async fn scoped_token(db: &Pool<Postgres>, paths: &[&str]) -> anyhow::Result<&'static str> {
+/// A token per scope set: the server caches a token's scopes process-wide, so two tests sharing
+/// one token string would read each other's scopes.
+async fn scoped_token(db: &Pool<Postgres>, paths: &[&str]) -> anyhow::Result<String> {
     let scopes: Vec<String> = paths
         .iter()
         .map(|p| format!("jobs:run:scripts:{p}"))
         .collect();
+    let token = format!("SCOPED_{}", paths.join("_").replace('/', "_"));
     sqlx::query(
         "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes)
-         VALUES (encode(sha256('SCOPED_TOKEN'::bytea), 'hex'), 'SCOPED_TOK', 'SCOPED_TOKEN',
-           'test2@windmill.dev', 'scoped', false, $1)",
+         VALUES (encode(sha256($1::bytea), 'hex'), left($1, 10), $1,
+           'test2@windmill.dev', 'scoped', false, $2)",
     )
+    .bind(&token)
     .bind(scopes)
     .execute(db)
     .await?;
-    Ok("SCOPED_TOKEN")
+    Ok(token)
 }
 
 struct Run {
@@ -664,8 +668,8 @@ async fn caller_of_an_owner_run_keeps_its_tag(db: Pool<Postgres>) -> anyhow::Res
     Ok(())
 }
 
-/// A run of a script deployed visible to its runner only is hidden from its owner whichever route
-/// started it and whatever the caller sent; a caller may still hide its own run of another one.
+/// A run's visibility to the script's owner is the deployment's `visible_to_runner_only`,
+/// whichever route started it and whatever the caller sent.
 #[sqlx::test(fixtures("base"))]
 async fn runs_take_the_deployed_visibility(db: Pool<Postgres>) -> anyhow::Result<()> {
     let (_server, ws) = server_ws(&db).await?;
@@ -695,8 +699,6 @@ async fn runs_take_the_deployed_visibility(db: Pool<Postgres>) -> anyhow::Result
         json!({}),
     )
     .await?;
-    assert!(!queued(&db, &run).await?.3);
-    let run = post(&ws, "SECRET_TOKEN_2", "run/p/u/test-user/public", json!({})).await?;
     assert!(queued(&db, &run).await?.3);
     Ok(())
 }
@@ -722,7 +724,7 @@ async fn scoped_token_can_skip_the_preprocessor(db: Pool<Postgres>) -> anyhow::R
 
     let run = post(
         &ws,
-        token,
+        &token,
         &format!("run/p/{path}?skip_preprocessor=true"),
         json!({ "x": 2 }),
     )
@@ -758,14 +760,14 @@ async fn scoped_token_is_told_which_field_it_cannot_set(db: Pool<Postgres>) -> a
             "`_ENTRYPOINT_OVERRIDE`",
         ),
     ] {
-        let run = post(&ws, token, &format!("run/p/{path}?{query}"), body).await?;
+        let run = post(&ws, &token, &format!("run/p/{path}?{query}"), body).await?;
         assert_eq!(run.status, 400, "{query} {}", run.body);
         assert!(run.body.contains(field), "{field}: {}", run.body);
     }
     // The run form's own default for a script deployed visible to everyone.
     let run = post(
         &ws,
-        token,
+        &token,
         &format!("run/p/{path}?invisible_to_owner=false"),
         json!({}),
     )

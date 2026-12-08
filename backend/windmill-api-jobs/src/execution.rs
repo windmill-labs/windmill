@@ -553,9 +553,9 @@ pub async fn flow_runner_only(db: &DB, w_id: &str, path: &str) -> error::Result<
     .unwrap_or(false))
 }
 
-/// The run's `invisible_to_owner`: a run of a runnable deployed visible to its runner only is
-/// hidden from its owner whatever the caller sent, and a member may still hide its own run of any
-/// other. A [`restricted_caller`] asking for anything but the deployed visibility is refused.
+/// Sets the run's `invisible_to_owner` to the deployment's visibility, whatever the caller sent:
+/// a run of a runnable deployed visible to its runner only stays hidden from its owner, and only
+/// such a run does. A [`restricted_caller`] asking for the other one is refused.
 pub fn apply_deployed_visibility(
     authed: &ApiAuthed,
     runner_only: bool,
@@ -573,7 +573,7 @@ pub fn apply_deployed_visibility(
             }
         )));
     }
-    run_query.invisible_to_owner = Some(runner_only || requested.unwrap_or(false));
+    run_query.invisible_to_owner = Some(runner_only);
     Ok(())
 }
 
