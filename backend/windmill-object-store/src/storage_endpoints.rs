@@ -92,14 +92,59 @@ pub fn uses_ambient_credentials(resource: &ObjectStoreResource) -> bool {
 }
 
 /// Refuses a workspace storage resource that would authenticate as the server on a cloud-hosted
-/// instance. Callers that let a non-admin choose the resource refuse it earlier.
+/// instance, and elsewhere an Azure one whose endpoint is not Azure Storage over https: its client
+/// sends the server's bearer token to that endpoint. Callers that let a non-admin choose the
+/// resource refuse the cloud case earlier.
 pub fn check_workspace_storage_credentials(resource: &ObjectStoreResource) -> error::Result<()> {
-    if *windmill_common::worker::CLOUD_HOSTED && uses_ambient_credentials(resource) {
+    if !uses_ambient_credentials(resource) {
+        return Ok(());
+    }
+    if *windmill_common::worker::CLOUD_HOSTED {
         return Err(error::Error::BadRequest(
             "This storage resource has no credentials of its own (access key, account key or \
              service account key). Add them to the resource to use it."
                 .to_string(),
         ));
+    }
+    if let ObjectStoreResource::Azure(az) = resource {
+        check_ambient_azure_endpoint(az.endpoint.as_deref(), az.use_ssl.unwrap_or(false))?;
+    }
+    Ok(())
+}
+
+/// Hosts of Azure Storage in the public and national clouds, including DNS zone endpoints.
+const AZURE_STORAGE_HOST_SUFFIXES: &[&str] = &[
+    ".blob.core.windows.net",
+    ".dfs.core.windows.net",
+    ".blob.storage.azure.net",
+    ".dfs.storage.azure.net",
+    ".blob.core.usgovcloudapi.net",
+    ".dfs.core.usgovcloudapi.net",
+    ".blob.core.chinacloudapi.cn",
+    ".dfs.core.chinacloudapi.cn",
+];
+
+fn check_ambient_azure_endpoint(endpoint: Option<&str>, use_ssl: bool) -> error::Result<()> {
+    let Some(endpoint) = endpoint.map(str::trim).filter(|e| !e.is_empty()) else {
+        return Ok(());
+    };
+    let rendered = crate::render_endpoint(endpoint.to_string(), use_ssl, None, None, String::new());
+    let refuse = || {
+        error::Error::BadRequest(format!(
+            "Azure Blob resource without an account key: its endpoint {endpoint} must be an https \
+             Azure Storage address (*.blob.core.windows.net or a national cloud's), since the \
+             server's managed or workload identity token is sent to it. Add an account key to use \
+             another endpoint."
+        ))
+    };
+    let url = reqwest::Url::parse(&rendered).map_err(|_| refuse())?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if url.scheme() != "https"
+        || !AZURE_STORAGE_HOST_SUFFIXES
+            .iter()
+            .any(|s| host.ends_with(s))
+    {
+        return Err(refuse());
     }
     Ok(())
 }
@@ -528,5 +573,25 @@ mod tests {
         };
         assert!(uses_ambient_credentials(&azure(None)));
         assert!(!uses_ambient_credentials(&azure(Some("key"))));
+    }
+
+    #[test]
+    fn ambient_azure_endpoint_must_be_azure_storage_over_https() {
+        let ok = |e: Option<&str>, ssl| check_ambient_azure_endpoint(e, ssl).is_ok();
+        assert!(ok(None, false));
+        assert!(ok(Some(""), false));
+        assert!(ok(Some("https://acct.blob.core.windows.net"), false));
+        assert!(ok(Some("acct.blob.core.windows.net"), true));
+        assert!(ok(Some("https://acct.z12.blob.storage.azure.net/"), false));
+        assert!(ok(Some("https://acct.blob.core.usgovcloudapi.net"), false));
+        assert!(!ok(Some("acct.blob.core.windows.net"), false));
+        assert!(!ok(Some("http://acct.blob.core.windows.net"), true));
+        assert!(!ok(Some("https://attacker.example"), true));
+        assert!(!ok(
+            Some("https://blob.core.windows.net.attacker.example"),
+            true
+        ));
+        assert!(!ok(Some("https://169.254.169.254"), true));
+        assert!(!ok(Some("http://127.0.0.1:10000/acct"), false));
     }
 }
