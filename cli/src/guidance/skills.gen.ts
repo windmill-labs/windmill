@@ -6988,7 +6988,7 @@ The frontend imports a generated module that mirrors the backend runnables. **Ne
 
 ### Calling backend runnables
 
-Import the generated bindings and call the runnable like a function. \`./wmill\` is the **only** way the frontend reaches anything server-side — datatables, workspace items, external services. Never \`fetch\` the Windmill API from frontend code (no \`fetch('/api/...')\`): the bundle holds no token and builds no API URL. A sandboxed app refuses such a request unless the viewer granted it frontend API scopes, and even then only reaches what those scopes allow; the \`wmill\` client is the way to use them.
+Import the generated bindings and call the runnable like a function. \`./wmill\` is how the frontend reaches anything server-side — datatables, workspace items, external services. The frontend calls the Windmill API itself only when the app declares frontend API scopes (see "Sandbox isolation and frontend API access"), and then through \`windmill-client\`, never a hand-built \`fetch('/api/...')\`.
 
 | Export | Resolves to | Use it for |
 |---|---|---|
