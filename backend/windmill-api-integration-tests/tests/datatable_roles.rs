@@ -2201,6 +2201,7 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
     let dbs = [
         format!("wmtest_conn_a_{suffix}"),
         format!("wmtest_conn_b_{suffix}"),
+        format!("wmtest_conn_c_{suffix}"),
     ];
     let names = [
         format!("wmtest_shared_{suffix}"),
@@ -2233,7 +2234,7 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
             "UPDATE global_settings SET value = jsonb_set(value, '{databases}', $1)
              WHERE name = 'custom_instance_pg_databases'",
         )
-        .bind(json!({ (dbs[0].as_str()): {}, (dbs[1].as_str()): {} }))
+        .bind(json!({ (dbs[0].as_str()): {}, (dbs[1].as_str()): {}, (dbs[2].as_str()): {} }))
         .execute(&db)
         .await?;
         let mut ids = vec![];
@@ -2271,6 +2272,11 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
                 "admin": {"tenants": []},
                 (ids[0].as_str()): {"tenants": ["u/test-user-3"]},
             })),
+            // A clone names no roles of its own and connects the roles of the entry governing it.
+            "a_copy": {
+                "database": {"resource_type": "instance", "resource_path": dbs[2]},
+                "governed_by": {"workspace_id": "test-workspace", "datatable": "a"}
+            },
         }}))
         .execute(&db)
         .await?;
@@ -2285,6 +2291,8 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
             !can_connect(&names[1], &dbs[1]).await?,
             "a role connects to a database no data table on it lists it for"
         );
+        assert!(can_connect(&names[0], &dbs[2]).await?);
+        assert!(can_connect(&names[1], &dbs[2]).await?);
 
         // Dropping a role from a data table's list takes `CONNECT` back; listing it grants it.
         save_roles("b", json!([{"id": "admin", "tenants": []}]))
