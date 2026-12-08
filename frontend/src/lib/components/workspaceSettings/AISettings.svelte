@@ -538,7 +538,12 @@
 								transition:slide|local={{ duration: 150 }}
 							>
 								<Label label="Resource">
-									<div class="flex flex-row gap-1">
+									<TestAiKey
+										aiProvider={provider as AIProvider}
+										workspace={effectiveWorkspace}
+										resourcePath={aiProviders[provider].resource_path}
+										model={aiProviders[provider].models[0]}
+									>
 										<ResourcePicker
 											selectFirst
 											{workspace}
@@ -559,13 +564,7 @@
 												}
 											}
 										/>
-										<TestAiKey
-											aiProvider={provider as AIProvider}
-											workspace={effectiveWorkspace}
-											resourcePath={aiProviders[provider].resource_path}
-											model={aiProviders[provider].models[0]}
-										/>
-									</div>
+									</TestAiKey>
 								</Label>
 
 								<Label label="Enabled models">
