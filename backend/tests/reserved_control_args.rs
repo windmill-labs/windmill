@@ -754,9 +754,11 @@ async fn only_a_webhook_token_cannot_skip_the_preprocessor(
     let run_any = token_with_scopes(&db, "SCOPED_RUN_ANY", &["jobs:run"]).await?;
 
     let skip = format!("run/p/{path}?skip_preprocessor=true");
-    let run = post(&ws, &webhook, &skip, json!({ "x": 2 })).await?;
-    assert_eq!(run.status, 400, "{}", run.body);
-    assert!(run.body.contains("`skip_preprocessor`"), "{}", run.body);
+    for route in [skip.clone(), format!("{skip}&service_name=github")] {
+        let run = post(&ws, &webhook, &route, json!({ "x": 2 })).await?;
+        assert_eq!(run.status, 400, "{route} {}", run.body);
+        assert!(run.body.contains("`skip_preprocessor`"), "{}", run.body);
+    }
     for route in ["run_wait_result", "run_and_stream"] {
         let resp = authed(
             client().get(format!("{ws}/jobs/{route}/p/{path}?skip_preprocessor=true")),

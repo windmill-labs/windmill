@@ -8813,6 +8813,10 @@ pub async fn get_args_and_trigger_metadata(
 ) -> error::Result<WebhookRun> {
     use windmill_common::triggers::TriggerMetadata;
 
+    // Before the native-trigger branch, whose prepared args skip the ordinary conversion.
+    args::refuse_preprocessor_skip(authed, db, w_id, &runnable_id, run_query.skip_preprocessor)
+        .await?;
+
     // Build trigger metadata if this is a native trigger request
     #[cfg(feature = "native_trigger")]
     let (trigger_metadata, native_args) = if let Some(service_name_str) = &run_query.service_name {

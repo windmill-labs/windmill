@@ -358,7 +358,7 @@ impl RawWebhookArgs {
 /// A token that may run only named runnables is the credential a webhook caller holds, and a
 /// preprocessor may be what authenticates that caller (a signature check, for instance), so
 /// such a token cannot skip one. Skipping is a no-op on a runnable without a preprocessor.
-async fn refuse_preprocessor_skip(
+pub async fn refuse_preprocessor_skip(
     authed: &ApiAuthed,
     db: &DB,
     w_id: &str,
