@@ -585,17 +585,26 @@ async fn scoped_token(db: &Pool<Postgres>, paths: &[&str]) -> anyhow::Result<Str
         .iter()
         .map(|p| format!("jobs:run:scripts:{p}"))
         .collect();
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let token = format!("SCOPED_{}", paths.join("_").replace('/', "_"));
+    token_with_scopes(db, &token, &scopes).await
+}
+
+async fn token_with_scopes(
+    db: &Pool<Postgres>,
+    token: &str,
+    scopes: &[&str],
+) -> anyhow::Result<String> {
     sqlx::query(
         "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes)
          VALUES (encode(sha256($1::bytea), 'hex'), left($1, 10), $1,
            'test2@windmill.dev', 'scoped', false, $2)",
     )
-    .bind(&token)
+    .bind(token)
     .bind(scopes)
     .execute(db)
     .await?;
-    Ok(token)
+    Ok(token.to_string())
 }
 
 struct Run {
@@ -715,12 +724,15 @@ async fn runs_take_the_deployed_visibility(db: Pool<Postgres>) -> anyhow::Result
     Ok(())
 }
 
-/// A token scoped to a script can skip its preprocessor, as a webhook URL with
-/// `skip_preprocessor=true` does.
+/// A token that may run only named runnables cannot skip a preprocessor, which may be what
+/// authenticates its holder; it may send the flag to a runnable without one. A token with a
+/// bare `jobs:run`, as a raw app's frontend SDK (and so chat-sdk) gets, may skip it.
 #[sqlx::test(fixtures("base"))]
-async fn scoped_token_can_skip_the_preprocessor(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn only_a_webhook_token_cannot_skip_the_preprocessor(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
     let (_server, ws) = server_ws(&db).await?;
-    let path = "u/test-user/preprocessed";
+    let path = "u/test-user/pre";
     deploy(
         &db,
         Deployed {
@@ -732,15 +744,30 @@ async fn scoped_token_can_skip_the_preprocessor(db: Pool<Postgres>) -> anyhow::R
         },
     )
     .await?;
-    let token = scoped_token(&db, &[path]).await?;
+    let plain_path = "u/test-user/nopre";
+    deploy(
+        &db,
+        Deployed { on_behalf_of: false, ..plain(323409, plain_path) },
+    )
+    .await?;
+    let webhook = scoped_token(&db, &[path, plain_path]).await?;
+    let run_any = token_with_scopes(&db, "SCOPED_RUN_ANY", &["jobs:run"]).await?;
+
+    let skip = format!("run/p/{path}?skip_preprocessor=true");
+    let run = post(&ws, &webhook, &skip, json!({ "x": 2 })).await?;
+    assert_eq!(run.status, 400, "{}", run.body);
+    assert!(run.body.contains("`skip_preprocessor`"), "{}", run.body);
 
     let run = post(
         &ws,
-        &token,
-        &format!("run/p/{path}?skip_preprocessor=true"),
-        json!({ "x": 2 }),
+        &webhook,
+        &format!("run/p/{plain_path}?skip_preprocessor=true"),
+        json!({}),
     )
     .await?;
+    assert_eq!(run.status, 201, "{}", run.body);
+
+    let run = post(&ws, &run_any, &skip, json!({ "x": 2 })).await?;
     let (args, _, _, _, preprocessed) = queued(&db, &run).await?;
     assert_eq!(args, json!({ "x": 2 }));
     assert_eq!(preprocessed, None);

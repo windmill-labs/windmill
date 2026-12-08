@@ -9319,6 +9319,14 @@ pub async fn run_wait_result_job_by_path_get(
 
     let payload_as_args = run_query.payload_as_args()?;
 
+    args::refuse_preprocessor_skip(
+        &authed,
+        &db,
+        &w_id,
+        &runnable_id,
+        run_query.skip_preprocessor,
+    )
+    .await?;
     let mut args = args.process_args(&authed, &db, &w_id, None).await?;
     args.body = args::Body::HashMap(payload_as_args);
 

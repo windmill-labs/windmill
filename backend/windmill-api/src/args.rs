@@ -24,6 +24,7 @@ use windmill_queue::PushArgsOwned;
 
 use crate::{
     db::ApiAuthed,
+    jobs::runs_only_named_runnables,
     triggers::trigger_helpers::{get_runnable_format, RunnableId},
 };
 
@@ -348,10 +349,35 @@ impl RawWebhookArgs {
         runnable_id: RunnableId,
         skip_preprocessor: Option<bool>,
     ) -> Result<PushArgsOwned, Error> {
+        refuse_preprocessor_skip(authed, db, w_id, &runnable_id, skip_preprocessor).await?;
         let args = self.process_args(authed, db, w_id, None).await?;
         args.to_args_from_runnable(db, w_id, runnable_id, skip_preprocessor)
             .await
     }
+}
+
+/// A token that may run only named runnables is the credential a webhook caller holds, and a
+/// preprocessor may be what authenticates that caller (a signature check, for instance), so
+/// such a token cannot skip one. Skipping is a no-op on a runnable without a preprocessor.
+pub async fn refuse_preprocessor_skip(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    runnable_id: &RunnableId,
+    skip_preprocessor: Option<bool>,
+) -> Result<(), Error> {
+    if !skip_preprocessor.unwrap_or(false) || !runs_only_named_runnables(authed) {
+        return Ok(());
+    }
+    let format = get_runnable_format(runnable_id.clone(), w_id, db, &TriggerKind::Webhook).await?;
+    if format.has_preprocessor {
+        return Err(Error::BadRequest(
+            "a token scoped to specific runnables cannot set `skip_preprocessor` on a runnable \
+             with a preprocessor"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

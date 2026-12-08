@@ -737,6 +737,32 @@ pub fn restricted_caller(authed: &ApiAuthed) -> bool {
         && !scopes.is_some_and(|s| s.iter().any(|s| s == "mcp:all"))
 }
 
+/// Whether `authed` may run only the runnables its `jobs:run:<kind>[:<path>]` scopes name, as a
+/// webhook token does: a [`restricted_caller`] holding such a scope and no bare `jobs:run`. A
+/// raw app's frontend SDK token carries a bare `jobs:run`, so it is not one.
+pub fn runs_only_named_runnables(authed: &ApiAuthed) -> bool {
+    use windmill_api_auth::scopes::{ScopeAction, ScopeDefinition, ScopeDomain};
+    if !restricted_caller(authed) {
+        return false;
+    }
+    let mut named = false;
+    for scope in authed.scopes.as_deref().unwrap_or_default() {
+        let Ok(scope) = ScopeDefinition::from_scope_string(scope) else {
+            continue;
+        };
+        if ScopeDomain::from_str(&scope.domain) != Some(ScopeDomain::Jobs)
+            || ScopeAction::from_str(&scope.action) != Some(ScopeAction::Run)
+        {
+            continue;
+        }
+        if scope.kind.is_none() && scope.resource.is_none() {
+            return false;
+        }
+        named = true;
+    }
+    named
+}
+
 /// `WM_END_USER_EMAIL` of a run started through a `/jobs/run*` route. `WM_EMAIL` names the
 /// runnable's `on_behalf_of` identity when it has one, so this is the only place the caller's
 /// address reaches the job. A job's own `WM_TOKEN` passes on the end user of that job, and a run
