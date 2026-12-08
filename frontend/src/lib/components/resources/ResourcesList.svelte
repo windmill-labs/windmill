@@ -1159,6 +1159,7 @@
 						startIcon={{ icon: Plus }}
 						on:click={startNewType}
 						aiId="resources-add-resource-type"
+						aiNavigation
 						aiDescription="Add resource type"
 					>
 						Add resource type
@@ -1169,6 +1170,7 @@
 						startIcon={{ icon: Boxes }}
 						on:click={() => appConnect?.open?.()}
 						aiId="resources-add-resource"
+						aiNavigation
 						aiDescription="Add resource"
 					>
 						Add resource
@@ -1287,6 +1289,7 @@
 											icon: Boxes,
 											onClick: () => appConnect?.open?.(),
 											aiId: 'resources-empty-add-resource',
+											aiNavigation: true,
 											aiDescription: 'Add resource'
 										}
 									: undefined}

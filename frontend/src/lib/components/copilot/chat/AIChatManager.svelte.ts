@@ -3530,7 +3530,8 @@ export class AIChatManager implements ChatViewHost {
 						},
 						pendingPrompt: {
 							type: 'string',
-							description: 'The prompt to send to the new mode to fulfill the user request',
+							description:
+								"A prompt for the new mode that fulfills the user request. It is put in the user's message box as a draft for them to review and send; it is not sent.",
 							default: ''
 						}
 					},
@@ -3543,11 +3544,19 @@ export class AIChatManager implements ChatViewHost {
 				throw new Error(`AI mode "${args.mode}" is not enabled`)
 			}
 			toolCallbacks.setToolStatus(toolId, { content: 'Switching to ' + args.mode + ' mode...' })
-			this.changeMode(args.mode, args.pendingPrompt, {
+			this.changeMode(args.mode, undefined, {
 				closeScriptSettings: true
 			})
 			toolCallbacks.setToolStatus(toolId, { content: 'Switched to ' + args.mode + ' mode' })
-			return 'Mode changed to ' + args.mode
+			// The model wrote this prompt, so it is the user's to send: a draft, never a user turn.
+			const draft = typeof args.pendingPrompt === 'string' ? args.pendingPrompt.trim() : ''
+			if (!draft) return 'Mode changed to ' + args.mode
+			this.restoreToInput(draft)
+			return (
+				'Mode changed to ' +
+				args.mode +
+				". Your prompt is in the user's message box as a draft; it was not sent. End your turn and tell the user to review and send it."
+			)
 		}
 	}
 

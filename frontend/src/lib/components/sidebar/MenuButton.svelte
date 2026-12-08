@@ -22,6 +22,9 @@
 	interface Props {
 		aiId?: string | undefined
 		aiDescription?: string | undefined
+		/** The click only opens a menu, a drawer or a page for the user: the chat triggers it
+		 * without a confirmation card. */
+		aiNavigation?: boolean
 		label?: string | undefined
 		sublabel?: string | undefined
 		icon?: any | undefined
@@ -63,6 +66,7 @@
 	let {
 		aiId = undefined,
 		aiDescription = undefined,
+		aiNavigation = undefined,
 		label = undefined,
 		sublabel = undefined,
 		icon = undefined,
@@ -111,6 +115,7 @@
 			use:triggerableByAI={{
 				id: aiId,
 				description: aiDescription,
+				navigation: aiNavigation ?? !!href,
 				callback: () => {
 					if (buttonRef) {
 						buttonRef.click()
