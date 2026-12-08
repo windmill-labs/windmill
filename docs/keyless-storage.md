@@ -19,8 +19,10 @@ admits:
   `trusted_keyless_storage_resources` instance setting (`windmill_common::keyless_storage`) names
   it: `<workspace_id>:<path glob>`, or `*` alone.
 
-Who created or can write the resource plays no part. The migration that introduced the setting
-listed every such resource a current admin of its workspace had created.
+Who created or can write the resource plays no part, so listing a resource a member can edit lets
+that member point the server's identity at whatever it reaches. The migration that introduced the
+setting listed only what members could already use: resources whose creator, latest version and
+folder were current admins', with no member but admins able to write them.
 
 Workspace storage (primary, secondary, volume storage) is chosen by a workspace admin in the
 workspace settings and is not subject to the list, and neither is the S3 proxy, which serves only
