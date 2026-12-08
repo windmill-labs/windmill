@@ -1128,17 +1128,16 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     try { window.parent.postMessage({ type: 'windmill:title', title: t }, '*'); } catch (_) {}
   }).observe(document.head, { childList: true, subtree: true, characterData: true });
 
-  // This origin is cross-origin to the API and sends no cookie. A /api request that
-  // brings no credential of its own gets the SDK token when the viewer granted one;
-  // the identity routes, which have no CORS, are answered from window.ctx. Without a
-  // token the request still goes out, since public routes (jobs_u, apps_u) work as is,
-  // and only a refusal is turned into an error that says why.
+  // This origin is cross-origin to the API and sends no cookie. For a /api request
+  // that brings no credential of its own, the identity routes, which have no CORS, are
+  // answered from window.ctx. Any other one still goes out, since public routes
+  // (jobs_u, apps_u) work as is, and only a refusal is turned into an error that says why.
   var apiOrigin = new URL(window.location.href).origin;
   var origFetch = window.fetch;
   function noAccess(p) {
     return new TypeError('Windmill: this app runs sandboxed and has no API access, so ' + p +
       ' cannot be called. Call it from a backend runnable instead, or declare ' +
-      'policy.frontend_sdk_scopes so viewers can grant it a token.');
+      'policy.frontend_sdk_scopes and call it through windmill-client.');
   }
   window.fetch = function (input, init) {
     var req;
@@ -1157,20 +1156,10 @@ fn raw_app_wrapper_html(secret: &str) -> String {
       var body = p === '/api/users/whoami' ? Object.assign({ super_admin: !!user.is_super_admin }, user) : user;
       return Promise.resolve(new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } }));
     }
-    var token = window.process && window.process.env && window.process.env.WM_TOKEN;
-    if (!token) {
-      return origFetch.call(window, req).then(function (r) {
-        if (r.status === 401) throw noAccess(p);
-        return r;
-      }, function () { throw noAccess(p); });
-    }
-    try {
-      var headers = new Headers(req.headers);
-      headers.set('Authorization', 'Bearer ' + token);
-      return origFetch.call(window, new Request(req, { headers: headers }));
-    } catch (e) {
-      return Promise.reject(e);
-    }
+    return origFetch.call(window, req).then(function (r) {
+      if (r.status === 401) throw noAccess(p);
+      return r;
+    }, function () { throw noAccess(p); });
   };
 
   // ctx handshake: the embedding parent hands us the user context (and any
