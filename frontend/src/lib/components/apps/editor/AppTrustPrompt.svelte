@@ -14,7 +14,8 @@
 		 * editor beside the app (a new browser tab, or a new tab of an AI session). */
 		onEdit?: () => void
 		onContinue: () => void
-		onIsolate: () => void
+		/** Absent where the app has no isolated render (its editors). */
+		onIsolate?: () => void
 	} = $props()
 </script>
 
@@ -30,9 +31,11 @@
 					class="font-medium text-primary">{deployedBy}</span
 				>. Continue if you trust them.
 			</p>
-			<p class="text-xs text-tertiary">
-				Isolated, it can't act as you, but some parts may not work.
-			</p>
+			{#if onIsolate}
+				<p class="text-xs text-tertiary">
+					Isolated, it can't act as you, but some parts may not work.
+				</p>
+			{/if}
 		</div>
 		{#if onEdit}
 			<Alert
@@ -46,7 +49,9 @@
 			</Alert>
 		{/if}
 		<div class="flex items-center justify-end gap-2 pt-2">
-			<Button variant="default" onclick={onIsolate}>Open isolated</Button>
+			{#if onIsolate}
+				<Button variant="default" onclick={onIsolate}>Open isolated</Button>
+			{/if}
 			<Button variant="accent" onclick={onContinue}>Continue</Button>
 		</div>
 	</div>

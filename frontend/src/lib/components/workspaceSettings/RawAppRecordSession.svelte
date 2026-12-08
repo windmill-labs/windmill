@@ -5,6 +5,7 @@
 	 * can replay before forking the project. A raw app cannot demo itself with a
 	 * job log the way a script or flow does — this is its equivalent.
 	 */
+	import { hasStoredAppTrust } from '$lib/components/apps/appTrust'
 	import { Button } from '$lib/components/common'
 	import RawAppPreview from '$lib/components/raw_apps/RawAppPreview.svelte'
 	import RawAppRecordingReplay from '$lib/components/recording/RawAppRecordingReplay.svelte'
@@ -34,7 +35,9 @@
 	// forcing the unsandboxed path here would run a bundle its own author marked
 	// untrusted same-origin with the session of whoever is recording it. An
 	// isolated app simply cannot be recorded — its DOM is unreachable by design.
-	let sandboxed = $derived(app?.policy?.sandbox === true)
+	// It is isolated too for a viewer who has not trusted its live version (`AppTrustPrompt`).
+	let renderTrusted = $state(false)
+	let sandboxed = $derived(app?.policy?.sandbox === true || !renderTrusted)
 	setContext('IS_APP_UNSANDBOXED', {
 		get value() {
 			return app !== undefined && !sandboxed
@@ -47,7 +50,14 @@
 
 	async function load() {
 		try {
-			const loaded: any = await AppService.getAppByPath({ workspace, path })
+			const [loaded, trust]: [any, Awaited<ReturnType<typeof AppService.getAppEditorTrust>>] =
+				await Promise.all([
+					AppService.getAppByPath({ workspace, path }),
+					AppService.getAppEditorTrust({ workspace, path })
+				])
+			const prompt = trust.trust_prompt
+			renderTrusted =
+				!prompt || hasStoredAppTrust(trust.viewer_email, workspace, path, prompt.version)
 			if (!loaded?.bundle_secret) {
 				loaded.bundle_secret = await AppService.getPublicSecretOfLatestVersionOfApp({
 					workspace,

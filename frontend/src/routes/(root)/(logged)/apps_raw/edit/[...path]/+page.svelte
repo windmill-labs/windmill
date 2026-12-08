@@ -11,6 +11,7 @@
 	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
 	import type { HiddenRunnable } from '$lib/components/apps/types'
 	import RawAppEditor from '$lib/components/raw_apps/RawAppEditor.svelte'
+	import AppRenderTrustGate from '$lib/components/apps/AppRenderTrustGate.svelte'
 	import { copilotInfo, copilotWorkspace } from '$lib/aiStore'
 	import { loadCopilot } from '$lib/components/copilot/loadCopilot'
 	import { get } from 'svelte/store'
@@ -699,89 +700,95 @@
 <RawAppTemplatePicker bind:open={templatePicker} onStart={onTemplatePickerStart} />
 
 {#if files}
-	{#key redraw}
-		<div class="h-full">
-			<RawAppEditor
-				bind:this={rawAppEditor}
-				ownsPageHeader
-				compact={page.url.searchParams.get('view') === 'preview'}
-				detailsHref={(path) => `/apps_raw/get/${path}?workspace=${$workspaceStore}`}
-				onSavedNewAppPath={(savedPath) => {
-					draftSync.remove()
-					goto(`/apps_raw/edit/${savedPath}`)
-					newPath = savedPath
-				}}
-				{onRestore}
-				bind:files
-				bind:runnables
-				bind:data
-				bind:summary
-				bind:pendingDraftPath
-				bind:pendingDraftSettings
-				{newPath}
-				{labels}
-				{icon}
-				path={page.params.path ?? ''}
-				liveEditorDraftStoragePath={path}
-				bind:policy
-				bind:savedApp
-				{diffDrawer}
-				newApp={isNewApp}
-				version={parentVersion ??
-					(deployedHeadVersion != null ? Number(deployedHeadVersion) : undefined)}
-				{draftBaseVersion}
-				onTakeLatest={draftBaseVersion
-					? async (shown?: string) => {
-							// The version the drawer showed as head; see /scripts/edit.
-							const head = Number(shown ?? deployedHeadVersion)
-							if (!Number.isFinite(head)) return
-							parentVersion = head
-							if (deployedBaseline) deployedBaseline = { ...deployedBaseline, parent_version: head }
-							draftBaseVersion = String(head)
-							// See /scripts/edit: the head this page knows moves with the base.
-							deployedHeadVersion = String(head)
-							// Persisted explicitly, as the script and flow routes do: the reactive
-							// bundle mirror is parked while auto-save is off, and a parked write is
-							// dropped on pagehide, so the new base would not survive a reload.
-							if (draftSync.draft) {
-								draftSync.draft = { ...draftSync.draft, parent_version: head }
-								if ($workspaceStore) {
-									await UserDraft.forcePersist('raw_app', page.params.path ?? '', {
-										workspace: $workspaceStore
-									})
+	<AppRenderTrustGate
+		workspace={$workspaceStore ?? ''}
+		path={page.params.path ?? ''}
+	>
+		{#key redraw}
+			<div class="h-full">
+				<RawAppEditor
+					bind:this={rawAppEditor}
+					ownsPageHeader
+					compact={page.url.searchParams.get('view') === 'preview'}
+					detailsHref={(path) => `/apps_raw/get/${path}?workspace=${$workspaceStore}`}
+					onSavedNewAppPath={(savedPath) => {
+						draftSync.remove()
+						goto(`/apps_raw/edit/${savedPath}`)
+						newPath = savedPath
+					}}
+					{onRestore}
+					bind:files
+					bind:runnables
+					bind:data
+					bind:summary
+					bind:pendingDraftPath
+					bind:pendingDraftSettings
+					{newPath}
+					{labels}
+					{icon}
+					path={page.params.path ?? ''}
+					liveEditorDraftStoragePath={path}
+					bind:policy
+					bind:savedApp
+					{diffDrawer}
+					newApp={isNewApp}
+					version={parentVersion ??
+						(deployedHeadVersion != null ? Number(deployedHeadVersion) : undefined)}
+					{draftBaseVersion}
+					onTakeLatest={draftBaseVersion
+						? async (shown?: string) => {
+								// The version the drawer showed as head; see /scripts/edit.
+								const head = Number(shown ?? deployedHeadVersion)
+								if (!Number.isFinite(head)) return
+								parentVersion = head
+								if (deployedBaseline)
+									deployedBaseline = { ...deployedBaseline, parent_version: head }
+								draftBaseVersion = String(head)
+								// See /scripts/edit: the head this page knows moves with the base.
+								deployedHeadVersion = String(head)
+								// Persisted explicitly, as the script and flow routes do: the reactive
+								// bundle mirror is parked while auto-save is off, and a parked write is
+								// dropped on pagehide, so the new base would not survive a reload.
+								if (draftSync.draft) {
+									draftSync.draft = { ...draftSync.draft, parent_version: head }
+									if ($workspaceStore) {
+										await UserDraft.forcePersist('raw_app', page.params.path ?? '', {
+											workspace: $workspaceStore
+										})
+									}
 								}
 							}
+						: undefined}
+					onDeploy={({ version, head, headBy, headAt }) => {
+						// The version this deploy wrote is what the next autosave forks from, so the
+						// editor carries it; the prompt's own pair is what the loader knows, and this
+						// deploy consumed the draft it described, so the route holds no base until it
+						// loads again (the deploy guard covers that window).
+						parentVersion = version
+						// Keep the base the editor just pinned when this deploy is the head: the
+						// prompt has no draft to describe either way, and the drawer needs it to
+						// keep offering Take latest. A raced deploy leaves it unknown, since the
+						// pair would then differ and open the prompt on a draft that is gone.
+						draftBaseVersion = version != null && version === head ? String(version) : undefined
+						draftSavedAt = undefined
+						if (head != null) {
+							// Named by whoever deployed the head, not by the page load's author.
+							deployedHeadVersion = String(head)
+							deployedBy = headBy
+							deployedAt = headAt
 						}
-					: undefined}
-				onDeploy={({ version, head, headBy, headAt }) => {
-					// The version this deploy wrote is what the next autosave forks from, so the
-					// editor carries it; the prompt's own pair is what the loader knows, and this
-					// deploy consumed the draft it described, so the route holds no base until it
-					// loads again (the deploy guard covers that window).
-					parentVersion = version
-					// Keep the base the editor just pinned when this deploy is the head: the
-					// prompt has no draft to describe either way, and the drawer needs it to
-					// keep offering Take latest. A raced deploy leaves it unknown, since the
-					// pair would then differ and open the prompt on a draft that is gone.
-					draftBaseVersion = version != null && version === head ? String(version) : undefined
-					draftSavedAt = undefined
-					if (head != null) {
-						// Named by whoever deployed the head, not by the page load's author.
-						deployedHeadVersion = String(head)
-						deployedBy = headBy
-						deployedAt = headAt
-					}
-					// Another deploy landed on top of this one: there is no draft for the prompt
-					// to talk about, so say what happened instead.
-					if (version != null && head != null && version !== head) {
-						sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
-					}
-				}}
-				onResetToDeployed={reloadDeployed}
-				{loadedFromDraft}
-				othersDraftsCount={otherDraftsUsers.length}
-				onOpenOthersDrafts={() => (othersModalOpen = true)}
-			/>
-		</div>
-	{/key}
+						// Another deploy landed on top of this one: there is no draft for the prompt
+						// to talk about, so say what happened instead.
+						if (version != null && head != null && version !== head) {
+							sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
+						}
+					}}
+					onResetToDeployed={reloadDeployed}
+					{loadedFromDraft}
+					othersDraftsCount={otherDraftsUsers.length}
+					onOpenOthersDrafts={() => (othersModalOpen = true)}
+				/>
+			</div>
+		{/key}
+	</AppRenderTrustGate>
 {/if}

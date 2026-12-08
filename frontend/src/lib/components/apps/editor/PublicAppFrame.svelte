@@ -34,6 +34,7 @@
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
 	import { APP_TRUSTED_CONTEXT_KEY, EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
 	import { isOpaqueOrigin } from '../markupTrust'
+	import { hasStoredAppTrust, storeAppTrust } from '../appTrust'
 	import { loadAppPreview } from './loadAppPreview'
 	import { dropPrefetched, loadAppCss, type EmbedTokenOpts } from './publicAppApi'
 	import {
@@ -349,15 +350,8 @@
 	// inherit the previous viewer's answer.
 	let trusted: string | undefined = $state(undefined)
 	let isolated = false
-	function trustKey(): string {
-		return `wm_app_trust:${viewerEmail}:${workspaceId ?? ''}:${appPath ?? ''}`
-	}
 	function hasStoredTrust(version: number): boolean {
-		try {
-			return localStorage.getItem(trustKey()) === String(version)
-		} catch (_) {
-			return false
-		}
+		return hasStoredAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', version)
 	}
 	setContext(APP_TRUSTED_CONTEXT_KEY, {
 		get value() {
@@ -569,9 +563,7 @@
 	function onTrustContinue() {
 		if (!trustPrompt) return
 		trusted = `${viewerEmail}:${trustPrompt.version}`
-		try {
-			localStorage.setItem(trustKey(), String(trustPrompt.version))
-		} catch (_) {}
+		storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt.version)
 		initEmbedder()
 	}
 

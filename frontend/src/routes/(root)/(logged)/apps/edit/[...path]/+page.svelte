@@ -1,5 +1,6 @@
 <script lang="ts">
 	import AppEditor from '$lib/components/apps/editor/AppEditor.svelte'
+	import AppRenderTrustGate from '$lib/components/apps/AppRenderTrustGate.svelte'
 	import { AppService, type AppWithLastVersion } from '$lib/gen'
 	import { workspaceStore } from '$lib/stores'
 	import { replaceState } from '$app/navigation'
@@ -497,58 +498,63 @@
 	}}
 />
 
-{#key redraw}
-	{#if app}
-		<div class="h-full">
-			<AppEditor
-				ownsPageHeader
-				{fromHub}
-				onSavedNewAppPath={(url) => {
-					goto(`/apps/edit/${url}`)
-					if (app) {
-						app.path = url
-					}
-				}}
-				{onRestore}
-				summary={app.summary}
-				app={app.value}
-				labels={app.labels}
-				icon={asAppIcon(app.icon)}
-				{deployedBaseline}
-				newPath={app.value?.draft_path ?? app.path}
-				path={page.params.path ?? ''}
-				bind:policy={app.policy}
-				bind:savedApp
-				{diffDrawer}
-				version={app.versions ? app.versions[app.versions.length - 1] : undefined}
-				newApp={isNewApp}
-				replaceStateFn={(path) => replaceState(path, page.state)}
-				gotoFn={(path, opt) => goto(path, opt)}
-				onResetToDeployed={reloadDeployed}
-				{loadedFromDraft}
-				othersDraftsCount={otherDraftsUsers.length}
-				onOpenOthersDrafts={() => (othersModalOpen = true)}
-				onDeploy={({ version, head, headBy, headAt }) => {
-					// The editor stays open across a deploy and pins what it wrote onto the value
-					// itself. Keep that as the prompt's base while this deploy is the head, so
-					// the pair still describes the draft the next edit starts; a raced deploy
-					// leaves it unknown, or the pair would differ and open the prompt on the
-					// draft this deploy consumed.
-					draftBaseVersion = version != null && version === head ? String(version) : undefined
-					draftSavedAt = undefined
-					if (head != null) {
-						// Named by whoever deployed the head, not by the page load's author.
-						deployedHeadVersion = String(head)
-						deployedBy = headBy
-						deployedAt = headAt
-					}
-					// Another deploy landed on top of this one: there is no draft for the prompt
-					// to talk about, so say what happened instead.
-					if (version != null && head != null && version !== head) {
-						sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
-					}
-				}}
-			/>
-		</div>
-	{/if}
-{/key}
+{#if app}
+	<AppRenderTrustGate
+		workspace={$workspaceStore ?? ''}
+		path={page.params.path ?? ''}
+	>
+		{#key redraw}
+			<div class="h-full">
+				<AppEditor
+					ownsPageHeader
+					{fromHub}
+					onSavedNewAppPath={(url) => {
+						goto(`/apps/edit/${url}`)
+						if (app) {
+							app.path = url
+						}
+					}}
+					{onRestore}
+					summary={app.summary}
+					app={app.value}
+					labels={app.labels}
+					icon={asAppIcon(app.icon)}
+					{deployedBaseline}
+					newPath={app.value?.draft_path ?? app.path}
+					path={page.params.path ?? ''}
+					bind:policy={app.policy}
+					bind:savedApp
+					{diffDrawer}
+					version={app.versions ? app.versions[app.versions.length - 1] : undefined}
+					newApp={isNewApp}
+					replaceStateFn={(path) => replaceState(path, page.state)}
+					gotoFn={(path, opt) => goto(path, opt)}
+					onResetToDeployed={reloadDeployed}
+					{loadedFromDraft}
+					othersDraftsCount={otherDraftsUsers.length}
+					onOpenOthersDrafts={() => (othersModalOpen = true)}
+					onDeploy={({ version, head, headBy, headAt }) => {
+						// The editor stays open across a deploy and pins what it wrote onto the value
+						// itself. Keep that as the prompt's base while this deploy is the head, so
+						// the pair still describes the draft the next edit starts; a raced deploy
+						// leaves it unknown, or the pair would differ and open the prompt on the
+						// draft this deploy consumed.
+						draftBaseVersion = version != null && version === head ? String(version) : undefined
+						draftSavedAt = undefined
+						if (head != null) {
+							// Named by whoever deployed the head, not by the page load's author.
+							deployedHeadVersion = String(head)
+							deployedBy = headBy
+							deployedAt = headAt
+						}
+						// Another deploy landed on top of this one: there is no draft for the prompt
+						// to talk about, so say what happened instead.
+						if (version != null && head != null && version !== head) {
+							sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
+						}
+					}}
+				/>
+			</div>
+		{/key}
+	</AppRenderTrustGate>
+{/if}
