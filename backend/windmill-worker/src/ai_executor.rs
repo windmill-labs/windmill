@@ -800,6 +800,31 @@ pub async fn handle_ai_agent_job(
     let summary = module.summary.clone();
 
     let module_value = module.get_value()?;
+    let linked_agent = |value: &FlowModuleValue| match value {
+        FlowModuleValue::AIAgent { agent, .. } => agent.clone(),
+        _ => None,
+    };
+    let parent_link = match direct_parent_job_flow_step_id.as_deref() {
+        Some(parent_id) if direct_parent_job_kind == JobKind::AIAgent => {
+            find_module_by_id(&value.modules, parent_id)?
+                .and_then(|parent| parent.get_value().ok())
+                .and_then(|parent| linked_agent(&parent))
+        }
+        _ => None,
+    };
+    // A nested tool's spend is filed under the step that called it.
+    let caller_path = match job.runnable_path().rsplit_once("/tools/") {
+        Some((caller, _)) if direct_parent_job_kind == JobKind::AIAgent => caller,
+        _ => job.runnable_path(),
+    };
+    let spend_line = SpendLine {
+        caller_path: caller_path.to_string(),
+        flow_job_id,
+        agent: saved_agent_of(
+            linked_agent(&module_value).or(parent_link).as_deref(),
+            job.runnable_path(),
+        ),
+    };
     if let FlowModuleValue::AIDecision { .. } = module_value {
         return handle_ai_decision(
             conn,
@@ -807,6 +832,7 @@ pub async fn handle_ai_agent_job(
             job,
             &local_args,
             direct_parent_job_kind == JobKind::AIAgent,
+            &spend_line,
             canceled_by,
             mem_peak,
             occupancy_metrics,
@@ -1311,7 +1337,16 @@ pub async fn handle_ai_agent_job(
     // Every exit, a park included: each segment records only what it spent.
     if let Some(usage) = spend.segment.take() {
         let model = args.provider.get_model();
-        record_ai_spend(db, job, &args.provider, model, usage, spend.requests).await;
+        record_ai_spend(
+            db,
+            job,
+            &spend_line,
+            &args.provider,
+            model,
+            usage,
+            spend.requests,
+        )
+        .await;
     }
 
     let format_cancel_info = |cb: &Option<CanceledBy>| {
@@ -1639,12 +1674,79 @@ impl AgentSpend {
     }
 }
 
+/// The line of the AI usage a step's spend is filed under. Its step is resolved only when there
+/// is spend to record, since that takes a walk up the job's parents.
+struct SpendLine {
+    caller_path: String,
+    flow_job_id: Uuid,
+    agent: String,
+}
+
+/// The step a job's spend is filed under: its path without the segments the flow engine adds for
+/// each loop iteration and branch, so a step in a loop is one line rather than one per iteration.
+/// Only segments that are such a job's own are dropped: a flow named like one keeps its name.
+async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
+    lazy_static::lazy_static! {
+        static ref ITERATION: regex::Regex =
+            regex::Regex::new(r"/(loop|forloop|branchone|branchall)-\d+/").unwrap();
+    }
+    if !ITERATION.is_match(step_path) {
+        return step_path.to_string();
+    }
+    let found = sqlx::query!(
+        r#"WITH RECURSIVE up AS (
+            SELECT id, parent_job, runnable_path, 0 AS depth FROM v2_job WHERE id = $1
+            UNION ALL
+            SELECT p.id, p.parent_job, p.runnable_path, up.depth + 1
+            FROM up JOIN v2_job p ON p.id = up.parent_job
+            WHERE starts_with(up.runnable_path, p.runnable_path || '/')
+                AND substr(up.runnable_path, length(p.runnable_path) + 2)
+                    ~ '^(loop|forloop|branchone|branchall)-[0-9]+$'
+        )
+        SELECT (SELECT runnable_path FROM up WHERE depth = 0) AS inner_path,
+            (SELECT runnable_path FROM up ORDER BY depth DESC LIMIT 1) AS outer_path"#,
+        flow_job_id
+    )
+    .fetch_one(db)
+    .await;
+    match found {
+        Ok(row) => match (row.inner_path, row.outer_path) {
+            (Some(inner), Some(outer)) if step_path.starts_with(&format!("{inner}/")) => {
+                format!("{outer}{}", &step_path[inner.len()..])
+            }
+            _ => step_path.to_string(),
+        },
+        Err(e) => {
+            tracing::error!("Failed to resolve the usage step of {step_path}: {e}");
+            step_path.to_string()
+        }
+    }
+}
+
+/// The saved agent a step's spend is filed under: its own link, else its calling agent's for a
+/// nested tool, else the agent a run of a saved agent on its own is named after.
+fn saved_agent_of(link: Option<&str>, step_path: &str) -> String {
+    if let Some(link) = link {
+        return link
+            .trim_start_matches("$res:")
+            .trim_start_matches("res://")
+            .to_string();
+    }
+    let root = format!("/{}", windmill_common::flows::AGENT_STEP_ID);
+    step_path
+        .match_indices(&root)
+        .find(|(i, _)| matches!(step_path[i + root.len()..].chars().next(), None | Some('/')))
+        .map(|(i, _)| step_path[..i].trim_end_matches(".chat").to_string())
+        .unwrap_or_default()
+}
+
 /// Adds tokens to the workspace's AI usage, attributed to the user the job runs as. Only a step
 /// on the workspace models counts: a step's own resource is a key and a model the AI settings
 /// neither manage nor price, so its spend does not belong in their usage.
 async fn record_ai_spend(
     db: &DB,
     job: &MiniPulledJob,
+    line: &SpendLine,
     provider: &ProviderWithResource,
     model: &str,
     usage: TokenUsage,
@@ -1663,7 +1765,14 @@ async fn record_ai_spend(
     else {
         return;
     };
-    let rows = HashMap::from([((kind, model.to_string(), String::new()), totals)]);
+    let key = windmill_ai::usage::UsageKey {
+        provider: kind,
+        model: model.to_string(),
+        session_id: String::new(),
+        step: usage_step(db, &line.caller_path, line.flow_job_id).await,
+        agent: line.agent.clone(),
+    };
+    let rows = HashMap::from([(key, totals)]);
     if let Err(e) = windmill_ai::usage::record_token_usage(
         db,
         &job.workspace_id,
@@ -3301,6 +3410,7 @@ async fn handle_ai_decision(
     job: &MiniPulledJob,
     local_args: &HashMap<String, Box<RawValue>>,
     as_tool: bool,
+    spend_line: &SpendLine,
     canceled_by: &mut Option<CanceledBy>,
     mem_peak: &mut i32,
     occupancy_metrics: &mut OccupancyMetrics,
@@ -3341,7 +3451,7 @@ async fn handle_ai_decision(
     .await?;
     if let Some(usage) = result.usage.clone() {
         let model = decision_model(&args.provider.kind, args.provider.get_model());
-        record_ai_spend(db, job, &args.provider, model, usage, 1).await;
+        record_ai_spend(db, job, spend_line, &args.provider, model, usage, 1).await;
     }
     windmill_common::feature_usage::log_feature_usage(
         "ai_decision",
@@ -3720,6 +3830,24 @@ mod tests {
         let action = &json["messages"][0]["agent_action"];
         assert_eq!(action["type"], "tool_call");
         assert_eq!(action["function_name"], "list_payouts");
+    }
+
+    #[test]
+    fn saved_agent_of_names_the_agent_a_step_ran_as() {
+        assert_eq!(
+            saved_agent_of(Some("$res:u/a/triage"), "f/flow/step"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_agent_root"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage.chat/__wm_agent_root/tools/helper"),
+            "u/a/triage"
+        );
+        assert_eq!(saved_agent_of(None, "f/flow/step/tools/helper"), "");
+        assert_eq!(saved_agent_of(None, "f/flow/__wm_agent_root_x"), "");
     }
 
     /// Over 64 characters OpenAI rejects the key outright, which costs a wasted round

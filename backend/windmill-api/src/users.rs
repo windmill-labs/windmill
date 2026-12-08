@@ -657,6 +657,48 @@ async fn update_username_in_workpsace<'c>(
     .execute(&mut **tx)
     .await?;
 
+    // AI usage follows the runs it came from. Merged rather than updated in place: a job that
+    // was already running records under the old path after this, so an update could collide
+    // with a row under the new one and fail the rename. One statement, so the rows merged are
+    // exactly the rows deleted: a job adding to an old row in between would otherwise be lost.
+    sqlx::query!(
+        r#"WITH moved AS (
+            DELETE FROM ai_token_usage
+            WHERE workspace_id = $3
+                AND (starts_with(step, 'u/' || $2 || '/') OR starts_with(agent, 'u/' || $2 || '/'))
+            RETURNING workspace_id, day, email, provider, model, session_id, source, step, agent,
+                input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+                reported_cost_nano_usd, requests
+         )
+         INSERT INTO ai_token_usage (workspace_id, day, email, provider, model, session_id,
+            source, step, agent, input_tokens, cache_read_tokens, cache_write_tokens,
+            output_tokens, reported_cost_nano_usd, requests)
+         SELECT workspace_id, day, email, provider, model, session_id, source,
+            REGEXP_REPLACE(step, '^u/' || $2 || '/', 'u/' || $1 || '/'),
+            REGEXP_REPLACE(agent, '^u/' || $2 || '/', 'u/' || $1 || '/'),
+            input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+            reported_cost_nano_usd, requests
+         FROM moved
+         ON CONFLICT (workspace_id, day, email, provider, model, session_id, source, step, agent)
+         DO UPDATE SET
+            input_tokens = ai_token_usage.input_tokens + EXCLUDED.input_tokens,
+            cache_read_tokens = ai_token_usage.cache_read_tokens + EXCLUDED.cache_read_tokens,
+            cache_write_tokens = ai_token_usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
+            output_tokens = ai_token_usage.output_tokens + EXCLUDED.output_tokens,
+            reported_cost_nano_usd = CASE
+                WHEN EXCLUDED.reported_cost_nano_usd IS NULL
+                    THEN ai_token_usage.reported_cost_nano_usd
+                ELSE COALESCE(ai_token_usage.reported_cost_nano_usd, 0)
+                    + EXCLUDED.reported_cost_nano_usd
+            END,
+            requests = ai_token_usage.requests + EXCLUDED.requests"#,
+        new_username,
+        old_username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?;
+
     sqlx::query!(
         r#"UPDATE v2_job SET trigger = REGEXP_REPLACE(trigger,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(trigger, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,

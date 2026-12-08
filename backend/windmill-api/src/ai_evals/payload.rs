@@ -335,9 +335,11 @@ async fn agent_step_job(db: &DB, w_id: &str, flow_job: Uuid) -> Result<Option<Uu
         .as_ref()
         .and_then(|m| m.as_array())
         .and_then(|modules| {
-            modules
-                .iter()
-                .find(|m| m.get("id").and_then(|i| i.as_str()) == Some(AGENT_NODE_ID))
+            modules.iter().find(|m| {
+                m.get("id")
+                    .and_then(|i| i.as_str())
+                    .is_some_and(|id| id == AGENT_NODE_ID || id == LEGACY_AGENT_NODE_ID)
+            })
         })
         .and_then(|m| m.get("job"))
         .and_then(|j| j.as_str())
@@ -404,7 +406,13 @@ fn render_run(run: &EvalRunPayload) -> String {
 }
 
 /// Module id of a scorer inside a scoring job. `assign_scorer_ids` keeps ids to
-/// `[A-Za-z0-9_]`, so this is a valid identifier.
+/// `[A-Za-z0-9_]`, so this is a valid identifier. The AI usage panel names a judge's line by its
+/// prefix.
 pub(crate) fn scorer_module_id(scorer_id: &str) -> String {
+    format!("__wm_eval_judge_{}", scorer_id)
+}
+
+/// A scorer's module id in runs launched before it was renamed, which are still read back.
+pub(crate) fn legacy_scorer_module_id(scorer_id: &str) -> String {
     format!("s_{}", scorer_id)
 }

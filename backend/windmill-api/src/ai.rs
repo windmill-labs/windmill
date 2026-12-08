@@ -50,7 +50,7 @@ use windmill_ai::request_overrides::{
 };
 use windmill_ai::retry::{send_error, send_with_retries};
 use windmill_ai::types::{OpenAIContent, OpenAIMessage};
-use windmill_ai::usage::{record_token_usage, UsageTotals};
+use windmill_ai::usage::{record_token_usage, UsageKey, UsageTotals};
 use windmill_ai::vertex_workload_identity::{
     check_vertex_base_url, exchange_oidc_token, GcpAccessToken, VertexWorkloadIdentity,
 };
@@ -1536,7 +1536,7 @@ async fn record_ai_usage(
 ) -> Result<StatusCode> {
     // Pre-sum duplicate keys: two rows hitting the same conflict target in a single
     // INSERT error out ("cannot affect row a second time").
-    let mut agg: HashMap<(String, String, String), UsageTotals> = HashMap::new();
+    let mut agg: HashMap<UsageKey, UsageTotals> = HashMap::new();
     for e in payload.events.into_iter().take(MAX_AI_USAGE_EVENTS) {
         if AIProvider::try_from(e.provider.as_str()).is_err()
             || !is_model_shaped(&e.model, 255)
@@ -1545,7 +1545,12 @@ async fn record_ai_usage(
             continue;
         }
         let totals = agg
-            .entry((e.provider, e.model, e.session_id))
+            .entry(UsageKey {
+                provider: e.provider,
+                model: e.model,
+                session_id: e.session_id,
+                ..Default::default()
+            })
             .or_insert_with(UsageTotals::default);
         totals.input += e.input_tokens.clamp(0, MAX_TOKENS_PER_EVENT);
         totals.cache_read += e.cache_read_tokens.clamp(0, MAX_TOKENS_PER_EVENT);
@@ -1578,6 +1583,11 @@ struct ListAIUsageQuery {
 #[derive(Serialize)]
 struct AITokenUsageBucket {
     key: String,
+    /// `chat` or `agent`: grouped by agent, a chat row has no step.
+    source: String,
+    /// Grouped by agent, the key is the step and this the saved agent it ran as, empty for an
+    /// inline step. Empty for every other grouping.
+    agent: String,
     provider: String,
     model: String,
     input_tokens: i64,
@@ -1627,7 +1637,7 @@ async fn list_ai_usage(
     if !matches!(query.source.as_deref(), None | Some("chat" | "agent")) {
         return Err(Error::BadRequest("Unsupported source".to_string()));
     }
-    if !matches!(group_by, "day" | "user" | "model") {
+    if !matches!(group_by, "day" | "user" | "model" | "agent") {
         return Err(Error::BadRequest(format!(
             "Unsupported group_by: {}",
             group_by
@@ -1647,8 +1657,11 @@ async fn list_ai_usage(
             (CASE $3::text
                 WHEN 'day' THEN day::text
                 WHEN 'user' THEN email
+                WHEN 'agent' THEN step
                 ELSE ''
             END) AS "key!",
+            source AS "source!",
+            (CASE WHEN $3::text = 'agent' THEN agent ELSE '' END) AS "agent!",
             provider AS "provider!",
             model AS "model!",
             SUM(input_tokens)::bigint AS "input_tokens!",
@@ -1661,7 +1674,7 @@ async fn list_ai_usage(
          WHERE workspace_id = $1 AND day > CURRENT_DATE - $2::int
             AND ($5::text IS NULL OR email = $5)
             AND ($6::text IS NULL OR source = $6)
-         GROUP BY 1, provider, model, reported_cost_nano_usd IS NULL
+         GROUP BY 1, 2, 3, provider, model, reported_cost_nano_usd IS NULL
          ORDER BY SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens) DESC
          LIMIT $4"#,
         &w_id,

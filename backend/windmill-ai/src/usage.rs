@@ -36,8 +36,18 @@ impl TokenUsage {
     }
 }
 
-/// Add usage to the workspace's accumulator, keyed by `(provider, model, session_id)`.
-/// `source` is `chat` or `agent`. Performs no authorization: the caller MUST have
+/// What one accumulator row is for, within a workspace, user, day and source. `step` is the
+/// path of an agent step's job and `agent` the saved agent it ran as; both empty for the chat.
+#[derive(PartialEq, Eq, Hash, Default)]
+pub struct UsageKey {
+    pub provider: String,
+    pub model: String,
+    pub session_id: String,
+    pub step: String,
+    pub agent: String,
+}
+
+/// Add usage to the workspace's accumulator. `source` is `chat` or `agent`. Performs no authorization: the caller MUST have
 /// authenticated `email` as a member of `w_id` (the request's own user, or the user a
 /// job runs as), never taken either from a request body.
 pub async fn record_token_usage(
@@ -45,7 +55,7 @@ pub async fn record_token_usage(
     w_id: &str,
     email: &str,
     source: &str,
-    rows: HashMap<(String, String, String), UsageTotals>,
+    rows: HashMap<UsageKey, UsageTotals>,
 ) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -53,16 +63,20 @@ pub async fn record_token_usage(
     let mut providers = Vec::with_capacity(rows.len());
     let mut models = Vec::with_capacity(rows.len());
     let mut session_ids = Vec::with_capacity(rows.len());
+    let mut steps = Vec::with_capacity(rows.len());
+    let mut agents = Vec::with_capacity(rows.len());
     let mut inputs = Vec::with_capacity(rows.len());
     let mut cache_reads = Vec::with_capacity(rows.len());
     let mut cache_writes = Vec::with_capacity(rows.len());
     let mut outputs = Vec::with_capacity(rows.len());
     let mut reported_costs: Vec<Option<i64>> = Vec::with_capacity(rows.len());
     let mut requests = Vec::with_capacity(rows.len());
-    for ((provider, model, session_id), totals) in rows {
-        providers.push(provider);
-        models.push(model);
-        session_ids.push(session_id);
+    for (key, totals) in rows {
+        providers.push(key.provider);
+        models.push(key.model);
+        session_ids.push(key.session_id);
+        steps.push(key.step);
+        agents.push(key.agent);
         inputs.push(totals.input);
         cache_reads.push(totals.cache_read);
         cache_writes.push(totals.cache_write);
@@ -73,11 +87,12 @@ pub async fn record_token_usage(
 
     sqlx::query!(
         "INSERT INTO ai_token_usage (workspace_id, email, source, provider, model, session_id, \
-            input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, \
+            step, agent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, \
             reported_cost_nano_usd, requests)
-         SELECT $1, $2, $3, * FROM UNNEST($4::text[], $5::text[], $6::text[], $7::bigint[], \
-            $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[])
-         ON CONFLICT (workspace_id, day, email, provider, model, session_id, source)
+         SELECT $1, $2, $3, * FROM UNNEST($4::text[], $5::text[], $6::text[], $7::text[], \
+            $8::text[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[], \
+            $14::bigint[])
+         ON CONFLICT (workspace_id, day, email, provider, model, session_id, source, step, agent)
          DO UPDATE SET
             input_tokens = ai_token_usage.input_tokens + EXCLUDED.input_tokens,
             cache_read_tokens = ai_token_usage.cache_read_tokens + EXCLUDED.cache_read_tokens,
@@ -97,6 +112,8 @@ pub async fn record_token_usage(
         &providers,
         &models,
         &session_ids,
+        &steps,
+        &agents,
         &inputs,
         &cache_reads,
         &cache_writes,

@@ -6,11 +6,17 @@
 	import Select from '../select/Select.svelte'
 	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../common/toggleButton-v2/ToggleButton.svelte'
+	import { Button, Drawer, DrawerContent } from '../common'
+	import ListRow from '../common/listRow/ListRow.svelte'
+	import TextInput from '../text_input/TextInput.svelte'
 	import { resource } from 'runed'
 	import Tooltip from '../meltComponents/Tooltip.svelte'
 	import DataTable from '../table/DataTable.svelte'
 	import Head from '../table/Head.svelte'
 	import Cell from '../table/Cell.svelte'
+	import RowIcon from '../common/table/RowIcon.svelte'
+	import { ChevronDown, ChevronRight, History, MessageSquare } from 'lucide-svelte'
+	import { describeAgent, describeStep, useOf, type LineInfo, type LineKind } from './aiUsageLines'
 
 	// Workspace and rates are both passed in rather than read from a store: the
 	// settings component that mounts this one also serves the instance scope, and
@@ -26,12 +32,18 @@
 		scope?: 'workspace' | 'self'
 	} = $props()
 
-	type GroupBy = 'day' | 'user' | 'model'
+	type GroupBy = 'day' | 'user' | 'model' | 'agent'
 	type Source = 'all' | 'chat' | 'agent'
+
+	/** Lines the card lists before "Show all" hands the rest to the drawer. */
+	const CARD_LINES = 6
 
 	let days = $state(30)
 	let groupBy = $state<GroupBy>('day')
 	let source = $state<Source>('all')
+	let drawerOpen = $state(false)
+	let search = $state('')
+	let expanded = $state<Record<string, boolean>>({})
 
 	const rangeOptions = [
 		{ label: 'Last 7 days', value: 7 },
@@ -55,12 +67,14 @@
 
 	// The API groups by (dimension, provider, model) so every bucket resolves to a
 	// single rate; the table folds those back into one line per dimension value.
-	type Bucket = ModelSpend & { key: string; requests: number }
+	type Bucket = ModelSpend & { key: string; agent: string; chat: boolean; requests: number }
 
 	function toSpend(bucket: AITokenUsageBucket): Bucket {
 		return {
-			// Grouping by model has no separate dimension — the model is the key.
+			// Grouping by model has no separate dimension: the model is the key.
 			key: groupBy === 'model' ? `${bucket.provider}/${bucket.model}` : bucket.key || '—',
+			agent: bucket.agent,
+			chat: bucket.source === 'chat',
 			requests: bucket.requests,
 			provider: bucket.provider,
 			model: bucket.model,
@@ -78,9 +92,12 @@
 	}
 
 	let priced = $derived(priceSpend((usage.current?.buckets ?? []).map(toSpend), modelPricing))
+	type PricedBucket = (typeof priced.rows)[number]
 
-	type Row = {
+	type Line = Omit<Partial<LineInfo>, 'kind'> & {
+		kind?: LineKind | 'session'
 		key: string
+		name: string
 		cost: number | undefined
 		/** Every model behind this line was billed back by its provider, so the
 		 * figure is an invoice rather than an estimate. A line mixing sources — or
@@ -90,6 +107,86 @@
 		tokensIn: number
 		tokensOut: number
 		requests: number
+		/** Where a saved agent ran, each its own line. */
+		uses: Line[]
+	}
+
+	function fold(rows: PricedBucket[], keyOf: (row: PricedBucket) => string): Line[] {
+		const byKey = new Map<string, Line>()
+		for (const row of rows) {
+			const key = keyOf(row)
+			const line = byKey.get(key) ?? {
+				key,
+				name: key,
+				cost: undefined,
+				reported: true,
+				tokensIn: 0,
+				tokensOut: 0,
+				requests: 0,
+				uses: []
+			}
+			line.tokensIn += row.tokens.input + row.tokens.cacheRead + row.tokens.cacheWrite
+			line.tokensOut += row.tokens.output
+			line.requests += row.requests
+			if (row.cost !== undefined) {
+				line.cost = (line.cost ?? 0) + row.cost
+			}
+			line.reported &&= row.source === 'reported'
+			byKey.set(key, line)
+		}
+		return [...byKey.values()].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
+	}
+
+	// A saved agent is one line, whatever ran as it; any other step is a line of its own.
+	const agentLineKey = (row: PricedBucket) => (row.agent ? `agent:${row.agent}` : row.key)
+
+	let lines = $derived.by((): Line[] => {
+		if (groupBy !== 'agent') return fold(priced.rows, (row) => row.key)
+		const steps = priced.rows.filter((row) => !row.chat)
+		// A session has no step to break its spend down by, so all of them are one line.
+		const sessions = fold(
+			priced.rows.filter((row) => row.chat),
+			() => 'AI sessions'
+		).map((line) => ({
+			...line,
+			kind: 'session' as const,
+			title: 'AI sessions',
+			subtitle: 'All sessions, not split by agent'
+		}))
+		const agents = fold(steps, agentLineKey).map((line) => {
+			const members = steps.filter((row) => agentLineKey(row) === line.key)
+			const agent = members[0]?.agent
+			if (!agent) return { ...line, ...describeStep(line.key) }
+			const uses = fold(members, (row) => useOf(row.key)).map((use) => ({
+				...use,
+				...describeStep(use.key)
+			}))
+			return { ...line, ...describeAgent(agent), uses }
+		})
+		return [...sessions, ...agents].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
+	})
+
+	let cardLines = $derived(lines.slice(0, CARD_LINES))
+	let drawerLines = $derived.by(() => {
+		const needle = search.trim().toLowerCase()
+		const hit = (line: Line) =>
+			[line.title, line.subtitle, line.name].some((text) => text?.toLowerCase().includes(needle))
+		return needle ? lines.filter((line) => hit(line) || line.uses.some(hit)) : lines
+	})
+
+	// The icons workspace lists draw for these items: evaluations and their judges run as the agent.
+	const KIND_ROW_ICON: Record<LineKind, 'agent' | 'flow'> = {
+		agent: 'agent',
+		step: 'flow',
+		eval: 'agent',
+		judge: 'agent',
+		preview: 'flow'
+	}
+
+	function formatCost(line: Pick<Line, 'cost' | 'reported'>): string {
+		return line.cost === undefined
+			? 'no rate'
+			: `${line.reported ? '' : '~'}${formatUsd(line.cost)}`
 	}
 
 	// Only a 403 on the workspace scope is a permission problem; reading your own
@@ -109,32 +206,108 @@
 		priced.rows.some((row) => row.cost !== undefined && row.source !== 'reported')
 	)
 
-	let rows = $derived.by(() => {
-		const byKey = new Map<string, Row>()
-		for (const row of priced.rows) {
-			const existing = byKey.get(row.key) ?? {
-				key: row.key,
-				cost: undefined,
-				reported: true,
-				tokensIn: 0,
-				tokensOut: 0,
-				requests: 0
-			}
-			existing.tokensIn += row.tokens.input + row.tokens.cacheRead + row.tokens.cacheWrite
-			existing.tokensOut += row.tokens.output
-			existing.requests += row.requests
-			if (row.cost !== undefined) {
-				existing.cost = (existing.cost ?? 0) + row.cost
-			}
-			existing.reported &&= row.source === 'reported'
-			byKey.set(row.key, existing)
-		}
-		return [...byKey.values()].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
-	})
-
 	const agentsNote =
-		'Agents counts AI agent and decision steps on these workspace models, including saved agents and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted.'
+		'Agents counts AI agent and decision steps on these workspace models, including saved agents, their evaluations and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted.'
 </script>
+
+{#snippet usageTable(shown: Line[], inDrawer: boolean)}
+	<DataTable size="sm" noBorder={false} rounded={true}>
+		<Head>
+			<tr>
+				<Cell head first>{groupBy}</Cell>
+				<Cell head numeric>In</Cell>
+				<Cell head numeric>Out</Cell>
+				<Cell head numeric>Requests</Cell>
+				<Cell head numeric last={!inDrawer}>
+					<span class="inline-flex flex-row items-center gap-1">
+						Cost
+						<Tooltip small placement="left">
+							{#snippet text()}
+								A cost marked ~ is estimated from this workspace's model rates. A cost without one
+								was returned by the provider's API for those requests, and is used as is. "no rate"
+								means the model has no price set, so its spend stays out of the total.
+							{/snippet}
+						</Tooltip>
+					</span>
+				</Cell>
+				{#if inDrawer}
+					<Cell head last><span class="sr-only">Runs</span></Cell>
+				{/if}
+			</tr>
+		</Head>
+		<tbody>
+			{#each shown as line (line.key)}
+				{@render lineRow(line, inDrawer, false)}
+				{#if inDrawer && (expanded[line.key] || (search.trim() !== '' && line.uses.length > 0))}
+					{#each line.uses as use (use.key)}
+						{@render lineRow(use, inDrawer, true)}
+					{/each}
+				{/if}
+			{/each}
+		</tbody>
+	</DataTable>
+{/snippet}
+
+{#snippet lineRow(line: Line, inDrawer: boolean, nested: boolean)}
+	{@const lineTitle = line.title ?? line.name}
+	<tr class="border-b last:border-b-0 {nested ? 'bg-surface-secondary' : ''}">
+		<Cell first class="max-w-md">
+			<div class="flex flex-row items-center gap-2 min-w-0 {nested ? 'pl-8' : ''}">
+				{#if inDrawer && !nested}
+					{#if line.uses.length > 0}
+						<Button
+							variant="subtle"
+							unifiedSize="xs"
+							iconOnly
+							startIcon={{ icon: expanded[line.key] ? ChevronDown : ChevronRight }}
+							title={expanded[line.key] ? 'Hide where it ran' : 'Show where it ran'}
+							onclick={() => (expanded[line.key] = !expanded[line.key])}
+						/>
+					{:else}
+						<span class="w-5 shrink-0"></span>
+					{/if}
+				{/if}
+				<ListRow class="p-0 grow min-w-0">
+					{#snippet icon()}
+						{#if line.kind === 'session'}
+							<MessageSquare size={14} class="text-secondary" />
+						{:else if line.kind}
+							<RowIcon kind={KIND_ROW_ICON[line.kind]} size={14} />
+						{/if}
+					{/snippet}
+					{#snippet title()}
+						{#if line.href}
+							<a href={line.href} class="truncate font-semibold text-emphasis hover:underline"
+								>{lineTitle}</a
+							>
+						{:else}
+							<span class="truncate font-semibold text-emphasis">{lineTitle}</span>
+						{/if}
+					{/snippet}
+					{#snippet subtitle()}{line.subtitle}{/snippet}
+				</ListRow>
+			</div>
+		</Cell>
+		<Cell numeric class="tabular-nums text-secondary">{formatTokenCount(line.tokensIn)}</Cell>
+		<Cell numeric class="tabular-nums text-secondary">{formatTokenCount(line.tokensOut)}</Cell>
+		<Cell numeric class="tabular-nums text-secondary">{line.requests}</Cell>
+		<Cell numeric last={!inDrawer} class="tabular-nums text-primary">{formatCost(line)}</Cell>
+		{#if inDrawer}
+			<Cell last>
+				{#if line.runs}
+					<Button
+						variant="subtle"
+						unifiedSize="xs"
+						iconOnly
+						startIcon={{ icon: History }}
+						href={`/runs/${line.runs}`}
+						title="See the runs"
+					/>
+				{/if}
+			</Cell>
+		{/if}
+	</tr>
+{/snippet}
 
 <SettingCard
 	label={scope === 'self' ? `Your AI usage in ${workspace}` : 'AI usage'}
@@ -143,7 +316,7 @@
 		: "Token spend across this workspace's AI sessions and agents."}
 	tooltip={scope === 'self'
 		? `${agentsNote} Costs are estimated from the workspace's model rates unless the provider reported one.`
-		: `Grouped by day, user or model. ${agentsNote} Costs are estimated from the workspace's effective model rates unless the provider reported one.`}
+		: `Grouped by day, user, model or agent. ${agentsNote} Costs are estimated from the workspace's effective model rates unless the provider reported one.`}
 >
 	<div class="flex flex-col gap-3">
 		<div class="flex flex-row items-center justify-between gap-3 flex-wrap">
@@ -158,6 +331,7 @@
 							<ToggleButton value="user" label="By user" {item} />
 						{/if}
 						<ToggleButton value="model" label="By model" {item} />
+						<ToggleButton value="agent" label="By agent" {item} />
 					{/snippet}
 				</ToggleButtonGroup>
 				<ToggleButtonGroup noWFull bind:selected={source}>
@@ -168,7 +342,7 @@
 					{/snippet}
 				</ToggleButtonGroup>
 			</div>
-			{#if !usage.loading && !usage.error && rows.length > 0}
+			{#if !usage.loading && !usage.error && lines.length > 0}
 				<div
 					class="flex flex-row items-baseline gap-2"
 					title={priced.hasUnpriced
@@ -193,7 +367,7 @@
 			<p class="text-xs text-tertiary">Loading…</p>
 		{:else if usage.error}
 			<p class="text-xs text-tertiary">{usageError(usage.error)}</p>
-		{:else if rows.length === 0}
+		{:else if lines.length === 0}
 			<p class="text-xs text-tertiary">No AI usage recorded in this period.</p>
 		{:else}
 			{#if usage.current?.truncated}
@@ -202,47 +376,40 @@
 					group differently to see the rest.
 				</p>
 			{/if}
-			<DataTable size="sm" noBorder={false} rounded={true}>
-				<Head>
-					<tr>
-						<Cell head first>{groupBy}</Cell>
-						<Cell head numeric>In</Cell>
-						<Cell head numeric>Out</Cell>
-						<Cell head numeric>Requests</Cell>
-						<Cell head numeric last>
-							<span class="inline-flex flex-row items-center gap-1">
-								Cost
-								<Tooltip small placement="left">
-									{#snippet text()}
-										A cost marked ~ is estimated from this workspace's model rates. A cost without
-										one was returned by the provider's API for those requests, and is used as is.
-										"no rate" means the model has no price set, so its spend stays out of the total.
-									{/snippet}
-								</Tooltip>
-							</span>
-						</Cell>
-					</tr>
-				</Head>
-				<tbody>
-					{#each rows as row (row.key)}
-						<tr class="border-b last:border-b-0">
-							<Cell first class="font-mono truncate max-w-xs text-primary">{row.key}</Cell>
-							<Cell numeric class="tabular-nums text-secondary"
-								>{formatTokenCount(row.tokensIn)}</Cell
-							>
-							<Cell numeric class="tabular-nums text-secondary"
-								>{formatTokenCount(row.tokensOut)}</Cell
-							>
-							<Cell numeric class="tabular-nums text-secondary">{row.requests}</Cell>
-							<Cell numeric last class="tabular-nums text-primary">
-								{row.cost === undefined
-									? 'no rate'
-									: `${row.reported ? '' : '~'}${formatUsd(row.cost)}`}
-							</Cell>
-						</tr>
-					{/each}
-				</tbody>
-			</DataTable>
+			{@render usageTable(cardLines, false)}
+			{#if lines.length > CARD_LINES || groupBy === 'agent'}
+				<div class="flex justify-center">
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						onclick={() => {
+							search = ''
+							drawerOpen = true
+						}}
+					>
+						{lines.length > CARD_LINES ? `Show all ${lines.length} lines` : 'Show details'}
+					</Button>
+				</div>
+			{/if}
 		{/if}
 	</div>
 </SettingCard>
+
+<Drawer bind:open={drawerOpen} size="900px">
+	<DrawerContent
+		title={`AI usage by ${groupBy}, last ${days} days`}
+		on:close={() => (drawerOpen = false)}
+	>
+		<div class="flex flex-col gap-3">
+			<div class="flex flex-row items-center gap-2">
+				<div class="grow">
+					<TextInput bind:value={search} inputProps={{ placeholder: 'Search the lines' }} />
+				</div>
+				<span class="text-xs text-tertiary whitespace-nowrap">
+					{drawerLines.length} of {lines.length} lines
+				</span>
+			</div>
+			{@render usageTable(drawerLines, true)}
+		</div>
+	</DrawerContent>
+</Drawer>

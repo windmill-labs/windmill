@@ -220,19 +220,16 @@ pub(crate) async fn agent_result(
     w_id: &str,
     job_id: Uuid,
 ) -> Result<Option<(Box<RawValue>, bool)>> {
-    match windmill_queue::get_result_and_success_by_id_from_flow(
-        db,
-        w_id,
-        &job_id,
-        AGENT_NODE_ID,
-        None,
-    )
-    .await
-    {
-        Ok(found) => Ok(Some(found)),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
+    for node in [AGENT_NODE_ID, LEGACY_AGENT_NODE_ID] {
+        match windmill_queue::get_result_and_success_by_id_from_flow(db, w_id, &job_id, node, None)
+            .await
+        {
+            Ok(found) => return Ok(Some(found)),
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        }
     }
+    Ok(None)
 }
 
 /// Match each case to the iteration that ran it. The flow engine mints those job ids, so the case
@@ -294,7 +291,12 @@ async fn harvest_flow_scores(db: &DB, w_id: &str, experiment_id: Uuid) -> Result
     case_jobs.dedup();
     let mut modules: Vec<String> = pending
         .iter()
-        .map(|row| scorer_module_id(&row.scorer_id))
+        .flat_map(|row| {
+            [
+                scorer_module_id(&row.scorer_id),
+                legacy_scorer_module_id(&row.scorer_id),
+            ]
+        })
         .collect();
     modules.sort();
     modules.dedup();
@@ -352,6 +354,7 @@ async fn harvest_flow_scores(db: &DB, w_id: &str, experiment_id: Uuid) -> Result
             });
             let result = results
                 .get(&(row.job_id, scorer_module_id(&row.scorer_id)))
+                .or_else(|| results.get(&(row.job_id, legacy_scorer_module_id(&row.scorer_id))))
                 .map(|r| r.as_ref());
             let verdict = settle_verdict(result, row.status.as_deref(), missing);
             verdicts.push((row.ordinal, row.scorer_id.clone(), verdict));

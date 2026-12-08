@@ -24,6 +24,11 @@ use crate::{
     DEFAULT_HUB_BASE_URL, HUB_BASE_URL, PRIVATE_HUB_MIN_VERSION,
 };
 
+/// The id of the single step a saved agent runs as when it runs on its own, as a one-step flow
+/// named after the agent (`<agent path>/__wm_agent_root`, or `<agent path>.chat/...` for a
+/// conversation turn).
+pub const AGENT_STEP_ID: &str = "__wm_agent_root";
+
 #[derive(Deserialize)]
 pub struct HubFlow {
     pub value: FlowValue,
