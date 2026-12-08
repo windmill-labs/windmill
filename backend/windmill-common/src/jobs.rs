@@ -642,10 +642,34 @@ pub async fn check_tag_available_for_workspace_internal(
                 confining.authored(name)
             )));
         } else {
+            // Only the tags this workspace can use: the scopes of the others name other workspaces.
+            let chain = if custom_tags_per_w
+                .specific
+                .values()
+                .any(|t| t.is_fork_scoped())
+            {
+                workspace_with_fork_ancestors(db, w_id).await?
+            } else {
+                chain
+            };
+            let mut available = custom_tags_per_w
+                .global
+                .iter()
+                .cloned()
+                .chain(
+                    custom_tags_per_w
+                        .specific
+                        .iter()
+                        .filter(|(_, t)| t.applies_to_workspace(&chain))
+                        .map(|(name, _)| name.clone()),
+                )
+                .collect::<Vec<_>>();
+            available.sort();
             return Err(error::Error::BadRequest(format!(
-            "Tag {tag} is not included in the allowed CUSTOM_TAGS, which only super admins can go beyond: {:?}",
-            custom_tags_per_w
-        )));
+                "Tag {tag} is not included in the allowed CUSTOM_TAGS, which only super admins can go beyond. \
+                 Custom tags available in workspace {w_id}: {}",
+                available.join(", ")
+            )));
         }
     }
 

@@ -195,6 +195,17 @@ pub const RESERVED_GROUP_NAMES: &[&str] = &[
     "teams",
 ];
 
+/// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
+/// tokens, app themes, groups and custom components). Their owners can write everything Windmill
+/// keeps there, so only an admin may create one.
+pub const RESERVED_FOLDER_NAMES: &[&str] = &[
+    "slack_bot",
+    "teams_bot",
+    "app_themes",
+    "app_groups",
+    "app_custom",
+];
+
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower
 /// than an `i64`: `DateTime` subtraction panics past year 262143, and the `(<n> s)::interval`
 /// the cleanup queries build overflows Postgres' microsecond field.
