@@ -60,22 +60,40 @@ lazy_static::lazy_static! {
 
     /// The settings of `windmill_common::utils::HTTP_CLIENT` (user agent, request timeout,
     /// `FORCE_IPV4`), resolving hosts through [`StorageResolver`].
-    static ref WORKSPACE_STORAGE_HTTP_CLIENT: reqwest::Client = {
-        let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
-        windmill_common::utils::configure_client(reqwest::Client::builder())
-            .dns_resolver(Arc::new(StorageResolver {
-                allowance: WORKSPACE_STORAGE_ALLOWANCE.clone(),
-                proxy_hosts,
-            }))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("windmill/beta")
-            .timeout(std::time::Duration::from_secs(20))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .pool_max_idle_per_host(32)
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
+    static ref WORKSPACE_STORAGE_HTTP_CLIENT: reqwest::Client = workspace_storage_client_builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .expect("Failed to build the workspace storage HTTP client");
+
+    // reqwest's `timeout` also covers a streamed request and response body, so the transfer
+    // clients have none. Their `read_timeout` is a single deadline from send to the response
+    // headers, then renewed each time a response body chunk is handed to the reader, so it also
+    // fires when the reader stops pulling. It can only serve downloads: an upload's response
+    // starts once the whole body is sent.
+    static ref WORKSPACE_STORAGE_DOWNLOAD_HTTP_CLIENT: reqwest::Client =
+        workspace_storage_client_builder()
+            .read_timeout(std::time::Duration::from_secs(120))
             .build()
-            .expect("Failed to build the workspace storage HTTP client")
-    };
+            .expect("Failed to build the workspace storage download HTTP client");
+
+    static ref WORKSPACE_STORAGE_UPLOAD_HTTP_CLIENT: reqwest::Client =
+        workspace_storage_client_builder()
+            .build()
+            .expect("Failed to build the workspace storage upload HTTP client");
+}
+
+fn workspace_storage_client_builder() -> reqwest::ClientBuilder {
+    let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
+    windmill_common::utils::configure_client(reqwest::Client::builder())
+        .dns_resolver(Arc::new(StorageResolver {
+            allowance: WORKSPACE_STORAGE_ALLOWANCE.clone(),
+            proxy_hosts,
+        }))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("windmill/beta")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
 }
 
 /// Whether a client for `resource` would authenticate as the server itself: an S3 resource with
@@ -132,9 +150,24 @@ pub fn check_workspace_storage_url(url: &str) -> error::Result<()> {
 
 /// The client for requests built by hand to a workspace storage endpoint (see
 /// [`check_workspace_storage_url`], which every such request must pass first): it resolves hosts
-/// as [`PublicOnlyConnector`] does and follows no redirect.
+/// as [`PublicOnlyConnector`] does and follows no redirect. Each request must finish within 20
+/// seconds, body included: a request carrying an object's bytes goes through
+/// [`workspace_storage_download_http_client`] or [`workspace_storage_upload_http_client`].
 pub fn workspace_storage_http_client() -> &'static reqwest::Client {
     &WORKSPACE_STORAGE_HTTP_CLIENT
+}
+
+/// [`workspace_storage_http_client`] for a request with no body whose response may be an object:
+/// no total deadline, but ended when no body chunk moves for two minutes, whether the upstream or
+/// the reader stalled.
+pub fn workspace_storage_download_http_client() -> &'static reqwest::Client {
+    &WORKSPACE_STORAGE_DOWNLOAD_HTTP_CLIENT
+}
+
+/// [`workspace_storage_http_client`] for a request whose body may be an object, with no deadline:
+/// the caller sending the body ends a stalled transfer by hanging up.
+pub fn workspace_storage_upload_http_client() -> &'static reqwest::Client {
+    &WORKSPACE_STORAGE_UPLOAD_HTTP_CLIENT
 }
 
 fn private_target_message(host: &str) -> String {
