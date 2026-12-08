@@ -13236,7 +13236,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/RunRetry"
         - name: invisible_to_owner
-          description: ignored unless the path is a hub script: runs of a deployed script are invisible to its owner exactly when it is deployed visible to its runner only; a token scoped to specific runnables asking for the other value is refused
+          description: "make the run invisible to the script owner. For a workspace script (not a hub script), a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18107,7 +18107,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: ignored for a deployed flow: runs of a deployed flow are invisible to its owner exactly when it is deployed visible to its runner only; a token scoped to specific runnables asking for the other value is refused
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18175,7 +18175,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: ignored for a deployed flow: runs of a deployed flow are invisible to its owner exactly when it is deployed visible to its runner only; a token scoped to specific runnables asking for the other value is refused
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18290,7 +18290,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: ignored unless the restarted job is a flow preview: runs of a deployed flow are invisible to its owner exactly when it is deployed visible to its runner only; a token scoped to specific runnables asking for the other value is refused
+          description: "make the restarted run invisible to the flow owner (a restarted flow preview keeps it as sent). For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18372,7 +18372,7 @@ paths:
         - $ref: "#/components/parameters/RunRetry"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: ignored for a deployed script: runs of a deployed script are invisible to its owner exactly when it is deployed visible to its runner only; a token scoped to specific runnables asking for the other value is refused
+          description: "make the run invisible to the script owner. For a deployed script, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean

@@ -668,8 +668,8 @@ async fn caller_of_an_owner_run_keeps_its_tag(db: Pool<Postgres>) -> anyhow::Res
     Ok(())
 }
 
-/// A run's visibility to the script's owner is the deployment's `visible_to_runner_only`,
-/// whichever route started it and whatever the caller sent.
+/// A run of a script deployed visible to its runner only is hidden from its owner whichever route
+/// started it; a caller's own choice counts only for a run that executes as that caller.
 #[sqlx::test(fixtures("base"))]
 async fn runs_take_the_deployed_visibility(db: Pool<Postgres>) -> anyhow::Result<()> {
     let (_server, ws) = server_ws(&db).await?;
@@ -699,6 +699,18 @@ async fn runs_take_the_deployed_visibility(db: Pool<Postgres>) -> anyhow::Result
         json!({}),
     )
     .await?;
+    assert!(queued(&db, &run).await?.3);
+
+    // A run that executes as its caller is still the caller's to hide.
+    deploy(
+        &db,
+        Deployed { on_behalf_of: false, ..plain(323408, "u/test-user/own") },
+    )
+    .await?;
+    let route = "run/p/u/test-user/own?invisible_to_owner=true";
+    let run = post(&ws, "SECRET_TOKEN_2", route, json!({})).await?;
+    assert!(!queued(&db, &run).await?.3);
+    let run = post(&ws, "SECRET_TOKEN_2", "run/p/u/test-user/own", json!({})).await?;
     assert!(queued(&db, &run).await?.3);
     Ok(())
 }

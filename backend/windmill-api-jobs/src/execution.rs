@@ -289,7 +289,7 @@ pub async fn caller_run_args(
         refuse_restricted_run_query(run_query)?;
     }
     if let Some(schema) = schema.as_ref() {
-        deployed_visibility(db, w_id, authed, schema, run_query).await?;
+        deployed_visibility(db, w_id, authed, schema, run_as, run_query).await?;
     }
     if !omits_references(authed, run_as) {
         return Ok(args);
@@ -539,26 +539,33 @@ async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<b
     Ok(runner_only.unwrap_or(false))
 }
 
-/// [`runner_only`] of the flow at `path`, read without the caller's permissions: the caller
-/// MUST have checked that it may run that flow.
-pub async fn flow_runner_only(db: &DB, w_id: &str, path: &str) -> error::Result<bool> {
-    Ok(sqlx::query_scalar!(
-        "SELECT visible_to_runner_only FROM flow WHERE path = $1 AND workspace_id = $2",
-        path,
-        w_id
+/// [`runner_only`] of the flow at `path`, and its on-behalf-of identity (`u/<name>`), read
+/// without the caller's permissions: the caller MUST have checked that it may run that flow.
+pub async fn flow_runner_only(
+    db: &DB,
+    w_id: &str,
+    path: &str,
+) -> error::Result<(bool, Option<String>)> {
+    let row: Option<(Option<bool>, Option<String>)> = sqlx::query_as(
+        "SELECT visible_to_runner_only, on_behalf_of FROM flow WHERE path = $1 AND workspace_id = $2",
     )
+    .bind(path)
+    .bind(w_id)
     .fetch_optional(db)
-    .await?
-    .flatten()
-    .unwrap_or(false))
+    .await?;
+    let (runner_only, on_behalf_of) = row.unwrap_or_default();
+    Ok((runner_only.unwrap_or(false), on_behalf_of))
 }
 
-/// Sets the run's `invisible_to_owner` to the deployment's visibility, whatever the caller sent:
-/// a run of a runnable deployed visible to its runner only stays hidden from its owner, and only
-/// such a run does. A [`restricted_caller`] asking for the other one is refused.
+/// Sets the run's `invisible_to_owner` from the deployment: a run of a runnable deployed visible
+/// to its runner only is hidden from its owner whatever the caller sent. Otherwise a caller the
+/// run executes as may still hide it, but a run executing as the runnable's on-behalf-of identity
+/// (`as_other`) is that identity's, so the caller's choice is ignored. A [`restricted_caller`]
+/// asking for anything but the deployed visibility is refused.
 pub fn apply_deployed_visibility(
     authed: &ApiAuthed,
     runner_only: bool,
+    as_other: bool,
     run_query: &mut RunJobQuery,
 ) -> error::Result<()> {
     let requested = run_query.invisible_to_owner;
@@ -573,7 +580,8 @@ pub fn apply_deployed_visibility(
             }
         )));
     }
-    run_query.invisible_to_owner = Some(runner_only);
+    let hidden_by_caller = !as_other && requested.unwrap_or(false);
+    run_query.invisible_to_owner = Some(runner_only || hidden_by_caller);
     Ok(())
 }
 
@@ -582,10 +590,16 @@ async fn deployed_visibility(
     w_id: &str,
     authed: &ApiAuthed,
     schema: &RunSchema,
+    run_as: Option<&OnBehalfOf>,
     run_query: &mut RunJobQuery,
 ) -> error::Result<()> {
     let runner_only = runner_only(db, w_id, schema).await?;
-    apply_deployed_visibility(authed, runner_only, run_query)
+    apply_deployed_visibility(
+        authed,
+        runner_only,
+        omits_references(authed, run_as),
+        run_query,
+    )
 }
 
 /// The top-level inputs of `schema` declared as a resource (`format: resource-<type>`), by type.
