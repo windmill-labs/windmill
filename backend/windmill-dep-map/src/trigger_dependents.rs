@@ -4,6 +4,7 @@ use chrono::{Duration, Utc};
 use itertools::Itertools;
 use serde_json::value::RawValue;
 use windmill_common::auth::{fetch_authed_from_permissioned_as, is_writer_of_path};
+use windmill_common::db::Authed;
 use windmill_common::error;
 use windmill_common::jobs::JobPayload;
 use windmill_common::runnable_settings::DebouncingSettings;
@@ -51,6 +52,42 @@ struct ImporterOwner {
     runs_as: Option<(String, String)>,
 }
 
+/// Identities resolved during one fan-out, which many importers by the same few authors share.
+/// Dropped with the fan-out, so a membership change is seen by the next deploy.
+#[derive(Default)]
+struct ResolvedIdentities {
+    /// (principal, supplied email) to (username, email) when the principal is still active.
+    principals: HashMap<(String, String), Option<(String, String)>>,
+    trigger: Option<Option<Authed>>,
+}
+
+/// (username, email) of `principal` if it still names an active member, group or superadmin.
+async fn active_principal(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    principal: &str,
+    email: &str,
+) -> error::Result<Option<(String, String)>> {
+    let email = if email.is_empty() {
+        get_email_from_permissioned_as(principal, w_id, db).await?
+    } else {
+        email.to_string()
+    };
+    let authed = match fetch_authed_from_permissioned_as(principal, &email, w_id, db).await {
+        Ok(authed) => authed,
+        Err(error::Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // A `u/` principal resolves only as an enabled member or a superadmin; the other
+    // forms resolve whatever they name, so check they still name someone.
+    let active = match principal.split_once('/') {
+        Some(("u", _)) => true,
+        Some(("g", group)) => group_exists(w_id, group, db).await?,
+        _ => authed.is_admin,
+    };
+    Ok(active.then(|| (authed.username, authed.email)))
+}
+
 /// The identity a relock of `path` runs as, as (`created_by`, email, `permissioned_as`). A relock
 /// processes the importer's code, so it runs as its author, as its first lock did. When the author
 /// is gone or disabled: an app's `on_behalf_of`, else `trigger`, the identity whose deploy queued
@@ -61,34 +98,41 @@ async fn relock_identity(
     path: &str,
     owner: ImporterOwner,
     trigger: &(String, String, String),
+    resolved: &mut ResolvedIdentities,
 ) -> error::Result<Option<(String, String, String)>> {
-    let author = username_to_permissioned_as(&owner.author);
-    let author_email = get_email_from_permissioned_as(&author, w_id, db).await?;
-    for (principal, email) in std::iter::once((author, author_email)).chain(owner.runs_as) {
-        let authed = match fetch_authed_from_permissioned_as(&principal, &email, w_id, db).await {
-            Ok(authed) => authed,
-            Err(error::Error::NotFound(_)) => continue,
-            Err(e) => return Err(e),
+    // The author's email is looked up on a miss, as it is not stored with the version.
+    let author = (username_to_permissioned_as(&owner.author), String::new());
+    for key in std::iter::once(author).chain(owner.runs_as) {
+        let identity = match resolved.principals.get(&key) {
+            Some(identity) => identity.clone(),
+            None => {
+                let identity = active_principal(db, w_id, &key.0, &key.1).await?;
+                resolved.principals.insert(key.clone(), identity.clone());
+                identity
+            }
         };
-        // A `u/` principal resolves only as an enabled member or a superadmin; the other
-        // forms resolve whatever they name, so check they still name someone.
-        let active = match principal.split_once('/') {
-            Some(("u", _)) => true,
-            Some(("g", group)) => group_exists(w_id, group, db).await?,
-            _ => authed.is_admin,
-        };
-        if active {
-            return Ok(Some((authed.username, authed.email, principal)));
+        if let Some((username, email)) = identity {
+            return Ok(Some((username, email, key.0)));
         }
     }
-    let (_, trigger_email, trigger_principal) = trigger;
-    match fetch_authed_from_permissioned_as(trigger_principal, trigger_email, w_id, db).await {
-        Ok(authed) if is_writer_of_path(&authed, path, owner.extra_perms.as_ref()) => {
-            Ok(Some(trigger.clone()))
-        }
-        Ok(_) | Err(error::Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
+    if resolved.trigger.is_none() {
+        let (_, trigger_email, trigger_principal) = trigger;
+        resolved.trigger = Some(
+            match fetch_authed_from_permissioned_as(trigger_principal, trigger_email, w_id, db)
+                .await
+            {
+                Ok(authed) => Some(authed),
+                Err(error::Error::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            },
+        );
     }
+    Ok(resolved
+        .trigger
+        .as_ref()
+        .and_then(Option::as_ref)
+        .filter(|authed| is_writer_of_path(*authed, path, owner.extra_perms.as_ref()))
+        .map(|_| trigger.clone()))
 }
 
 pub async fn trigger_dependents_to_recompute_dependencies(
@@ -107,6 +151,7 @@ pub async fn trigger_dependents_to_recompute_dependencies(
         "Triggering dependents to recompute dependencies: {}",
         importers.iter().map(|dd| &dd.importer_path).join(",")
     );
+    let mut resolved = ResolvedIdentities::default();
     for DependencyDependent { importer_path, importer_kind, importer_node_ids } in importers.iter()
     {
         tracing::trace!("Processing dependency: {:?}", importer_path);
@@ -291,7 +336,7 @@ pub async fn trigger_dependents_to_recompute_dependencies(
         );
         args.insert(RELOCK_DEPLOYER_ARG.to_string(), to_raw_value(&trigger));
         let (relock_created_by, relock_email, relock_permissioned_as) =
-            match relock_identity(db, w_id, importer_path, owner, &trigger).await? {
+            match relock_identity(db, w_id, importer_path, owner, &trigger, &mut resolved).await? {
                 Some(identity) => identity,
                 None => {
                     // Pushed anyway so the refusal shows where a failed relock does: the job
