@@ -84,7 +84,7 @@
 		viewerUrl,
 		guestAppPath = undefined,
 		guestEntry = 'none',
-		editHref = undefined
+		onEdit = undefined
 	}: {
 		/** Embedder-side: validate access + mint the scoped token. Throws with a
 		 * `.status` of 401 (login required) or 404 (not found). Pass
@@ -114,7 +114,7 @@
 		 * not become an account and a seat. Nothing else waits on it. */
 		guestEntry?: 'pending' | 'none' | 'guest' | 'error'
 		/** Set when the viewer can edit the app: the trust prompt then points at its settings. */
-		editHref?: string
+		onEdit?: () => void
 	} = $props()
 
 	const EMBED_PARAM = 'wm_embed'
@@ -736,7 +736,7 @@
 		{:else if status === 'trustPrompt' && trustPrompt}
 			<AppTrustPrompt
 				deployedBy={trustPrompt.deployed_by}
-				{editHref}
+				{onEdit}
 				onContinue={onTrustContinue}
 				onIsolate={onTrustIsolate}
 			/>

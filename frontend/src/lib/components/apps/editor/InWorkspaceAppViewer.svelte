@@ -277,7 +277,7 @@
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}
-		editHref={canWriteApp ? editHref : undefined}
+		onEdit={canWriteApp ? (onEdit ?? (() => window.open(editHref, '_blank'))) : undefined}
 		onViewerReady={(_token, requestTokenRefresh) => {
 			refresh = requestTokenRefresh
 			loadApp()

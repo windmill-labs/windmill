@@ -4,14 +4,14 @@
 
 	let {
 		deployedBy,
-		editHref,
+		onEdit,
 		onContinue,
 		onIsolate
 	}: {
 		/** Username that deployed the live version. */
 		deployedBy: string
 		/** Set when the viewer can edit the app, to point them at the sandbox setting. */
-		editHref?: string
+		onEdit?: () => void
 		onContinue: () => void
 		onIsolate: () => void
 	} = $props()
@@ -34,12 +34,12 @@
 				Isolated, it can't act as you, but some parts may not work.
 			</p>
 		</div>
-		{#if editHref}
+		{#if onEdit}
 			<Alert
 				type="info"
 				size="xs"
 				title="Turn on Sandbox isolation"
-				actions={[{ label: 'Edit app', onClick: () => window.open(editHref, '_blank') }]}
+				actions={[{ label: 'Edit app', onClick: onEdit }]}
 			>
 				You can edit this app. With Sandbox isolation on in its settings, everyone opens it
 				isolated, without this prompt.
