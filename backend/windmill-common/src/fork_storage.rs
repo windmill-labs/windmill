@@ -93,8 +93,9 @@ fn in_volume_area(key: &str) -> bool {
 /// may use it, so they follow the volume's permissions rather than the storage's.
 fn volume_refused(key: &str) -> Error {
     Error::NotAuthorized(format!(
-        "`{key}` is in the workspace volumes area (`{VOLUMES_DIR}/`): only volumes write it, and \
-         only a volume's users read it"
+        "`{key}` is in the workspace volumes area (`{VOLUMES_DIR}/`), which only volumes write: \
+         read a volume's files as a user of that volume through `{VOLUMES_DIR}/<workspace>/<volume>/`, \
+         and keep other objects outside `{VOLUMES_DIR}/`"
     ))
 }
 
