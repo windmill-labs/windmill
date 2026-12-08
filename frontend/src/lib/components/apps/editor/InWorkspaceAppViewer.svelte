@@ -30,6 +30,7 @@
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 	import { embedTokenQuery, type EmbedTokenOpts } from './publicAppApi'
+	import { openBeside } from '$lib/components/sessions/sessionMode.svelte'
 
 	let {
 		workspace,
@@ -45,10 +46,10 @@
 		 * renders this inside something else — a session's preview panel, whose band names the
 		 * session — leaves it false, and the app keeps its Edit over its own canvas. */
 		ownsPageHeader?: boolean
-		/** Handle Edit in place instead of following `editHref`. An AI session shows
-		 * this viewer inside a preview tab, where a plain link would navigate the whole
-		 * page out of the session rather than flipping the tab to its editor. */
-		onEdit?: () => void
+		/** Handle Edit in place instead of following `editHref`, which it is passed, since
+		 * low-code and raw apps have different editors. An AI session shows this viewer inside a
+		 * preview tab, where a plain link would navigate the whole page out of the session. */
+		onEdit?: (editHref: string) => void
 		/** How the load ended, for a host that renders its own state around this viewer.
 		 * A 403 is deliberately neither: the app exists, this member just cannot open it. */
 		onLoadState?: (state: 'loaded' | 'not_found') => void
@@ -265,7 +266,7 @@
 							displayName: 'Edit',
 							icon: Pen,
 							href: onEdit ? undefined : editHref,
-							action: onEdit ? () => onEdit() : undefined
+							action: onEdit ? () => onEdit(editHref) : undefined
 						}
 					]
 				: [])
@@ -277,7 +278,7 @@
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}
-		onEdit={canWriteApp ? (onEdit ?? (() => window.open(editHref, '_blank'))) : undefined}
+		onEdit={canWriteApp ? () => (onEdit ? onEdit(editHref) : openBeside(editHref)) : undefined}
 		onViewerReady={(_token, requestTokenRefresh) => {
 			refresh = requestTokenRefresh
 			loadApp()
@@ -355,7 +356,7 @@
 				startIcon={{ icon: Pen }}
 				variant="default"
 				href={onEdit ? undefined : editHref}
-				on:click={() => onEdit?.()}
+				on:click={() => onEdit?.(editHref)}
 				title="Edit this app"
 				id="app-edit-btn">Edit</Button
 			>

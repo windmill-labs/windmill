@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Alert, Button } from '$lib/components/common'
-	import { ShieldAlert } from 'lucide-svelte'
+	import { ExternalLink, ShieldAlert } from 'lucide-svelte'
 
 	let {
 		deployedBy,
@@ -10,7 +10,8 @@
 	}: {
 		/** Username that deployed the live version. */
 		deployedBy: string
-		/** Set when the viewer can edit the app, to point them at the sandbox setting. */
+		/** Set when the viewer can edit the app, to point them at the sandbox setting. Opens the
+		 * editor beside the app (a new browser tab, or a new tab of an AI session). */
 		onEdit?: () => void
 		onContinue: () => void
 		onIsolate: () => void
@@ -39,7 +40,7 @@
 				type="info"
 				size="xs"
 				title="Turn on Sandbox isolation"
-				actions={[{ label: 'Edit app', onClick: onEdit }]}
+				actions={[{ label: 'Edit app', onClick: onEdit, startIcon: { icon: ExternalLink } }]}
 			>
 				You can edit this app. With Sandbox isolation on in its settings, everyone opens it
 				isolated, without this prompt.
