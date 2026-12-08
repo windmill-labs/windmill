@@ -15,8 +15,8 @@
 	import Head from '../table/Head.svelte'
 	import Cell from '../table/Cell.svelte'
 	import RowIcon from '../common/table/RowIcon.svelte'
-	import { ChevronDown, ChevronRight, History, MessageSquare } from 'lucide-svelte'
-	import { describeAgent, describeStep, useOf, type LineInfo, type LineKind } from './aiUsageLines'
+	import { ChevronDown, ChevronRight, MessageSquare } from 'lucide-svelte'
+	import { describeAgent, describeStep, type LineInfo, type LineKind } from './aiUsageLines'
 
 	// Workspace and rates are both passed in rather than read from a store: the
 	// settings component that mounts this one also serves the instance scope, and
@@ -157,7 +157,7 @@
 			const members = steps.filter((row) => agentLineKey(row) === line.key)
 			const agent = members[0]?.agent
 			if (!agent) return { ...line, ...describeStep(line.key) }
-			const uses = fold(members, (row) => useOf(row.key)).map((use) => ({
+			const uses = fold(members, (row) => row.key).map((use) => ({
 				...use,
 				...describeStep(use.key)
 			}))
@@ -218,7 +218,7 @@
 				<Cell head numeric>In</Cell>
 				<Cell head numeric>Out</Cell>
 				<Cell head numeric>Requests</Cell>
-				<Cell head numeric last={!inDrawer}>
+				<Cell head numeric last>
 					<span class="inline-flex flex-row items-center gap-1">
 						Cost
 						<Tooltip small placement="left">
@@ -230,9 +230,6 @@
 						</Tooltip>
 					</span>
 				</Cell>
-				{#if inDrawer}
-					<Cell head last><span class="sr-only">Runs</span></Cell>
-				{/if}
 			</tr>
 		</Head>
 		<tbody>
@@ -291,21 +288,7 @@
 		<Cell numeric class="tabular-nums text-secondary">{formatTokenCount(line.tokensIn)}</Cell>
 		<Cell numeric class="tabular-nums text-secondary">{formatTokenCount(line.tokensOut)}</Cell>
 		<Cell numeric class="tabular-nums text-secondary">{line.requests}</Cell>
-		<Cell numeric last={!inDrawer} class="tabular-nums text-primary">{formatCost(line)}</Cell>
-		{#if inDrawer}
-			<Cell last>
-				{#if line.runs}
-					<Button
-						variant="subtle"
-						unifiedSize="xs"
-						iconOnly
-						startIcon={{ icon: History }}
-						href={`/runs/${line.runs}`}
-						title="See the runs"
-					/>
-				{/if}
-			</Cell>
-		{/if}
+		<Cell numeric last class="tabular-nums text-primary">{formatCost(line)}</Cell>
 	</tr>
 {/snippet}
 

@@ -7,11 +7,11 @@ describe('describeStep', () => {
 			kind: 'step',
 			title: 'classify',
 			subtitle: 'f/team/triage',
-			href: '/flows/edit/f/team/triage?selected=classify',
-			runs: 'f/team/triage'
+			href: '/flows/edit/f/team/triage?selected=classify'
 		})
-		expect(describeStep('u/a/bot.chat/__wm_agent_root')).toMatchObject({
+		expect(describeStep('u/a/bot.chat/__wm_agent_root')).toEqual({
 			kind: 'agent',
+			title: 'Conversations',
 			href: '/agents/get/u/a/bot'
 		})
 		expect(describeStep('u/a/bot/__wm_eval_agent')).toMatchObject({

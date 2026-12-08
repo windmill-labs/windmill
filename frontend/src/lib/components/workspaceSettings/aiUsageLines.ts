@@ -7,8 +7,6 @@ export type LineInfo = {
 	subtitle?: string
 	/** The page the line's name opens. */
 	href?: string
-	/** The path whose runs produced the spend. */
-	runs?: string
 }
 
 // Step ids the backend gives to a saved agent run on its own and to an evaluation's agent and
@@ -23,14 +21,14 @@ const PREVIEW = 'tmp/main/'
 export function describeStep(step: string): LineInfo {
 	const agent = (path: string) => `/agents/get/${path}`
 	let m = step.match(AGENT_ROOT)
-	if (m) return { kind: 'agent', title: 'Run on its own', href: agent(m[1]), runs: m[1] }
-	m = step.match(EVAL_AGENT)
-	if (m)
-		return { kind: 'eval', title: 'Evaluations', subtitle: m[1], href: agent(m[1]), runs: m[1] }
-	m = step.match(EVAL_JUDGE)
 	if (m) {
-		return { kind: 'judge', title: `Judge ${m[2]}`, subtitle: m[1], href: agent(m[1]), runs: m[1] }
+		const title = m[2] ? 'Conversations' : 'Run on its own'
+		return { kind: 'agent', title, href: agent(m[1]) }
 	}
+	m = step.match(EVAL_AGENT)
+	if (m) return { kind: 'eval', title: 'Evaluations', subtitle: m[1], href: agent(m[1]) }
+	m = step.match(EVAL_JUDGE)
+	if (m) return { kind: 'judge', title: `Judge ${m[2]}`, subtitle: m[1], href: agent(m[1]) }
 	if (step.startsWith(PREVIEW)) {
 		return { kind: 'preview', title: step.slice(PREVIEW.length), subtitle: 'Preview without path' }
 	}
@@ -41,14 +39,8 @@ export function describeStep(step: string): LineInfo {
 		kind: 'step',
 		title: id,
 		subtitle: flow,
-		href: `/flows/edit/${flow}?selected=${encodeURIComponent(id)}`,
-		runs: flow
+		href: `/flows/edit/${flow}?selected=${encodeURIComponent(id)}`
 	}
-}
-
-/** Where a saved agent ran: its conversations are runs on its own like any other. */
-export function useOf(step: string): string {
-	return step.replace(/\.chat(\/__wm_agent_root)$/, '$1')
 }
 
 /** A saved agent's line, which every step that ran as it adds up into. */
@@ -57,7 +49,6 @@ export function describeAgent(path: string): LineInfo {
 		kind: 'agent',
 		title: path.slice(path.lastIndexOf('/') + 1),
 		subtitle: path,
-		href: `/agents/get/${path}`,
-		runs: path
+		href: `/agents/get/${path}`
 	}
 }
