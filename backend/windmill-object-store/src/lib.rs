@@ -526,18 +526,23 @@ pub fn render_endpoint(
 }
 
 /// The client for a storage resource a workspace supplies: a named resource or the workspace's
-/// storage. One with credentials of its own reaches public addresses and the private hosts
-/// [`ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV`] admits. One that would authenticate as the
-/// server is refused on a cloud-hosted instance, and elsewhere keeps the server's network position
-/// along with its identity (a managed identity or metadata server answers on a link-local
-/// address); a caller that lets a non-admin choose the resource must refuse that case first.
+/// storage. It reaches public addresses and the private hosts
+/// [`ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV`] admits, never a metadata service. The exception
+/// is an Azure or GCS resource authenticating as the server: its token comes through the same
+/// connector from a link-local metadata endpoint, so its client keeps the server's network
+/// position, and [`check_workspace_storage_credentials`] pins its endpoint instead (GCS has none).
+/// An S3 one gets the server's credentials from the AWS SDK's own client.
 #[cfg(feature = "parquet")]
 pub async fn build_object_store_client(
     resource_ref: &ObjectStoreResource,
 ) -> error::Result<Arc<dyn ObjectStore>> {
     check_workspace_storage_credentials(resource_ref)?;
-    let connector =
-        (!uses_ambient_credentials(resource_ref)).then(PublicOnlyConnector::workspace_storage);
+    let token_from_metadata = uses_ambient_credentials(resource_ref)
+        && matches!(
+            resource_ref,
+            ObjectStoreResource::Azure(_) | ObjectStoreResource::Gcs(_)
+        );
+    let connector = (!token_from_metadata).then(PublicOnlyConnector::workspace_storage);
     build_object_store_client_with(resource_ref, connector).await
 }
 
@@ -2865,7 +2870,10 @@ mod tests {
             (other_job, "other job content\n"),
         ] {
             client
-                .put(&Path::from(path), PutPayload::from(bytes::Bytes::from(content)))
+                .put(
+                    &Path::from(path),
+                    PutPayload::from(bytes::Bytes::from(content)),
+                )
                 .await
                 .unwrap();
         }
