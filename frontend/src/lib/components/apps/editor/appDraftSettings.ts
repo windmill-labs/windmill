@@ -1,4 +1,5 @@
 import type { Policy } from '$lib/gen'
+import { asAppIcon, draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 
 /** Policy fields a draft leaves to the deployed row: the ones `updatePolicy` rebuilds from the
  *  app value on every deploy, and who can open the app, which the editor holds until Deploy. */
@@ -31,6 +32,8 @@ export function withoutSharedPolicySettings<T>(policy: T): T {
 export type AppDraftSettings = {
 	policy: Partial<Policy>
 	labels: string[]
+	/** `null` for none: a draft without the key predates the icon, and takes the deployed one. */
+	icon: AppIcon | null
 }
 
 /** The settings an app draft mirrors onto the App value, normalized so the editor's mirror and
@@ -38,10 +41,12 @@ export type AppDraftSettings = {
 export function appDraftSettings(s: {
 	policy?: Policy | Partial<Policy>
 	labels?: string[] | null
+	icon?: unknown
 }): AppDraftSettings {
 	return {
 		policy: policySettings(s.policy),
-		labels: s.labels ?? []
+		labels: s.labels ?? [],
+		icon: asAppIcon(s.icon) ?? null
 	}
 }
 
@@ -65,12 +70,14 @@ export function draftOrDeployedSettings(
 	parts: {
 		policy?: Record<string, unknown>
 		labels?: string[]
+		icon?: unknown
 	},
-	row: { policy?: Policy; labels?: string[] | null }
+	row: { policy?: Policy; labels?: string[] | null; icon?: unknown }
 ): AppDraftSettings {
 	const deployed = appDraftSettings(row)
 	return {
 		policy: parts.policy ? policySettings(parts.policy as Partial<Policy>) : deployed.policy,
-		labels: parts.labels ?? deployed.labels
+		labels: parts.labels ?? deployed.labels,
+		icon: draftIcon(parts, row.icon) ?? null
 	}
 }

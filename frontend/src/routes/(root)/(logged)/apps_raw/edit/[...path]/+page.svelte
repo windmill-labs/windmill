@@ -31,6 +31,7 @@
 	import { OtherUserDraftLoad } from '$lib/components/otherUserDraftLoad.svelte'
 	import { armRestartOnFirstInteraction, runResetToDeployed } from '$lib/userDraftToast'
 	import DraftEditorModals from '$lib/components/common/confirmationModal/DraftEditorModals.svelte'
+	import { asAppIcon, draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import UnsavedConfirmationModal from '$lib/components/common/confirmationModal/UnsavedConfirmationModal.svelte'
 	import { type OtherDraftUser } from '$lib/components/common/confirmationModal/OtherUsersDraftsModal.svelte'
 	import RawAppTemplatePicker, {
@@ -51,6 +52,8 @@
 		policy?: any
 		custom_path?: string
 		labels?: string[]
+		/** `null` for none; absent in a draft that predates the icon, which keeps the deployed one. */
+		icon?: AppIcon | null
 		/** User-typed path the home list renders, set only when it differs
 		 *  from the deployed/seeded `savedApp.path`. */
 		draft_path?: string
@@ -68,12 +71,15 @@
 	let policy: any = $state({})
 	let summary = $state('')
 	let labels = $state<string[] | undefined>(undefined)
+	let icon = $state.raw<AppIcon | undefined>(undefined)
 	/** User-typed path from `RawAppEditorHeader` when it differs from
 	 *  `savedApp.path`; mirrored into the draft below as `draft_path` for the
 	 *  home list's friendly name. */
 	let pendingDraftPath = $state<string | undefined>(undefined)
-	/** The labels the header is editing, mirrored into the draft. */
-	let pendingDraftSettings = $state<{ labels: string[] } | undefined>(undefined)
+	/** The labels and icon the header is editing, mirrored into the draft. */
+	let pendingDraftSettings = $state<{ labels: string[]; icon: AppIcon | null } | undefined>(
+		undefined
+	)
 
 	let savedApp:
 		| {
@@ -86,6 +92,7 @@
 				policy: any
 				custom_path?: string
 				labels?: string[]
+				icon?: AppIcon
 				no_deployed?: boolean
 		  }
 		| undefined = $state(undefined)
@@ -142,6 +149,7 @@
 			policy: deployed ? withoutSharedPolicySettings(policy) : policy,
 			custom_path: savedApp?.custom_path,
 			labels: pendingDraftSettings ? pendingDraftSettings.labels : (labels ?? []),
+			icon: pendingDraftSettings ? pendingDraftSettings.icon : (icon ?? null),
 			parent_version: parentVersion,
 			// Persist the typed path as `draft_path` only when it actually differs
 			// from the current path — a `draft_path` equal to the baseline is a
@@ -164,6 +172,7 @@
 		files = app.value.files
 		summary = app.summary
 		labels = app.labels
+		icon = asAppIcon(app.icon)
 		// lastVersion = app.version
 		policy = app.policy
 		// Prefer the saved `draft_path` so the topbar shows the pending name, not
@@ -224,6 +233,7 @@
 			// inherit (and then deploy) the previously-opened app's labels. The
 			// import branch re-seeds it via extractRawApp below.
 			labels = undefined
+			icon = undefined
 			// Brand-new raw app: no deployed baseline, so never discard-on-equal.
 			deployedBaseline = undefined
 			// Suspend autosave across the bootstrap: the seed template and the
@@ -378,6 +388,7 @@
 						policy: withoutSharedPolicySettings(backendApp.policy),
 						custom_path: backendApp.custom_path,
 						labels: backendApp.labels ?? [],
+						icon: asAppIcon(backendApp.icon) ?? null,
 						parent_version: parentVersion
 					})
 				) as RawAppDraft)
@@ -395,6 +406,7 @@
 					policy?: any
 					custom_path?: string
 					labels?: string[]
+					icon?: AppIcon | null
 					draft_path?: string
 			  }
 			| undefined
@@ -413,6 +425,7 @@
 			backendApp.policy = savedRawAppDraft?.policy ?? { execution_mode: 'publisher', sandbox: true }
 			backendApp.custom_path = savedRawAppDraft?.custom_path
 			backendApp.labels = savedRawAppDraft?.labels
+			backendApp.icon = savedRawAppDraft?.icon ?? undefined
 			backendApp.path = page.params.path ?? ''
 		} else if (savedRawAppDraft) {
 			backendApp.value = {
@@ -430,6 +443,7 @@
 					execution_mode: backendApp.policy.execution_mode
 				}
 			if (savedRawAppDraft.labels !== undefined) backendApp.labels = savedRawAppDraft.labels
+			backendApp.icon = draftIcon(savedRawAppDraft, backendApp.icon)
 		}
 		const backendApp_ = structuredClone(stateSnapshot(backendApp))
 		savedApp = {
@@ -444,6 +458,7 @@
 				: backendApp_.policy,
 			custom_path: backendApp_.custom_path,
 			labels: backendApp_.labels,
+			icon: asAppIcon(backendApp_.icon),
 			no_deployed: backendApp_.no_deployed
 		}
 		// Extract the effective raw app into the editor's local pieces. The bundle
@@ -470,6 +485,7 @@
 			summary = v.summary ?? ''
 			policy = v.policy ?? {}
 			labels = v.labels ?? labels
+			icon = draftIcon(v, icon)
 			// Their draft's own fork base: the bundle is rebuilt from these pieces, so
 			// leaving `parentVersion` on ours would deploy their content claiming a base
 			// it never had.
@@ -492,6 +508,7 @@
 						policy: deployedBaseline ? withoutSharedPolicySettings(policy) : policy,
 						custom_path: savedApp?.custom_path,
 						labels: labels ?? [],
+						icon: icon ?? null,
 						parent_version: parentVersion,
 						...(pendingDraftPath ? { draft_path: pendingDraftPath } : {})
 					} as RawAppDraft,
@@ -703,6 +720,7 @@
 				bind:pendingDraftSettings
 				{newPath}
 				{labels}
+				{icon}
 				path={page.params.path ?? ''}
 				liveEditorDraftStoragePath={path}
 				bind:policy

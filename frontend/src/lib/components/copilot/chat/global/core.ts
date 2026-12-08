@@ -23,7 +23,8 @@ import { deepEqual } from 'fast-equals'
 import {
 	promptSafe,
 	type ArtifactVersionTarget,
-	type ImageSource
+	type ImageSource,
+	type S3FileRef
 } from '$lib/components/sessions/previewRouter'
 import { canDraftItem, roleCanDraft } from '$lib/editRights'
 import { renderPromptTemplate } from './promptTemplate'
@@ -143,6 +144,7 @@ import {
 import { getDatatableTools } from '../datatableTools'
 import { getDatatableMigrationTools } from '../datatableMigrationTools'
 import { getDucklakeTools } from '../ducklakeTools'
+import { getStorageTools } from '../storageTools'
 import { fileTools } from '../files/fileTools'
 import type { AttachedFilesStore } from '../files/attachedFiles.svelte'
 import { artifactTools } from '../artifacts/artifactTools'
@@ -238,6 +240,7 @@ import {
 	flushGlobalDraftSaves,
 	getGlobalDraft,
 	getGlobalDraftStoragePath,
+	hasClassicAppDraft,
 	itemKindFor,
 	readLocalDraftCellByKind,
 	resolveGlobalDraftStoragePathByKind,
@@ -4935,6 +4938,8 @@ export const globalTools: SessionTool<{}>[] = [
 	...getDatatableMigrationTools(),
 	// Workspace DuckLake: pipeline storage prerequisite, and declared measures
 	...getDucklakeTools(),
+	// Workspace object storage, as the S3 file browser reaches it
+	...getStorageTools(),
 	// Read-only tools over files the user attached to the conversation
 	...fileTools,
 	...workspaceSettingsTools
@@ -5030,6 +5035,7 @@ export type GlobalToolHelpers = SessionToolHelpers & {
 	artifacts?: SessionArtifactsStore
 	getChatId?: () => string | undefined
 	openArtifact?: (artifactId: string, name: string, version?: ArtifactVersionTarget) => void
+	openS3File?: (file: S3FileRef) => void
 	openImage?: (source: ImageSource, label: string) => void
 }
 
@@ -7398,6 +7404,12 @@ async function deployDraft(
 
 	const draft = await getGlobalDraft(workspace, type, path, triggerKind)
 	if (!draft) {
+		// A low-code app's draft lives under the `app` kind, which this tool does not deploy.
+		if (type === 'app' && (await hasClassicAppDraft(workspace, path))) {
+			throw new Error(
+				`App "${path}" is a low-code app, and deploy_workspace_item deploys full-code apps only. Its draft exists: the user deploys it from the app's editor in Windmill.`
+			)
+		}
 		throw new Error(`No draft found for ${type} "${path}".`)
 	}
 	if (draft.value === undefined) {

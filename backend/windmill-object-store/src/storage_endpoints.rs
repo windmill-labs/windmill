@@ -58,20 +58,42 @@ lazy_static::lazy_static! {
             *windmill_common::worker::CLOUD_HOSTED,
         ));
 
-    static ref WORKSPACE_STORAGE_HTTP_CLIENT: reqwest::Client = {
-        let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
-        reqwest::Client::builder()
-            .dns_resolver(Arc::new(StorageResolver {
-                allowance: WORKSPACE_STORAGE_ALLOWANCE.clone(),
-                proxy_hosts,
-            }))
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .pool_max_idle_per_host(32)
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
+    /// The settings of `windmill_common::utils::HTTP_CLIENT` (user agent, request timeout,
+    /// `FORCE_IPV4`), resolving hosts through [`StorageResolver`].
+    static ref WORKSPACE_STORAGE_HTTP_CLIENT: reqwest::Client = workspace_storage_client_builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .expect("Failed to build the workspace storage HTTP client");
+
+    // reqwest's `timeout` also covers a streamed request and response body, so the transfer
+    // clients have none. Their `read_timeout` is a single deadline from send to the response
+    // headers, then renewed each time a response body chunk is handed to the reader, so it also
+    // fires when the reader stops pulling. It can only serve downloads: an upload's response
+    // starts once the whole body is sent.
+    static ref WORKSPACE_STORAGE_DOWNLOAD_HTTP_CLIENT: reqwest::Client =
+        workspace_storage_client_builder()
+            .read_timeout(std::time::Duration::from_secs(120))
             .build()
-            .expect("Failed to build the workspace storage HTTP client")
-    };
+            .expect("Failed to build the workspace storage download HTTP client");
+
+    static ref WORKSPACE_STORAGE_UPLOAD_HTTP_CLIENT: reqwest::Client =
+        workspace_storage_client_builder()
+            .build()
+            .expect("Failed to build the workspace storage upload HTTP client");
+}
+
+fn workspace_storage_client_builder() -> reqwest::ClientBuilder {
+    let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
+    windmill_common::utils::configure_client(reqwest::Client::builder())
+        .dns_resolver(Arc::new(StorageResolver {
+            allowance: WORKSPACE_STORAGE_ALLOWANCE.clone(),
+            proxy_hosts,
+        }))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("windmill/beta")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
 }
 
 /// Whether a client for `resource` would authenticate as the server itself: an S3 resource with
@@ -128,9 +150,24 @@ pub fn check_workspace_storage_url(url: &str) -> error::Result<()> {
 
 /// The client for requests built by hand to a workspace storage endpoint (see
 /// [`check_workspace_storage_url`], which every such request must pass first): it resolves hosts
-/// as [`PublicOnlyConnector`] does and follows no redirect.
+/// as [`PublicOnlyConnector`] does and follows no redirect. Each request must finish within 20
+/// seconds, body included: a request carrying an object's bytes goes through
+/// [`workspace_storage_download_http_client`] or [`workspace_storage_upload_http_client`].
 pub fn workspace_storage_http_client() -> &'static reqwest::Client {
     &WORKSPACE_STORAGE_HTTP_CLIENT
+}
+
+/// [`workspace_storage_http_client`] for a request with no body whose response may be an object:
+/// no total deadline, but ended when no body chunk moves for two minutes, whether the upstream or
+/// the reader stalled.
+pub fn workspace_storage_download_http_client() -> &'static reqwest::Client {
+    &WORKSPACE_STORAGE_DOWNLOAD_HTTP_CLIENT
+}
+
+/// [`workspace_storage_http_client`] for a request whose body may be an object, with no deadline:
+/// the caller sending the body ends a stalled transfer by hanging up.
+pub fn workspace_storage_upload_http_client() -> &'static reqwest::Client {
+    &WORKSPACE_STORAGE_UPLOAD_HTTP_CLIENT
 }
 
 fn private_target_message(host: &str) -> String {
@@ -138,12 +175,17 @@ fn private_target_message(host: &str) -> String {
         String::new()
     } else {
         format!(
-            ". To use storage on this network, add its host (host, host:port or CIDR range) to \
+            ". To use storage on this network, list its host (host, host:port or CIDR range) in \
              the comma-separated {ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV} environment \
-             variable of the Windmill servers"
+             variable of the Windmill servers and workers. Once set, the list replaces the \
+             default private networks ({DEFAULT_PRIVATE_STORAGE_NETWORKS})"
         )
     };
     format!("Storage endpoint '{host}' is not a public address{hint}")
+}
+
+fn metadata_target_message(host: &str) -> String {
+    format!("Storage endpoint '{host}' is an instance metadata address, which is never reachable")
 }
 
 /// The check every request of a [`PublicOnlyConnector`] client passes before it connects, where
@@ -157,6 +199,9 @@ fn check_storage_target(
 ) -> Result<(), String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let admitted = match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) if windmill_common::ssrf::is_instance_metadata_ip(&ip) => {
+            return Err(metadata_target_message(host));
+        }
         Ok(ip) => {
             let admitted = allowance.admits_ip(&ip, Some(port));
             if windmill_common::ssrf::is_private_ip(&ip) && !admitted {
@@ -180,6 +225,22 @@ fn check_storage_target(
     Ok(())
 }
 
+/// [`check_storage_target`] on the host the request is sent to. The reqwest client re-parses the
+/// URI as a WHATWG URL, which reads hosts such as `2130706433` or `0x7f.1` as IPv4 literals and
+/// connects to them without a lookup, so the host is taken from that same parse.
+fn check_request_uri(
+    allowance: &PrivateHostAllowance,
+    proxy_hosts: &[String],
+    uri: &str,
+) -> Result<(), String> {
+    let url = reqwest::Url::parse(uri).map_err(|e| format!("Invalid storage endpoint: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Storage endpoint has no host".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    check_storage_target(allowance, proxy_hosts, host, port)
+}
+
 /// The addresses `host` resolves to, refused when one of them is private and not admitted.
 /// Judged without the port, so only allowance entries without one admit an address here.
 async fn resolve_storage_host(
@@ -187,13 +248,19 @@ async fn resolve_storage_host(
     proxy_hosts: &[String],
     host: &str,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
-    let trusted = proxy_hosts.iter().any(|p| p.eq_ignore_ascii_case(host))
-        || *allowance == PrivateHostAllowance::All
-        || allowance.names_host(host);
+    let proxy = proxy_hosts.iter().any(|p| p.eq_ignore_ascii_case(host));
+    let trusted = proxy || *allowance == PrivateHostAllowance::All || allowance.names_host(host);
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
         .map_err(|e| format!("failed to resolve '{host}': {e}"))?
         .collect();
+    if !proxy
+        && addrs
+            .iter()
+            .any(|a| windmill_common::ssrf::is_instance_metadata_ip(&a.ip()))
+    {
+        return Err(metadata_target_message(host));
+    }
     if !trusted
         && addrs.iter().any(|a| {
             windmill_common::ssrf::is_private_ip(&a.ip()) && !allowance.admits_ip(&a.ip(), None)
@@ -240,11 +307,18 @@ impl object_store::client::HttpConnector for PublicOnlyConnector {
         &self,
         options: &ClientOptions,
     ) -> object_store::Result<object_store::client::HttpClient> {
-        let allow_http = options
-            .get_config_value(&object_store::ClientConfigKey::AllowHttp)
-            .is_some_and(|v| v == "true");
+        let option_set = |key| options.get_config_value(&key).is_some_and(|v| v == "true");
+        let allow_http = option_set(object_store::ClientConfigKey::AllowHttp);
         let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
-        let client = reqwest_object_store::Client::builder()
+        let mut builder = reqwest_object_store::Client::builder();
+        // object_store's own client applies these; HTTP/1 only unless the options say otherwise.
+        if option_set(object_store::ClientConfigKey::Http1Only) {
+            builder = builder.http1_only();
+        }
+        if option_set(object_store::ClientConfigKey::Http2Only) {
+            builder = builder.http2_prior_knowledge();
+        }
+        let client = builder
             .dns_resolver(Arc::new(StorageResolver {
                 allowance: self.allowance.clone(),
                 proxy_hosts: proxy_hosts.clone(),
@@ -286,20 +360,14 @@ impl object_store::client::HttpService for PublicOnlyClient {
         &self,
         req: object_store::client::HttpRequest,
     ) -> Result<object_store::client::HttpResponse, object_store::client::HttpError> {
-        let host = req.uri().host().unwrap_or_default();
-        let port = req
-            .uri()
-            .port_u16()
-            .unwrap_or(match req.uri().scheme_str() {
-                Some("http") => 80,
-                _ => 443,
-            });
-        if let Err(msg) = check_storage_target(&self.allowance, &self.proxy_hosts, host, port) {
-            return Err(object_store::client::HttpError::new(
-                object_store::client::HttpErrorKind::Unknown,
-                std::io::Error::other(msg),
-            ));
-        }
+        check_request_uri(&self.allowance, &self.proxy_hosts, &req.uri().to_string()).map_err(
+            |msg| {
+                object_store::client::HttpError::new(
+                    object_store::client::HttpErrorKind::Unknown,
+                    std::io::Error::other(msg),
+                )
+            },
+        )?;
         object_store::client::HttpService::call(&self.client, req).await
     }
 }
@@ -385,6 +453,17 @@ mod tests {
     }
 
     #[test]
+    fn listed_ranges_never_admit_metadata_addresses() {
+        for setting in ["true", "100.64.0.0/10,fd00::/8,169.254.0.0/16"] {
+            let listed = workspace_storage_allowance_from(Some(setting), false);
+            for host in ["169.254.169.254", "100.100.100.200", "[fd00:ec2::254]"] {
+                assert!(!allowed(&listed, host, 80), "{setting}: {host}");
+            }
+            assert!(allowed(&listed, "100.64.1.1", 9000), "{setting}");
+        }
+    }
+
+    #[test]
     fn opt_in_narrows_and_cloud_admits_public_addresses_only() {
         let cloud = workspace_storage_allowance_from(Some("true"), true);
         assert_eq!(cloud, PrivateHostAllowance::None);
@@ -412,6 +491,32 @@ mod tests {
     }
 
     #[test]
+    fn request_host_is_judged_as_the_client_parses_it() {
+        let off = workspace_storage_allowance_from(Some("false"), false);
+        for uri in [
+            "http://127.0.0.1:9000/b/k",
+            "http://2130706433:9000/b/k",
+            "http://127.1/b/k",
+            "http://0x7f.0.0.1/b/k",
+            "http://0177.0.0.1/b/k",
+            "http://0xa9fea9fe/latest",
+            "https://0251.0376.0251.0376/latest",
+            "http://[::ffff:7f00:1]/b/k",
+        ] {
+            assert!(
+                check_request_uri(&off, &[], uri).is_err(),
+                "{uri} should be refused"
+            );
+        }
+        assert!(check_request_uri(&off, &[], "https://8.8.8.8/b/k").is_ok());
+        assert!(check_request_uri(&off, &[], "https://134744072/b/k").is_ok());
+
+        let listed = workspace_storage_allowance_from(Some("127.0.0.1:9000"), false);
+        assert!(check_request_uri(&listed, &[], "http://2130706433:9000/b/k").is_ok());
+        assert!(check_request_uri(&listed, &[], "http://2130706433:22/b/k").is_err());
+    }
+
+    #[test]
     fn resources_without_their_own_credentials_are_ambient() {
         let s3 = |access_key: Option<&str>, secret_key: Option<&str>| {
             ObjectStoreResource::S3(S3Resource {
@@ -429,6 +534,8 @@ mod tests {
         };
         assert!(uses_ambient_credentials(&s3(None, None)));
         assert!(uses_ambient_credentials(&s3(Some(""), Some(""))));
+        assert!(uses_ambient_credentials(&s3(Some("auto"), Some("s"))));
+        assert!(uses_ambient_credentials(&s3(None, Some("s"))));
         assert!(!uses_ambient_credentials(&s3(Some("k"), Some("s"))));
 
         let gcs = |key: &str| {

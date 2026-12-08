@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT resource.workspace_id, resource.path, resource.value, resource.description,\n        resource.resource_type, resource.extra_perms, resource.created_by, resource.edited_at,\n        resource.labels,\n        folder_labels(resource.workspace_id, resource.path) as \"inherited_labels?\",\n        (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,\n        account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",\n        account.is_workspace_integration as \"is_workspace_integration?\",\n        variable.path IS NOT NULL as is_linked,\n        variable.is_oauth as \"is_oauth?\",\n        variable.account,\n        ws_specific.path IS NOT NULL as ws_specific,\n        null::bool as draft_only,\n        null::bool as is_draft\n        FROM resource\n        LEFT JOIN variable ON variable.path = resource.path AND variable.workspace_id = $2\n        LEFT JOIN account ON variable.account = account.id AND account.workspace_id = $2\n        LEFT JOIN ws_specific ON ws_specific.path = resource.path AND ws_specific.workspace_id = $2 AND ws_specific.item_kind = 'resource'\n        WHERE resource.path = $1 AND resource.workspace_id = $2",
+  "query": "SELECT resource.workspace_id, resource.path, resource.value, resource.description,\n        resource.resource_type, resource.extra_perms, resource.created_by, resource.edited_at,\n        resource.labels,\n        folder_labels(resource.workspace_id, resource.path) as \"inherited_labels?\",\n        (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,\n        account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",\n        account.is_workspace_integration as \"is_workspace_integration?\",\n        CASE WHEN variable.path IS NULL THEN false ELSE COALESCE(strpos(resource.value::text, to_jsonb('$var:' || resource.path)::text) > 0, false) END as is_linked,\n        variable.is_oauth as \"is_oauth?\",\n        variable.account,\n        ws_specific.path IS NOT NULL as ws_specific,\n        null::bool as draft_only,\n        null::bool as is_draft\n        FROM resource\n        LEFT JOIN variable ON variable.path = resource.path AND variable.workspace_id = $2\n        LEFT JOIN account ON variable.account = account.id AND account.workspace_id = $2\n        LEFT JOIN ws_specific ON ws_specific.path = resource.path AND ws_specific.workspace_id = $2 AND ws_specific.item_kind = 'resource'\n        WHERE resource.path = $1 AND resource.workspace_id = $2",
   "describe": {
     "columns": [
       {
@@ -145,5 +145,5 @@
       null
     ]
   },
-  "hash": "79eed97c7119a64f00b85679c491a5001d75fa977a6f57d806d0d1fb28564a23"
+  "hash": "e146a1dc0af364cdd0035232f43b585b6018784ced0af1f60a65562d84a83d2e"
 }

@@ -62,8 +62,9 @@ mod storage_endpoints;
 #[cfg(feature = "parquet")]
 pub use storage_endpoints::{
     check_workspace_storage_credentials, check_workspace_storage_url, uses_ambient_credentials,
-    workspace_storage_http_client, PublicOnlyConnector, ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV,
-    DEFAULT_PRIVATE_STORAGE_NETWORKS,
+    workspace_storage_download_http_client, workspace_storage_http_client,
+    workspace_storage_upload_http_client, PublicOnlyConnector,
+    ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV, DEFAULT_PRIVATE_STORAGE_NETWORKS,
 };
 #[cfg(feature = "parquet")]
 pub mod fork_store;
@@ -601,14 +602,16 @@ pub async fn attempt_fetch_bytes(
     return Ok(bytes);
 }
 
-/// Whether an S3 resource carries static credentials. When it does not, the
-/// ambient AWS chain (env, profile, ECS/EC2 instance role) is used instead.
-/// Shared so callers that sign requests by hand resolve credentials on exactly the
-/// same condition as `build_object_store_client`.
+/// Whether an S3 resource carries static credentials: an access key other than `auto`. When it
+/// does not, the ambient AWS chain (env, profile, ECS/EC2 instance role) is used instead.
+/// Shared so callers that sign requests by hand resolve credentials, and pick their client, on
+/// exactly the same condition as `build_object_store_client`.
 #[cfg(feature = "parquet")]
 pub fn s3_resource_has_static_credentials(s3_resource: &S3Resource) -> bool {
-    s3_resource.access_key.as_ref().is_some_and(|x| x != "")
-        || s3_resource.secret_key.as_ref().is_some_and(|x| x != "")
+    s3_resource
+        .access_key
+        .as_deref()
+        .is_some_and(|k| !k.is_empty() && k != "auto")
 }
 
 /// Ambient AWS credentials from the shared, cached provider backing
@@ -680,20 +683,19 @@ async fn build_s3_client_with(
         store_builder = store_builder.with_http_connector(connector);
     }
 
-    if let Some(key) = s3_resource.access_key {
-        if key != "" {
+    if static_creds {
+        if let Some(key) = s3_resource.access_key {
             store_builder = store_builder.with_access_key_id(key);
         }
-    }
-
-    if let Some(token) = s3_resource.token {
-        if token != "" {
-            store_builder = store_builder.with_token(token);
+        if let Some(token) = s3_resource.token {
+            if token != "" {
+                store_builder = store_builder.with_token(token);
+            }
         }
-    }
-    if let Some(secret_key) = s3_resource.secret_key {
-        if secret_key != "" {
-            store_builder = store_builder.with_secret_access_key(secret_key);
+        if let Some(secret_key) = s3_resource.secret_key {
+            if secret_key != "" {
+                store_builder = store_builder.with_secret_access_key(secret_key);
+            }
         }
     }
     if !s3_resource.path_style.unwrap_or(true) {

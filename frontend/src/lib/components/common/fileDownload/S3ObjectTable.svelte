@@ -19,13 +19,16 @@
 		appPath?: string | undefined
 		/** The reader's settings, kept by the caller across remounts; local when not passed. */
 		view?: S3TableView
+		/** Take the parent's height, as in a side panel, rather than one sized to the rows. */
+		fill?: boolean
 	}
 
 	let {
 		s3object,
 		workspaceId = undefined,
 		appPath = undefined,
-		view: viewProp = undefined
+		view: viewProp = undefined,
+		fill = false
 	}: Props = $props()
 	let view = $derived(viewProp ?? new S3TableView())
 
@@ -141,7 +144,7 @@
 	let failed: Promise<unknown> | undefined = $state(undefined)
 	/** Fits the whole file's rows, kept while a search narrows them, so the table keeps its height. */
 	let height = $derived(
-		failed !== undefined && failed === table
+		fill || (failed !== undefined && failed === table)
 			? undefined
 			: view.totalRows === undefined
 				? 240
@@ -219,7 +222,7 @@
 {/snippet}
 
 <div
-	class="overflow-hidden"
+	class="overflow-hidden {fill ? 'h-full' : ''}"
 	style={height === undefined ? undefined : `height: ${height}px`}
 	bind:clientWidth={width}
 	data-interactive

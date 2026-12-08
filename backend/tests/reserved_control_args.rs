@@ -439,3 +439,96 @@ async fn flow_dynamic_select_strips_caller_control_args(db: Pool<Postgres>) -> a
     );
     Ok(())
 }
+
+/// A script deployed to run as `test-user`, with a dynamic-select input `region`, that
+/// `test-user-2` may run but not edit.
+async fn deploy_owned_script(db: &Pool<Postgres>, path: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO script (workspace_id, hash, path, content, language, kind, created_by,
+             schema, summary, description, lock, extra_perms, on_behalf_of, on_behalf_of_email)
+           VALUES ('test-workspace', 223412, $1,
+             'export async function main(region: string) { return region }
+              export async function region() { return [] }
+              export async function apply(action: string) { return action }',
+             'bun', 'script', 'test-user',
+             '{"type": "object", "properties": {"region": {"type": "object", "format": "dynselect-region"}}}',
+             '', '', E'{}\n//bun.lock\n<empty>', '{"u/test-user-2": false}', 'u/test-user',
+             'test@windmill.dev')"#,
+    )
+    .bind(path)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A caller running a script that executes as its owner gets the deployment's entrypoint,
+/// worker tag, visibility and cache policy: only a dynamic-select function the schema declares
+/// may be named in place of `main`.
+#[sqlx::test(fixtures("base"))]
+async fn run_as_owner_uses_the_deployed_entrypoint_and_tag(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let ws = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let path = "u/test-user/owned";
+    deploy_owned_script(&db, path).await?;
+
+    let run = |query: &str, body: Value| {
+        authed(
+            client().post(format!("{ws}/jobs/run/p/{path}?{query}")),
+            "SECRET_TOKEN_2",
+        )
+        .json(&body)
+        .send()
+    };
+    let job = |body: String| {
+        let db = db.clone();
+        async move {
+            let id = uuid::Uuid::parse_str(body.trim())?;
+            let row: (Value, Option<String>, String, bool, Option<i32>) = sqlx::query_as(
+                "SELECT args, script_entrypoint_override, tag, visible_to_owner, cache_ttl
+                 FROM v2_job WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await?;
+            anyhow::Ok(row)
+        }
+    };
+
+    let resp = run(
+        "invisible_to_owner=true&cache_ttl=600",
+        json!({
+            "_ENTRYPOINT_OVERRIDE": "apply",
+            "_ENTRYPOINT_OVERRIDE\u{0}": "apply",
+            "_wm_ps_error_action": "SilentlyContinue",
+            "action": "refund"
+        }),
+    )
+    .await?;
+    assert_eq!(resp.status(), 201);
+    let (args, entrypoint, _, visible, cache_ttl) = job(resp.text().await?).await?;
+    assert_eq!(args, json!({ "action": "refund" }));
+    assert_eq!(entrypoint, None);
+    assert!(visible);
+    assert_eq!(cache_ttl, None);
+
+    let resp = run("tag=deno", json!({ "action": "refund" })).await?;
+    assert_eq!(resp.status(), 201);
+    let (_, _, tag, _, _) = job(resp.text().await?).await?;
+    assert_eq!(tag, "bun");
+
+    let resp = run(
+        "",
+        json!({ "_ENTRYPOINT_OVERRIDE": "region", "filterText": "eu" }),
+    )
+    .await?;
+    assert_eq!(resp.status(), 201);
+    let (_, entrypoint, _, _, _) = job(resp.text().await?).await?;
+    assert_eq!(entrypoint.as_deref(), Some("region"));
+    Ok(())
+}

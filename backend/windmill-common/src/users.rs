@@ -48,6 +48,29 @@ pub const SUPERADMIN_SECRET_EMAIL: &str = "superadmin_secret@windmill.dev";
 pub const SUPERADMIN_NOTIFICATION_EMAIL: &str = "superadmin_notification@windmill.dev";
 pub const SUPERADMIN_SYNC_EMAIL: &str = "superadmin_sync@windmill.dev";
 
+/// Whether `email` is one of the internal identities above, which belong to no person.
+/// Case-insensitive, as external addresses arrive in any case.
+pub fn is_reserved_email(email: &str) -> bool {
+    let email = email.trim();
+    [
+        SUPERADMIN_SECRET_EMAIL,
+        SUPERADMIN_NOTIFICATION_EMAIL,
+        SUPERADMIN_SYNC_EMAIL,
+    ]
+    .iter()
+    .any(|reserved| reserved.eq_ignore_ascii_case(email))
+}
+
+/// Refuses an internal identity where an external identity is mapped to an address.
+pub fn refuse_reserved_email(email: &str) -> crate::error::Result<()> {
+    if is_reserved_email(email) {
+        return Err(crate::error::Error::BadRequest(format!(
+            "{email} is a reserved email address"
+        )));
+    }
+    Ok(())
+}
+
 pub const COOKIE_NAME: &str = "token";
 
 /// `password.login_type` of an account created for someone before they have signed in:
@@ -455,6 +478,14 @@ pub fn truncate_token(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_identities_are_reserved_in_any_case() {
+        assert!(is_reserved_email("Superadmin_Secret@windmill.dev"));
+        assert!(is_reserved_email(" superadmin_sync@windmill.dev"));
+        assert!(refuse_reserved_email(SUPERADMIN_NOTIFICATION_EMAIL).is_err());
+        assert!(refuse_reserved_email("someone@windmill.dev").is_ok());
+    }
 
     #[test]
     fn test_username_to_permissioned_as() {

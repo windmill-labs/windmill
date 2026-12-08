@@ -656,11 +656,14 @@ async fn ping_config(
             AND path = $2 
             AND is_flow = $3 
             AND trigger_kind = $4
+            -- the listener runs a config as its owner, so only the owner keeps it active
+            AND owner = $5
         "#,
         &w_id,
         &path.to_path(),
         matches!(runnable_kind, RunnableKind::Flow),
         trigger_kind as TriggerKind,
+        &authed.username,
     )
     .execute(&mut *tx)
     .await?;

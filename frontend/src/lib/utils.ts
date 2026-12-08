@@ -1943,11 +1943,10 @@ export function parseS3Object(s3Object: S3Object): { s3: string; storage?: strin
 	return { storage: match?.[1] || undefined, s3: match?.[2] ?? '' }
 }
 
-const S3_IMAGE_EXTENSIONS = ['.png', '.jpeg', '.jpg', '.webp']
-
-/** Whether a result's S3 object renders as an image. */
+/** Whether an S3 file renders as an image: the extensions `load_image_preview` serves with an
+ * image type, in any case. */
 export function isS3ImageKey(key: string): boolean {
-	return S3_IMAGE_EXTENSIONS.some((ext) => key.endsWith(ext))
+	return /\.(png|jpe?g|gif|webp)$/i.test(key)
 }
 
 /** The workspace's preview URL for an S3 image a job returned. */

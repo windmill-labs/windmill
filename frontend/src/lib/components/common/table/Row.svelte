@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
 	import Star from '$lib/components/Star.svelte'
-	import RowIcon from './RowIcon.svelte'
+	import ItemIcon from './ItemIcon.svelte'
 	import { BellOff } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { goto } from '$lib/navigation'
@@ -64,6 +64,9 @@
 			| 'data_pipeline'
 			| 'datatable_migration'
 		triggerKind?: string | undefined
+		/** The item's own icon (an app's), drawn in place of the kind icon; an image one is
+		 *  served from `workspaceId`. */
+		icon?: unknown
 		summary?: string | undefined
 		path: string
 		href?: string
@@ -101,6 +104,7 @@
 		aiDescription = undefined,
 		kind = 'script',
 		triggerKind = undefined,
+		icon,
 		summary = undefined,
 		path,
 		href = undefined,
@@ -218,7 +222,7 @@
 
 	{#if rowSelection}
 		<SelectableIcon {rowSelection}>
-			<RowIcon {kind} {triggerKind} />
+			{@render kindIcon()}
 		</SelectableIcon>
 	{/if}
 
@@ -251,10 +255,14 @@
 	</div>
 </div>
 
+{#snippet kindIcon()}
+	<ItemIcon {kind} {triggerKind} {path} {icon} workspace={workspaceId} />
+{/snippet}
+
 {#snippet rowContent(withIcon: boolean)}
 	{#if withIcon}
 		<div class="shrink-0">
-			<RowIcon {kind} {triggerKind} />
+			{@render kindIcon()}
 		</div>
 	{/if}
 	<div class="grow min-w-0">
@@ -284,6 +292,7 @@
 					{path}
 					{workspaceId}
 					{summary}
+					{icon}
 					size={13}
 					class="inline-flex shrink-0 p-px text-yellow-500 opacity-0 data-[starred]:opacity-100 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100"
 				/>
