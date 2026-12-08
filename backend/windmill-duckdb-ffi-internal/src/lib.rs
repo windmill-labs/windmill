@@ -1532,7 +1532,7 @@ fn string_to_duckdb_date(s: &str) -> Result<duckdb::types::Value, String> {
     let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .map_err(|e| format!("Invalid date format: {}", e))?;
     let days = date
-        .signed_duration_since(chrono::NaiveDate::default())
+        .signed_duration_since(chrono::DateTime::UNIX_EPOCH.date_naive())
         .num_days();
     Ok(duckdb::types::Value::Date32(
         i32::try_from(days).map_err(|_| format!("Date out of range: {s}"))?,

@@ -400,8 +400,8 @@ async fn spawn_runner(
     let result_path = format!("{work_dir}/result_{call_id}.out");
     let spill_cap = max_temp_directory_size();
     // Without the sandbox a job reads the worker's own files anyway, so the worker's credentials
-    // stand in when the job brings none, as they did when the runner inherited the worker env.
-    // A jail never gets them: they are the worker's, not the job's.
+    // stand in when the job brings none. A jail never gets them: they are the worker's, not the
+    // job's.
     let bigquery_credentials =
         crate::duckdb_executor::job_bigquery_credentials_path().or_else(|| {
             (mode != RunnerMode::Jailed && !*windmill_common::worker::CLOUD_HOSTED)

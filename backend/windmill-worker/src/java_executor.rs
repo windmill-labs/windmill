@@ -162,9 +162,10 @@ fn is_requirement_version(s: &str) -> bool {
 }
 
 /// Checks a `//requirements:` line is a dependency for Coursier to resolve and nothing else:
-/// `group:artifact:version` (or Scala's `group::artifact:version` / `group:::artifact:version`), the version possibly a
-/// range, optionally followed by `,classifier=<c>`, `,type=<t>` or `,ext=<e>`. Repositories
-/// come only from the instance and workspace settings.
+/// `group:artifact:version` (or Scala's `group::artifact:version` and
+/// `group:::artifact:version`), the version possibly a range, optionally followed by
+/// `,classifier=<c>`, `,type=<t>` or `,ext=<e>`. Repositories come only from the instance and
+/// workspace settings.
 fn validate_requirement(line: &str) -> Result<(), Error> {
     // a range's own comma is not an attribute separator
     let coordinate_end = line
@@ -196,7 +197,8 @@ fn validate_requirement(line: &str) -> Result<(), Error> {
     } else {
         Err(Error::ExecutionErr(format!(
             "invalid requirement `{line}`: expected a Maven coordinate `group:artifact:version` \
-            (or `group::artifact:version` / `group:::artifact:version`, the version possibly a range such as `[1.0,2.0)`), \
+            (or `group::artifact:version` / `group:::artifact:version`, the version possibly a \
+            range such as `[1.0,2.0)`), \
             optionally followed by `,classifier=<classifier>`, `,type=<type>` or `,ext=<extension>`"
         )))
     }

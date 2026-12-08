@@ -323,10 +323,12 @@ fn nuget_feed_envs() -> Vec<(String, String)> {
 
 /// The worker's `$HOME/.nuget` (user-level `NuGet/NuGet.Config`, credential plugins), bound
 /// read-only where NuGet looks for it in the restore jail: under `DOTNET_CLI_HOME`, `/tmp`.
+/// Only with a user config in it: without one NuGet writes a default there, which a read-only
+/// mount refuses.
 #[cfg(feature = "csharp")]
 fn nuget_user_mount() -> String {
     let src = format!("{}/.nuget", HOME_ENV.as_str());
-    if src.contains(['"', '\\']) || !Path::new(&src).is_dir() {
+    if src.contains(['"', '\\']) || !Path::new(&src).join("NuGet/NuGet.Config").is_file() {
         return String::new();
     }
     format!("mount {{\n    src: \"{src}\"\n    dst: \"/tmp/.nuget\"\n    is_bind: true\n    rw: false\n    mandatory: false\n}}\n")
