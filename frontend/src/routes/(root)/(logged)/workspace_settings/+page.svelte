@@ -1659,15 +1659,20 @@
 		clearTimeout(scrollTimeout)
 		clearTimeout(highlightTimeout)
 		await tick()
-		// A section loads some of its blocks after mounting; a key not found by then leaves the
-		// section open at its top.
-		scrollTimeout = setTimeout(() => {
+		// Sections mount some blocks only once their data loads (pending invites, AI overrides), so
+		// keep looking for a while; a block that never appears leaves the section open at its top.
+		const deadline = Date.now() + 3000
+		const reveal = () => {
 			const el = document.querySelector(`[data-setting-key="${item.settingKey}"]`)
-			if (!el) return
+			if (!el) {
+				if (Date.now() < deadline) scrollTimeout = setTimeout(reveal, 100)
+				return
+			}
 			el.scrollIntoView({ behavior: 'smooth', block: 'center' })
 			el.classList.add('setting-highlight')
 			highlightTimeout = setTimeout(() => el.classList.remove('setting-highlight'), 2500)
-		}, 100)
+		}
+		scrollTimeout = setTimeout(reveal, 100)
 	}
 	onDestroy(() => {
 		clearTimeout(scrollTimeout)
