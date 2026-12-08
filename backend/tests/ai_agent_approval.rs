@@ -222,7 +222,7 @@ async fn a_step_in_a_loop_is_one_usage_line(db: Pool<Postgres>) -> anyhow::Resul
     let (server, _, stub) =
         serve_model(&db, Router::new().route("/v1/chat/completions", post(done))).await?;
     let flow: FlowValue = serde_json::from_value(json!({"modules":[{"id":"each","value":{
-        "type":"forloopflow", "iterator":{"type":"static","value":[1, 2]}, "skip_failures":false,
+        "type":"forloopflow", "iterator":{"type":"static","value":[1, 2]}, "skip_failures":false, "parallel":true,
         "modules":[{"id":"agent","value":{"type":"aiagent", "tools":[], "input_transforms":{
             "provider":{"type":"static","value":{"kind":"customai","model":"approval-test","resource":"$ai_settings"}},
             "user_message":{"type":"static","value":"hi"}
