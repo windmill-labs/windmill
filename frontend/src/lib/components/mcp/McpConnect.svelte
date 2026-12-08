@@ -7,7 +7,6 @@
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import McpServerOAuthConnect from './McpServerOAuthConnect.svelte'
 	import OauthScopes from '$lib/components/OauthScopes.svelte'
-	import { sameTopDomainOrigin } from '$lib/cookies'
 	import { onDestroy, untrack } from 'svelte'
 	import { ExternalLink, Pen } from 'lucide-svelte'
 	import { MCP_REGISTRY, findMcpEntry, findMcpEntryByUrl } from './registry'
@@ -226,7 +225,7 @@
 	}
 
 	function onOAuthMessage(event: MessageEvent) {
-		if (!sameTopDomainOrigin(event.origin, window.location.origin)) return
+		if (event.origin !== window.location.origin) return
 		// The callback page is shared by every connect on this origin, and every open
 		// card listens on the same window: without identifying the popup, another
 		// card's success would be stored as this server's credential and another

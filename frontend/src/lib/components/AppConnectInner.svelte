@@ -41,7 +41,6 @@
 	import { apiTokenApps, forceSecretValue, linkedSecretValue } from './app_connect'
 	import type { SchemaProperty } from '$lib/common'
 	import TextInput from './text_input/TextInput.svelte'
-	import { sameTopDomainOrigin } from '$lib/cookies'
 	import SyncResourceTypes from './SyncResourceTypes.svelte'
 	import {
 		alphabetical,
@@ -704,17 +703,12 @@
 		} catch (e) {}
 	}
 
-	function popupListener(event) {
-		console.log('Received oauth popup message', event)
+	// The window the connect was opened in: only its callback page may complete it.
+	let connectPopup: Window | null = null
+
+	function popupListener(event: MessageEvent) {
 		let data = event.data
-		if (!sameTopDomainOrigin(event.origin, window.location.origin)) {
-			console.log(
-				'Received oauth popup message from different origin',
-				event.origin,
-				window.location.origin
-			)
-			return
-		}
+		if (event.origin !== window.location.origin || event.source !== connectPopup) return
 
 		if (data.type == 'success' || data.type == 'error') {
 			window.removeEventListener('message', popupListener)
@@ -724,12 +718,11 @@
 
 	function handleStorageEvent(event) {
 		if (event.key === 'oauth-callback') {
+			if (event.newValue == null) return
+			localStorage.removeItem('oauth-callback')
+			window.removeEventListener('storage', handleStorageEvent)
 			try {
 				processPopupData(JSON.parse(event.newValue))
-				console.log('OAuth from storage', event.newValue)
-				// Clean up
-				localStorage.removeItem('oauth-callback')
-				window.removeEventListener('storage', handleStorageEvent)
 			} catch (e) {
 				console.error('Error processing oauth-callback', e)
 			}
@@ -943,7 +936,7 @@
 				}
 				window.addEventListener('message', popupListener)
 				window.addEventListener('storage', handleStorageEvent)
-				window.open(url, '_blank', 'popup=true')
+				connectPopup = window.open(url, '_blank', 'popup=true')
 				step += 1
 			}
 		} else {
