@@ -32,7 +32,7 @@
 				>. Continue if you trust them.
 			</p>
 			<p class="text-xs text-tertiary">
-				Isolated, it can't act as you, but parts that need your access may not work.
+				Isolated, it can't act as you, but some parts may not work.
 			</p>
 		</div>
 		{#if editHref}
