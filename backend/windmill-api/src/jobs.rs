@@ -89,6 +89,7 @@ use crate::{
 use anyhow::Context;
 use axum::{
     extract::{Json, Path, Query},
+    handler::Handler,
     response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Router,
@@ -207,7 +208,11 @@ pub fn workspaced_service() -> Router {
         .route(
             "/run_wait_result/p/{*script_path}",
             post(run_wait_result_script_by_path)
-                .get(run_wait_result_job_by_path_get)
+                .get(
+                    run_wait_result_job_by_path_get.layer(axum::middleware::from_fn(
+                        crate::explicit_credential::refuse_cross_site_session_cookie,
+                    )),
+                )
                 .head(|| async { "" })
                 .layer(cors.clone())
                 .layer(ce_headers.clone()),
@@ -222,7 +227,11 @@ pub fn workspaced_service() -> Router {
         .route(
             "/run_wait_result/f/{*script_path}",
             post(run_wait_result_flow_by_path)
-                .get(run_wait_result_flow_by_path_get)
+                .get(
+                    run_wait_result_flow_by_path_get.layer(axum::middleware::from_fn(
+                        crate::explicit_credential::refuse_cross_site_session_cookie,
+                    )),
+                )
                 .head(|| async { "" })
                 .layer(cors.clone())
                 .layer(ce_headers.clone()),
@@ -230,34 +239,44 @@ pub fn workspaced_service() -> Router {
         .route(
             "/run_wait_result/fv/{version}",
             post(run_wait_result_flow_by_version)
-                .get(run_wait_result_flow_by_version_get)
+                .get(
+                    run_wait_result_flow_by_version_get.layer(axum::middleware::from_fn(
+                        crate::explicit_credential::refuse_cross_site_session_cookie,
+                    )),
+                )
                 .head(|| async { "" })
                 .layer(cors.clone())
                 .layer(ce_headers.clone()),
         )
         .route(
             "/run_and_stream/f/{*script_path}",
-            get(stream_flow_by_path)
-                .post(stream_flow_by_path)
-                .head(|| async { "" })
-                .layer(cors.clone())
-                .layer(ce_headers.clone()),
+            get(stream_flow_by_path.layer(axum::middleware::from_fn(
+                crate::explicit_credential::refuse_cross_site_session_cookie,
+            )))
+            .post(stream_flow_by_path)
+            .head(|| async { "" })
+            .layer(cors.clone())
+            .layer(ce_headers.clone()),
         )
         .route(
             "/run_and_stream/fv/{version}",
-            get(stream_flow_by_version)
-                .post(stream_flow_by_version)
-                .head(|| async { "" })
-                .layer(cors.clone())
-                .layer(ce_headers.clone()),
+            get(stream_flow_by_version.layer(axum::middleware::from_fn(
+                crate::explicit_credential::refuse_cross_site_session_cookie,
+            )))
+            .post(stream_flow_by_version)
+            .head(|| async { "" })
+            .layer(cors.clone())
+            .layer(ce_headers.clone()),
         )
         .route(
             "/run_and_stream/p/{*script_path}",
-            get(stream_script_by_path)
-                .post(stream_script_by_path)
-                .head(|| async { "" })
-                .layer(cors.clone())
-                .layer(ce_headers.clone()),
+            get(stream_script_by_path.layer(axum::middleware::from_fn(
+                crate::explicit_credential::refuse_cross_site_session_cookie,
+            )))
+            .post(stream_script_by_path)
+            .head(|| async { "" })
+            .layer(cors.clone())
+            .layer(ce_headers.clone()),
         )
         .route(
             "/run_and_stream/h/{hash}",

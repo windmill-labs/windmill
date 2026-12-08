@@ -46,6 +46,7 @@
 		type GetSettingsResponse
 	} from '$lib/gen'
 	import type { GuestUsage, WorkspaceWebhookEventType } from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 	import { $WorkspaceWebhookEventType as webhookEventTypeSchema } from '$lib/gen/schemas.gen'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import Checkbox from '$lib/components/common/checkbox/Checkbox.svelte'
@@ -1072,7 +1073,7 @@
 			}
 
 			// Redirect to OAuth flow
-			window.location.href = `/api/oauth/connect_slack?workspace=${$workspaceStore}${slackAgents ? '&agents=true' : ''}`
+			window.location.href = `/api/oauth/connect_slack?workspace=${encodeURIComponent($workspaceStore)}${slackAgents ? '&agents=true' : ''}`
 		} catch (e) {
 			sendUserToast('Failed to save Slack OAuth configuration', true)
 			console.error(e)
@@ -1932,7 +1933,7 @@
 													<Button
 														endIcon={{ icon: ExternalLink }}
 														variant="accent"
-														href="/api/w/{$workspaceStore}/workspaces/billing_portal"
+														href={apiPath`/api/w/${$workspaceStore}/workspaces/billing_portal`}
 													>
 														Customer portal
 													</Button>
@@ -2218,7 +2219,7 @@
 										size="sm"
 										on:click={() =>
 											downloadViaClient(
-												`/w/${$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip`,
+												apiPath`/w/${$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip`,
 												`${$workspaceStore ?? 'workspace'}.zip`
 											)}
 									>
@@ -2227,7 +2228,7 @@
 								{:else}
 									<Button
 										size="sm"
-										href="/api/w/{$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip"
+										href={apiPath`/api/w/${$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip`}
 										target="_blank"
 									>
 										Export workspace as zip file

@@ -17,6 +17,7 @@
 
 	import InitializeComponent from '../helpers/InitializeComponent.svelte'
 	import { sendUserToast } from '$lib/toast'
+	import { apiPath } from '$lib/apiPathParams'
 	import type { AppInput } from '../../inputType'
 	import type { CustomComponentConfig } from '../../editor/component'
 	import { Loader2 } from 'lucide-svelte'
@@ -65,8 +66,12 @@
 		// await import('http://localhost:3000/app.iife.js')
 		/* @vite-ignore */
 
-		if (customComponent?.additionalLibs?.reactVersion) {
-			let reactVersion = customComponent.additionalLibs.reactVersion
+		const reactVersion = customComponent?.additionalLibs?.reactVersion
+		if (reactVersion && !/^\d+(\.\d+){0,2}(-[0-9A-Za-z.-]+)?$/.test(reactVersion)) {
+			sendUserToast(`Unsupported React version "${reactVersion}"`, true)
+			return
+		}
+		if (reactVersion) {
 			//@ts-ignore
 			await import(
 				/* @vite-ignore */
@@ -85,7 +90,7 @@
 		await import(
 			/* @vite-ignore */
 			/* webpackIgnore: true */
-			`/api/w/${workspace ?? 'NO_W'}/resources_u/custom_component/${customComponent.name}`
+			apiPath`/api/w/${workspace ?? 'NO_W'}/resources_u/custom_component/${customComponent.name}`
 		)
 		loaded = true
 		try {

@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { isMac, type Item } from '$lib/utils'
 
 	import {
@@ -375,7 +376,7 @@
 
 	function onQueryChange() {
 		let queryWorkspace = page.url.searchParams.get('workspace')
-		if (queryWorkspace) {
+		if (isWorkspaceId(queryWorkspace)) {
 			$workspaceStore = queryWorkspace
 		}
 
@@ -390,7 +391,8 @@
 	// the effect that sets the user.
 	let optimisticPending = $state(
 		(() => {
-			const ws = page.url.searchParams.get('workspace') ?? $workspaceStore
+			const queryWorkspace = page.url.searchParams.get('workspace')
+			const ws = isWorkspaceId(queryWorkspace) ? queryWorkspace : $workspaceStore
 			return !$userStore && !!ws && !!optimisticUser(ws)
 		})()
 	)

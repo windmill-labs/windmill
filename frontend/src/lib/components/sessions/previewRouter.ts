@@ -1,3 +1,4 @@
+import { isJobId } from '$lib/itemPath'
 import {
 	ASSETS_PATH,
 	AUDIT_LOGS_PATH,
@@ -643,8 +644,10 @@ export function parseRunRoute(
 	if (!m) return null
 	try {
 		const query = new URL(url, 'http://_').searchParams
+		const jobId = decodeURIComponent(m[1])
+		if (!isJobId(jobId)) return null
 		return {
-			jobId: decodeURIComponent(m[1]),
+			jobId,
 			workspace: query.get('workspace') || undefined,
 			viewToken: query.has('view_token')
 		}

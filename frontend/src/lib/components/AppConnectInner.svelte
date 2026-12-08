@@ -932,7 +932,7 @@
 						return
 					}
 				} else {
-					const instanceUrl = new URL(`/api/oauth/connect/${connectClient}`, window.location.origin)
+					const instanceUrl = new URL(`/api/oauth/connect/${encodeURIComponent(connectClient)}`, window.location.origin)
 					// An empty `scopes` still overrides the instance's bot scopes.
 					instanceUrl.searchParams.append('scopes', useUserToken ? '' : scopes.join('+'))
 					if (useUserToken) {
