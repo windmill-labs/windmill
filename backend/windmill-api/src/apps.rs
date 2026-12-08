@@ -2498,20 +2498,6 @@ pub async fn anonymous_app_page_id(db: &DB, page_path: &str) -> Result<Option<i6
         .map(|(id, _)| id))
 }
 
-/// The highest id of an app that has a version deployed before `cutover`, 0 when none does.
-pub async fn last_app_created_before(
-    db: &DB,
-    cutover: chrono::DateTime<chrono::Utc>,
-) -> Result<i64> {
-    Ok(sqlx::query_scalar!(
-        "SELECT COALESCE(MAX(app_id), 0) FROM app_version WHERE created_at < $1",
-        cutover
-    )
-    .fetch_one(db)
-    .await?
-    .unwrap_or(0))
-}
-
 async fn get_id_from_secret(
     db: &DB,
     w_id: &str,

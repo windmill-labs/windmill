@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::State;
 use axum::response::Response;
-use chrono::{DateTime, NaiveDate, Utc};
 use http::{HeaderMap, StatusCode};
 use windmill_common::apps::anonymous_app_domain;
 pub use windmill_common::apps::PUBLIC_APP_DOMAIN;
@@ -19,22 +18,15 @@ use windmill_common::db::DB;
 use windmill_common::error::{Error, Result};
 
 lazy_static::lazy_static! {
-    /// Off the public app domain, an anonymous app's page redirects there when the app was created
-    /// before this instant, and is a 404 otherwise. Unset, every one redirects, so that links
-    /// shared before anonymous apps moved keep working until a cutover is set. An RFC 3339 time or
-    /// a `YYYY-MM-DD` date (UTC).
-    static ref PUBLIC_APP_REDIRECT_BEFORE: Option<DateTime<Utc>> =
-        std::env::var("PUBLIC_APP_REDIRECT_BEFORE").ok().and_then(|v| {
-            let parsed = DateTime::parse_from_rfc3339(&v)
-                .map(|d| d.with_timezone(&Utc))
-                .ok()
-                .or_else(|| {
-                    NaiveDate::parse_from_str(&v, "%Y-%m-%d")
-                        .ok()
-                        .map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc())
-                });
+    /// Off the public app domain, an anonymous app's page redirects there when the app's id is at
+    /// most this, and is a 404 otherwise. Unset, every one redirects, so that links shared before
+    /// anonymous apps moved keep working until a cutover is set. An id rather than a date: ids grow
+    /// with creation and outlive version retention, which prunes the versions a date would read.
+    static ref PUBLIC_APP_REDIRECT_MAX_APP_ID: Option<i64> =
+        std::env::var("PUBLIC_APP_REDIRECT_MAX_APP_ID").ok().and_then(|v| {
+            let parsed = v.trim().parse().ok();
             if parsed.is_none() {
-                tracing::error!("PUBLIC_APP_REDIRECT_BEFORE={v} is neither RFC 3339 nor YYYY-MM-DD, ignored");
+                tracing::error!("PUBLIC_APP_REDIRECT_MAX_APP_ID={v} is not an app id, ignored");
             }
             parsed
         });
@@ -47,10 +39,6 @@ lazy_static::lazy_static! {
 /// How long a page's app lookup is reused: a change of the app's mode reaches its page this late.
 /// The `apps_u` routes check the stored mode on every request.
 const ANONYMOUS_APP_PAGE_TTL: Duration = Duration::from_secs(60);
-
-/// Read once the cutover has passed, when no app can be created before it anymore: app ids grow
-/// with creation, and retention later prunes old versions, which would make an old app look new.
-static LAST_APP_BEFORE_CUTOVER: tokio::sync::OnceCell<i64> = tokio::sync::OnceCell::const_new();
 
 tokio::task_local! {
     static ON_PUBLIC_APP_DOMAIN: bool;
@@ -121,7 +109,7 @@ pub fn anonymous_apps_confined_away() -> bool {
 }
 
 /// The answer to a public app page (`/public/...`, `/a/...`) of an anonymous app off the public
-/// app domain: a redirect there, or a 404 past `PUBLIC_APP_REDIRECT_BEFORE`.
+/// app domain: a redirect there, or a 404 past `PUBLIC_APP_REDIRECT_MAX_APP_ID`.
 /// `None` serves the page as usual, also when the lookup fails: the `apps_u` routes behind the
 /// page refuse the app anyway.
 async fn main_host_app_page(
@@ -147,22 +135,7 @@ async fn main_host_app_page(
             }
         },
     }?;
-    let redirect = match *PUBLIC_APP_REDIRECT_BEFORE {
-        Some(cutover) if Utc::now() >= cutover => {
-            match LAST_APP_BEFORE_CUTOVER
-                .get_or_try_init(|| crate::apps::last_app_created_before(db, cutover))
-                .await
-            {
-                Ok(last) => app_id <= *last,
-                Err(e) => {
-                    tracing::warn!("could not look up the apps created before the cutover: {e:#}");
-                    return None;
-                }
-            }
-        }
-        _ => true,
-    };
-    if redirect {
+    if PUBLIC_APP_REDIRECT_MAX_APP_ID.is_none_or(|max| app_id <= max) {
         let scheme = if windmill_common::BASE_URL.load().starts_with("http://") {
             "http"
         } else {
@@ -170,8 +143,9 @@ async fn main_host_app_page(
         };
         // Only a host on a non-default port carries one, and then both names share it.
         let port = headers
-            .get(http::header::HOST)
-            .and_then(|h| h.to_str().ok()?.rsplit_once(':'))
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(http::header::HOST))
+            .and_then(|h| h.to_str().ok()?.split(',').next()?.trim().rsplit_once(':'))
             .map(|(_, p)| format!(":{p}"))
             .unwrap_or_default();
         let path_and_query = uri.path_and_query().map_or(path, |pq| pq.as_str());
