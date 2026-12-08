@@ -26,6 +26,7 @@
 	import JobStatus from '$lib/components/JobStatus.svelte'
 	import JobStatusIcon from '$lib/components/runs/JobStatusIcon.svelte'
 	import RunBadges from '$lib/components/runs/RunBadges.svelte'
+	import ErrorHandlerRunLine from './ErrorHandlerRunLine.svelte'
 	import WorkerHostname from '$lib/components/WorkerHostname.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
@@ -86,11 +87,10 @@
 	let heldByConcurrency = $derived(!!concurrencyDeferredFrom && !concurrencyReleasedAt)
 
 	// Handlers are pushed only after the failed run's completion commits, a scheduled run's
-	// schedule handler before its workspace one, so a read can come before some exist: keep
-	// reading shortly after completion even once one is listed, and while a listed one has not
-	// finished, bounded so a handler no worker picks up does not keep the page polling.
+	// schedule handler before its workspace one, and no stream announces them, so the list is
+	// reread shortly after completion even once one is listed. A listed handler's own progress
+	// comes from its job update stream (ErrorHandlerRunLine).
 	const HANDLER_APPEAR_MS = 15_000
-	const HANDLER_FINISH_MS = 10 * 60_000
 	// runed runs onCleanup only when the next fetch starts, never on destroy, so the timer
 	// is also cleared here, and a fetch still in flight at destroy must not start a new one.
 	let handlerPoll: ReturnType<typeof setTimeout> | undefined
@@ -129,11 +129,7 @@
 			const sinceCompletion = completedAt
 				? Date.now() - new Date(completedAt).getTime()
 				: Number.POSITIVE_INFINITY
-			const unfinished = runs.some((r) => !('success' in r))
-			if (
-				!destroyed &&
-				((unfinished && sinceCompletion < HANDLER_FINISH_MS) || sinceCompletion < HANDLER_APPEAR_MS)
-			) {
+			if (!destroyed && sinceCompletion < HANDLER_APPEAR_MS) {
 				const timeout = setTimeout(() => handlerRuns.refetch(), 2000)
 				handlerPoll = timeout
 				onCleanup(() => clearTimeout(timeout))
@@ -146,12 +142,6 @@
 	let shownHandlerRuns = $derived(
 		(handlerRuns.current ?? []).filter((run) => run.parent_job === job.id)
 	)
-
-	function handlerRunStatus(run: Job): string {
-		if (run.canceled) return 'Canceled'
-		if (!('success' in run)) return run.running ? 'Running' : 'Waiting to start'
-		return run.success ? 'Ran, succeeded' : 'Ran, failed'
-	}
 
 	let togglingResolution = $state(false)
 
@@ -624,26 +614,11 @@
 						</div>
 
 						{#each shownHandlerRuns as run (run.id)}
-							<a
-								href={`/run/${run.id}?workspace=${run.workspace_id ?? $operatingWorkspace}`}
-								target="_blank"
-								rel="noopener noreferrer"
-								class="flex items-center gap-2 min-w-0 mt-1 text-xs text-primary w-fit max-w-full"
-								title={`${handlerRunStatus(run)}. Open the error handler's run`}
-							>
-								<JobStatusIcon job={run} />
-								<span class="text-secondary flex-shrink-0">
-									{run.created_by === 'schedule_error_handler'
-										? 'Schedule error handler triggered'
-										: 'Error handler triggered'}
-								</span>
-								<!-- The title side is sized to its min-content, where a truncated path counts
-								     as nothing, so it truncates only where the panel's width is fixed. -->
-								<span class={compact ? 'truncate' : 'whitespace-nowrap'}
-									>{run.script_path ?? handlerRunStatus(run)}</span
-								>
-								<ExternalLink size={12} class="flex-shrink-0" />
-							</a>
+							<ErrorHandlerRunLine
+								{run}
+								workspace={run.workspace_id ?? $operatingWorkspace ?? ''}
+								{compact}
+							/>
 						{/each}
 					</div>
 
