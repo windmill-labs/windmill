@@ -6259,11 +6259,18 @@ async fn upload_s3_file_from_app(
         // if no policy but logged in, use the user's auth to get the s3 resource. A guest
         // has no standing of its own to upload with, so without a policy it is refused
         // exactly as an anonymous caller is. A scope-restricted token is refused too: it
-        // would write a key of its choosing with its owner's full S3 perms, which
-        // `job_helpers/*` refuses it.
-        if let Some(authed) =
-            opt_authed.filter(|a| windmill_api_auth::is_effectively_unscoped(a.scopes.as_deref()))
-        {
+        // would write a key of its choosing with its owner's full S3 perms. Unless it holds
+        // `job_helpers:write`, with which `job_helpers/upload_s3_file` already lets it do
+        // exactly that (e.g. an external JWT confined by the workspace's S3 rules). Tokens
+        // standing for an app's viewer (embed, guest, raw-app SDK) never qualify.
+        if let Some(authed) = opt_authed.filter(|a| match a.scopes.as_deref() {
+            s if windmill_api_auth::is_effectively_unscoped(s) => true,
+            Some(s) => {
+                !windmill_api_auth::scopes::is_app_surface_token(s)
+                    && check_scopes(a, || "job_helpers:write".to_string()).is_ok()
+            }
+            None => false,
+        }) {
             let file_key = query
                 .file_key
                 .unwrap_or_else(|| get_random_file_name(query.file_extension));

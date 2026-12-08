@@ -293,6 +293,19 @@ async fn test_scoped_token_gated_in_viewer_mode(db: Pool<Postgres>) -> anyhow::R
         body.contains("Missing s3 policy"),
         "scoped upload with no app policy: {body}"
     );
+    // `job_helpers:write` already uploads any key as the token's own identity, so the
+    // fallback accepts it too.
+    let token = mint_scoped_token(port, vec![scope.as_str(), "job_helpers:write"]).await?;
+    let body = authed(client().post(&upload), &token)
+        .body("x")
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        !body.contains("Missing s3 policy"),
+        "job_helpers:write upload with no app policy: {body}"
+    );
     let body = authed(client().post(&upload), ADMIN_TOKEN)
         .body("x")
         .send()
