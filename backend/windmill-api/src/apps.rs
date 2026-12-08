@@ -458,6 +458,12 @@ fn guest_caller_for_mode(
     app_path: &str,
 ) -> Result<Option<ApiAuthed>> {
     let Some(authed) = opt_authed.as_ref() else {
+        // Members run and read their anonymous apps from the workspace's own pages; a caller
+        // with no identity is the app's public page.
+        crate::public_app_layer::refuse_anonymous_app_off_public_domain(matches!(
+            mode,
+            ExecutionMode::Anonymous
+        ))?;
         return Ok(None);
     };
     if !windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
@@ -889,6 +895,8 @@ async fn list_apps(
 }
 
 async fn get_raw_app_data(
+    OptAuthed(opt_authed): OptAuthed,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, secret_with_ext)): Path<(String, String)>,
     Query(query): Query<std::collections::HashMap<String, String>>,
     Extension(db): Extension<DB>,
@@ -911,6 +919,44 @@ async fn get_raw_app_data(
         Some(BUNDLE_SECRET_PREFIX),
     )
     .await?;
+
+    // The wrapper below renders the bundle when opened on its own, so off the public app domain an
+    // anonymous app's bundle goes only to whoever may read the app: its members' own pages, whose
+    // frame navigation carries their session (the cookieless .js/.css then come through the
+    // embedder).
+    if crate::public_app_layer::anonymous_apps_confined_away() {
+        let app = sqlx::query!(
+            "SELECT app.id, app.policy->>'execution_mode' AS mode
+             FROM app_version JOIN app ON app.id = app_version.app_id
+             WHERE app_version.id = $1 AND app.workspace_id = $2",
+            id,
+            &w_id
+        )
+        .fetch_optional(&db)
+        .await?;
+        if let Some(app) =
+            app.filter(|a| a.mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()))
+        {
+            let readable = match opt_authed.as_ref() {
+                Some(authed) => {
+                    let mut tx = user_db.begin(authed).await?;
+                    let visible = sqlx::query_scalar!(
+                        "SELECT EXISTS(SELECT 1 FROM app WHERE id = $1 AND workspace_id = $2)",
+                        app.id,
+                        &w_id
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    visible.unwrap_or(false)
+                }
+                None => false,
+            };
+            if !readable {
+                return Err(Error::NotFound("App not found".to_string()));
+            }
+        }
+    }
 
     let file_type = splitted.next().unwrap_or("");
 
@@ -1570,6 +1616,10 @@ async fn get_public_app_by_secret(
     }
 
     let policy = serde_json::from_str::<Policy>(app.policy.0.get()).map_err(to_anyhow)?;
+    crate::public_app_layer::refuse_anonymous_app_off_public_domain(matches!(
+        policy.execution_mode(),
+        ExecutionMode::Anonymous
+    ))?;
 
     authorize_app_viewer(
         policy.execution_mode(),
@@ -2278,6 +2328,7 @@ async fn get_app_embed_token(
     // whose stored policy predates newer required fields must still resolve to
     // its (unsandboxed) render here rather than erroring out of the viewer.
     let policy = parse_embed_policy(&policy_str)?;
+    crate::public_app_layer::refuse_anonymous_app_off_public_domain(policy.anonymous_execution)?;
 
     let authed_for_token = if policy.anonymous_execution {
         // Anonymous app: still mint a scoped token if the viewer happens to be
@@ -2398,6 +2449,58 @@ async fn get_app_embed_token_for_path(
     // of a response it asks for again on every token refresh.
     resp.icon = None;
     Ok(Json(resp))
+}
+
+/// When the public page at `page_path` shows an anonymous app, when that app was first deployed.
+/// `page_path` is `/public/<workspace>/<secret>/...` or `/a/<workspace>/<custom path>`: anonymous
+/// apps are confined only on the cloud, where custom paths always carry the workspace.
+pub async fn anonymous_app_first_deployed(
+    db: &DB,
+    page_path: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let row = if let Some(rest) = page_path.strip_prefix("/public/") {
+        let mut segments = rest.split('/');
+        let (Some(w_id), Some(secret)) = (segments.next(), segments.next()) else {
+            return Ok(None);
+        };
+        let Ok(id) = get_id_from_secret(db, w_id, secret.to_string(), None).await else {
+            return Ok(None);
+        };
+        sqlx::query!(
+            "SELECT app.policy->>'execution_mode' AS mode, app_version.created_at
+             FROM app JOIN app_version ON app_version.id = app.versions[1]
+             WHERE app.id = $1 AND app.workspace_id = $2",
+            id,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?
+        .map(|r| (r.mode, r.created_at))
+    } else if let Some(rest) = page_path.strip_prefix("/a/") {
+        let Some((w_id, custom_path)) = rest.split_once('/') else {
+            return Ok(None);
+        };
+        // The page reads a last segment as a credential (`<custom path>/<jwt>`), so the path
+        // without it is tried after the whole one.
+        let shorter = custom_path.rsplit_once('/').map(|(p, _)| p);
+        sqlx::query!(
+            "SELECT app.policy->>'execution_mode' AS mode, app_version.created_at
+             FROM app JOIN app_version ON app_version.id = app.versions[1]
+             WHERE app.workspace_id = $1 AND (app.custom_path = $2 OR app.custom_path = $3)
+             ORDER BY app.custom_path = $2 DESC LIMIT 1",
+            w_id,
+            custom_path,
+            shorter
+        )
+        .fetch_optional(db)
+        .await?
+        .map(|r| (r.mode, r.created_at))
+    } else {
+        None
+    };
+    Ok(row
+        .filter(|(mode, _)| mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()))
+        .map(|(_, created_at)| created_at))
 }
 
 async fn get_id_from_secret(

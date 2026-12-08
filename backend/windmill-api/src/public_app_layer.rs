@@ -6,49 +6,173 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
+use std::time::{Duration, Instant};
+
 use axum::body::Body;
+use axum::extract::State;
 use axum::response::Response;
-use http::StatusCode;
+use chrono::{DateTime, NaiveDate, Utc};
+use http::{HeaderMap, StatusCode};
+use windmill_common::apps::anonymous_app_domain;
+pub use windmill_common::apps::PUBLIC_APP_DOMAIN;
+use windmill_common::db::DB;
+use windmill_common::error::{Error, Result};
 
 lazy_static::lazy_static! {
-    pub static ref PUBLIC_APP_DOMAIN: Option<String> = std::env::var("PUBLIC_APP_DOMAIN").ok();
+    /// Off the public app domain, an anonymous app's page redirects there when the app was first
+    /// deployed before this instant, and is a 404 otherwise. Unset, every one redirects, so that
+    /// links shared before anonymous apps moved keep working until a cutover is set; a date in
+    /// the past ends the redirects. An RFC 3339 time or a `YYYY-MM-DD` date (UTC).
+    static ref PUBLIC_APP_REDIRECT_BEFORE: Option<DateTime<Utc>> =
+        std::env::var("PUBLIC_APP_REDIRECT_BEFORE").ok().and_then(|v| {
+            let parsed = DateTime::parse_from_rfc3339(&v)
+                .map(|d| d.with_timezone(&Utc))
+                .ok()
+                .or_else(|| {
+                    NaiveDate::parse_from_str(&v, "%Y-%m-%d")
+                        .ok()
+                        .map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc())
+                });
+            if parsed.is_none() {
+                tracing::error!("PUBLIC_APP_REDIRECT_BEFORE={v} is neither RFC 3339 nor YYYY-MM-DD, ignored");
+            }
+            parsed
+        });
+
+    /// Page path -> first deployment of the anonymous app it shows, `None` for any other page.
+    static ref ANONYMOUS_APP_PAGES: quick_cache::sync::Cache<String, (Instant, Option<DateTime<Utc>>)> =
+        quick_cache::sync::Cache::new(10_000);
 }
 
-/// Middleware to restrict public app domain to whitelisted routes
+/// How long a page's app lookup is reused: a change of the app's mode reaches its page this late.
+/// The `apps_u` routes check the stored mode on every request.
+const ANONYMOUS_APP_PAGE_TTL: Duration = Duration::from_secs(60);
+
+tokio::task_local! {
+    static ON_PUBLIC_APP_DOMAIN: bool;
+}
+
+/// The hostname a header names, without its port; the first one of a list.
+fn header_hostname<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let value = headers.get(name)?.to_str().ok()?.split(',').next()?.trim();
+    value.split(':').next()
+}
+
+/// `X-Forwarded-Host` counts too, for a proxy that rewrites `Host` (the dev server does). A
+/// browser cannot set it, so no page on another host can pass for the public app domain.
+fn is_public_app_host(headers: &HeaderMap, domain: &str) -> bool {
+    header_hostname(headers, "host") == Some(domain)
+        || header_hostname(headers, "x-forwarded-host") == Some(domain)
+}
+
+/// Restricts the public app domain to whitelisted routes, and on the cloud keeps anonymous apps
+/// off every other host (`refuse_anonymous_app_off_public_domain`, `main_host_app_page`).
 pub async fn public_app_domain_filter(
+    State(db): State<DB>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Some(public_domain) = PUBLIC_APP_DOMAIN.as_ref() {
-        if let Some(host) = req.headers().get(http::header::HOST) {
-            if let Ok(host_str) = host.to_str() {
-                // Extract hostname without port
-                let hostname = host_str.split(':').next().unwrap_or(host_str);
-
-                if hostname == public_domain {
-                    let path = req.uri().path();
-
-                    // Check if route is whitelisted
-                    let is_whitelisted = is_public_route_whitelisted(path);
-
-                    if !is_whitelisted {
-                        tracing::warn!(
-                            "Rejected request to {} on public app domain {}",
-                            path,
-                            public_domain
-                        );
-                        return Response::builder()
-                            .status(StatusCode::FORBIDDEN)
-                            .body(Body::from(
-                                "Access forbidden: route not allowed on public app domain",
-                            ))
-                            .unwrap();
-                    }
-                }
-            }
+    let Some(public_domain) = PUBLIC_APP_DOMAIN.as_deref() else {
+        return next.run(req).await;
+    };
+    let on_public_domain = is_public_app_host(req.headers(), public_domain);
+    if on_public_domain {
+        let path = req.uri().path();
+        if !is_public_route_whitelisted(path) {
+            tracing::warn!(
+                "Rejected request to {} on public app domain {}",
+                path,
+                public_domain
+            );
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::from(
+                    "Access forbidden: route not allowed on public app domain",
+                ))
+                .unwrap();
+        }
+    } else if anonymous_app_domain().is_some() {
+        if let Some(resp) = main_host_app_page(&db, req.uri(), req.headers(), public_domain).await {
+            return resp;
         }
     }
-    next.run(req).await
+    ON_PUBLIC_APP_DOMAIN
+        .scope(on_public_domain, next.run(req))
+        .await
+}
+
+/// Refuses an anonymous app's content to a request that did not come in on the public app
+/// domain, on the cloud. Fails closed: a request that skipped the filter counts as off it.
+pub fn refuse_anonymous_app_off_public_domain(anonymous: bool) -> Result<()> {
+    if anonymous && anonymous_apps_confined_away() {
+        return Err(Error::NotFound("App not found".to_string()));
+    }
+    Ok(())
+}
+
+/// Whether this request is one anonymous apps are kept from: on the cloud, off the public app
+/// domain.
+pub fn anonymous_apps_confined_away() -> bool {
+    anonymous_app_domain().is_some() && !ON_PUBLIC_APP_DOMAIN.try_with(|v| *v).unwrap_or(false)
+}
+
+/// The answer to a public app page (`/public/...`, `/a/...`) of an anonymous app off the public
+/// app domain: a redirect there, or a 404 past `PUBLIC_APP_REDIRECT_BEFORE`.
+/// `None` serves the page as usual, also when the lookup fails: the `apps_u` routes behind the
+/// page refuse the app anyway.
+async fn main_host_app_page(
+    db: &DB,
+    uri: &http::Uri,
+    headers: &HeaderMap,
+    public_domain: &str,
+) -> Option<Response> {
+    let path = uri.path();
+    if !(path.starts_with("/public/") || path.starts_with("/a/")) {
+        return None;
+    }
+    let first_deployed = match ANONYMOUS_APP_PAGES.get(path) {
+        Some((at, v)) if at.elapsed() < ANONYMOUS_APP_PAGE_TTL => v,
+        _ => match crate::apps::anonymous_app_first_deployed(db, path).await {
+            Ok(v) => {
+                ANONYMOUS_APP_PAGES.insert(path.to_string(), (Instant::now(), v));
+                v
+            }
+            Err(e) => {
+                tracing::warn!("could not look up the app behind {path}: {e:#}");
+                return None;
+            }
+        },
+    }?;
+    if PUBLIC_APP_REDIRECT_BEFORE.is_none_or(|cutover| first_deployed < cutover) {
+        let scheme = if windmill_common::BASE_URL.load().starts_with("http://") {
+            "http"
+        } else {
+            "https"
+        };
+        // Only a host on a non-default port carries one, and then both names share it.
+        let port = headers
+            .get(http::header::HOST)
+            .and_then(|h| h.to_str().ok()?.rsplit_once(':'))
+            .map(|(_, p)| format!(":{p}"))
+            .unwrap_or_default();
+        let path_and_query = uri.path_and_query().map_or(path, |pq| pq.as_str());
+        let location = format!("{scheme}://{public_domain}{port}{path_and_query}");
+        return Some(
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header(http::header::LOCATION, location)
+                .header(http::header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap(),
+        );
+    }
+    Some(
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(http::header::CACHE_CONTROL, "no-store")
+            .body(Body::from("Not found"))
+            .unwrap(),
+    )
 }
 
 fn is_public_route_whitelisted(path: &str) -> bool {
@@ -228,5 +352,37 @@ mod tests {
         assert!(is_public_route_whitelisted(
             "/api/w/ws/resources/type/get/c/my_type"
         ));
+    }
+
+    #[test]
+    fn test_is_public_app_host() {
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let domain = "apps.example.net";
+        assert!(is_public_app_host(
+            &headers(&[("host", "apps.example.net:443")]),
+            domain
+        ));
+        assert!(is_public_app_host(
+            &headers(&[
+                ("host", "backend:8000"),
+                ("x-forwarded-host", "apps.example.net, proxy.internal")
+            ]),
+            domain
+        ));
+        assert!(!is_public_app_host(
+            &headers(&[("host", "app.example.com")]),
+            domain
+        ));
+        assert!(!is_public_app_host(
+            &headers(&[("host", "apps.example.net.evil.com")]),
+            domain
+        ));
+        assert!(!is_public_app_host(&headers(&[]), domain));
     }
 }

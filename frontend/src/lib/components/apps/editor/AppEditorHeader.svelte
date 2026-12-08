@@ -87,9 +87,8 @@
 		applyFirstDeployMembers
 	} from '$lib/components/itemSettings/FirstDeployDialog.svelte'
 	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
-	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
+	import { accessModeOf, appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
-	import { computeSecretUrl } from './appDeploy.svelte'
 	import { classicAppDraftParts } from '$lib/appDiffSides'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
@@ -870,7 +869,14 @@
 					workspace: $workspaceStore!,
 					path: $appPath!
 				})
-				window.open(computeSecretUrl(secretUrl, $workspaceStore), '_blank')
+				window.open(
+					secretUrlOf(
+						$workspaceStore!,
+						secretUrl,
+						appLinkOrigin(policy.execution_mode === 'anonymous')
+					),
+					'_blank'
+				)
 			}
 		},
 		{

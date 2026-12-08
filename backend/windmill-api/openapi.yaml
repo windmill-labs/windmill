@@ -2270,6 +2270,10 @@ paths:
                   accent_color: {}
                   api_base_url: {}
                   api_base_url_applies_to: {}
+                  public_app_domain:
+                    type: string
+                    nullable: true
+                    description: on Windmill Cloud, the domain anonymous apps are served from (PUBLIC_APP_DOMAIN), null elsewhere
 
   /settings_u/ruff_config:
     get:
