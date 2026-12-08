@@ -617,6 +617,10 @@ export class AIChatManager implements ChatViewHost {
 	// when the chat is idle, an auto-resume turn started for them (see
 	// #maybeAutoResumeFromJobs). Ephemeral like queuedMessage — not persisted.
 	pendingJobNotes = $state<string[]>([])
+	/** The workspaces the jobs behind `pendingJobNotes` ran in, cleared with them. */
+	#pendingNoteWorkspaces = new Set<string>()
+	/** A held auto-resume was already offered to the user as a draft. */
+	#heldResumeOffered = false
 	// Notes about something that happened outside a turn, delivered with the job notes.
 	// Persisted on the chat record, unlike the job notes, because nothing re-derives
 	// them after a reload.
@@ -905,7 +909,8 @@ export class AIChatManager implements ChatViewHost {
 	/** What the tools and the prompt are built for. */
 	#toolAccess = $derived(
 		!this.useModeActive
-			? this.sessionAccess
+			? // A session whose access is not resolved yet offers only what every role may call.
+				(this.sessionAccess ?? (this.isSessionChat ? NO_RUN_ACCESS : undefined))
 			: this.#useReason === 'view_only'
 				? NO_RUN_ACCESS
 				: USE_MODE_ACCESS
@@ -1645,7 +1650,10 @@ export class AIChatManager implements ChatViewHost {
 		// either the user's next message or an idle auto-resume (fired by the poller).
 		const note = backgroundJobCompletionNote(job.jobId, job.label, completed, formatted?.llmText)
 		if (this.#handOffs > 0) this.#queueHandedOffNotes(note)
-		else this.pendingJobNotes = [...this.pendingJobNotes, note]
+		else {
+			this.pendingJobNotes = [...this.pendingJobNotes, note]
+			this.#pendingNoteWorkspaces.add(job.workspace)
+		}
 	}
 
 	/**
@@ -1661,6 +1669,12 @@ export class AIChatManager implements ChatViewHost {
 	 * spawn another job resumes again when that one finishes, which is the point.
 	 */
 	#autoResumeRetry: ReturnType<typeof setTimeout> | undefined
+
+	#clearPendingJobNotes() {
+		this.pendingJobNotes = []
+		this.#pendingNoteWorkspaces.clear()
+		this.#heldResumeOffered = false
+	}
 
 	#scheduleAutoResumeRetry() {
 		clearTimeout(this.#autoResumeRetry)
@@ -1694,7 +1708,7 @@ export class AIChatManager implements ChatViewHost {
 	handOffAutoResume(): () => void {
 		if (this.pendingJobNotes.length > 0) {
 			this.#queueHandedOffNotes(...this.pendingJobNotes)
-			this.pendingJobNotes = []
+			this.#clearPendingJobNotes()
 		}
 		this.#handOffs++
 		const release = this.holdAutoResume()
@@ -1728,11 +1742,25 @@ export class AIChatManager implements ChatViewHost {
 			this.#scheduleAutoResumeRetry()
 			return
 		}
+		const count = this.pendingJobNotes.length
+		const line =
+			count === 1 ? 'A background job just finished.' : `${count} background jobs just finished.`
+		// A job started in another workspace than the one the chat now works in: the turn would
+		// carry its result here, so the user decides, from a draft, whether to send it.
+		const elsewhere = [...this.#pendingNoteWorkspaces].find((w) => w !== this.operatingWorkspace)
+		if (elsewhere !== undefined) {
+			if (!this.#heldResumeOffered) {
+				this.#heldResumeOffered = true
+				this.restoreToInput(line)
+				sendUserToast(
+					`A background job started in ${elsewhere} finished. Send the draft to continue in this workspace.`
+				)
+			}
+			return
+		}
 		this.#autoResuming = true
 		try {
-			const count = this.pendingJobNotes.length
-			this.instructions =
-				count === 1 ? 'A background job just finished.' : `${count} background jobs just finished.`
+			this.instructions = line
 			await this.sendRequest({ synthetic: true })
 		} catch (e) {
 			console.error('Auto-resume after background job failed', e)
@@ -1765,7 +1793,7 @@ export class AIChatManager implements ChatViewHost {
 		this.#autoResumeRetry = undefined
 		this.#jobUpdateReaders.clear()
 		this.backgroundJobs = []
-		this.pendingJobNotes = []
+		this.#clearPendingJobNotes()
 		this.#modelNotes = []
 	}
 
@@ -4794,7 +4822,7 @@ export class AIChatManager implements ChatViewHost {
 			const jobNotesPreamble =
 				this.mode === AIMode.GLOBAL && notes.length > 0 ? notes.join('\n\n') + '\n\n' : ''
 			if (jobNotesPreamble) {
-				this.pendingJobNotes = []
+				this.#clearPendingJobNotes()
 				if (this.#modelNotes.length > 0) {
 					this.#modelNotes = []
 					void this.historyManager

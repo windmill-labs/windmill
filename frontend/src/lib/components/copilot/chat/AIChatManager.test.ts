@@ -1265,6 +1265,7 @@ describe('AIChatManager plan mode posture', () => {
 	it('does not run a write approved after the session switched to Use', async () => {
 		const { processToolCall } = await import('./shared')
 		const manager = sessionManager()
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		const write = manager.availableTools.find((t) => t.def.function.name === 'write_script')!
 		const fn = vi.fn(async () => 'written')
@@ -4815,6 +4816,28 @@ describe('AIChatManager background job completion', () => {
 		expect(manager.backgroundJobs[0]?.status).toBe('success')
 	})
 
+	it('offers a job from another workspace as a draft instead of sending by itself', async () => {
+		const manager = new AIChatManager()
+		const input = { prependText: vi.fn().mockReturnValue(false), focusInput: vi.fn() }
+		manager.setAiChatInput(input as unknown as Parameters<typeof manager.setAiChatInput>[0])
+		manager.mode = AIMode.GLOBAL
+		manager.messages = [
+			{ role: 'user', content: 'run it' },
+			{ role: 'assistant', content: 'started' }
+		]
+		manager.registerJob({ ...datatableJob, workspace: 'elsewhere' })
+		mocks.getJob.mockResolvedValue(completed())
+
+		await completeDetachedJob(manager)
+		await vi.waitFor(() => expect(input.prependText).toHaveBeenCalled())
+
+		expect(input.prependText.mock.calls[0][0]).toBe('A background job just finished.')
+		expect(mocks.sendUserToast.mock.calls.at(-1)?.[0]).toContain('started in elsewhere')
+		expect(mocks.runChatLoop).not.toHaveBeenCalled()
+		// The result still rides the user's own send.
+		expect(manager.pendingJobNotes).toHaveLength(1)
+	})
+
 	it('reconstructs the datatable result contract from the persisted resultFormat', async () => {
 		const manager = new AIChatManager()
 		manager.registerJob(datatableJob)
@@ -5369,29 +5392,31 @@ describe('AIChatManager tool views', () => {
 		}
 	})
 
-	// The assistant settings modal resolves the profile on open, before any send, so the
-	// list it shows is the one the first request will carry, prompt included.
-	it('narrows the toolset and prompt when the profile resolves outside a send', async () => {
+	// The list a session shows before its first send is the one that request will carry: until
+	// the profile resolves that is reads only, never everything.
+	it('offers no writes until the profile resolves, then only what it allows', async () => {
 		onTestFinished(() => mocks.whoami.mockReset())
-		mocks.whoami.mockResolvedValue(OPERATOR_WHOAMI)
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
 		manager.configureGlobalMode()
-		expect(manager.availableTools.map((t) => t.def.function.name)).toContain('write_script')
+		const names = () => manager.availableTools.map((t) => t.def.function.name)
+		expect(names()).toContain('list_workspace_items')
+		expect(names()).not.toContain('write_script')
 
+		mocks.whoami.mockResolvedValue(OPERATOR_WHOAMI)
 		await manager.refreshSessionAccess()
-
-		expect(manager.availableTools.map((t) => t.def.function.name)).not.toContain('write_script')
+		expect(names()).not.toContain('write_script')
 		expect(manager.systemMessage.content).not.toContain('write_script')
 	})
 
 	// Use is the user's own pick, so no profile resolves for it: the switch alone has to strip
 	// the writes from the tools and the prompt, and hand them back on Build.
-	it('ships only reads and runs in Use, and the writes again in Build', () => {
+	it('ships only reads and runs in Use, and the writes again in Build', async () => {
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		const names = () => manager.availableTools.map((t) => t.def.function.name)
 		expect(names()).toContain('write_script')
@@ -5427,6 +5452,7 @@ describe('AIChatManager tool views', () => {
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		// The posture is persisted, and the test above leaves it on Yolo.
 		manager.setAutonomyMode(AIAutonomyMode.DEFAULT)

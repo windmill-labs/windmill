@@ -59,6 +59,7 @@ import {
 	jsonBytes,
 	operationsOf,
 	planSessionPush,
+	chatFromBackup,
 	sessionFromHead,
 	splitEntry,
 	storageName,
@@ -1191,7 +1192,7 @@ function unpackBackup(
 		) {
 			continue
 		}
-		chats.push(record as unknown as StoredChat)
+		chats.push(chatFromBackup(record) as unknown as StoredChat)
 	}
 	// An image's chat may have come on an earlier page of the session.
 	const chatIds = new Set([...chats.map((c) => c.id), ...earlierChats])

@@ -867,6 +867,11 @@ function createRuntime(session: Session): SessionRuntime {
 	let appRunsProvider: RawAppRunsProvider | undefined = undefined
 	let screenshotRequester: RawAppScreenshotRequester | undefined = undefined
 
+	// Before the first send: until it resolves the session offers only read-only tools.
+	void manager
+		.refreshSessionAccess()
+		.catch((e) => console.error('Failed to resolve session access', e))
+
 	return {
 		sessionId: session.id,
 		manager,

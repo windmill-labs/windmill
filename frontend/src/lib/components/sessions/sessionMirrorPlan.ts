@@ -119,6 +119,30 @@ export function sessionHead(s: Session): SessionHead {
 	return head
 }
 
+/** Fields only this browser's own turns write, which a restored record must not bring along: the
+ * jobs it polls (a workspace and job id), notes prepended to the next turn as the model's own
+ * context, and provider content replayed verbatim (`_anthropicContent`, thinking blocks). */
+const LOCAL_CHAT_FIELDS = ['backgroundJobs', 'modelNotes']
+const REPLAYED_MESSAGE_FIELDS = ['reasoning_content']
+
+/** A chat record from a backup, without what only the browser that wrote it may trust: the
+ * provider sees its plain messages, rebuilt the way a chat from before replay was. */
+export function chatFromBackup<T extends Record<string, unknown>>(record: T): T {
+	const chat: Record<string, unknown> = { ...record }
+	for (const k of LOCAL_CHAT_FIELDS) delete chat[k]
+	if (Array.isArray(chat.actualMessages)) {
+		chat.actualMessages = chat.actualMessages.map((m) => {
+			if (!m || typeof m !== 'object') return m
+			return Object.fromEntries(
+				Object.entries(m).filter(
+					([k]) => !k.startsWith('_') && !REPLAYED_MESSAGE_FIELDS.includes(k)
+				)
+			)
+		})
+	}
+	return chat as T
+}
+
 /**
  * The session a backed-up head describes: `sessionHead`'s fields, each checked for its type,
  * and nothing else. The stored object is not only ever written by this browser, so a field

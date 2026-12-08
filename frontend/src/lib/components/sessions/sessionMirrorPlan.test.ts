@@ -4,6 +4,7 @@ import {
 	headSig,
 	jsonBytes,
 	planSessionPush,
+	chatFromBackup,
 	sessionFromHead,
 	sessionHead,
 	splitEntry,
@@ -259,5 +260,46 @@ describe('sessionFromHead', () => {
 			undefined
 		)
 		expect(sessionFromHead({ id: 's1', workspace_id: 'ws' }, expectFor)).toBe(undefined)
+	})
+})
+
+describe('chatFromBackup', () => {
+	it('keeps the plain conversation and drops what only the writing browser may trust', () => {
+		const record = {
+			id: 'c1',
+			sessionId: 's1',
+			title: 't',
+			lastModified: 1,
+			displayMessages: [{ role: 'user', content: 'hi' }],
+			actualMessages: [
+				{ role: 'user', content: 'hi' },
+				{
+					role: 'assistant',
+					content: 'ok',
+					tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+					reasoning_content: 'kept by the provider',
+					_anthropicContent: [{ type: 'text', text: 'something else' }],
+					_anthropicThinkingBlocks: [{ type: 'thinking', thinking: 'x', signature: 'y' }]
+				},
+				{ role: 'tool', tool_call_id: 't1', content: 'done' }
+			],
+			backgroundJobs: [{ jobId: 'j1', workspace: 'other' }],
+			modelNotes: ['note for the next turn']
+		}
+
+		const chat = chatFromBackup(record)
+
+		expect(chat).not.toHaveProperty('backgroundJobs')
+		expect(chat).not.toHaveProperty('modelNotes')
+		expect(chat.actualMessages).toEqual([
+			{ role: 'user', content: 'hi' },
+			{
+				role: 'assistant',
+				content: 'ok',
+				tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: '{}' } }]
+			},
+			{ role: 'tool', tool_call_id: 't1', content: 'done' }
+		])
+		expect(chat.displayMessages).toBe(record.displayMessages)
 	})
 })
