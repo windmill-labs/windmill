@@ -16763,6 +16763,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windmill-api-auth",
  "windmill-common",
  "windmill-parser-py-imports",
  "windmill-parser-ts",

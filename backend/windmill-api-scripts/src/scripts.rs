@@ -787,7 +787,6 @@ async fn deploy_script(
     // Only a perpetual deploy can have runs to move, so every other one skips the lookups that
     // would find that out.
     let perpetual = ns.restart_unless_cancelled == Some(true);
-    let email = authed.email.clone();
     let username = authed.username.clone();
     let authed_for_triggers = authed.clone();
     let (hash, tx, hdm, moved_native_triggers) = create_script_internal(
@@ -833,8 +832,6 @@ async fn deploy_script(
                     &w_id,
                     &script_path,
                     "script",
-                    &email,
-                    &username,
                 )
                 .await
                 {
@@ -2080,6 +2077,22 @@ async fn create_script_internal<'c>(
 
     let ci_test_refs =
         windmill_common::schema::parse_ci_test_annotation(&ns.content, &lang.as_comment_lit());
+    // Refused rather than dropped: a test that silently stops running for one target reads as
+    // passing. Runs are checked again against the identity they run as.
+    for item in ci_test_refs.iter().flatten() {
+        if !windmill_dep_map::ci_tests::can_name_ci_test_target(
+            &authed, &db, &w_id, &item.kind, &item.path,
+        )
+        .await?
+        {
+            return Err(Error::BadRequest(format!(
+                "This test names {}/{}, which {} cannot write. A CI test can only name items \
+                 its deployer can write, and a wildcard must stay within a user or folder they \
+                 can write, as in f/<folder>/**.",
+                item.kind, item.path, authed.username
+            )));
+        }
+    }
     // `pipeline` wins over `test` and any client-supplied auto_kind. The
     // bare `// pipeline` marker is the opt-in signal for pipeline
     // membership; parsed writes tell us what is produced (we don't record
@@ -5189,32 +5202,19 @@ async fn trigger_ci_tests_batch(
     Path(w_id): Path<String>,
     Json(req): Json<TriggerCiTestsBatchRequest>,
 ) -> JsonResult<CiTestBatchOutcome> {
-    // The tests run as the caller, as a deploy runs them as the deployer, so queueing them
-    // takes a role that may run and the authority deploying the items does: the tests can be
-    // ones the caller cannot read. No cap on the items: a batch is as large as its push.
+    // Each test runs as its own script's identity, so queueing them takes the authority
+    // deploying the items does, as a deploy would queue them. No cap on the items: a batch is
+    // as large as its push.
     windmill_common::workspaces::check_role_can_run(&db, &w_id, &authed).await?;
     for item in &req.items {
-        let (perms_query, scope) = match item.kind.as_str() {
-            "script" => (
-                "SELECT extra_perms FROM script WHERE path = $1 AND workspace_id = $2 \
-                 ORDER BY created_at DESC LIMIT 1",
-                "scripts",
-            ),
-            "flow" => (
-                "SELECT extra_perms FROM flow WHERE path = $1 AND workspace_id = $2",
-                "flows",
-            ),
-            "resource" => (
-                "SELECT extra_perms FROM resource WHERE path = $1 AND workspace_id = $2",
-                "resources",
-            ),
-            other => {
-                return Err(Error::BadRequest(format!(
-                    "CI tests cannot target an item of kind {other}"
-                )))
-            }
+        let Some(perms_query) = windmill_dep_map::ci_tests::ci_test_item_perms_query(&item.kind)
+        else {
+            return Err(Error::BadRequest(format!(
+                "CI tests cannot target an item of kind {}",
+                item.kind
+            )));
         };
-        check_scopes(&authed, || format!("{scope}:write:{}", item.path))?;
+        check_scopes(&authed, || format!("{}s:write:{}", item.kind, item.path))?;
         require_is_writer(
             &authed,
             &item.path,
@@ -5232,8 +5232,6 @@ async fn trigger_ci_tests_batch(
             &w_id,
             req.items,
             req.ignore_pending,
-            &authed.email,
-            &authed.username,
         )
         .await?,
     ))

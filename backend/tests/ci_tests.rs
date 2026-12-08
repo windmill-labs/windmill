@@ -114,6 +114,92 @@ mod ci_tests {
         Ok(())
     }
 
+    /// A CI test runs as its own script's identity, whoever deploys the tested item, and only
+    /// for items that identity can write: naming another item is refused at deploy, and a
+    /// stored reference to one is skipped when the item is deployed.
+    #[sqlx::test(fixtures("base"))]
+    async fn test_ci_test_runs_as_its_author(db: Pool<Postgres>) -> anyhow::Result<()> {
+        const W: &str = "test-workspace";
+        let (_client, port, _s) = init_client(db.clone()).await;
+        let http = reqwest::Client::new();
+        let deploy = |token: &'static str, content: &'static str, path: &'static str| {
+            http.post(format!(
+                "http://localhost:{port}/api/w/{W}/scripts/create?skip_ci_tests=true"
+            ))
+            .bearer_auth(token)
+            .json(&NewScript { language: ScriptLang::Bun, ..quick_ns(content, path, None) })
+            .send()
+        };
+        let admin_item = "u/test-user/admin_item";
+        let test_path = "u/test-user-2/ci_check";
+
+        deploy(
+            "SECRET_TOKEN",
+            "export function main() { return 1 }",
+            admin_item,
+        )
+        .await?
+        .error_for_status()?;
+        let refused = deploy(
+            "SECRET_TOKEN_2",
+            "// test: script/u/test-user/admin_item\nexport function main() { return true }",
+            test_path,
+        )
+        .await?;
+        assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+        deploy(
+            "SECRET_TOKEN_2",
+            "// test: script/u/test-user-2/**\nexport function main() { return true }",
+            test_path,
+        )
+        .await?
+        .error_for_status()?;
+
+        sqlx::query(
+            "INSERT INTO ci_test_reference \
+             (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind) \
+             SELECT workspace_id, path, hash, $3, 'script' FROM script \
+             WHERE workspace_id = $1 AND path = $2",
+        )
+        .bind(W)
+        .bind(test_path)
+        .bind(admin_item)
+        .execute(&db)
+        .await?;
+        let runs =
+            windmill_dep_map::ci_tests::trigger_ci_tests_for_item(&db, W, admin_item, "script")
+                .await?;
+        assert!(
+            runs.job_ids.is_empty(),
+            "ran a test naming an item its author cannot write"
+        );
+        assert_eq!(runs.skipped.len(), 1);
+
+        deploy(
+            "SECRET_TOKEN",
+            "export function main() { return 2 }",
+            "u/test-user-2/own_item",
+        )
+        .await?
+        .error_for_status()?;
+        let runs = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
+            &db,
+            W,
+            "u/test-user-2/own_item",
+            "script",
+        )
+        .await?;
+        assert_eq!(runs.job_ids.len(), 1, "skipped: {:?}", runs.skipped);
+        let permissioned_as =
+            sqlx::query_scalar::<_, String>("SELECT permissioned_as FROM v2_job WHERE id = $1")
+                .bind(runs.job_ids[0])
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(permissioned_as, "u/test-user-2");
+
+        Ok(())
+    }
+
     /// A deploy made with `skip_ci_tests` queues no test, even from its dependency job, and
     /// the batch trigger holds the tests back until that lock has landed.
     #[sqlx::test(fixtures("base"))]
