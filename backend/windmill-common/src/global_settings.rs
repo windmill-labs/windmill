@@ -105,10 +105,6 @@ pub const AUTO_BUILD_BINARY_ON_DEPLOY_SETTING: &str = "auto_build_binary_on_depl
 /// Worker tag the auto-build jobs are queued on. Unset means the script's language tag,
 /// which is where its dependency job already runs.
 pub const AUTO_BUILD_BINARY_TAG_SETTING: &str = "auto_build_binary_tag";
-/// Storage resources without credentials of their own (which authenticate as the instance's
-/// own cloud identity) that members may use, as `<workspace_id>:<path glob>` entries. Read and
-/// validated by [`crate::keyless_storage`].
-pub const TRUSTED_KEYLESS_STORAGE_RESOURCES_SETTING: &str = "trusted_keyless_storage_resources";
 pub const HUB_API_SECRET_SETTING: &str = "hub_api_secret";
 
 pub const AUTOMATE_USERNAME_CREATION_SETTING: &str = "automate_username_creation";

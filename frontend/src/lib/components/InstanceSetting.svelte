@@ -22,7 +22,6 @@
 	import CriticalAlertChannels from './instanceSettings/CriticalAlertChannels.svelte'
 	import RetentionPeriodOverrides from './instanceSettings/RetentionPeriodOverrides.svelte'
 	import AgentWorkloadIdentityIssuers from './instanceSettings/AgentWorkloadIdentityIssuers.svelte'
-	import TrustedKeylessStorageResources from './instanceSettings/TrustedKeylessStorageResources.svelte'
 	import McpExternalIdp from './instanceSettings/McpExternalIdp.svelte'
 	import InstanceIpAllowlist from './instanceSettings/InstanceIpAllowlist.svelte'
 	import OtelAuditLogsSettings from './instanceSettings/OtelAuditLogsSettings.svelte'
@@ -648,8 +647,6 @@
 					</div>
 				{:else if setting.fieldType == 'agent_workload_identity_issuers'}
 					<AgentWorkloadIdentityIssuers {values} disabled={!$enterpriseLicense} />
-				{:else if setting.fieldType == 'trusted_keyless_storage_resources'}
-					<TrustedKeylessStorageResources {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'mcp_external_idp'}
 					<McpExternalIdp {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'instance_ip_allowlist'}

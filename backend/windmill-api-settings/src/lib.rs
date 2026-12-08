@@ -1400,18 +1400,6 @@ async fn run_setting_pre_write_hook(
             v => windmill_common::global_settings::validate_accent_color(v)
                 .map_err(|e| error::Error::BadRequest(format!("{ACCENT_COLOR_SETTING}: {e}")))?,
         },
-        windmill_common::global_settings::TRUSTED_KEYLESS_STORAGE_RESOURCES_SETTING
-            if !value.is_null() =>
-        {
-            windmill_common::keyless_storage::parse(value)
-                .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
-            if *windmill_common::worker::CLOUD_HOSTED {
-                tracing::warn!(
-                    "{key} is ignored on a cloud-hosted instance: only workspace admins may use \
-                     a storage resource without credentials of its own there"
-                );
-            }
-        }
         windmill_common::global_settings::AGENT_WORKLOAD_IDENTITY_ISSUERS_SETTING => {
             if !value.is_null() {
                 let key = windmill_common::global_settings::AGENT_WORKLOAD_IDENTITY_ISSUERS_SETTING;
