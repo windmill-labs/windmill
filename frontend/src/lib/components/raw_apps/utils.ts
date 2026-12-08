@@ -572,6 +572,9 @@ function editorTsConfig(path: string, content: string): EditorConfig {
  * rebuilt from an editor edit with the `editor` text it came from, so sending it back gives the
  * editor exactly what it holds.
  */
+export const UNPARSED_CONFIG_NOTICE =
+	'not opened in the editor: it is not valid JSON. Fix it to open it'
+
 export type EditorConfigMemory = Record<
 	string,
 	{ plugins?: string; stored?: string; editor?: string }
@@ -631,7 +634,7 @@ export function uiBuilderFiles(
 		const config = editorTsConfig(path, content)
 		if (config === 'unparsed') {
 			if (unparsedConfigs) out[path] = content
-			else notice?.(path, 'not opened in the editor: it is not valid JSON. Fix it to open it')
+			else notice?.(path, UNPARSED_CONFIG_NOTICE)
 			continue
 		}
 		if (config === 'unremovable') {

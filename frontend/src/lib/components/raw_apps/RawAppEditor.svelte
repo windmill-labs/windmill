@@ -40,6 +40,7 @@
 		applyRawAppStorageOp,
 		uiBuilderFiles,
 		filesFromUiBuilder,
+		UNPARSED_CONFIG_NOTICE,
 		type EditorConfigMemory
 	} from './utils'
 	import { runDomQueryOnHtml, type RawAppDomQuery, type RawAppDomRequester } from './rawAppDom'
@@ -779,8 +780,7 @@ addEventListener('message', function (e) {
 	function openInIframe(path: string, focus = false) {
 		iframeDocument = path
 		const stored = files?.[path]
-		const content =
-			stored === undefined ? undefined : editorFiles({ [path]: stored })[path]
+		const content = stored === undefined ? undefined : editorFiles({ [path]: stored })[path]
 		if (iframeLoaded && (content === undefined || iframeFiles?.[path] === content)) {
 			iframeFocusPending = undefined
 			iframe?.contentWindow?.postMessage({ type: 'selectFile', path, focus }, '*')
@@ -1012,6 +1012,16 @@ addEventListener('message', function (e) {
 	let iframeReadsUnparsedConfigs = false
 	const editorConfigs: EditorConfigMemory = {}
 	const editorNotices = new Set<string>()
+	// The builder may announce after the first files are sent. Until it has posted
+	// anything, an unparsed-config notice waits: an announcing builder then receives
+	// the config, and any other first message logs the notice.
+	let uiBuilderSpoke = false
+	let heldUnparsedNotices: string[] = []
+	function logEditorNotice(line: string) {
+		if (editorNotices.has(line)) return
+		editorNotices.add(line)
+		logs += `\n[editor] ${line}\n`
+	}
 	function editorFiles(newFiles: Record<string, string>) {
 		return uiBuilderFiles(newFiles, {
 			held: iframeFiles,
@@ -1019,9 +1029,9 @@ addEventListener('message', function (e) {
 			configs: editorConfigs,
 			notice: (path, message) => {
 				const line = `${path}: ${message}`
-				if (editorNotices.has(line)) return
-				editorNotices.add(line)
-				logs += `\n[editor] ${line}\n`
+				if (message === UNPARSED_CONFIG_NOTICE && !uiBuilderSpoke) {
+					if (!heldUnparsedNotices.includes(line)) heldUnparsedNotices.push(line)
+				} else logEditorNotice(line)
 			}
 		})
 	}
@@ -1573,6 +1583,13 @@ addEventListener('message', function (e) {
 		const fromUiBuilder = e.source === iframe?.contentWindow
 		const fromPreview = e.source === previewIframe?.contentWindow
 		if (!fromUiBuilder && !fromPreview) return
+
+		if (fromUiBuilder && !uiBuilderSpoke) {
+			uiBuilderSpoke = true
+			const held = heldUnparsedNotices
+			heldUnparsedNotices = []
+			if (e.data.type !== 'editorCapabilities') held.forEach(logEditorNotice)
+		}
 
 		// Build output: UI Builder finished bundling. Cache it and forward to
 		// the preview iframe so it renders the new app.
