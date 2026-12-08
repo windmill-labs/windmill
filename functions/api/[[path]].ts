@@ -5,16 +5,17 @@ const DEFAULT_TARGET = "app.windmill.dev";
 // session credentials are only ever sent to the default.
 const ALLOWED_TARGETS = new Set<string>([DEFAULT_TARGET]);
 
-function resolveTarget(cookieHeader: string): string {
+// `ignored` is the cookie's raw value when it named no allowed backend.
+function resolveTarget(cookieHeader: string): { target: string; ignored?: string } {
   const match = cookieHeader.match(/(?:^|;\s*)remote_url=([^;]*)/);
-  if (!match) return DEFAULT_TARGET;
-  let value: string;
+  if (!match) return { target: DEFAULT_TARGET };
+  let value: string | undefined;
   try {
     value = decodeURIComponent(match[1]).trim().toLowerCase();
-  } catch {
-    return DEFAULT_TARGET;
-  }
-  return ALLOWED_TARGETS.has(value) ? value : DEFAULT_TARGET;
+  } catch {}
+  return value !== undefined && ALLOWED_TARGETS.has(value)
+    ? { target: value }
+    : { target: DEFAULT_TARGET, ignored: match[1] };
 }
 
 export async function onRequest(context) {
@@ -31,7 +32,7 @@ export async function onRequest(context) {
   try {
     const url = new URL(request.url);
 
-    const targetHostname = resolveTarget(request.headers.get("cookie") || "");
+    const { target: targetHostname, ignored } = resolveTarget(request.headers.get("cookie") || "");
     url.hostname = targetHostname;
     const headers = new Headers(request.headers);
     if (targetHostname !== DEFAULT_TARGET) {
@@ -63,6 +64,14 @@ export async function onRequest(context) {
       for (const c of setCookies) {
         newResponse.headers.append("set-cookie", c.replace(/;\s*Domain=[^;]*/gi, ""));
       }
+    }
+
+    if (ignored !== undefined) {
+      newResponse.headers.set(
+        "X-Windmill-Preview-Target",
+        `remote_url=${ignored.slice(0, 200)} is not an allowed backend; using ${DEFAULT_TARGET} (allowed: ${[...ALLOWED_TARGETS].join(", ")})`
+      );
+      newResponse.headers.append("set-cookie", "remote_url=; Path=/; Max-Age=0; Secure; SameSite=Strict");
     }
 
     newResponse.headers.set("Cross-Origin-Resource-Policy", "cross-origin");
