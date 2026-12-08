@@ -17,6 +17,7 @@ private = []
 
 [dependencies]
 windmill-common = { workspace = true, default-features = false }
+windmill-api-auth.workspace = true
 windmill-queue.workspace = true
 windmill-parser-ts.workspace = true
 windmill-parser-py-imports = { workspace = true, optional = true }

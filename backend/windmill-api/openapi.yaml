@@ -12169,6 +12169,13 @@ paths:
       responses:
         "201":
           description: script created
+          headers:
+            x-windmill-warning:
+              description: >-
+                What the deploy saved the script without, such as a CI test reference to an item
+                the deployer cannot write. One header per warning, percent-encoded, commas included.
+              schema:
+                type: string
           content:
             text/plain:
               schema:
@@ -12214,6 +12221,13 @@ paths:
       responses:
         "201":
           description: new script version created
+          headers:
+            x-windmill-warning:
+              description: >-
+                What the deploy saved the script without, such as a CI test reference to an item
+                the deployer cannot write. One header per warning, percent-encoded, commas included.
+              schema:
+                type: string
           content:
             text/plain:
               schema:
@@ -12974,7 +12988,10 @@ paths:
         importing them, once nothing those tests read (the tested items, the test scripts and
         their imports) still has a dependency job queued or running. While one does, nothing is
         queued and `pending` lists those paths: call again later, or pass `ignore_pending` to
-        queue them anyway. The tests run as the caller, who must be able to deploy each item.
+        queue them anyway. The caller must be able to deploy each item. Each test runs as its
+        own script's identity (its on-behalf-of identity, else its last deployer); a test whose
+        identity is no longer an active member, or cannot write the tested item, is not queued
+        and is listed in `skipped` with the reason.
       operationId: triggerCiTestsBatch
       tags:
         - script
@@ -13018,7 +13035,19 @@ paths:
                     items:
                       type: string
                       format: uuid
-                required: [pending, job_ids]
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        test_script_path:
+                          type: string
+                        tested_item:
+                          type: string
+                        reason:
+                          type: string
+                      required: [test_script_path, tested_item, reason]
+                required: [pending, job_ids, skipped]
   /w/{workspace}/scripts/check_schema_contracts:
     post:
       summary: check a script's asset references against captured producer schemas

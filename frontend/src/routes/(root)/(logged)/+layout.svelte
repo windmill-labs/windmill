@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import '$lib/deployWarnings'
 	import { isMac, type Item } from '$lib/utils'
 
 	import {

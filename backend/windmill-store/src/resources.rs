@@ -1538,11 +1538,9 @@ async fn create_resource(
     if !q.skip_ci_tests {
         let db2 = db.clone();
         let path2 = resource.path.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id, &path2, "resource", &email2, &username2,
+                &db2, &w_id, &path2, "resource",
             )
             .await
             {
@@ -2550,11 +2548,9 @@ async fn update_resource(
     if !ci.skip_ci_tests {
         let db2 = db.clone();
         let npath2 = npath.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id, &npath2, "resource", &email2, &username2,
+                &db2, &w_id, &npath2, "resource",
             )
             .await
             {
@@ -2800,11 +2796,9 @@ async fn set_resource_value(
         let db2 = db.clone();
         let w_id2 = w_id.to_string();
         let path2 = path.to_string();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id2, &path2, "resource", &email2, &username2,
+                &db2, &w_id2, &path2, "resource",
             )
             .await
             {

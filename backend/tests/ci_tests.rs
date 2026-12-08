@@ -114,6 +114,191 @@ mod ci_tests {
         Ok(())
     }
 
+    /// A CI test runs as its own script's identity, whoever deploys the tested item, and only
+    /// for items that identity can write: naming another item is refused at deploy, and a
+    /// stored reference to one is skipped when the item is deployed.
+    #[sqlx::test(fixtures("base"))]
+    async fn test_ci_test_runs_as_its_author(db: Pool<Postgres>) -> anyhow::Result<()> {
+        const W: &str = "test-workspace";
+        let (_client, port, _s) = init_client(db.clone()).await;
+        let http = reqwest::Client::new();
+        let deploy = |token: &'static str, content: &'static str, path: &'static str| {
+            http.post(format!(
+                "http://localhost:{port}/api/w/{W}/scripts/create?skip_ci_tests=true"
+            ))
+            .bearer_auth(token)
+            .json(&NewScript { language: ScriptLang::Bun, ..quick_ns(content, path, None) })
+            .send()
+        };
+        let admin_item = "u/test-user/admin_item";
+        let test_path = "u/test-user-2/ci_check";
+
+        deploy(
+            "SECRET_TOKEN",
+            "export function main() { return 1 }",
+            admin_item,
+        )
+        .await?
+        .error_for_status()?;
+        let dropped = deploy(
+            "SECRET_TOKEN_2",
+            "// test: script/u/test-user/admin_item\nexport function main() { return true }",
+            "u/test-user-2/ci_dropped",
+        )
+        .await?
+        .error_for_status()?;
+        let warning = dropped
+            .headers()
+            .get("x-windmill-warning")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            warning.contains("script/u/test-user/admin_item"),
+            "{warning}"
+        );
+        let stored = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM ci_test_reference WHERE workspace_id = $1 AND tested_item_path = $2",
+        )
+        .bind(W)
+        .bind(admin_item)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(stored, 0, "stored a reference its deployer cannot write");
+        let kept = deploy(
+            "SECRET_TOKEN_2",
+            "// test: script/u/test-user-2/**\nexport function main() { return true }",
+            test_path,
+        )
+        .await?
+        .error_for_status()?;
+        assert!(kept.headers().get("x-windmill-warning").is_none());
+
+        sqlx::query(
+            "INSERT INTO ci_test_reference \
+             (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind) \
+             SELECT workspace_id, path, hash, $3, 'script' FROM script \
+             WHERE workspace_id = $1 AND path = $2",
+        )
+        .bind(W)
+        .bind(test_path)
+        .bind(admin_item)
+        .execute(&db)
+        .await?;
+        let runs =
+            windmill_dep_map::ci_tests::trigger_ci_tests_for_item(&db, W, admin_item, "script")
+                .await?;
+        assert!(
+            runs.job_ids.is_empty(),
+            "ran a test naming an item its author cannot write"
+        );
+        assert_eq!(runs.skipped.len(), 1);
+
+        deploy(
+            "SECRET_TOKEN",
+            "export function main() { return 2 }",
+            "u/test-user-2/own_item",
+        )
+        .await?
+        .error_for_status()?;
+        let runs = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
+            &db,
+            W,
+            "u/test-user-2/own_item",
+            "script",
+        )
+        .await?;
+        assert_eq!(runs.job_ids.len(), 1, "skipped: {:?}", runs.skipped);
+        let permissioned_as =
+            sqlx::query_scalar::<_, String>("SELECT permissioned_as FROM v2_job WHERE id = $1")
+                .bind(runs.job_ids[0])
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(permissioned_as, "u/test-user-2");
+
+        Ok(())
+    }
+
+    /// In a fork, a test still at the version copied from the parent runs as the fork's
+    /// owner; a version deployed in the fork runs as its own deployer.
+    #[sqlx::test(fixtures("base"))]
+    async fn test_ci_test_in_fork_runs_parent_version_as_owner(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        const W: &str = "test-workspace";
+        const FORK: &str = "test-fork";
+        let (_client, port, _s) = init_client(db.clone()).await;
+        let http = reqwest::Client::new();
+        for (content, path) in [
+            (
+                "export function main() { return 1 }",
+                "u/test-user-2/forked_item",
+            ),
+            (
+                "// test: script/u/test-user-2/forked_item\nexport function main() { return true }",
+                "u/test-user/ci_parent",
+            ),
+        ] {
+            http.post(format!(
+                "http://localhost:{port}/api/w/{W}/scripts/create?skip_ci_tests=true"
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&NewScript { language: ScriptLang::Bun, ..quick_ns(content, path, None) })
+            .send()
+            .await?
+            .error_for_status()?;
+        }
+
+        // A fork as created by test-user-2, who is its only member.
+        for q in [
+            "INSERT INTO workspace (id, name, owner, parent_workspace_id) \
+             VALUES ('test-fork', 'test-fork', 'test2@windmill.dev', 'test-workspace')",
+            "INSERT INTO workspace_settings (workspace_id) VALUES ('test-fork')",
+            "INSERT INTO usr (workspace_id, email, username, is_admin, role) \
+             VALUES ('test-fork', 'test2@windmill.dev', 'test-user-2', false, 'User')",
+            "CREATE TABLE fork_script AS SELECT * FROM script WHERE workspace_id = 'test-workspace'",
+            "UPDATE fork_script SET workspace_id = 'test-fork'",
+            "INSERT INTO script SELECT * FROM fork_script",
+            "INSERT INTO ci_test_reference \
+             (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind) \
+             SELECT 'test-fork', test_script_path, test_script_hash, tested_item_path, tested_item_kind \
+             FROM ci_test_reference WHERE workspace_id = 'test-workspace'",
+        ] {
+            sqlx::query(q).execute(&db).await?;
+        }
+
+        let runs = windmill_dep_map::ci_tests::trigger_all_ci_tests(&db, FORK).await?;
+        assert_eq!(runs.job_ids.len(), 1, "skipped: {:?}", runs.skipped);
+        let permissioned_as =
+            sqlx::query_scalar::<_, String>("SELECT permissioned_as FROM v2_job WHERE id = $1")
+                .bind(runs.job_ids[0])
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(permissioned_as, "u/test-user-2");
+
+        // A version deployed in the fork by someone who is not a member of it runs as them.
+        sqlx::query(
+            "UPDATE fork_script SET hash = hash + 1, created_at = now(), created_by = 'test-user-3' WHERE path = 'u/test-user/ci_parent'",
+        )
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO script SELECT * FROM fork_script WHERE path = 'u/test-user/ci_parent'",
+        )
+        .execute(&db)
+        .await?;
+        let runs = windmill_dep_map::ci_tests::trigger_all_ci_tests(&db, FORK).await?;
+        assert!(runs.job_ids.is_empty());
+        assert_eq!(runs.skipped.len(), 1);
+        assert!(
+            runs.skipped[0].reason.contains("u/test-user-3,"),
+            "{:?}",
+            runs.skipped
+        );
+
+        Ok(())
+    }
+
     /// A deploy made with `skip_ci_tests` queues no test, even from its dependency job, and
     /// the batch trigger holds the tests back until that lock has landed.
     #[sqlx::test(fixtures("base"))]
