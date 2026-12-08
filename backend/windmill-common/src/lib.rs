@@ -146,6 +146,7 @@ pub mod scripts;
 pub mod secret_backend;
 pub mod sensitive_log_masks;
 pub mod server;
+pub mod signup_attribution;
 pub mod ssrf;
 #[cfg(feature = "private")]
 pub mod stats_ee;
