@@ -20,7 +20,9 @@
 	let unfinished = $derived(!('success' in run))
 	let streamed: Job | undefined = $state(undefined)
 	let loader: JobLoader | undefined = $state(undefined)
-	let shown = $derived(streamed ?? run)
+	// The list reread can see the handler finish before the stream does, which ends the stream
+	// with its last value still running: a finished `run` wins.
+	let shown = $derived(unfinished ? (streamed ?? run) : run)
 	// The loader structuredClones its placeholder, which a reactive proxy cannot go through.
 	let placeholder = $derived($state.snapshot(run) as Job)
 
