@@ -326,7 +326,8 @@ Symbols, not line numbers, are cited: they drift less.
   matches an existing account by lowercased email only. Same provider → login; a
   `pending_oauth` account (see `PENDING_OAUTH_LOGIN_TYPE`) is **claimed** by the first login
   whose address the provider itself asserted (an unverified mark refuses it on cloud only, as it
-  does every login there: `email_proven`) — `login_type` becomes
+  does every login there: `email_proven`; so on self-hosted, an IdP that lets users register an
+  address they do not own can claim an invite to it) — `login_type` becomes
   the client key and the hash is nulled; otherwise `require_preexisting_user_for_oauth` decides:
   on, *every* existing account is loggable-into by any provider; off, "exists but with a
   different login type". A new account gets `login_type = <client key>`.
@@ -334,9 +335,9 @@ Symbols, not line numbers, are cited: they drift less.
   "true"/"false" strings) and refuses a login it marks unverified on cloud only; only GitHub is
   filtered to `primary && verified`; a missing email is derived from the profile name only with
   `OAUTH_ALLOW_NAME_DERIVED_EMAIL` on self-hosted, as `<name>@windmill.dev` (spaces and `@`
-  become `_`), and reaches `login_externally` with `email_asserted = false`. A name containing
-  `@` keeps the address it once gave verbatim only where an account of the same provider, not a
-  superadmin's, already holds it.
+  become `_`), and reaches `login_externally` with `email_asserted = false`. Never the verbatim
+  name, even where an account holds that address: nothing tells an account created from a name
+  apart from one created from an address the provider returned.
 - **SSO claim names** (`sso_email_claim`, `sso_username_claim`, instance-wide, OIDC and SAML
   alike): a configured claim absent from a login falls back to the protocol default (OIDC
   `email` and the chain above, SAML NameID; `preferred_username` / the SAML username list),
