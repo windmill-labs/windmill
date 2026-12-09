@@ -7,14 +7,12 @@
 			filter,
 			kind,
 			appFilter,
-			allowed,
-			hubAllowed
+			allowed
 		}: {
 			filter: string
 			kind: HubScriptKind & string
 			appFilter: string | undefined
 			allowed?: string
-			hubAllowed?: string
 			refreshCount?: number
 		}) => {
 			try {
@@ -32,7 +30,7 @@
 									limit: 20,
 									kind,
 									app: appFilter,
-									allowed: hubAllowed
+									allowed
 								})
 							).asks ?? [])
 					: undefined
@@ -154,13 +152,12 @@
 				filter,
 				kind,
 				allowed: $hubPicks.allowed,
-				hubAllowed: $hubPicks.hubAllowed,
 				refreshCount
 			}),
 		{ loadInit: false }
 	)
 	$effect(() => {
-		;[filter, kind, appFilter, refreshCount, $hubPicks.allowed, $hubPicks.hubAllowed]
+		;[filter, kind, appFilter, refreshCount, $hubPicks.allowed]
 		if (!$disableHubStore) {
 			hubScriptsFilteredPromise.refresh()
 		}
@@ -191,8 +188,8 @@
 				})
 			)
 
-			// The server filters already, except when `hubAllowed` is unset, or a Hub or search index
-			// predates the filter.
+			// The server filters already, except for a private Hub sent only part of the list, or a
+			// Hub or search index that predates the filter.
 			items = mappedItems.filter(
 				(x) => (!appFilter || x.app === appFilter) && picks.allows(x.app, x.read_only)
 			)

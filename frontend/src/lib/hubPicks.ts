@@ -8,14 +8,9 @@ import { userWorkspaces } from '$lib/stores'
 export type HubPicks = {
 	/** Whether the user gets the Hub at all. */
 	hub: boolean
-	/** For a role `allows` restricts, its setting as Windmill's script search `allowed`
-	 *  parameter, which filters before the limit and score cut. */
+	/** For a role `allows` restricts, its setting as the `allowed` parameter of Windmill's script
+	 *  search and Hub top scripts, which filter before the limit and score cut. */
 	allowed: string | undefined
-	/** The same for the Hub's top scripts, in the form a Hub up to windmillhub#245 accepts:
-	 *  named integrations at read or write only. Undefined when `*` is read or write,
-	 *  which that Hub would read as an integration named `*`: `allows` then filters what comes
-	 *  back, so excluded integrations may take places in the capped list. */
-	hubAllowed: string | undefined
 	/** Whether the user may pick a Hub script of integration `app`. An integration's chip asks
 	 *  with `readOnly` true: the role can use it if it allows any of its scripts. */
 	allows: (app: string, readOnly: boolean | undefined) => boolean
@@ -24,10 +19,9 @@ export type HubPicks = {
 const EVERYTHING: HubPicks = {
 	hub: true,
 	allowed: undefined,
-	hubAllowed: undefined,
 	allows: () => true
 }
-const NOTHING: HubPicks = { hub: false, allowed: '{}', hubAllowed: '{}', allows: () => false }
+const NOTHING: HubPicks = { hub: false, allowed: '{}', allows: () => false }
 
 /**
  * The Hub scripts a picker offers, as `check_can_name_runnables` decides when the path is saved.
@@ -43,9 +37,6 @@ export function hubPicks(caps: RoleCapabilities, hub: RoleHub | undefined): HubP
 	return {
 		hub: true,
 		allowed: JSON.stringify(list),
-		hubAllowed: granted.some(([k]) => k === HUB_DEFAULT_KEY)
-			? undefined
-			: JSON.stringify(Object.fromEntries(granted)),
 		allows: (app, readOnly) => {
 			const level = hubLevel(list, app.toLowerCase())
 			return level === 'write' || (level === 'read' && readOnly === true)

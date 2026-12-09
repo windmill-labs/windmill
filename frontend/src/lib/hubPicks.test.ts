@@ -35,7 +35,6 @@ describe('hubPicks', () => {
 		const p = hubPicks(composer, { '*': 'read', stripe: 'none', github: 'write' })
 		expect(p.hub).toBe(true)
 		expect(JSON.parse(p.allowed!)).toEqual({ '*': 'read', stripe: 'none', github: 'write' })
-		expect(p.hubAllowed).toBe(undefined)
 		expect(p.allows('gmail', true)).toBe(true)
 		expect(p.allows('gmail', false)).toBe(false)
 		expect(p.allows('Stripe', true)).toBe(false)
@@ -57,12 +56,6 @@ describe('hubPicks', () => {
 		const p = hubPicks(composer, { '*': 'write', stripe: 'none' })
 		expect(p.allows('gmail', false)).toBe(true)
 		expect(p.allows('stripe', true)).toBe(false)
-	})
-
-	it('sends the Hub only the named grants when there is no default', () => {
-		const p = hubPicks(composer, { '*': 'none', slack: 'read', stripe: 'none' })
-		expect(JSON.parse(p.hubAllowed!)).toEqual({ slack: 'read' })
-		expect(p.allows('gmail', true)).toBe(false)
 	})
 
 	it('gives nothing to a role that picks no scripts, or sets nothing', () => {

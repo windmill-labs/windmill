@@ -82,10 +82,11 @@ scripts the role allows (`frontend/src/lib/hubPicks.ts`), while the "Use pre-mad
 panel of a step that has no script yet (`FlowInputs.svelte`), the app and schedule pickers and
 the AI chat (MCP instructions included) still follow `code` alone. Those four pickers send the
 role's list as `allowed` to both sources they list from, which apply it before cutting their
-results, so scripts the role cannot use never push out the ones it can. A Hub up to
-windmillhub#245 knows neither `*` nor `none`: the top scripts request then sends only the named
-integrations at read or write, or, for a `*` level of read or write, no `allowed`, the picker
-filtering what comes back, where excluded integrations can take places in the capped list. Typed search reads Windmill's copy
+results, so scripts the role cannot use never push out the ones it can. A private Hub
+may predate windmillhub#250 and know neither `*` nor `none`, so Windmill passes the list whole only
+to the public Hub, and to a private one only the named integrations at read or write, or, for a
+`*` level of read or write, no `allowed` (`allowed_for_hub`), the picker filtering what comes
+back, where excluded integrations can take places in the capped list. Typed search reads Windmill's copy
 of the Hub's search index, pulled at startup and then every `HUB_EMBEDDINGS_PULLING_INTERVAL_SECS`
 (a day by default), so it trails the Hub: it can offer a script the Hub no longer flags
 read-only, which the save then refuses, and it lists nothing in an integration allowed at Read
