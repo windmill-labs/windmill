@@ -339,7 +339,11 @@
 										}
 									>
 										{#snippet children({ item })}
-											{@render levelButtons(item)}
+											<!-- The group reports no change for the level already shown, so picking a
+											     following row's own level pins it here. -->
+											{@render levelButtons(item, (to) => {
+												if (!isSet(name) && to === level(name)) put([name], to)
+											})}
 										{/snippet}
 									</ToggleButtonGroup>
 								</div>
