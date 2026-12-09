@@ -28,7 +28,7 @@ function display(
 		onSelect: () => {},
 		...reasoning
 	} as ChatModelSettingsReasoning
-	const capability = getReasoningCapability(full.provider, full.model)
+	const capability = getReasoningCapability(full.provider, full.model, full.customAi)
 	// Composed exactly as the component composes it, so the test exercises the real pair.
 	const effective = resolveEffectiveReasoning({
 		provider: full.provider,
@@ -43,6 +43,16 @@ describe('reasoningDisplay', () => {
 		const shown = display({ provider: 'openai', model: 'gpt-4o' })
 		expect(shown.label).toBeUndefined()
 		expect(shown.stops).toEqual([])
+	})
+
+	// One declared stop alone draws no slider; unset is the other end, so off stays clickable.
+	it('pairs a lone stop with default so it can be picked', () => {
+		const offOnly = { provider: 'customai', model: 'glm', offToken: REASONING_OFF }
+		const shown = display({ ...offOnly, customAi: { '*': ['none'] } })
+		expect(shown.stops).toEqual([REASONING_OFF, ''])
+		expect(shown.currentStop).toBe('')
+		const highOnly = display({ ...offOnly, customAi: { '*': ['high'] } })
+		expect(highOnly.stops).toEqual(['', 'high'])
 	})
 
 	// The session chat's own sentinel: what it stores is already the word the reader sees.

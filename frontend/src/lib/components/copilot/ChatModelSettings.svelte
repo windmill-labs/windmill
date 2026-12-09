@@ -21,6 +21,7 @@
 		fixedReasoningReason,
 		reasoningControlState,
 		reasoningDisplay,
+		REASONING_PROVIDER_DEFAULT,
 		type ChatModelSettingsConfig,
 		type ChoiceSection
 	} from './chatModelSettings'
@@ -360,7 +361,8 @@
 									{stops}
 									current={currentStop}
 									onSelect={reasoning.onSelect}
-									format={(stop) => (stop === reasoning?.offToken ? 'off' : stop)}
+									format={(stop) =>
+										stop === reasoning?.offToken ? 'off' : stop || REASONING_PROVIDER_DEFAULT}
 									overrideLabel={stops.includes(currentStop) ? undefined : effortLabel}
 								/>
 							</MenuItemWrapper>

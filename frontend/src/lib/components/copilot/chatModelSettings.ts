@@ -173,7 +173,12 @@ export function reasoningDisplay(
 	// An off position only where the model can truly disable, else the provider would
 	// coerce it to the lowest level; then the provider-native levels.
 	const offToken = capability.canDisable ? reasoning.offToken : undefined
-	const stops = [...(offToken !== undefined ? [offToken] : []), ...capability.levels]
+	let stops = [...(offToken !== undefined ? [offToken] : []), ...capability.levels]
+	// A lone stop draws no slider, so it could never be picked: where unset is a state of its
+	// own, it becomes the other stop ('' is unset to the request resolvers).
+	if (stops.length === 1 && !reasoning.sendsDefaultWhenUnset && offToken !== '') {
+		stops = offToken !== undefined ? [offToken, ''] : ['', stops[0]]
+	}
 	// An agent whose model disables by omission stores the empty string, which the run
 	// treats as no effort at all — so an unset value already sits on that stop.
 	const isOff = offToken !== undefined && (reasoning.value ?? '') === offToken
