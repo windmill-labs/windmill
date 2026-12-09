@@ -934,9 +934,11 @@ async fn get_raw_app_data(
         )
         .fetch_optional(&db)
         .await?;
-        if let Some(app) =
-            app.filter(|a| a.mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()))
-        {
+        // Deleting an app leaves its bundle behind, with no app left to say whose it was.
+        let Some(app) = app else {
+            return Err(Error::NotFound("App not found".to_string()));
+        };
+        if app.mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()) {
             let readable = match opt_authed.as_ref() {
                 Some(authed) => {
                     let mut tx = user_db.begin(authed).await?;
