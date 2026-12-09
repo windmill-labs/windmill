@@ -904,7 +904,6 @@ class Windmill:
             value: Progress percentage
             job_id: Job ID (defaults to current WM_JOB_ID)
         """
-        workspace = get_workspace()
         flow_id = os.environ.get("WM_FLOW_JOB_ID")
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
@@ -913,7 +912,7 @@ class Windmill:
             flow_id = job.get("parent_job")
 
         self.post(
-            f"/w/{workspace}/job_metrics/set_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/set_progress/{job_id}",
             json={
                 "percent": value,
                 "flow_job_id": flow_id or None,
@@ -929,11 +928,10 @@ class Windmill:
         Returns:
             Progress value (0-100) or None if not set
         """
-        workspace = get_workspace()
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
         r = self.get(
-            f"/w/{workspace}/job_metrics/get_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/get_progress/{job_id}",
         )
         if r.status_code == 404:
             print(f"Job {job_id} does not exist")
