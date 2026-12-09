@@ -112,8 +112,13 @@ pub fn anonymous_app_moved(anonymous: bool, app_id: i64) -> Result<Option<EmbedT
 
 /// The frontend's own files (`/_app/...`, `static/`), which the app pages load and which the
 /// backend serves where no CDN does. Never author content: apps reach their content through
-/// `/api`. HTML pages are left to the whitelist, so the product's pages stay off the domain.
+/// `/api`. Only files that exist: any other path gets the SPA shell, whose client-side routing
+/// would put the product's pages on the domain.
 fn is_frontend_asset(path: &str) -> bool {
+    looks_like_frontend_file(path) && crate::static_assets::is_embedded_file(path)
+}
+
+fn looks_like_frontend_file(path: &str) -> bool {
     !path.starts_with("/api/")
         && path
             .rsplit('/')
@@ -243,11 +248,13 @@ mod tests {
         ));
         assert!(is_public_route_whitelisted("/Inter-Variable-Italic.woff2"));
         // The frontend the app pages run, served by the backend where no CDN sits in front.
-        assert!(is_public_route_whitelisted(
+        assert!(looks_like_frontend_file(
             "/_app/immutable/entry/start.Ab1.js"
         ));
-        assert!(is_public_route_whitelisted("/logo.svg"));
-        assert!(!is_public_route_whitelisted("/openapi.html"));
+        assert!(looks_like_frontend_file("/logo.svg"));
+        assert!(!looks_like_frontend_file("/openapi.html"));
+        // A path that names no file gets the SPA shell, and with it the product's pages.
+        assert!(!is_public_route_whitelisted("/apps/get/u/foo/bar.x"));
         assert!(!is_public_route_whitelisted(
             "/api/w/ws/variables/get/u/a.b"
         ));
