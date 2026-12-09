@@ -50,6 +50,7 @@ fn header_hostname<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// `Host`. Page scripts can set it, and a CDN forwards it, so in production it would let a
 /// request on another host pass for the public app domain.
 fn is_public_app_host(headers: &HeaderMap, domain: &str) -> bool {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
     let is_domain =
         |name| header_hostname(headers, name).is_some_and(|h| h.eq_ignore_ascii_case(domain));
     is_domain("host") || (cfg!(debug_assertions) && is_domain("x-forwarded-host"))
@@ -67,7 +68,7 @@ pub async fn public_app_domain_filter(
     let on_public_domain = is_public_app_host(req.headers(), public_domain);
     if on_public_domain {
         let path = req.uri().path();
-        if !is_public_route_whitelisted(path) {
+        if has_dot_segment_or_backslash(path) || !is_public_route_whitelisted(path) {
             tracing::warn!(
                 "Rejected request to {} on public app domain {}",
                 path,
@@ -131,7 +132,16 @@ fn looks_like_frontend_file(path: &str) -> bool {
             .rsplit('/')
             .next()
             .and_then(|name| name.rsplit_once('.'))
-            .is_some_and(|(stem, ext)| !stem.is_empty() && ext != "html")
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.eq_ignore_ascii_case("html"))
+}
+
+/// The whitelist matches the raw path and its `*` tails accept anything (`/public/../openapi.html`
+/// matches `/public/*`), so it must not rest on every downstream lookup leaving `.`/`..` unresolved:
+/// rust-embed's disk mode resolves them, and reads `\` as `/`. Refused percent-encoded too.
+fn has_dot_segment_or_backslash(path: &str) -> bool {
+    let decoded = urlencoding::decode_binary(path.as_bytes());
+    let decoded = String::from_utf8_lossy(&decoded);
+    decoded.contains('\\') || decoded.split('/').any(|s| s == "." || s == "..")
 }
 
 fn is_public_route_whitelisted(path: &str) -> bool {
@@ -260,6 +270,7 @@ mod tests {
         ));
         assert!(looks_like_frontend_file("/logo.svg"));
         assert!(!looks_like_frontend_file("/openapi.html"));
+        assert!(!looks_like_frontend_file("/openapi.HTML"));
         // A path that names no file gets the SPA shell, and with it the product's pages.
         assert!(!is_public_route_whitelisted("/apps/get/u/foo/bar.x"));
         assert!(!is_public_route_whitelisted(
@@ -378,5 +389,38 @@ mod tests {
             domain
         ));
         assert!(!is_public_app_host(&headers(&[]), domain));
+        assert!(is_public_app_host(
+            &headers(&[("host", "apps.example.net")]),
+            "Apps.Example.net."
+        ));
+    }
+
+    #[test]
+    fn test_has_dot_segment_or_backslash() {
+        for p in [
+            "/public/../openapi.html",
+            "/a/./x",
+            "/a/x/..",
+            "/public/%2e%2e/openapi.html",
+            "/public/%2E./openapi.html",
+            "/public/..%2fopenapi.html",
+            "/public/%2e",
+            "/public/..\\openapi.html",
+            "/public/x%5copenapi.html",
+            "/public/x%5Copenapi.html",
+        ] {
+            assert!(has_dot_segment_or_backslash(p), "{p}");
+        }
+        for p in [
+            "/a/my-app",
+            "/public/ws/abc123",
+            "/a/my/custom/path",
+            "/_app/immutable/entry/start.Ab1.js",
+            "/api/w/ws/apps_u/public_app/u%2Fadmin%2Fmy.app",
+            "/api/w/ws/apps_u/execute_component/f%2Ffolder%2Fapp...x",
+            "/.well-known/x",
+        ] {
+            assert!(!has_dot_segment_or_backslash(p), "{p}");
+        }
     }
 }
