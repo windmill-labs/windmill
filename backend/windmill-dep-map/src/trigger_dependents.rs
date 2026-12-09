@@ -98,7 +98,22 @@ pub async fn trigger_dependents_to_recompute_dependencies(
 
                     let info =
                         windmill_common::get_script_info_for_hash(None, db, w_id, hash).await?;
-                    tag = windmill_common::scripts::dependency_job_tag(info.tag, &info.language);
+                    // The push would be refused, and a failed push ends this loop: skip it so
+                    // the importers after it still relock.
+                    let refused = match info.language {
+                        windmill_common::scripts::ScriptLang::Deno => {
+                            windmill_common::worker::check_deno_enabled(w_id).err()
+                        }
+                        windmill_common::scripts::ScriptLang::Ansible => {
+                            windmill_common::worker::check_ansible_enabled().err()
+                        }
+                        _ => None,
+                    };
+                    if let Some(e) = refused {
+                        tracing::warn!("not relocking {importer_path} in {w_id}: {e}");
+                        continue;
+                    }
+                    tag =windmill_common::scripts::dependency_job_tag(info.tag, &info.language);
 
                     JobPayload::Dependencies {
                         path: importer_path.clone(),

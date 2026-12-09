@@ -6,6 +6,7 @@
 	import { AIMode } from '../copilot/chat/AIChatManager.svelte'
 	import { ExternalLink } from 'lucide-svelte'
 	import { Alert } from '../common'
+	import type { Snippet } from 'svelte'
 
 	const MAX_CUSTOM_PROMPT_LENGTH = 5000
 
@@ -28,6 +29,8 @@
 		// When set, render a link to the full AI settings page in the footer
 		settingsHref?: string
 		fixedHeight?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'xxl'
+		// Extra fields rendered after the prompts, saved and reset with them by the caller
+		extra?: Snippet
 	}
 
 	let {
@@ -43,7 +46,8 @@
 		title = 'Customize AI System Prompts',
 		target = '#content',
 		settingsHref = undefined,
-		fixedHeight = 'xxl'
+		fixedHeight = 'xxl',
+		extra = undefined
 	}: Props = $props()
 
 	const placeholders: Record<AIMode, string> = {
@@ -130,17 +134,18 @@
 				<div class="text-xs text-secondary mb-6">
 					{#if scope === 'workspace'}
 						{#if singleMode}
-							Customize the workspace system prompt. It applies to all workspace members.
+							Customize the workspace system prompt. It applies to all workspace members, after any
+							instance-level prompt.
 						{:else}
 							Customize the system prompts for each AI mode. These prompts apply to all workspace
-							members.
+							members, after any instance-level prompts.
 						{/if}
 					{:else if scope === 'instance'}
 						{#if singleMode}
-							Customize the system prompt. It applies to workspaces using instance AI defaults.
+							Customize the system prompt. It applies in every workspace, before its own prompt.
 						{:else}
-							Customize the system prompts for each AI mode. These prompts apply to workspaces using
-							instance AI defaults.
+							Customize the system prompts for each AI mode. These prompts apply in every workspace,
+							before its own prompts.
 						{/if}
 					{:else if singleMode}
 						Customize your system prompt. It is stored locally in your browser and applies in
@@ -185,6 +190,7 @@
 					</Label>
 				</div>
 			{/each}
+			{@render extra?.()}
 		</div>
 
 		{#if !readOnly}

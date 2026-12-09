@@ -36,6 +36,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# The npm bundled with nodejs 22 ships cross-spawn 7.0.6 (critical CVE); npm 12 no longer bundles
+# it. Same npm pin and undici swap as ../Dockerfile (see there); keep them in step.
+RUN npm install -g npm@12.2.1 && npm cache clean --force
+RUN d="$(npm root -g)/npm/node_modules/undici" \
+    && grep -q '"version": "6.29.0"' "$d/package.json" \
+    && rm -rf "$d" && mkdir "$d" \
+    && curl -fsSL https://registry.npmjs.org/undici/-/undici-6.29.1.tgz | tar -xz -C "$d" --strip-components=1
+
 # Install additional system dependencies
 # - shellcheck: for bash LSP
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -78,6 +86,7 @@ WORKDIR /pyls
 COPY lsp/Pipfile .
 RUN pipenv install
 COPY lsp/pyls_launcher.py .
+COPY lsp/nsjail.lsp.config.proto .
 
 # Setup Monaco temp directory for LSP
 RUN mkdir -p /tmp/monaco && chmod -R 777 /tmp/monaco
@@ -156,9 +165,11 @@ EXPOSE 3000 3001 3002 3003
 ENV ENABLE_LSP=true
 ENV ENABLE_MULTIPLAYER=true
 ENV ENABLE_DEBUGGER=true
-# nsjail sandboxing for debugger (requires --privileged, off by default)
 ENV ENABLE_GATEWAY=true
 ENV GATEWAY_PORT=3000
+# nsjail sandboxing for the debugger and the language servers, off by default. The container needs
+# an unmasked /proc, the SYS_ADMIN, SETUID, SETGID and SETFCAP capabilities and a seccomp profile
+# that allows pivot_root (or --privileged); without them language server sessions are refused.
 ENV ENABLE_NSJAIL=false
 
 # LSP port

@@ -418,7 +418,9 @@ def main():
         use windmill_common::{cache::flow::fetch_version, flows::NewFlow, worker::to_raw_value};
 
         let (client, port, _s) = init(db.clone()).await;
-        let flow = fetch_version(&db, 1443253234253454).await.unwrap();
+        let flow = fetch_version(&db, "test-workspace", 1443253234253454)
+            .await
+            .unwrap();
         let res = client
             .client()
             .post(format!(
@@ -516,6 +518,7 @@ def main():
                 custom_path: None,
                 preserve_on_behalf_of: None,
                 labels: None,
+                icon: None,
                 skip_draft_deletion: None,
                 allow_kind_change: None,
             })

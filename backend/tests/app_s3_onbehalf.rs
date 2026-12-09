@@ -232,6 +232,94 @@ async fn test_deployed_app_s3_viewer_union(db: Pool<Postgres>) -> anyhow::Result
     Ok(())
 }
 
+/// Viewer mode reads as the caller, which for a scope-restricted token would be its
+/// owner's full S3 perms. Such a token stays behind the allowlist/provenance gate, both
+/// on a viewer-mode app and on a path holding no app (which reads as viewer mode), and
+/// cannot upload a key of its choosing to a path with no app policy.
+#[sqlx::test(fixtures("base"))]
+async fn test_scoped_token_gated_in_viewer_mode(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+    const VIEWER_APP: &str = "u/test-user/s3viewer";
+    const NO_APP: &str = "u/test-user/no_such_app";
+
+    let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
+        .json(&json!({
+            "path": VIEWER_APP,
+            "summary": "s3 viewer-mode scope test",
+            "value": {},
+            "policy": { "execution_mode": "viewer", "triggerables": {} }
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "app create: {}", resp.text().await?);
+
+    let denied = |body: &str| body.contains("is not accessible from this app");
+    for path in [VIEWER_APP, NO_APP] {
+        let url = format!("{ws}/apps_u/download_s3_file/{path}?s3={NON_PROVENANCE}");
+        for scope in [format!("apps:read:{path}"), format!("apps:run:{path}")] {
+            let token = mint_scoped_token(port, vec![scope.as_str()]).await?;
+            let body = authed(client().get(&url), &token)
+                .send()
+                .await?
+                .text()
+                .await?;
+            assert!(denied(&body), "{scope} must stay gated on {path}: {body}");
+        }
+        let body = authed(client().get(&url), ADMIN_TOKEN)
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert!(
+            !denied(&body),
+            "unscoped session must read as itself on {path}: {body}"
+        );
+    }
+
+    let upload = format!("{ws}/apps_u/upload_s3_file/{NO_APP}?file_key={NON_PROVENANCE}");
+    let scope = format!("apps:run:{NO_APP}");
+    let token = mint_scoped_token(port, vec![scope.as_str()]).await?;
+    let body = authed(client().post(&upload), &token)
+        .body("x")
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        body.contains("Missing s3 policy"),
+        "scoped upload with no app policy: {body}"
+    );
+    // `job_helpers:write` already uploads any key as the token's own identity, so the
+    // fallback accepts it too.
+    let token = mint_scoped_token(port, vec![scope.as_str(), "job_helpers:write"]).await?;
+    let body = authed(client().post(&upload), &token)
+        .body("x")
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        !body.contains("Missing s3 policy"),
+        "job_helpers:write upload with no app policy: {body}"
+    );
+    let body = authed(client().post(&upload), ADMIN_TOKEN)
+        .body("x")
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        !body.contains("Missing s3 policy"),
+        "unscoped upload keeps the fallback: {body}"
+    );
+
+    Ok(())
+}
+
 /// Mint a presigned bearer (`exp=..&sig=..`) exactly as `sign_s3_objects` does:
 /// `HMAC-SHA256(workspace_key, "file_key={s3}&exp={exp}")` (no storage param, since
 /// these routes send none). `validate_s3_signature` is `private`-gated, so this test

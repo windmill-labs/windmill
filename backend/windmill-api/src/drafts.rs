@@ -7,6 +7,7 @@
  */
 
 use crate::db::{ApiAuthed, DB};
+use crate::utils::{build_scope_path_predicate, check_scopes};
 
 use axum::{
     extract::{Extension, Path, Query},
@@ -117,6 +118,7 @@ async fn list_drafts(
     Query(query): Query<ListDraftsQuery>,
 ) -> Result<Json<Vec<DraftListItem>>> {
     let all_users = query.all_users.unwrap_or(false);
+    let in_scope = build_scope_path_predicate(&authed, "drafts", "read");
     // Only honor `compare_to_workspace` when it is genuinely this workspace's
     // parent (a fork comparing against its source). Any other value is dropped
     // so the value-equality subquery can't be used to probe an unrelated
@@ -138,12 +140,13 @@ async fn list_drafts(
         }
         None => None,
     };
-    let rows = sqlx::query_as::<_, DraftListItem>(&list_drafts_query(all_users))
+    let mut rows = sqlx::query_as::<_, DraftListItem>(&list_drafts_query(all_users))
         .bind(&w_id)
         .bind(&authed.email)
         .bind(&compare_to_workspace)
         .fetch_all(&db)
         .await?;
+    rows.retain(|row| in_scope(&row.path));
     // Per-row permission gating:
     //  - own drafts (incl. legacy no-owner rows, `mine = true`): the actionable
     //    gate is write permission — run the exact check deploy/discard enforce so
@@ -530,6 +533,7 @@ async fn update_draft(
 ) -> Result<Json<SaveDraftResponse>> {
     let email = &authed.email;
     let url_path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{url_path}"))?;
     // Saving a draft requires write permission on the underlying path. Deleting
     // (discarding) one's OWN draft does not: the email-scoped row belongs to the
     // authed user, so they can always discard it even after losing write access
@@ -801,6 +805,8 @@ async fn move_draft(
 ) -> Result<String> {
     let path = path.to_path();
     let new_path = req.new_path.as_str();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
+    check_scopes(&authed, || format!("drafts:write:{new_path}"))?;
     // Only the full-page editor kinds, which is exactly the set that has a typed
     // path to rewrite. Reading the movable set off the same mapping the rewrite
     // uses keeps them from drifting apart: a resource, a variable or a trigger
@@ -1085,6 +1091,9 @@ async fn transfer_drafts(
     Path(w_id): Path<String>,
     Json(req): Json<TransferDraftsRequest>,
 ) -> Result<Json<TransferDraftsResponse>> {
+    for item in &req.items {
+        check_scopes(&authed, || format!("drafts:write:{}", item.path))?;
+    }
     let items: Vec<(UserDraftItemKind, String)> =
         req.items.iter().map(|i| (i.kind, i.path.clone())).collect();
     let kinds: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
@@ -1352,6 +1361,7 @@ async fn migrate_legacy_draft(
         ));
     }
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
     match req.action {
         MigrateLegacyDraftAction::Delete => {
             sqlx::query!(
@@ -1420,6 +1430,7 @@ async fn delete_draft_for_user(
         ));
     }
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
     let username = query.username.as_deref();
     let owner_email = match username {
         Some(username) => Some(
@@ -1527,6 +1538,7 @@ async fn get_draft_for_user(
     axum::extract::Query(query): axum::extract::Query<GetDraftQuery>,
 ) -> Result<Json<DraftForUser>> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:read:{path}"))?;
     // Drawer kinds keep drafts private to their owner (see
     // `shares_drafts_across_users`) — also what blocks reading another user's
     // secret-variable `$encrypted:` ciphertext.
@@ -1594,6 +1606,7 @@ async fn get_own_draft(
     Path((w_id, kind, path)): Path<(String, UserDraftItemKind, windmill_common::utils::StripPath)>,
 ) -> Result<Json<Option<DraftForUser>>> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:read:{path}"))?;
     require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, path).await?;
     let row = sqlx::query_as!(
         DraftForUser,

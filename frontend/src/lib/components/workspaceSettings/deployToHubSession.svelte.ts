@@ -599,6 +599,7 @@ export class DeployToHubSession {
 					kind: isRaw ? 'raw_app' : 'app',
 					appTable: isRaw || undefined,
 					summary: a.summary,
+					icon: a.icon,
 					rec: 'none'
 				})
 			}

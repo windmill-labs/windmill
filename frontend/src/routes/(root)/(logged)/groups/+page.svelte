@@ -3,7 +3,7 @@
 	import { GroupService } from '$lib/gen'
 
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
-	import { Button, Skeleton } from '$lib/components/common'
+	import { Badge, Button, Skeleton } from '$lib/components/common'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
 	import GroupEditorDrawer from '$lib/components/GroupEditorDrawer.svelte'
 	import AccessDrawer from '$lib/components/AccessDrawer.svelte'
@@ -31,6 +31,8 @@
 	)
 
 	let groups: Group[] | undefined = $state(undefined)
+	// A workspace group sharing its name with one of these is taken over by it.
+	let instanceGroupNames: Set<string> = $state(new Set())
 	let instanceGroupsTable: InstanceGroupsTable | undefined = $state()
 	let groupEditorDrawer: GroupEditorDrawer | undefined = $state()
 	let accessDrawer: AccessDrawer | undefined = $state()
@@ -38,9 +40,13 @@
 	const groupLoads = latestRequest()
 	async function loadGroups(): Promise<void> {
 		const isLatest = groupLoads.start()
-		const result = await GroupService.listGroups({ workspace: $workspaceStore! })
+		const [result, instanceGroups] = await Promise.all([
+			GroupService.listGroups({ workspace: $workspaceStore! }),
+			GroupService.listInstanceGroups().catch(() => [])
+		])
 		if (!isLatest()) return
 		groups = result
+		instanceGroupNames = new Set(instanceGroups.map((g) => g.name))
 	}
 
 	// Bumped per saved group, so only that group's row refetches its members.
@@ -133,7 +139,18 @@
 												<span class="text-2xs font-normal text-secondary">{summary}</span>
 											{/if}
 										</div>
-										<SharedBadge {canWrite} extraPerms={extra_perms} />
+										<div class="flex flex-row gap-1 items-start">
+											{#if name !== 'all' && instanceGroupNames.has(name)}
+												<Tooltip>
+													<Badge small color="yellow">Ignored</Badge>
+													{#snippet text()}
+														An instance group named {name} takes over this group: everything shared with
+														this group reaches the instance group's members instead.
+													{/snippet}
+												</Tooltip>
+											{/if}
+											<SharedBadge {canWrite} extraPerms={extra_perms} />
+										</div>
 									</div>
 								</Cell>
 								<Cell>

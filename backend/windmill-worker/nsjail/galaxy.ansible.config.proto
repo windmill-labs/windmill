@@ -1,0 +1,152 @@
+name: "ansible galaxy install"
+
+mode: ONCE
+hostname: "ansible"
+log_level: ERROR
+time_limit: {TIMEOUT}
+
+# ansible-galaxy and the git, ssh and tar it starts. Sized like the other dependency
+# install profiles rather than the run sandbox.
+rlimit_as: 8192
+rlimit_cpu: 1000
+rlimit_fsize: 2048
+rlimit_nofile: 10000
+
+envar: "HOME=/tmp"
+envar: "LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH"
+envar: "PYTHONUNBUFFERED=1"
+
+cwd: {STAGING_DIR}
+
+clone_newnet: false
+clone_newuser: {CLONE_NEWUSER}
+
+skip_setsid: true
+keep_caps: false
+keep_env: true
+mount_proc: true
+
+mount {
+    src: "/bin"
+    dst: "/bin"
+    is_bind: true
+}
+
+mount {
+    src: "/lib"
+    dst: "/lib"
+    is_bind: true
+}
+
+mount {
+    src: "/lib64"
+    dst: "/lib64"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/usr"
+    dst: "/usr"
+    is_bind: true
+}
+
+mount {
+    src: "/etc"
+    dst: "/etc"
+    is_bind: true
+}
+
+# Container runtimes bind exactly these 3 files as separate submounts over
+# /etc; nsjail's ro remount of /etc is non-recursive so they stay writable.
+# Load-bearing -- do not remove as redundant with the /etc bind above.
+mount {
+    src: "/etc/resolv.conf"
+    dst: "/etc/resolv.conf"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/etc/hosts"
+    dst: "/etc/hosts"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/etc/hostname"
+    dst: "/etc/hostname"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/dev/null"
+    dst: "/dev/null"
+    is_bind: true
+    rw: true
+}
+
+mount {
+    src: "/dev/random"
+    dst: "/dev/random"
+    is_bind: true
+}
+
+mount {
+    src: "/dev/urandom"
+    dst: "/dev/urandom"
+    is_bind: true
+}
+
+{TMP_MOUNT_BLOCK}
+
+# The worker's galaxy config and the requirements it validated, plus galaxy's home.
+mount {
+    src: {STAGING_DIR}
+    dst: {STAGING_DIR}
+    is_bind: true
+    rw: true
+}
+
+# The only job directories galaxy writes: where roles and collections are installed.
+# The rest of the job dir, the worker's caches and its credentials stay out.
+mount {
+    src: {ROLES_DIR}
+    dst: {ROLES_DIR}
+    is_bind: true
+    rw: true
+}
+
+mount {
+    src: {COLLECTIONS_DIR}
+    dst: {COLLECTIONS_DIR}
+    is_bind: true
+    rw: true
+}
+
+mount {
+    src: "{PY_INSTALL_DIR}"
+    dst: "{PY_INSTALL_DIR}"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/root/.local/share/uv/tools/ansible"
+    dst: "/root/.local/share/uv/tools/ansible"
+    is_bind: true
+    mandatory: false
+}
+
+{EXTRA_MOUNTS}
+
+mount {
+    src: "{TRACING_PROXY_CA_CERT_PATH}"
+    dst: "{TRACING_PROXY_CA_CERT_PATH}"
+    is_bind: true
+    mandatory: false
+}
+
+#{DEV}

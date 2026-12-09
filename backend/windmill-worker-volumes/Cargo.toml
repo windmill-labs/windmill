@@ -28,5 +28,8 @@ lazy_static.workspace = true
 md-5.workspace = true
 fs4.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

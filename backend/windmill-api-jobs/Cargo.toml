@@ -20,11 +20,13 @@ windmill-api-sse.workspace = true
 windmill-audit.workspace = true
 windmill-common = { workspace = true, default-features = false }
 windmill-queue.workspace = true
+windmill-store.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
+ulid.workspace = true
 chrono.workspace = true
 http.workspace = true
 tower-http.workspace = true

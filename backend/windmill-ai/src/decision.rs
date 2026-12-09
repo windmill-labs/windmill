@@ -14,7 +14,7 @@ use crate::{
     credentials::ProviderCredentials,
     proxy::{common_outbound_headers, retain_effective_credentials},
     types::{ProviderWithResource, TokenUsage},
-    utils::pinned_ai_client_for,
+    utils::ai_client_for,
 };
 
 /// The inputs of an AI decision step or tool, as its `input_transforms` resolve them.
@@ -129,9 +129,7 @@ async fn post_decision<T: Serialize>(
     };
     let auth_headers = retain_effective_credentials(credentials, vec![auth_header]);
 
-    // The endpoint derives from the resource's base URL, so the connect is pinned to the
-    // address the SSRF check validated.
-    let client = pinned_ai_client_for(&credentials.base_url).await?;
+    let client = ai_client_for(credentials).await?;
     let mut request = client.post(endpoint).timeout(timeout);
     for (name, value) in auth_headers {
         request = request.header(name, value);

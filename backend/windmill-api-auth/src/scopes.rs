@@ -15,6 +15,26 @@ pub fn check_route_access(
     route_path: &str,
     http_method: &str,
 ) -> Result<()> {
+    if is_version_route(route_path) {
+        return if is_app_surface_token(token_scopes) {
+            Err(Error::PermissionDenied(format!(
+                "Access denied. An app token cannot access {route_path}"
+            )))
+        } else {
+            Ok(())
+        };
+    }
+
+    if has_provision_scope(Some(token_scopes)) {
+        return if provision_route_allowed(route_path, http_method) {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied(format!(
+                "Access denied. A {PROVISION_SCOPE} token cannot access {route_path}"
+            )))
+        };
+    }
+
     // Map HTTP method to scope action (considering route context)
     let required_action = map_http_method_to_action(http_method, route_path);
 
@@ -405,6 +425,51 @@ const RUN_WHITELISTED_GET_PATHS: [&'static str; 35] = [
     "jobs/get_otel_traces/",
 ];
 
+/// Scope of a token that manages ordinary instance accounts and nothing else: whatever else
+/// the token carries, it reaches only [`provision_route_allowed`]'s routes, where creating,
+/// deleting and minting login links refuse a superadmin or devops account
+/// ([`is_provision_token`]). A login link is a session as its account, so the token can act as
+/// any ordinary account. A superadmin mints it with superadmin rights, which those routes require.
+pub const PROVISION_SCOPE: &str = "users:provision";
+
+pub fn has_provision_scope(scopes: Option<&[String]>) -> bool {
+    scopes.is_some_and(|s| s.iter().any(|x| x == PROVISION_SCOPE))
+}
+
+pub fn is_provision_token(authed: &crate::ApiAuthed) -> bool {
+    has_provision_scope(authed.scopes.as_deref())
+}
+
+/// Exact routes, so that a sibling added under one of them later (`cloud_trial_offer/go`,
+/// `tokens/*`) stays closed until listed. No route that changes an existing account's rights,
+/// credentials or identity belongs here, nor one that mints a credential other than a
+/// login link, whose handler already refuses privileged accounts.
+fn provision_route_allowed(route_path: &str, method: &str) -> bool {
+    let Some(suffix) = route_path.strip_prefix("/api/users/") else {
+        return false;
+    };
+    let one_segment = |prefix: &str| {
+        suffix
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    };
+    match method {
+        "GET" => {
+            one_segment("exists/")
+                || matches!(
+                    suffix,
+                    "whoami" | "list_as_super_admin" | "onboarding_profile" | "cloud_trial_offer"
+                )
+        }
+        "POST" => matches!(
+            suffix,
+            "create" | "login_links" | "onboarding_profile" | "cloud_trial_offer"
+        ),
+        "DELETE" => one_segment("delete/"),
+        _ => false,
+    }
+}
+
 /// Sentinel scope in app embed tokens. Grants nothing itself; `check_route_access`
 /// uses it to deny the workspace-wide job enumeration routes `jobs:read` would
 /// otherwise reach, so an embedded app reads only jobs it launched (by id).
@@ -473,6 +538,24 @@ pub const RAW_APP_SDK_SENTINEL: &str = "raw_app_sdk";
 
 pub fn has_raw_app_sdk_sentinel(scopes: Option<&[String]>) -> bool {
     scopes.is_some_and(|s| s.iter().any(|x| x == RAW_APP_SDK_SENTINEL))
+}
+
+/// Routes that show the exact server version to an authenticated caller and only the edition
+/// to anyone else. They belong to no scope domain, so without this exemption every scoped
+/// token falls back to the logged-out answer. The extractor on these routes is optional, so
+/// a refusal here is silent: the caller just gets the edition.
+fn is_version_route(route_path: &str) -> bool {
+    matches!(
+        route_path,
+        "/api/version" | "/api/openapi.yaml" | "/api/openapi.json"
+    )
+}
+
+/// Tokens that stand for an app's viewer, who may be no member of the workspace at all.
+/// They see what a logged-out caller sees on routes outside the app surface.
+pub fn is_app_surface_token(token_scopes: &[String]) -> bool {
+    let scopes = Some(token_scopes);
+    has_app_embed_sentinel(scopes) || has_guest_sentinel(scopes) || has_raw_app_sdk_sentinel(scopes)
 }
 
 /// Endpoints that run code the caller supplies or names by job id (the latter
@@ -967,7 +1050,8 @@ fn is_global_read_open_to_job_token(route_path: &str) -> bool {
             | "/api/docs/search"
             | "/api/docs/page"
             | "/api/embeddings/query_hub_scripts"
-    ) || route_path.starts_with("/api/integrations/hub/")
+    ) || is_version_route(route_path)
+        || route_path.starts_with("/api/integrations/hub/")
         || route_path.starts_with("/api/scripts/hub/")
         || route_path.starts_with("/api/flows/hub/")
         || route_path.starts_with("/api/apps/hub/")
@@ -1136,6 +1220,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provision_routes_match_exactly() {
+        let scopes = vec![PROVISION_SCOPE.to_string(), "users:write".to_string()];
+        for (method, path) in [
+            ("GET", "/api/users/exists/a@b.c"),
+            ("POST", "/api/users/create"),
+            ("DELETE", "/api/users/delete/a@b.c"),
+        ] {
+            assert!(
+                check_route_access(&scopes, path, method).is_ok(),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("POST", "/api/users/create/"),
+            ("HEAD", "/api/users/exists/a@b.c"),
+            ("GET", "/api/users/exists/a/b"),
+            ("GET", "/api/users/exists/"),
+            ("DELETE", "/api/users//delete/a@b.c"),
+            ("POST", "/api/users/cloud_trial_offer/go"),
+            ("POST", "/api/users/tokens/create"),
+            ("POST", "/api/w/x/users/create"),
+            ("GET", "/api/settings/global/base_url"),
+        ] {
+            assert!(
+                check_route_access(&scopes, path, method).is_err(),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
     fn own_job_runtime_routes_admit_only_the_tokens_job() {
         let own = uuid::Uuid::new_v4();
         let other = uuid::Uuid::new_v4();
@@ -1291,6 +1406,27 @@ mod tests {
         assert!(
             check_read_only_for_route("/api/mcp/gateway/oauth/server/approve", "POST").is_err()
         );
+    }
+
+    #[test]
+    fn version_routes_open_to_scoped_tokens_but_not_app_tokens() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for route in ["/api/version", "/api/openapi.yaml", "/api/openapi.json"] {
+            for scopes in [s(&["scripts:write"]), s(&["users:provision"])] {
+                assert!(check_route_access(&scopes, route, "GET").is_ok(), "{route}");
+            }
+            assert!(
+                check_job_token_for_global_route(route, "GET").is_ok(),
+                "{route}"
+            );
+            for sentinel in [APP_EMBED_SENTINEL, GUEST_SENTINEL, RAW_APP_SDK_SENTINEL] {
+                let scopes = s(&[sentinel, "users:read"]);
+                assert!(
+                    check_route_access(&scopes, route, "GET").is_err(),
+                    "{route}"
+                );
+            }
+        }
     }
 
     #[test]

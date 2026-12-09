@@ -236,11 +236,18 @@ fn reasoning_summary_cache_key(
 }
 
 fn credentials_cache_key(credentials: &ProviderCredentials, model: &str) -> (String, u64) {
+    // Through the AI proxy, Authorization carries the job's own token, so keying on it would
+    // forget every refusal at the next job. The proxy URL names the workspace and X-Provider
+    // the provider, which together pick the credentials the proxy bills.
+    let mut custom_headers = credentials.custom_headers.clone();
+    if credentials.windmill_ai_proxy {
+        custom_headers.remove("Authorization");
+    }
     reasoning_summary_cache_key(
         &credentials.base_url,
         model,
         credentials.api_key.as_deref(),
-        &credentials.custom_headers,
+        &custom_headers,
     )
 }
 

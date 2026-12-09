@@ -1032,6 +1032,22 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
     assert!(unscoped.contains(&"f/allowed/foo".to_string()));
     assert!(unscoped.contains(&"f/private/bar".to_string()));
 
+    // `exists` probes an arbitrary path, so it must enforce the path scope too.
+    for (path, expected) in [("f/allowed/foo", 200), ("f/private/bar", 403)] {
+        let resp = client()
+            .get(format!("{base}/exists/p/{path}"))
+            .header("Authorization", "Bearer SCOPED_TOKEN")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            expected,
+            "exists {path}: {}",
+            resp.text().await?
+        );
+    }
+
     Ok(())
 }
 

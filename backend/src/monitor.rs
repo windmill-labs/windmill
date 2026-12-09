@@ -2727,19 +2727,17 @@ async fn delete_expired_jobs_batch(
             tracing::error!("Error deleting job stats: {:?}", e);
         }
 
-        match sqlx::query_scalar!(
-            "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING log_file_index",
+        match sqlx::query!(
+            "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING job_id, log_file_index",
             &deleted_jobs
         )
         .fetch_all(&mut *tx)
         .await
         {
-            Ok(log_file_index) => {
-                let paths = log_file_index
-                    .into_iter()
-                    .filter_map(|opt| opt)
-                    .flat_map(|inner_vec| inner_vec.into_iter())
-                    .collect();
+            Ok(rows) => {
+                let paths = windmill_common::jobs::job_log_file_paths(
+                    rows.into_iter().map(|r| (r.job_id, r.log_file_index)),
+                );
                 delete_log_files_from_disk_and_store(paths, &*WINDMILL_DIR, "").await;
             }
             Err(e) => tracing::error!("Error deleting job logs: {:?}", e),
@@ -4856,6 +4854,21 @@ pub async fn monitor_db(
         }
     };
 
+    // Tried every iteration until done: a user whose email is longer than the narrow columns
+    // cannot create a workspace, and their cloud usage is not counted, before it is.
+    let widen_email_columns_f = async {
+        if server_mode
+            && iteration.is_some()
+            && windmill_common::workspaces::email_columns_widen_pending()
+        {
+            if let Some(db) = conn.as_sql() {
+                if let Err(e) = windmill_common::workspaces::widen_email_columns(db).await {
+                    tracing::warn!("could not widen the email columns, retrying later: {e:#}");
+                }
+            }
+        }
+    };
+
     // Delete the AI session backups older than their workspace's retention. Every ~40 min
     // (240 iterations at the default 10 s, the most a u8 `should_run` counts): the retention
     // counts in days. Spawned for the same reason as the credential maintenance above, a
@@ -4954,6 +4967,7 @@ pub async fn monitor_db(
         ai_session_retention_f,
         legacy_secret_upgrade_f,
         pipeline_freshness_watchdog_f,
+        widen_email_columns_f,
         reconcile_unarmed_schedules_f,
         stranded_jobs_f,
         wake_ai_agents_f,

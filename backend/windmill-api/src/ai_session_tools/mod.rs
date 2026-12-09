@@ -77,9 +77,7 @@ mod views;
 mod workspace;
 
 #[cfg(feature = "mcp")]
-pub(crate) use instructions::{
-    generic_session_instructions, prompt_profile, session_instructions, workspace_context,
-};
+pub(crate) use instructions::{generic_session_instructions, prompt_profile, session_instructions};
 
 #[derive(Deserialize)]
 struct ToolDef {

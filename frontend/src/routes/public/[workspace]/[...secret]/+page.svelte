@@ -6,14 +6,19 @@
 	import type { GuestEntry } from '$lib/gen/types.gen'
 	import type { UserExt } from '$lib/stores'
 	import { page } from '$app/state'
+	import { onDestroy } from 'svelte'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
 	import {
 		getLicenseOrUndefined,
 		getUserExtOrUndefined,
 		publicGet,
+		publicAppTabIcon,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
+
+	const tabIcon = publicAppTabIcon()
+	onDestroy(tabIcon.dispose)
 
 	let app: PublicAppValue | undefined = $state(undefined)
 	let user: UserExt | undefined = $state(undefined)
@@ -76,9 +81,11 @@
 			OpenAPI.TOKEN = 'jwt_ext_' + parsedSecret.jwt
 		}
 		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		return await publicGet(
+		const resp = await publicGet<{ token?: string; workspace_id?: string; icon?: unknown }>(
 			`/w/${encodePathParam('workspace', workspace)}/apps_u/embed_token/${encodePathParam('path', parsedSecret.secret)}${consent}`
 		)
+		tabIcon.show(resp)
+		return resp
 	}
 
 	// Viewer side: load the app + user using the embed token handed to the iframe.
@@ -157,8 +164,10 @@
 
 <!-- The route is what gives the app a height: nothing above it has one (`app.html` wraps the
      body in `display: contents`), and the viewer's own boxes are full-height. Styled
-     inline: a raw app renders here without app.css. -->
-<div style="height: 100vh; width: 100%">
+     inline: a raw app renders here without app.css. `flow-root` keeps a first child's top
+     margin (the sign-in and error screens' `mt-20`) inside this box: collapsed through it, the
+     margin shifts the body down and leaves a blank band above the page. -->
+<div style="height: 100vh; width: 100%; display: flow-root">
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}

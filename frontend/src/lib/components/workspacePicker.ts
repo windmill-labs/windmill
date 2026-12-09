@@ -1,3 +1,5 @@
+import { asAppIcon, type AppIcon } from './apps/appIcon'
+
 export type WorkspaceItemKind = 'flow' | 'script' | 'app' | 'agent'
 
 export type WorkspaceItem = {
@@ -5,6 +7,8 @@ export type WorkspaceItem = {
 	summary: string
 	kind: WorkspaceItemKind
 	raw_app?: boolean
+	/** A deployed app's icon, as the app list returns it. */
+	icon?: AppIcon
 	/** User-typed friendly path for a draft-only item parked at a
 	 * `…/draft_<uuid>` storage path (the backend lists' `draft_path`).
 	 * Display-only: `path` stays the storage key and is what URLs and
@@ -196,6 +200,7 @@ export async function loadKind(
 				summary: a.summary ?? '',
 				kind: 'app' as const,
 				raw_app: a.raw_app ?? false,
+				icon: asAppIcon(a.icon),
 				draftPath: a.draft_path,
 				draftOnly: a.draft_only ?? false,
 				hasDraft: a.is_draft ?? false,

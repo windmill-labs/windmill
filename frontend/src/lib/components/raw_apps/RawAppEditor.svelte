@@ -5,6 +5,7 @@
 	import { paneMinPercent } from '$lib/utils/splitpaneSizing'
 	import RawAppInlineScriptsPanel from './RawAppInlineScriptsPanel.svelte'
 	import type { JobById } from '../apps/types'
+	import type { AppIcon } from '../apps/appIcon'
 	import RawAppEditorHeader from './RawAppEditorHeader.svelte'
 	import RawAppYamlEditor, { type RawAppYamlUpdate } from './RawAppYamlEditor.svelte'
 	import type Drawer from '../common/drawer/Drawer.svelte'
@@ -37,7 +38,10 @@
 		rawAppCtx,
 		readRawAppStorage,
 		applyRawAppStorageOp,
-		uiBuilderFiles
+		uiBuilderFiles,
+		filesFromUiBuilder,
+		UNPARSED_CONFIG_NOTICE,
+		type EditorConfigMemory
 	} from './utils'
 	import { runDomQueryOnHtml, type RawAppDomQuery, type RawAppDomRequester } from './rawAppDom'
 	import InlinePrompt from '../copilot/chat/InlinePrompt.svelte'
@@ -59,7 +63,7 @@
 		createAppSelectedContext,
 		type AppCodeSelectionElement
 	} from '../copilot/chat/context'
-	import { captureScale, MAX_IMAGE_EDGE } from '../copilot/chat/imageUtils'
+	import { CAPTURE_FIT, MAX_IMAGE_EDGE } from '../copilot/chat/imageUtils'
 	import { rawAppLintStore } from './lintStore'
 	import { dbSchemas, userStore } from '$lib/stores'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
@@ -122,6 +126,8 @@
 		newPath?: string | undefined
 		/** Initial labels for the app, threaded from the loaded app data. */
 		labels?: string[]
+		/** Initial icon, threaded like `labels`. */
+		icon?: AppIcon
 		savedApp?:
 			| {
 					value: any
@@ -134,6 +140,7 @@
 					no_deployed?: boolean
 					custom_path?: string
 					labels?: string[]
+					icon?: AppIcon
 			  }
 			| undefined
 		diffDrawer?: DiffDrawer | undefined
@@ -177,8 +184,8 @@
 		/** User-typed path when it differs from `savedApp.path`. The route injects
 		 *  it as `draft_path` so the home row shows the friendly name, not `draft_{uuid}`. */
 		pendingDraftPath?: string | undefined
-		/** The labels being edited, for the route's autosaved draft. */
-		pendingDraftSettings?: { labels: string[] } | undefined
+		/** The labels and icon being edited, for the route's autosaved draft. */
+		pendingDraftSettings?: { labels: string[]; icon: AppIcon | null } | undefined
 		// Threaded to the AutosaveIndicator's "Reset to deployed" button.
 		/** `Exit & see details`: see RawAppEditorHeader. */
 		onDetails?: (e: { path: string }) => void
@@ -244,6 +251,7 @@
 		path,
 		newPath = undefined,
 		labels = undefined,
+		icon = undefined,
 		savedApp = $bindable(undefined),
 		diffDrawer = undefined,
 		onNavigate,
@@ -771,7 +779,8 @@ addEventListener('message', function (e) {
 	// Documents outside `files` (wmill.ts, ui/, node_modules/) never go through it.
 	function openInIframe(path: string, focus = false) {
 		iframeDocument = path
-		const content = files?.[path]
+		const stored = files?.[path]
+		const content = stored === undefined ? undefined : editorFiles({ [path]: stored })[path]
 		if (iframeLoaded && (content === undefined || iframeFiles?.[path] === content)) {
 			iframeFocusPending = undefined
 			iframe?.contentWindow?.postMessage({ type: 'selectFile', path, focus }, '*')
@@ -998,6 +1007,34 @@ addEventListener('message', function (e) {
 	// replacements (history, YAML) clear it so they are always sent: the iframe can
 	// hold edits it hasn't reported yet, which a skip would leave in place.
 	let iframeFiles: Record<string, string> | undefined
+	// The builder announces on start that its language service runs no TS server plugins;
+	// until then a config that does not parse stays out of it.
+	let iframeReadsUnparsedConfigs = false
+	const editorConfigs: EditorConfigMemory = {}
+	const editorNotices = new Set<string>()
+	// The builder may announce after the first files are sent. Until it has posted
+	// anything, an unparsed-config notice waits: an announcing builder then receives
+	// the config, and any other first message logs the notice.
+	let uiBuilderSpoke = false
+	let heldUnparsedNotices: string[] = []
+	function logEditorNotice(line: string) {
+		if (editorNotices.has(line)) return
+		editorNotices.add(line)
+		logs += `\n[editor] ${line}\n`
+	}
+	function editorFiles(newFiles: Record<string, string>) {
+		return uiBuilderFiles(newFiles, {
+			held: iframeFiles,
+			unparsedConfigs: iframeReadsUnparsedConfigs,
+			configs: editorConfigs,
+			notice: (path, message) => {
+				const line = `${path}: ${message}`
+				if (message === UNPARSED_CONFIG_NOTICE && !uiBuilderSpoke) {
+					if (!heldUnparsedNotices.includes(line)) heldUnparsedNotices.push(line)
+				} else logEditorNotice(line)
+			}
+		})
+	}
 	// The document the user picked that `openInIframe` left for `populateFiles` to
 	// open. It takes the keyboard only if it is still the document being opened.
 	let iframeFocusPending: string | undefined
@@ -1055,7 +1092,7 @@ addEventListener('message', function (e) {
 			// `files` is reassigned with unchanged content (the session draft sync, history
 			// restores, the iframe's own reports). Re-sending it makes the iframe reopen its
 			// document and rewrite the files under the user's cursor.
-			if (deepEqual(files, iframeFiles)) return
+			if (iframeFiles && deepEqual(editorFiles(files), iframeFiles)) return
 			suppressSetActiveDocument = true
 			if (suppressTimer !== undefined) clearTimeout(suppressTimer)
 			suppressTimer = setTimeout(() => {
@@ -1076,10 +1113,10 @@ addEventListener('message', function (e) {
 	function setFilesInIframe(newFiles: Record<string, string>) {
 		const target = iframe?.contentWindow
 		if (!target) return
-		iframeFiles = { ...newFiles }
+		const files = editorFiles(newFiles)
+		iframeFiles = files
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = uiBuilderFiles(newFiles)
 		target.postMessage(
 			{
 				type: 'setFiles',
@@ -1093,11 +1130,11 @@ addEventListener('message', function (e) {
 		iframeDocument = pathToSelect
 		const target = iframe?.contentWindow
 		if (!target) return
-		iframeFiles = { ...newFiles }
+		const files = editorFiles(newFiles)
+		iframeFiles = files
 		const focus = iframeFocusPending === pathToSelect
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = uiBuilderFiles(newFiles)
 		target.postMessage(
 			{
 				type: 'setFilesAndSelect',
@@ -1547,6 +1584,13 @@ addEventListener('message', function (e) {
 		const fromPreview = e.source === previewIframe?.contentWindow
 		if (!fromUiBuilder && !fromPreview) return
 
+		if (fromUiBuilder && !uiBuilderSpoke) {
+			uiBuilderSpoke = true
+			const held = heldUnparsedNotices
+			heldUnparsedNotices = []
+			if (e.data.type !== 'editorCapabilities') held.forEach(logEditorNotice)
+		}
+
 		// Build output: UI Builder finished bundling. Cache it and forward to
 		// the preview iframe so it renders the new app.
 		if (fromUiBuilder && e.data.type === 'preview') {
@@ -1660,13 +1704,17 @@ addEventListener('message', function (e) {
 		// Everything below this point is editor metadata from the UI Builder.
 		if (!fromUiBuilder) return
 
-		if (e.data.type === 'setFiles') {
+		if (e.data.type === 'editorCapabilities') {
+			iframeReadsUnparsedConfigs = e.data.tsServerPlugins === false
+			if (iframeFiles) populateFiles()
+		} else if (e.data.type === 'setFiles') {
 			// Normalize Windows-style path separators to Linux-style
 			const normalizedFiles = normalizeFilePaths(e.data.files)
+			const nextFiles = filesFromUiBuilder(normalizedFiles, iframeFiles, files, editorConfigs)
 			iframeFiles = { ...normalizedFiles }
 			// Only mark pending changes if files actually changed (ignore echo from setFilesInIframe)
-			if (!deepEqual(files, normalizedFiles)) {
-				files = normalizedFiles
+			if (!deepEqual(files, nextFiles)) {
+				files = nextFiles
 				lastUserInputAt = Date.now()
 				historyManager.markPendingChanges()
 			}
@@ -2321,7 +2369,7 @@ addEventListener('message', function (e) {
 	// modern-screenshot: there is no native element-screenshot API, so it
 	// reconstructs the DOM into an SVG foreignObject, and a WebGL canvas is only
 	// captured when its context was created with preserveDrawingBuffer.
-	const captureScreenshot: RawAppScreenshotRequester = async () => {
+	const captureScreenshot: RawAppScreenshotRequester = async (target) => {
 		await buildTracker.wait()
 		if (editorDestroyed) throw new Error('The app preview was closed')
 		if (buildTracker.pending) throw new Error(BUILD_PENDING_TEXT)
@@ -2329,36 +2377,44 @@ addEventListener('message', function (e) {
 		if (previewSdkPending) throw new Error(SDK_STARTING_TEXT)
 		if (previewUserPending) throw new Error(VIEWER_PENDING_TEXT)
 		if (buildError !== undefined) throw new Error(buildFailedText(buildError))
-		const body = await requestFromPreview('elementRect', { selector: 'body' })
-		if (!body?.rect) throw new Error('App preview is not ready')
-		const { width, height } = body.rect
+		const root = await requestFromPreview('elementRect', { selector: 'html' })
+		if (!root?.rect) throw new Error('App preview is not ready')
 		// Collapsing the preview leaves the iframe mounted and populated at zero
 		// width, which then fails inside the rasteriser as an opaque decode error.
-		// Name the cause so the agent can act on it.
-		if (!width || !height) {
+		// Name the cause so the agent can act on it. Height can be 0 on a live app
+		// whose content is all fixed or absolute.
+		if (!root.rect.width) {
 			throw new Error(
 				'The app preview is collapsed, so there is nothing to capture. Ask the user to expand the preview panel, then try again.'
 			)
 		}
-		// Above CSS resolution for small previews (a 1× capture of a ~900px preview
-		// reads blurry next to the live render), sub-1× for oversized bodies — see
-		// captureScale. maximumCanvasSize is the belt over that math: the rasterised
-		// box can exceed the body's size, and an unbounded canvas on a tall scrolling
-		// app can freeze the tab before normalize ever bounds the pixels.
+		// The shell scales the captured rect by CAPTURE_FIT. maximumCanvasSize is the
+		// belt over that math: an unbounded canvas can freeze the tab.
 		const res = await requestFromPreview(
 			'screenshot',
 			{
-				options: {
-					backgroundColor: '#ffffff',
-					scale: captureScale(Math.max(width, height)),
-					maximumCanvasSize: MAX_IMAGE_EDGE
-				}
+				target,
+				fit: CAPTURE_FIT,
+				options: { backgroundColor: '#ffffff', maximumCanvasSize: MAX_IMAGE_EDGE }
 			},
 			SCREENSHOT_TIMEOUT_MS
 		)
 		if (!res) throw new Error('The app preview did not return a screenshot')
 		if (typeof res.error === 'string') throw new Error(res.error)
-		return res.dataUrl
+		if (typeof res.dataUrl !== 'string') throw new Error('The app preview returned no image')
+		// A shell older than targeting ignores `target` and reports no rect.
+		if (!res.rect && (target?.selector || target?.region || target?.fullPage)) {
+			throw new Error(
+				'This app preview cannot capture a selector, region or full page yet. Call take_screenshot without them.'
+			)
+		}
+		return {
+			dataUrl: res.dataUrl,
+			rect: res.rect,
+			page: res.page,
+			scale: res.scale,
+			matchCount: res.matchCount
+		}
 	}
 
 	onMount(() => {
@@ -2756,6 +2812,7 @@ addEventListener('message', function (e) {
 		{newApp}
 		{newPath}
 		{labels}
+		{icon}
 		appPath={path}
 		{sessionOpen}
 		{liveEditorDraftStoragePath}

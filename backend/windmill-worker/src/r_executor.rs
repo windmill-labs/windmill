@@ -6,28 +6,31 @@ use std::{
 use itertools::Itertools;
 use tokio::{
     fs::{self, File},
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     process::Command,
 };
 use uuid::Uuid;
 use windmill_common::{
     client::AuthedClient,
     error::Error,
+    jobs::JobKind,
     sensitive_log_masks,
     utils::calculate_hash,
     worker::{write_file, Connection, RlangAnnotations},
     workspace_dependencies::clean_lock_from_annotations,
 };
 use windmill_parser::Arg;
-use windmill_parser_r::{parse_r_comments, parse_r_requirements, parse_r_signature};
+use windmill_parser_r::{
+    parse_r_comments, parse_r_requirements, parse_r_signature, parse_r_source_imports,
+};
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
     check_no_network_jailed,
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables,
-        read_result, resolve_nsjail_tmp_mount_block, script_envars, script_overrides,
-        start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
+        read_regular_file, read_result, resolve_nsjail_tmp_mount_block, script_envars,
+        script_overrides, start_child_process, JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::{self},
@@ -35,8 +38,8 @@ use crate::{
     universal_pkg_installer::{
         par_install_language_dependencies_seq, DependencyGraph, InstallDeps, RequiredDependency,
     },
-    CRAN_REPO_URL, DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, R_CACHE_DIR,
-    TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
+    CRAN_REPO_URL, DISABLE_NUSER, HOME_ENV, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS,
+    R_CACHE_DIR, TRACING_PROXY_CA_CERT_PATH, WIN_ENVS,
 };
 use windmill_common::scripts::ScriptLang;
 
@@ -55,9 +58,13 @@ lazy_static::lazy_static! {
 const DEFAULT_CRAN_REPO_URL: &str = "https://cloud.r-project.org";
 const R_LIBS_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
-/// A short key for the repository a package is installed from, without credentials, so a
-/// rotated mirror password does not invalidate the cache.
-fn repo_key(url: &str) -> String {
+/// Bumped whenever the shape of an installed-package directory or its instance-cache tarball
+/// changes, so entries written under an earlier layout are never found or reused.
+const CACHE_LAYOUT_VERSION: &str = "v2";
+
+/// A repository URL without its credentials or trailing slash, so a rotated mirror password or
+/// a stray slash does not change the key it feeds.
+fn normalize_repo_url(url: &str) -> String {
     let url = match url::Url::parse(url) {
         Ok(mut parsed) => {
             let _ = parsed.set_username("");
@@ -66,7 +73,23 @@ fn repo_key(url: &str) -> String {
         }
         Err(_) => url.to_string(),
     };
-    calculate_hash(url.trim_end_matches('/'))[..12].to_string()
+    url.trim_end_matches('/').to_string()
+}
+
+/// A short key for the whole set of repositories a package is built against: not only its own,
+/// but every repository named anywhere in the same lock. Every package build runs with all the
+/// lock's other package directories on its library path, so building one package can load code
+/// from any package of the lock; keying each shared directory by the whole set means a directory
+/// is only ever reused by a lock built against the identical set of repositories, and a package
+/// a lock installs from an unusual repository can never land in a directory another lock reuses.
+fn lock_repo_digest(repo_urls: impl IntoIterator<Item = String>) -> String {
+    let mut normalized = repo_urls
+        .into_iter()
+        .map(|url| normalize_repo_url(&url))
+        .collect_vec();
+    normalized.sort();
+    normalized.dedup();
+    calculate_hash(&normalized.join("\n"))[..12].to_string()
 }
 
 /// The CRAN mirror configured for this workspace (or instance), if any.
@@ -267,6 +290,19 @@ impl RDeps {
         Ok(gaps)
     }
 
+    /// The packages a resolve installs, which are exactly what the cache key names. Each must
+    /// be a package name, which renv installs from the configured repository, rather than a
+    /// remote such as `user/repo` or `url::...`.
+    fn roots(&self) -> Result<Vec<String>, Error> {
+        if let Some(bad) = self.packages.iter().find(|p| !is_r_package_name(p)) {
+            return Err(Error::ExecutionErr(format!(
+                "`{}` is not an R package name: R scripts install packages by name from the configured repository",
+                bad.chars().take(100).collect::<String>()
+            )));
+        }
+        Ok(self.packages.clone())
+    }
+
     fn unmet_pins(&self, locked: &HashMap<String, String>) -> Vec<String> {
         self.pins
             .iter()
@@ -277,6 +313,15 @@ impl RDeps {
             })
             .collect()
     }
+}
+
+/// R's own package-name grammar: letters, digits and dots, starting with a letter and not
+/// ending with a dot.
+fn is_r_package_name(name: &str) -> bool {
+    name.len() >= 2
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !name.ends_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
 }
 
 lazy_static::lazy_static! {
@@ -329,6 +374,12 @@ fn version_matches(version: &str, requested: &str) -> bool {
 
 const NSJAIL_CONFIG_RUN_R_CONTENT: &str = include_str!("../nsjail/run.r.config.proto");
 const NSJAIL_CONFIG_INSTALL_R_CONTENT: &str = include_str!("../nsjail/install.r.config.proto");
+const NSJAIL_CONFIG_LOCK_R_CONTENT: &str = include_str!("../nsjail/lock.r.config.proto");
+
+/// Whether the resolve, install and run steps of an R script are jailed.
+fn r_jailed(sandbox_annotation: bool) -> bool {
+    !cfg!(windows) && (is_sandboxing_enabled() || sandbox_annotation)
+}
 
 #[allow(dead_code)]
 pub(crate) struct JobHandlerInput<'a> {
@@ -369,7 +420,7 @@ pub async fn handle_r_job<'a>(
                 .to_string(),
         ));
     }
-    let jailed = !cfg!(windows) && (is_sandboxing_enabled() || annotation.sandbox);
+    let jailed = r_jailed(annotation.sandbox);
     check_no_network_jailed(annotation.no_network, jailed)?;
 
     let runtime = RRuntime::detect().await?;
@@ -377,9 +428,50 @@ pub async fn handle_r_job<'a>(
         return Err(Error::ExecutionErr(mismatch));
     }
 
+    // --- Sourced scripts ---
+    // Only a preview may name not yet deployed scripts: the args of a deployed run are the
+    // caller's, who must not swap the code a deployed script sources.
+    let temp_script_refs: Option<HashMap<String, String>> =
+        if matches!(args.job.kind, JobKind::Preview) {
+            args.job
+                .args
+                .as_ref()
+                .and_then(|x| x.get("_TEMP_SCRIPT_REFS"))
+                .and_then(|v| serde_json::from_str(v.get()).ok())
+        } else {
+            None
+        };
+    // A step nested in a flow's branch or loop resolves `./` from the flow, as its lock did.
+    let script_path = crate::common::use_flow_root_path(args.job.runnable_path());
+    let imports = source_imports(
+        args.inner_content,
+        &script_path,
+        args.client,
+        temp_script_refs.as_ref(),
+    )
+    .await?;
+    if let Some((path, _, reason)) = imports.missing.iter().find(|(_, relative, _)| !relative) {
+        return Err(Error::ExecutionErr(format!("source() of {path}: {reason}")));
+    }
+    let imports = imports.scripts;
+    let local_root = if jailed {
+        "/tmp/wm_imports".to_string()
+    } else {
+        format!("{}/wm_imports", args.job_dir)
+    };
+    let main_code = write_source_imports(
+        args.job_dir,
+        args.inner_content,
+        &script_path,
+        &imports,
+        &local_root,
+    )
+    .await?;
+    let deps_code = with_source_imports(args.inner_content, &imports);
+
     // --- Prepare ---
     {
-        prepare(&args).await?;
+        prepare(&args, &main_code).await?;
     }
     // --- Lockfile: the deployed one, else resolve ---
     // A lock that misses a package the code needs is resolved again rather than trusted: a lock
@@ -401,7 +493,7 @@ pub async fn handle_r_job<'a>(
             check_workspace_lock(
                 &args.job.id,
                 &args.job.workspace_id,
-                args.inner_content,
+                &deps_code,
                 &lock,
                 args.conn,
             )
@@ -409,7 +501,7 @@ pub async fn handle_r_job<'a>(
             Some(lock)
         }
         (None, Some(lock)) => {
-            match RDeps::parse(args.inner_content)?.lock_gaps(lock) {
+            match RDeps::parse(&deps_code)?.lock_gaps(lock) {
                 Ok(missing) if missing.is_empty() => {
                     if let Some(locked_r) = lock_r_minor(lock).filter(|v| *v != runtime.minor()) {
                         append_logs(
@@ -457,7 +549,7 @@ pub async fn handle_r_job<'a>(
         None => {
             resolve(
                 &args.job.id,
-                args.inner_content,
+                &deps_code,
                 args.mem_peak,
                 args.canceled_by,
                 args.job_dir,
@@ -479,6 +571,7 @@ pub async fn handle_r_job<'a>(
                 annotation.renv_verbose,
                 annotation.renv_install_verbose,
                 &runtime,
+                jailed,
             )
             .await?
             .join(R_LIBS_SEPARATOR),
@@ -503,13 +596,132 @@ pub async fn handle_r_job<'a>(
     }
 }
 
+/// What R code `source()`s, transitively, read through the API as the job so that its
+/// permissions apply.
+#[derive(Default)]
+pub struct SourceImports {
+    /// Each sourced script's path and code.
+    pub scripts: Vec<(String, String)>,
+    /// The imports that name no script the job can read: path, whether written `./` or `../`,
+    /// and why.
+    pub missing: Vec<(String, bool, String)>,
+}
+
+/// `temp_script_refs` maps a path to the hash of a script the CLI holds but has not deployed.
+pub async fn source_imports(
+    code: &str,
+    script_path: &str,
+    client: &AuthedClient,
+    temp_script_refs: Option<&HashMap<String, String>>,
+) -> Result<SourceImports, Error> {
+    let mut found = SourceImports::default();
+    let mut queue: Vec<(String, bool)> = parse_r_source_imports(code, script_path)?
+        .into_iter()
+        .map(|i| (i.path, i.relative))
+        .collect();
+    while let Some((path, relative)) = queue.pop() {
+        if found.scripts.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        if let Some(missing) = found.missing.iter_mut().find(|(p, _, _)| *p == path) {
+            missing.1 &= relative;
+            continue;
+        }
+        let temp_hash = temp_script_refs
+            .and_then(|refs| refs.get(&path))
+            .map(|hash| format!("?temp_script_hash={hash}"))
+            .unwrap_or_default();
+        let url = format!(
+            "{}/api/w/{}/scripts/raw/p/{path}.r{temp_hash}",
+            client.base_internal_url, client.workspace
+        );
+        let response = client
+            .get(&url, vec![])
+            .await
+            .map_err(|e| Error::ExecutionErr(format!("could not read the script {path}: {e}")))?;
+        if !response.status().is_success() {
+            let reason = format!(
+                "no script there that this job can read ({})",
+                response.status()
+            );
+            found.missing.push((path, relative, reason));
+            continue;
+        }
+        let content = response
+            .text()
+            .await
+            .map_err(|e| Error::ExecutionErr(format!("could not read the script {path}: {e}")))?;
+        queue.extend(
+            parse_r_source_imports(&content, &path)?
+                .into_iter()
+                .map(|i| (i.path, i.relative)),
+        );
+        found.scripts.push((path, content));
+    }
+    Ok(found)
+}
+
+/// The code package detection reads: the script's own and every script it sources.
+pub fn with_source_imports(code: &str, imports: &[(String, String)]) -> String {
+    let mut all = code.to_string();
+    for (_, content) in imports {
+        all.push('\n');
+        all.push_str(content);
+    }
+    all
+}
+
+/// Points each `source()` of one of `scripts` at its file under `local_root`. Any other
+/// `source()`, such as a `./` path that names a file next to the job, is left to R.
+fn rewrite_source_imports(
+    code: &str,
+    script_path: &str,
+    scripts: &[(String, String)],
+    local_root: &str,
+) -> Result<String, Error> {
+    let mut code = code.to_string();
+    for import in parse_r_source_imports(&code, script_path)?
+        .into_iter()
+        .rev()
+        .filter(|i| scripts.iter().any(|(path, _)| *path == i.path))
+    {
+        let local = escape_r_double_quoted(&format!("{local_root}/{}.r", import.path));
+        code.replace_range(import.range, &format!("\"{local}\""));
+    }
+    Ok(code)
+}
+
+/// Writes the sourced scripts under `{job_dir}/wm_imports` and returns the script's own code
+/// with its `source()` calls pointed at them.
+async fn write_source_imports(
+    job_dir: &str,
+    code: &str,
+    script_path: &str,
+    imports: &[(String, String)],
+    local_root: &str,
+) -> Result<String, Error> {
+    for (path, content) in imports {
+        let file = format!("{job_dir}/wm_imports/{path}.r");
+        if let Some(dir) = std::path::Path::new(&file).parent() {
+            fs::create_dir_all(dir).await?;
+        }
+        fs::write(
+            &file,
+            rewrite_source_imports(content, path, imports, local_root)?,
+        )
+        .await?;
+    }
+    rewrite_source_imports(code, script_path, imports, local_root)
+}
+
 pub async fn prepare<'a>(
-    JobHandlerInput { job, conn, job_dir, inner_content, client, .. }: &JobHandlerInput<'a>,
+    JobHandlerInput { job, conn, job_dir, client, .. }: &JobHandlerInput<'a>,
+    code: &str,
 ) -> Result<(), Error> {
     create_args_and_out_file(&client, job, job_dir, conn).await?;
     File::create(format!("{}/main.r", job_dir))
         .await?
-        .write_all(&wrap(inner_content)?.into_bytes())
+        .write_all(&wrap(code)?.into_bytes())
         .await?;
 
     // Create windmill client library for R
@@ -584,16 +796,20 @@ pub async fn resolve<'a>(
     runtime: &RRuntime,
 ) -> Result<String, Error> {
     let deps = RDeps::parse(inner_content)?;
+    let roots = deps.roots()?;
+    // Also reached from dependency jobs, which have no job input to carry the decision.
+    let jailed = r_jailed(RlangAnnotations::parse(inner_content).sandbox);
 
     let custom_repo = configured_cran_repo_url(job_id, w_id, conn).await;
 
     // A mirror resolves its own versions, and renv picks versions the running R supports, so
-    // neither may share a cache entry with another.
+    // neither may share a cache entry with another. The prefix is bumped whenever what a
+    // stored lock is resolved from changes, so earlier entries are no longer read.
     let mut key = format!("{}\n#r:{}", deps.cache_key(), runtime.minor());
     if let Some(repo) = &custom_repo {
         key.push_str(&format!("\n#repo:{repo}"));
     }
-    let req_hash = format!("r-{}", calculate_hash(&key));
+    let req_hash = format!("r2-{}", calculate_hash(&key));
     let repo_url = custom_repo.as_deref().unwrap_or(DEFAULT_CRAN_REPO_URL);
     if let Some(db) = conn.as_sql() {
         if let Some(cached) = sqlx::query_scalar!(
@@ -615,16 +831,13 @@ pub async fn resolve<'a>(
     )
     .await;
 
-    // renv resolves what it finds scanning this directory, so it holds the script and the
-    // wrapper's own dependency, and nothing else that would depend on the caller.
+    // Resolving builds packages, so it runs in a staging directory of its own and the worker
+    // takes back only renv.lock. renv is handed the packages the cache key names and no code:
+    // a scan of the script would let two scripts with the same key resolve different locks.
     // Disable renv's own package cache — Windmill manages its own install cache.
-    let resolve_dir = format!("{job_dir}/r_resolve");
-    fs::create_dir_all(&resolve_dir).await?;
-    write_file(
-        &resolve_dir,
-        "main.r",
-        &format!("{inner_content}\n\nlibrary(jsonlite)\n"),
-    )?;
+    let staging = JobStagingDir::new(job_dir, "r-resolve").await?;
+    let resolve_dir = staging.entry("project");
+    fs::create_dir(&resolve_dir).await?;
     let resolve_script = format!(
         r#"options(
     repos = c(CRAN = "{repo_url}"),
@@ -637,8 +850,7 @@ renv::consent(provided = TRUE)
 suppressMessages(renv::init(bare = TRUE, restart = FALSE))
 pins <- c({pins})
 pinned <- sub("@.*$", "", pins)
-base <- rownames(installed.packages(priority = "base"))
-roots <- setdiff(unique(suppressMessages(renv::dependencies(progress = FALSE))$Package), c("renv", base))
+roots <- c({roots})
 # One install, so renv resolves the pinned versions together with everything else: a separate
 # install would either upgrade a pinned package another one depends on, or first fail on a
 # latest version the running R cannot build.
@@ -647,6 +859,8 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
 "#,
         verbose_r = if verbose { "TRUE" } else { "FALSE" },
         repo_url = escape_r_double_quoted(repo_url),
+        // Names passed is_r_package_name.
+        roots = roots.iter().map(|name| format!("\"{name}\"")).join(", "),
         // Names and versions passed validate_renv_package.
         pins = deps
             .pins
@@ -658,24 +872,52 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
     write_file(&resolve_dir, "resolve.r", &resolve_script)?;
 
     let child = {
-        let renv_root = format!("{}/renv", *R_CACHE_DIR);
         let rscript_executable = runtime.rscript.as_str();
-        let mut cmd = Command::new(rscript_executable);
-        cmd.current_dir(&resolve_dir)
+        let mut cmd = if jailed {
+            // renv's root and R's temp dir are inside the staging dir (see the config): a
+            // jailed resolve writes nothing that outlives it.
+            let config = format!("{job_dir}/lock.r.config.proto");
+            fs::write(
+                &config,
+                NSJAIL_CONFIG_LOCK_R_CONTENT
+                    .replace("{STAGING_DIR}", &staging.path)
+                    .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+                    .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+                    .replace("#{DEV}", DEV_CONF_NSJAIL),
+            )
+            .await?;
+            let mut cmd = Command::new(NSJAIL_PATH.as_str());
+            cmd.args(["--config", &config, "--", rscript_executable]);
+            cmd
+        } else {
+            Command::new(rscript_executable)
+        };
+        cmd.env_clear()
+            .current_dir(&resolve_dir)
             .env("PATH", PATH_ENV.as_str())
-            .env("RENV_PATHS_ROOT", &renv_root)
+            .envs((!jailed).then(|| ("RENV_PATHS_ROOT", format!("{}/renv", *R_CACHE_DIR))))
+            .envs((!jailed).then(|| ("HOME", HOME_ENV.as_str())))
+            .envs(&*crate::worker::WHITELIST_ENVS)
+            .envs(WIN_ENVS.to_vec())
+            .envs(R_PROXY_ENVS.clone())
             .arg("resolve.r")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        start_child_process(cmd, rscript_executable, false).await?
+        let program = if jailed {
+            NSJAIL_PATH.as_str()
+        } else {
+            rscript_executable
+        };
+        start_child_process(cmd, program, false).await?
     };
-    handle_child::handle_child(
+    let resolved = handle_child::handle_child(
         job_id,
         conn,
         mem_peak,
         canceled_by,
         child,
-        false,
+        jailed,
         worker_name,
         w_id,
         "r resolve",
@@ -685,15 +927,24 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
         None,
         None,
     )
-    .await?;
+    .await;
+    if jailed {
+        restore_dir_write_permissions(&staging.path).await;
+    }
+    resolved?;
 
-    let lock_path = format!("{}/renv.lock", resolve_dir);
-    let mut lock_file = File::open(&lock_path).await?;
-    let mut lock = String::new();
-    lock_file.read_to_string(&mut lock).await?;
+    let mut lock = read_regular_file(&format!("{resolve_dir}/renv.lock")).await?;
+    drop(staging);
     if custom_repo.is_some() {
         lock = strip_repo_credentials(lock);
     }
+    let pinned = deps.pins.keys().cloned().collect_vec();
+    check_resolved_lock(
+        &lock,
+        roots.iter().chain(pinned.iter()),
+        &[repo_url, DEFAULT_CRAN_REPO_URL],
+    )
+    .map_err(|e| Error::ExecutionErr(format!("the resolved renv.lock was not used: {e}")))?;
 
     // A lock without a package the script needs must not be cached: every script with the same
     // package list would be served it until the entry expires.
@@ -743,6 +994,41 @@ suppressMessages(renv::snapshot(packages = union(roots, pinned), prompt = FALSE)
     )
     .await;
     Ok(lock)
+}
+
+/// renv write-protects its sandbox directory, which a jailed resolve keeps under the staging
+/// dir: the owner's write bit is restored on every directory below `root` so the staging dir
+/// can be removed. Links are not followed; the jail's processes have exited by now.
+async fn restore_dir_write_permissions(root: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::PathBuf::from(root);
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut dirs = vec![root];
+            while let Some(dir) = dirs.pop() {
+                let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let mode = meta.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    let _ = std::fs::set_permissions(
+                        &dir,
+                        std::fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    dirs.extend(entries.flatten().map(|e| e.path()));
+                }
+            }
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
 }
 
 /// `renv::snapshot` records the `repos` option in the lockfile, which is stored as the
@@ -891,6 +1177,129 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
     Ok(result)
 }
 
+/// A repository URL as compared with the configured one: without credentials or a trailing
+/// `/`, and without the `__linux__/<distro>` segments of Posit Package Manager's binary URLs,
+/// which renv records in the source form (`/cran/__linux__/noble/latest` as `/cran/latest`).
+fn repository_identity(url: &str) -> String {
+    let normalized = normalize_repo_url(url);
+    let Ok(mut parsed) = url::Url::parse(&normalized) else {
+        return normalized;
+    };
+    let Some(segments) = parsed.path_segments() else {
+        return normalized;
+    };
+    let segments = segments.collect_vec();
+    let Some(i) = segments
+        .iter()
+        .position(|s| *s == "__linux__")
+        .filter(|i| i + 1 < segments.len())
+    else {
+        return normalized;
+    };
+    let path = [&segments[..i], &segments[i + 2..]].concat().join("/");
+    parsed.set_path(&path);
+    parsed.to_string().trim_end_matches('/').to_string()
+}
+
+/// What a lock resolved from `roots` must be before it is used or stored in the resolution
+/// cache: repository packages only, from repositories in `allowed_repos`, and only packages the
+/// roots require, following the lock's own Depends, Imports and LinkingTo. Which version of each
+/// package it locks is not checked against the repository.
+fn check_resolved_lock<'a>(
+    lockfile: &str,
+    roots: impl IntoIterator<Item = &'a String>,
+    allowed_repos: &[&str],
+) -> Result<(), String> {
+    let lock: serde_json::Value =
+        serde_json::from_str(lockfile).map_err(|e| format!("not valid JSON ({e})"))?;
+    let allowed = allowed_repos
+        .iter()
+        .map(|u| repository_identity(u))
+        .collect_vec();
+    let is_allowed = |url: &str| allowed.contains(&repository_identity(url));
+
+    let mut repo_names = HashMap::new();
+    for repo in lock
+        .pointer("/R/Repositories")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let name = repo
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let url = repo.get("URL").and_then(|v| v.as_str()).unwrap_or_default();
+        if !is_allowed(url) {
+            return Err(format!(
+                "it names the repository {}, which is not the configured one",
+                normalize_repo_url(url)
+            ));
+        }
+        repo_names.insert(name.to_string(), url.to_string());
+    }
+
+    let packages = lock
+        .get("Packages")
+        .and_then(|p| p.as_object())
+        .ok_or("it has no Packages field")?;
+    let mut requires: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, pkg) in packages {
+        let field = |f: &str| pkg.get(f).and_then(|v| v.as_str());
+        let name = field("Package").unwrap_or(key);
+        if name == "renv" {
+            continue;
+        }
+        let from_repository = field("Source") == Some("Repository")
+            && matches!(
+                field("RemoteType"),
+                None | Some("standard") | Some("repository")
+            );
+        if !from_repository {
+            return Err(format!("{name} is not a package from the repository"));
+        }
+        let repo_ok = field("Repository")
+            .is_some_and(|r| repo_names.contains_key(r) || is_allowed(r))
+            && field("RemoteRepos").map_or(true, |r| is_allowed(r));
+        if !repo_ok {
+            return Err(format!("{name} is not from the configured repository"));
+        }
+        let mut deps = vec![];
+        for f in ["Depends", "Imports", "LinkingTo", "Requirements"] {
+            let entries = match pkg.get(f) {
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect_vec(),
+                Some(serde_json::Value::String(s)) => s.split(',').map(str::to_string).collect(),
+                _ => vec![],
+            };
+            deps.extend(entries.iter().filter_map(|e| {
+                e.split(|c: char| c.is_whitespace() || c == '(')
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string)
+            }));
+        }
+        requires.insert(name.to_string(), deps);
+    }
+
+    let mut reached = std::collections::HashSet::new();
+    let mut queue = roots.into_iter().cloned().collect_vec();
+    while let Some(name) = queue.pop() {
+        if let Some(deps) = requires.get(&name) {
+            if reached.insert(name) {
+                queue.extend(deps.iter().cloned());
+            }
+        }
+    }
+    if let Some(extra) = requires.keys().filter(|p| !reached.contains(*p)).min() {
+        return Err(format!(
+            "it holds {extra}, which none of the requested packages requires"
+        ));
+    }
+    Ok(())
+}
+
 /// Installs the lock's packages and returns the directories to put on the library path: one per
 /// package, keyed by its version and the R `major.minor`, so that versions and R installs
 /// sharing a worker cache never see each other's builds.
@@ -900,8 +1309,14 @@ async fn install<'a>(
     verbose: bool,
     install_verbose: bool,
     runtime: &RRuntime,
+    jailed: bool,
 ) -> Result<Vec<String>, Error> {
-    let lib_root = format!("{}/r_site_library/{}", *R_CACHE_DIR, runtime.minor());
+    let lib_root = format!(
+        "{}/r_site_library/{}/{}",
+        *R_CACHE_DIR,
+        CACHE_LAYOUT_VERSION,
+        runtime.minor()
+    );
     fs::create_dir_all(&lib_root).await?;
 
     let packages = parse_renv_lock(lockfile)?;
@@ -911,16 +1326,13 @@ async fn install<'a>(
     let custom_repo =
         configured_cran_repo_url(&args.job.id, &args.job.workspace_id, args.conn).await;
     let repo_of = |p: &RenvPackage| custom_repo.clone().unwrap_or_else(|| p.repo_url.clone());
-    // Every workspace shares these directories, and a lock or a workspace setting names the
-    // repository, so a build is only ever reused for the repository it came from.
-    let outer_dir = |p: &RenvPackage| {
-        format!(
-            "{lib_root}/{}/{}_{}_outer",
-            repo_key(&repo_of(p)),
-            p.name,
-            p.version
-        )
-    };
+    // Every workspace shares these directories. A package build loads code from the lock's other
+    // packages, so the directory is keyed by the whole lock's repositories, not just the one the
+    // package itself came from: a lock mixing repositories can never reuse, or write into, a
+    // directory a single-repository lock reuses.
+    let repo_digest = lock_repo_digest(packages.iter().map(|p| repo_of(p)));
+    let outer_dir =
+        |p: &RenvPackage| format!("{lib_root}/{repo_digest}/{}_{}_outer", p.name, p.version);
     let lib_dirs = packages.iter().map(|p| outer_dir(p)).collect_vec();
     if packages.is_empty() {
         return Ok(lib_dirs);
@@ -939,11 +1351,12 @@ async fn install<'a>(
     let mut graph = DependencyGraph::new();
     for renv_pkg in &packages {
         let handle = format!(
-            "{}-{}-r{}-{}",
+            "{}-{}-r{}-{}-{}",
             renv_pkg.name,
             renv_pkg.version,
             runtime.minor(),
-            repo_key(&repo_of(renv_pkg))
+            CACHE_LAYOUT_VERSION,
+            repo_digest
         );
         // renv uses staged installation: it builds to a temp dir then rename()s onto
         // the target. If the target is a bind mount point, rename fails with
@@ -973,8 +1386,11 @@ async fn install<'a>(
         );
     }
 
-    let jailed = !cfg!(windows) && is_sandboxing_enabled();
     let job_dir = args.job_dir.to_owned();
+    // A package build runs package code: its /tmp is a directory of its own, discarded
+    // afterwards, rather than the job dir.
+    let install_tmp = JobStagingDir::new(&job_dir, "r-install").await?;
+    let install_tmp_path = install_tmp.path.clone();
     let rscript = runtime.rscript.clone();
     let lib_root_c = lib_root.clone();
 
@@ -986,6 +1402,7 @@ async fn install<'a>(
         *R_CONCURRENT_DOWNLOADS,
         move |dependency| {
             let job_dir = job_dir.clone();
+            let install_tmp = install_tmp_path.clone();
             // pkg_outer is the wrapper dir mounted rw at /install inside nsjail.
             // renv creates /install/{pkg}/ inside it via staged rename.
             let pkg_outer = dependency
@@ -998,7 +1415,7 @@ async fn install<'a>(
             let mut cmd = if jailed {
                 let nsjail_proto = format!("{}.install.config.proto", Uuid::new_v4());
                 let config_content = NSJAIL_CONFIG_INSTALL_R_CONTENT
-                    .replace("{JOB_DIR}", &job_dir)
+                    .replace("{STAGING_DIR}", &install_tmp)
                     .replace("{PKG_DIR}", &pkg_outer)
                     .replace("{LIB_ROOT}", &lib_root_c)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
@@ -1010,7 +1427,12 @@ async fn install<'a>(
                     &config_content,
                 )?;
                 let mut cmd = Command::new(NSJAIL_PATH.as_str());
-                cmd.args(vec!["--config", &nsjail_proto, "--", rscript.as_str()]);
+                cmd.args(vec![
+                    "--config",
+                    &format!("{job_dir}/{nsjail_proto}"),
+                    "--",
+                    rscript.as_str(),
+                ]);
                 cmd
             } else {
                 Command::new(rscript.as_str())
@@ -1020,7 +1442,7 @@ async fn install<'a>(
             let install_verbose_r = if install_verbose { "TRUE" } else { "FALSE" };
             let install_lib = if jailed { "/install".to_string() } else { pkg_outer.clone() };
             cmd.env_clear()
-                .current_dir(&job_dir)
+                .current_dir(&install_tmp)
                 .env("PATH", PATH_ENV.as_str())
                 // On Windows, renv needs SystemRoot (winsock init — without it DNS
                 // and sockets fail) and LOCALAPPDATA (its cache root) to install.
@@ -1069,6 +1491,7 @@ async fn install<'a>(
         args.conn,
     )
     .await?;
+    drop(install_tmp);
 
     Ok(lib_dirs)
 }
@@ -1281,9 +1704,25 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_r_double_quoted, parse_renv_lock, requested_r_version, strip_repo_credentials,
-        validate_renv_package, version_matches, RDeps,
+        check_resolved_lock, escape_r_double_quoted, lock_repo_digest, parse_renv_lock,
+        requested_r_version, restore_dir_write_permissions, rewrite_source_imports,
+        strip_repo_credentials, validate_renv_package, version_matches, RDeps,
+        DEFAULT_CRAN_REPO_URL,
     };
+
+    #[test]
+    fn test_rewrite_source_imports() {
+        let code = "source(\"./lib/util\")\nsource(file = \"/f/shared/consts.r\", local = TRUE)\nsource(\"./data.R\")\n";
+        // f/app/data is no script, so `./data.R` stays a file next to the job.
+        let scripts = [
+            ("f/app/lib/util".to_string(), String::new()),
+            ("f/shared/consts".to_string(), String::new()),
+        ];
+        assert_eq!(
+            rewrite_source_imports(code, "f/app/main", &scripts, "/tmp/wm_imports").unwrap(),
+            "source(\"/tmp/wm_imports/f/app/lib/util.r\")\nsource(file = \"/tmp/wm_imports/f/shared/consts.r\", local = TRUE)\nsource(\"./data.R\")\n"
+        );
+    }
 
     #[test]
     fn test_r_version_annotation() {
@@ -1406,6 +1845,108 @@ mod tests {
     }
 
     #[test]
+    fn test_roots_are_package_names() {
+        let roots = RDeps::parse("library(dplyr)\nrequireNamespace(\"data.table\")\n")
+            .unwrap()
+            .roots()
+            .unwrap();
+        assert_eq!(roots, ["data.table", "dplyr", "jsonlite"]);
+        for code in [
+            "library(\"user/repo\")",
+            "library(\"url::https://example.com/x.tar.gz\")",
+            "requireNamespace(\"bioc::limma\")",
+            "library(\"x\")",
+        ] {
+            assert!(RDeps::parse(code).unwrap().roots().is_err(), "{code}");
+        }
+    }
+
+    #[test]
+    fn test_resolved_lock_holds_only_requested_repository_packages() {
+        let lock = |repo_url: &str, extra: &str| {
+            format!(
+                r#"{{"R": {{"Version": "4.6.1", "Repositories": [{{"Name": "CRAN", "URL": "{repo_url}"}}]}},
+"Packages": {{
+"renv": {{"Package": "renv", "Version": "1.2.0", "Source": "Repository", "Repository": "CRAN"}},
+"lifecycle": {{"Package": "lifecycle", "Version": "1.0.5", "Source": "Repository", "Repository": "CRAN",
+  "Depends": ["R (>= 3.6)"], "Imports": ["cli (>= 3.4.0)", "rlang (>= 1.1.0)"]}},
+"cli": {{"Package": "cli", "Version": "3.6.6", "Source": "Repository", "Repository": "CRAN", "Imports": ["utils"]}},
+"rlang": {{"Package": "rlang", "Version": "1.3.0", "Source": "Repository", "Repository": "CRAN"}}{extra}
+}}}}"#
+            )
+        };
+        let roots = ["lifecycle".to_string()];
+        let mirror = "https://packages.example.com/cran";
+        let allowed = [mirror, DEFAULT_CRAN_REPO_URL];
+        let check = |l: &str| check_resolved_lock(l, &roots, &allowed);
+
+        check(&lock(DEFAULT_CRAN_REPO_URL, "")).unwrap();
+        check(&lock("https://packages.example.com/cran/", "")).unwrap();
+        assert!(check(&lock("https://other.example.com", "")).is_err());
+
+        let github = r#",
+"gh": {"Package": "gh", "Version": "1.0", "Source": "GitHub", "RemoteType": "github"}"#;
+        assert!(check(&lock(DEFAULT_CRAN_REPO_URL, github)).is_err());
+        let other_repo = r#",
+"x1": {"Package": "x1", "Version": "1.0", "Source": "Repository", "Repository": "https://other.example.com"}"#;
+        assert!(check(&lock(DEFAULT_CRAN_REPO_URL, other_repo)).is_err());
+        let unrequired = r#",
+"glue": {"Package": "glue", "Version": "1.8.0", "Source": "Repository", "Repository": "CRAN"}"#;
+        assert!(check(&lock(DEFAULT_CRAN_REPO_URL, unrequired)).is_err());
+
+        // Posit Package Manager: the lock names the source URL of a configured binary URL, and
+        // a binary may carry its binary URL in RemoteRepos.
+        let ppm_binary = "https://packagemanager.posit.co/cran/__linux__/noble/latest";
+        let ppm_allowed = [ppm_binary, DEFAULT_CRAN_REPO_URL];
+        let ppm_check = |l: &str| check_resolved_lock(l, &roots, &ppm_allowed);
+        let ppm_source = "https://packagemanager.posit.co/cran/latest";
+        ppm_check(&lock(ppm_source, "")).unwrap();
+        ppm_check(&lock(ppm_binary, "")).unwrap();
+        let binary_dep = |repo: &str| {
+            lock(ppm_source, "").replace(
+                r#""Repository": "CRAN", "Imports": ["utils"]"#,
+                &format!(r#""Repository": "CRAN", "RemoteRepos": "{repo}", "Imports": ["utils"]"#),
+            )
+        };
+        ppm_check(&binary_dep(ppm_binary)).unwrap();
+        ppm_check(&binary_dep(ppm_source)).unwrap();
+        for other in [
+            "https://other.example.com/cran/__linux__/noble/latest",
+            "https://packagemanager.posit.co/bioconductor/__linux__/noble/latest",
+        ] {
+            assert!(ppm_check(&binary_dep(other)).is_err(), "{other}");
+            assert!(ppm_check(&lock(other, "")).is_err(), "{other}");
+        }
+        assert!(check(&lock(ppm_source, "")).is_err());
+    }
+
+    #[test]
+    fn test_lock_repo_digest_isolates_mixed_repositories() {
+        let cran = || "https://cloud.r-project.org".to_string();
+        let other = || "https://packages.example.com/cran".to_string();
+
+        // A lock whose packages all come from one repository keys the same whichever package
+        // list it is, and regardless of order or duplicates, so ordinary locks keep sharing a
+        // worker's installed-package directories.
+        let single = lock_repo_digest([cran(), cran()]);
+        assert_eq!(single, lock_repo_digest([cran()]));
+
+        // Adding a second repository to the lock changes the key for every package, so a lock
+        // that mixes repositories never reuses, nor writes into, the directory of a lock that
+        // does not name that repository.
+        let mixed = lock_repo_digest([cran(), other()]);
+        assert_ne!(mixed, single);
+        assert_eq!(mixed, lock_repo_digest([other(), cran()]));
+
+        // Credentials and a trailing slash do not change the key: a rotated mirror password
+        // keeps the cache.
+        assert_eq!(
+            lock_repo_digest(["https://user:secret@packages.example.com/cran/".to_string()]),
+            lock_repo_digest([other()]),
+        );
+    }
+
+    #[test]
     fn test_strip_repo_credentials() {
         let lock = r#"{"R":{"Version":"4.4.1","Repositories":[{"Name":"CRAN","URL":"https://u:s3cret@nexus.example.com/repository/cran"}]},"Packages":{}}"#;
         let stripped = strip_repo_credentials(lock.to_string());
@@ -1415,5 +1956,31 @@ mod tests {
         let clean =
             r#"{"R":{"Repositories":[{"Name":"CRAN","URL":"https://cloud.r-project.org"}]}}"#;
         assert_eq!(strip_repo_credentials(clean.to_string()), clean);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_dir_with_write_protected_dirs_is_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().to_str().unwrap();
+        let staging = crate::common::JobStagingDir::new(job_dir, "r-resolve")
+            .await
+            .unwrap();
+        let locked = std::path::Path::new(&staging.path).join(".cache/sandbox/lib");
+        std::fs::create_dir_all(locked.join("pkg")).unwrap();
+        std::fs::write(locked.join("pkg/DESCRIPTION"), "Package: pkg").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let path = staging.path.clone();
+
+        restore_dir_write_permissions(&path).await;
+        drop(staging);
+        for _ in 0..100 {
+            if !std::path::Path::new(&path).exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{path} was not removed");
     }
 }

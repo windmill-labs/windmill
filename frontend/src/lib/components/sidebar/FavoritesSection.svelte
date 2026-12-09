@@ -4,7 +4,8 @@ The starred items as a sidebar section, turned on from Customize in the sidebar 
 -->
 <script lang="ts">
 	import { twMerge } from 'tailwind-merge'
-	import { Bot, CodeXml, LayoutDashboard, Star, Table2, Trash2 } from 'lucide-svelte'
+	import { Bot, CodeXml, Star, Table2, Trash2 } from 'lucide-svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import { page } from '$app/state'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
@@ -65,7 +66,13 @@ The starred items as a sidebar section, turned on from Customize in the sidebar 
 							{:else if favorite.kind == 'flow'}
 								<BarsStaggered size={14} class="shrink-0 text-teal-500" />
 							{:else if favorite.kind == 'app' || favorite.kind == 'raw_app'}
-								<LayoutDashboard size={14} class="shrink-0 text-orange-500" />
+								<ItemIcon
+									kind={favorite.kind}
+									path={favorite.path}
+									icon={favorite.icon}
+									workspace={$workspaceStore}
+									size={14}
+								/>
 							{:else if favorite.kind == 'agent'}
 								<Bot size={14} class="shrink-0 text-violet-500" />
 							{:else}

@@ -444,7 +444,7 @@ SELECT importer_node_id, imported_path, imported_lockfile_hash
         tracing::info!(workspace_id = w_id, "Rebuilding dependency map for flows");
         for r in sqlx::query!("SELECT path, versions[array_upper(versions, 1)] as version FROM flow WHERE workspace_id = $1 AND archived = false", w_id).fetch_all(db).await? {
                 if let Some(version) = r.version {
-                    let flow_data = cache::flow::fetch_version(&db.clone().into(), version).await?;
+                    let flow_data = cache::flow::fetch_version(&db.clone().into(), w_id, version).await?;
 
                     let mut dmap = ScopedDependencyMap::fetch(w_id, &r.path, "flow", db).await?;
 

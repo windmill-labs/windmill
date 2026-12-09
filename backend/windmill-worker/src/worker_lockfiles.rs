@@ -186,7 +186,7 @@ async fn handle_build_binary_job(
     // hold what a run's would. Same call, same `base_dir` (only Python takes one), so the
     // compiler sees the layout it sees at run time.
     if let Some(modules) = script_data.modules.as_ref() {
-        crate::worker::write_module_files(job_dir, modules, None).await?;
+        crate::worker::write_module_files(job_dir, modules, None, Some(lang)).await?;
     }
 
     let conn = Connection::from(db.clone());
@@ -671,11 +671,11 @@ pub async fn handle_dependency_job(
                 let email2 = job.permissioned_as_email.clone();
                 let username2 = job.created_by.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
+                    if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_after_lock(
                         &db2,
                         &w_id2,
                         &script_path2,
-                        "script",
+                        triggered_by_relative_import,
                         &email2,
                         &username2,
                     )
@@ -1042,7 +1042,7 @@ pub async fn handle_flow_dependency_job(
     // - Preview raw flow in the `queue` or `job` table.
     let (mut flow, mut extras) = match job.runnable_id {
         Some(ScriptHash(id)) => {
-            let flow = cache::flow::fetch_version(db, id).await?;
+            let flow = cache::flow::fetch_version(db, &job.workspace_id, id).await?;
             (flow.value().clone(), flow.extras())
         }
         _ => match preview_data {
@@ -3458,6 +3458,11 @@ async fn capture_dependency_job(
     // Map of script path -> content hash for resolving imports from temp storage (CLI).
     temp_script_refs: &Option<HashMap<String, String>>,
 ) -> error::Result<String> {
+    // Before the requirements are parsed or `git`/`ansible-galaxy` is started, for scripts,
+    // flow steps and app inline scripts alike.
+    if *job_language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     // Check if we can skip relocking:
     // - Must be triggered by relative import
     // - Debug flag must not be set
@@ -3651,7 +3656,7 @@ async fn capture_dependency_job(
                 // The lock has to cover what the modules import, and the loader resolves a
                 // relative import against these files before asking for a deployed script.
                 if let Some(modules) = modules {
-                    crate::worker::write_module_files(job_dir, modules, None).await?;
+                    crate::worker::write_module_files(job_dir, modules, None, Some(*job_language)).await?;
                 }
             }
             if let Some(lock) = gen_bun_lockfile(
@@ -3796,47 +3801,72 @@ async fn capture_dependency_job(
             .await?
         }
         #[cfg(feature = "rlang")]
-        ScriptLang::Rlang => match workspace_dependencies.get_r()? {
-            Some(lock) => {
-                r_executor::check_workspace_lock(
+        ScriptLang::Rlang => {
+            let client = windmill_common::client::AuthedClient::new(
+                base_internal_url.to_string(),
+                w_id.to_string(),
+                token.to_string(),
+                None,
+            );
+            let imports = r_executor::source_imports(
+                job_raw_code,
+                script_path,
+                &client,
+                temp_script_refs.as_ref(),
+            )
+            .await?;
+            for (path, _, reason) in &imports.missing {
+                append_logs(
                     job_id,
                     w_id,
-                    job_raw_code,
-                    &lock,
+                    format!("\nsource() of {path}: {reason}. Its packages are not locked\n"),
                     &Connection::Sql(db.clone()),
                 )
-                .await?;
-                lock
+                .await;
             }
-            None => {
-                let runtime = r_executor::RRuntime::detect().await?;
-                if let Some(mismatch) = runtime.mismatch(job_raw_code) {
-                    // The lock is still resolved here, where the deploy runs: its versions may
-                    // not install on the requested R unless dependency jobs run on that worker
-                    // group.
-                    append_logs(
+            let deps_code = r_executor::with_source_imports(job_raw_code, &imports.scripts);
+            match workspace_dependencies.get_r()? {
+                Some(lock) => {
+                    r_executor::check_workspace_lock(
                         job_id,
                         w_id,
-                        format!("\n{mismatch}: locking under this worker's R\n"),
+                        &deps_code,
+                        &lock,
                         &Connection::Sql(db.clone()),
                     )
-                    .await;
+                    .await?;
+                    lock
                 }
-                r_executor::resolve(
-                    job_id,
-                    job_raw_code,
-                    mem_peak,
-                    canceled_by,
-                    job_dir,
-                    &Connection::Sql(db.clone()),
-                    worker_name,
-                    w_id,
-                    false,
-                    &runtime,
-                )
-                .await?
+                None => {
+                    let runtime = r_executor::RRuntime::detect().await?;
+                    if let Some(mismatch) = runtime.mismatch(job_raw_code) {
+                        // The lock is still resolved here, where the deploy runs: its versions may
+                        // not install on the requested R unless dependency jobs run on that worker
+                        // group.
+                        append_logs(
+                            job_id,
+                            w_id,
+                            format!("\n{mismatch}: locking under this worker's R\n"),
+                            &Connection::Sql(db.clone()),
+                        )
+                        .await;
+                    }
+                    r_executor::resolve(
+                        job_id,
+                        &deps_code,
+                        mem_peak,
+                        canceled_by,
+                        job_dir,
+                        &Connection::Sql(db.clone()),
+                        worker_name,
+                        w_id,
+                        false,
+                        &runtime,
+                    )
+                    .await?
+                }
             }
-        },
+        }
         ScriptLang::Powershell => workspace_dependencies.get_powershell()?.unwrap_or_default(),
         // for related places search: ADD_NEW_LANG
         _ => "".to_owned(),

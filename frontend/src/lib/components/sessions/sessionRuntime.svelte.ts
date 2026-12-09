@@ -1,4 +1,5 @@
 import type { PendingRun } from '$lib/components/details/pendingRun'
+import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { get } from 'svelte/store'
 import { invalidate as invalidateWorkspaceItems } from '$lib/components/workspacePicker'
 import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
@@ -112,7 +113,9 @@ import {
 	type RawAppRuntimeLogRequester,
 	type RawAppRunSummary,
 	type RawAppRunsProvider,
-	type RawAppScreenshotRequester
+	type RawAppScreenshot,
+	type RawAppScreenshotRequester,
+	type RawAppScreenshotTarget
 } from '$lib/components/raw_apps/utils'
 import { resolveGlobalDraftStoragePathByKind } from '$lib/components/copilot/chat/global/userDraftAdapter'
 import type {
@@ -175,6 +178,7 @@ export interface RawAppRuntimeValue {
 	path: string
 	custom_path?: string
 	labels?: string[]
+	icon?: AppIcon | null
 	draft_path?: string
 	/** The app_version this cell's content forked from, carried so the editor's deploy
 	 *  guard and diff drawer compare the same pair the full-page editor does. */
@@ -311,7 +315,7 @@ export interface SessionRuntime {
 	setScreenshotRequester(requester: RawAppScreenshotRequester | undefined): void
 	/** Release the slot only if `requester` still owns it. */
 	clearScreenshotRequester(requester: RawAppScreenshotRequester): void
-	requestScreenshot(): Promise<string | undefined>
+	requestScreenshot(target?: RawAppScreenshotTarget): Promise<RawAppScreenshot | undefined>
 	/** Everything this session must do once an item has been deployed from inside it:
 	 * discard the local draft, force-reload the editor so the preview matches what is
 	 * deployed, bump the viewer's revision, and drop the workspace caches whose answers
@@ -1178,6 +1182,7 @@ function createRuntime(session: Session): SessionRuntime {
 					path: result.path,
 					custom_path: draftValue?.custom_path ?? result.custom_path,
 					labels: draftValue?.labels ?? result.labels,
+					icon: draftIcon(draftValue, result.icon) ?? null,
 					draft_path: draftValue?.draft_path,
 					// Only a fresh checkout forks from the head; a draft keeps its own base,
 					// unknown included, or it would read as up to date. See loadScript.
@@ -1347,8 +1352,8 @@ function createRuntime(session: Session): SessionRuntime {
 				screenshotRequester = undefined
 			}
 		},
-		async requestScreenshot() {
-			return screenshotRequester ? screenshotRequester() : undefined
+		async requestScreenshot(target) {
+			return screenshotRequester ? screenshotRequester(target) : undefined
 		}
 	}
 }
@@ -1754,7 +1759,7 @@ setListAppRunsHandler(({ sessionId: callerSessionId, limit }) => {
 	}
 })
 
-setScreenshotHandler(async ({ sessionId: callerSessionId }) => {
+setScreenshotHandler(async ({ sessionId: callerSessionId, target }) => {
 	const sessionId = callerSessionId ?? sessionState.currentSessionId
 	const runtime = sessionId ? runtimes.get(sessionId) : undefined
 	if (!runtime) {
@@ -1765,15 +1770,15 @@ setScreenshotHandler(async ({ sessionId: callerSessionId }) => {
 		}
 	}
 	try {
-		const dataUrl = await runtime.requestScreenshot()
-		if (dataUrl === undefined) {
+		const shot = await runtime.requestScreenshot(target)
+		if (shot === undefined) {
 			return {
 				error:
 					'No raw app preview is open for this session, so there is nothing to screenshot. Next step: call open_preview with kind="raw_app" and the app path, wait for it to load, then call take_screenshot again.',
 				uiMessage: 'Screenshot unavailable'
 			}
 		}
-		return { dataUrl }
+		return { shot }
 	} catch (e) {
 		return {
 			error: `Could not capture the app preview: ${e instanceof Error ? e.message : String(e)}`,

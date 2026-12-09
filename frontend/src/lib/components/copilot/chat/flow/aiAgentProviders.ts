@@ -1,5 +1,10 @@
-import type { AIProvider } from '$lib/gen'
+import type { AIProvider, ProviderConfig } from '$lib/gen'
 import { forEachAiAgentModule } from '$lib/components/flows/aiAgentModules'
+import { loadStoredConfig } from '$lib/components/aiProviderStorage'
+import {
+	RESOURCE_ONLY_KINDS,
+	WORKSPACE_MODELS_RESOURCE
+} from '$lib/components/copilot/workspaceModels'
 
 /** One AI provider resource of a workspace, with the models it serves. */
 export type AiAgentProviderOption = {
@@ -27,6 +32,18 @@ export type AiAgentProviderCatalog = {
 	 * with and that resource's live listing names the model. Absent otherwise, which puts the
 	 * choice back to the user. */
 	defaultModel?: { kind: AIProvider; model: string }
+	/** The models of the workspace AI settings, which a step references with
+	 * `resource: "$ai_settings"`. Undefined when the settings could not be read. */
+	workspaceModels?: WorkspaceModelOption[]
+	/** The workspace's default model among `workspaceModels`, when an agent can run on it. */
+	workspaceDefault?: { kind: AIProvider; model: string }
+	/** The workspace turned workspace models off for flows and agents: the proxy refuses every step on them. */
+	workspaceModelsDisabled?: boolean
+}
+
+export type WorkspaceModelOption = {
+	kind: AIProvider
+	model: string
 }
 
 /** The kinds that serve decision models only, which an AI agent step cannot run on. */
@@ -110,6 +127,36 @@ function rulesOutOtherModels(option: AiAgentProviderOption): boolean {
 	return option.modelsAreLive && option.models.complete && !option.customEndpoint
 }
 
+function describeWorkspaceModels(models: WorkspaceModelOption[]): string {
+	const byKind = new Map<string, string[]>()
+	for (const m of models) {
+		if (RESOURCE_ONLY_KINDS.includes(m.kind)) continue
+		byKind.set(m.kind, [...(byKind.get(m.kind) ?? []), m.model])
+	}
+	return [...byKind]
+		.map(
+			([kind, ids]) =>
+				`- \`${WORKSPACE_MODELS_RESOURCE}\` (kind \`${kind}\`) — models: ${ids.join(', ')}`
+		)
+		.join('\n')
+}
+
+/** Whether a provider config names something this catalog offers. */
+function offers(catalog: AiAgentProviderCatalog, provider: ProviderConfig): boolean {
+	if (provider.resource === WORKSPACE_MODELS_RESOURCE) {
+		return (
+			!RESOURCE_ONLY_KINDS.includes(provider.kind) &&
+			!!catalog.workspaceModels?.some((m) => m.kind === provider.kind && m.model === provider.model)
+		)
+	}
+	return catalog.options.some(
+		(o) =>
+			o.resourceRef === provider.resource &&
+			o.kind === provider.kind &&
+			(!rulesOutOtherModels(o) || o.models.ids.includes(provider.model))
+	)
+}
+
 function describeOption(option: AiAgentProviderOption): string {
 	const models = option.models.ids.slice(0, MAX_PROMPTED_MODELS)
 	const more =
@@ -135,9 +182,40 @@ function describeOption(option: AiAgentProviderOption): string {
  */
 export function formatAiAgentProvidersPrompt(
 	catalog: AiAgentProviderCatalog,
-	{ canAskUser }: { canAskUser: boolean }
+	{
+		canAskUser,
+		personalDefault = loadStoredConfig()
+	}: { canAskUser: boolean; personalDefault?: ProviderConfig }
 ): string {
+	const workspaceSection =
+		catalog.workspaceModels && describeWorkspaceModels(catalog.workspaceModels)
+			? `## Workspace models
+
+An AI agent step can run on the models enabled in the workspace AI settings, with \`"resource": "${WORKSPACE_MODELS_RESOURCE}"\` and one of these kinds and models.
+
+${describeWorkspaceModels(catalog.workspaceModels)}
+`
+			: ''
+	// Who picks: the user's own default for new agents, then the workspace's default model, then a
+	// resource; the user is asked when none of these settles it.
+	const personal =
+		personalDefault?.model && offers(catalog, personalDefault) ? personalDefault : undefined
+	const preferred = personal
+		? `Unless the user asks for something else, use kind \`${personal.kind}\`, resource \`${personal.resource}\` and model \`${personal.model}\`: the user's own default for new agents. Name the model you used in your reply.`
+		: catalog.workspaceDefault
+			? `Unless the user asks for something else, use \`"resource": "${WORKSPACE_MODELS_RESOURCE}"\` with kind \`${catalog.workspaceDefault.kind}\` and model \`${catalog.workspaceDefault.model}\`: the workspace default model. Name the model you used in your reply.`
+			: undefined
 	if (catalog.options.length === 0) {
+		if (preferred) {
+			return `${workspaceSection}\n${preferred}`
+		}
+		if (workspaceSection) {
+			return `${workspaceSection}\n${
+				canAskUser
+					? 'When the user has not said which model the agent should use, ask with `askUserQuestion` before writing the step, offering the workspace models above as proposed answers. Do not pick one yourself.'
+					: 'When the user has not said which model the agent should use, pick the workspace model that best fits what they asked for and name it in your reply, so they can correct it.'
+			}`
+		}
 		// "None listed" and "none exist" are different facts, and only the second is worth a line:
 		// an AI agent step cannot be written at all until someone creates a provider resource.
 		return catalog.resourcesAreComplete
@@ -153,8 +231,9 @@ This workspace has none, so an AI agent step has no model to run on. ${
 	// One resource plus a workspace default leaves nothing to decide. Anything else — several
 	// resources to choose between, or no default model — is the user's call, so it is put to them
 	// wherever the chat can ask. A chat without the tool says what it picked instead.
-	const choiceLine =
-		catalog.options.length === 1 && catalog.defaultModel
+	const choiceLine = preferred
+		? preferred
+		: catalog.options.length === 1 && catalog.defaultModel
 			? `Unless the user asks for something else, use kind \`${catalog.defaultModel.kind}\` with model \`${catalog.defaultModel.model}\` — the workspace default. Name the model you used in your reply.`
 			: canAskUser
 				? `When the user has not said which provider resource or model the agent should use, ask with \`askUserQuestion\` before writing the step, offering the resources and models above as proposed answers. Do not pick one yourself.`
@@ -165,7 +244,7 @@ This workspace has none, so an AI agent step has no model to run on. ${
 	const decisionLine = catalog.options.some((o) => DECISION_PROVIDER_KINDS.includes(o.kind))
 		? `\nA \`typesafe\` or \`cloudflare\` resource serves AI decision steps only. AI decision steps run on those, on an \`openai\` resource with model \`${CHAT_KIND_DECISION_MODELS.openai.model}\` or on a \`googleai\` resource with model \`${CHAT_KIND_DECISION_MODELS.googleai.model}\`, and on nothing else.`
 		: ''
-	return `## AI provider resources in this workspace
+	return `${workspaceSection}## AI provider resources in this workspace
 
 An AI agent step's \`model\` must be one of the ids listed below for the resource it references — never a model id from memory, which the endpoint would reject at run time.
 
@@ -214,7 +293,7 @@ export function collectAiAgentProviderRefs(modules: unknown): {
 		if (!transform || transform.type !== 'static') return
 		needsCatalog = true
 		const resource = (transform.value as Record<string, unknown> | undefined)?.resource
-		if (typeof resource === 'string') {
+		if (typeof resource === 'string' && resource !== WORKSPACE_MODELS_RESOURCE) {
 			resourceRefs.add(resource)
 		}
 	})
@@ -228,12 +307,55 @@ export function formatAiAgentProviderWarnings(warnings: string[]): string {
 }
 
 function knownOptionsHint(catalog: AiAgentProviderCatalog): string {
-	if (catalog.options.length === 0) return ''
-	return `\nAI provider resources in this workspace:\n${catalog.options.map(describeOption).join('\n')}`
+	const workspace = catalog.workspaceModels ? describeWorkspaceModels(catalog.workspaceModels) : ''
+	const resources = catalog.options.map(describeOption).join('\n')
+	return [
+		workspace && `\nWorkspace models:\n${workspace}`,
+		resources && `\nAI provider resources in this workspace:\n${resources}`
+	].join('')
 }
 
-const PROVIDER_SHAPE =
-	'{ "type": "static", "value": { "kind": "<provider kind>", "resource": "$res:<resource path>", "model": "<model id>" } }'
+const PROVIDER_SHAPE = `{ "type": "static", "value": { "kind": "<provider kind>", "resource": "$res:<resource path>" or "${WORKSPACE_MODELS_RESOURCE}", "model": "<model id>" } }`
+
+/** A provider on the workspace models: the kind must be one the path serves, and the model one the
+ * settings enable. */
+function checkWorkspaceModel(
+	kind: string,
+	model: string,
+	catalog: AiAgentProviderCatalog,
+	stepType: string
+): ProviderIssue | undefined {
+	if (catalog.workspaceModelsDisabled) {
+		return blocking(
+			`workspace models are turned off for flows and agents in the AI settings: reference a "$res:" AI provider resource instead`
+		)
+	}
+	if (RESOURCE_ONLY_KINDS.includes(kind)) {
+		return blocking(
+			`"${kind}" cannot run on the workspace models: reference a "$res:" AI provider resource instead`
+		)
+	}
+	if (stepType === 'aidecision' && kind !== 'openai') {
+		return blocking(`an AI decision step on the workspace models runs on kind "openai" only`)
+	}
+	if (!catalog.workspaceModels) {
+		return {
+			message: `model "${model}" of kind "${kind}" may not be enabled in the AI settings`,
+			blocking: false
+		}
+	}
+	const found = catalog.workspaceModels.find((m) => m.kind === kind && m.model === model)
+	if (!found) {
+		return blocking(`model "${model}" of kind "${kind}" is not enabled in the AI settings`)
+	}
+	if (stepType === 'aidecision' && model !== CHAT_KIND_DECISION_MODELS.openai.model) {
+		return {
+			message: `model "${model}" is not the model ${CHAT_KIND_DECISION_MODELS.openai.api} is known to serve, "${CHAT_KIND_DECISION_MODELS.openai.model}"`,
+			blocking: false
+		}
+	}
+	return undefined
+}
 
 /** `settled` marks a finding the catalog established rather than one it could not rule out, so
  * the tool result does not hedge a fact. */
@@ -270,13 +392,19 @@ function checkProviderValue(
 			`"${kind}" serves decision models, which answer typed questions rather than messages: use an "aidecision" step rather than an AI agent`
 		)
 	}
-	if (typeof resource !== 'string' || !resource.startsWith('$res:')) {
+	if (
+		typeof resource !== 'string' ||
+		(!resource.startsWith('$res:') && resource !== WORKSPACE_MODELS_RESOURCE)
+	) {
 		return blocking(
-			`provider.resource must be a "$res:<resource path>" reference. Expected ${PROVIDER_SHAPE}`
+			`provider.resource must be a "$res:<resource path>" reference or "${WORKSPACE_MODELS_RESOURCE}". Expected ${PROVIDER_SHAPE}`
 		)
 	}
 	if (typeof model !== 'string' || model === '') {
 		return blocking(`provider.model is missing. Expected ${PROVIDER_SHAPE}`)
+	}
+	if (resource === WORKSPACE_MODELS_RESOURCE) {
+		return checkWorkspaceModel(kind, model, catalog, stepType)
 	}
 	if (catalog.options.length === 0) {
 		return catalog.resourcesAreComplete
@@ -332,7 +460,7 @@ export function validateAiAgentProviders(
 	catalog: AiAgentProviderCatalog | undefined,
 	warnings?: string[]
 ): void {
-	const known = catalog ?? { options: [], resourcesAreComplete: false }
+	const known: AiAgentProviderCatalog = catalog ?? { options: [], resourcesAreComplete: false }
 	const errors: string[] = []
 	forEachAiAgentModule(modules, (mod, value) => {
 		if (value.agent) return
