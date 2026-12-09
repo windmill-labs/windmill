@@ -143,6 +143,8 @@
 		// the deploy wrote, for the next draft's fork base, and `head` what is deployed
 		// now, with its author and time.
 		onDeploy?: (e: { version?: number; head?: number; headBy?: string; headAt?: string }) => void
+		/** The app's details page. Given, a deploy opens it, unless the user chose to stay. */
+		detailsHref?: (path: string) => string
 		/** True for the route's own editor: its top bar becomes the page header. */
 		ownsPageHeader?: boolean
 	}
@@ -175,6 +177,7 @@
 		onOpenOthersDrafts,
 		onRestore,
 		onDeploy,
+		detailsHref,
 		ownsPageHeader = false
 	}: Props = $props()
 
@@ -527,6 +530,15 @@
 		if ($appPath !== npath) {
 			onSavedNewAppPath?.(npath)
 		}
+		openDetailsAfterDeploy(npath)
+	}
+
+	// Chosen per deploy, and read once it lands: the run-as dialog and the override
+	// confirmation both finish the deploy after `deploy` has returned.
+	let stayAfterDeploy = false
+
+	function openDetailsAfterDeploy(path: string) {
+		if (!stayAfterDeploy && detailsHref && !inSessionPane) goto(detailsHref(path))
 	}
 
 	function openSettings(setting?: string) {
@@ -547,11 +559,12 @@
 	// Chosen in the first-deploy dialog, added once the run-as confirmation has created the app.
 	let firstDeployMembers: Record<string, boolean> = {}
 
-	async function deploy(message?: string) {
+	async function deploy(message?: string, stay = false) {
 		if (pathError != '') {
 			openSettings()
 			return
 		}
+		stayAfterDeploy = stay
 		deploymentMsg = message ?? ''
 		firstDeployMembers = {}
 		if (newApp && firstDeployDialog) {
@@ -628,6 +641,7 @@
 			if (await createApp(path)) {
 				await applyFirstDeployMembers(workspace, 'app', path, members)
 				if (offersSharing) showAppLinks(links)
+				openDetailsAfterDeploy(path)
 			}
 		} else {
 			await handleUpdateApp(newEditedPath)
@@ -1478,6 +1492,18 @@
 			on:save={({ detail }) => deploy(detail)}
 			dropdownItems={$appPath != '' && !isSessionPreviewFrame()
 				? () => [
+						...(detailsHref && !inSessionPane
+							? [
+									{
+										label: 'Deploy & stay here',
+										onClick: (message: string) => deploy(message, true)
+									},
+									// `$appPath`, not the edited path: an undeployed rename has no details page.
+									...(newApp
+										? []
+										: [{ label: 'Exit & see details', href: detailsHref($appPath) }])
+								]
+							: []),
 						{
 							label: 'Fork',
 							href: `/apps/add?template=${encodeURIComponent($appPath)}`,

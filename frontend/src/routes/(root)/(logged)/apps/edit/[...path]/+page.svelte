@@ -503,6 +503,7 @@
 			<AppEditor
 				ownsPageHeader
 				{fromHub}
+				detailsHref={(path) => `/apps/get/${path}?workspace=${$workspaceStore}`}
 				onSavedNewAppPath={(url) => {
 					goto(`/apps/edit/${url}`)
 					if (app) {

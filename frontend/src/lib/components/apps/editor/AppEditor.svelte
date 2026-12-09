@@ -86,6 +86,7 @@
 		onOpenOthersDrafts,
 		onRestore,
 		onDeploy,
+		detailsHref,
 		ownsPageHeader = false
 	}: AppEditorProps = $props()
 
@@ -895,6 +896,7 @@
 			{onOpenOthersDrafts}
 			{onRestore}
 			{onDeploy}
+			{detailsHref}
 			bind:policy
 			{fromHub}
 			bind:this={appEditorHeader}
