@@ -1,7 +1,7 @@
 import type { AIProvider } from '$lib/gen'
 import type { Item } from '$lib/utils'
 import type { Component } from 'svelte'
-import { REASONING_OFF } from './reasoningRegistry'
+import { REASONING_OFF, type CustomAiReasoningLevels } from './reasoningRegistry'
 
 /**
  * The contract between a chat and its model button.
@@ -110,6 +110,8 @@ export type ChatModelSettingsReasoning = {
 	 * shows the model as unable to think.
 	 */
 	typedWhenUnknown: boolean
+	/** The levels a Custom AI model's resource translates, where the chat knows them. */
+	customAi?: CustomAiReasoningLevels
 	onSelect: (token: string) => void
 }
 

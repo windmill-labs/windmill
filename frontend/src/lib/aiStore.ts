@@ -28,6 +28,7 @@ import {
 } from './stores'
 import { getLocalSetting, storeLocalSetting } from './utils'
 import {
+	type CustomAiReasoningLevels,
 	type ReasoningProviderModel,
 	stripLegacyThinkingSuffix
 } from './components/copilot/reasoningRegistry'
@@ -107,6 +108,8 @@ export type CopilotInfo = {
 	/** Workspace models are turned off for flows and agents, by the workspace or by the instance it runs on
 	 *  (`workspace_models_in_flows_disabled`): the proxy refuses every step on `$ai_settings`. */
 	workspaceModelsDisabled?: boolean
+	/** The reasoning levels the Custom AI resource translates (`custom_ai_reasoning_levels`). */
+	customAiReasoningLevels?: CustomAiReasoningLevels
 }
 
 export const copilotInfo = writable<CopilotInfo>({
@@ -206,7 +209,8 @@ function buildCopilotInfo(aiConfig: AIConfig, userDisabled: boolean): CopilotInf
 			webSearchBackend: aiConfig.web_search?.provider,
 			modelPricing: aiConfig.model_pricing ?? {},
 			freeTier: aiConfig.free_tier,
-			workspaceModelsDisabled: aiConfig.workspace_models_in_flows_disabled === true
+			workspaceModelsDisabled: aiConfig.workspace_models_in_flows_disabled === true,
+			customAiReasoningLevels: aiConfig.custom_ai_reasoning_levels
 		}
 	} else {
 		return {

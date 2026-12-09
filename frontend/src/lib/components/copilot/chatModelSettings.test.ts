@@ -120,7 +120,7 @@ describe('reasoningDisplay', () => {
 	// The run sends an explicitly set effort whatever the model, so a token typed against a
 	// provider we have no rules for has to reach the trigger — silence would hide it.
 	it('names a set effort even where it can offer no ladder', () => {
-		const shown = display({ provider: 'customai', model: 'deepseek-r1', value: 'high' })
+		const shown = display({ provider: 'groq', model: 'qwen3-32b', value: 'high' })
 		expect(shown.label).toBe('high')
 		expect(shown.stops).toEqual([])
 	})
@@ -149,7 +149,7 @@ describe('carriedReasoning', () => {
 	// goes out whatever the model.
 	it('drops the effort where it has no rules for the provider', () => {
 		expect(
-			carriedReasoning('high', REASONING_OFF, getReasoningCapability('customai', 'deepseek-r1'))
+			carriedReasoning('high', REASONING_OFF, getReasoningCapability('groq', 'qwen3-32b'))
 		).toBeUndefined()
 	})
 
@@ -201,8 +201,8 @@ describe('reasoningControlState', () => {
 	it('offers no typed token to a chat that does not take one', () => {
 		expect(
 			reasoningControlState(
-				asReasoning({ provider: 'customai', model: 'deepseek-r1', typedWhenUnknown: false }),
-				getReasoningCapability('customai', 'deepseek-r1')
+				asReasoning({ provider: 'groq', model: 'qwen3-32b', typedWhenUnknown: false }),
+				getReasoningCapability('groq', 'qwen3-32b')
 			)
 		).toBe('unsupported')
 	})

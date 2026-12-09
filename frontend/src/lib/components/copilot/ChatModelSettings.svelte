@@ -36,7 +36,7 @@
 	const reasoning = $derived(config.reasoning)
 	const capability = $derived(
 		reasoning?.provider && reasoning.model
-			? getReasoningCapability(reasoning.provider, reasoning.model)
+			? getReasoningCapability(reasoning.provider, reasoning.model, reasoning.customAi)
 			: { supported: false, levels: [] as string[], canDisable: false, known: false }
 	)
 	const controlState = $derived(reasoningControlState(reasoning, capability))
