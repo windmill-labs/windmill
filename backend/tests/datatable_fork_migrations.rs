@@ -67,7 +67,6 @@ async fn a_forked_copy_keeps_its_applied_migrations(db: Pool<Postgres>) -> anyho
              CREATE TABLE app.foo (id int); \
              CREATE TABLE app._wm_migrations (datatable TEXT NOT NULL, version BIGINT NOT NULL, \
                  installed_at TIMESTAMPTZ NOT NULL DEFAULT now(), checksum TEXT, \
-                 accepted_checksum TEXT, accepted_at TIMESTAMPTZ, accepted_by TEXT, \
                  PRIMARY KEY (datatable, version)); \
              INSERT INTO app._wm_migrations (datatable, version, installed_at, checksum) \
                  VALUES ('main', 1, '2026-01-31 10:00:00+00', \

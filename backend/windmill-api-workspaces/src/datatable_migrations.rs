@@ -90,10 +90,6 @@ pub(crate) fn routes() -> Router {
             post(upsert_datatable_migration),
         )
         .route(
-            "/acknowledge_datatable_migration/{datatable_name}/{timestamp}",
-            post(acknowledge_datatable_migration),
-        )
-        .route(
             "/generate_initial_datatable_migration/{datatable_name}",
             post(generate_initial_datatable_migration),
         )
@@ -341,13 +337,10 @@ async fn run_datatable_migration_job(
     Ok(())
 }
 
-/// The `_wm_migrations` columns recording which SQL ran. `checksum` is the `code_up` the database
-/// ran and is never overwritten, so a database that ran an earlier variant of a rewritten migration
-/// keeps saying so; `accepted_*` is the variant someone last acknowledged as matching it.
-const WM_MIGRATIONS_CHECKSUM_COLUMNS: &str = "ADD COLUMN IF NOT EXISTS checksum TEXT, \
-     ADD COLUMN IF NOT EXISTS accepted_checksum TEXT, \
-     ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ, \
-     ADD COLUMN IF NOT EXISTS accepted_by TEXT";
+/// The `_wm_migrations` column recording which SQL ran: the checksum of the `code_up` the database
+/// ran. It is never overwritten, so a database that ran an earlier variant of a rewritten migration
+/// keeps saying so.
+const WM_MIGRATIONS_CHECKSUM_COLUMNS: &str = "ADD COLUMN IF NOT EXISTS checksum TEXT";
 
 /// Line endings are normalized so a checkout that turned `\n` into `\r\n` is not a rewrite.
 fn migration_checksum(code_up: &str) -> String {
@@ -355,22 +348,10 @@ fn migration_checksum(code_up: &str) -> String {
     hex::encode(Sha256::digest(code_up.replace("\r\n", "\n").as_bytes()))
 }
 
-/// What `_wm_migrations` records about one applied version.
-struct AppliedRecord {
-    checksum: Option<String>,
-    accepted_checksum: Option<String>,
-}
-
-impl AppliedRecord {
-    /// Whether `code_up` differs from the SQL this database ran and from the variant last
-    /// acknowledged. A row recorded before checksums existed has nothing to compare against.
-    fn modified_since_run(&self, code_up: &str) -> bool {
-        let Some(ran) = self.checksum.as_deref() else {
-            return false;
-        };
-        let current = migration_checksum(code_up);
-        current != ran && self.accepted_checksum.as_deref() != Some(current.as_str())
-    }
+/// Whether `code_up` differs from the SQL this database ran. A row recorded before checksums
+/// existed has nothing to compare against.
+fn modified_since_run(ran: Option<&str>, code_up: &str) -> bool {
+    ran.is_some_and(|ran| ran != migration_checksum(code_up))
 }
 
 /// Ensure the `_wm_migrations` bookkeeping table exists. Migration versions are
@@ -438,9 +419,6 @@ async fn ensure_wm_migrations_schema(client: &tokio_postgres::Client) -> Result<
                 version BIGINT NOT NULL, \
                 installed_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
                 checksum TEXT, \
-                accepted_checksum TEXT, \
-                accepted_at TIMESTAMPTZ, \
-                accepted_by TEXT, \
                 PRIMARY KEY (datatable, version))",
         )
         .await
@@ -606,8 +584,8 @@ pub(crate) struct AppliedMigrations {
     datatables: Vec<String>,
     versions: Vec<i64>,
     installed_at: Vec<String>,
-    /// The checksum columns of each row, as a JSON object: `{}` when the source has none.
-    checksums: Vec<String>,
+    /// `None` where the source recorded no checksum.
+    checksums: Vec<Option<String>>,
 }
 
 /// Hold the migration-run lock on database `pg`, for a copy whose schema has to agree with the
@@ -665,7 +643,7 @@ pub(crate) async fn read_applied_migrations(
                 // session need not parse the same way.
                 "SELECT datatable, version, \
                  to_char(installed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), \
-                 (to_jsonb(m) - 'datatable' - 'version' - 'installed_at')::text \
+                 to_jsonb(m)->>'checksum' \
                  FROM {}._wm_migrations m",
                 render_db_quoted_identifier(schema, DbType::Postgresql)
             ),
@@ -705,7 +683,7 @@ pub(crate) async fn write_applied_migrations(
     let table = render_db_quoted_identifier(schema, DbType::Postgresql);
     // The copy's `_wm_migrations` comes from the source's schema, so it has the checksum
     // columns exactly when the source had them.
-    let insert = if applied.checksums.iter().all(|c| c == "{}") {
+    let insert = if applied.checksums.iter().all(Option::is_none) {
         format!(
             "INSERT INTO {table}._wm_migrations (datatable, version, installed_at) \
              SELECT d, v, i::timestamp AT TIME ZONE 'UTC' \
@@ -714,11 +692,8 @@ pub(crate) async fn write_applied_migrations(
         )
     } else {
         format!(
-            "INSERT INTO {table}._wm_migrations (datatable, version, installed_at, checksum, \
-             accepted_checksum, accepted_at, accepted_by) \
-             SELECT d, v, i::timestamp AT TIME ZONE 'UTC', c::jsonb->>'checksum', \
-             c::jsonb->>'accepted_checksum', (c::jsonb->>'accepted_at')::timestamptz, \
-             c::jsonb->>'accepted_by' \
+            "INSERT INTO {table}._wm_migrations (datatable, version, installed_at, checksum) \
+             SELECT d, v, i::timestamp AT TIME ZONE 'UTC', c \
              FROM unnest($1::text[], $2::bigint[], $3::text[], $4::text[]) AS t(d, v, i, c) \
              ON CONFLICT DO NOTHING"
         )
@@ -762,28 +737,22 @@ async fn read_applied_versions_on_client(
         .collect())
 }
 
-/// [`read_applied_versions_on_client`], with what each version's row records.
+/// [`read_applied_versions_on_client`], with the checksum each version ran.
 async fn read_applied_records_on_client(
     client: &tokio_postgres::Client,
     datatable_name: &str,
-) -> Result<HashMap<i64, AppliedRecord>> {
-    // Through `to_jsonb` so a table created before the checksum columns reads them as NULL.
+) -> Result<HashMap<i64, Option<String>>> {
+    // Through `to_jsonb` so a table created before the checksum column reads it as NULL.
     match client
         .query(
-            "SELECT version, to_jsonb(m)->>'checksum', to_jsonb(m)->>'accepted_checksum' \
-             FROM _wm_migrations m WHERE datatable = $1",
+            "SELECT version, to_jsonb(m)->>'checksum' FROM _wm_migrations m WHERE datatable = $1",
             &[&datatable_name],
         )
         .await
     {
         Ok(rows) => Ok(rows
             .iter()
-            .map(|row| {
-                (
-                    row.get::<_, i64>(0),
-                    AppliedRecord { checksum: row.get(1), accepted_checksum: row.get(2) },
-                )
-            })
+            .map(|row| (row.get::<_, i64>(0), row.get(1)))
             .collect()),
         Err(e) if e.as_db_error().map(|d| d.code().code()) == Some("42P01") => Ok(HashMap::new()),
         Err(e) => Err(Error::internal_err(format!(
@@ -1130,7 +1099,7 @@ struct DatatableMigrationWithStatus {
     /// the latest applied migration that has to be rolled back before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     blocked_by: Option<i64>,
-    /// Ran, and its `code_up` has been rewritten since without being acknowledged.
+    /// Ran, and its `code_up` has been rewritten since.
     modified_since_run: bool,
 }
 
@@ -1197,7 +1166,7 @@ async fn read_applied_datatable_records(
     db: &DB,
     w_id: &str,
     datatable_name: &str,
-) -> Result<HashMap<i64, AppliedRecord>> {
+) -> Result<HashMap<i64, Option<String>>> {
     let db_resource = get_datatable_resource_from_db_unchecked(db, w_id, datatable_name).await?;
     let pg_db: PgDatabase = serde_json::from_value(db_resource)
         .map_err(|e| Error::internal_err(format!("Failed to parse database credentials: {}", e)))?;
@@ -1264,7 +1233,7 @@ async fn datatable_migrations_status(
             let modified_since_run = records
                 .as_ref()
                 .and_then(|r| r.get(&m.timestamp))
-                .is_some_and(|r| r.modified_since_run(&m.code_up));
+                .is_some_and(|ran| modified_since_run(ran.as_deref(), &m.code_up));
             DatatableMigrationWithStatus {
                 modified_since_run,
                 timestamp: m.timestamp,
@@ -2062,103 +2031,6 @@ async fn upsert_datatable_migration(
     }
 
     Ok(upserted_message)
-}
-
-/// Record a migration rewritten since it ran as matching this database anyway, so it no longer
-/// shows as modified. Nothing is run, and the checksum of the SQL that did run is kept.
-async fn acknowledge_datatable_migration(
-    authed: ApiAuthed,
-    Extension(db): Extension<DB>,
-    Path((w_id, datatable_name, timestamp)): Path<(String, String, i64)>,
-) -> Result<String> {
-    ensure_not_operator(&db, &w_id, &authed).await?;
-    validate_datatable_path_segment(&datatable_name)?;
-    ensure_datatable_migrations_enabled(&db, &w_id, &datatable_name).await?;
-    let def = sqlx::query!(
-        "SELECT name, code_up, code_down FROM datatable_migrations \
-         WHERE workspace_id = $1 AND datatable = $2 AND timestamp = $3",
-        &w_id,
-        &datatable_name,
-        timestamp,
-    )
-    .fetch_optional(&db)
-    .await?
-    .ok_or_else(|| {
-        Error::NotFound(format!(
-            "Migration {timestamp} not found on data table '{datatable_name}'"
-        ))
-    })?;
-    ensure_may_edit_migration(
-        &db,
-        &w_id,
-        &datatable_name,
-        &authed,
-        &format!("Migration {} ({})", timestamp, def.name),
-        &def.code_up,
-        def.code_down.as_deref(),
-    )
-    .await?;
-
-    // Under the lock so the acknowledged SQL is the definition a concurrent rewrite leaves.
-    let client = lock_datatable_migration_runs(&db, &w_id, &datatable_name).await?;
-    let code_up = sqlx::query!(
-        "SELECT name, code_up, code_down FROM datatable_migrations \
-         WHERE workspace_id = $1 AND datatable = $2 AND timestamp = $3",
-        &w_id,
-        &datatable_name,
-        timestamp,
-    )
-    .fetch_optional(&db)
-    .await?
-    .ok_or_else(|| Error::NotFound(format!("Migration {timestamp} was deleted")))?
-    .code_up;
-    if code_up != def.code_up {
-        return Err(Error::BadRequest(format!(
-            "Migration {timestamp} changed while it was being acknowledged. Reload it first."
-        )));
-    }
-    let updated = if ensure_wm_migrations_schema(&client).await? {
-        client
-            .execute(
-                "UPDATE _wm_migrations SET accepted_checksum = $3, accepted_at = now(), \
-                 accepted_by = $4 WHERE datatable = $1 AND version = $2",
-                &[
-                    &datatable_name,
-                    &timestamp,
-                    &migration_checksum(&code_up),
-                    &authed.username,
-                ],
-            )
-            .await
-            .map_err(|e| {
-                Error::internal_err(format!(
-                    "Failed to acknowledge migration {timestamp}: {}",
-                    pg_error_message(&e)
-                ))
-            })?
-    } else {
-        0
-    };
-    if updated == 0 {
-        return Err(Error::BadRequest(format!(
-            "Migration {timestamp} has not run on data table '{datatable_name}'"
-        )));
-    }
-
-    audit_log(
-        &db,
-        &authed,
-        "workspaces.acknowledge_datatable_migration",
-        ActionKind::Update,
-        &w_id,
-        Some(datatable_name.as_str()),
-        None,
-    )
-    .await?;
-
-    Ok(format!(
-        "Acknowledged migration {timestamp} on {datatable_name}"
-    ))
 }
 
 /// Generate the first migration for a data table by snapshotting its current

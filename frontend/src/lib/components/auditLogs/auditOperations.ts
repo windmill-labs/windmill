@@ -277,7 +277,6 @@ export const AUDIT_OPERATIONS: string[] = [
 	'workspace_integrations.google.share',
 	'workspace_integrations.nextcloud.disconnect',
 	'workspace_integrations.nextcloud.share',
-	'workspaces.acknowledge_datatable_migration',
 	'workspaces.archive',
 	'workspaces.attach_dev_workspace',
 	'workspaces.clear_instance_groups',

@@ -1,6 +1,6 @@
 //! A migration that has already run may be rewritten where `_wm_migrations` can record which SQL
 //! ran. The database keeps the checksum of the SQL it ran, so the status shows the migration as
-//! modified since, until someone acknowledges the new SQL as matching it.
+//! modified since for as long as its current SQL differs from that.
 
 use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
@@ -104,21 +104,13 @@ async fn test_rewrite_an_applied_migration(db: Pool<Postgres>) -> anyhow::Result
     assert_eq!(ran, Some(sha256_hex(CODE_UP)));
     assert_eq!(modified().await?, json!(true));
 
-    let resp = authed(client.post(format!(
-        "{base}/acknowledge_datatable_migration/main/{VERSION}"
-    )))
-    .send()
-    .await?;
+    // Rewriting it back to the SQL that ran clears the flag.
+    let resp = authed(client.post(format!("{base}/upsert_datatable_migration/main")))
+        .json(&json!({ "timestamp": VERSION, "name": "create_widgets", "code_up": CODE_UP }))
+        .send()
+        .await?;
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
     assert_eq!(modified().await?, json!(false));
-    let ran: Option<String> = sqlx::query_scalar("SELECT checksum FROM _wm_migrations")
-        .fetch_one(&db)
-        .await?;
-    assert_eq!(
-        ran,
-        Some(sha256_hex(CODE_UP)),
-        "acknowledging keeps the SQL that ran"
-    );
 
     Ok(())
 }

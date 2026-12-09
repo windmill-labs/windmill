@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Badge, Button } from '../common'
+	import { Alert, Badge, Button } from '../common'
 	import Modal2 from '../common/modal/Modal2.svelte'
 	import Tabs from '../common/tabs/Tabs.svelte'
 	import Tab from '../common/tabs/Tab.svelte'
@@ -18,7 +18,7 @@
 		Settings,
 		Power,
 		PowerOff,
-		Check
+		Pencil
 	} from 'lucide-svelte'
 	import { WorkspaceService, type DatatableMigrationWithStatus } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
@@ -76,30 +76,37 @@
 	let deleteOpen = $state(false)
 	let deleteTarget = $state<DatatableMigrationWithStatus | undefined>(undefined)
 
-	let addingDown = $state(false)
+	let editing = $state(false)
+	let upDraft = $state('')
 	let downDraft = $state('')
-	let savingDown = $state(false)
+	let saving = $state(false)
 
 	function openView(m: DatatableMigrationWithStatus) {
 		viewMigration = m
 		viewTab = 'up'
-		addingDown = false
+		editing = false
 		viewOpen = true
+	}
+
+	function startEdit() {
+		if (!viewMigration) return
+		upDraft = viewMigration.code_up
+		downDraft = viewMigration.code_down ?? ''
+		editing = true
 	}
 
 	const DOWN_TEMPLATE = 'BEGIN;\n\n-- Add your down migration here\n\nEND;'
 
 	function startAddDownMigration() {
+		startEdit()
 		// Same transaction frame the new-migration modal starts from, so the down
 		// applies atomically. It rolls back as the role the up ran as.
 		const upRole = viewMigration ? parseMigrationRole(viewMigration.code_up) : undefined
 		downDraft = withMigrationRole(DOWN_TEMPLATE, upRole?.kind === 'role' ? upRole.role : undefined)
-		addingDown = true
 	}
 
-	// Saving the bare template would attach a down that reverts nothing, and this
-	// view can only attach a down once, not edit it. So require an actual statement
-	// inside the transaction frame, not just comments.
+	// The bare template reverts nothing, so a down without an actual statement
+	// inside the transaction frame is saved as no down at all.
 	function hasStatement(sql: string): boolean {
 		return (
 			sql
@@ -111,35 +118,32 @@
 		)
 	}
 
-	// Attach a down migration to one that has none. Only the down is sent back;
-	// the name and up SQL are echoed unchanged so the upsert doesn't count as a
-	// rewrite of a migration that may already be applied.
-	async function saveDownMigration() {
+	// Saving never runs anything: a migration this data table already ran keeps what it ran, and
+	// then shows as modified since.
+	async function saveMigration() {
 		const m = viewMigration
 		if (!m) return
-		savingDown = true
+		const code_down = hasStatement(downDraft) ? downDraft : undefined
+		saving = true
 		try {
 			await WorkspaceService.upsertDatatableMigration({
 				workspace,
 				datatableName: datatable,
-				requestBody: {
-					timestamp: m.timestamp,
-					name: m.name,
-					code_up: m.code_up,
-					code_down: downDraft
-				}
+				requestBody: { timestamp: m.timestamp, name: m.name, code_up: upDraft, code_down }
 			})
-			sendUserToast('Down migration saved')
-			addingDown = false
-			// Show the saved down straight away: `loadMigrations` swallows its own
-			// errors, so re-reading the migration from the refreshed list could hand
-			// back the pre-save entry and bounce the tab to its empty state.
-			viewMigration = { ...m, code_down: downDraft }
+			sendUserToast('Migration saved')
+			// Before leaving edit mode: the read-only editor reads its code when it mounts.
+			viewMigration = { ...m, code_up: upDraft, code_down }
+			editing = false
 			await loadMigrations()
+			// Only the refreshed status: `loadMigrations` swallows its own errors, so the list may
+			// still hold the pre-save SQL.
+			const fresh = migrations.find((x) => x.timestamp === m.timestamp)
+			if (fresh) viewMigration = { ...fresh, code_up: upDraft, code_down }
 		} catch (e: any) {
-			sendUserToast(`Failed to save down migration: ${e?.body ?? e?.message ?? e}`, true)
+			sendUserToast(`Failed to save migration: ${e?.body ?? e?.message ?? e}`, true)
 		} finally {
-			savingDown = false
+			saving = false
 		}
 	}
 
@@ -328,22 +332,6 @@
 			if (!confirmed) return
 		}
 		await revertOnly(m.timestamp)
-	}
-
-	async function acknowledgeMigration(m: DatatableMigrationWithStatus) {
-		busy = true
-		try {
-			await WorkspaceService.acknowledgeDatatableMigration({
-				workspace,
-				datatableName: datatable,
-				timestamp: m.timestamp
-			})
-			await loadMigrations()
-		} catch (e: any) {
-			sendUserToast(`Failed to acknowledge migration: ${e?.body ?? e?.message ?? e}`, true)
-		} finally {
-			busy = false
-		}
 	}
 
 	async function generateInitial() {
@@ -590,24 +578,22 @@
 							></div>
 							<button
 								type="button"
-								class="flex flex-col min-w-0 grow text-left rounded -mx-1 px-1 py-0.5 hover:bg-surface-hover"
+								class="flex flex-col min-w-0 text-left rounded -mx-1 px-1 py-0.5 hover:bg-surface-hover"
 								title="View migration"
 								onclick={() => openView(m)}
 							>
-								<span class="flex items-center gap-2 min-w-0">
-									<span class="text-sm text-primary truncate">{m.name}</span>
-									{#if m.modified_since_run}
-										<Badge
-											small
-											color="orange"
-											title="Its SQL has been rewritten since it ran on this data table. It is not run again."
-										>
-											modified since run
-										</Badge>
-									{/if}
-								</span>
+								<span class="text-sm text-primary truncate">{m.name}</span>
 								<span class="text-xs text-hint">{m.timestamp}</span>
 							</button>
+							{#if m.modified_since_run}
+								<Badge
+									small
+									title="Rewritten since it ran: this data table ran an earlier version, not the current SQL."
+								>
+									modified since run
+								</Badge>
+							{/if}
+							<div class="grow"></div>
 							<div class="flex flex-wrap justify-end gap-1 shrink-0 max-w-48">
 								{#if m.schemas}
 									{#each m.schemas as s (s)}
@@ -623,17 +609,6 @@
 									</Badge>
 								{/if}
 							</div>
-							{#if m.modified_since_run}
-								<Button
-									variant="subtle"
-									unifiedSize="xs"
-									iconOnly
-									startIcon={{ icon: Check }}
-									title="Mark as matching this data table"
-									disabled={busy}
-									on:click={() => acknowledgeMigration(m)}
-								/>
-							{/if}
 							<Button
 								variant="subtle"
 								size="xs"
@@ -714,39 +689,36 @@
 	{#if viewMigration}
 		<div class="flex flex-col gap-3 w-full grow min-h-0">
 			<span class="text-xs text-hint">{viewMigration.timestamp}</span>
+			{#if viewMigration.modified_since_run}
+				<Alert type="info" size="xs" title="Modified since it ran">
+					This data table ran an earlier version of this migration, not the SQL below. To apply this
+					version, revert the migration and run it again.
+				</Alert>
+			{/if}
 			<Tabs bind:selected={viewTab} class="grow min-h-0">
 				<Tab value="up" label="Up" />
 				<Tab value="down" label="Down" />
 				{#snippet content()}
 					<TabContent value="up" class="h-80 border rounded-md overflow-hidden">
-						<SimpleEditor class="h-full" lang="sql" code={viewMigration?.code_up ?? ''} readOnly />
+						{#if editing}
+							<SimpleEditor class="h-full" lang="sql" bind:code={upDraft} leadingChangeSync />
+						{:else}
+							<SimpleEditor
+								class="h-full"
+								lang="sql"
+								code={viewMigration?.code_up ?? ''}
+								readOnly
+							/>
+						{/if}
 					</TabContent>
 					<TabContent value="down" class="flex flex-col gap-2 h-80">
-						{#if viewMigration?.code_down}
-							<div class="grow min-h-0 border rounded-md overflow-hidden">
-								<SimpleEditor class="h-full" lang="sql" code={viewMigration.code_down} readOnly />
-							</div>
-						{:else if addingDown}
+						{#if editing}
 							<div class="grow min-h-0 border rounded-md overflow-hidden">
 								<SimpleEditor class="h-full" lang="sql" bind:code={downDraft} leadingChangeSync />
 							</div>
-							<div class="flex justify-end gap-2">
-								<Button
-									variant="default"
-									unifiedSize="sm"
-									disabled={savingDown}
-									on:click={() => (addingDown = false)}
-								>
-									Cancel
-								</Button>
-								<Button
-									variant="accent"
-									unifiedSize="sm"
-									disabled={savingDown || !hasStatement(downDraft)}
-									on:click={saveDownMigration}
-								>
-									Save
-								</Button>
+						{:else if viewMigration?.code_down}
+							<div class="grow min-h-0 border rounded-md overflow-hidden">
+								<SimpleEditor class="h-full" lang="sql" code={viewMigration.code_down} readOnly />
 							</div>
 						{:else}
 							<div
@@ -766,6 +738,37 @@
 					</TabContent>
 				{/snippet}
 			</Tabs>
+			<div class="flex justify-end gap-2">
+				{#if editing}
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						disabled={saving}
+						on:click={() => (editing = false)}
+					>
+						Cancel
+					</Button>
+					<Button
+						variant="accent"
+						unifiedSize="sm"
+						disabled={saving ||
+							!hasStatement(upDraft) ||
+							(upDraft === viewMigration.code_up && downDraft === (viewMigration.code_down ?? ''))}
+						on:click={saveMigration}
+					>
+						Save
+					</Button>
+				{:else}
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						startIcon={{ icon: Pencil }}
+						on:click={startEdit}
+					>
+						Edit
+					</Button>
+				{/if}
+			</div>
 		</div>
 	{/if}
 </Modal2>
