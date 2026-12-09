@@ -17,24 +17,33 @@ const EVAL_AGENT = '__wm_eval_agent'
 const EVAL_JUDGE = '__wm_eval_judge_'
 const PREVIEW = 'tmp/main/'
 
-/** Where a step ran, named for a reader: a flow step, an evaluation of an agent or one of its
- * judges, a run of a saved agent on its own, or a flow run with no path. */
+/** The step a step's spend is shown under: a judge only runs inside an evaluation, so it adds up
+ * into it. */
+export function useKey(step: string): string {
+	const cut = step.lastIndexOf('/')
+	return step.slice(cut + 1).startsWith(EVAL_JUDGE) ? `${step.slice(0, cut)}/${EVAL_AGENT}` : step
+}
+
+/** Where a step ran, named for a reader: a flow step, an evaluation of an agent, a run of a saved
+ * agent on its own, or a flow run with no path. */
 export function describeStep(step: string): LineInfo {
 	const agent = (path: string) => `/agents/get/${path}`
 	const cut = step.lastIndexOf('/')
 	const flow = step.slice(0, cut)
 	const id = step.slice(cut + 1)
 	if (id === AGENT_STEP_ID) {
-		const chatOf = agentOfChatPath(flow)
+		// No link: the agent's own line already opens its page, the only place either leads.
+		return agentOfChatPath(flow)
+			? { kind: 'agent', title: 'Chats', subtitle: 'AI chats with this agent' }
+			: { kind: 'agent', title: 'Direct runs', subtitle: 'Run form, API, schedules, Slack, apps' }
+	}
+	if (id === EVAL_AGENT) {
 		return {
 			kind: 'agent',
-			title: chatOf ? 'Conversations' : 'Run on its own',
-			href: agent(chatOf || flow)
+			title: 'Evaluations',
+			subtitle: 'Test cases and their judges',
+			href: `${agent(flow)}?evals=true`
 		}
-	}
-	if (id === EVAL_AGENT) return { kind: 'agent', title: 'Evaluations', href: agent(flow) }
-	if (id.startsWith(EVAL_JUDGE)) {
-		return { kind: 'agent', title: `Judge ${id.slice(EVAL_JUDGE.length)}`, href: agent(flow) }
 	}
 	if (step.startsWith(PREVIEW)) {
 		return { kind: 'flow', title: step.slice(PREVIEW.length), subtitle: 'Preview without path' }

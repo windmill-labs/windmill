@@ -16,7 +16,7 @@
 	import Cell from '../table/Cell.svelte'
 	import RowIcon from '../common/table/RowIcon.svelte'
 	import { ChevronDown, ChevronRight, MessageSquare } from 'lucide-svelte'
-	import { describeAgent, describeStep, type LineInfo, type LineKind } from './aiUsageLines'
+	import { describeAgent, describeStep, useKey, type LineInfo, type LineKind } from './aiUsageLines'
 
 	// Workspace and rates are both passed in rather than read from a store: the
 	// settings component that mounts this one also serves the instance scope, and
@@ -143,7 +143,7 @@
 	}
 
 	// A saved agent is one line, whatever ran as it; any other step is a line of its own.
-	const agentLineKey = (row: PricedBucket) => (row.agent ? `agent:${row.agent}` : row.key)
+	const agentLineKey = (row: PricedBucket) => (row.agent ? `agent:${row.agent}` : useKey(row.key))
 
 	let lines = $derived.by((): Line[] => {
 		if (shownGroupBy !== 'agent') return fold(priced.rows, (row) => row.key)
@@ -162,7 +162,7 @@
 			const members = steps.filter((row) => agentLineKey(row) === line.key)
 			const agent = members[0]?.agent
 			if (!agent) return { ...line, ...describeStep(line.key) }
-			const uses = fold(members, (row) => row.key).map((use) => ({
+			const uses = fold(members, (row) => useKey(row.key)).map((use) => ({
 				...use,
 				...describeStep(use.key)
 			}))
@@ -212,14 +212,15 @@
 </script>
 
 {#snippet usageTable(shown: Line[], inDrawer: boolean)}
-	<DataTable size="sm" noBorder={false} rounded={true}>
+	<!-- Fixed: expanding a line adds longer names, which would otherwise widen the first column. -->
+	<DataTable size="sm" noBorder={false} rounded={true} tableFixed>
 		<Head>
 			<tr>
 				<Cell head first>{shownGroupBy}</Cell>
-				<Cell head numeric>In</Cell>
-				<Cell head numeric>Out</Cell>
-				<Cell head numeric>Requests</Cell>
-				<Cell head numeric last>
+				<Cell head numeric class="w-16">In</Cell>
+				<Cell head numeric class="w-16">Out</Cell>
+				<Cell head numeric class="w-24">Requests</Cell>
+				<Cell head numeric last class="w-28">
 					<span class="inline-flex flex-row items-center gap-1">
 						Cost
 						<Tooltip small placement="left">

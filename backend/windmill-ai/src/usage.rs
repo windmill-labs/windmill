@@ -37,7 +37,7 @@ impl TokenUsage {
 }
 
 /// What one accumulator row is for, within a workspace, user, day and source. `step` is the
-/// path of an agent step's job and `agent` the saved agent it ran as; both empty for the chat.
+/// step an agent step's spend is filed under and `agent` the saved agent it ran as; both empty for the chat.
 #[derive(PartialEq, Eq, Hash, Default)]
 pub struct UsageKey {
     pub provider: String,
