@@ -12,7 +12,7 @@ export type LineInfo = {
 	href?: string
 }
 
-// Step ids an evaluation gives its agent and judges (`EVAL_AGENT_STEP_ID`, `EVAL_JUDGE_STEP_PREFIX`).
+// The steps the worker files an evaluation's agent and judges under (`USAGE_EVAL_AGENT`, `USAGE_EVAL_JUDGE`).
 const EVAL_AGENT = '__wm_eval_agent'
 const EVAL_JUDGE = '__wm_eval_judge_'
 const PREVIEW = 'tmp/main/'

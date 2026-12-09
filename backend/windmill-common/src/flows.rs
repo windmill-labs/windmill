@@ -29,10 +29,12 @@ use crate::{
 /// conversation turn).
 pub const AGENT_STEP_ID: &str = "__wm_agent_root";
 
-/// The ids an evaluation of a saved agent gives its agent step and each of its judges, in a flow
-/// run under the agent's path. The AI usage files their spend under the agent by them.
-pub const EVAL_AGENT_STEP_ID: &str = "__wm_eval_agent";
-pub const EVAL_JUDGE_STEP_PREFIX: &str = "__wm_eval_judge_";
+/// The ids an evaluation of a saved agent gives its agent step and each judge (`s_<scorer id>`),
+/// in a flow run under the agent's path with an `_eval` argument. Stored runs are read back by
+/// them, and API servers of different versions read each other's runs, so they never change.
+pub const EVAL_AGENT_STEP_ID: &str = "a";
+pub const EVAL_JUDGE_STEP_PREFIX: &str = "s_";
+pub const EVAL_RUN_ARG: &str = "_eval";
 
 /// The path of the saved agent a step links to, from the link as the step stores it.
 pub fn normalize_agent_ref(agent: &str) -> &str {

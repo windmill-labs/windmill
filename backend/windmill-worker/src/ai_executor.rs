@@ -1687,17 +1687,23 @@ async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
             WHERE starts_with(up.runnable_path, p.runnable_path || '/')
                 AND substr(up.runnable_path, length(p.runnable_path) + 2)
                     ~ '^(loop|forloop|branchone|branchall)-[0-9]+$'
-        )
+        ), outer_job AS (SELECT id, runnable_path FROM up ORDER BY depth DESC LIMIT 1)
         SELECT (SELECT runnable_path FROM up WHERE depth = 0) AS inner_path,
-            (SELECT runnable_path FROM up ORDER BY depth DESC LIMIT 1) AS outer_path"#,
-        flow_job_id
+            (SELECT runnable_path FROM outer_job) AS outer_path,
+            (SELECT j.args ? $2 FROM v2_job j JOIN outer_job o ON o.id = j.id) AS is_eval"#,
+        flow_job_id,
+        windmill_common::flows::EVAL_RUN_ARG,
     )
     .fetch_one(db)
     .await;
     match found {
         Ok(row) => match (row.inner_path, row.outer_path) {
             (Some(inner), Some(outer)) if step_path.starts_with(&format!("{inner}/")) => {
-                format!("{outer}{}", &step_path[inner.len()..])
+                let step = format!("{outer}{}", &step_path[inner.len()..]);
+                match row.is_eval {
+                    Some(true) => eval_usage_step(&step).unwrap_or(step),
+                    _ => step,
+                }
             }
             _ => step_path.to_string(),
         },
@@ -1708,16 +1714,33 @@ async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
     }
 }
 
+/// The names an evaluation's agent step and judges are filed under in the usage, which the
+/// usage panel reads. Their step ids in the run (`a`, `s_<id>`) are too short to tell apart from
+/// a flow's own steps there.
+const USAGE_EVAL_AGENT: &str = "__wm_eval_agent";
+const USAGE_EVAL_JUDGE: &str = "__wm_eval_judge_";
+
+fn eval_usage_step(step: &str) -> Option<String> {
+    use windmill_common::flows::{EVAL_AGENT_STEP_ID, EVAL_JUDGE_STEP_PREFIX};
+    let (flow, id) = step.rsplit_once('/')?;
+    if id == EVAL_AGENT_STEP_ID {
+        return Some(format!("{flow}/{USAGE_EVAL_AGENT}"));
+    }
+    let scorer = id.strip_prefix(EVAL_JUDGE_STEP_PREFIX)?;
+    Some(format!("{flow}/{USAGE_EVAL_JUDGE}{scorer}"))
+}
+
 /// The saved agent a step's spend is filed under: its link, else the agent whose own run,
 /// conversation turn or evaluation the step is, named by the flow's path.
 fn saved_agent_of(link: Option<&str>, step: &str) -> String {
-    use windmill_common::flows::{AGENT_STEP_ID, EVAL_AGENT_STEP_ID, EVAL_JUDGE_STEP_PREFIX};
     if let Some(link) = link {
         return normalize_agent_ref(link).to_string();
     }
     match step.rsplit_once('/') {
-        Some((flow, AGENT_STEP_ID)) => flow.trim_end_matches(".chat").to_string(),
-        Some((flow, id)) if id == EVAL_AGENT_STEP_ID || id.starts_with(EVAL_JUDGE_STEP_PREFIX) => {
+        Some((flow, windmill_common::flows::AGENT_STEP_ID)) => {
+            flow.trim_end_matches(".chat").to_string()
+        }
+        Some((flow, id)) if id == USAGE_EVAL_AGENT || id.starts_with(USAGE_EVAL_JUDGE) => {
             flow.to_string()
         }
         _ => String::new(),
@@ -3842,6 +3865,15 @@ mod tests {
         assert_eq!(saved_agent_of(None, "f/flow/step"), "");
         assert_eq!(saved_agent_of(None, "f/flow/__wm_agent_root_x"), "");
         assert_eq!(saved_agent_of(None, "f/flow/__wm_eval_agent_x"), "");
+        assert_eq!(
+            eval_usage_step("u/a/triage/a").as_deref(),
+            Some("u/a/triage/__wm_eval_agent")
+        );
+        assert_eq!(
+            eval_usage_step("u/a/triage/s_tone").as_deref(),
+            Some("u/a/triage/__wm_eval_judge_tone")
+        );
+        assert_eq!(eval_usage_step("u/a/triage/ab"), None);
     }
 
     /// Over 64 characters OpenAI rejects the key outright, which costs a wasted round
