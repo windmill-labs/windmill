@@ -408,7 +408,10 @@ input_transforms:
 
 ## Approval / Suspend Structure
 
-An approval step is a normal **script** step (`type: rawscript` or `type: script`) that is turned into an approval by adding a module-level `suspend`. Its script calls `wmill.getResumeUrls(approver)` to generate the secret resume/cancel URLs and returns them so they can be sent to the approver(s) (Slack, email, etc.) or approved from the run page.
+An approval step is a normal **script** step (`type: rawscript` or `type: script`) that is turned into an approval by adding a module-level `suspend`. Its script calls `wmill.getResumeUrls(approver)` to generate the URLs and returns them so they can be sent to the approver(s) (Slack, email, etc.) or approved from the run page.
+
+- `approvalPage` is the link to send to people: the approval page enforces the step's permissions (`user_auth_required`, `user_groups_required`, `self_approval_disabled`)
+- `resume` / `cancel` are standalone capability URLs for programmatic use: whoever holds one can resume or cancel the step, and those permissions are not checked. When the step sets any of them, never send `resume` / `cancel` to people
 
 - `suspend` belongs on the flow module object itself, as a sibling of `id` and `value`
 - Never put `suspend` inside `value`
@@ -439,7 +442,7 @@ Correct shape:
 
       export async function main(approver?: string) {
         const urls = await wmill.getResumeUrls(approver)
-        // send urls.resume / urls.cancel to the approver(s), e.g. via Slack or email
+        // send urls.approvalPage to the approver(s), e.g. via Slack or email
         return urls
       }
 ```
