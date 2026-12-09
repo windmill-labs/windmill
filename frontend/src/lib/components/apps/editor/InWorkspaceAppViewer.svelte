@@ -142,7 +142,6 @@
 	const hideEditBtn = page.url.searchParams.get('hideEditBtn') === 'true'
 	const hideRefreshBar = page.url.searchParams.get('hideRefreshBar') === 'true'
 
-	// An installed app's window is the app for using it: editing happens in the browser.
 	const showEdit = $derived(canWriteApp && !hideEditBtn)
 	// Share sits beside Edit in this page's own header, for anyone whose role builds apps; the
 	// dialog decides what each of them may change there.
