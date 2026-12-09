@@ -16,6 +16,11 @@
 	} from '$lib/workspaceRoles'
 	import InviteUser from '$lib/components/InviteUser.svelte'
 	import SettingsPageHeader from '$lib/components/settings/SettingsPageHeader.svelte'
+	import {
+		sectionHeaderProps,
+		settingAnchor,
+		workspaceSetting
+	} from '$lib/components/workspaceSettings/workspaceSettings'
 
 	import DataTable from '$lib/components/table/DataTable.svelte'
 	import Head from '$lib/components/table/Head.svelte'
@@ -594,11 +599,10 @@
 />
 
 <SettingsPageHeader
-	title="Members {(filteredUsers?.length ?? users?.length) != undefined
+	{...sectionHeaderProps('users')}
+	title="{sectionHeaderProps('users').title} {(filteredUsers?.length ?? users?.length) != undefined
 		? `(${filteredUsers?.length ?? users?.length})`
 		: ''}"
-	description="Add members to your workspace and manage their roles. You can also auto-add users to join your workspace."
-	link="https://www.windmill.dev/docs/core_concepts/roles_and_permissions"
 />
 <!-- Someone looking for a way to share with several people at once lands here, on members, rather
      than on the Groups page that does it. -->
@@ -618,7 +622,10 @@
 
 <Section>
 	{#snippet action()}
-		<div class="flex flex-row flex-wrap items-center gap-2 whitespace-nowrap w-full">
+		<div
+			class="flex flex-row flex-wrap items-center gap-2 whitespace-nowrap w-full"
+			{...settingAnchor('auto_add_members')}
+		>
 			<div class="relative flex items-center">
 				<input placeholder="Filter members" bind:value={userFilter} class="input !pl-8 !w-56" />
 				<Search class="absolute left-2" size={14} />
@@ -641,7 +648,9 @@
 					{/snippet}
 					{#snippet content()}
 						<div class="flex flex-col gap-4 p-4 w-[min(520px,calc(100vw-2rem))] whitespace-normal">
-							<span class="text-sm font-semibold text-emphasis">Who joins without an invite</span>
+							<span class="text-sm font-semibold text-emphasis"
+								>{workspaceSetting('auto_add_members').label}</span
+							>
 
 							<div class="flex flex-col gap-1">
 								<span class="flex items-center gap-1.5 text-xs font-semibold text-emphasis">
@@ -1100,91 +1109,93 @@
 </Section>
 
 {#if invites?.length > 0}
-	<Section
-		label="Invites ({invites.length ?? ''})"
-		tooltip="Manage invites on your workspace."
-		documentationLink="https://www.windmill.dev/docs/core_concepts/authentification#adding-users-to-a-workspace"
-	>
-		{#snippet action()}
-			{#if showAutoInviteToggle && !isAdminsWorkspaceWithoutEE}
-				<div class="flex gap-2 items-center">
-					<InviteUser {inviteUser} {roles} />
-				</div>
-			{/if}
-		{/snippet}
-		<DataTable>
-			<Head>
-				<tr>
-					<Cell head first>Email</Cell>
-					<Cell head>Role</Cell>
-					<Cell head last actions><span class="sr-only">Actions</span></Cell>
-				</tr>
-			</Head>
-			<tbody class="divide-y bg-surface">
-				{#if invites?.length > 0}
-					{#each invites.slice(0, nbInviteDisplayed) as invite}
-						{@const { email, is_admin, operator } = invite}
-						<Row>
-							<Cell first>{email}</Cell>
-							<Cell>
-								<div>
-									<RolePicker
-										{roles}
-										value={pickerValue(invite)}
-										onchange={async (v) => {
-											try {
-												await WorkspaceService.inviteUser({
-													workspace: $workspaceStore ?? '',
-													requestBody: { email, ...roleRequestFields(v) }
-												})
-											} catch (e) {
-												sendUserToast(`Failed to change role: ${e?.body ?? e}`, true)
-											}
-											await listInvites()
-										}}
-									/>
-								</div>
-							</Cell>
-							<Cell last actions>
-								<Button
-									variant="default"
-									destructive
-									unifiedSize="sm"
-									startIcon={{ icon: X }}
-									btnClasses="w-fit"
-									onClick={async () => {
-										await WorkspaceService.deleteInvite({
-											workspace: $workspaceStore ?? '',
-											requestBody: {
-												email,
-												is_admin,
-												operator
-											}
-										})
-										listInvites()
-									}}
-								>
-									Cancel invite
-								</Button>
-							</Cell>
-						</Row>
-					{/each}
-				{:else}
-					<tr>
-						<td colspan="3" class="text-center py-8">
-							<div class="text-xs text-secondary"> No invites yet </div>
-						</td>
-					</tr>
+	<div {...settingAnchor('invites')}>
+		<Section
+			label="{workspaceSetting('invites').label} ({invites.length ?? ''})"
+			tooltip={workspaceSetting('invites').description}
+			documentationLink="https://www.windmill.dev/docs/core_concepts/authentification#adding-users-to-a-workspace"
+		>
+			{#snippet action()}
+				{#if showAutoInviteToggle && !isAdminsWorkspaceWithoutEE}
+					<div class="flex gap-2 items-center">
+						<InviteUser {inviteUser} {roles} />
+					</div>
 				{/if}
-			</tbody>
-		</DataTable>
-		{#if invites && invites?.length > 50 && nbInviteDisplayed < invites.length}
-			<span class="text-xs"
-				>{nbInviteDisplayed} invites out of {invites.length}
-				<button class="ml-4" onclick={() => (nbInviteDisplayed += 50)}>load 50 more</button></span
-			>
-		{/if}
-	</Section>
+			{/snippet}
+			<DataTable>
+				<Head>
+					<tr>
+						<Cell head first>Email</Cell>
+						<Cell head>Role</Cell>
+						<Cell head last actions><span class="sr-only">Actions</span></Cell>
+					</tr>
+				</Head>
+				<tbody class="divide-y bg-surface">
+					{#if invites?.length > 0}
+						{#each invites.slice(0, nbInviteDisplayed) as invite}
+							{@const { email, is_admin, operator } = invite}
+							<Row>
+								<Cell first>{email}</Cell>
+								<Cell>
+									<div>
+										<RolePicker
+											{roles}
+											value={pickerValue(invite)}
+											onchange={async (v) => {
+												try {
+													await WorkspaceService.inviteUser({
+														workspace: $workspaceStore ?? '',
+														requestBody: { email, ...roleRequestFields(v) }
+													})
+												} catch (e) {
+													sendUserToast(`Failed to change role: ${e?.body ?? e}`, true)
+												}
+												await listInvites()
+											}}
+										/>
+									</div>
+								</Cell>
+								<Cell last actions>
+									<Button
+										variant="default"
+										destructive
+										unifiedSize="sm"
+										startIcon={{ icon: X }}
+										btnClasses="w-fit"
+										onClick={async () => {
+											await WorkspaceService.deleteInvite({
+												workspace: $workspaceStore ?? '',
+												requestBody: {
+													email,
+													is_admin,
+													operator
+												}
+											})
+											listInvites()
+										}}
+									>
+										Cancel invite
+									</Button>
+								</Cell>
+							</Row>
+						{/each}
+					{:else}
+						<tr>
+							<td colspan="3" class="text-center py-8">
+								<div class="text-xs text-secondary"> No invites yet </div>
+							</td>
+						</tr>
+					{/if}
+				</tbody>
+			</DataTable>
+			{#if invites && invites?.length > 50 && nbInviteDisplayed < invites.length}
+				<span class="text-xs"
+					>{nbInviteDisplayed} invites out of {invites.length}
+					<button class="ml-4" onclick={() => (nbInviteDisplayed += 50)}>load 50 more</button></span
+				>
+			{/if}
+		</Section>
+	</div>
 {/if}
 <AccessDrawer bind:this={accessDrawer} />
 

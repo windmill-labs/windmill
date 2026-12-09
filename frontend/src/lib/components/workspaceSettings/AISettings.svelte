@@ -48,6 +48,7 @@
 	import SettingsFooter from './SettingsFooter.svelte'
 	import InstanceFallbackSettings from './InstanceFallbackSettings.svelte'
 	import SettingCard from '../instanceSettings/SettingCard.svelte'
+	import { sectionHeaderProps, settingCardProps, workspaceSetting } from './workspaceSettings'
 
 	let {
 		initialConfig = undefined,
@@ -58,9 +59,9 @@
 		instanceAiSummary = undefined,
 		customSave = undefined,
 		onSave = undefined,
-		title = 'Windmill AI',
-		description = 'Windmill AI integrates with your favorite AI providers and models.',
-		link = 'https://www.windmill.dev/docs/core_concepts/ai_generation',
+		title = sectionHeaderProps('ai').title,
+		description = sectionHeaderProps('ai').description,
+		link = sectionHeaderProps('ai').link,
 		promptScope = 'workspace'
 	}: {
 		initialConfig?: AIConfig | undefined
@@ -488,7 +489,7 @@
 		</div>
 	{/if}
 	{#if showWorkspaceOverrideEditor}
-		<SettingCard label="AI Providers">
+		<SettingCard {...settingCardProps('ai_providers')}>
 			<div class="flex flex-col gap-4">
 				{#each Object.entries(AI_PROVIDERS) as [provider, details] (provider)}
 					<div class="flex flex-col">
@@ -608,7 +609,7 @@
 			</div>
 		</SettingCard>
 
-		<SettingCard label="Default chat model">
+		<SettingCard {...settingCardProps('ai_default_chat_model')}>
 			{#key Object.keys(aiProviders).length}
 				<Select
 					items={safeSelectItems(selectedAiModels)}
@@ -622,11 +623,7 @@
 			{/key}
 		</SettingCard>
 
-		<SettingCard
-			label="Metadata generation model"
-			description="Used for automatic summaries, descriptions, and tool names."
-			tooltip="If unset, the default chat model is used."
-		>
+		<SettingCard {...settingCardProps('ai_metadata_model')}>
 			{#key Object.keys(aiProviders).length}
 				<Select
 					items={safeSelectItems(selectedAiModels)}
@@ -642,7 +639,7 @@
 
 		<!-- Code completion group for animation purposes -->
 		<div>
-			<SettingCard label="Code completion">
+			<SettingCard {...settingCardProps('ai_code_completion')}>
 				<Toggle
 					on:change={(e) => {
 						if (e.detail) {
@@ -663,7 +660,7 @@
 
 			{#if codeCompletionModel != undefined}
 				<div transition:slide|local={{ duration: 150 }} class="mt-6">
-					<SettingCard label="Code completion model">
+					<SettingCard {...settingCardProps('ai_code_completion_model')}>
 						<Select
 							items={safeSelectItems(autocompleteModels)}
 							bind:value={codeCompletionModel}
@@ -679,9 +676,7 @@
 		<ModelTokenLimits
 			{aiProviders}
 			bind:limits={maxTokensPerModel}
-			label="Model output limits"
-			description="The maximum output tokens for each model."
-			tooltip="These limits apply to all AI chat interactions in the workspace."
+			{...settingCardProps('ai_output_limits')}
 			min={1}
 			max={2_000_000}
 			getDefault={(provider, model) => ({
@@ -694,9 +689,7 @@
 		<ModelTokenLimits
 			{aiProviders}
 			bind:limits={contextWindowPerModel}
-			label="Model context windows"
-			description="The context size AI chat plans for with each model."
-			tooltip="Older messages are summarized as a conversation nears it. Set it for models the built-in list does not know, such as local models served through Custom AI."
+			{...settingCardProps('ai_context_windows')}
 			min={1024}
 			max={10_000_000}
 			getDefault={(_, model) => ({
@@ -709,11 +702,10 @@
 	<!-- A workspace's prompts apply on whichever providers serve it, instance defaults included. -->
 	{#if showWorkspaceOverrideEditor || promptScope === 'workspace'}
 		<SettingCard
-			label="Custom system prompts"
-			description="Customize AI behavior with your own system prompts."
+			{...settingCardProps('ai_system_prompts')}
 			tooltip={promptScope === 'instance'
 				? 'These apply in every workspace, before its own prompts.'
-				: 'These apply to all workspace members, after any instance-level prompts.'}
+				: workspaceSetting('ai_system_prompts').tooltip}
 		>
 			<div class="flex items-center gap-2 pt-1">
 				<Button
@@ -754,11 +746,7 @@
 	{/if}
 
 	{#if promptScope === 'workspace'}
-		<SettingCard
-			label="Web search"
-			description="The search API AI chat uses when the model has no web search of its own."
-			tooltip="Also used when the provider's native web search is turned off above. Members search with the key of the resource picked here, without needing access to it."
-		>
+		<SettingCard {...settingCardProps('ai_web_search')}>
 			<div class="flex flex-col gap-2 max-w-lg">
 				<Select
 					items={WEB_SEARCH_PROVIDERS}
@@ -794,13 +782,15 @@
 	{/if}
 
 	<SettingCard
-		label="Workspace models in flows and agents"
-		description={promptScope === 'instance'
-			? 'Let AI agent and decision steps, saved agents and eval judges in workspaces using these settings run on these models.'
-			: 'Let AI agent and decision steps, saved agents and eval judges run on these models, with no AI resource of their own.'}
-		tooltip={promptScope === 'instance'
-			? 'Once turned off, their steps can only use AI resources, and those already on workspace models fail until they are changed. Workspaces with their own providers decide in their own AI settings.'
-			: "Once turned off, these steps can only use AI resources, and those already on workspace models fail until they are changed. Otherwise every flow author can spend the workspace's AI budget, within the output limits above. Scripts that call the providers through the API are not restricted."}
+		{...settingCardProps('ai_workspace_models')}
+		{...promptScope === 'instance'
+			? {
+					description:
+						'Let AI agent and decision steps, saved agents and eval judges in workspaces using these settings run on these models.',
+					tooltip:
+						'Once turned off, their steps can only use AI resources, and those already on workspace models fail until they are changed. Workspaces with their own providers decide in their own AI settings.'
+				}
+			: {}}
 	>
 		<Toggle
 			checked={workspaceModelsDisabled || instanceWorkspaceModelsOff}
@@ -821,11 +811,7 @@
 	</SettingCard>
 
 	{#if promptScope === 'workspace'}
-		<SettingCard
-			label="Hide AI sessions"
-			description="Hide AI sessions and the AI assistant buttons from every member."
-			tooltip="Covers chat, code generation and completion, and AI fix. AI agent steps and the AI sandbox in flows keep working. This hides the assistant in the UI only: it does not restrict API access to the configured providers."
-		>
+		<SettingCard {...settingCardProps('ai_hide_sessions')}>
 			<Toggle
 				checked={copilotDisabled}
 				on:change={(e) => {
@@ -834,11 +820,7 @@
 				options={{ right: 'Hide AI sessions in this workspace' }}
 			/>
 		</SettingCard>
-		<SettingCard
-			label="AI session backups"
-			description="Back AI sessions up to the workspace's object storage, so they follow members across devices."
-			tooltip="Encrypted with the workspace key, and restored on a new device or after clearing site data. Without workspace object storage, the instance's stands in if it has one and allows it; otherwise nothing is stored. Turn it off to keep sessions in the browser only."
-		>
+		<SettingCard {...settingCardProps('ai_session_backups')}>
 			<Toggle
 				checked={sessionsStorageDisabled}
 				on:change={(e) => {
@@ -847,11 +829,7 @@
 				options={{ right: 'Do not back AI sessions up to the workspace storage' }}
 			/>
 		</SettingCard>
-		<SettingCard
-			label="AI session retention"
-			description="Delete AI sessions left untouched for this many days. Empty keeps them."
-			tooltip="The backup in the workspace's object storage counts from the last push that reached it. A member's browser copy counts from its last use there, and is deleted the next time that browser loads Windmill in a single tab over https. Archived sessions count too."
-		>
+		<SettingCard {...settingCardProps('ai_session_retention')}>
 			<div class="flex items-center gap-2">
 				<div class="w-28">
 					<TextInput
