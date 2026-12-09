@@ -6,22 +6,21 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use std::time::{Duration, Instant};
-
 use axum::body::Body;
-use axum::extract::State;
 use axum::response::Response;
 use http::{HeaderMap, StatusCode};
 use windmill_common::apps::anonymous_app_domain;
 pub use windmill_common::apps::PUBLIC_APP_DOMAIN;
-use windmill_common::db::DB;
 use windmill_common::error::{Error, Result};
 
+use crate::apps::EmbedTokenResponse;
+
 lazy_static::lazy_static! {
-    /// Off the public app domain, an anonymous app's page redirects there when the app's id is at
-    /// most this, and is a 404 otherwise. Unset, every one redirects, so that links shared before
-    /// anonymous apps moved keep working until a cutover is set. An id rather than a date: ids grow
-    /// with creation and outlive version retention, which prunes the versions a date would read.
+    /// Off the public app domain, an anonymous app's page points to it when the app's id is at
+    /// most this, and is not found otherwise. Unset, every one points there, so that links shared
+    /// before anonymous apps moved keep working until a cutover is set. An id rather than a date:
+    /// ids grow with creation and outlive version retention, which prunes the versions a date
+    /// would read.
     static ref PUBLIC_APP_REDIRECT_MAX_APP_ID: Option<i64> =
         std::env::var("PUBLIC_APP_REDIRECT_MAX_APP_ID").ok().and_then(|v| {
             let parsed = v.trim().parse().ok();
@@ -30,15 +29,7 @@ lazy_static::lazy_static! {
             }
             parsed
         });
-
-    /// Page path -> id of the anonymous app it shows, `None` for any other page.
-    static ref ANONYMOUS_APP_PAGES: quick_cache::sync::Cache<String, (Instant, Option<i64>)> =
-        quick_cache::sync::Cache::new(10_000);
 }
-
-/// How long a page's app lookup is reused: a change of the app's mode reaches its page this late.
-/// The `apps_u` routes check the stored mode on every request.
-const ANONYMOUS_APP_PAGE_TTL: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
     static ON_PUBLIC_APP_DOMAIN: bool;
@@ -57,10 +48,9 @@ fn is_public_app_host(headers: &HeaderMap, domain: &str) -> bool {
         || header_hostname(headers, "x-forwarded-host") == Some(domain)
 }
 
-/// Restricts the public app domain to whitelisted routes, and on the cloud keeps anonymous apps
-/// off every other host (`refuse_anonymous_app_off_public_domain`, `main_host_app_page`).
+/// Restricts the public app domain to whitelisted routes, and records whether a request came in
+/// on it, for the `apps_u` routes that keep anonymous apps off every other host on the cloud.
 pub async fn public_app_domain_filter(
-    State(db): State<DB>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -83,10 +73,6 @@ pub async fn public_app_domain_filter(
                 ))
                 .unwrap();
         }
-    } else if anonymous_app_domain().is_some() {
-        if let Some(resp) = main_host_app_page(&db, req.uri(), req.headers(), public_domain).await {
-            return resp;
-        }
     }
     ON_PUBLIC_APP_DOMAIN
         .scope(on_public_domain, next.run(req))
@@ -108,64 +94,20 @@ pub fn anonymous_apps_confined_away() -> bool {
     anonymous_app_domain().is_some() && !ON_PUBLIC_APP_DOMAIN.try_with(|v| *v).unwrap_or(false)
 }
 
-/// The answer to a public app page (`/public/...`, `/a/...`) of an anonymous app off the public
-/// app domain: a redirect there, or a 404 past `PUBLIC_APP_REDIRECT_MAX_APP_ID`.
-/// `None` serves the page as usual, also when the lookup fails: the `apps_u` routes behind the
-/// page refuse the app anyway.
-async fn main_host_app_page(
-    db: &DB,
-    uri: &http::Uri,
-    headers: &HeaderMap,
-    public_domain: &str,
-) -> Option<Response> {
-    let path = uri.path();
-    if !(path.starts_with("/public/") || path.starts_with("/a/")) {
-        return None;
+/// What an anonymous app's embedder gets off the public app domain, on the cloud: where the app
+/// moved, for an app at most `PUBLIC_APP_REDIRECT_MAX_APP_ID`, and not found past it, so that an
+/// app created after the cutover is never reached through a main-host URL.
+pub fn anonymous_app_moved(anonymous: bool, app_id: i64) -> Result<Option<EmbedTokenResponse>> {
+    if !(anonymous && anonymous_apps_confined_away()) {
+        return Ok(None);
     }
-    let app_id = match ANONYMOUS_APP_PAGES.get(path) {
-        Some((at, v)) if at.elapsed() < ANONYMOUS_APP_PAGE_TTL => v,
-        _ => match crate::apps::anonymous_app_page_id(db, path).await {
-            Ok(v) => {
-                ANONYMOUS_APP_PAGES.insert(path.to_string(), (Instant::now(), v));
-                v
-            }
-            Err(e) => {
-                tracing::warn!("could not look up the app behind {path}: {e:#}");
-                return None;
-            }
-        },
-    }?;
-    if PUBLIC_APP_REDIRECT_MAX_APP_ID.is_none_or(|max| app_id <= max) {
-        let scheme = if windmill_common::BASE_URL.load().starts_with("http://") {
-            "http"
-        } else {
-            "https"
-        };
-        // Only a host on a non-default port carries one, and then both names share it.
-        let port = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get(http::header::HOST))
-            .and_then(|h| h.to_str().ok()?.split(',').next()?.trim().rsplit_once(':'))
-            .map(|(_, p)| format!(":{p}"))
-            .unwrap_or_default();
-        let path_and_query = uri.path_and_query().map_or(path, |pq| pq.as_str());
-        let location = format!("{scheme}://{public_domain}{port}{path_and_query}");
-        return Some(
-            Response::builder()
-                .status(StatusCode::FOUND)
-                .header(http::header::LOCATION, location)
-                .header(http::header::CACHE_CONTROL, "no-store")
-                .body(Body::empty())
-                .unwrap(),
-        );
+    if !PUBLIC_APP_REDIRECT_MAX_APP_ID.is_none_or(|max| app_id <= max) {
+        return Err(Error::NotFound("App not found".to_string()));
     }
-    Some(
-        Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(http::header::CACHE_CONTROL, "no-store")
-            .body(Body::from("Not found"))
-            .unwrap(),
-    )
+    Ok(Some(EmbedTokenResponse {
+        moved_to: anonymous_app_domain().map(str::to_string),
+        ..Default::default()
+    }))
 }
 
 fn is_public_route_whitelisted(path: &str) -> bool {

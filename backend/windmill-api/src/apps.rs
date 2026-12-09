@@ -2002,6 +2002,7 @@ pub async fn build_embed_token_response(
         sdk_scopes,
         viewer_email,
         icon,
+        moved_to: None,
     })
 }
 
@@ -2107,7 +2108,7 @@ pub struct EmbedTokenQuery {
     pub sdk_consent: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct EmbedTokenResponse {
     /// Narrowly-scoped token for the iframe. `None` for fully anonymous access
     /// (the iframe then calls the public endpoints anonymously).
@@ -2147,6 +2148,10 @@ pub struct EmbedTokenResponse {
     /// The app's icon, an image with its data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
+    /// The domain this anonymous app moved to, when asked for off it: the response then carries
+    /// nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 /// Mint a short-lived, narrowly-scoped embed token for `app_path` when a caller
@@ -2248,6 +2253,7 @@ pub async fn mint_app_embed_token(
         sdk_scopes: None,
         viewer_email: None,
         icon: None,
+        moved_to: None,
     })
 }
 
@@ -2328,7 +2334,11 @@ async fn get_app_embed_token(
     // whose stored policy predates newer required fields must still resolve to
     // its (unsandboxed) render here rather than erroring out of the viewer.
     let policy = parse_embed_policy(&policy_str)?;
-    crate::public_app_layer::refuse_anonymous_app_off_public_domain(policy.anonymous_execution)?;
+    if let Some(resp) =
+        crate::public_app_layer::anonymous_app_moved(policy.anonymous_execution, id)?
+    {
+        return Ok(Json(resp));
+    }
 
     let authed_for_token = if policy.anonymous_execution {
         // Anonymous app: still mint a scoped token if the viewer happens to be
@@ -2449,53 +2459,6 @@ async fn get_app_embed_token_for_path(
     // of a response it asks for again on every token refresh.
     resp.icon = None;
     Ok(Json(resp))
-}
-
-/// The id of the anonymous app the public page at `page_path` shows, if it shows one.
-/// `page_path` is `/public/<workspace>/<secret>/...` or `/a/<workspace>/<custom path>`: anonymous
-/// apps are confined only on the cloud, where custom paths always carry the workspace.
-pub async fn anonymous_app_page_id(db: &DB, page_path: &str) -> Result<Option<i64>> {
-    let row = if let Some(rest) = page_path.strip_prefix("/public/") {
-        let mut segments = rest.split('/');
-        let (Some(w_id), Some(secret)) = (segments.next(), segments.next()) else {
-            return Ok(None);
-        };
-        let Ok(id) = get_id_from_secret(db, w_id, secret.to_string(), None).await else {
-            return Ok(None);
-        };
-        sqlx::query!(
-            "SELECT app.id, app.policy->>'execution_mode' AS mode
-             FROM app WHERE app.id = $1 AND app.workspace_id = $2",
-            id,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?
-        .map(|r| (r.id, r.mode))
-    } else if let Some(rest) = page_path.strip_prefix("/a/") {
-        let Some((w_id, custom_path)) = rest.split_once('/') else {
-            return Ok(None);
-        };
-        // The page reads a last segment as a credential (`<custom path>/<jwt>`), so the path
-        // without it is tried after the whole one.
-        let shorter = custom_path.rsplit_once('/').map(|(p, _)| p);
-        sqlx::query!(
-            "SELECT app.id, app.policy->>'execution_mode' AS mode FROM app
-             WHERE app.workspace_id = $1 AND (app.custom_path = $2 OR app.custom_path = $3)
-             ORDER BY app.custom_path = $2 DESC LIMIT 1",
-            w_id,
-            custom_path,
-            shorter
-        )
-        .fetch_optional(db)
-        .await?
-        .map(|r| (r.id, r.mode))
-    } else {
-        None
-    };
-    Ok(row
-        .filter(|(_, mode)| mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()))
-        .map(|(id, _)| id))
 }
 
 async fn get_id_from_secret(

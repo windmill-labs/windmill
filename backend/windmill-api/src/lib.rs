@@ -1349,8 +1349,7 @@ pub async fn run_server(
             "Public app domain filter enabled for domain: {domain}, anonymous apps confined to it: {}",
             windmill_common::apps::anonymous_app_domain().is_some()
         );
-        app.layer(axum::middleware::from_fn_with_state(
-            db.clone(),
+        app.layer(axum::middleware::from_fn(
             public_app_layer::public_app_domain_filter,
         ))
     } else {
