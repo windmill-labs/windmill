@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { page } from '$app/state'
 
 	import { UserService, WorkspaceService } from '$lib/gen'
@@ -86,7 +87,7 @@
 			goto(rd ?? '/')
 		} else {
 			let workspaceTarget = parseQueryParams(rd ?? undefined)['workspace']
-			if (rd && workspaceTarget) {
+			if (rd && isWorkspaceId(workspaceTarget)) {
 				$workspaceStore = workspaceTarget
 				goto(rd)
 				return

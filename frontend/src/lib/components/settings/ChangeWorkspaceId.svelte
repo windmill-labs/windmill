@@ -44,7 +44,7 @@
 
 			sendUserToast(`Moved workspace to ${newName}. Old workspace archived. Reloading...`)
 			await new Promise((resolve) => setTimeout(resolve, 1000))
-			window.location.href = '/workspace_settings?tab=general&workspace=' + newId
+			window.location.href = '/workspace_settings?tab=general&workspace=' + encodeURIComponent(newId)
 		} catch (err) {
 			sendUserToast(`Error renaming workspace: ${err}`, true)
 		} finally {

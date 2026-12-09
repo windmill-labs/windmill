@@ -16,6 +16,7 @@ export { sendUserToast }
 import type { AnyMeltElement } from '@melt-ui/svelte'
 import type { TriggerKind } from './components/triggers'
 import { stateSnapshot } from './svelte5Utils.svelte'
+import { apiPath } from './apiPathParams'
 
 export namespace OpenApi {
 	export enum OpenApiVersion {
@@ -1954,7 +1955,7 @@ export function s3ImagePreviewUrl(
 	workspace: string,
 	s3object: { s3: string; storage?: string }
 ): string {
-	let url = `/api/w/${workspace}/job_helpers/load_image_preview?file_key=${encodeURIComponent(s3object.s3)}`
+	let url = apiPath`/api/w/${workspace}/job_helpers/load_image_preview?file_key=${encodeURIComponent(s3object.s3)}`
 	if (s3object.storage) url += `&storage=${s3object.storage}`
 	return url
 }

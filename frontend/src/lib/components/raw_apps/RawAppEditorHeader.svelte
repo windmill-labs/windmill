@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { itemRoute } from '$lib/itemPath'
 	import { deployAsksOnBehalfOf } from '$lib/components/itemSettings/onBehalfOf'
 	import {
 		fetchDeployedAccessMode,
@@ -312,7 +313,7 @@
 			return
 		}
 		if (onOpenFork) onOpenFork(forkPath)
-		else if (tab) tab.location.href = `/apps_raw/edit/${forkPath}?workspace=${workspace}`
+		else if (tab) tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
 	}
 
 	$effect(() => {

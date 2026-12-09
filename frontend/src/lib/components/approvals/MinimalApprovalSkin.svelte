@@ -25,7 +25,7 @@
 		isLocked: boolean
 		isSelfApprovalBypass: boolean
 		isWorkspaceMember: boolean
-		runDetailsHref: string
+		runDetailsHref: string | undefined
 		rd: string
 		onApprove: () => void
 		onReject: (reason: string | undefined) => void

@@ -23,6 +23,7 @@
 	} from '$lib/utils/downloadFile'
 	import { sendUserToast } from '$lib/toast'
 	import { appendViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import { Badge, Button, Drawer, DrawerContent } from './common'
 	import {
 		ClipboardCopy,
@@ -218,7 +219,7 @@
 	// (editor/preview) it uses the viewer-scoped `job_helpers/load_image_preview`.
 	function s3DisplayUrl(s3object: { s3: string; storage?: string; presigned?: string }): string {
 		if (!appPath) return s3ImagePreviewUrl(workspaceId ?? '', s3object)
-		let url = `/api/w/${workspaceId}/apps_u/download_s3_file/${appPath}?s3=${encodeURIComponent(s3object.s3)}`
+		let url = apiPath`/api/w/${workspaceId}/apps_u/download_s3_file/${appPath}?s3=${encodeURIComponent(s3object.s3)}`
 		if (s3object.storage) {
 			url += `&storage=${s3object.storage}`
 		}
@@ -291,8 +292,8 @@
 		workspaceId && jobId
 			? appendViewToken(
 					nodeId
-						? `/w/${workspaceId}/jobs/result_by_id/${jobId}/${nodeId}`
-						: `/w/${workspaceId}/jobs_u/completed/get_result/${jobId}`
+						? apiPath`/w/${workspaceId}/jobs/result_by_id/${jobId}/${nodeId}`
+						: apiPath`/w/${workspaceId}/jobs_u/completed/get_result/${jobId}`
 				)
 			: undefined
 	)
@@ -391,7 +392,7 @@
 	): Promise<ResultShape | undefined> {
 		const query = jsonPath ? `?json_path=${jsonPath}` : ''
 		const r = await fetchViaClient(
-			appendViewToken(`/w/${workspace}/jobs_u/completed/get_result_shape/${id}${query}`)
+			appendViewToken(apiPath`/w/${workspace}/jobs_u/completed/get_result_shape/${id}` + query)
 		)
 		return r.ok ? r.json() : undefined
 	}

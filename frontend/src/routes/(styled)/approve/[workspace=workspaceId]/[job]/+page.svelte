@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { runPageHref } from '$lib/itemPath'
 	import { type Job, JobService } from '$lib/gen'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
@@ -157,7 +158,8 @@
 	// approver this link serves, leaving `job` undefined — and `page.params.job` is the
 	// flow id the token is minted for anyway.
 	let runDetailsHref = $derived.by(() => {
-		let url = `/run/${page.params.job}?workspace=${page.params.workspace}`
+		let url = runPageHref(page.params.job ?? '', page.params.workspace)
+		if (!url) return undefined
 		if (approvalInfo?.view_token) {
 			url += `&view_token=${encodeURIComponent(approvalInfo.view_token)}`
 		}

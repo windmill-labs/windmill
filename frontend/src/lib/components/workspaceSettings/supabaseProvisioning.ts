@@ -6,6 +6,7 @@
  * access token.
  */
 
+import { apiPath } from '$lib/apiPathParams'
 import { DEFAULT_SSLMODE } from '$lib/utils/postgresConnectionString'
 import { oauthStore } from '$lib/stores'
 import { get } from 'svelte/store'
@@ -101,7 +102,7 @@ export async function listSupabaseProjects(token: string): Promise<SupabaseProje
 /** Plan of one organization, which the list endpoint does not carry. */
 export async function getSupabaseOrgPlan(token: string, slug: string): Promise<string | undefined> {
 	try {
-		const res = await fetch(`/api/oauth/get_supabase_org/${slug}`, {
+		const res = await fetch(apiPath`/api/oauth/get_supabase_org/${slug}`, {
 			headers: headers(token)
 		})
 		if (!res.ok) return undefined
@@ -184,7 +185,7 @@ export async function waitUntilSupabaseHealthy(
  * that landed on another one, and the resulting resource never connects.
  */
 export async function getSupabasePooler(token: string, projectId: string): Promise<SupabasePooler> {
-	const res = await fetch(`/api/oauth/get_supabase_pooler/${projectId}`, {
+	const res = await fetch(apiPath`/api/oauth/get_supabase_pooler/${projectId}`, {
 		headers: headers(token)
 	})
 	const configs: SupabasePooler[] = await unwrap(res, 'Could not read the connection details')

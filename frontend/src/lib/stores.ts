@@ -17,6 +17,7 @@ import { getLocalSetting, type StateStore } from './utils'
 import { capabilitiesIn } from './roleCapabilities'
 import { createState } from './svelte5Utils.svelte'
 import { DEFAULT_HUB_BASE_URL } from './hub'
+import { isWorkspaceId } from './utils/workspaceId'
 import type { DbManagerUriState } from './components/dbManagerDrawerModel.svelte'
 
 export interface UserExt {
@@ -65,7 +66,8 @@ const persistedWorkspace = BROWSER && getWorkspaceFromStorage()
 
 export function getWorkspaceFromStorage(): string | undefined {
 	try {
-		return sessionStorage.getItem('workspace') ?? localStorage.getItem('workspace') ?? undefined
+		const stored = sessionStorage.getItem('workspace') ?? localStorage.getItem('workspace')
+		return isWorkspaceId(stored) ? stored : undefined
 	} catch (e) {
 		console.error('error interacting with local storage', e)
 	}
@@ -93,9 +95,23 @@ export const workspaceUsageStore = writable<number | undefined>(undefined)
 export const initialArgsStore = writable<any>(undefined)
 export const oauthStore = writable<TokenResponse | undefined>(undefined)
 export const userStore = writable<UserExt | undefined>(undefined)
-export const workspaceStore = writable<string | undefined>(
-	persistedWorkspace ? String(persistedWorkspace) : undefined
-)
+export const workspaceStore = workspaceIdStore(persistedWorkspace || undefined)
+
+/** A store that only ever holds `undefined` or a well-formed workspace id: a malformed value set
+ * from a URL, storage or a message is ignored and the current workspace is kept. */
+function workspaceIdStore(initial: string | undefined) {
+	const store = writable<string | undefined>(initial)
+	const set = (value: string | undefined) => {
+		if (value === undefined || value === null || value === '') store.set(undefined)
+		else if (isWorkspaceId(value)) store.set(value)
+		else console.warn('Ignoring a value that is not a workspace id')
+	}
+	return {
+		subscribe: store.subscribe,
+		set,
+		update: (fn: (value: string | undefined) => string | undefined) => set(fn(get(store)))
+	}
+}
 export const defaultScripts = writable<WorkspaceDefaultScripts | undefined>(undefined)
 export const dbClockDrift = writable<number | undefined>(undefined)
 // `undefined` until the active workspace's tier is known — a tier belongs to a
@@ -132,9 +148,7 @@ export function needsSuperAdminFor(workspace: string): boolean {
 export const NON_MEMBER_USERNAME = 'superadmin'
 export const superadmin = writable<string | false | undefined>(undefined)
 export const devopsRole = writable<string | false | undefined>(undefined)
-export const lspTokenStore = writable<{ workspace: string; token: string } | undefined>(
-	undefined
-)
+export const lspTokenStore = writable<{ workspace: string; token: string } | undefined>(undefined)
 export const hubBaseUrlStore = writable<string>(DEFAULT_HUB_BASE_URL)
 // Whether the store above is the instance's answer or still the default it was seeded with.
 // It reads as the public hub either way, which is fine for a link and wrong for anything
