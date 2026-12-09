@@ -7,7 +7,12 @@
 	import { Loader2 } from 'lucide-svelte'
 	import { page } from '$app/state'
 	import { urlParamsToObject } from '$lib/utils'
-	import { postToOpener, sendOAuthChannel } from '$lib/oauthChannel'
+	import {
+		CONNECT_ERROR_CHANNEL,
+		postErrorToOpener,
+		postToOpener,
+		sendOAuthChannel
+	} from '$lib/oauthChannel'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
 	import { decodeNativeOAuthState } from '$lib/components/triggers/native/utils'
 
@@ -70,6 +75,11 @@
 		if (postToOpener(message, openerOrigin)) {
 			close()
 		} else if (await sendOAuthChannel(channel, message)) {
+			close()
+		} else if (
+			message.type === 'error' &&
+			(postErrorToOpener(message) || (await sendOAuthChannel(CONNECT_ERROR_CHANNEL, message)))
+		) {
 			close()
 		} else {
 			undelivered = message

@@ -13,6 +13,13 @@ const CHANNEL_ID = /^[A-Za-z0-9-]{8,64}$/
 /** Workspace-app connects build their URL server-side and cannot carry a nonce. */
 export const NATIVE_OAUTH_CHANNEL = 'native-connect'
 
+/**
+ * Where a failed resource connect answers when it cannot name its channel: the server returns
+ * the channel only with a success. Every window waiting on a resource connect listens here
+ * too; only `{ type: 'error' }` is sent on it.
+ */
+export const CONNECT_ERROR_CHANNEL = 'connect-error'
+
 export function newOAuthChannel(): string {
 	return randomSecret(16)
 }
@@ -72,6 +79,18 @@ export function postToOpener(message: unknown, openerOrigin?: string | null): bo
 	const target = sameOrigin ? window.location.origin : openerOrigin
 	if (!target) return false
 	opener.postMessage(message, target)
+	return true
+}
+
+/**
+ * Tells the opener a connect failed when `postToOpener` cannot reach it: a failure never
+ * returns the confirmed opener origin, and an opener left unaware stays on its waiting step.
+ * Only `{ type: 'error' }` may take this path; it carries no credentials.
+ */
+export function postErrorToOpener(message: { type: 'error'; error: string }): boolean {
+	const opener = window.opener as Window | null
+	if (!opener || opener.closed) return false
+	opener.postMessage({ type: 'error', error: message.error }, '*')
 	return true
 }
 
