@@ -181,6 +181,13 @@ silently renaming the step. A minted URL only resumes while its own step is awai
 approval; used at any other moment it is rejected rather than resuming the wrong one. `getResumeUrls()` / `get_resume_urls()` still works but signs a
 random nonce, so its URLs are not tied to any particular approval step.
 
+Only `approvalPage` enforces `selfApproval: false` / `self_approval=False`: `resume` and
+`cancel` are standalone capability URLs that resume or cancel the step for whoever holds
+them, and the step result that holds them is readable by anyone who can view the run. With
+`selfApproval: false`, send `approvalPage` to approvers rather than `resume` / `cancel` (the
+examples above assume no approval conditions), and keep `resume` / `cancel` for programmatic
+callers. `approvalPage` is not bound to one step: it acts on whichever approval is pending.
+
 `selfApproval: false` and `self_approval=False` are Enterprise-only approval behavior. Do not use them unless the user asks for that behavior.
 
 ## Error Handling
