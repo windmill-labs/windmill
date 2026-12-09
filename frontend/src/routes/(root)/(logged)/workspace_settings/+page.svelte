@@ -1653,16 +1653,29 @@
 	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups))
 	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
-	async function handleSearchSelect(item: SearchableSettingItem) {
-		await goto(tabHref(item.tabId))
-		if (!item.settingKey) return
+	let highlighted: Element | undefined
+	function clearSearchHighlight() {
 		clearTimeout(scrollTimeout)
 		clearTimeout(highlightTimeout)
+		highlighted?.classList.remove('setting-highlight')
+		highlighted = undefined
+	}
+	async function handleSearchSelect(item: SearchableSettingItem) {
+		clearSearchHighlight()
+		await goto(tabHref(item.tabId))
+		if (!item.settingKey) return
 		await tick()
-		// Sections mount some blocks only once their data loads (pending invites, AI overrides), so
-		// keep looking for a while; a block that never appears leaves the section open at its top.
-		const deadline = Date.now() + 3000
+		// The unsaved-changes modal holds the navigation until the user answers it, so wait for the
+		// section to be on screen before the 3s allowed for blocks that mount once their data loads
+		// (pending invites, AI overrides). A block that never appears leaves the section at its top.
+		const tabDeadline = Date.now() + 60_000
+		let deadline: number | undefined
 		const reveal = () => {
+			if ($page.url.searchParams.get('tab') !== item.tabId) {
+				if (Date.now() < tabDeadline) scrollTimeout = setTimeout(reveal, 100)
+				return
+			}
+			deadline ??= Date.now() + 3000
 			const el = document.querySelector(`[data-setting-key="${item.settingKey}"]`)
 			if (!el) {
 				if (Date.now() < deadline) scrollTimeout = setTimeout(reveal, 100)
@@ -1670,14 +1683,12 @@
 			}
 			el.scrollIntoView({ behavior: 'smooth', block: 'center' })
 			el.classList.add('setting-highlight')
-			highlightTimeout = setTimeout(() => el.classList.remove('setting-highlight'), 2500)
+			highlighted = el
+			highlightTimeout = setTimeout(clearSearchHighlight, 2500)
 		}
 		scrollTimeout = setTimeout(reveal, 100)
 	}
-	onDestroy(() => {
-		clearTimeout(scrollTimeout)
-		clearTimeout(highlightTimeout)
-	})
+	onDestroy(clearSearchHighlight)
 	const pagedLayout = $derived(layoutWidth < 768 && !showYaml && visibleSections.length > 1)
 	// The URL says which page is on screen, so the browser's back button returns to the list and
 	// a link to a section opens on it. Wide, a missing `tab` still means the default section.
