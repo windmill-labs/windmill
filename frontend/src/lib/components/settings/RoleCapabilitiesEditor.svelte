@@ -14,11 +14,13 @@
 		capabilitiesError,
 		isEmptyPatch,
 		pickingWays,
+		picksScripts,
 		resolveCapabilities,
 		VISIBILITY_KEYS
 	} from '$lib/workspaceRoles'
 	import { RotateCcw } from 'lucide-svelte'
 	import RoleHubAccess from './RoleHubAccess.svelte'
+	import type { Snippet } from 'svelte'
 
 	interface Props {
 		/** The layer an unset field falls through to. */
@@ -157,82 +159,104 @@
 	]
 </script>
 
-{#snippet status(path: string)}
-	<div class="flex items-center justify-end gap-1 w-32 shrink-0">
-		{#if isSet(path)}
-			<Badge color="blue" verySmall>{setText}</Badge>
-			<Button
-				variant="subtle"
-				unifiedSize="xs"
-				iconOnly
-				startIcon={{ icon: RotateCcw }}
-				title="Reset to the {baseName} value"
-				aria-label="Reset to the {baseName} value"
-				{disabled}
-				onclick={() => update(path, undefined)}
-			/>
-		{:else if unknownBase.includes(path)}
-			<span class="text-2xs text-hint text-right">{inheritedText}, shown after saving</span>
-		{:else}
-			<span class="text-2xs text-hint">{inheritedText}</span>
-		{/if}
+{#snippet line(
+	label: string,
+	description: string | undefined,
+	control: Snippet,
+	set: boolean,
+	reset: () => void,
+	unknown = false
+)}
+	<div class="flex items-center gap-4">
+		<div class="flex flex-col grow min-w-0">
+			<span class="text-xs font-semibold text-emphasis">{label}</span>
+			{#if description}
+				<span class="text-2xs text-secondary">{description}</span>
+			{/if}
+		</div>
+		<div class="flex justify-end w-60 shrink-0">{@render control()}</div>
+		<div class="flex items-center justify-end gap-1 w-32 shrink-0">
+			{#if set}
+				<Badge color="blue" verySmall>{setText}</Badge>
+				<Button
+					variant="subtle"
+					unifiedSize="xs"
+					iconOnly
+					startIcon={{ icon: RotateCcw }}
+					title="Reset to the {baseName} value"
+					aria-label="Reset to the {baseName} value"
+					{disabled}
+					onclick={reset}
+				/>
+			{:else if unknown}
+				<span class="text-2xs text-hint text-right">{inheritedText}, shown after saving</span>
+			{:else}
+				<span class="text-2xs text-hint">{inheritedText}</span>
+			{/if}
+		</div>
 	</div>
 {/snippet}
 
 {#snippet row(label: string, description: string | undefined, path: string)}
-	<div class="flex flex-col gap-2 py-1.5">
-		<div class="flex items-center gap-4">
-			<div class="flex flex-col grow min-w-0">
-				<span class="text-xs font-semibold text-emphasis">{label}</span>
-				{#if description}
-					<span class="text-2xs text-secondary">{description}</span>
-				{/if}
-			</div>
-			<div class="flex justify-end w-60 shrink-0">
-				{#if path === 'flows' || path === 'apps'}
-					{@const key = path as LevelKey}
-					<ToggleButtonGroup
-						noWFull
-						{disabled}
-						selected={effective[key]}
-						onSelected={(v) => update(key, v as AuthorLevel)}
-					>
-						{#snippet children({ item })}
-							<ToggleButton value="none" label="None" small {item} />
-							<ToggleButton value="compose" label="Compose" small {item} />
-							<ToggleButton
-								value="full"
-								label="Full"
-								small
-								disabled={!effective.code}
-								tooltip={effective.code ? undefined : 'Requires the code capability'}
-								{item}
-							/>
-						{/snippet}
-					</ToggleButtonGroup>
-				{:else}
-					<Toggle
-						size="xs"
-						{disabled}
-						checked={boolValue(path)}
-						on:change={(e) => update(path, e.detail)}
-					/>
-				{/if}
-			</div>
-			{@render status(path)}
-		</div>
-		{#if path === 'code' && onhubchange}
-			<RoleHubAccess
-				caps={effective}
-				{hub}
-				{savedHub}
-				inherited={inheritedHub}
-				{roleLabel}
-				{setText}
-				{inheritedText}
+	{#snippet control()}
+		{#if path === 'flows' || path === 'apps'}
+			{@const key = path as LevelKey}
+			<ToggleButtonGroup
+				noWFull
 				{disabled}
-				onchange={onhubchange}
+				selected={effective[key]}
+				onSelected={(v) => update(key, v as AuthorLevel)}
+			>
+				{#snippet children({ item })}
+					<ToggleButton value="none" label="None" small {item} />
+					<ToggleButton value="compose" label="Compose" small {item} />
+					<ToggleButton
+						value="full"
+						label="Full"
+						small
+						disabled={!effective.code}
+						tooltip={effective.code ? undefined : 'Requires the code capability'}
+						{item}
+					/>
+				{/snippet}
+			</ToggleButtonGroup>
+		{:else}
+			<Toggle
+				size="xs"
+				{disabled}
+				checked={boolValue(path)}
+				on:change={(e) => update(path, e.detail)}
 			/>
+		{/if}
+	{/snippet}
+	{#snippet hubControl()}
+		<RoleHubAccess
+			caps={effective}
+			{hub}
+			{savedHub}
+			inherited={inheritedHub}
+			{roleLabel}
+			{disabled}
+			onchange={(h) => onhubchange?.(h)}
+		/>
+	{/snippet}
+	<div class="flex flex-col gap-2 py-1.5">
+		{@render line(
+			label,
+			description,
+			control,
+			isSet(path),
+			() => update(path, undefined),
+			unknownBase.includes(path)
+		)}
+		{#if path === 'code' && onhubchange && !effective.code && picksScripts(effective)}
+			{@render line(
+				'Hub scripts',
+				'Approved Hub scripts this role can add to flows, apps, schedules and triggers. At Read, only scripts marked read-only.',
+				hubControl,
+				hub !== undefined,
+				() => onhubchange(undefined)
+			)}
 		{/if}
 	</div>
 {/snippet}

@@ -220,17 +220,6 @@ const SLACK_SCRIPT_UNAPPROVED: i32 = 990000803;
 const SLACK_VERSION_UNAPPROVED: i32 = 990000805;
 const GITHUB: i32 = 990000804;
 
-fn meta(
-    version_id: i32,
-    app: &str,
-    read_only: bool,
-    script_approved: bool,
-    version_ever_approved: bool,
-) -> serde_json::Value {
-    json!({ "version_id": version_id, "ask_id": 1, "app": app, "read_only": read_only,
-        "script_approved": script_approved, "version_ever_approved": version_ever_approved })
-}
-
 /// A role without code, where Slack is allowed at read, names Slack's approved read-only Hub scripts and
 /// nothing else, each refusal saying why; a role with nothing allowed never asks the Hub.
 #[sqlx::test(fixtures("base", "hub_grant"))]
@@ -239,11 +228,11 @@ async fn a_hub_grant_admits_approved_scripts_of_its_integration(
 ) -> anyhow::Result<()> {
     initialize_tracing().await;
     let (hub, calls) = start_stub_hub(vec![
-        meta(SLACK_READ, "Slack", true, true, true),
-        meta(SLACK_WRITE, "slack", false, true, true),
-        meta(SLACK_SCRIPT_UNAPPROVED, "slack", true, false, true),
-        meta(SLACK_VERSION_UNAPPROVED, "slack", true, true, false),
-        meta(GITHUB, "github", true, true, true),
+        hub_meta(SLACK_READ, "Slack", true, true, true),
+        hub_meta(SLACK_WRITE, "slack", false, true, true),
+        hub_meta(SLACK_SCRIPT_UNAPPROVED, "slack", true, false, true),
+        hub_meta(SLACK_VERSION_UNAPPROVED, "slack", true, true, false),
+        hub_meta(GITHUB, "github", true, true, true),
     ])
     .await;
     let server = ApiServer::start(db.clone()).await?;

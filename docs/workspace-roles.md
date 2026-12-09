@@ -61,6 +61,10 @@ What the role allows, when it lacks `code`:
   capability that picks scripts with nothing set, which is how a new role switched to Compose gets
   every integration.
 
+In the editors, an integration picked by hand is stored even at the `*` level, so a later change
+of the default leaves it where it was; only its reset (or the bulk "Use default") drops the key so
+it follows `*` again. A list that is only `{"*": "write"}` is saved as `"all"`.
+
 The rule reads it through `caller_hub_allowance`, from the role caches. It is not a capability:
 only this rule reads it.
 

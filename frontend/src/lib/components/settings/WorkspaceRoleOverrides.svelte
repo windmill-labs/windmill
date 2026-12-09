@@ -7,8 +7,6 @@
 	import {
 		WorkspaceService,
 		type EffectiveRole,
-		type RoleHub,
-		type McpRoleSetting,
 		type RoleCapabilities,
 		type RoleOverride,
 		type RoleOverrides,
@@ -182,14 +180,10 @@
 		draft.set(name, { ...(draft.get(name) ?? {}), capabilities })
 	}
 
-	function setHub(name: string, hub: RoleHub | undefined) {
-		const { hub: _, ...rest } = draft.get(name) ?? {}
-		draft.set(name, hub ? { ...rest, hub } : rest)
-	}
-
-	function setMcp(name: string, mcp: McpRoleSetting | undefined) {
-		const { mcp: _, ...rest } = draft.get(name) ?? {}
-		draft.set(name, mcp ? { ...rest, mcp } : rest)
+	/** Sets or, with `undefined`, drops one of a role's settings that follow the instance when unset. */
+	function setSetting<K extends 'hub' | 'mcp'>(name: string, key: K, value: RoleOverride[K]) {
+		const { [key]: _, ...rest } = draft.get(name) ?? {}
+		draft.set(name, value ? { ...rest, [key]: value } : rest)
 	}
 
 	/** Whether saving makes `run` of `name` fall back to an unknown instance value. */
@@ -249,11 +243,12 @@
 	{@const caps = effectiveFor(name)}
 	{@const overridden = Object.hasOwn(cleanedDraft, name)}
 	{@const frozen = !role && !data?.custom_roles_enabled}
+	{@const label = draft.get(name)?.label?.trim() || role?.label || name}
 	<div class="flex flex-col rounded-md border bg-surface-tertiary">
 		<div class="flex items-center gap-2 p-2">
 			<div class="flex flex-col w-40 shrink-0 min-w-0">
 				<span class="text-xs font-semibold text-emphasis truncate">
-					{draft.get(name)?.label?.trim() || role?.label || name}
+					{label}
 				</span>
 				<span class="text-2xs text-secondary font-mono truncate">{name}</span>
 			</div>
@@ -337,8 +332,8 @@
 					inheritedHub={role && data && Object.hasOwn(data.instance_hub, name)
 						? data.instance_hub[name]
 						: undefined}
-					roleLabel={draft.get(name)?.label?.trim() || role?.label || name}
-					onhubchange={(h) => setHub(name, h)}
+					roleLabel={label}
+					onhubchange={(h) => setSetting(name, 'hub', h)}
 				/>
 				<!-- Frozen exactly where the capabilities above are: a workspace-only role without a
 					license. -->
@@ -351,7 +346,7 @@
 					inherits={!!role}
 					{workspace}
 					{frozen}
-					onchange={(mcp) => setMcp(name, mcp)}
+					onchange={(mcp) => setSetting(name, 'mcp', mcp)}
 				/>
 			</div>
 		{/if}

@@ -1190,6 +1190,18 @@ pub fn parse_dedicated_worker_line(line: &str) -> DedicatedWorkerResult {
     DedicatedWorkerResult::Other(line.to_string())
 }
 
+/// One version's row for [`start_stub_hub`], as the Hub's `GET /scripts/access_meta` returns it.
+pub fn hub_meta(
+    version_id: i32,
+    app: &str,
+    read_only: bool,
+    script_approved: bool,
+    version_ever_approved: bool,
+) -> serde_json::Value {
+    serde_json::json!({ "version_id": version_id, "ask_id": 1, "app": app, "read_only": read_only,
+        "script_approved": script_approved, "version_ever_approved": version_ever_approved })
+}
+
 /// A Hub serving `GET /scripts/access_meta` from `rows`, each a version's metadata, and for every
 /// script a bash one echoing the Hub's URL, set as the instance's Hub. Returns its URL and the
 /// number of lookups it served.

@@ -1,20 +1,21 @@
 <script lang="ts">
-	import { Alert, Button, Skeleton } from '$lib/components/common'
+	import { Alert, Badge, Button, Skeleton } from '$lib/components/common'
 	import Checkbox from '$lib/components/common/checkbox/Checkbox.svelte'
 	import { MultiSelection } from '$lib/components/common/table/multiSelection.svelte'
 	import SelectableIcon from '$lib/components/common/table/SelectableIcon.svelte'
+	import { fromInteractiveChild } from '$lib/components/common/table/rowSelection'
 	import SelectionBar from '$lib/components/common/table/SelectionBar.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import IconedResourceType from '$lib/components/IconedResourceType.svelte'
-	import { listHubIntegrationsShared } from '$lib/components/displayNameLoaders'
+	import { listHubIntegrationNames } from '$lib/components/displayNameLoaders'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
-	import { disableHubStore, hubBaseUrlStore } from '$lib/stores'
+	import { hubBaseUrlStore } from '$lib/stores'
 	import type { HubAccess, HubAccessList } from '$lib/gen'
 	import { HUB_DEFAULT_KEY, hubLevel } from '$lib/workspaceRoles'
-	import { ChevronDown, ExternalLink } from 'lucide-svelte'
+	import { ChevronDown, ExternalLink, RotateCcw } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { untrack, type Snippet } from 'svelte'
 
@@ -29,19 +30,15 @@
 
 	let { value, saved, onchange, actions }: Props = $props()
 
-	/** The Hub's integrations, lowercased as the server reads the list and the Hub's integration
-	 *  page its slug: the Hub can hold both `Slack` and `slack`. */
 	let hubNames: Set<string> = $state(new Set())
-	let loading = $state(!$disableHubStore)
-	let hubUnavailable = $state($disableHubStore)
-	if (!$disableHubStore) {
-		listHubIntegrationsShared()
-			.then(
-				(i) => (hubNames = new Set(i.map((e) => e.name.toLowerCase()))),
-				() => (hubUnavailable = true)
-			)
-			.finally(() => (loading = false))
-	}
+	let loading = $state(true)
+	let hubUnavailable = $state(false)
+	listHubIntegrationNames()
+		.then(
+			(names) => (hubNames = new Set(names)),
+			() => (hubUnavailable = true)
+		)
+		.finally(() => (loading = false))
 
 	// A listed integration shows even if the Hub is down or no longer has it. The saved ones come
 	// first, and a row does not move while its level changes.
@@ -121,22 +118,15 @@
 		return levels.size === 1 ? [...levels][0] : undefined
 	})
 
-	// A row set to the level of the other integrations follows it from then on.
-	function apply(names: string[], to: HubAccess) {
+	// A row picked by hand keeps its level even when it equals the default, so changing the
+	// default later leaves it alone; only `useDefault` makes it follow again.
+	function put(names: string[], to?: HubAccess) {
 		const copy: HubAccessList = { ...value }
-		for (const n of names) {
-			if (to === otherLevel) delete copy[n]
-			else copy[n] = to
-		}
+		for (const n of names) to === undefined ? delete copy[n] : (copy[n] = to)
 		onchange(copy)
 	}
-
-	function applyOther(to: HubAccess) {
-		const copy: HubAccessList = { ...value }
-		if (to === 'none') delete copy[HUB_DEFAULT_KEY]
-		else copy[HUB_DEFAULT_KEY] = to
-		onchange(copy)
-	}
+	const useDefault = (names: string[]) => put(names)
+	const isSet = (name: string) => Object.hasOwn(value, name)
 
 	const changes = $derived.by(() => {
 		const names = all.map(({ name }) => name)
@@ -217,8 +207,10 @@
 
 	<div class="flex items-center gap-3 px-3 py-1.5 rounded-md border border-border-light">
 		<div class="grow min-w-0 flex flex-col">
-			<span class="text-xs font-semibold text-emphasis">Every other integration</span>
-			<span class="text-2xs text-secondary">Including those the Hub adds later</span>
+			<span class="text-xs font-semibold text-emphasis">Default level</span>
+			<span class="text-2xs text-secondary">
+				Every integration not set here, including those the Hub adds later
+			</span>
 		</div>
 		{#if otherLevel !== savedLevel(HUB_DEFAULT_KEY)}
 			<span class="shrink-0 text-2xs text-secondary" title="Saved value">
@@ -227,12 +219,20 @@
 		{/if}
 		<ToggleButtonGroup
 			noWFull
-			bind:selected={() => otherLevel, (v) => v !== otherLevel && applyOther(v as HubAccess)}
+			bind:selected={
+				() => otherLevel,
+				(v) =>
+					v !== otherLevel && put([HUB_DEFAULT_KEY], v === 'none' ? undefined : (v as HubAccess))
+			}
 		>
 			{#snippet children({ item })}
 				{@render levelButtons(item)}
 			{/snippet}
 		</ToggleButtonGroup>
+		<!-- Same width as the rows' status column, so the buttons line up. -->
+		<div class="w-24 shrink-0 text-right text-2xs text-hint">
+			{#if !loading}{all.filter(({ name }) => !isSet(name)).length} follow it{/if}
+		</div>
 	</div>
 
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -265,7 +265,7 @@
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
 				bind:this={listEl}
-				class={twMerge('grow min-h-0 overflow-y-auto', selection.active ? 'pb-14' : '')}
+				class="grow min-h-0 overflow-y-auto"
 				tabindex={0}
 				aria-label="Integrations"
 				onkeydown={(e) => {
@@ -299,9 +299,8 @@
 								)}
 								onclick={(e) => {
 									// As on Home: in selection mode the row toggles, but not through its controls.
-									if (!selection.active) return
-									if ((e.target as HTMLElement).closest('a, button, input')) return
-									selection.toggle(name, e.shiftKey)
+									if (selection.active && !fromInteractiveChild(e))
+										selection.toggle(name, e.shiftKey)
 								}}
 							>
 								<SelectableIcon rowSelection={selection.rowSelection(name)}>
@@ -336,13 +335,29 @@
 									<ToggleButtonGroup
 										noWFull
 										bind:selected={
-											() => level(name), (v) => v !== level(name) && apply([name], v as HubAccess)
+											() => level(name), (v) => v !== level(name) && put([name], v as HubAccess)
 										}
 									>
 										{#snippet children({ item })}
 											{@render levelButtons(item)}
 										{/snippet}
 									</ToggleButtonGroup>
+								</div>
+								<div class="flex items-center justify-end gap-1 w-24 shrink-0">
+									{#if isSet(name)}
+										<Badge color="blue" verySmall>Set here</Badge>
+										<Button
+											variant="subtle"
+											unifiedSize="xs"
+											iconOnly
+											startIcon={{ icon: RotateCcw }}
+											title="Use the default level"
+											aria-label="Use the default level"
+											onclick={() => useDefault([name])}
+										/>
+									{:else}
+										<span class="text-2xs text-hint">Default</span>
+									{/if}
 								</div>
 							</div>
 						{:else}
@@ -366,9 +381,18 @@
 					<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
 					<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
 						{#snippet children({ item })}
-							{@render levelButtons(item, (to) => apply(selected, to))}
+							{@render levelButtons(item, (to) => put(selected, to))}
 						{/snippet}
 					</ToggleButtonGroup>
+					<Button
+						variant="subtle"
+						unifiedSize="sm"
+						startIcon={{ icon: RotateCcw }}
+						disabled={!selected.some(isSet)}
+						onclick={() => useDefault(selected)}
+					>
+						Use default
+					</Button>
 				</SelectionBar>
 			{/if}
 		</div>

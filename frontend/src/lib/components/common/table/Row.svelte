@@ -8,7 +8,7 @@
 	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Tooltip from '../../meltComponents/Tooltip.svelte'
 	import Checkbox from '../checkbox/Checkbox.svelte'
-	import type { RowSelection } from './rowSelection'
+	import { fromInteractiveChild, type RowSelection } from './rowSelection'
 	import SelectableIcon from './SelectableIcon.svelte'
 	import { HOVER_ACTIONS_CLASS, inUnruledList } from './unruledList'
 
@@ -136,12 +136,6 @@
 	// Once selection mode is on the whole card toggles, and the title stops being
 	// a link so a stray click can't navigate out of the selection.
 	const inSelectionMode = $derived(!!rowSelection?.active)
-
-	// Interactive children that handle their own activation — selecting the row on
-	// top of them would double-fire (mouse) or hijack their keyboard activation.
-	function fromInteractiveChild(e: Event): boolean {
-		return !!(e.target as HTMLElement | null)?.closest('a, button, input, [data-row-actions]')
-	}
 
 	function handleRowClick(e: MouseEvent) {
 		if (inSelectionMode) {

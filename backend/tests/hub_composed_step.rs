@@ -184,14 +184,10 @@ async fn a_hub_step_is_refused_on_a_one_connection_pool(db: Pool<Postgres>) -> a
 #[sqlx::test(fixtures("base", "hub_grant"))]
 async fn a_save_asks_the_hub_once_before_its_transaction(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
-    let meta = |id: i32, read_only: bool| {
-        json!({ "version_id": id, "ask_id": 1, "app": "Slack", "read_only": read_only,
-            "script_approved": true, "version_ever_approved": true })
-    };
     let (_, calls) = start_stub_hub(vec![
-        meta(990000821, true),
-        meta(990000822, false),
-        meta(990000823, true),
+        hub_meta(990000821, "Slack", true, true, true),
+        hub_meta(990000822, "Slack", false, true, true),
+        hub_meta(990000823, "Slack", true, true, true),
     ])
     .await;
     let authed = windmill_api_auth::ApiAuthed {
