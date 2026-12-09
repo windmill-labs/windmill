@@ -35,6 +35,58 @@ deleting one that a member, invite, auto-invite or instance group mapping still 
 and so is deleting an instance role that a workspace still overrides (the override would fall onto
 `base_for` instead of the definition it was written against).
 
+## Hub scripts
+
+A role without `code` may not name a Hub script or flow (`check_can_name_runnable`), except the
+Hub scripts its role allows (`EffectiveRole::hub_allowance`). A role carries a setting beside its
+capabilities, `hub`: `"all"` (every integration at `write`, those the Hub adds later included) or
+a list `{ <integration>: none | read | write }`, the integration being the script's `app`. The
+`*` key is the level of every integration the list does not name, those the Hub adds later
+included, so `"all"` is `{"*": "write"}`, and `none` excludes one under it. Layered like
+the MCP setting: a workspace override's list replaces the instance definition's as a
+whole, and is not license-gated (a workspace-only role's, like the role, is frozen without one).
+Keys are lowercased on read, since the Hub has both `Slack` and `slack`, and one containing `/` is
+refused, as `<integration>/<ask_id>` is reserved for per-script entries. Forks get it with the
+role overrides.
+
+What the role allows, when it lacks `code`:
+
+- nothing unless it picks scripts (`RoleCapabilities::picks_scripts`: composes flows or apps, or
+  manages schedules or triggers). A list on any other role is kept but never applies, and the
+  settings do not show it;
+- what it sets, `{}` allowing nothing;
+- nothing when no layer sets anything. Absence is closed on purpose: a role stored, applied from a
+  settings file or reconciled from an instance config written before the setting existed carries
+  none, and must not gain the Hub from that. The role editors write `"all"` when a role gains a
+  capability that picks scripts with nothing set, which is how a new role switched to Compose gets
+  every integration.
+
+In the editors, an integration picked by hand is stored even at the `*` level, so a later change
+of the default leaves it where it was; only its reset (or the bulk "Use default") drops the key so
+it follows `*` again. A list that is only `{"*": "write"}` is saved as `"all"`.
+
+The rule reads it through `caller_hub_allowance`, from the role caches. It is not a capability:
+only this rule reads it.
+
+When the role allows anything, naming `hub/<id>/…` asks the Hub (`hub_script_meta`, `GET
+{hub}/scripts/access_meta`, cached 5 minutes per version, with the private Hub's fallback to the
+public one for ids below `PRIVATE_HUB_MIN_VERSION`), and allows it when the version's `app` (from
+the Hub, never the path) is allowed at `write`, or at `read` and the script is read-only, and the
+script is approved and this version was ever approved. An approver marks the whole script read-only,
+and the Hub reports it on each of its versions; a script with no flag can write. Refused
+otherwise, saying which: integration not allowed, script can write but is allowed at read,
+version not approved or not on the Hub, or the Hub unreachable or too old to answer. A role that
+allows nothing refuses without asking. Hub flows stay code-only. The UI offers less than the server
+allows: the flow, app and schedule pickers and the AI chat (MCP instructions included) still follow
+`code` alone.
+
+A save resolves the rule before opening its transaction (`HubNaming::resolve`: the caller's role,
+what it allows and the Hub's answer for every Hub path the save may name) and only decides inside it
+(`HubNaming::check`), so an open transaction never waits on the Hub. A trigger or schedule edit
+decides on the paths it adds, which it knows only once it has locked its row. The check runs when
+a path is chosen, never when something saved fires, so a
+saved flow, trigger or schedule keeps running after an integration is withdrawn or a script unapproved.
+
 ## Runs
 
 `run` withdrawn makes a role view-only: its members see what folder and item rights grant,

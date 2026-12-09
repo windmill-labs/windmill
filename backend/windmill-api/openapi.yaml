@@ -42574,6 +42574,24 @@ components:
           description: With `runnables`, sent to the AI client when it connects, after the server's own instructions. A request to the model, not a permission.
       required: [access]
 
+    HubAccess:
+      type: string
+      enum: [none, read, write]
+      description: What a role without code may do with the Hub scripts of one integration. `read` allows only the scripts an approver marked read-only on the Hub; `write` implies `read`; `none` excludes an integration under a `*` default.
+
+    HubAccessList:
+      type: object
+      description: Hub integrations (lowercased) with the level allowed. The `*` key sets the level of every integration the list does not name, those the Hub adds later included; without it, they get nothing. A key may not contain `/`.
+      additionalProperties:
+        $ref: "#/components/schemas/HubAccess"
+
+    RoleHub:
+      description: What members of a role without `code` may use from the Hub, applied only to a role that composes flows or apps or manages schedules or triggers. `all` is every integration at `write`, those the Hub adds later included, like a list with `*` at `write`; a list allows its integrations; `{}` allows nothing. Unset falls through to the layer below, and with none set the role allows nothing.
+      oneOf:
+        - type: string
+          enum: [all]
+        - $ref: "#/components/schemas/HubAccessList"
+
     RoleDefinition:
       type: object
       description: One entry of the `workspace_roles` instance setting.
@@ -42586,6 +42604,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
       required: [name]
 
     RoleOverride:
@@ -42597,6 +42617,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
 
     RoleOverrides:
       type: object
@@ -42615,6 +42637,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilities"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
         source:
           type: string
           enum: [instance, workspace]
@@ -42636,6 +42660,11 @@ components:
           description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
           additionalProperties:
             $ref: "#/components/schemas/McpRoleSetting"
+        instance_hub:
+          type: object
+          description: The instance's own Hub setting of each role that has one. In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/RoleHub"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42644,7 +42673,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, instance_mcp, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_mcp, instance_hub, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object
