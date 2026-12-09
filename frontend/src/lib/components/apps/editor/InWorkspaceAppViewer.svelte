@@ -235,8 +235,11 @@
 			icon = asAppIcon(lite?.icon)
 			if (ownsPageHeader) {
 				void showIconInTab(icon)
-				unlinkManifest?.()
-				unlinkManifest = linkAppManifest(workspace, path, installedAppName(summary, path), icon)
+				// A read that lands after the viewer left would link a manifest nothing unlinks.
+				if (!destroyed) {
+					unlinkManifest?.()
+					unlinkManifest = linkAppManifest(workspace, path, installedAppName(summary, path), icon)
+				}
 			}
 			// Only the route's own page is a visit; a session's preview tab opens it on its own.
 			if (ownsPageHeader && recordVisit) {
