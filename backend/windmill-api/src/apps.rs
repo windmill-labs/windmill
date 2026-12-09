@@ -1128,6 +1128,40 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     try { window.parent.postMessage({ type: 'windmill:title', title: t }, '*'); } catch (_) {}
   }).observe(document.head, { childList: true, subtree: true, characterData: true });
 
+  // This origin is cross-origin to the API and sends no cookie. For a /api request
+  // that brings no credential of its own, the identity routes, which have no CORS, are
+  // answered from window.ctx. Any other one still goes out, since public routes
+  // (jobs_u, apps_u) work as is, and only a refusal is turned into an error that says why.
+  var apiOrigin = new URL(window.location.href).origin;
+  var origFetch = window.fetch;
+  function noAccess(p) {
+    return new TypeError('Windmill: this app runs sandboxed and has no API access, so ' + p +
+      ' cannot be called. Call it from a backend runnable instead, or declare ' +
+      'policy.frontend_sdk_scopes and call it through windmill-client.');
+  }
+  window.fetch = function (input, init) {
+    var req;
+    try { req = new Request(input, init); } catch (_) { return origFetch.apply(window, arguments); }
+    var url = new URL(req.url);
+    if (url.origin !== apiOrigin || url.pathname.indexOf('/api/') !== 0 ||
+        req.headers.has('Authorization') || url.searchParams.has('token')) {
+      return origFetch.call(window, req);
+    }
+    var p = url.pathname;
+    if (p === '/api/users/email' || p === '/api/users/whoami' || /^\/api\/w\/[^/]+\/users\/whoami$/.test(p)) {
+      var user = window.ctx && window.ctx.ctx;
+      if (!user) return Promise.resolve(new Response('Not logged in', { status: 401 }));
+      if (p === '/api/users/email') return Promise.resolve(new Response(user.email, { headers: { 'Content-Type': 'text/plain' } }));
+      // The global whoami names the superadmin flag `super_admin`.
+      var body = p === '/api/users/whoami' ? Object.assign({ super_admin: !!user.is_super_admin }, user) : user;
+      return Promise.resolve(new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } }));
+    }
+    return origFetch.call(window, req).then(function (r) {
+      if (r.status === 401) throw noAccess(p);
+      return r;
+    }, function () { throw noAccess(p); });
+  };
+
   // ctx handshake: the embedding parent hands us the user context (and any
   // persisted storage) before we evaluate the bundle, so `window.ctx` is set
   // synchronously when the bundle runs. The bundle <script> is injected only

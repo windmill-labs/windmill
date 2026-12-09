@@ -1,4 +1,5 @@
 import { BROWSER } from 'esm-env'
+import { isOpaqueOrigin as opaqueOrigin } from '$lib/opaqueOrigin'
 import { getContext } from 'svelte'
 import { IS_APP_PUBLIC_CONTEXT_KEY } from './types'
 
@@ -24,7 +25,7 @@ export type MarkupTrust = 'sanitize' | 'trusted' | 'approval'
  * access this gate exists to protect.
  */
 export function isOpaqueOrigin(): boolean {
-	return BROWSER && window.origin === 'null'
+	return BROWSER && opaqueOrigin()
 }
 
 /**
