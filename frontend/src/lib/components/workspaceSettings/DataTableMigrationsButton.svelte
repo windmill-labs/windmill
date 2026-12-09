@@ -594,19 +594,21 @@
 								title="View migration"
 								onclick={() => openView(m)}
 							>
-								<span class="text-sm text-primary truncate">{m.name}</span>
+								<span class="flex items-center gap-2 min-w-0">
+									<span class="text-sm text-primary truncate">{m.name}</span>
+									{#if m.modified_since_run}
+										<Badge
+											small
+											color="orange"
+											title="Its SQL has been rewritten since it ran on this data table. It is not run again."
+										>
+											modified since run
+										</Badge>
+									{/if}
+								</span>
 								<span class="text-xs text-hint">{m.timestamp}</span>
 							</button>
 							<div class="flex flex-wrap justify-end gap-1 shrink-0 max-w-48">
-								{#if m.modified_since_run}
-									<Badge
-										small
-										color="orange"
-										title="Its SQL has been rewritten since it ran on this data table. It is not run again."
-									>
-										modified since run
-									</Badge>
-								{/if}
 								{#if m.schemas}
 									{#each m.schemas as s (s)}
 										<Badge small>{s}</Badge>
