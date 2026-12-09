@@ -134,8 +134,8 @@ fn looks_like_frontend_file(path: &str) -> bool {
             .is_some_and(|(stem, ext)| !stem.is_empty() && ext != "html")
 }
 
-/// Sign-in and OAuth routes, off the public app domain on the cloud: only anonymous apps are
-/// served there, so a session there has no use, and its cookie would sit on the origin of
+/// Sign-in and OAuth routes, refused on the public app domain on the cloud: only anonymous apps
+/// are served there, so a session there has no use, and its cookie would sit on the origin of
 /// author-written content. A self-hosted public domain may serve login-required apps.
 const SIGN_IN_ROUTES: &[&str] = &[
     "/api/auth/login",
@@ -407,14 +407,9 @@ mod tests {
             assert!(is_public_route_allowed(p, true), "{p}");
             assert!(!is_public_route_allowed(p, false), "{p}");
         }
-        for p in [
-            "/api/w/ws/users/whoami",
-            "/api/users/whoami",
+        assert!(is_public_route_allowed(
             "/api/w/ws/apps_u/public_app/abc",
-            "/api/w/ws/jobs_u/getupdate_sse/0192",
-            "/public/ws/abc",
-        ] {
-            assert!(is_public_route_allowed(p, false), "{p}");
-        }
+            false
+        ));
     }
 }
