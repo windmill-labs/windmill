@@ -80,6 +80,8 @@
 	let upDraft = $state('')
 	let downDraft = $state('')
 	let saving = $state(false)
+	let upEditor = $state<SimpleEditor | undefined>()
+	let downEditor = $state<SimpleEditor | undefined>()
 
 	function openView(m: DatatableMigrationWithStatus) {
 		viewMigration = m
@@ -123,23 +125,28 @@
 	async function saveMigration() {
 		const m = viewMigration
 		if (!m) return
+		// The editors debounce their changes: take the SQL as typed, not as last synced.
+		upEditor?.flushPendingChanges()
+		downEditor?.flushPendingChanges()
+		const code_up = upDraft
 		const code_down = hasStatement(downDraft) ? downDraft : undefined
+		if (!hasStatement(code_up)) return
 		saving = true
 		try {
 			await WorkspaceService.upsertDatatableMigration({
 				workspace,
 				datatableName: datatable,
-				requestBody: { timestamp: m.timestamp, name: m.name, code_up: upDraft, code_down }
+				requestBody: { timestamp: m.timestamp, name: m.name, code_up, code_down }
 			})
 			sendUserToast('Migration saved')
 			// Before leaving edit mode: the read-only editor reads its code when it mounts.
-			viewMigration = { ...m, code_up: upDraft, code_down }
+			viewMigration = { ...m, code_up, code_down }
 			editing = false
 			await loadMigrations()
 			// Only the refreshed status: `loadMigrations` swallows its own errors, so the list may
 			// still hold the pre-save SQL.
 			const fresh = migrations.find((x) => x.timestamp === m.timestamp)
-			if (fresh) viewMigration = { ...fresh, code_up: upDraft, code_down }
+			if (fresh) viewMigration = { ...fresh, code_up, code_down }
 		} catch (e: any) {
 			sendUserToast(`Failed to save migration: ${e?.body ?? e?.message ?? e}`, true)
 		} finally {
@@ -701,7 +708,13 @@
 				{#snippet content()}
 					<TabContent value="up" class="h-80 border rounded-md overflow-hidden">
 						{#if editing}
-							<SimpleEditor class="h-full" lang="sql" bind:code={upDraft} leadingChangeSync />
+							<SimpleEditor
+								bind:this={upEditor}
+								class="h-full"
+								lang="sql"
+								bind:code={upDraft}
+								leadingChangeSync
+							/>
 						{:else}
 							<SimpleEditor
 								class="h-full"
@@ -714,7 +727,13 @@
 					<TabContent value="down" class="flex flex-col gap-2 h-80">
 						{#if editing}
 							<div class="grow min-h-0 border rounded-md overflow-hidden">
-								<SimpleEditor class="h-full" lang="sql" bind:code={downDraft} leadingChangeSync />
+								<SimpleEditor
+									bind:this={downEditor}
+									class="h-full"
+									lang="sql"
+									bind:code={downDraft}
+									leadingChangeSync
+								/>
 							</div>
 						{:else if viewMigration?.code_down}
 							<div class="grow min-h-0 border rounded-md overflow-hidden">
