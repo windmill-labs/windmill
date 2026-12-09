@@ -9593,6 +9593,35 @@ paths:
               schema:
                 $ref: "#/components/schemas/TokenResponse"
 
+  /oauth/connect_return:
+    get:
+      summary: where a failed connect's error goes back to
+      description: >
+        The result channel and opener origin of the connect the signed-in user started in
+        this browser with this state, for the callback page to report a failure to the
+        window that started it. 404 when no such connect exists.
+      operationId: connectReturn
+      tags:
+        - oauth
+      parameters:
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: where to report the connect's result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    type: string
+                  opener_origin:
+                    type: string
+
   /w/{workspace}/oauth/create_account:
     post:
       summary: create OAuth account

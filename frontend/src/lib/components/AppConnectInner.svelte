@@ -44,7 +44,6 @@
 	import { connectResultOrigin } from '$lib/cookies'
 	import {
 		clearStoredOAuthResults,
-		CONNECT_ERROR_CHANNEL,
 		listenOAuthChannel,
 		NATIVE_OAUTH_CHANNEL,
 		newOAuthChannel
@@ -730,20 +729,11 @@
 
 	function listenForResult(channel: string) {
 		closeResultChannel?.()
-		const closeOwn = listenOAuthChannel(channel, (data) => {
+		closeResultChannel = listenOAuthChannel(channel, (data) => {
 			if (data?.type !== 'success' && data?.type !== 'error') return
 			stopListening()
 			processPopupData(data)
 		})
-		const closeErrors = listenOAuthChannel(CONNECT_ERROR_CHANNEL, (data) => {
-			if (data?.type !== 'error') return
-			stopListening()
-			processPopupData(data)
-		})
-		closeResultChannel = () => {
-			closeOwn()
-			closeErrors()
-		}
 	}
 
 	function stopListening() {

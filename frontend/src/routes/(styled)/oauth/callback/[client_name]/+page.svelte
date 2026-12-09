@@ -7,12 +7,7 @@
 	import { Loader2 } from 'lucide-svelte'
 	import { page } from '$app/state'
 	import { urlParamsToObject } from '$lib/utils'
-	import {
-		CONNECT_ERROR_CHANNEL,
-		postErrorToOpener,
-		postToOpener,
-		sendOAuthChannel
-	} from '$lib/oauthChannel'
+	import { postErrorToOpener, postToOpener, sendOAuthChannel } from '$lib/oauthChannel'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
 	import { decodeNativeOAuthState } from '$lib/components/triggers/native/utils'
 
@@ -28,18 +23,26 @@
 	/** Shown when the result reached no window, which then has nothing to show for it. */
 	let undelivered: Outcome | undefined = $state(undefined)
 
-	async function outcome(): Promise<{
-		message: Outcome
-		channel?: string
-		openerOrigin?: string
-	}> {
+	type Delivery = { message: Outcome; channel?: string; openerOrigin?: string }
+
+	/** A failure carries no return target, so it is looked up from the connect's state. */
+	async function failure(error: string): Promise<Delivery> {
+		const message: Outcome = { type: 'error', error }
+		if (!oauthState) return { message }
+		try {
+			const { channel, opener_origin } = await OauthService.connectReturn({ state: oauthState })
+			return { message, channel, openerOrigin: opener_origin }
+		} catch {
+			return { message }
+		}
+	}
+
+	async function outcome(): Promise<Delivery> {
 		if (error) {
-			return {
-				message: { type: 'error', error: `Error trying to add ${client_name} connection: ${error}` }
-			}
+			return failure(`Error trying to add ${client_name} connection: ${error}`)
 		}
 		if (!code || !oauthState) {
-			return { message: { type: 'error', error: 'Missing code or state as query params' } }
+			return failure('Missing code or state as query params')
 		}
 		const params = Object.fromEntries(
 			Array.from(Object.entries(urlParamsToObject(page.url.searchParams))).filter(
@@ -57,12 +60,7 @@
 				openerOrigin: opener_origin
 			}
 		} catch (e) {
-			return {
-				message: {
-					type: 'error',
-					error: `Error trying to add ${client_name} connection: ${e.body}`
-				}
-			}
+			return failure(`Error trying to add ${client_name} connection: ${e.body}`)
 		}
 	}
 
@@ -76,10 +74,7 @@
 			close()
 		} else if (await sendOAuthChannel(channel, message)) {
 			close()
-		} else if (
-			message.type === 'error' &&
-			(postErrorToOpener(message) || (await sendOAuthChannel(CONNECT_ERROR_CHANNEL, message)))
-		) {
+		} else if (message.type === 'error' && postErrorToOpener(message)) {
 			close()
 		} else {
 			undelivered = message
