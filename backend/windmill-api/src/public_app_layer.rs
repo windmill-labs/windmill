@@ -135,9 +135,9 @@ fn looks_like_frontend_file(path: &str) -> bool {
             .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.eq_ignore_ascii_case("html"))
 }
 
-/// The whitelist matches the raw path, whose `*` tails accept anything: `/public/../openapi.html`
-/// matches `/public/*` and names a page off it once a handler resolves the dots. Refused in any
-/// spelling a handler might resolve: percent-encoded, or with `\`, which rust-embed reads as `/`.
+/// The whitelist matches the raw path and its `*` tails accept anything (`/public/../openapi.html`
+/// matches `/public/*`), so it must not rest on every downstream lookup leaving `.`/`..` unresolved:
+/// rust-embed's disk mode resolves them, and reads `\` as `/`. Refused percent-encoded too.
 fn has_dot_segment_or_backslash(path: &str) -> bool {
     let decoded = urlencoding::decode_binary(path.as_bytes());
     let decoded = String::from_utf8_lossy(&decoded);
