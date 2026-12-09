@@ -171,7 +171,19 @@
 	</div>
 {/snippet}
 
-<div class="flex flex-col gap-2">
+<!-- Escape anywhere in the editor, search and default line included, clears a selection and is
+     kept from a surrounding modal, which would close on the same press. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+	class="flex flex-col gap-2"
+	onkeydown={(e) => {
+		if (e.key === 'Escape' && selection.active) {
+			e.preventDefault()
+			e.stopPropagation()
+			selection.exit()
+		}
+	}}
+>
 	<div class="flex flex-wrap items-center gap-2">
 		<TextInput
 			bind:value={search}
@@ -235,18 +247,7 @@
 		</div>
 	</div>
 
-	<!-- svelte-ignore a11y_no_static_element_interactions -->
-	<div
-		class="flex h-[320px] rounded-md border border-border-light overflow-hidden"
-		onkeydown={(e) => {
-			if (e.key === 'Escape' && selection.active) {
-				// Kept from a surrounding modal, which would close on the same press.
-				e.preventDefault()
-				e.stopPropagation()
-				selection.exit()
-			}
-		}}
-	>
+	<div class="flex h-[320px] rounded-md border border-border-light overflow-hidden">
 		<div class="relative flex flex-col grow min-w-0 min-h-0 bg-surface-tertiary">
 			{#if !loading}
 				<label
