@@ -1332,18 +1332,20 @@ async fn create_resource(
     }
     let authed = maybe_refresh_folders(&resource.path, &w_id, authed, &db).await;
 
-    authorize_azure_devops_reference(
+    let parsed_value = resource
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        resource
-            .value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        &resource.path,
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2258,17 +2260,20 @@ async fn update_resource(
     sqlb.returning("path");
     let authed = maybe_refresh_folders(path, &w_id, authed, &db).await;
 
-    authorize_azure_devops_reference(
+    let parsed_value = ns
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        ns.value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        ns.path.as_deref().unwrap_or(path),
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2724,6 +2729,7 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
+    authorize_value_references(authed, db, user_db, w_id, path, value.as_ref()).await?;
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
@@ -4645,6 +4651,126 @@ async fn resolve_azure_devops_url(
     .await?;
 
     Ok(url.replace(placeholder, &token))
+}
+
+fn collect_value_refs<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::String(s)
+            if s.starts_with("$var:") || s.starts_with("$jsonvar:") || s.starts_with("$res:") =>
+        {
+            out.push(s)
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_value_refs(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| collect_value_refs(x, out)),
+        _ => {}
+    }
+}
+
+/// A resource value may only hold `$var:`/`$res:` references its writer can resolve. Some
+/// resources are resolved by the workspace rather than a user (those named in the workspace
+/// settings, and what they reference in turn), so the check runs on every write of a value,
+/// not only on what the write adds: a kept reference rides along with the rest of the value.
+/// A reference to a path that does not exist yet is allowed where the writer could create it,
+/// so nothing created there later is out of the writer's reach. Readability is checked by
+/// visibility rather than by resolving, so no secret is decrypted for the check.
+pub async fn authorize_value_references(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    path: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if authed.is_admin {
+        return Ok(());
+    }
+    let mut refs = vec![];
+    collect_value_refs(value, &mut refs);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut tx = user_db.clone().begin(authed).await?;
+    let mut pending = vec![(
+        path.to_string(),
+        refs.into_iter().map(String::from).collect::<Vec<_>>(),
+    )];
+    let mut seen_resources = std::collections::HashSet::new();
+    while let Some((owner, refs)) = pending.pop() {
+        for r in refs {
+            let (kind, ref_path) = r.split_once(':').unwrap_or_default();
+            let is_res = kind == "$res";
+            if is_res && !seen_resources.insert(ref_path.to_string()) {
+                check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                continue;
+            }
+            let visible = if is_res {
+                let v = sqlx::query_scalar!(
+                    "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
+                    ref_path,
+                    &w_id
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(Some(v)) = &v {
+                    let mut nested = vec![];
+                    collect_value_refs(v, &mut nested);
+                    let nested = nested.into_iter().map(String::from).collect();
+                    pending.push((ref_path.to_string(), nested));
+                }
+                v.is_some()
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(&mut *tx)
+                .await?
+                .unwrap_or(false)
+            };
+            let domain = if is_res { "resources" } else { "variables" };
+            if visible {
+                if is_res {
+                    check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                } else {
+                    check_resource_var_ref_scope(authed, &owner, ref_path)?;
+                }
+                continue;
+            }
+            let exists = if is_res {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            };
+            let creatable = exists == Some(false)
+                && windmill_api_auth::require_rename_destination_writer(authed, ref_path, w_id, db)
+                    .await
+                    .is_ok();
+            if !creatable {
+                return Err(Error::PermissionDenied(format!(
+                    "The value references {r}, which you cannot read"
+                )));
+            }
+            check_scopes(authed, || format!("{domain}:write:{ref_path}"))?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Gate writing an `AZURE_DEVOPS_TOKEN(...)` reference into a resource value.
