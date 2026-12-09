@@ -14,6 +14,7 @@
 	import Button from '$lib/components/common/button/Button.svelte'
 	import { ResourceService } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { useHubPicks } from '$lib/hubPicks'
 	import type { FlowEditorContext } from '../types'
 	import { logReusableAgentUsage } from '../agentTelemetry'
 	import { BotIcon, Loader2, Plus } from 'lucide-svelte'
@@ -22,6 +23,7 @@
 	const operatingWorkspace = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
 	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
+	const hubPicks = useHubPicks()
 
 	const dispatch = createEventDispatcher()
 	interface Props {
@@ -60,10 +62,8 @@
 		| 'failure'
 		| 'aisandbox'
 		| 'aiagent' = $state(untrack(() => kind))
-	// A role needs code to add any hub path, so without it never open on the hub. The Hub scripts a role
-	// without code may use, which the server also accepts, are not offered here.
 	let preFilter: 'all' | 'workspace' | 'hub' = $state(
-		untrack(() => $roleCaps.code) ? 'all' : 'workspace'
+		untrack(() => $hubPicks.hub) ? 'all' : 'workspace'
 	)
 	let loading = $state(false)
 	let small = $derived(smallProp ?? (kind === 'preprocessor' || kind === 'failure'))
@@ -209,7 +209,7 @@
 			{preFilter}
 			{loading}
 		/>
-		{#if selectedKind != 'preprocessor' && selectedKind != 'flow' && $roleCaps.code}
+		{#if selectedKind != 'preprocessor' && selectedKind != 'flow' && $hubPicks.hub}
 			<ToggleHubWorkspaceQuick bind:selected={preFilter} />
 		{/if}
 		<RefreshButton

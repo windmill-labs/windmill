@@ -77,8 +77,21 @@ and the Hub reports it on each of its versions; a script with no flag can write.
 otherwise, saying which: integration not allowed, script can write but is allowed at read,
 version not approved or not on the Hub, or the Hub unreachable or too old to answer. A role that
 allows nothing refuses without asking. Hub flows stay code-only. The UI offers less than the server
-allows: the flow, app and schedule pickers and the AI chat (MCP instructions included) still follow
-`code` alone.
+allows: the flow step, trigger script, error handler and AI agent tool pickers offer the Hub
+scripts the role allows (`frontend/src/lib/hubPicks.ts`), while the "Use pre-made … script"
+panel of a step that has no script yet (`FlowInputs.svelte`), the app and schedule pickers and
+the AI chat (MCP instructions included) still follow `code` alone. Those four pickers send the
+role's list as `allowed` to both sources they list from, which apply it before cutting their
+results, so scripts the role cannot use never push out the ones it can. A list longer than its inverse
+over the Hub's integrations (`*` at write, the others at their own level) is sent inverted
+(`shorterAllowed`), since pinning hundreds of integrations passes a common proxy's 8 KB URL limit. Every Hub
+gets the list as sent. A private Hub must be updated to windmillhub#250 for it: an older one reads
+`*` as an integration's name, so lists too little, and refuses a list holding `none`, which leaves
+the picker empty. Typed search reads Windmill's copy
+of the Hub's search index, pulled at startup and then every `HUB_EMBEDDINGS_PULLING_INTERVAL_SECS`
+(a day by default), so it trails the Hub: it can offer a script the Hub no longer flags
+read-only, which the save then refuses, and it lists nothing in an integration allowed at Read
+until a pull brings the flags.
 
 A save resolves the rule before opening its transaction (`HubNaming::resolve`: the caller's role,
 what it allows and the Hub's answer for every Hub path the save may name) and only decides inside it

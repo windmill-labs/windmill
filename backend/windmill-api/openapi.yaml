@@ -11494,6 +11494,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts. A Hub that predates it ignores it; one up to windmillhub#245 must be updated to windmillhub#250, since it reads "*" as an integration name and refuses "none"'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: hub scripts list
@@ -11526,6 +11532,9 @@ paths:
                           type: number
                         views:
                           type: number
+                        read_only:
+                          type: boolean
+                          description: Whether the Hub marks the script read-only. Absent from a Hub that predates the flag.
                       required:
                         - id
                         - ask_id
@@ -11567,6 +11576,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: script details
@@ -11591,6 +11606,9 @@ paths:
                       type: string
                     kind:
                       $ref: "#/components/schemas/HubScriptKind"
+                    read_only:
+                      type: boolean
+                      description: Whether the Hub marks the script read-only. False when the Hub does not say.
                     score:
                       type: number
                   required:
@@ -11600,6 +11618,7 @@ paths:
                     - summary
                     - app
                     - kind
+                    - read_only
                     - score
 
   /w/{workspace}/scripts/list_search:
@@ -40169,6 +40188,9 @@ components:
                 description: The member's workspace role.
               capabilities:
                 $ref: "#/components/schemas/RoleCapabilities"
+              hub:
+                description: The role's own Hub setting, absent for an admin or a role that sets none.
+                $ref: "#/components/schemas/RoleHub"
             required:
               - id
               - name

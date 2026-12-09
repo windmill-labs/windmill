@@ -6,6 +6,7 @@ import {
 	CancelablePromise,
 	type OperatorSettings,
 	type RoleCapabilities,
+	type RoleHub,
 	type TokenResponse,
 	type UserWorkspaceList,
 	type Workspace,
@@ -51,6 +52,8 @@ export interface UserWorkspace {
 	/** Absent from a server that predates roles; read it through `capabilitiesIn`. */
 	role?: string
 	capabilities?: RoleCapabilities
+	/** The role's own Hub setting; read it through `useHubPicks`. */
+	hub?: RoleHub
 	parent_workspace_id?: string | null
 	is_dev_workspace?: boolean
 	dev_workspace_label?: string | null
