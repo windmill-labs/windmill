@@ -441,7 +441,7 @@ An approval step is a normal **script** step (\`type: rawscript\` or \`type: scr
 
 - \`approvalPage\` is the link to send to people: the approval page enforces the step's permissions (\`user_auth_required\`, \`user_groups_required\`, \`self_approval_disabled\`)
 - \`resume\` / \`cancel\` are standalone capability URLs for programmatic use: whoever holds one can resume or cancel the step, and those permissions are not checked. When the step sets any of them, send only \`approvalPage\` to people, and return only \`approvalPage\` from the step: the step's result is readable by anyone who can view the run, including the user who triggered it
-- \`self_approval_disabled: true\` only takes effect with \`user_auth_required: true\`: always set both
+- \`self_approval_disabled\` and \`user_groups_required\` only take effect with \`user_auth_required: true\`: always set it alongside them
 
 - \`suspend\` belongs on the flow module object itself, as a sibling of \`id\` and \`value\`
 - Never put \`suspend\` inside \`value\`
@@ -473,6 +473,7 @@ Correct shape:
       export async function main(approver?: string) {
         const urls = await wmill.getResumeUrls(approver)
         // send urls.approvalPage to the approver(s), e.g. via Slack or email
+        // this step sets no permissions; with permissions, return { approvalPage: urls.approvalPage }
         return urls
       }
 \`\`\`
