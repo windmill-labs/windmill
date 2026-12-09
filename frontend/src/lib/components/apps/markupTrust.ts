@@ -1,7 +1,7 @@
 import { BROWSER } from 'esm-env'
 import { isOpaqueOrigin as opaqueOrigin } from '$lib/opaqueOrigin'
 import { getContext } from 'svelte'
-import { IS_APP_PUBLIC_CONTEXT_KEY } from './types'
+import { APP_TRUSTED_CONTEXT_KEY, IS_APP_PUBLIC_CONTEXT_KEY } from './types'
 
 /**
  * How a component should treat runnable-authored `html`/`svg` markup.
@@ -34,10 +34,12 @@ export function isOpaqueOrigin(): boolean {
  * An app renders its own author's markup, so it is `trusted` — except on the public
  * surfaces, where the app is distributed to untrusted viewers. There it needs the
  * viewer's approval, unless the app is sandbox-isolated, in which case the markup
- * can't reach the viewer's session and needs no gate.
+ * can't reach the viewer's session and needs no gate, or the viewer already trusted
+ * this app version in PublicAppFrame's trust prompt, which covers the markup too.
  */
 export function getAppMarkupTrust(): MarkupTrust {
 	const isPublic = getContext<boolean | undefined>(IS_APP_PUBLIC_CONTEXT_KEY)
 	if (!isPublic) return 'trusted'
+	if (getContext<{ value: boolean } | undefined>(APP_TRUSTED_CONTEXT_KEY)?.value) return 'trusted'
 	return isOpaqueOrigin() ? 'trusted' : 'approval'
 }

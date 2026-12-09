@@ -30,6 +30,12 @@ export function onPreviewFrameMessage(e: MessageEvent, owner: SessionPreviewTabs
 		owner?.navigate({ type: 'page', href: d.href, label: previewLocationLabel(d.href) })
 		return
 	}
+	// A page asked to open beside the frame (`openBeside`): a new tab.
+	if (d.type === 'wm.session.openPage') {
+		if (typeof d.href !== 'string') return
+		owner?.open({ type: 'page', href: d.href, label: previewLocationLabel(barePath(d.href)) })
+		return
+	}
 	// A job clicked inside a preview tab: open the run detail in a NEW tab so the originating
 	// page (e.g. Runs) stays put. open() focuses an existing tab for the same run rather than
 	// duplicating it.
