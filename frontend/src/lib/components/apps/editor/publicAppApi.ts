@@ -11,6 +11,18 @@ import { encodePathParam } from '$lib/apiPathParams'
 
 export type PublicAppValue = AppWithLastVersion & { value: any; workspace_id?: string }
 
+/** `sdkConsent`: the viewer accepted the frontend-SDK permission prompt. `isolate`: the
+ * viewer declined the trust prompt, so the app renders sandboxed whatever its policy. */
+export type EmbedTokenOpts = { sdkConsent?: boolean; isolate?: boolean }
+
+export function embedTokenQuery(opts?: EmbedTokenOpts): string {
+	const q = new URLSearchParams()
+	if (opts?.sdkConsent) q.set('sdk_consent', 'true')
+	if (opts?.isolate) q.set('isolate', 'true')
+	const s = q.toString()
+	return s ? `?${s}` : ''
+}
+
 declare global {
 	interface Window {
 		/** Responses `app.html` requested before any module loaded, keyed by URL. */

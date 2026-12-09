@@ -1,6 +1,5 @@
 //! An app its publisher left unsandboxed renders same-origin only for members of its
-//! workspace who joined it themselves (or administer it, or authored the app); the
-//! embed-token response tells every other viewer to isolate it.
+//! workspace; the embed-token response tells every other viewer to isolate it.
 //!
 //! Users from the `base` fixture:
 //!   test-user   (admin, superadmin, token SECRET_TOKEN)
@@ -97,12 +96,77 @@ async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyh
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
     assert!(
-        embed_sandbox(&by_secret, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
+        !embed_sandbox(&by_secret, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
         "a member added by an admin"
     );
-    assert!(
-        embed_sandbox(&by_path, Some(OUTSIDER_SUPERADMIN_TOKEN)).await?,
-        "a member added by an admin, in-workspace viewer"
+    Ok(())
+}
+
+/// A member who did not deploy the live version is asked to trust it, per version; the
+/// deployer is not; `isolate` renders it sandboxed instead.
+#[sqlx::test(fixtures("base"))]
+async fn unsandboxed_app_asks_non_deployers_to_trust_it(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let ws = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
     );
+
+    let resp = reqwest::Client::new()
+        .post(format!("{ws}/apps/create"))
+        .header("Authorization", "Bearer SECRET_TOKEN")
+        .json(&json!({
+            "path": APP_PATH,
+            "summary": "Unsandboxed app",
+            "value": {},
+            "policy": { "execution_mode": "anonymous", "triggerables": {} }
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+
+    let secret = reqwest::Client::new()
+        .get(format!("{ws}/apps/secret_of/{APP_PATH}"))
+        .header("Authorization", "Bearer SECRET_TOKEN")
+        .send()
+        .await?
+        .text()
+        .await?;
+    let embed = |token: &'static str, query: &'static str| {
+        let url = format!("{ws}/apps_u/embed_token/{secret}{query}");
+        async move {
+            let resp = reqwest::Client::new()
+                .get(url)
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 200);
+            anyhow::Ok(resp.json::<serde_json::Value>().await?)
+        }
+    };
+
+    let deployer = embed("SECRET_TOKEN", "").await?;
+    assert_eq!(deployer["sandbox"], false);
+    assert!(
+        deployer.get("trust_prompt").is_none(),
+        "the deployer: {deployer}"
+    );
+
+    let member = embed("SECRET_TOKEN_2", "").await?;
+    assert_eq!(member["sandbox"], false);
+    assert_eq!(
+        member["trust_prompt"]["deployed_by"], "test-user",
+        "{member}"
+    );
+    assert!(member["trust_prompt"]["version"].is_i64());
+
+    let isolated = embed("SECRET_TOKEN_2", "?isolate=true").await?;
+    assert_eq!(isolated["sandbox"], true);
+    assert!(
+        isolated["token"].is_string(),
+        "a low-code app needs its embed token"
+    );
+    assert!(isolated.get("trust_prompt").is_none());
     Ok(())
 }

@@ -223,6 +223,9 @@ pub struct User {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_via: Option<serde_json::Value>,
     pub is_service_account: bool,
+    /// Whether `email` has an instance account (a `password` row). A member without one cannot
+    /// log in until a superadmin creates it, or until they first sign in through SSO.
+    pub has_instance_account: bool,
 }
 
 #[derive(Serialize)]
@@ -450,7 +453,8 @@ async fn list_users(
         "
         SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-               added_via, is_service_account
+               added_via, is_service_account,
+               EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
           FROM usr
          WHERE workspace_id = $1
          ORDER BY email
@@ -1425,7 +1429,8 @@ async fn get_workspace_user(
         User,
         "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                 COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-                added_via, is_service_account
+                added_via, is_service_account,
+                EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
          FROM usr WHERE username = $1 AND workspace_id = $2",
         &username_to_update,
         &w_id

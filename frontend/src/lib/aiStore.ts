@@ -388,6 +388,20 @@ export type AiTarget = { workspace: string; info: CopilotInfo }
  * Both are undefined while the session's config is loading. */
 export type SessionAi = { model: ReasoningProviderModel | undefined; info: CopilotInfo | undefined }
 
+const AI_FIX_REQUEST_KEY = 'userAiFixRequest'
+export const DEFAULT_AI_FIX_REQUEST = 'Find out why it failed, then fix the code.'
+
+/** What the AI Fix button asks for after describing the failing run. The button sends it as
+ * the user's own message, so it outranks a system prompt that says to leave the code alone:
+ * a user who wants a diagnosis only has to change this, not argue with it. Empty = default. */
+export const userAiFixRequest = writable<string>(getLocalSetting(AI_FIX_REQUEST_KEY) ?? '')
+
+export function setUserAiFixRequest(value: string) {
+	const trimmed = value.trim()
+	userAiFixRequest.set(trimmed)
+	storeLocalSetting(AI_FIX_REQUEST_KEY, trimmed || undefined)
+}
+
 export function getUserCustomPrompts(): Record<string, string> {
 	const stored = getLocalSetting(USER_CUSTOM_PROMPTS_KEY)
 	if (stored) {

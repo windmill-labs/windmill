@@ -3,6 +3,7 @@
 	import { formatUsd, priceSpend, type ModelSpend } from '../copilot/modelPricing'
 	import { formatTokenCount } from '../copilot/chat/tokenUsage'
 	import SettingCard from '../instanceSettings/SettingCard.svelte'
+	import { settingCardProps } from './workspaceSettings'
 	import Select from '../select/Select.svelte'
 	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../common/toggleButton-v2/ToggleButton.svelte'
@@ -124,13 +125,14 @@
 </script>
 
 <SettingCard
-	label={scope === 'self' ? `Your AI usage in ${workspace}` : 'AI usage'}
-	description={scope === 'self'
-		? 'Token spend from your own AI chats in this workspace.'
-		: "Token spend across this workspace's AI chats."}
-	tooltip={scope === 'self'
-		? "Costs are estimated from the workspace's model rates unless the provider reported one."
-		: "Grouped by day, user or model. Costs are estimated from the workspace's effective model rates unless the provider reported one."}
+	{...scope === 'self'
+		? {
+				label: `Your AI usage in ${workspace}`,
+				description: 'Token spend from your own AI chats in this workspace.',
+				tooltip:
+					"Costs are estimated from the workspace's model rates unless the provider reported one."
+			}
+		: settingCardProps('ai_usage')}
 >
 	<div class="flex flex-col gap-3">
 		<div class="flex flex-row items-center justify-between gap-3 flex-wrap">

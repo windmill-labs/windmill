@@ -195,6 +195,14 @@ pub async fn process_relative_imports(
         let importers = ScopedDependencyMap::get_dependents(script_path, w_id, db).await?;
 
         already_visited.push(script_path.to_string());
+        let (created_by, permissioned_as_email, permissioned_as) =
+            trigger_dependents::relock_deployer(args.map(|x| &x.0)).unwrap_or_else(|| {
+                (
+                    created_by.to_string(),
+                    permissioned_as_email.to_string(),
+                    permissioned_as.to_string(),
+                )
+            });
         match tokio::time::timeout(
             core::time::Duration::from_secs(60),
             Box::pin(trigger_dependents_to_recompute_dependencies(
@@ -202,9 +210,9 @@ pub async fn process_relative_imports(
                 importers,
                 deployment_message,
                 parent_path,
-                permissioned_as_email,
-                created_by,
-                permissioned_as,
+                &permissioned_as_email,
+                &created_by,
+                &permissioned_as,
                 db,
                 already_visited,
                 args.and_then(|x| x.get("skip_ci_tests"))

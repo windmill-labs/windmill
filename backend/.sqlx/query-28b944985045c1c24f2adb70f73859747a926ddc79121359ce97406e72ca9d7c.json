@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,\n               COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,\n               added_via, is_service_account\n          FROM usr\n         WHERE workspace_id = $1\n         ORDER BY email\n         ",
+  "query": "\n        SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,\n               COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,\n               added_via, is_service_account,\n               EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"\n          FROM usr\n         WHERE workspace_id = $1\n         ORDER BY email\n         ",
   "describe": {
     "columns": [
       {
@@ -52,6 +52,11 @@
         "ordinal": 9,
         "name": "is_service_account",
         "type_info": "Bool"
+      },
+      {
+        "ordinal": 10,
+        "name": "has_instance_account!",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
@@ -69,8 +74,9 @@
       false,
       null,
       true,
-      false
+      false,
+      null
     ]
   },
-  "hash": "a37bd72bb1a151e859b4a37a447887e613debd842e575cc740502144bb279bb3"
+  "hash": "28b944985045c1c24f2adb70f73859747a926ddc79121359ce97406e72ca9d7c"
 }

@@ -30,7 +30,8 @@ use windmill_common::workspace_dependencies::{
 };
 use windmill_dep_map::scoped_dependency_map::{DependencyDependent, ScopedDependencyMap};
 use windmill_dep_map::trigger_dependents::{
-    trigger_dependents_to_recompute_dependencies, RELOCK_ALL_APP_COMPONENTS,
+    relock_deployer, trigger_dependents_to_recompute_dependencies, RELOCK_ALL_APP_COMPONENTS,
+    RELOCK_REFUSED_ARG,
 };
 #[cfg(feature = "python")]
 use windmill_parser_yaml::AnsibleRequirements;
@@ -338,6 +339,12 @@ pub async fn handle_dependency_job(
                 json!({ "status": "Skipped: codebase script, no relock needed" }),
             ));
         }
+        if job.runnable_id != Some(ScriptHash(head.hash)) {
+            requeue_for_newer_version(db, &job, script_dependent(script_path)).await?;
+            return Ok(to_raw_value_owned(
+                json!({ "status": NEWER_VERSION_REQUEUED }),
+            ));
+        }
         Some(ScriptHash(head.hash))
     } else {
         job.runnable_id
@@ -418,35 +425,40 @@ pub async fn handle_dependency_job(
         .and_then(|x| x.get("temp_script_refs"))
         .and_then(|v| serde_json::from_str(v.get()).ok());
 
-    let content = capture_dependency_job(
-        &job.id,
-        job.script_lang.as_ref().map(|v| Ok(v)).unwrap_or_else(|| {
-            Err(Error::internal_err(
-                "Job Language required for dependency jobs".to_owned(),
-            ))
-        })?,
-        &script_data.code,
-        mem_peak,
-        canceled_by,
-        job_dir,
-        db,
-        worker_name,
-        &job.workspace_id,
-        worker_dir,
-        base_internal_url,
-        token,
-        script_path,
-        script_data.modules.as_ref(),
-        occupancy_metrics,
-        &raw_workspace_dependencies_o,
-        None,
-        triggered_by_relative_import,
-        script_path,
-        None,
-        "script",
-        &temp_script_refs,
-    )
-    .await;
+    let content = match refused_relock(&job) {
+        Some(reason) => Err(Error::ExecutionErr(reason)),
+        None => {
+            capture_dependency_job(
+                &job.id,
+                job.script_lang.as_ref().map(|v| Ok(v)).unwrap_or_else(|| {
+                    Err(Error::internal_err(
+                        "Job Language required for dependency jobs".to_owned(),
+                    ))
+                })?,
+                &script_data.code,
+                mem_peak,
+                canceled_by,
+                job_dir,
+                db,
+                worker_name,
+                &job.workspace_id,
+                worker_dir,
+                base_internal_url,
+                token,
+                script_path,
+                script_data.modules.as_ref(),
+                occupancy_metrics,
+                &raw_workspace_dependencies_o,
+                None,
+                triggered_by_relative_import,
+                script_path,
+                None,
+                "script",
+                &temp_script_refs,
+            )
+            .await
+        }
+    };
 
     let (deployment_message, parent_path) =
         get_deployment_msg_and_parent_path_from_args(job.args.clone());
@@ -878,19 +890,41 @@ async fn requeue_relock(
         .and_then(|x| x.get("already_visited"))
         .and_then(|v| serde_json::from_str::<Vec<String>>(v.get()).ok())
         .unwrap_or_default();
+    let (created_by, email, permissioned_as) = relock_deployer(job.args.as_ref().map(|x| &x.0))
+        .unwrap_or_else(|| {
+            (
+                job.created_by.clone(),
+                job.permissioned_as_email.clone(),
+                job.permissioned_as.clone(),
+            )
+        });
     trigger_dependents_to_recompute_dependencies(
         &job.workspace_id,
         vec![dependent],
         deployment_message,
         parent_path,
-        &job.permissioned_as_email,
-        &job.created_by,
-        &job.permissioned_as,
+        &email,
+        &created_by,
+        &permissioned_as,
         db,
         already_visited,
         arg_is_true(job.args.as_ref(), "skip_ci_tests"),
     )
     .await
+}
+
+const NEWER_VERSION_REQUEUED: &str = "Skipped: a newer version was deployed, relock requeued";
+
+/// A relative-import relock runs as the identity its queued version calls for, which a version
+/// deployed since may not, so it is queued again for that version rather than run on it.
+async fn requeue_for_newer_version(
+    db: &DB,
+    job: &MiniPulledJob,
+    dependent: DependencyDependent,
+) -> error::Result<()> {
+    let (deployment_message, parent_path) =
+        get_deployment_msg_and_parent_path_from_args(job.args.clone());
+    requeue_relock(db, job, dependent, deployment_message, parent_path).await
 }
 
 fn script_dependent(script_path: &str) -> DependencyDependent {
@@ -947,6 +981,12 @@ fn remove_ansi_codes(s: &str) -> String {
         static ref ANSI_REGEX: regex::Regex = regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap();
     }
     ANSI_REGEX.replace_all(s, "").to_string()
+}
+
+/// Why a relock was queued without an identity to run as, see [`RELOCK_REFUSED_ARG`].
+fn refused_relock(job: &MiniPulledJob) -> Option<String> {
+    let reason = job.args.as_ref()?.get(RELOCK_REFUSED_ARG)?;
+    serde_json::from_str(reason.get()).ok()
 }
 
 pub async fn handle_flow_dependency_job(
@@ -1052,38 +1092,39 @@ pub async fn handle_flow_dependency_job(
     };
 
     // When triggered by a relative import (e.g. a dependent script was updated),
-    // the version captured at job creation time may be stale if the flow was
-    // updated between job creation and execution. Re-query the latest version
-    // and read the current flow value from the flow table to avoid overwriting
-    // a newer flow definition with a stale one.
+    // the flow may have been updated between job creation and execution: a newer
+    // version is relocked by a job of its own. Otherwise read the current flow value
+    // from the flow table to avoid overwriting it with a stale one.
     let version = if triggered_by_relative_import && !skip_flow_update {
-        let latest_version = sqlx::query_scalar!(
-            "SELECT id FROM flow_version WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
+        // One statement, so the value read is the latest version's: a deploy writes both in one
+        // transaction, and the relock runs as the identity its queued version calls for.
+        let current = sqlx::query!(
+            "SELECT value AS \"value!: Json<Box<RawValue>>\",
+                (SELECT id FROM flow_version WHERE path = $1 AND workspace_id = $2
+                 ORDER BY created_at DESC LIMIT 1) AS latest_version
+             FROM flow WHERE path = $1 AND workspace_id = $2",
             job_path,
             job.workspace_id
         )
         .fetch_optional(db)
         .await?;
 
-        if let Some(latest_version) = latest_version {
+        if let Some((raw_flow_value, Some(latest_version))) =
+            current.map(|r| (r.value, r.latest_version))
+        {
             if version != Some(latest_version) {
-                tracing::info!(
-                    "Flow version changed since dependency job was queued ({:?} -> {}), using latest",
-                    version,
-                    latest_version
-                );
+                let dependent = DependencyDependent {
+                    importer_path: job_path.clone(),
+                    importer_kind: "flow".to_string(),
+                    importer_node_ids: nodes_to_relock.clone(),
+                };
+                requeue_for_newer_version(db, &job, dependent).await?;
+                return Ok(to_raw_value_owned(
+                    json!({ "status": NEWER_VERSION_REQUEUED }),
+                ));
             }
-            // Read the current flow value from the flow table (not version cache).
-            // This ensures we have the latest committed state, including any locks
-            // computed by a concurrent FlowDependencies job from a direct flow update.
-            let raw_flow_value = sqlx::query_scalar!(
-                "SELECT value AS \"value!: Json<Box<RawValue>>\" FROM flow WHERE path = $1 AND workspace_id = $2",
-                job_path,
-                job.workspace_id
-            )
-            .fetch_one(db)
-            .await?;
-
+            // The flow table rather than the version cache: it holds the locks a concurrent
+            // FlowDependencies job from a direct flow update may have computed.
             let flow_data = cache::FlowData::from_raw(raw_flow_value.0)?;
             flow = flow_data.value().clone();
             extras = flow_data.extras();
@@ -1095,6 +1136,17 @@ pub async fn handle_flow_dependency_job(
     } else {
         version
     };
+    if let Some(reason) = refused_relock(&job) {
+        sqlx::query!(
+            "UPDATE flow SET lock_error_logs = $1 WHERE path = $2 AND workspace_id = $3",
+            &reason,
+            &job_path,
+            &job.workspace_id
+        )
+        .execute(db)
+        .await?;
+        return Err(Error::ExecutionErr(reason));
+    }
 
     // Phase 1: short tx that clears stale rows + snapshots dep_map. Committed
     // before phase 2 so subprocesses don't hold row locks. Outer timeout fails
@@ -2803,23 +2855,25 @@ pub async fn handle_app_dependency_job(
         *deployment_tallied = true;
     }
 
-    // The version captured at job creation can be stale (the app may have been redeployed
-    // since): relock the one published now.
-    let (id, version_switched) = if triggered_by_relative_import {
+    if triggered_by_relative_import {
         match published_app_version(db, &job.workspace_id, &job_path).await? {
             Some(published) if published != id => {
-                tracing::info!(
-                    "App version changed since dependency job was queued ({} -> {}), using the published one",
-                    id,
-                    published
-                );
-                (published, true)
+                // The components were picked in the queued version; the published one may name
+                // them differently.
+                let dependent = DependencyDependent {
+                    importer_path: job_path.clone(),
+                    importer_kind: "app".to_string(),
+                    importer_node_ids: Some(vec![RELOCK_ALL_APP_COMPONENTS.to_string()]),
+                };
+                requeue_for_newer_version(db, &job, dependent).await?;
+                return Ok(());
             }
-            _ => (id, false),
+            _ => {}
         }
-    } else {
-        (id, false)
-    };
+    }
+    if let Some(reason) = refused_relock(&job) {
+        return Err(Error::ExecutionErr(reason));
+    }
 
     sqlx::query!(
         "DELETE FROM workspace_runnable_dependencies WHERE app_path = $1 AND workspace_id = $2",
@@ -2855,14 +2909,11 @@ pub async fn handle_app_dependency_job(
 
     // TODO: Use transaction for entire segment?
     if let Some((app_id, value, is_raw_app)) = record {
-        // The components to relock were picked in the version the job was queued for, and the
-        // one published since may name them differently and carry its editor's stale locks.
         // Every selection that can outlive its version is resolved here, against the value
         // this job writes.
-        let relock_all = version_switched
-            || components_to_relock
-                .as_ref()
-                .is_some_and(|c| c.iter().any(|c| c == RELOCK_ALL_APP_COMPONENTS));
+        let relock_all = components_to_relock
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|c| c == RELOCK_ALL_APP_COMPONENTS));
         let components_to_relock = if relock_all {
             Some(app_component_ids(&value)?)
         } else if is_raw_app {
@@ -3656,7 +3707,8 @@ async fn capture_dependency_job(
                 // The lock has to cover what the modules import, and the loader resolves a
                 // relative import against these files before asking for a deployed script.
                 if let Some(modules) = modules {
-                    crate::worker::write_module_files(job_dir, modules, None, Some(*job_language)).await?;
+                    crate::worker::write_module_files(job_dir, modules, None, Some(*job_language))
+                        .await?;
                 }
             }
             if let Some(lock) = gen_bun_lockfile(
