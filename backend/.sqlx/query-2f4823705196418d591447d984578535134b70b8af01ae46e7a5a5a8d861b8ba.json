@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT debounced_times FROM debounce_key WHERE key = $1",
+  "query": "SELECT debounced_times FROM debounce_key WHERE key = 'test-workspace:' || $1",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       false
     ]
   },
-  "hash": "6009cf60c43608bb1c7924dbd0a9cdc01986d787eb24f0fffe4550d939851e22"
+  "hash": "2f4823705196418d591447d984578535134b70b8af01ae46e7a5a5a8d861b8ba"
 }
