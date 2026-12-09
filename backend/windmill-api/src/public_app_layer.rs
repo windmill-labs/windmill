@@ -41,11 +41,12 @@ fn header_hostname<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     value.split(':').next()
 }
 
-/// `X-Forwarded-Host` counts too, for a proxy that rewrites `Host` (the dev server does). A
-/// browser cannot set it, so no page on another host can pass for the public app domain.
+/// `X-Forwarded-Host` counts only in debug builds, for the dev server's proxy, which rewrites
+/// `Host`. Page scripts can set it, and a CDN forwards it, so in production it would let a
+/// request on another host pass for the public app domain.
 fn is_public_app_host(headers: &HeaderMap, domain: &str) -> bool {
     header_hostname(headers, "host") == Some(domain)
-        || header_hostname(headers, "x-forwarded-host") == Some(domain)
+        || (cfg!(debug_assertions) && header_hostname(headers, "x-forwarded-host") == Some(domain))
 }
 
 /// Restricts the public app domain to whitelisted routes, and records whether a request came in
