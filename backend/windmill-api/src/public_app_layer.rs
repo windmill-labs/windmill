@@ -246,7 +246,7 @@ mod tests {
         assert!(is_public_route_whitelisted(
             "/api/w/workspace/resources/list"
         ));
-        assert!(is_public_route_whitelisted("/Inter-Variable-Italic.woff2"));
+        assert!(looks_like_frontend_file("/Inter-Variable-Italic.woff2"));
         // The frontend the app pages run, served by the backend where no CDN sits in front.
         assert!(looks_like_frontend_file(
             "/_app/immutable/entry/start.Ab1.js"
