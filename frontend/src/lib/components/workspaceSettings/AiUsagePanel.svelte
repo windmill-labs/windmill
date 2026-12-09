@@ -55,15 +55,20 @@
 		() => ({ workspace, days, groupBy, scope, source }),
 		async ({ workspace, days, groupBy, scope, source }) =>
 			workspace
-				? await AiService.listAiUsage({
-						workspace,
-						days,
+				? {
 						groupBy,
-						scope,
-						source: source === 'all' ? undefined : source
-					})
+						...(await AiService.listAiUsage({
+							workspace,
+							days,
+							groupBy,
+							scope,
+							source: source === 'all' ? undefined : source
+						}))
+					}
 				: undefined
 	)
+	// The previous result stays on screen while the next loads, so it is read with its own grouping.
+	let shownGroupBy = $derived(usage.current?.groupBy ?? groupBy)
 
 	// The API groups by (dimension, provider, model) so every bucket resolves to a
 	// single rate; the table folds those back into one line per dimension value.
@@ -72,7 +77,7 @@
 	function toSpend(bucket: AITokenUsageBucket): Bucket {
 		return {
 			// Grouping by model has no separate dimension: the model is the key.
-			key: groupBy === 'model' ? `${bucket.provider}/${bucket.model}` : bucket.key || '—',
+			key: shownGroupBy === 'model' ? `${bucket.provider}/${bucket.model}` : bucket.key || '—',
 			agent: bucket.agent,
 			chat: bucket.source === 'chat',
 			requests: bucket.requests,
@@ -141,7 +146,7 @@
 	const agentLineKey = (row: PricedBucket) => (row.agent ? `agent:${row.agent}` : row.key)
 
 	let lines = $derived.by((): Line[] => {
-		if (groupBy !== 'agent') return fold(priced.rows, (row) => row.key)
+		if (shownGroupBy !== 'agent') return fold(priced.rows, (row) => row.key)
 		const steps = priced.rows.filter((row) => !row.chat)
 		// A session has no step to break its spend down by, so all of them are one line.
 		const sessions = fold(
@@ -167,11 +172,16 @@
 	})
 
 	let cardLines = $derived(lines.slice(0, CARD_LINES))
+	let needle = $derived(search.trim().toLowerCase())
+	const hit = (line: Line) =>
+		[line.title, line.subtitle, line.name].some((text) => text?.toLowerCase().includes(needle))
+	// A line the search matched only through its uses opens, so the match is visible.
+	const isOpen = (line: Line) => expanded[line.key] ?? (needle !== '' && !hit(line))
 	let drawerLines = $derived.by(() => {
-		const needle = search.trim().toLowerCase()
-		const hit = (line: Line) =>
-			[line.title, line.subtitle, line.name].some((text) => text?.toLowerCase().includes(needle))
-		return needle ? lines.filter((line) => hit(line) || line.uses.some(hit)) : lines
+		if (!needle) return lines
+		return lines
+			.map((line) => (hit(line) ? line : { ...line, uses: line.uses.filter(hit) }))
+			.filter((line) => hit(line) || line.uses.length > 0)
 	})
 
 	// The icons workspace lists draw for these items: evaluations and their judges run as the agent.
@@ -214,7 +224,7 @@
 	<DataTable size="sm" noBorder={false} rounded={true}>
 		<Head>
 			<tr>
-				<Cell head first>{groupBy}</Cell>
+				<Cell head first>{shownGroupBy}</Cell>
 				<Cell head numeric>In</Cell>
 				<Cell head numeric>Out</Cell>
 				<Cell head numeric>Requests</Cell>
@@ -235,7 +245,7 @@
 		<tbody>
 			{#each shown as line (line.key)}
 				{@render lineRow(line, inDrawer, false)}
-				{#if inDrawer && (expanded[line.key] || (search.trim() !== '' && line.uses.length > 0))}
+				{#if inDrawer && isOpen(line)}
 					{#each line.uses as use (use.key)}
 						{@render lineRow(use, inDrawer, true)}
 					{/each}
@@ -256,9 +266,9 @@
 							variant="subtle"
 							unifiedSize="xs"
 							iconOnly
-							startIcon={{ icon: expanded[line.key] ? ChevronDown : ChevronRight }}
-							title={expanded[line.key] ? 'Hide where it ran' : 'Show where it ran'}
-							onclick={() => (expanded[line.key] = !expanded[line.key])}
+							startIcon={{ icon: isOpen(line) ? ChevronDown : ChevronRight }}
+							title={isOpen(line) ? 'Hide where it ran' : 'Show where it ran'}
+							onclick={() => (expanded[line.key] = !isOpen(line))}
 						/>
 					{:else}
 						<span class="w-5 shrink-0"></span>
@@ -325,7 +335,7 @@
 					{/snippet}
 				</ToggleButtonGroup>
 			</div>
-			{#if !usage.loading && !usage.error && lines.length > 0}
+			{#if usage.current && !usage.error && lines.length > 0}
 				<div
 					class="flex flex-row items-baseline gap-2"
 					title={priced.hasUnpriced
@@ -346,7 +356,7 @@
 			{/if}
 		</div>
 
-		{#if usage.loading}
+		{#if usage.loading && !usage.current}
 			<p class="text-xs text-tertiary">Loading…</p>
 		{:else if usage.error}
 			<p class="text-xs text-tertiary">{usageError(usage.error)}</p>
@@ -359,14 +369,17 @@
 					group differently to see the rest.
 				</p>
 			{/if}
-			{@render usageTable(cardLines, false)}
-			{#if lines.length > CARD_LINES || groupBy === 'agent'}
+			<div class={['transition-opacity', usage.loading && 'opacity-50']}>
+				{@render usageTable(cardLines, false)}
+			</div>
+			{#if lines.length > CARD_LINES || shownGroupBy === 'agent'}
 				<div class="flex justify-center">
 					<Button
 						variant="default"
 						unifiedSize="sm"
 						onclick={() => {
 							search = ''
+							expanded = {}
 							drawerOpen = true
 						}}
 					>
@@ -380,7 +393,7 @@
 
 <Drawer bind:open={drawerOpen} size="900px">
 	<DrawerContent
-		title={`AI usage by ${groupBy}, last ${days} days`}
+		title={`AI usage by ${shownGroupBy}, last ${days} days`}
 		on:close={() => (drawerOpen = false)}
 	>
 		<div class="flex flex-col gap-3">

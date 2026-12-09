@@ -1,3 +1,5 @@
+import { AGENT_STEP_ID, agentOfChatPath } from '../flows/conversations/agentEditorChat'
+
 export type LineKind = 'agent' | 'step' | 'eval' | 'judge' | 'preview'
 
 export type LineInfo = {
@@ -9,9 +11,8 @@ export type LineInfo = {
 	href?: string
 }
 
-// Step ids the backend gives to a saved agent run on its own and to an evaluation's agent and
-// judges (`AGENT_STEP_ID`, `ai_evals::run::AGENT_NODE_ID`, `scorer_module_id`).
-const AGENT_ROOT = /^(.+?)(\.chat)?\/__wm_agent_root$/
+// Step ids the backend gives to an evaluation's agent and judges (`ai_evals::run::AGENT_NODE_ID`,
+// `scorer_module_id`).
 const EVAL_AGENT = /^(.+)\/__wm_eval_agent$/
 const EVAL_JUDGE = /^(.+)\/__wm_eval_judge_([^/]+)$/
 const PREVIEW = 'tmp/main/'
@@ -20,21 +21,24 @@ const PREVIEW = 'tmp/main/'
  * judges, a run of a saved agent on its own, or a flow run with no path. */
 export function describeStep(step: string): LineInfo {
 	const agent = (path: string) => `/agents/get/${path}`
-	let m = step.match(AGENT_ROOT)
-	if (m) {
-		const title = m[2] ? 'Conversations' : 'Run on its own'
-		return { kind: 'agent', title, href: agent(m[1]) }
+	const cut = step.lastIndexOf('/')
+	const flow = step.slice(0, cut)
+	const id = step.slice(cut + 1)
+	if (id === AGENT_STEP_ID) {
+		const chatOf = agentOfChatPath(flow)
+		return {
+			kind: 'agent',
+			title: chatOf ? 'Conversations' : 'Run on its own',
+			href: agent(chatOf || flow)
+		}
 	}
-	m = step.match(EVAL_AGENT)
+	let m = step.match(EVAL_AGENT)
 	if (m) return { kind: 'eval', title: 'Evaluations', subtitle: m[1], href: agent(m[1]) }
 	m = step.match(EVAL_JUDGE)
 	if (m) return { kind: 'judge', title: `Judge ${m[2]}`, subtitle: m[1], href: agent(m[1]) }
 	if (step.startsWith(PREVIEW)) {
 		return { kind: 'preview', title: step.slice(PREVIEW.length), subtitle: 'Preview without path' }
 	}
-	const cut = step.lastIndexOf('/')
-	const flow = step.slice(0, cut)
-	const id = step.slice(cut + 1)
 	return {
 		kind: 'step',
 		title: id,

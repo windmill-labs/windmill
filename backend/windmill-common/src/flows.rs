@@ -29,6 +29,12 @@ use crate::{
 /// conversation turn).
 pub const AGENT_STEP_ID: &str = "__wm_agent_root";
 
+/// The path of the saved agent a step links to, from the link as the step stores it.
+pub fn normalize_agent_ref(agent: &str) -> &str {
+    let agent = agent.strip_prefix("$res:").unwrap_or(agent);
+    agent.strip_prefix("res://").unwrap_or(agent)
+}
+
 #[derive(Deserialize)]
 pub struct HubFlow {
     pub value: FlowValue,
@@ -397,9 +403,7 @@ fn check_module_value_is_composition_only(
             // walk. That is safe only because an operator's every write of an agent passes this
             // same check (`validate_operator_agent`), as a developer's agent is code they wrote.
             if let Some(agent) = agent {
-                let path = agent
-                    .trim_start_matches("$res:")
-                    .trim_start_matches("res://");
+                let path = normalize_agent_ref(agent);
                 let bound_inputs = tool_inputs
                     .iter()
                     .map(|(tool, inputs)| (tool.clone(), inputs.keys().cloned().collect()))

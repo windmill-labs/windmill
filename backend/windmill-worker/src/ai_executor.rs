@@ -66,7 +66,9 @@ use windmill_common::{
     error::{self, Error},
     flow_conversations::{memory_key, MessageExtras, MessageType},
     flow_status::AgentAction,
-    flows::{AgentTool, FlowModule, FlowModuleValue, InputTransform, ToolValue},
+    flows::{
+        normalize_agent_ref, AgentTool, FlowModule, FlowModuleValue, InputTransform, ToolValue,
+    },
     get_latest_hash_for_path,
     jobs::JobKind,
     runnable_ref::RunnableRef,
@@ -453,29 +455,28 @@ fn find_module_by_id(
     Ok(found)
 }
 
+/// The tool's module, and the saved agent its parent agent step links to.
 async fn find_ai_agent_tool_module_in_parent_agent(
     modules: &Vec<FlowModule>,
     parent_agent_step_id: &str,
     tool_module_id: &str,
     client: &AuthedClient,
-) -> Result<Option<FlowModule>, Error> {
+) -> Result<(Option<FlowModule>, Option<String>), Error> {
     let Some(parent_agent_module) = find_module_by_id(modules, parent_agent_step_id)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     let FlowModuleValue::AIAgent { tools, agent, tool_inputs, .. } =
         parent_agent_module.get_value()?
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     // A linked parent carries no tools on the module (they live in the resource, resolved only in
     // the main execution branch). Resolve them from the resource here too, so a nested agent tool
     // of a saved+linked agent can still be located when it runs as its own job.
     let mut tools = if let Some(agent_ref) = agent.as_deref() {
-        let agent_path = agent_ref
-            .trim_start_matches("$res:")
-            .trim_start_matches("res://");
+        let agent_path = normalize_agent_ref(agent_ref);
         // Definitions only: resolving their defaults here would hit the same inaccessible resources.
         let resource_value = client.get_agent_value(agent_path).await.map_err(|e| {
             Error::internal_err(format!(
@@ -498,11 +499,11 @@ async fn find_ai_agent_tool_module_in_parent_agent(
 
     for tool in tools {
         if tool.id == tool_module_id {
-            return Ok(Option::<FlowModule>::from(&tool));
+            return Ok((Option::<FlowModule>::from(&tool), agent));
         }
     }
 
-    Ok(None)
+    Ok((None, agent))
 }
 
 /// Resolve the `description` sent to the model for an AI agent tool, in priority order:
@@ -702,10 +703,11 @@ pub async fn handle_ai_agent_job(
     // For nested AI agent tools, it's not set (to avoid triggering flow step
     // machinery on a parent that has no v2_job_status row), so we extract the
     // tool module ID from the runnable_path which has the form ".../tools/{id}".
+    let tool_of = job.runnable_path().rsplit_once("/tools/");
     let flow_step_id = job
         .flow_step_id
         .as_deref()
-        .or_else(|| job.runnable_path().rsplit_once("/tools/").map(|(_, id)| id))
+        .or_else(|| tool_of.map(|(_, id)| id))
         .ok_or_else(|| Error::internal_err("AI agent job has no flow step id".to_string()))?
         .to_string();
     let flow_step_id = &flow_step_id;
@@ -776,7 +778,7 @@ pub async fn handle_ai_agent_job(
             )
             .await?);
 
-    let module = if direct_parent_job_kind == JobKind::AIAgent {
+    let (module, parent_link) = if direct_parent_job_kind == JobKind::AIAgent {
         let parent_agent_step_id = direct_parent_job_flow_step_id.as_deref().ok_or_else(|| {
             Error::internal_err("Parent AI agent job has no flow_step_id".to_string())
         })?;
@@ -788,7 +790,7 @@ pub async fn handle_ai_agent_job(
         )
         .await?
     } else {
-        find_module_by_id(&value.modules, flow_step_id)?
+        (find_module_by_id(&value.modules, flow_step_id)?, None)
     };
 
     let Some(module) = module else {
@@ -800,30 +802,19 @@ pub async fn handle_ai_agent_job(
     let summary = module.summary.clone();
 
     let module_value = module.get_value()?;
-    let linked_agent = |value: &FlowModuleValue| match value {
+    let own_link = match &module_value {
         FlowModuleValue::AIAgent { agent, .. } => agent.clone(),
         _ => None,
     };
-    let parent_link = match direct_parent_job_flow_step_id.as_deref() {
-        Some(parent_id) if direct_parent_job_kind == JobKind::AIAgent => {
-            find_module_by_id(&value.modules, parent_id)?
-                .and_then(|parent| parent.get_value().ok())
-                .and_then(|parent| linked_agent(&parent))
-        }
-        _ => None,
-    };
     // A nested tool's spend is filed under the step that called it.
-    let caller_path = match job.runnable_path().rsplit_once("/tools/") {
+    let caller_path = match tool_of {
         Some((caller, _)) if direct_parent_job_kind == JobKind::AIAgent => caller,
         _ => job.runnable_path(),
     };
     let spend_line = SpendLine {
         caller_path: caller_path.to_string(),
         flow_job_id,
-        agent: saved_agent_of(
-            linked_agent(&module_value).or(parent_link).as_deref(),
-            job.runnable_path(),
-        ),
+        agent: saved_agent_of(own_link.or(parent_link).as_deref(), job.runnable_path()),
     };
     if let FlowModuleValue::AIDecision { .. } = module_value {
         return handle_ai_decision(
@@ -863,9 +854,7 @@ pub async fn handle_ai_agent_job(
     // below.
     let (mut args, tools): (AIAgentArgs, Vec<AgentTool>) = if let Some(agent_ref) = agent.as_deref()
     {
-        let agent_path = agent_ref
-            .trim_start_matches("$res:")
-            .trim_start_matches("res://");
+        let agent_path = normalize_agent_ref(agent_ref);
         // Read raw and interpolate only the brain below. Interpolating the whole resource would also
         // resolve each tool's default `$res:`/`$var:`, which a host flow may be overriding and which
         // may be unreadable to whoever runs this flow — an unused tool could then fail the agent.
@@ -1666,10 +1655,9 @@ impl AgentSpend {
     fn add(&mut self, usage: TokenUsage) {
         self.requests += 1;
         for total in [&mut self.usage, &mut self.segment] {
-            match total {
-                Some(existing) => existing.accumulate(&usage),
-                None => *total = Some(usage.clone()),
-            }
+            total
+                .get_or_insert_with(TokenUsage::default)
+                .accumulate(&usage);
         }
     }
 }
@@ -1686,11 +1674,7 @@ struct SpendLine {
 /// each loop iteration and branch, so a step in a loop is one line rather than one per iteration.
 /// Only segments that are such a job's own are dropped: a flow named like one keeps its name.
 async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
-    lazy_static::lazy_static! {
-        static ref ITERATION: regex::Regex =
-            regex::Regex::new(r"/(loop|forloop|branchone|branchall)-\d+/").unwrap();
-    }
-    if !ITERATION.is_match(step_path) {
+    if crate::common::extract_flow_root(step_path).is_none() {
         return step_path.to_string();
     }
     let found = sqlx::query!(
@@ -1727,10 +1711,7 @@ async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
 /// nested tool, else the agent a run of a saved agent on its own is named after.
 fn saved_agent_of(link: Option<&str>, step_path: &str) -> String {
     if let Some(link) = link {
-        return link
-            .trim_start_matches("$res:")
-            .trim_start_matches("res://")
-            .to_string();
+        return normalize_agent_ref(link).to_string();
     }
     let root = format!("/{}", windmill_common::flows::AGENT_STEP_ID);
     step_path
