@@ -1176,6 +1176,40 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     try { window.parent.postMessage({ type: 'windmill:title', title: t }, '*'); } catch (_) {}
   }).observe(document.head, { childList: true, subtree: true, characterData: true });
 
+  // This origin is cross-origin to the API and sends no cookie. For a /api request
+  // that brings no credential of its own, the identity routes, which have no CORS, are
+  // answered from window.ctx. Any other one still goes out, since public routes
+  // (jobs_u, apps_u) work as is, and only a refusal is turned into an error that says why.
+  var apiOrigin = new URL(window.location.href).origin;
+  var origFetch = window.fetch;
+  function noAccess(p) {
+    return new TypeError('Windmill: this app runs sandboxed and has no API access, so ' + p +
+      ' cannot be called. Call it from a backend runnable instead, or declare ' +
+      'policy.frontend_sdk_scopes and call it through windmill-client.');
+  }
+  window.fetch = function (input, init) {
+    var req;
+    try { req = new Request(input, init); } catch (_) { return origFetch.apply(window, arguments); }
+    var url = new URL(req.url);
+    if (url.origin !== apiOrigin || url.pathname.indexOf('/api/') !== 0 ||
+        req.headers.has('Authorization') || url.searchParams.has('token')) {
+      return origFetch.call(window, req);
+    }
+    var p = url.pathname;
+    if (p === '/api/users/email' || p === '/api/users/whoami' || /^\/api\/w\/[^/]+\/users\/whoami$/.test(p)) {
+      var user = window.ctx && window.ctx.ctx;
+      if (!user) return Promise.resolve(new Response('Not logged in', { status: 401 }));
+      if (p === '/api/users/email') return Promise.resolve(new Response(user.email, { headers: { 'Content-Type': 'text/plain' } }));
+      // The global whoami names the superadmin flag `super_admin`.
+      var body = p === '/api/users/whoami' ? Object.assign({ super_admin: !!user.is_super_admin }, user) : user;
+      return Promise.resolve(new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } }));
+    }
+    return origFetch.call(window, req).then(function (r) {
+      if (r.status === 401) throw noAccess(p);
+      return r;
+    }, function () { throw noAccess(p); });
+  };
+
   // ctx handshake: the embedding parent hands us the user context (and any
   // persisted storage) before we evaluate the bundle, so `window.ctx` is set
   // synchronously when the bundle runs. The bundle <script> is injected only
@@ -1919,11 +1953,27 @@ pub async fn build_embed_token_response(
     policy: &EmbedPolicyView,
     opt_authed: Option<&ApiAuthed>,
     viewer_token: Option<&str>,
-    sdk_consent: bool,
+    query: &EmbedTokenQuery,
     job_id: Option<uuid::Uuid>,
 ) -> Result<EmbedTokenResponse> {
     let sandbox = policy.sandbox
-        || !viewer_gets_unsandboxed_render(db, w_id, app_path, opt_authed, viewer_token).await?;
+        || query.isolate
+        || !viewer_gets_unsandboxed_render(db, w_id, opt_authed, viewer_token).await?;
+    // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
+    let trust_prompt = match opt_authed {
+        Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => sqlx::query!(
+            "SELECT av.id, av.created_by FROM app a
+                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
+                    WHERE a.workspace_id = $1 AND a.path = $2",
+            w_id,
+            app_path
+        )
+        .fetch_optional(db)
+        .await?
+        .filter(|v| v.created_by != authed.username)
+        .map(|v| TrustPrompt { version: v.id, deployed_by: v.created_by }),
+        _ => None,
+    };
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
     // visitor has no identity to mint against.
@@ -1956,7 +2006,7 @@ pub async fn build_embed_token_response(
     };
     let (token, expiration) = if raw_app {
         match (&sdk_scopes, opt_authed) {
-            (Some(scopes), Some(authed)) if sdk_consent => {
+            (Some(scopes), Some(authed)) if query.sdk_consent => {
                 let (t, e) = mint_raw_app_sdk_token(
                     db,
                     w_id,
@@ -1978,8 +2028,7 @@ pub async fn build_embed_token_response(
     } else {
         (None, None)
     };
-    let viewer_email = sdk_scopes
-        .is_some()
+    let viewer_email = (sdk_scopes.is_some() || trust_prompt.is_some())
         .then(|| opt_authed.map(|a| a.email.clone()))
         .flatten();
     // Whoever may view the app sees its icon, image included: a public page's tab draws it, and
@@ -2003,26 +2052,23 @@ pub async fn build_embed_token_response(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes,
         viewer_email,
+        trust_prompt,
         icon,
         moved_to: None,
     })
 }
 
 /// Whether an author's `sandbox: false` holds for this viewer. It does only for members of the
-/// app's workspace who are within its trust boundary: its admins, the app's author (who deployed
-/// its live version; not `on_behalf_of`, which a deployer may set to someone else), and members
-/// who joined themselves (accepted an invite, created the workspace, auto-added by domain or
-/// instance group). A membership another person created (`added_via.self_joined = false`, set
-/// by `add_user`) does not count, nor does any non-member (anonymous, a guest, a superadmin of
-/// another workspace): those sessions reach what the author has no business running code with,
-/// so the app renders isolated for them whatever its policy says.
+/// app's workspace, who are asked to trust its live version first (`trust_prompt`). A non-member
+/// (anonymous, a guest, a superadmin of another workspace) has no session there to consent with,
+/// and an unsandboxed bundle could wait for one, so the app renders isolated for them whatever
+/// its policy says.
 ///
 /// An external JWT (`jwt_ext_`) is a member without a `usr` row: the issuer vouches
 /// for it in this workspace, and its auth already refused it for any other.
 async fn viewer_gets_unsandboxed_render(
     db: &DB,
     w_id: &str,
-    app_path: &str,
     opt_authed: Option<&ApiAuthed>,
     viewer_token: Option<&str>,
 ) -> Result<bool> {
@@ -2036,16 +2082,10 @@ async fn viewer_gets_unsandboxed_render(
         return Ok(true);
     }
     let trusted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM usr u WHERE u.workspace_id = $1 AND u.email = $2 AND NOT u.disabled
-            AND (u.is_admin
-                OR (u.added_via->>'self_joined') IS DISTINCT FROM 'false'
-                OR u.username = (SELECT av.created_by FROM app a
-                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
-                    WHERE a.workspace_id = $1 AND a.path = $3)))",
+        "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled)",
     )
     .bind(w_id)
     .bind(&authed.email)
-    .bind(app_path)
     .fetch_one(db)
     .await?;
     Ok(trusted)
@@ -2108,6 +2148,10 @@ pub struct EmbedTokenQuery {
     /// first fetch only advertises the declared scopes.
     #[serde(default)]
     pub sdk_consent: bool,
+    /// The viewer declined the trust prompt: render isolated even where the app's
+    /// policy would run it with the viewer's session.
+    #[serde(default)]
+    pub isolate: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -2144,9 +2188,13 @@ pub struct EmbedTokenResponse {
     pub sdk_scopes: Option<Vec<String>>,
     /// The caller's own email, so the viewer can key its stored "do not ask
     /// again" per person — that localStorage is shared across everyone using the
-    /// browser. Set alongside `sdk_scopes`.
+    /// browser. Set alongside `sdk_scopes` and `trust_prompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_email: Option<String>,
+    /// Set when the app runs with this viewer's session and the viewer did not deploy
+    /// its live version: the viewer is asked to trust it before its code runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_prompt: Option<TrustPrompt>,
     /// The app's icon, an image with its data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
@@ -2154,6 +2202,14 @@ pub struct EmbedTokenResponse {
     /// nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_to: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct TrustPrompt {
+    /// The live app version. A viewer's answer is remembered per version, so any
+    /// redeploy asks again.
+    pub version: i64,
+    pub deployed_by: String,
 }
 
 /// Mint a short-lived, narrowly-scoped embed token for `app_path` when a caller
@@ -2254,6 +2310,7 @@ pub async fn mint_app_embed_token(
         workspace_id: Some(w_id.to_string()),
         sdk_scopes: None,
         viewer_email: None,
+        trust_prompt: None,
         icon: None,
         moved_to: None,
     })
@@ -2366,7 +2423,7 @@ async fn get_app_embed_token(
         &policy,
         authed_for_token.as_ref(),
         token.as_deref(),
-        sdk_query.sdk_consent,
+        &sdk_query,
         job_id,
     )
     .await?;
@@ -2453,7 +2510,7 @@ async fn get_app_embed_token_for_path(
         &policy,
         Some(&authed),
         token.as_deref(),
-        sdk_query.sdk_consent,
+        &sdk_query,
         job_id,
     )
     .await?;

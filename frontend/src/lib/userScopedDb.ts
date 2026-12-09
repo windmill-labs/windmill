@@ -7,6 +7,7 @@ import {
 	type StoreNames
 } from 'idb'
 import { scopedKey } from '$lib/userScopedStorage'
+import { isOpaqueOrigin } from '$lib/opaqueOrigin'
 
 // Per-user IndexedDB lifecycle, shared by the session list and the copilot
 // chat-history stores. The effective DB name is the base name namespaced by the
@@ -101,6 +102,8 @@ export function userScopedDb<Schema extends DBSchema>(
 		attempt: Attempt,
 		onTooLong: () => void
 	): Promise<IDBPDatabase<Schema> | undefined> {
+		// IndexedDB throws in a sandboxed app's frame: stay in memory without logging an error.
+		if (isOpaqueOrigin()) return undefined
 		// Armed before the request is issued rather than from `blocked`, because an open
 		// queued behind another one is told nothing at all: it waits its turn in the
 		// browser's per-database queue, and a callback that never fires cannot bound it.

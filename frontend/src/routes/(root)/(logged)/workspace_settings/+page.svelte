@@ -31,6 +31,7 @@
 	import MemberWorkspaceSettings from '$lib/components/settings/MemberWorkspaceSettings.svelte'
 	import {
 		WORKSPACE_SETTINGS_SECTION_GROUPS,
+		type WorkspaceSectionId,
 		workspaceSettingsSectionId
 	} from '$lib/components/workspaceSettings/workspaceSettingsSections'
 	import {
@@ -91,7 +92,17 @@
 	import VolumeStorageSettings from '$lib/components/workspaceSettings/VolumeStorageSettings.svelte'
 	import GitSyncSection from '$lib/components/git_sync/GitSyncSection.svelte'
 	import Trashbin from '$lib/components/settings/Trashbin.svelte'
-	import { untrack } from 'svelte'
+	import { onDestroy, tick, untrack } from 'svelte'
+	import SettingsSearchInput from '$lib/components/instanceSettings/SettingsSearchInput.svelte'
+	import type { SearchableSettingItem } from '$lib/components/instanceSettings'
+	import {
+		buildWorkspaceSearchableItems,
+		sectionHeaderProps,
+		settingAnchor,
+		settingCardProps,
+		settingKey,
+		workspaceSetting
+	} from '$lib/components/workspaceSettings/workspaceSettings'
 	import { resource } from 'runed'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
 	import type { NativeServiceName } from '$lib/gen'
@@ -1644,7 +1655,12 @@
 	// the settings, so the list and the section become two pages. Measured on the page's own box
 	// rather than the viewport: the app's sidebar takes its share of a viewport first.
 	let layoutWidth = $state(window.innerWidth)
-	type SectionEntry = { id: string; label: string; showIf?: boolean; disabled?: boolean }
+	type SectionEntry = {
+		id: WorkspaceSectionId
+		label: string
+		showIf?: boolean
+		disabled?: boolean
+	}
 	const sectionGroups = $derived(
 		navigationGroups.map((g) => ({
 			title: g.title as string | undefined,
@@ -1652,6 +1668,47 @@
 		}))
 	)
 	const visibleSections = $derived(sectionGroups.flatMap((g) => g.items))
+	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups, {
+			eeFork: showDeployToTab && !!$enterpriseLicense
+		}))
+	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
+	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
+	let highlighted: Element | undefined
+	function clearSearchHighlight() {
+		clearTimeout(scrollTimeout)
+		clearTimeout(highlightTimeout)
+		highlighted?.classList.remove('setting-highlight')
+		highlighted = undefined
+	}
+	async function handleSearchSelect(item: SearchableSettingItem) {
+		clearSearchHighlight()
+		await goto(tabHref(item.tabId))
+		if (!item.settingKey) return
+		await tick()
+		// The unsaved-changes modal holds the navigation until the user answers it, so wait for the
+		// section to be on screen before the 3s allowed for blocks that mount once their data loads
+		// (pending invites, AI overrides). A block that never appears leaves the section at its top.
+		const tabDeadline = Date.now() + 60_000
+		let deadline: number | undefined
+		const reveal = () => {
+			if ($page.url.searchParams.get('tab') !== item.tabId) {
+				if (Date.now() < tabDeadline) scrollTimeout = setTimeout(reveal, 100)
+				return
+			}
+			deadline ??= Date.now() + 3000
+			const el = document.querySelector(`[data-setting-key="${item.settingKey}"]`)
+			if (!el) {
+				if (Date.now() < deadline) scrollTimeout = setTimeout(reveal, 100)
+				return
+			}
+			el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+			el.classList.add('setting-highlight')
+			highlighted = el
+			highlightTimeout = setTimeout(clearSearchHighlight, 2500)
+		}
+		scrollTimeout = setTimeout(reveal, 100)
+	}
+	onDestroy(clearSearchHighlight)
 	const pagedLayout = $derived(layoutWidth < 768 && !showYaml && visibleSections.length > 1)
 	// The URL says which page is on screen, so the browser's back button returns to the list and
 	// a link to a section opens on it. Wide, a missing `tab` still means the default section.
@@ -1737,6 +1794,13 @@
 						style:transition={pagedLayout ? slideTransition(!sectionOpen) : undefined}
 						inert={pagedLayout && sectionOpen}
 					>
+						{#if visibleSections.length > 1}
+							<SettingsSearchInput
+								{searchableItems}
+								onSelect={handleSearchSelect}
+								class="mb-3 ml-2 {pagedLayout ? 'max-w-sm' : ''}"
+							/>
+						{/if}
 						<!-- Capped narrow so a row's hover band stays the size of a menu entry. -->
 						<SidebarNavigation
 							class={pagedLayout ? 'max-w-sm' : ''}
@@ -1789,11 +1853,7 @@
 								<ForkMemberSettings />
 							{/if}
 						{:else if tab == 'dev_workspace'}
-							<SettingsPageHeader
-								title="Dev workspace"
-								description="Pair this workspace with a dev workspace: the same code with a different environment. Edits are made in the dev workspace and promoted to prod."
-								link="https://www.windmill.dev/docs/core_concepts/staging_prod"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('dev_workspace')} />
 							<!-- Positioned by DevWorkspaceSetting, not here — see its `deployTarget` prop. -->
 							{#snippet deployTarget()}
 								{#if showDeployToTab}
@@ -1850,10 +1910,7 @@
 								<RemoteDeployTargetSetting />
 							</div>
 						{:else if tab == 'rulesets'}
-							<SettingsPageHeader
-								title="Workspace Protection Rulesets"
-								description="Create and manage protection rules that define restrictions and specify which groups and users can bypass those restrictions. Users not in any bypass list will be subject to the configured rules."
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('rulesets')} />
 							<WorkspaceRulesets />
 						{:else if tab == 'premium'}
 							{#if currentWorkspace?.parent_workspace_id}
@@ -1888,11 +1945,7 @@
 								<PremiumInfo {customer_id} {plan} />
 							{/if}
 						{:else if tab == 'slack'}
-							<SettingsPageHeader
-								title="Workspace connections to Slack and Teams"
-								description="With workspace connections, you can trigger scripts or flows with a '/windmill' command with your Slack or Teams bot or set the workspace error handler to send notifications to your Slack or Teams channel."
-								link="https://www.windmill.dev/docs/core_concepts/error_handling#workspace-error-handler"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('slack')} />
 							<div class="space-y-6">
 								<Tabs
 									selected={slack_tabs}
@@ -2143,11 +2196,7 @@
 								{/if}
 							</div>
 						{:else if tab == 'general'}
-							<SettingsPageHeader
-								title="General"
-								description="Configure general workspace settings."
-								link="https://www.windmill.dev/docs/core_concepts/workspace_settings"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('general')} />
 
 							{#if isCloudHosted()}
 								<CloudQuotas />
@@ -2160,8 +2209,10 @@
 								<ChangeWorkspaceColor />
 							</div>
 
-							<div class="text-xs font-semibold text-emphasis mt-6 mb-1">Export workspace</div>
-							<div class="flex justify-start">
+							<div class="text-xs font-semibold text-emphasis mt-6 mb-1">
+								{workspaceSetting('export_workspace').label}
+							</div>
+							<div class="flex justify-start" {...settingAnchor('export_workspace')}>
 								{#if shouldDownloadViaClient()}
 									<Button
 										size="sm"
@@ -2194,10 +2245,13 @@
 										</p>
 									{/if}
 									<div
+										{...settingAnchor('archive_workspace')}
 										class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3"
 									>
 										<div class="flex flex-col gap-0.5 flex-1 min-w-60">
-											<span class="text-xs font-semibold text-emphasis">Archive workspace</span>
+											<span class="text-xs font-semibold text-emphasis"
+												>{workspaceSetting('archive_workspace').label}</span
+											>
 											<span class="text-xs text-secondary">
 												Hides <span class="font-mono">{$workspaceStore}</span> from its members and archives
 												its AI sessions. An instance superadmin can unarchive it from the workspaces
@@ -2215,10 +2269,13 @@
 										</Button>
 									</div>
 									<div
+										{...settingAnchor('delete_workspace')}
 										class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3"
 									>
 										<div class="flex flex-col gap-0.5 flex-1 min-w-60">
-											<span class="text-xs font-semibold text-emphasis">Delete workspace</span>
+											<span class="text-xs font-semibold text-emphasis"
+												>{workspaceSetting('delete_workspace').label}</span
+											>
 											<span class="text-xs text-secondary">
 												Permanently deletes <span class="font-mono">{$workspaceStore}</span> with
 												its scripts, flows, apps, resources, variables, schedules, run history and
@@ -2301,16 +2358,9 @@
 								</div>
 							</ConfirmationModal>
 						{:else if tab == 'webhook'}
-							<SettingsPageHeader
-								title="Workspace webhook"
-								description="Connect your Windmill workspace to an external service to sync or get notified about any change."
-								link="https://www.windmill.dev/docs/core_concepts/webhooks#workspace-webhook"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('webhook')} />
 
-							<SettingCard
-								label="URL to send requests to"
-								description="This URL will be POSTed to with a JSON body depending on the type of event. The type is indicated by the type field. The other fields are dependent on the type."
-							>
+							<SettingCard {...settingCardProps('webhook_url')}>
 								<TextInput
 									bind:value={webhook}
 									inputProps={{
@@ -2323,11 +2373,7 @@
 									<div class="text-xs text-red-600 dark:text-red-400">{webhookValidationError}</div>
 								{/if}
 							</SettingCard>
-							<SettingCard
-								label="Events to send"
-								description="Send every event, or only the categories you select."
-								class="mt-6"
-							>
+							<SettingCard {...settingCardProps('webhook_events')} class="mt-6">
 								<ToggleButtonGroup
 									selected={webhookEvents === undefined ? 'all' : 'selected'}
 									onSelected={(v) => {
@@ -2387,19 +2433,15 @@
 								class="mt-8"
 							/>
 						{:else if tab == 'error_handler'}
-							<SettingsPageHeader
-								title="Workspace error / success handler"
-								description="Configure handlers that automatically execute when scripts or flows in the workspace fail or succeed."
-								link="https://www.windmill.dev/docs/core_concepts/error_handling#workspace-error-handler"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('error_handler')} />
 							{#if !$enterpriseLicense}
 								<Alert type="warning" title="Workspace error/success handler is an EE feature">
 									Workspace error and success handlers are Windmill EE features.
 								</Alert>
 							{/if}
 
-							<Section label="Error handler">
-								<div class="flex flex-col gap-6">
+							<Section label={workspaceSetting('error_handler').label}>
+								<div class="flex flex-col gap-6" {...settingAnchor('error_handler')}>
 									<ErrorOrRecoveryHandler
 										noMargin
 										isEditable={true}
@@ -2442,20 +2484,21 @@
 											<Toggle
 												disabled={!$enterpriseLicense || errorHandlerChannelMissing}
 												bind:checked={errorHandlerMutedOnCancel}
-												options={{ right: 'Do not run error handler for canceled jobs' }}
+												options={{ right: workspaceSetting('error_handler_muted_on_cancel').label }}
 											/>
 											<Toggle
 												disabled={!$enterpriseLicense || errorHandlerChannelMissing}
 												bind:checked={errorHandlerMutedOnUserPath}
-												options={{ right: 'Do not run error handler for u/ scripts and flows' }}
+												options={{
+													right: workspaceSetting('error_handler_muted_on_user_path').label
+												}}
 											/>
 											<Toggle
 												disabled={!$enterpriseLicense || errorHandlerChannelMissing}
 												bind:checked={errorHandlerMutedOnUiRuns}
 												options={{
-													right: 'Do not run error handler for jobs started from the UI',
-													rightTooltip:
-														'The person who started them sees the error. Schedules, triggers, webhooks, apps, and API or CLI runs still run the handler. Applies once every worker runs 1.776 or later.'
+													right: workspaceSetting('error_handler_muted_on_ui_runs').label,
+													rightTooltip: workspaceSetting('error_handler_muted_on_ui_runs').tooltip
 												}}
 											/>
 										</SettingCard>
@@ -2475,8 +2518,8 @@
 
 							<div class="pt-8 border-b mb-8"></div>
 
-							<Section label="Success handler">
-								<div class="flex flex-col gap-6">
+							<Section label={workspaceSetting('success_handler').label}>
+								<div class="flex flex-col gap-6" {...settingAnchor('success_handler')}>
 									<div class="flex flex-col gap-4">
 										<div class="flex flex-row gap-2 items-center">
 											<ScriptPicker
@@ -2549,11 +2592,7 @@ export async function main(
 								/>
 							</Section>
 						{:else if tab == 'variable_expiration'}
-							<SettingsPageHeader
-								title="Variable expiration handler"
-								description="Run a script or flow ahead of the date the value of a workspace variable expires, so it can be rotated before it stops working."
-								link="https://www.windmill.dev/docs/core_concepts/variables_and_secrets"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('variable_expiration')} />
 
 							{#if !$enterpriseLicense && variableExpirationDraft.selected !== 'custom'}
 								<Alert type="warning" title="Slack and Teams handlers are an EE feature">
@@ -2574,8 +2613,7 @@ export async function main(
 									/>
 
 									<SettingCard
-										label="Notify before expiry"
-										description="How long before a variable's value expires the handler runs"
+										{...settingCardProps('variable_expiration_notify_before')}
 										class="gap-2"
 									>
 										<SecondsInput
@@ -2584,12 +2622,15 @@ export async function main(
 											hideSeconds
 											hideTotal
 										/>
-										<div class="flex flex-col gap-1 mt-4">
-											<span class="text-xs font-semibold text-emphasis">Remind every</span>
+										<div
+											class="flex flex-col gap-1 mt-4"
+											{...settingAnchor('variable_expiration_remind_every')}
+										>
+											<span class="text-xs font-semibold text-emphasis"
+												>{workspaceSetting('variable_expiration_remind_every').label}</span
+											>
 											<span class="text-xs text-secondary">
-												Run the handler again at this interval until the value expires. Expiries are
-												checked every 5 minutes, so shorter intervals act as 5 minutes. Leave empty
-												or at 0 for a single notice.
+												{workspaceSetting('variable_expiration_remind_every').description}
 											</span>
 											<SecondsInput
 												bind:seconds={variableExpirationRemindEverySecs}
@@ -2612,7 +2653,10 @@ export async function main(
 										</div>
 									</SettingCard>
 
-									<SettingCard class="gap-2">
+									<SettingCard
+										settingKey={settingKey('variable_expiration_muted_on_user_path')}
+										class="gap-2"
+									>
 										<!-- `w-fit`: the trigger is a flex item of the card, so it would otherwise
 										stretch the full width and anchor the popup away from the toggle. -->
 										<Popover
@@ -2625,7 +2669,7 @@ export async function main(
 												bind:checked={variableExpirationMutedOnUserPath}
 												disabled={!variableExpirationHasHandler}
 												options={{
-													right: 'Do not run the handler for variables in u/ paths'
+													right: workspaceSetting('variable_expiration_muted_on_user_path').label
 												}}
 											/>
 											{#snippet text()}
@@ -2668,11 +2712,7 @@ export async function main(
 								/>
 							</Section>
 						{:else if tab == 'critical_alerts'}
-							<SettingsPageHeader
-								title="Workspace critical alerts"
-								description="Critical alerts within the scope of a workspace are sent to the workspace admins through a UI notification."
-								link="https://www.windmill.dev/docs/core_concepts/critical_alerts"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('critical_alerts')} />
 							<div class="flex flex-col gap-6 py-4">
 								{#if !$enterpriseLicense}
 									<Alert type="info" title="Workspace critical alerts is an EE feature">
@@ -2680,11 +2720,13 @@ export async function main(
 										notifications to workspace admins when critical events occur.
 									</Alert>
 								{/if}
-								<Toggle
-									disabled={!$enterpriseLicense}
-									bind:checked={criticalAlertUIMuted}
-									options={{ right: 'Mute critical alerts UI for this workspace' }}
-								/>
+								<div {...settingAnchor('mute_critical_alerts')} class="w-fit">
+									<Toggle
+										disabled={!$enterpriseLicense}
+										bind:checked={criticalAlertUIMuted}
+										options={{ right: workspaceSetting('mute_critical_alerts').label }}
+									/>
+								</div>
 
 								<div class="flex gap-2">
 									<Button
@@ -2778,11 +2820,7 @@ export async function main(
 						{:else if tab == 'dependencies'}
 							<WorkspaceDependenciesSettings />
 						{:else if tab == 'default_app'}
-							<SettingsPageHeader
-								title="Workspace default app"
-								description="If configured, users who are operators in this workspace will be redirected to this app automatically when logging into this workspace. Make sure the default app is shared with all the operators of this workspace before turning this feature on."
-								link="https://www.windmill.dev/docs/apps/default_app"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('default_app')} />
 							{#if !$enterpriseLicense}
 								<Alert type="warning" title="Windmill EE only feature">
 									Default app can only be set on Windmill Enterprise Edition.
@@ -2793,15 +2831,11 @@ export async function main(
 									before turning this feature on.
 								</Alert>
 							{/if}
-							<SettingCard label="App" class="mt-6">
+							<SettingCard {...settingCardProps('default_app')} class="mt-6">
 								<ScriptPicker bind:scriptPath={workspaceDefaultAppPath} itemKind="app" clearable />
 							</SettingCard>
 
-							<SettingCard
-								label="Rate limiting"
-								description="Limit the number of public (anonymous) app executions per minute per server. Set to 0 or leave empty to disable. This is a per-server limit, not a global limit."
-								class="mt-6"
-							>
+							<SettingCard {...settingCardProps('app_rate_limiting')} class="mt-6">
 								<TextInput
 									inputProps={{ type: 'number', placeholder: '0 (disabled)' }}
 									bind:value={publicAppRateLimitPerMinute}
@@ -2810,11 +2844,7 @@ export async function main(
 								<span class="text-hint text-2xs">executions per minute per server</span>
 							</SettingCard>
 
-							<SettingCard
-								label="Guests"
-								description="An app set to Guests can be opened by anyone your identity provider authenticates, or by a JWT your own backend signs (configured below), without a Windmill account. They join no workspace, see nothing else, and take no seat. To limit who may set an app to Guests, add the 'Restrict guest app access' rule to a protection ruleset."
-								class="mt-6"
-							>
+							<SettingCard {...settingCardProps('app_guests')} class="mt-6">
 								{#if !guestsAvailable}
 									<Alert type="info" title="Not available on Windmill Cloud" size="xs">
 										Guests require a self-hosted instance or a dedicated Windmill Cloud deployment.
@@ -2915,12 +2945,8 @@ export async function main(
 								</div>
 							{/if}
 						{:else if tab == 'encryption'}
-							<SettingsPageHeader
-								title="Workspace secret encryption"
-								description="When updating the encryption key of a workspace, all secrets will be re-encrypted with the new key and the previous key will be replaced by the new one. If you're manually updating the key to match another workspace key from another Windmill instance, make sure not to use the 'SECRET_SALT' environment variable or, if you're using it, make sure it the salt matches across both instances."
-								link="https://www.windmill.dev/docs/core_concepts/workspace_secret_encryption"
-							/>
-							<SettingCard label="Workspace encryption key" class="mt-6">
+							<SettingsPageHeader {...sectionHeaderProps('encryption')} />
+							<SettingCard {...settingCardProps('encryption_key')} class="mt-6">
 								<div class="flex gap-2">
 									<TextInput
 										inputProps={{
@@ -2956,10 +2982,7 @@ export async function main(
 						{:else if tab == 'shared_ui'}
 							<SharedUiSettings />
 						{:else if tab == 'trashbin'}
-							<SettingsPageHeader
-								title="Trashbin"
-								description="When scripts, flows, apps, resources, variables, schedules, or triggers are deleted, they are moved to the trashbin and kept for 3 days before being permanently removed. Admins can restore or permanently delete items from here."
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('trashbin')} />
 							<div class="mt-4">
 								<Trashbin />
 							</div>
