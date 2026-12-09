@@ -5418,6 +5418,7 @@ async fn push_next_flow_job(
             _ => nargs,
         };
 
+        let readable_args;
         let mut push_args;
         let err;
         let ov;
@@ -5433,6 +5434,36 @@ async fn push_next_flow_job(
                 err = Some(e);
             }
         };
+
+        // A step running as another identity than the flow takes from the flow only what the
+        // flow's identity may choose: no reserved control args, and only the variable and
+        // resource references the flow's identity can read, which the step resolves as its own.
+        let other_identity = payload_tag
+            .on_behalf_of
+            .as_ref()
+            .filter(|o| o.permissioned_as != flow_job.permissioned_as);
+        if let Some(runs_as) = other_identity {
+            let log;
+            (readable_args, log) = windmill_queue::schedule::args_chosen_by(
+                &mut *tx,
+                &flow_job.workspace_id,
+                &flow_job.permissioned_as,
+                &runs_as.permissioned_as,
+                &format!("Step `{}`", module.id),
+                push_args.args.clone(),
+            )
+            .await?;
+            push_args.args = &readable_args;
+            if let Some(log) = log {
+                append_logs(
+                    &root_flow_id_for(&flow_job),
+                    &flow_job.workspace_id,
+                    log,
+                    &db.into(),
+                )
+                .await;
+            }
+        }
 
         // Propagate temp script refs from the flow preview job to each step so
         // relative imports in inline scripts resolve from not-yet-deployed local
