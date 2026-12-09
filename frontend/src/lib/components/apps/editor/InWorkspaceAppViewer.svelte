@@ -420,6 +420,11 @@
 						? ''
 						: ', or use Safari'}.
 				</p>
+			{:else if installRoute === 'firefox'}
+				<p>
+					Firefox installs web apps from its own menu or address bar: look for the option to install
+					this page, add it to the taskbar or add it to the Home screen.
+				</p>
 			{:else}
 				<p>
 					This browser cannot install web apps. Open this page in Chrome or Safari and choose

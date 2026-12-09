@@ -30,8 +30,9 @@ const isSafari =
 
 /** How this browser installs a page as an app when the page cannot prompt for it: Safari and
  * every iOS browser only from their own Add to Dock / Home Screen menus, Chromium from its menu
- * once it judges the page installable, and other browsers (desktop Firefox) not at all. */
-export type InstallRoute = 'safari-mac' | 'ios' | 'chrome' | 'edge' | 'android' | 'none'
+ * once it judges the page installable, Firefox from its own menus on Android and on Windows from
+ * version 143, and other browsers not at all. */
+export type InstallRoute = 'safari-mac' | 'ios' | 'chrome' | 'edge' | 'android' | 'firefox' | 'none'
 
 export const installRoute: InstallRoute = BROWSER ? detectInstallRoute() : 'none'
 
@@ -45,6 +46,8 @@ function detectInstallRoute(): InstallRoute {
 		if (/Android/.test(ua)) return 'android'
 		return /Edg\//.test(ua) ? 'edge' : 'chrome'
 	}
+	const firefox = Number(/Firefox\/(\d+)/.exec(ua)?.[1] ?? 0)
+	if (firefox && (/Android/.test(ua) || (/Windows/.test(ua) && firefox >= 143))) return 'firefox'
 	return 'none'
 }
 
