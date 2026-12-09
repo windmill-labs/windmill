@@ -29,7 +29,6 @@
 	import { page } from '$app/state'
 	import { onDestroy, onMount, setContext, type Snippet } from 'svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
-	import { goto } from '$app/navigation'
 	import { APP_VIEW_PREFIXES, appNavigationTarget } from '$lib/components/apps/appNavigation'
 	import {
 		applyRawAppStorageOp,
@@ -645,9 +644,10 @@
 				return
 			}
 			const target = appNavigationTarget(href, window.location.origin)
-			if (target?.origin === window.location.origin) {
-				goto(target.pathname + target.search + target.hash)
-			} else if (target) {
+			if (target) {
+				// A page load, never client-side routing: the server decides which pages each host
+				// serves (the public app domain refuses the product's own), and routing from one app
+				// page to another keeps the first app mounted.
 				window.location.href = target.href
 			} else {
 				console.warn(
