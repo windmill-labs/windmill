@@ -411,7 +411,8 @@ input_transforms:
 An approval step is a normal **script** step (`type: rawscript` or `type: script`) that is turned into an approval by adding a module-level `suspend`. Its script calls `wmill.getResumeUrls(approver)` to generate the URLs and returns them so they can be sent to the approver(s) (Slack, email, etc.) or approved from the run page.
 
 - `approvalPage` is the link to send to people: the approval page enforces the step's permissions (`user_auth_required`, `user_groups_required`, `self_approval_disabled`)
-- `resume` / `cancel` are standalone capability URLs for programmatic use: whoever holds one can resume or cancel the step, and those permissions are not checked. When the step sets any of them, never send `resume` / `cancel` to people
+- `resume` / `cancel` are standalone capability URLs for programmatic use: whoever holds one can resume or cancel the step, and those permissions are not checked. When the step sets any of them, send only `approvalPage` to people, and return only `approvalPage` from the step: the step's result is readable by anyone who can view the run, including the user who triggered it
+- `self_approval_disabled: true` only takes effect with `user_auth_required: true`: always set both
 
 - `suspend` belongs on the flow module object itself, as a sibling of `id` and `value`
 - Never put `suspend` inside `value`

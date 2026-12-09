@@ -2084,7 +2084,8 @@ waitForApproval(options?: { timeout?: number; form?: object; selfApproval?: bool
  * 
  * Only `approvalPage` enforces the step's approval conditions (e.g. `selfApproval:
  * false`). `resume` and `cancel` are standalone capability URLs: whoever holds one
- * can resume or cancel the step, so send them only to the intended approvers.
+ * can resume or cancel the step. When the step sets approval conditions, send
+ * `approvalPage` to approvers instead (the example below assumes none).
  * 
  * @example
  * const urls = await step("urls", () => getApprovalUrls("manager"));
@@ -2661,7 +2662,8 @@ def get_resume_urls(approver: str = None, flow_level: bool = None) -> dict
 # 
 # Only ``approvalPage`` enforces the step's approval conditions (e.g.
 # ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
-# URLs: whoever holds one can resume or cancel the step.
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 # 
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to

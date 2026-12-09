@@ -174,8 +174,8 @@ async def wait_for_approval(timeout: int = 1800, form: dict | None = None, self_
 #
 # Only ``approvalPage`` enforces the step's approval conditions (e.g.
 # ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
-# URLs: whoever holds one can resume or cancel the step, so send them only to
-# the intended approvers.
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 #
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to

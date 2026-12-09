@@ -231,8 +231,10 @@ random nonce, so its URLs are not tied to any particular approval step.
 
 Only `approvalPage` enforces `selfApproval: false` / `self_approval=False`: `resume` and
 `cancel` are standalone capability URLs that resume or cancel the step for whoever holds
-them. With `selfApproval: false`, send `approvalPage` to approvers instead, and keep
-`resume` / `cancel` for programmatic callers.
+them, and the step result that holds them is readable by anyone who can view the run. With
+`selfApproval: false`, send `approvalPage` to approvers rather than `resume` / `cancel` (the
+examples above assume no approval conditions), and keep `resume` / `cancel` for programmatic
+callers. `approvalPage` is not bound to one step: it acts on whichever approval is pending.
 
 `selfApproval: false` and `self_approval=False` are Enterprise-only approval behavior. Do not use them unless the user asks for that behavior.
 
@@ -412,7 +414,8 @@ export function waitForApproval(options?: { timeout?: number; form?: object; sel
  *
  * Only `approvalPage` enforces the step's approval conditions (e.g. `selfApproval:
  * false`). `resume` and `cancel` are standalone capability URLs: whoever holds one
- * can resume or cancel the step, so send them only to the intended approvers.
+ * can resume or cancel the step. When the step sets approval conditions, send
+ * `approvalPage` to approvers instead (the example below assumes none).
  *
  * @example
  * const urls = await step("urls", () => getApprovalUrls("manager"));
@@ -611,8 +614,8 @@ async def wait_for_approval(timeout: int = 1800, form: dict | None = None, self_
 #
 # Only ``approvalPage`` enforces the step's approval conditions (e.g.
 # ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
-# URLs: whoever holds one can resume or cancel the step, so send them only to
-# the intended approvers.
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 #
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to
