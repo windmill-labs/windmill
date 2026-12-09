@@ -34800,6 +34800,9 @@ components:
             - $ref: "#/components/schemas/UserSource"
         is_service_account:
           type: boolean
+        has_instance_account:
+          type: boolean
+          description: "Set by the workspace user list and get: false when the member's email has no account on the instance, so they cannot log in until one is created (or until they first sign in through SSO). Service accounts never have one."
         non_member:
           type: boolean
           description: "True when this is a superadmin viewing a workspace they are not a member of (is_admin/role reflect the superadmin fallback, not an actual membership)."

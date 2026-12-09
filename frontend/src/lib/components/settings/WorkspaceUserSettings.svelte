@@ -32,7 +32,6 @@
 		userStore,
 		workspaceStore,
 		superadmin,
-		globalEmailInvite,
 		enterpriseLicense,
 		workspaceMembershipVersion
 	} from '$lib/stores'
@@ -61,7 +60,7 @@
 	import { truncate, type Item } from '$lib/utils'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { onDestroy, untrack } from 'svelte'
-	import { goto } from '$lib/navigation'
+	import { toastMemberAdded } from './memberAddedToast'
 	import { ArrowRightLeft, ExternalLink } from 'lucide-svelte'
 
 	let offboardingUser: string | undefined = $state(undefined)
@@ -490,35 +489,10 @@
 				workspace: $workspaceStore!,
 				requestBody: { email, ...roleRequestFields(selected) }
 			})
-			sendUserToast(`Invited ${email}`)
+			await toastMemberAdded(email, 'Invited')
 		} catch (e) {
 			console.error('Failed to invite user:', e)
 			sendUserToast(`Failed to invite user: ${e?.body ?? e}`, true)
-		}
-
-		if (!(await UserService.existsEmail({ email }))) {
-			let isSuperadmin = $superadmin
-			if (!isCloudHosted()) {
-				sendUserToast(
-					`User ${email} is not registered yet on the instance. ${
-						!isSuperadmin
-							? `If not using SSO, ask an administrator to add ${email} to the instance`
-							: ''
-					}`,
-					true,
-					isSuperadmin
-						? [
-								{
-									label: 'Add user to the instance',
-									callback: () => {
-										$globalEmailInvite = email
-										goto('#superadmin-settings')
-									}
-								}
-							]
-						: []
-				)
-			}
 		}
 
 		listInvites()
@@ -973,9 +947,20 @@
 									<span class="truncate">{email}</span>
 								</span>
 							{:else}
-								<a href="mailto:{email}" class="block truncate max-w-[150px]" title={email}
-									>{email}</a
-								>
+								<span class="flex flex-col items-start gap-0.5">
+									<a href="mailto:{email}" class="block truncate max-w-[150px]" title={email}
+										>{email}</a
+									>
+									{#if user.has_instance_account === false && !isCloudHosted()}
+										<span class="flex items-center gap-0.5">
+											<Badge color="yellow">No account yet</Badge>
+											<Tooltip>
+												{email} cannot log in yet: they have no account on this instance. A superadmin
+												can create it in Instance settings > Users, or an SSO sign-in can.
+											</Tooltip>
+										</span>
+									{/if}
+								</span>
 							{/if}
 						</Cell>
 						<Cell
