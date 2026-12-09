@@ -97,7 +97,7 @@ async fn an_undeclared_path_takes_the_run_scope_of_a_direct_run(
                    ('test-workspace', 'test-user', 'export function main() { return 1 }', '{}', '', '',
                     'u/test-user/other', 990012, 'bun', '', 'script', '{}');
          INSERT INTO app (id, workspace_id, path, summary, policy, versions)
-            VALUES (990013, 'test-workspace', 'u/test-user/vapp', '',
+            VALUES (990013, 'test-workspace', 'u/test-user/vapp2', '',
                     '{"execution_mode": "viewer", "triggerables_v2":
                       {"a:script/u/test-user/declared": {"static_inputs": {}, "one_of_inputs": {}}}}'::jsonb,
                     '{}');"#,
@@ -121,9 +121,9 @@ async fn an_undeclared_path_takes_the_run_scope_of_a_direct_run(
                 .unwrap()
         }
     };
-    let app_only = mint(json!(["apps:run:u/test-user/vapp"])).await;
+    let app_only = mint(json!(["apps:run:u/test-user/vapp2"])).await;
     let with_run = mint(json!([
-        "apps:run:u/test-user/vapp",
+        "apps:run:u/test-user/vapp2",
         "jobs:run:scripts:u/test-user/other"
     ]))
     .await;
@@ -131,7 +131,7 @@ async fn an_undeclared_path_takes_the_run_scope_of_a_direct_run(
         let (ws, client) = (ws.clone(), client.clone());
         async move {
             client
-                .post(format!("{ws}/apps_u/execute_component/u/test-user/vapp"))
+                .post(format!("{ws}/apps_u/execute_component/u/test-user/vapp2"))
                 .bearer_auth(token)
                 .json(&json!({ "component": "a", "path": path, "args": {} }))
                 .send()
