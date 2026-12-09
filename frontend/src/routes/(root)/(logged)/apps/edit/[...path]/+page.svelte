@@ -23,6 +23,7 @@
 	import { OtherUserDraftLoad } from '$lib/components/otherUserDraftLoad.svelte'
 	import { runResetToDeployed } from '$lib/userDraftToast'
 	import { classicAppDraftParts } from '$lib/appDiffSides'
+	import { asAppIcon, draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import {
 		appDraftSettings,
 		withDraftPolicySettings
@@ -39,6 +40,7 @@
 				policy: any
 				custom_path?: string
 				labels?: string[]
+				icon?: AppIcon
 		  }
 		| undefined = $state(undefined)
 	let redraw = $state(0)
@@ -308,7 +310,8 @@
 			path: backendApp_.path,
 			policy: backendApp_.policy,
 			custom_path: backendApp_.custom_path,
-			labels: backendApp_.labels
+			labels: backendApp_.labels,
+			icon: asAppIcon(backendApp_.icon)
 		}
 		// "Load another user's draft" handoff: render their value. Overlay mode (we
 		// have our own draft) hard-locks saves until the user confirms overwriting
@@ -373,7 +376,8 @@
 			policy: draftParts.policy
 				? withDraftPolicySettings(backendApp.policy, draftParts.policy)
 				: backendApp.policy,
-			labels: draftParts.labels ?? backendApp.labels
+			labels: draftParts.labels ?? backendApp.labels,
+			icon: draftIcon(draftParts, backendApp.icon)
 		} as typeof backendApp
 		app = backendApp
 	}
@@ -437,7 +441,8 @@
 			path: app_.path,
 			policy: app_.policy,
 			custom_path: app_.custom_path,
-			labels: app_.labels
+			labels: app_.labels,
+			icon: asAppIcon(app_.icon)
 		}
 		redraw++
 	}
@@ -508,6 +513,7 @@
 				summary={app.summary}
 				app={app.value}
 				labels={app.labels}
+				icon={asAppIcon(app.icon)}
 				{deployedBaseline}
 				newPath={app.value?.draft_path ?? app.path}
 				path={page.params.path ?? ''}

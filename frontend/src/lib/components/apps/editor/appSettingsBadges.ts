@@ -1,22 +1,6 @@
-import { PlugZap, ShieldCheck, Tag, UserCog } from 'lucide-svelte'
+import { PlugZap, ShieldCheck, UserCog } from 'lucide-svelte'
 import type { Policy } from '$lib/gen'
 import type { ScriptSettingsBadge } from '$lib/components/scriptSettings'
-
-/** The badges of an app's Metadata section. */
-export function getAppMetadataBadges(labels: string[] | undefined): ScriptSettingsBadge[] {
-	return labels?.length
-		? [
-				{
-					key: 'labels',
-					short: 'Labels',
-					setting: 'labels',
-					label: 'Labels',
-					icon: Tag,
-					detail: labels.join(', ')
-				}
-			]
-		: []
-}
 
 /** The badges of an app's Permissions section. `sandboxed` also holds when the role forces it. */
 export function getAppPermissionBadges(

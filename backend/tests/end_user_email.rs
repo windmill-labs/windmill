@@ -539,7 +539,10 @@ async fn test_app_viewer_data_access_is_stamped_on_inline_runnables_only(
     .json(&json!({
         "path": app_path,
         "summary": "",
-        "value": { "type": "app", "grid": [], "subgrids": {}, "hiddenInlineScripts": [] },
+        "value": { "type": "app", "grid": [], "subgrids": {}, "hiddenInlineScripts": [{
+            "name": "get_email",
+            "inlineScript": { "language": "bun", "content": GET_EMAIL_CONTENT }
+        }] },
         "policy": {
             "execution_mode": "anonymous",
             "on_behalf_of": null,

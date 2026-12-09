@@ -6104,6 +6104,10 @@ async fn handle_code_execution_job(
     precomputed_agent_info: Option<PrecomputedAgentInfo>,
     has_stream: &mut bool,
 ) -> error::Result<Box<RawValue>> {
+    // Before the code is fetched or any file of the script is written.
+    if job.script_lang == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     let _custom_timeout = crate::common::RunningJobCustomTimeout::register(job.id, job.timeout);
     let script_hash = || {
         job.runnable_id
@@ -7200,8 +7204,11 @@ pub async fn run_language_executor(
         job.id
     );
 
+    // Deno is jailed on unix only; elsewhere it reads `./shared` itself.
+    let mounts_shared =
+        job.same_worker && (cfg!(unix) || job.script_lang != Some(ScriptLang::Deno));
     #[allow(unused_mut)]
-    let mut shared_mount = if job.same_worker && job.script_lang != Some(ScriptLang::Deno) {
+    let mut shared_mount = if mounts_shared {
         let folder = if job.script_lang == Some(ScriptLang::Go) {
             "/go"
         } else {
@@ -7312,9 +7319,20 @@ mount {{
             }
             interpolated.push(v);
         }
-        if let Err(e) = windmill_worker_volumes::validate_volume_mounts(&interpolated) {
+        if let Err(e) =
+            windmill_worker_volumes::validate_volume_mounts(&interpolated).and_then(|()| {
+                // Without the sandbox a relative target is a link in the job directory, which
+                // always holds a `shared` folder.
+                windmill_worker_volumes::check_shared_folder_targets(
+                    &interpolated,
+                    language,
+                    job.same_worker || !is_sandboxing_enabled(),
+                )
+            })
+        {
             return Err(Error::ExecutionErr(e));
         }
+        windmill_worker_volumes::order_volume_mounts(&mut interpolated, language);
         interpolated
     };
 
@@ -7440,6 +7458,7 @@ mount {{
                 base_internal_url,
                 worker_name,
                 envs,
+                &shared_mount,
                 new_args,
                 occupancy_metrics,
                 has_stream,

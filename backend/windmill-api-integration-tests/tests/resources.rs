@@ -881,6 +881,65 @@ async fn test_github_app_repo_approval_follows_admin_writes(
     Ok(())
 }
 
+/// Deleting a variable takes the resource at its path only while that resource still
+/// references it: once the resource's value was edited to a literal, the leftover variable
+/// can be deleted on its own.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_variable_delete_spares_unreferencing_resource(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let send = |req: reqwest::RequestBuilder| async move {
+        let resp = authed(req).send().await.unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    };
+    let pairs = [
+        ("u/test-user/linked", true),
+        ("u/test-user/unlinked", false),
+        ("u/test-user/bulk_linked", true),
+        ("u/test-user/bulk_unlinked", false),
+    ];
+    for (path, references) in pairs {
+        send(client().post(format!("{api}/variables/create")).json(&json!({
+            "path": path, "value": "https://github.com/o/r.git", "is_secret": true, "description": ""
+        })))
+        .await;
+        let url = if references {
+            format!("$var:{path}")
+        } else {
+            "https://github.com/o/r.git".into()
+        };
+        send(
+            client()
+                .post(format!("{api}/resources/create"))
+                .json(&json!({
+                    "path": path, "resource_type": "object", "value": {"url": url}
+                })),
+        )
+        .await;
+    }
+
+    send(client().delete(format!("{api}/variables/delete/u/test-user/linked"))).await;
+    send(client().delete(format!("{api}/variables/delete/u/test-user/unlinked"))).await;
+    send(
+        client()
+            .delete(format!("{api}/variables/delete_bulk"))
+            .json(&json!({"paths": ["u/test-user/bulk_linked", "u/test-user/bulk_unlinked"]})),
+    )
+    .await;
+
+    for (path, references) in pairs {
+        let resp = authed_get(server.addr.port(), "exists", path).await;
+        assert_eq!(resp.json::<bool>().await?, !references, "resource {path}");
+    }
+    Ok(())
+}
+
 /// Without an embeddings index the resource type search reads the table, so it has to apply the
 /// same scope as the index: the workspace's own types and the global ones in `admins`, never
 /// another workspace's.

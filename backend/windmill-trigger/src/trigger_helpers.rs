@@ -918,7 +918,7 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
     });
     let error_handler_args = error_handler_args.map(|args| args.0.clone());
 
-    let (job_payload, tag, delete_after_use, delete_after_secs, timeout, on_behalf_of) = {
+    let (job_payload, tag, delete_after_use, delete_after_secs, timeout, _) = {
         let db_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
         script_path_to_payload(
             script,
@@ -947,14 +947,9 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
             Some(authed.clone().into()),
             PushIsolationLevel::Transaction(tx),
         )
-    } else if let Some(on_behalf_of) = on_behalf_of.as_ref() {
-        (
-            on_behalf_of.email.as_str(),
-            on_behalf_of.permissioned_as.clone(),
-            None,
-            PushIsolationLevel::IsolatedRoot(db.clone()),
-        )
     } else {
+        // The wrapper can run the trigger author's error handler, so it runs as the trigger:
+        // the script step still takes the script's own `on_behalf_of`.
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),

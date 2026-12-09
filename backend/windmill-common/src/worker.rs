@@ -213,8 +213,7 @@ impl std::fmt::Display for WorkspaceMatcher {
     }
 }
 
-/// Renders the authored `prod` / `prod*` form rather than the struct fields: `CustomTags` is
-/// `{:?}`-dumped into the "tag is not in the allowed CUSTOM_TAGS" error operators see.
+/// Renders the authored `prod` / `prod*` form rather than the struct fields.
 impl std::fmt::Debug for WorkspaceMatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&self.to_string(), f)
@@ -616,6 +615,8 @@ lazy_static::lazy_static! {
         .map(|x| x.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect())
         .unwrap_or_default();
 
+    pub static ref DISABLE_ANSIBLE: bool = std::env::var("DISABLE_ANSIBLE").ok().is_some_and(|x| x == "1" || x == "true");
+
     pub static ref ROOT_STANDALONE_BUNDLE_DIR: String = format!("{}/.windmill/standalone_bundle", std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()));
 }
 
@@ -635,17 +636,30 @@ pub fn check_deno_enabled(w_id: &str) -> error::Result<()> {
     Ok(())
 }
 
-/// Whether a step, agent tool, failure or preprocessor module of a flow is a Deno inline
-/// script. Walked by type, so a step's argument data is never read as a script.
-fn flow_has_deno_inline_script(value: &crate::flows::FlowValue) -> error::Result<bool> {
+/// Refuses Ansible when `DISABLE_ANSIBLE` turns the runtime off.
+pub fn check_ansible_enabled() -> error::Result<()> {
+    if *DISABLE_ANSIBLE {
+        let msg = if *CLOUD_HOSTED {
+            "Ansible is not available on this instance. Contact support@windmill.dev if you need it."
+        } else {
+            "Ansible is disabled on this instance (DISABLE_ANSIBLE). Ask your instance administrator."
+        };
+        return Err(error::Error::BadRequest(msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Whether a step, agent tool, failure or preprocessor module of a flow is an inline script
+/// in `lang`. Walked by type, so a step's argument data is never read as a script.
+fn flow_has_inline_script(
+    value: &crate::flows::FlowValue,
+    lang: crate::scripts::ScriptLang,
+) -> error::Result<bool> {
     use crate::flows::{FlowModule, FlowModuleValue};
-    use crate::scripts::ScriptLang;
-    let mut has_deno = false;
+    let mut found = false;
     let mut check = |module: &FlowModule| -> anyhow::Result<()> {
-        if let Ok(FlowModuleValue::RawScript { language: ScriptLang::Deno, .. }) =
-            module.get_value()
-        {
-            has_deno = true;
+        if let Ok(FlowModuleValue::RawScript { language, .. }) = module.get_value() {
+            found |= language == lang;
         }
         Ok(())
     };
@@ -658,7 +672,7 @@ fn flow_has_deno_inline_script(value: &crate::flows::FlowValue) -> error::Result
     FlowModule::traverse_modules(&value.modules, &mut check)
         .and_then(|()| FlowModule::traverse_modules(&extra, &mut check))
         .map_err(|e| error::Error::BadRequest(e.to_string()))?;
-    Ok(has_deno)
+    Ok(found)
 }
 
 /// `check_deno_enabled` for a flow: refuses it when it holds a Deno inline script.
@@ -666,33 +680,57 @@ pub fn check_deno_enabled_in_flow(
     w_id: &str,
     value: &crate::flows::FlowValue,
 ) -> error::Result<()> {
-    if check_deno_enabled(w_id).is_err() && flow_has_deno_inline_script(value)? {
+    if check_deno_enabled(w_id).is_err()
+        && flow_has_inline_script(value, crate::scripts::ScriptLang::Deno)?
+    {
         return check_deno_enabled(w_id);
     }
     Ok(())
 }
 
-/// Whether an app value holds a Deno inline script: an object stored under an `inlineScript`
-/// key, which is where low-code and raw apps keep their runnables' code.
-fn app_has_deno_inline_script(v: &serde_json::Value) -> bool {
+/// `check_ansible_enabled` for a flow: refuses it when it holds an Ansible inline script.
+pub fn check_ansible_enabled_in_flow(value: &crate::flows::FlowValue) -> error::Result<()> {
+    if check_ansible_enabled().is_err()
+        && flow_has_inline_script(value, crate::scripts::ScriptLang::Ansible)?
+    {
+        return check_ansible_enabled();
+    }
+    Ok(())
+}
+
+/// Whether an app value holds an inline script in `lang`: an object stored under an
+/// `inlineScript` key, which is where low-code and raw apps keep their runnables' code.
+fn app_has_inline_script(v: &serde_json::Value, lang: &str) -> bool {
     match v {
         serde_json::Value::Object(o) => o.iter().any(|(k, v)| {
-            (k == "inlineScript" && v.get("language").and_then(|l| l.as_str()) == Some("deno"))
-                || app_has_deno_inline_script(v)
+            (k == "inlineScript" && v.get("language").and_then(|l| l.as_str()) == Some(lang))
+                || app_has_inline_script(v, lang)
         }),
-        serde_json::Value::Array(a) => a.iter().any(app_has_deno_inline_script),
+        serde_json::Value::Array(a) => a.iter().any(|v| app_has_inline_script(v, lang)),
         _ => false,
     }
 }
 
+fn parse_app_value(value: &RawValue) -> error::Result<serde_json::Value> {
+    serde_json::from_str(value.get())
+        .map_err(|e| error::Error::BadRequest(format!("invalid app value: {e}")))
+}
+
 /// `check_deno_enabled` for an app value: refuses it when it holds a Deno inline script.
 pub fn check_deno_enabled_in_app(w_id: &str, value: &RawValue) -> error::Result<()> {
-    if check_deno_enabled(w_id).is_err() {
-        let parsed: serde_json::Value = serde_json::from_str(value.get())
-            .map_err(|e| error::Error::BadRequest(format!("invalid app value: {e}")))?;
-        if app_has_deno_inline_script(&parsed) {
-            return check_deno_enabled(w_id);
-        }
+    if check_deno_enabled(w_id).is_err() && app_has_inline_script(&parse_app_value(value)?, "deno")
+    {
+        return check_deno_enabled(w_id);
+    }
+    Ok(())
+}
+
+/// `check_ansible_enabled` for an app value: refuses it when it holds an Ansible inline script.
+pub fn check_ansible_enabled_in_app(value: &RawValue) -> error::Result<()> {
+    if check_ansible_enabled().is_err()
+        && app_has_inline_script(&parse_app_value(value)?, "ansible")
+    {
+        return check_ansible_enabled();
     }
     Ok(())
 }
@@ -3729,10 +3767,19 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn deno_inline_script_is_found_only_where_code_runs() {
-        let flow = |v: serde_json::Value| {
-            flow_has_deno_inline_script(&serde_json::from_value(v).unwrap()).unwrap()
+    fn inline_script_is_found_only_where_code_runs() {
+        let flow_has = |v: serde_json::Value, lang| {
+            flow_has_inline_script(&serde_json::from_value(v).unwrap(), lang).unwrap()
         };
+        let flow = |v| flow_has(v, crate::scripts::ScriptLang::Deno);
+        let ansible_step = json!({"type": "rawscript", "language": "ansible", "content": "x",
+            "input_transforms": {}});
+        let ansible_flow = json!({"modules": [{"id": "a", "value": ansible_step}]});
+        assert!(flow_has(
+            ansible_flow.clone(),
+            crate::scripts::ScriptLang::Ansible
+        ));
+        assert!(!flow(ansible_flow));
         let deno_step = json!({"type": "rawscript", "language": "deno", "content": "x",
             "input_transforms": {}});
         assert!(flow(
@@ -3750,14 +3797,16 @@ mod tests {
             "value": {"language": "deno", "content": "example"}}}}}]})
         ));
 
-        assert!(app_has_deno_inline_script(
+        assert!(app_has_inline_script(
             &json!({"grid": [], "hiddenInlineScripts": [
                 {"inlineScript": {"language": "deno", "content": "x"}}
-            ]})
+            ]}),
+            "deno"
         ));
-        assert!(!app_has_deno_inline_script(
+        assert!(!app_has_inline_script(
             &json!({"grid": [{"data": {"componentInput":
-            {"type": "static", "value": {"language": "deno", "content": "example"}}}}]})
+            {"type": "static", "value": {"language": "deno", "content": "example"}}}}]}),
+            "deno"
         ));
     }
 
