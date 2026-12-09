@@ -46,7 +46,7 @@ use windmill_ai::proxy::{
     ProxyExecutionMode, ProxyRequest, AI_SETTINGS_ONLY_HEADER,
 };
 use windmill_ai::request_overrides::{
-    apply_request_overrides_to_proxied_body, parse_request_overrides,
+    apply_request_overrides_to_proxied_body, parse_request_overrides, reasoning_levels,
 };
 use windmill_ai::retry::{send_error, send_with_retries};
 use windmill_ai::types::{OpenAIContent, OpenAIMessage};
@@ -1097,6 +1097,11 @@ pub struct AIConfig {
     /// free-tier marker. Only the server sets it, per-request.
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub free_tier: Option<FreeTierInfo>,
+    /// Response-only, like `free_tier`: the reasoning levels the Custom AI resource's
+    /// `request_overrides` translates, per model id or `*`. Only the level names leave the
+    /// server, since members may not read the resource itself.
+    #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub custom_ai_reasoning_levels: Option<HashMap<String, Option<Vec<String>>>>,
     /// Per-model price overrides, keyed `provider:model` like `max_tokens_per_model`.
     /// Only models whose rates differ from the built-in table are stored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1308,6 +1313,43 @@ async fn configured_credentials(
         ),
     );
     Ok(Some((credentials, policy)))
+}
+
+/// Fills `custom_ai_reasoning_levels` from the Custom AI resource of `config`, a config whose
+/// resources live in `resource_workspace`. Malformed overrides leave it unset rather than failing
+/// the config: the proxy reports them when a request uses them.
+pub(crate) async fn attach_custom_ai_reasoning_levels(
+    db: &DB,
+    config: &mut AIConfig,
+    resource_workspace: &str,
+) -> Result<()> {
+    let Some(resource_path) = config
+        .providers
+        .as_ref()
+        .and_then(|providers| providers.get(&AIProvider::CustomAI))
+        .map(|provider| provider.resource_path.as_str())
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(());
+    };
+    // The raw pool, as for the proxy's credentials: an admin picked the resource, and a member
+    // gets the level names only.
+    let overrides = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT value->'request_overrides' FROM resource WHERE path = $1 AND workspace_id = $2",
+    )
+    .bind(resource_path)
+    .bind(resource_workspace)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    match parse_request_overrides(overrides.as_ref()) {
+        Ok(overrides) if !overrides.is_empty() => {
+            config.custom_ai_reasoning_levels = Some(reasoning_levels(&overrides));
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Ignoring the request overrides of {resource_path}: {e}"),
+    }
+    Ok(())
 }
 
 fn parse_ai_resource(

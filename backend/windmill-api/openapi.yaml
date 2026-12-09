@@ -33132,6 +33132,18 @@ components:
             maximum: 2000000
         free_tier:
           $ref: "#/components/schemas/FreeTierInfo"
+        custom_ai_reasoning_levels:
+          type: object
+          readOnly: true
+          description: >
+            Response-only. The reasoning effort levels the Custom AI resource's
+            request_overrides translates, keyed by model id or `*`; null for an entry
+            that translates none.
+          additionalProperties:
+            type: array
+            nullable: true
+            items:
+              type: string
         model_pricing:
           type: object
           additionalProperties:
