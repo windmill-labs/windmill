@@ -42,7 +42,7 @@
 		applyFirstDeployMembers
 	} from '$lib/components/itemSettings/FirstDeployDialog.svelte'
 	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
-	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
+	import { accessModeOf, appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
 	import { onDestroy, untrack, type Snippet } from 'svelte'
 	import { orderedJsonStringify, type Value, replaceFalseWithUndefined } from '../../utils'
@@ -942,7 +942,14 @@
 					workspace: opWorkspace!,
 					path: appPath
 				})
-				window.open(`${window.location.origin}/public/${opWorkspace}/${secretUrl}`, '_blank')
+				window.open(
+					secretUrlOf(
+						opWorkspace!,
+						secretUrl,
+						appLinkOrigin(policy.execution_mode === 'anonymous')
+					),
+					'_blank'
+				)
 			}
 		},
 		{

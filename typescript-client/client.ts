@@ -1254,10 +1254,17 @@ export async function getPresignedS3PublicUrl(
 
 /**
  * Get URLs needed for resuming a flow after this step
+ *
+ * Send `approvalPage` to people who approve: the approval page enforces the step's
+ * approval conditions (sign-in required, required groups, self-approval disabled).
+ * `resume` and `cancel` are standalone capability URLs for programmatic use: whoever
+ * holds one can resume or cancel the step, and the approval conditions are not checked.
+ *
  * @param approver approver name
  * @param flowLevel if true, generate resume URLs for the parent flow instead of the specific step.
  *                  This allows pre-approvals that can be consumed by any later suspend step in the same flow.
- * @returns approval page UI URL, resume and cancel API URLs for resuming the flow
+ * @returns approval page UI URL (enforces approval conditions), resume and cancel API URLs
+ *          (bypass approval conditions)
  */
 export async function getResumeUrls(
   approver?: string,
@@ -2671,6 +2678,11 @@ export function waitForApproval(options?: {
  *
  * `resume` and `cancel` are step-bound; `approvalPage` is not — it opens the job's
  * approval page, which acts on whichever approval is pending when it is used.
+ *
+ * Only `approvalPage` enforces the step's approval conditions (e.g. `selfApproval:
+ * false`). `resume` and `cancel` are standalone capability URLs: whoever holds one
+ * can resume or cancel the step. When the step sets approval conditions, send
+ * `approvalPage` to approvers instead (the example below assumes none).
  *
  * @example
  * const urls = await step("urls", () => getApprovalUrls("manager"));
