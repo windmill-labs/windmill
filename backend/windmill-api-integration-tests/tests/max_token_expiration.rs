@@ -280,11 +280,9 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
             .send()
     };
     let refused = refresh("SHORT_TOKEN").await?;
+    assert_eq!(refused.status(), 400);
     assert!(refused.headers().get("set-cookie").is_none());
-    assert_eq!(
-        refused.text().await?,
-        "this token is not a session and cannot be refreshed"
-    );
+    assert!(refused.text().await?.contains("not a session"));
     let renewed = refresh("SESSION_TOKEN").await?;
     assert!(renewed.headers().get("set-cookie").is_some());
     Ok(())

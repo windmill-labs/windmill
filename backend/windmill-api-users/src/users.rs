@@ -3303,7 +3303,11 @@ async fn refresh_token(
     }
     // Only a session renews into a session: any other token keeps the expiry it was given.
     if !authed.is_session_token {
-        return Ok("this token is not a session and cannot be refreshed".to_string());
+        return Err(Error::BadRequest(
+            "This token is not a session and cannot be refreshed: create a token with the \
+             expiry you need instead"
+                .to_string(),
+        ));
     }
     let t_hash = windmill_common::auth::hash_token(&token);
     // Only a live, non-impersonation row may be exchanged for a session: an impersonation must
