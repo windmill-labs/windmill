@@ -227,6 +227,12 @@ describe('supportsReasoning (static registry)', () => {
 		})
 		// A model's own entry hides `*`, as it does when the server applies the overrides.
 		expect(getReasoningCapability('customai', 'qwen', declared).known).toBe(false)
+		expect(getReasoningCapability('customai', 'glm', { '*': ['none'] })).toEqual({
+			supported: true,
+			levels: [],
+			canDisable: true,
+			known: true
+		})
 		// Reasoning stays off until picked: the endpoint may reject `reasoning_effort`.
 		expect(resolveEffectiveReasoning({ provider: 'customai', model: 'glm' })).toBeUndefined()
 		expect(

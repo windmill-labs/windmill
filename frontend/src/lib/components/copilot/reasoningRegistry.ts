@@ -302,12 +302,9 @@ function customAiCapability(
 	const on = levels
 		.filter((level) => level !== CUSTOM_AI_OFF)
 		.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
-	return {
-		supported: on.length > 0,
-		levels: on,
-		canDisable: on.length > 0 && levels.includes(CUSTOM_AI_OFF),
-		known: true
-	}
+	// An off-only entry is real: it disables a model that thinks by default.
+	const canDisable = levels.includes(CUSTOM_AI_OFF)
+	return { supported: on.length > 0 || canDisable, levels: on, canDisable, known: true }
 }
 
 /** Whether Chat Completions needs reasoning off for this model to take function tools. */
