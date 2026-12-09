@@ -942,14 +942,6 @@ pub async fn workspace_roles_on(
     Ok(roles)
 }
 
-pub async fn find_role(db: &DB, workspace_id: &str, name: &str) -> Result<Option<EffectiveRole>> {
-    Ok(workspace_roles(db, workspace_id)
-        .await?
-        .iter()
-        .find(|r| r.name == name)
-        .cloned())
-}
-
 /// Capabilities of role `name` in `workspace_id`; [`RoleCapabilities::NONE`] for a name no longer
 /// defined, so a deleted role fails closed.
 pub async fn role_capabilities_by_name(
@@ -957,10 +949,11 @@ pub async fn role_capabilities_by_name(
     workspace_id: &str,
     name: &str,
 ) -> Result<RoleCapabilities> {
-    Ok(find_role(db, workspace_id, name)
+    Ok(workspace_roles(db, workspace_id)
         .await?
-        .map(|r| r.capabilities)
-        .unwrap_or(RoleCapabilities::NONE))
+        .iter()
+        .find(|r| r.name == name)
+        .map_or(RoleCapabilities::NONE, |r| r.capabilities))
 }
 
 /// Whether a member holding the role of this `usr` row is restricted: what authentication puts in
@@ -1050,8 +1043,10 @@ pub async fn caller_hub_allowance<A: Authable + ?Sized>(
     let Some(name) = member_role(db, workspace_id, authed.username()).await? else {
         return Ok(HubAllowance::NOTHING);
     };
-    Ok(find_role(db, workspace_id, &name)
+    Ok(workspace_roles(db, workspace_id)
         .await?
+        .iter()
+        .find(|r| r.name == name)
         .map_or(HubAllowance::NOTHING, |r| r.hub_allowance()))
 }
 
