@@ -11,7 +11,7 @@
 		type CustomAiReasoningLevels,
 		type ReasoningProviderModel
 	} from '../reasoningRegistry'
-	import { REASONING_PROVIDER_DEFAULT } from '../chatModelSettings'
+	import { carriedReasoning, REASONING_PROVIDER_DEFAULT } from '../chatModelSettings'
 
 	interface Props {
 		/** The model a request would send, as resolved from the pick. */
@@ -67,16 +67,12 @@
 				displayName: m.model,
 				selected: m.model === providerModel.model && m.provider === providerModel.provider,
 				action: () => {
-					// Carry the effort onto the new model only if it supports that level
-					// ('off' only where the model can truly disable); otherwise drop it so
-					// the model's default applies.
-					const carried = providerModel.reasoning
-					const cap = getReasoningCapability(m.provider, m.model, customAiLevels)
-					const keep =
-						carried === REASONING_OFF
-							? cap.canDisable
-							: carried !== undefined && cap.levels.includes(carried)
-					onPick({ ...m, ...(keep ? { reasoning: carried } : {}) })
+					const keep = carriedReasoning(
+						providerModel.reasoning,
+						REASONING_OFF,
+						getReasoningCapability(m.provider, m.model, customAiLevels)
+					)
+					onPick({ ...m, ...(keep !== undefined ? { reasoning: keep } : {}) })
 				}
 			}))}
 		placement="bottom-end"

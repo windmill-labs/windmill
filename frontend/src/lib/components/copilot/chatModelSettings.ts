@@ -133,9 +133,11 @@ export const REASONING_PROVIDER_DEFAULT = 'default'
 export function carriedReasoning(
 	current: string | undefined,
 	offToken: string | undefined,
-	capability: { levels: string[]; canDisable: boolean }
+	capability: { levels: string[]; canDisable: boolean; known?: boolean }
 ): string | undefined {
-	if (current === undefined || current === '') return undefined
+	// Guessed levels: the endpoint may reject reasoning_effort, so only a level picked on
+	// this model is sent.
+	if (current === undefined || current === '' || capability.known === false) return undefined
 	if (offToken !== undefined && current === offToken) {
 		return capability.canDisable ? current : undefined
 	}

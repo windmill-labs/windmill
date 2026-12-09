@@ -153,6 +153,14 @@ describe('carriedReasoning', () => {
 		).toBeUndefined()
 	})
 
+	it('drops the effort onto a Custom AI model whose levels are only guessed', () => {
+		const guessed = getReasoningCapability('customai', 'qwen')
+		expect(carriedReasoning('high', REASONING_OFF, guessed)).toBeUndefined()
+		expect(carriedReasoning(REASONING_OFF, REASONING_OFF, guessed)).toBeUndefined()
+		const declared = getReasoningCapability('customai', 'qwen', { qwen: ['high', 'none'] })
+		expect(carriedReasoning('high', REASONING_OFF, declared)).toBe('high')
+	})
+
 	it('has nothing to carry when no effort is set', () => {
 		expect(carriedReasoning(undefined, '', cap('gpt-5.1'))).toBeUndefined()
 		expect(carriedReasoning('', '', cap('gpt-5.1'))).toBeUndefined()
