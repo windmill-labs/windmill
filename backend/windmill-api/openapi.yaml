@@ -16036,13 +16036,19 @@ paths:
           in: query
           schema:
             type: string
-            enum: [day, user, model]
+            enum: [day, user, model, agent]
         - name: scope
           in: query
           description: workspace-wide usage (admin only) or the calling user's own
           schema:
             type: string
             enum: [workspace, self]
+        - name: source
+          in: query
+          description: only the browser AI chat's usage, or only AI agent and decision steps'; both when omitted
+          schema:
+            type: string
+            enum: [chat, agent]
       responses:
         "200":
           description: usage buckets
@@ -33380,7 +33386,13 @@ components:
       properties:
         key:
           type: string
-          description: the grouped dimension's value; empty when grouping by model
+          description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
+        source:
+          type: string
+          enum: [chat, agent]
+        agent:
+          type: string
+          description: the saved agent the step ran as, empty for an inline step, when grouping by agent; empty otherwise
         provider:
           type: string
         model:
@@ -33399,6 +33411,8 @@ components:
           type: integer
       required:
         - key
+        - source
+        - agent
         - provider
         - model
         - input_tokens

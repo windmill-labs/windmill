@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use windmill_common::flows::normalize_agent_ref;
 
 use super::chat::{Effect, RunPhase};
 use super::images::{
@@ -1552,11 +1553,6 @@ fn agent_test_transforms(
         );
     }
     out
-}
-
-fn normalize_agent_ref(agent: &str) -> &str {
-    let agent = agent.strip_prefix("$res:").unwrap_or(agent);
-    agent.strip_prefix("res://").unwrap_or(agent)
 }
 
 fn linked_agent_paths(module: &Value, paths: &mut Vec<String>) {

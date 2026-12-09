@@ -10,5 +10,6 @@
 		path={page.params.path ?? ''}
 		workspace={$workspaceStore}
 		openConversation={page.url.searchParams.get('conversation') ?? undefined}
+		openEvals={page.url.searchParams.get('evals') === 'true'}
 	/>
 {/key}
