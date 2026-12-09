@@ -7519,8 +7519,12 @@ async fn user_workspaces(
         let (capabilities, hub) = if r.is_admin {
             (windmill_common::roles::RoleCapabilities::FULL, None)
         } else {
-            match windmill_common::roles::find_role(&db, &r.id, &role).await? {
-                Some(found) => (found.capabilities, found.hub),
+            match windmill_common::roles::workspace_roles(&db, &r.id)
+                .await?
+                .iter()
+                .find(|found| found.name == role)
+            {
+                Some(found) => (found.capabilities, found.hub.clone()),
                 None => (windmill_common::roles::RoleCapabilities::NONE, None),
             }
         };
