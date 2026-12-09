@@ -814,7 +814,7 @@ pub async fn handle_ai_agent_job(
     let spend_line = SpendLine {
         caller_path: caller_path.to_string(),
         flow_job_id,
-        agent: saved_agent_of(own_link.or(parent_link).as_deref(), job.runnable_path()),
+        link: own_link.or(parent_link),
     };
     if let FlowModuleValue::AIDecision { .. } = module_value {
         return handle_ai_decision(
@@ -1667,7 +1667,8 @@ impl AgentSpend {
 struct SpendLine {
     caller_path: String,
     flow_job_id: Uuid,
-    agent: String,
+    /// The saved agent the step links to, or its calling agent's for a nested tool.
+    link: Option<String>,
 }
 
 /// The step a job's spend is filed under: its path without the segments the flow engine adds for
@@ -1707,18 +1708,20 @@ async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
     }
 }
 
-/// The saved agent a step's spend is filed under: its own link, else its calling agent's for a
-/// nested tool, else the agent a run of a saved agent on its own is named after.
-fn saved_agent_of(link: Option<&str>, step_path: &str) -> String {
+/// The saved agent a step's spend is filed under: its link, else the agent whose own run,
+/// conversation turn or evaluation the step is, named by the flow's path.
+fn saved_agent_of(link: Option<&str>, step: &str) -> String {
+    use windmill_common::flows::{AGENT_STEP_ID, EVAL_AGENT_STEP_ID, EVAL_JUDGE_STEP_PREFIX};
     if let Some(link) = link {
         return normalize_agent_ref(link).to_string();
     }
-    let root = format!("/{}", windmill_common::flows::AGENT_STEP_ID);
-    step_path
-        .match_indices(&root)
-        .find(|(i, _)| matches!(step_path[i + root.len()..].chars().next(), None | Some('/')))
-        .map(|(i, _)| step_path[..i].trim_end_matches(".chat").to_string())
-        .unwrap_or_default()
+    match step.rsplit_once('/') {
+        Some((flow, AGENT_STEP_ID)) => flow.trim_end_matches(".chat").to_string(),
+        Some((flow, id)) if id == EVAL_AGENT_STEP_ID || id.starts_with(EVAL_JUDGE_STEP_PREFIX) => {
+            flow.to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Adds tokens to the workspace's AI usage, attributed to the user the job runs as. Only a step
@@ -1746,12 +1749,13 @@ async fn record_ai_spend(
     else {
         return;
     };
+    let step = usage_step(db, &line.caller_path, line.flow_job_id).await;
     let key = windmill_ai::usage::UsageKey {
         provider: kind,
         model: model.to_string(),
         session_id: String::new(),
-        step: usage_step(db, &line.caller_path, line.flow_job_id).await,
-        agent: line.agent.clone(),
+        agent: saved_agent_of(line.link.as_deref(), &step),
+        step,
     };
     let rows = HashMap::from([(key, totals)]);
     if let Err(e) = windmill_ai::usage::record_token_usage(
@@ -3824,11 +3828,20 @@ mod tests {
             "u/a/triage"
         );
         assert_eq!(
-            saved_agent_of(None, "u/a/triage.chat/__wm_agent_root/tools/helper"),
+            saved_agent_of(None, "u/a/triage.chat/__wm_agent_root"),
             "u/a/triage"
         );
-        assert_eq!(saved_agent_of(None, "f/flow/step/tools/helper"), "");
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_eval_agent"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_eval_judge_tone"),
+            "u/a/triage"
+        );
+        assert_eq!(saved_agent_of(None, "f/flow/step"), "");
         assert_eq!(saved_agent_of(None, "f/flow/__wm_agent_root_x"), "");
+        assert_eq!(saved_agent_of(None, "f/flow/__wm_eval_agent_x"), "");
     }
 
     /// Over 64 characters OpenAI rejects the key outright, which costs a wasted round

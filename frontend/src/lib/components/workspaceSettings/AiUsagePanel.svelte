@@ -184,15 +184,6 @@
 			.filter((line) => hit(line) || line.uses.length > 0)
 	})
 
-	// The icons workspace lists draw for these items: evaluations and their judges run as the agent.
-	const KIND_ROW_ICON: Record<LineKind, 'agent' | 'flow'> = {
-		agent: 'agent',
-		step: 'flow',
-		eval: 'agent',
-		judge: 'agent',
-		preview: 'flow'
-	}
-
 	function formatCost(line: Pick<Line, 'cost' | 'reported'>): string {
 		return line.cost === undefined
 			? 'no rate'
@@ -279,7 +270,7 @@
 						{#if line.kind === 'session'}
 							<MessageSquare size={14} class="text-secondary" />
 						{:else if line.kind}
-							<RowIcon kind={KIND_ROW_ICON[line.kind]} size={14} />
+							<RowIcon kind={line.kind} size={14} />
 						{/if}
 					{/snippet}
 					{#snippet title()}

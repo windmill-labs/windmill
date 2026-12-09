@@ -1,9 +1,8 @@
 use super::*;
 
 /// Node id of the agent step. The answer is read back by this id, so it is part of the stored
-/// shape rather than an implementation detail. The AI usage panel names a line by it, so evaluation
-/// spend reads as such rather than as an inline step of the agent's path.
-pub const AGENT_NODE_ID: &str = "__wm_eval_agent";
+/// shape rather than an implementation detail.
+pub const AGENT_NODE_ID: &str = windmill_common::flows::EVAL_AGENT_STEP_ID;
 /// The agent step's id in runs launched before it was renamed, which are still read back.
 pub const LEGACY_AGENT_NODE_ID: &str = "a";
 

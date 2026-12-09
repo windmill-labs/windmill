@@ -1,6 +1,7 @@
 import { AGENT_STEP_ID, agentOfChatPath } from '../flows/conversations/agentEditorChat'
 
-export type LineKind = 'agent' | 'step' | 'eval' | 'judge' | 'preview'
+/** The icon the workspace lists draw for what ran: an evaluation and its judges run as the agent. */
+export type LineKind = 'agent' | 'flow'
 
 export type LineInfo = {
 	kind: LineKind
@@ -11,10 +12,9 @@ export type LineInfo = {
 	href?: string
 }
 
-// Step ids the backend gives to an evaluation's agent and judges (`ai_evals::run::AGENT_NODE_ID`,
-// `scorer_module_id`).
-const EVAL_AGENT = /^(.+)\/__wm_eval_agent$/
-const EVAL_JUDGE = /^(.+)\/__wm_eval_judge_([^/]+)$/
+// Step ids an evaluation gives its agent and judges (`EVAL_AGENT_STEP_ID`, `EVAL_JUDGE_STEP_PREFIX`).
+const EVAL_AGENT = '__wm_eval_agent'
+const EVAL_JUDGE = '__wm_eval_judge_'
 const PREVIEW = 'tmp/main/'
 
 /** Where a step ran, named for a reader: a flow step, an evaluation of an agent or one of its
@@ -32,15 +32,15 @@ export function describeStep(step: string): LineInfo {
 			href: agent(chatOf || flow)
 		}
 	}
-	let m = step.match(EVAL_AGENT)
-	if (m) return { kind: 'eval', title: 'Evaluations', subtitle: m[1], href: agent(m[1]) }
-	m = step.match(EVAL_JUDGE)
-	if (m) return { kind: 'judge', title: `Judge ${m[2]}`, subtitle: m[1], href: agent(m[1]) }
+	if (id === EVAL_AGENT) return { kind: 'agent', title: 'Evaluations', href: agent(flow) }
+	if (id.startsWith(EVAL_JUDGE)) {
+		return { kind: 'agent', title: `Judge ${id.slice(EVAL_JUDGE.length)}`, href: agent(flow) }
+	}
 	if (step.startsWith(PREVIEW)) {
-		return { kind: 'preview', title: step.slice(PREVIEW.length), subtitle: 'Preview without path' }
+		return { kind: 'flow', title: step.slice(PREVIEW.length), subtitle: 'Preview without path' }
 	}
 	return {
-		kind: 'step',
+		kind: 'flow',
 		title: id,
 		subtitle: flow,
 		href: `/flows/edit/${flow}?selected=${encodeURIComponent(id)}`
