@@ -16,6 +16,12 @@
 			refreshCount?: number
 		}) => {
 			try {
+				const sent =
+					allowed &&
+					(await listHubIntegrationNames().then(
+						(names) => shorterAllowed(allowed, names),
+						() => allowed
+					))
 				return get(userStore)
 					? filter.length > 0
 						? await ScriptService.queryHubScripts({
@@ -23,14 +29,14 @@
 								limit: 20,
 								kind,
 								app: appFilter,
-								allowed
+								allowed: sent
 							})
 						: ((
 								await ScriptService.getTopHubScripts({
 									limit: 20,
 									kind,
 									app: appFilter,
-									allowed
+									allowed: sent
 								})
 							).asks ?? [])
 					: undefined
@@ -52,7 +58,10 @@
 	import { Skeleton } from '$lib/components/common'
 	import { classNames, createCache } from '$lib/utils'
 	import { appIconMap } from '$lib/components/icons/appIcon.svelte'
-	import { listHubIntegrationsShared } from '$lib/components/displayNameLoaders'
+	import {
+		listHubIntegrationNames,
+		listHubIntegrationsShared
+	} from '$lib/components/displayNameLoaders'
 	import { ScriptService, type HubScriptKind } from '$lib/gen'
 	import { Circle, ExternalLink } from 'lucide-svelte'
 	import Popover from '$lib/components/Popover.svelte'
@@ -69,7 +78,7 @@
 		localCountsByIntegration
 	} from '$lib/components/pickerPopularity'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
-	import { useHubPicks } from '$lib/hubPicks'
+	import { shorterAllowed, useHubPicks } from '$lib/hubPicks'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const hubPicks = useHubPicks()

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { hubPicks } from './hubPicks'
-import { FULL_CAPABILITIES } from './workspaceRoles'
+import { hubPicks, shorterAllowed } from './hubPicks'
+import { FULL_CAPABILITIES, hubLevel } from './workspaceRoles'
 import type { RoleCapabilities } from './gen'
 
 const composer: RoleCapabilities = { ...FULL_CAPABILITIES, code: false, flows: 'compose' }
@@ -71,5 +71,18 @@ describe('hubPicks', () => {
 		expect(hubPicks(composer, undefined).hub).toBe(false)
 		expect(hubPicks(composer, {}).hub).toBe(false)
 		expect(hubPicks(composer, { '*': 'none', slack: 'none' }).hub).toBe(false)
+	})
+
+	it('sends a long allow list inverted, with the same level for every Hub integration', () => {
+		const names = Array.from({ length: 250 }, (_, i) => `app${i}`)
+		const list = Object.fromEntries(names.slice(0, 248).map((n) => [n, 'write']))
+		list.app0 = 'read'
+		list['*'] = 'none'
+		const allowed = JSON.stringify(list)
+		const short = shorterAllowed(allowed, names)
+		expect(JSON.parse(short)).toEqual({ '*': 'write', app0: 'read', app248: 'none', app249: 'none' })
+		for (const n of names) expect(hubLevel(JSON.parse(short), n)).toBe(hubLevel(list, n))
+		const few = JSON.stringify({ slack: 'read' })
+		expect(shorterAllowed(few, names)).toBe(few)
 	})
 })

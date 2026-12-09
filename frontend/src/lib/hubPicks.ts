@@ -44,6 +44,24 @@ export function hubPicks(caps: RoleCapabilities, hub: RoleHub | undefined): HubP
 	}
 }
 
+/**
+ * `allowed` in whichever form is shorter: as set, or `*` at write with the level of every other
+ * integration in `names`, the Hub's lowercased. A role pinning hundreds of integrations otherwise
+ * passes a common proxy's 8 KB URL limit. An integration `names` lacks gets write in the second
+ * form, which `allows` filters out again, so a stale `names` costs only places in a capped list.
+ */
+export function shorterAllowed(allowed: string, names: string[]): string {
+	const list = JSON.parse(allowed)
+	const inverted: Record<string, string> = { [HUB_DEFAULT_KEY]: 'write' }
+	for (const n of names) {
+		const level = hubLevel(list, n)
+		// The server refuses a key with `/` or an empty one.
+		if (level !== 'write' && n && !n.includes('/')) inverted[n] = level
+	}
+	const other = JSON.stringify(inverted)
+	return other.length < allowed.length ? other : allowed
+}
+
 /** `hubPicks` for the user acting in the operating workspace, from the workspace list its
  *  capabilities come from, so both refresh together. Reads context: call during component
  *  initialisation. */
