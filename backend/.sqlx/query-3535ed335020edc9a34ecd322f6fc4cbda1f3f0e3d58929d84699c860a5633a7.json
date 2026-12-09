@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM label_settings\n         WHERE workspace_id = $1 AND group_name = $2 AND color IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3535ed335020edc9a34ecd322f6fc4cbda1f3f0e3d58929d84699c860a5633a7"
+}

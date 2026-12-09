@@ -4,7 +4,7 @@
 	import { twMerge } from 'tailwind-merge'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
 	import { labelBadgeColor } from './labelColors'
-	import { labelCache, labelColorOf } from './labelStore'
+	import { labelCache, labelColorOf, labelGroupOf } from './labelStore'
 
 	interface Props {
 		label: string
@@ -45,6 +45,8 @@
 	}: Props = $props()
 
 	let color = $derived(labelBadgeColor(labelColorOf($labelCache, workspace, label)))
+	let group = $derived(labelGroupOf($labelCache, workspace, label))
+	let named = $derived(group ? `${label} (${group})` : label)
 </script>
 
 <Badge
@@ -56,7 +58,7 @@
 	{clickable}
 	{onclick}
 	class={twMerge('px-1', clazz)}
-	title={title ?? (inherited ? `Label inherited from folder: ${label}` : `Label: ${label}`)}
+	title={title ?? (inherited ? `Label inherited from folder: ${named}` : `Label: ${named}`)}
 >
 	{#if inherited}
 		<Folder size={10} class="mr-0.5 shrink-0" />

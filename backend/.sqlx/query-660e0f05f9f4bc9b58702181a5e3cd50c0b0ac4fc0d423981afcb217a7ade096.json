@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO label_group (workspace_id, name, color)\n         SELECT $2, name, color\n         FROM label_group\n         WHERE workspace_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "660e0f05f9f4bc9b58702181a5e3cd50c0b0ac4fc0d423981afcb217a7ade096"
+}

@@ -4,7 +4,7 @@
 	import type { Label } from '$lib/gen'
 	import LabelBadge from './labels/LabelBadge.svelte'
 	import LabelPickerDropdown from './labels/LabelPickerDropdown.svelte'
-	import { loadLabels } from './labels/labelStore'
+	import { labelCache, labelGroupOf, loadLabels } from './labels/labelStore'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -66,10 +66,18 @@
 		if (!labels) {
 			labels = []
 		}
-		if (!labels.includes(v)) {
-			labels = [...labels, v]
-			onchange?.()
+		if (labels.includes(v)) {
+			return
 		}
+		// An item takes one label of a group: the new one takes the old one's place. Only
+		// this picker applies it; the API stores whatever labels it is sent.
+		const group = labelGroupOf($labelCache, workspace, v)
+		const inGroup = (l: string) =>
+			group != undefined && labelGroupOf($labelCache, workspace, l) === group
+		const at = labels.findIndex(inGroup)
+		const kept = labels.filter((l) => !inGroup(l))
+		labels = at === -1 ? [...kept, v] : [...kept.slice(0, at), v, ...kept.slice(at)]
+		onchange?.()
 	}
 
 	function removeLabel(label: string) {
@@ -91,8 +99,9 @@
 				bind:open={adding}
 				{workspace}
 				labels={existingLabels}
-				taken={labels ?? []}
+				picked={labels ?? []}
 				onPick={addLabel}
+				onUnpick={removeLabel}
 				onLabelsChanged={loadExistingLabels}
 				inputClass="!h-5 !min-h-0 !py-0 text-2xs"
 			/>
