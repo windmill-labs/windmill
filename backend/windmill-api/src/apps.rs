@@ -1821,9 +1821,15 @@ async fn mint_viewer_derived_token(
     w_id: &str,
     authed: &ApiAuthed,
     viewer_token: Option<&str>,
-    token_config: NewToken,
+    mut token_config: NewToken,
     job_id: Option<uuid::Uuid>,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
+    if let Some(viewer_token) = viewer_token {
+        token_config.expiration = windmill_api_auth::expiry_within(
+            token_config.expiration,
+            windmill_api_auth::caller_credential_expiry(db, authed, viewer_token).await?,
+        );
+    }
     let requested_exp = token_config
         .expiration
         .ok_or_else(|| Error::internal_err("viewer-derived token without expiry".to_string()))?;
@@ -5765,7 +5771,26 @@ async fn execute_component(
             // flow or script:
             (Some(runnable), None, None) => {
                 let viewer = match opt_authed.as_ref() {
-                    Some(viewer) if caller_named_path => Some(viewer.to_authed_ref()),
+                    Some(viewer) if caller_named_path => {
+                        // `apps:run:<app>` covers what the app declares. A runnable the caller
+                        // names is a direct run, scoped as `/jobs/run/p` scopes it; an embed
+                        // token stands for the app's own code and runs only what it declares.
+                        if windmill_api_auth::scopes::has_app_embed_sentinel(
+                            viewer.scopes.as_deref(),
+                        ) {
+                            return Err(Error::NotAuthorized(format!(
+                                "{} is not declared by this app",
+                                runnable.path()
+                            )));
+                        }
+                        let kind = if runnable.is_flow() {
+                            "flows"
+                        } else {
+                            "scripts"
+                        };
+                        check_scopes(viewer, || format!("jobs:run:{kind}:{}", runnable.path()))?;
+                        Some(viewer.to_authed_ref())
+                    }
                     None if caller_named_path => {
                         return Err(Error::NotAuthorized(
                             "Required to be authed in viewer mode".to_string(),
