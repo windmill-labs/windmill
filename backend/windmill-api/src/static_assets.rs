@@ -38,6 +38,20 @@ pub async fn static_handler(OriginalUri(original_uri): OriginalUri) -> StaticFil
 struct Asset;
 pub struct StaticFile(Uri);
 
+/// Whether `path` names a file of the embedded frontend: a path that does not is answered with
+/// the SPA shell instead.
+pub fn is_embedded_file(path: &str) -> bool {
+    #[cfg(feature = "static_frontend")]
+    {
+        Asset::get(path.trim_start_matches('/')).is_some()
+    }
+    #[cfg(not(feature = "static_frontend"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 impl IntoResponse for StaticFile {
     fn into_response(self) -> Response<Body> {
         let original_path = self.0.path();
