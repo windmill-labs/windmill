@@ -1,24 +1,24 @@
-//! Regression test for cross-site GET CSRF on the job-run endpoints that can run a Hub script.
+//! Regression test for cross-site GET CSRF on the job-run endpoints.
 //!
-//! `run_wait_result/p/{path}` and `run_and_stream/p/{path}` answer GET and, for a `hub/` path,
-//! run any public Hub script. The session cookie is `SameSite=Lax`, so a browser attaches it
-//! to a cross-site top-level GET navigation, and an argument written `$var:<path>` or
-//! `$res:<path>` is resolved as the caller: an attacker page could make a logged-in browser
-//! run a generic Hub script and hand it the victim's secrets. CORS hides the response but not
-//! the side effect.
+//! `run_wait_result/{p,f,fv}` and `run_and_stream/{p,f,fv,h}` answer GET and start a run. The
+//! session cookie is `SameSite=Lax`, so a browser attaches it to a cross-site top-level GET
+//! navigation and to every request from a sibling subdomain, and an argument written
+//! `$var:<path>` or `$res:<path>` is resolved as the caller: another page could make a
+//! logged-in browser run a deployed script or flow, or a generic Hub script, and hand it the
+//! user's secrets. CORS hides the response but not the side effect.
 //!
-//! `CrossSiteGetGuard` refuses such a request. Workspace scripts are deliberately not refused,
-//! since they only run code the workspace's own members deployed. A request carrying its own
-//! credential is allowed; the one case that regresses is a signed-in user clicking a `?token=`
-//! Hub-script link from another site, because `extract_token` gives the cookie precedence and
-//! exempting the parameter would let `?token=junk` reinstate the vector.
+//! `CrossSiteGetGuard` refuses such a request. A request carrying its own credential is
+//! allowed; the one case that regresses is a signed-in user clicking a `?token=` link from
+//! another site, because `extract_token` gives the cookie precedence and exempting the
+//! parameter would let `?token=junk` reinstate the vector.
 //!
 //! This test pins down:
-//!   - both endpoints refuse a cookie GET to a Hub script from another site, same-site
-//!     included, whether `Sec-Fetch-Site` says so or, with no such header (plain http), a
-//!     cross-host `Referer`,
+//!   - every GET run endpoint, Hub and workspace paths alike, refuses a cookie GET from
+//!     another site, same-site included, whether `Sec-Fetch-Site` says so or, with no such
+//!     header (plain http), a cross-host `Referer`,
 //!   - a junk `token` query parameter does not buy a pass,
-//!   - the scope: the same request to a workspace script is not refused,
+//!   - a cookie GET from the instance's own pages, a typed URL or a non-browser client, and one
+//!     from a site listed in `SESSION_COOKIE_TRUSTED_ORIGINS`, reaches the handler,
 //!   - a POST from another site does not authenticate on the cookie, but does on its own
 //!     `?token=`,
 //!   - a Hub-script request with its own credential (bearer, or `?token=` and no cookie), or
@@ -37,10 +37,16 @@ const HUB_GETS: [&str; 2] = [
     "run_wait_result/p/hub/10000001/absent",
     "run_and_stream/p/hub/10000001/absent",
 ];
-const WORKSPACE_GETS: [&str; 2] = [
+const WORKSPACE_GETS: [&str; 7] = [
     "run_wait_result/p/u/test-user/absent",
+    "run_wait_result/f/u/test-user/absent",
+    "run_wait_result/fv/999999",
     "run_and_stream/p/u/test-user/absent",
+    "run_and_stream/f/u/test-user/absent",
+    "run_and_stream/fv/999999",
+    "run_and_stream/h/1a2b3c4d5e6f7a8b",
 ];
+const TRUSTED_SITE: &str = "dash.example";
 
 async fn send(req: reqwest::RequestBuilder) -> anyhow::Result<(StatusCode, String)> {
     let resp = req.send().await?;
@@ -49,8 +55,10 @@ async fn send(req: reqwest::RequestBuilder) -> anyhow::Result<(StatusCode, Strin
 }
 
 #[sqlx::test(fixtures("base"))]
-async fn test_cross_site_get_cannot_run_hub_scripts(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
+    // Read once, on the first request: set before the server handles any.
+    std::env::set_var("SESSION_COOKIE_TRUSTED_ORIGINS", TRUSTED_SITE);
 
     let server = ApiServer::start(db.clone()).await?;
     windmill_common::HUB_BASE_URL.store(std::sync::Arc::new("http://127.0.0.1:1".to_string()));
@@ -65,8 +73,8 @@ async fn test_cross_site_get_cannot_run_hub_scripts(db: Pool<Postgres>) -> anyho
             .header("Cookie", "token=SECRET_TOKEN")
     };
 
-    // ---- CORE REGRESSION: a cross-site cookie GET cannot run a Hub script.
-    for path in HUB_GETS {
+    // ---- CORE REGRESSION: a cookie GET from another site cannot start a run.
+    for path in HUB_GETS.iter().chain(WORKSPACE_GETS.iter()) {
         let refused = [
             (
                 "Sec-Fetch-Site: cross-site",
@@ -80,7 +88,7 @@ async fn test_cross_site_get_cannot_run_hub_scripts(db: Pool<Postgres>) -> anyho
             // Plain http gets no `Sec-Fetch-*` at all, so `Referer` is the only signal left.
             (
                 "cross-host Referer with no Sec-Fetch-Site",
-                cookie_get(path).header("Referer", "http://attacker.example/page"),
+                cookie_get(path).header("Referer", "http://other.example/page"),
             ),
             // The cookie outranks a `token` query parameter when authenticating.
             (
@@ -98,28 +106,52 @@ async fn test_cross_site_get_cannot_run_hub_scripts(db: Pool<Postgres>) -> anyho
                 StatusCode::FORBIDDEN,
                 "{path} [{name}] must be refused: {body}"
             );
+            assert!(
+                body.contains("SESSION_COOKIE_TRUSTED_ORIGINS"),
+                "{path} [{name}] must name the setting: {body}"
+            );
         }
     }
 
-    // Two leading `/` are refused before the guard. Stripped one at a time, the guard would read
-    // `/hub/…` as a workspace path and the queue, stripping the next, would run the Hub script.
+    // ---- The instance's own pages, a typed URL, a non-browser client and a trusted site keep
+    // the cookie, and reach the handler, which fails on the absent runnable.
+    let trusted_referer = format!("https://{TRUSTED_SITE}/page");
+    for path in WORKSPACE_GETS {
+        let own = [
+            (
+                "Sec-Fetch-Site: same-origin",
+                cookie_get(path).header("Sec-Fetch-Site", "same-origin"),
+            ),
+            (
+                "Sec-Fetch-Site: none",
+                cookie_get(path).header("Sec-Fetch-Site", "none"),
+            ),
+            ("no browser headers", cookie_get(path)),
+            (
+                "trusted site",
+                cookie_get(path)
+                    .header("Sec-Fetch-Site", "same-site")
+                    .header("Referer", trusted_referer.as_str()),
+            ),
+        ];
+        for (name, req) in own {
+            let (status, body) = send(req).await?;
+            assert!(
+                status != StatusCode::FORBIDDEN && !body.contains("SESSION_COOKIE_TRUSTED_ORIGINS"),
+                "{path} [{name}] must reach the handler (got {status}): {body}"
+            );
+        }
+    }
+
+    // A path with two leading `/` is refused when parsed, so it cannot be read as a workspace
+    // path by one step and as `hub/…` by the next.
     let path = "run_and_stream/p///hub/10000001/absent?skip_preprocessor=true";
-    let (status, body) = send(cookie_get(path).header("Sec-Fetch-Site", "cross-site")).await?;
+    let (status, body) = send(cookie_get(path).header("Sec-Fetch-Site", "same-origin")).await?;
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
         "{path} must be refused: {body}"
     );
-
-    // ---- Scope: the same request to a workspace script is not refused.
-    for path in WORKSPACE_GETS {
-        let (status, body) = send(cookie_get(path).header("Sec-Fetch-Site", "cross-site")).await?;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "{path} is a workspace script and must reach the handler: {body}"
-        );
-    }
 
     // ---- A POST from another site does not authenticate on the cookie.
     let hub = HUB_GETS[1];

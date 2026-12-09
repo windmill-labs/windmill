@@ -1,3 +1,4 @@
+import { hasDotSegment, InvalidPathParamError } from '$lib/apiPathParams'
 import { OpenAPI } from '$lib/gen'
 import { getHeaders } from '$lib/gen/core/request'
 import { sendUserToast } from '$lib/toast'
@@ -23,6 +24,7 @@ export function shouldDownloadViaClient(): boolean {
 }
 
 export async function fetchViaClient(apiPath: string): Promise<Response> {
+	if (hasDotSegment(apiPath)) throw new InvalidPathParamError('apiPath')
 	const headers = await getHeaders(OpenAPI, { method: 'GET', url: apiPath })
 	// Credentials only when configured, as the generated client sends them: an app in its
 	// sandboxed iframe has an opaque origin, and the browser refuses its credentialed requests.

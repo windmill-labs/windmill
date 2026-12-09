@@ -5,6 +5,7 @@
 	import { copyToClipboard } from '$lib/utils'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { appendViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import type { DisplayResultUi } from './custom_ui'
 	import { createEventDispatcher } from 'svelte'
 
@@ -44,8 +45,8 @@
 		workspaceId && jobId
 			? appendViewToken(
 					nodeId
-						? `/w/${workspaceId}/jobs/result_by_id/${jobId}/${nodeId}`
-						: `/w/${workspaceId}/jobs_u/completed/get_result/${jobId}`
+						? apiPath`/w/${workspaceId}/jobs/result_by_id/${jobId}/${nodeId}`
+						: apiPath`/w/${workspaceId}/jobs_u/completed/get_result/${jobId}`
 				)
 			: undefined
 	)

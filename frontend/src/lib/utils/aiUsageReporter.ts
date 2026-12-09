@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/apiPathParams'
 import { get } from 'svelte/store'
 import { OpenAPI } from '$lib/gen'
 import { workspaceStore } from '$lib/stores'
@@ -127,7 +128,7 @@ async function send(workspace: string, events: AiUsageEventPayload[]): Promise<v
 		// Raw fetch instead of the generated client: `keepalive` lets the request
 		// finish after tab close/navigation, which is when the final flush runs.
 		// Auth rides on the token cookie (WITH_CREDENTIALS app setup).
-		await fetch(`${OpenAPI.BASE}/w/${encodeURIComponent(workspace)}/ai/usage`, {
+		await fetch(OpenAPI.BASE + apiPath`/w/${workspace}/ai/usage`, {
 			method: 'POST',
 			credentials: 'include',
 			keepalive: true,

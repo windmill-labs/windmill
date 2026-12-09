@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import Section from '$lib/components/Section.svelte'
 	import Required from '$lib/components/Required.svelte'
 	import ResourcePicker from '$lib/components/ResourcePicker.svelte'
@@ -32,7 +33,7 @@
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 	const wsId = $derived($operatingWorkspace)
-	const base_endpoint = $derived(`${apiBaseUrl('push_triggers')}/api/gcp/w/${wsId!}`)
+	const base_endpoint = $derived(`${apiBaseUrl('push_triggers')}/api/gcp/w/${encodePathParam('workspace', wsId! ?? '')}`)
 
 	let topic_items: string[] = $state([])
 	let subscription_items: string[] = $state([])
