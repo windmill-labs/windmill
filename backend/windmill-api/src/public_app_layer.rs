@@ -348,13 +348,17 @@ mod tests {
             &headers(&[("host", "apps.example.net:443")]),
             domain
         ));
-        assert!(is_public_app_host(
-            &headers(&[
-                ("host", "backend:8000"),
-                ("x-forwarded-host", "apps.example.net, proxy.internal")
-            ]),
-            domain
-        ));
+        // Honoured for the dev server's proxy only: production trusts `Host` alone.
+        assert_eq!(
+            is_public_app_host(
+                &headers(&[
+                    ("host", "backend:8000"),
+                    ("x-forwarded-host", "apps.example.net, proxy.internal")
+                ]),
+                domain
+            ),
+            cfg!(debug_assertions)
+        );
         assert!(!is_public_app_host(
             &headers(&[("host", "app.example.com")]),
             domain
