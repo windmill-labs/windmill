@@ -110,7 +110,22 @@ pub fn anonymous_app_moved(anonymous: bool, app_id: i64) -> Result<Option<EmbedT
     }))
 }
 
+/// The frontend's own files (`/_app/...`, `static/`), which the app pages load and which the
+/// backend serves where no CDN does. Never author content: apps reach their content through
+/// `/api`. HTML pages are left to the whitelist, so the product's pages stay off the domain.
+fn is_frontend_asset(path: &str) -> bool {
+    !path.starts_with("/api/")
+        && path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(stem, ext)| !stem.is_empty() && ext != "html")
+}
+
 fn is_public_route_whitelisted(path: &str) -> bool {
+    if is_frontend_asset(path) {
+        return true;
+    }
     // Whitelisted route patterns for public app domain
     let whitelist = [
         // Public app routes
@@ -144,8 +159,6 @@ fn is_public_route_whitelisted(path: &str) -> bool {
         "/public/*",
         "/a/*",
         "/api/oauth/get_connect/*",
-        "/Inter-Variable.woff2",
-        "/Inter-Variable-Italic.woff2",
     ];
 
     for pattern in &whitelist {
@@ -229,6 +242,16 @@ mod tests {
             "/api/w/workspace/resources/list"
         ));
         assert!(is_public_route_whitelisted("/Inter-Variable-Italic.woff2"));
+        // The frontend the app pages run, served by the backend where no CDN sits in front.
+        assert!(is_public_route_whitelisted(
+            "/_app/immutable/entry/start.Ab1.js"
+        ));
+        assert!(is_public_route_whitelisted("/logo.svg"));
+        assert!(!is_public_route_whitelisted("/openapi.html"));
+        assert!(!is_public_route_whitelisted(
+            "/api/w/ws/variables/get/u/a.b"
+        ));
+        assert!(!is_public_route_whitelisted("/user/workspaces"));
         // A raw app's `backend.*` call never resolves without its result polling.
         assert!(is_public_route_whitelisted(
             "/api/w/ws/jobs_u/completed/get_result_maybe/0192"
