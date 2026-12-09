@@ -197,8 +197,8 @@
 				})
 			)
 
-			// The server filters already, except for a private Hub sent only part of the list, or a
-			// Hub or search index that predates the filter.
+			// The server filters already, except where a Hub or search index predates the filter, or
+			// an inverted list's `*` admits an integration added since the names were read.
 			items = mappedItems.filter(
 				(x) => (!appFilter || x.app === appFilter) && picks.allows(x.app, x.read_only)
 			)

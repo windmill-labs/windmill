@@ -68,7 +68,6 @@ use windmill_common::{
     db::UserDB,
     error::{Error, JsonResult, Result},
     jobs::JobPayload,
-    roles::{HubAccess, HubAllowance, HUB_DEFAULT_KEY},
     schedule::Schedule,
     schema::should_validate_schema,
     scripts::{
@@ -80,7 +79,7 @@ use windmill_common::{
     users::username_to_permissioned_as,
     utils::{not_found_if_none, query_elems_from_hub, require_admin, Pagination, StripPath},
     worker::to_raw_value,
-    DEFAULT_HUB_BASE_URL, HUB_BASE_URL,
+    HUB_BASE_URL,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
 use windmill_parser_ts::remove_pinned_imports;
@@ -513,75 +512,18 @@ async fn get_top_hub_scripts(
     if let Some(query_kind) = query.kind {
         query_params.push(("kind", query_kind.to_string().clone()));
     }
-    let hub = HUB_BASE_URL.load();
-    if let Some(allowed) = query
-        .allowed
-        .map(|a| allowed_for_hub(&a, &hub))
-        .transpose()?
-        .flatten()
-    {
+    if let Some(allowed) = query.allowed {
         query_params.push(("allowed", allowed));
     }
 
     let (status_code, headers, response) = query_elems_from_hub(
         &HTTP_CLIENT,
-        &format!("{}/scripts/top", **hub),
+        &format!("{}/scripts/top", **HUB_BASE_URL.load()),
         Some(query_params),
         &db,
     )
     .await?;
     Ok::<_, Error>((status_code, headers, response))
-}
-
-/// A role's Hub list as the Hub at `hub` reads it. A private Hub may predate windmillhub#250 and
-/// know only named integrations at read or write, reading `*` as an integration's name, so it gets
-/// those alone, or nothing when `*` grants something; the picker filters what comes back.
-fn allowed_for_hub(allowed: &str, hub: &str) -> Result<Option<String>> {
-    let mut list = match serde_json::from_str::<HubAllowance>(allowed).map_err(|e| {
-        Error::BadRequest(format!(
-            "`allowed` must be \"all\" or map integrations to \"none\", \"read\" or \"write\": {e}"
-        ))
-    })? {
-        HubAllowance::All => return Ok(None),
-        HubAllowance::List(l) => l,
-    };
-    if hub == DEFAULT_HUB_BASE_URL {
-        return Ok(Some(allowed.to_string()));
-    }
-    list.retain(|_, a| *a != HubAccess::None);
-    if list.contains_key(HUB_DEFAULT_KEY) {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::to_string(&list)?))
-}
-
-#[cfg(test)]
-mod allowed_for_hub_tests {
-    use super::*;
-
-    #[test]
-    fn adapts_the_list_to_the_hub() {
-        let list = r#"{"*":"read","stripe":"none","github":"write"}"#;
-        let private = "https://hub.example.com";
-        assert_eq!(
-            allowed_for_hub(list, DEFAULT_HUB_BASE_URL)
-                .unwrap()
-                .as_deref(),
-            Some(list)
-        );
-        assert_eq!(allowed_for_hub(list, private).unwrap(), None);
-        assert_eq!(
-            allowed_for_hub(r#"{"*":"none","slack":"read","stripe":"none"}"#, private)
-                .unwrap()
-                .as_deref(),
-            Some(r#"{"slack":"read"}"#)
-        );
-        assert_eq!(
-            allowed_for_hub("\"all\"", DEFAULT_HUB_BASE_URL).unwrap(),
-            None
-        );
-        assert!(allowed_for_hub(r#"{"*":"admin"}"#, private).is_err());
-    }
 }
 
 /// Re-point the webhooks of the native triggers a rename carried onto the new path.

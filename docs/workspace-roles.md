@@ -84,11 +84,10 @@ the AI chat (MCP instructions included) still follow `code` alone. Those four pi
 role's list as `allowed` to both sources they list from, which apply it before cutting their
 results, so scripts the role cannot use never push out the ones it can. A list longer than its inverse
 over the Hub's integrations (`*` at write, the others at their own level) is sent inverted
-(`shorterAllowed`), since pinning hundreds of integrations passes a common proxy's 8 KB URL limit. A private Hub
-may predate windmillhub#250 and know neither `*` nor `none`, so Windmill passes the list whole only
-to the public Hub, and to a private one only the named integrations at read or write, or, for a
-`*` level of read or write, no `allowed` (`allowed_for_hub`), the picker filtering what comes
-back, where excluded integrations can take places in the capped list. Typed search reads Windmill's copy
+(`shorterAllowed`), since pinning hundreds of integrations passes a common proxy's 8 KB URL limit. Every Hub
+gets the list as sent. A private Hub must be updated to windmillhub#250 for it: an older one reads
+`*` as an integration's name, so lists too little, and refuses a list holding `none`, which leaves
+the picker empty. Typed search reads Windmill's copy
 of the Hub's search index, pulled at startup and then every `HUB_EMBEDDINGS_PULLING_INTERVAL_SECS`
 (a day by default), so it trails the Hub: it can offer a script the Hub no longer flags
 read-only, which the save then refuses, and it lists nothing in an integration allowed at Read

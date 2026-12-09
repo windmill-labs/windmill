@@ -11495,7 +11495,7 @@ paths:
           schema:
             type: string
         - name: allowed
-          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts. Passed whole to the public Hub; a private Hub, which may predate windmillhub#250, gets only the named integrations at "read" or "write", or nothing when "*" is "read" or "write"'
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts. A Hub that predates it ignores it; one up to windmillhub#245 must be updated to windmillhub#250, since it reads "*" as an integration name and refuses "none"'
           in: query
           required: false
           schema:
