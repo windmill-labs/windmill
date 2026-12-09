@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.904.1
+  version: 1.905.0
   title: Windmill API
 
   contact:
@@ -41212,7 +41212,7 @@ components:
           nullable: true
           description: >
             Set when the app runs with this viewer's session and the viewer did
-            not deploy its live version: the viewer is asked to trust it before
+            not deploy its live version: 1.905.0
             its code runs, or to open it isolated.
           properties:
             version:
