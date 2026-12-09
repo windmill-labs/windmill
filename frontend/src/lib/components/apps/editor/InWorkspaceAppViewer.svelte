@@ -305,8 +305,8 @@
 			await prompt.prompt()
 			return
 		}
-		if (installRoute === 'safari-mac' || installRoute === 'safari-ios') {
-			// Safari adds the page it is on, so it must be the app alone first.
+		if (installRoute === 'safari-mac' || installRoute === 'ios') {
+			// These add the page they are on, so it must be the app alone first.
 			await goto(installedAppUrl(workspace, path))
 			sendUserToast(
 				installRoute === 'safari-mac'
@@ -399,15 +399,26 @@
 				Installed, {installedAppName(summary, path)} opens in its own window, with its own icon in the
 				Dock or taskbar, like a native app.
 			</p>
-			{#if installRoute === 'chrome' || installRoute === 'edge'}
+			{#if installRoute === 'chrome' || installRoute === 'edge' || installRoute === 'android'}
 				<p>
 					This browser has not offered to install this page. If the app is already installed, open
 					it from your applications. Otherwise, in the browser's menu, choose
 					<span class="font-medium text-primary"
 						>{installRoute === 'edge'
 							? 'Apps › Install this site as an app'
-							: 'Cast, save and share › Install page as app'}</span
+							: installRoute === 'android'
+								? 'Add to Home screen'
+								: 'Cast, save and share › Install page as app'}</span
 					>.
+				</p>
+				<!-- The console's manifest covers the whole site, and Chromium offers no install inside an
+				     installed app's scope; an app at the same path in another workspace has the same scope. -->
+				<p>
+					If Windmill itself, or this app from another workspace, is installed as an app in this
+					browser, the browser cannot install this one: uninstall that one first{installRoute ===
+					'android'
+						? ''
+						: ', or use Safari'}.
 				</p>
 			{:else}
 				<p>

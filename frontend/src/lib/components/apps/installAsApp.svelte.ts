@@ -28,10 +28,10 @@ if (BROWSER) {
 const isSafari =
 	BROWSER && /^((?!chrome|chromium|android|crios|fxios|edg).)*safari/i.test(navigator.userAgent)
 
-/** How this browser installs a page as an app when the page cannot prompt for it: Safari only
- * from its own menus, Chromium from its menu once it judges the page installable, and other
- * browsers (Firefox) not at all. */
-export type InstallRoute = 'safari-mac' | 'safari-ios' | 'chrome' | 'edge' | 'none'
+/** How this browser installs a page as an app when the page cannot prompt for it: Safari and
+ * every iOS browser only from their own Add to Dock / Home Screen menus, Chromium from its menu
+ * once it judges the page installable, and other browsers (desktop Firefox) not at all. */
+export type InstallRoute = 'safari-mac' | 'ios' | 'chrome' | 'edge' | 'android' | 'none'
 
 export const installRoute: InstallRoute = BROWSER ? detectInstallRoute() : 'none'
 
@@ -39,8 +39,12 @@ function detectInstallRoute(): InstallRoute {
 	const ua = navigator.userAgent
 	// iPadOS reports itself as a Mac; its touch screen gives it away.
 	const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
-	if (isSafari) return ios ? 'safari-ios' : 'safari-mac'
-	if ('onbeforeinstallprompt' in window) return /Edg\//.test(ua) ? 'edge' : 'chrome'
+	if (ios) return 'ios'
+	if (isSafari) return 'safari-mac'
+	if ('onbeforeinstallprompt' in window) {
+		if (/Android/.test(ua)) return 'android'
+		return /Edg\//.test(ua) ? 'edge' : 'chrome'
+	}
 	return 'none'
 }
 
@@ -82,7 +86,7 @@ async function renderDockIcon(
 	const canvas = document.createElement('canvas')
 	canvas.width = canvas.height = size
 	const ctx = canvas.getContext('2d')
-	if (!ctx) return '/pwa-512.png'
+	if (!ctx) return `${window.location.origin}/pwa-512.png`
 	const inset = size * 0.1
 	const side = size - 2 * inset
 	ctx.beginPath()
