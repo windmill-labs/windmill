@@ -24,3 +24,10 @@ pub async fn spawn_flow_module_runners(
         "Squashing flow loops is not available in OSS".to_string(),
     ))
 }
+
+#[cfg(not(feature = "private"))]
+pub async fn delete_dedicated_worker_tokens(
+    _db: &windmill_common::db::DB,
+) -> windmill_common::error::Result<(u64, bool)> {
+    Ok((0, false))
+}

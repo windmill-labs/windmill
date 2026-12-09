@@ -79,6 +79,7 @@ import {
 import type { editor as meditor } from 'monaco-editor'
 import { pendingFolderInstructions, type FolderInstructionsContext } from './folderInstructions'
 import type { WebSearchSource } from './webSearchResult'
+import type { S3FileRef } from '$lib/components/sessions/previewRouter'
 import { runOnServer } from './global/backendSessionTools'
 import { mcpUnavailableMessage } from './global/mcpUnavailable'
 import { isAgentStream } from '../../aiAgentResult'
@@ -755,7 +756,7 @@ export type ToolDisplayMessage = {
 	previewCard?: { kind: PreviewCardKind | 'agent'; path: string }
 	/** A file of the workspace's object storage this tool read, which the row offers to open in
 	 * the session side panel. */
-	s3File?: { s3: string; storage?: string }
+	s3File?: S3FileRef
 	/** Whole text on both sides of an edit this call saved. Kept in full rather than as a
 	 * reference: drafts are overwritten in place, so the sides cannot be fetched back later. */
 	codeDiff?: ToolCodeDiff

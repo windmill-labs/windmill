@@ -1113,7 +1113,7 @@
 							/>
 						{:else if currentScript?.language == 'python3'}
 							<div class="text-xs text-yellow-500"
-								>relative imports detected<Tooltip
+								>workspace imports detected<Tooltip
 									>Beware that when using relative imports, the code used in preview for those is
 									the one that is already deployed. If you make update to the common logic, you will
 									need to `wmill sync push` to see it reflected in the preview runs.</Tooltip

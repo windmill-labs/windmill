@@ -5,8 +5,9 @@ import { NONE, type SessionTool } from '../sessionCapabilities'
 import { enabledMcpPaths } from '$lib/components/mcp/enabledServers'
 import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
 import { mcpUnavailableMessage } from './mcpUnavailable'
-import { MAX_ATTACHED_IMAGES, type AttachedImage } from '../imageUtils'
-import { chatModelSeesImages, toolImagesFor } from './toolImages'
+import { MAX_ATTACHED_IMAGES, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
+import { modelSupportsVision } from '../../modelConfig'
+import { sessionModel } from './sessionModel'
 
 /**
  * Access to the MCP servers the user has connected (resources of type `mcp`)
@@ -298,12 +299,20 @@ async function executeTool(
 		return { result, images: [] }
 	}
 
-	const decoded = await toolImagesFor(
-		rawImages.map((i) => ({ ...i, name: describeImage(i.index, i.mimeType) })),
-		canSeeImages
-	)
-	const images = decoded.images
-	omitted.push(...decoded.omitted)
+	const images: AttachedImage[] = []
+	for (const image of rawImages) {
+		const name = describeImage(image.index, image.mimeType)
+		// A text-only model would reject the follow-up image message and fail the turn.
+		if (!canSeeImages) {
+			omitted.push(`${name}: the current model cannot read images`)
+			continue
+		}
+		try {
+			images.push(await normalizeImageDataUrl(`data:${image.mimeType};base64,${image.data}`))
+		} catch {
+			omitted.push(`${name}: could not be decoded`)
+		}
+	}
 	const note = imagesNote(images.length, omitted)
 	return { result: bounded({ success: true, data, ...(note ? { images: note } : {}) }), images }
 }
@@ -461,13 +470,14 @@ function createCallTool(servers: McpServer[], mode: 'read' | 'write'): SessionTo
 				return bounded({ success: false, error })
 			}
 			toolCallbacks.setToolStatus(toolId, { content: `Calling ${parsed.tool}...` })
+			const model = sessionModel(helpers)
 			const { result, images } = await executeTool(
 				workspace,
 				resolved.server,
 				resolved.tool,
 				parsed.arguments ?? {},
 				isRead,
-				chatModelSeesImages(helpers)
+				!model || modelSupportsVision(model.provider, model.model)
 			)
 			const caption = `Image(s) returned by ${parsed.tool} on ${resolved.server.path}:`
 			for (const image of images) toolCallbacks.attachToolImage?.(toolId, { image, caption })

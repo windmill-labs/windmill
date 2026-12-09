@@ -3,9 +3,11 @@
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import RoleCapabilitiesEditor from './RoleCapabilitiesEditor.svelte'
+	import RoleMcpAccessEditor from './RoleMcpAccessEditor.svelte'
 	import {
 		WorkspaceService,
 		type EffectiveRole,
+		type McpRoleSetting,
 		type RoleCapabilities,
 		type RoleOverride,
 		type RoleOverrides,
@@ -19,6 +21,7 @@
 		forkLooksSet,
 		resolveCapabilities,
 		isEmptyPatch,
+		mcpSettingError,
 		roleNameError,
 		VISIBILITY_KEYS
 	} from '$lib/workspaceRoles'
@@ -59,9 +62,15 @@
 
 	function overriddenKeys(o: RoleOverride | undefined): string[] {
 		const c = o?.capabilities ?? {}
-		const keys = ['code', 'flows', 'apps', 'manage_schedules', 'manage_triggers', 'run', 'fork'].filter(
-			(k) => c[k] != null
-		)
+		const keys = [
+			'code',
+			'flows',
+			'apps',
+			'manage_schedules',
+			'manage_triggers',
+			'run',
+			'fork'
+		].filter((k) => c[k] != null)
 		for (const { key } of VISIBILITY_KEYS) {
 			if (c.visibility?.[key] != null) keys.push(`visibility.${key}`)
 		}
@@ -122,12 +131,13 @@
 		for (const [name, v] of entries) {
 			const label = v.label?.trim() || undefined
 			const isInstance = instanceRoles.some((r) => r.name === name)
-			if (isInstance && !label && isEmptyPatch(v.capabilities)) continue
+			if (isInstance && !label && isEmptyPatch(v.capabilities) && !v.mcp) continue
 			out.push([
 				name,
 				{
 					...(label ? { label } : {}),
-					capabilities: isEmptyPatch(v.capabilities) ? {} : v.capabilities
+					capabilities: isEmptyPatch(v.capabilities) ? {} : v.capabilities,
+					...(v.mcp ? { mcp: v.mcp } : {})
 				}
 			])
 		}
@@ -144,9 +154,10 @@
 	const errors = $derived.by(() => {
 		const e: Record<string, string> = Object.create(null)
 		for (const name of [...instanceRoles.map((r) => r.name), ...workspaceOnlyNames]) {
-			// Left to the server, which knows the instance value.
-			if (authoringUnknown(name)) continue
-			const err = capabilitiesError(effectiveFor(name))
+			const err =
+				// Authoring left to the server, which knows the instance value.
+				(authoringUnknown(name) ? undefined : capabilitiesError(effectiveFor(name))) ??
+				mcpSettingError(draft.get(name)?.mcp)
 			if (err) e[name] = err
 		}
 		return e
@@ -167,6 +178,16 @@
 
 	function setPatch(name: string, capabilities: RoleOverride['capabilities']) {
 		draft.set(name, { ...(draft.get(name) ?? {}), capabilities })
+	}
+
+	function setMcp(name: string, mcp: McpRoleSetting | undefined) {
+		const { mcp: _, ...rest } = draft.get(name) ?? {}
+		draft.set(name, mcp ? { ...rest, mcp } : rest)
+	}
+
+	/** Whether saving makes `run` of `name` fall back to an unknown instance value. */
+	function runUnknown(name: string): boolean {
+		return baseFor(name).unknown.includes('run') && draft.get(name)?.capabilities?.run == null
 	}
 
 	function setLabel(name: string, label: string) {
@@ -305,6 +326,19 @@
 					disabled={frozen}
 					onchange={(p) => setPatch(name, p)}
 				/>
+				{#if data?.custom_roles_enabled || role?.mcp || draft.get(name)?.mcp}
+					<RoleMcpAccessEditor
+						setting={draft.get(name)?.mcp}
+						instanceLimit={role && data && Object.hasOwn(data.instance_mcp, name)
+							? data.instance_mcp[name]
+							: undefined}
+						caps={runUnknown(name) ? undefined : caps}
+						inherits={!!role}
+						{workspace}
+						frozen={!data?.custom_roles_enabled}
+						onchange={(mcp) => setMcp(name, mcp)}
+					/>
+				{/if}
 			</div>
 		{/if}
 	</div>

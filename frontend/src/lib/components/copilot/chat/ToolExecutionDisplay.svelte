@@ -209,6 +209,10 @@
 				!message.needsConfirmation
 		)
 	)
+	// Shown inside a group too, unlike the preview chip: each grouped read is of its own file.
+	const showS3FileChip = $derived(
+		Boolean(message.s3File && chatHost.openS3File && !message.isLoading && !message.error)
+	)
 
 	// A provider-side search sets `webSearchSources` and words its own header; any other tool
 	// gets the same card by returning the web search result shape.
@@ -364,7 +368,7 @@
 	{/snippet}
 
 	{#snippet s3FileChip()}
-		{#if message.s3File && chatHost.openS3File}
+		{#if message.s3File}
 			{@const file = message.s3File}
 			<Button
 				variant="default"
@@ -421,7 +425,7 @@
 		contentClass="space-y-3"
 		headerRight={showPreviewChip
 			? previewChip
-			: message.s3File && chatHost.openS3File && !message.isLoading && !message.error
+			: showS3FileChip
 				? s3FileChip
 				: message.jobId
 					? jobLink

@@ -5025,15 +5025,33 @@ async fn push_next_flow_job(
     };
 
     // only start runners if we're not already in a squash for loop
-    // Runners would run its steps with their own unscoped token: a restricted flow, or a loop
-    // that restricts itself or any step in it, runs them as regular jobs.
-    let start_runners = flow_runners.is_none()
+    // A restricted flow, or a loop that restricts itself or any step in it, runs its steps as
+    // regular jobs rather than in a shared process.
+    let start_runners = cfg!(feature = "private")
+        && flow_runners.is_none()
         && flow_job.job_token_scopes.is_none()
         && matches!(
             next_status,
             NextStatus::NextLoopIteration { start_runners: true, .. }
         )
         && !restricts_any_step(module);
+    // A runner's process starts outside nsjail.
+    let start_runners = if start_runners && crate::is_sandboxing_enabled() {
+        let log = format!(
+            "Squash is ignored for step {}: this worker runs jobs in nsjail, so each iteration runs as a regular job\n",
+            module.id
+        );
+        append_logs(
+            &root_flow_id_for(&flow_job),
+            &flow_job.workspace_id,
+            log,
+            &db.into(),
+        )
+        .await;
+        false
+    } else {
+        start_runners
+    };
 
     let do_not_pass_runners = matches!(next_status, NextStatus::NextStep { .. })
         && flow_runners
@@ -6023,6 +6041,8 @@ async fn push_next_flow_job(
                 runners: new_flow_runners,
                 handles: new_flow_runner_handles,
                 job_id: flow_job.id,
+                root_job: root_flow_id_for(&flow_job),
+                permissioned_as: flow_job.permissioned_as.clone(),
             };
             Some(Arc::new(flow_runners))
         } else if !do_not_pass_runners {
@@ -6500,6 +6520,7 @@ async fn compute_next_flow_transform(
         FlowModuleValue::WhileloopFlow {
             modules,
             modules_node,
+            squash,
             skip_failures,
             failure_threshold,
             ..
@@ -6535,7 +6556,7 @@ async fn compute_next_flow_transform(
             };
             let next_loop_idx = flow_jobs.len();
 
-            let start_runners = false;
+            let start_runners = next_loop_idx == 0 && squash.unwrap_or(false);
             next_loop_iteration(
                 flow,
                 status,
@@ -6572,6 +6593,7 @@ async fn compute_next_flow_transform(
             modules_node,
             iterator,
             parallel,
+            squash,
             iteration_label,
             skip_failures,
             failure_threshold,
@@ -6657,8 +6679,7 @@ async fn compute_next_flow_transform(
                 ForLoopStatus::NextIteration(mut ns) => {
                     ns.iteration_label = iteration_label;
                     ns.failure_threshold = failure_threshold;
-                    // A squashed loop runs each iteration as a regular job, like any other loop.
-                    let start_runners = false;
+                    let start_runners = ns.index == 0 && squash.unwrap_or(false);
                     next_loop_iteration(
                         flow,
                         status,
@@ -6785,7 +6806,7 @@ async fn compute_next_flow_transform(
                             if let Err(e) = &pred_res {
                                 append_predicate_error_to_root_logs(
                                     db,
-                                    root_flow_id_for(flow_job),
+                                    root_flow_id_for(&flow_job),
                                     &flow_job.workspace_id,
                                     Some(&module.id),
                                     &format!("branchone branch {i}"),

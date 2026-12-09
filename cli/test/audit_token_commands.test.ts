@@ -177,13 +177,13 @@ describe("token command", () => {
       const created = await backend.runCLICommand(
         [
           "token", "create", "--label", "cli-scoped-token",
-          "--scope", "jobs:run", "--scope", "mcp:workspaces:a,b",
+          "--scope", "mcp:all", "--scope", "mcp:workspaces:a,b",
         ],
         tempDir
       );
       expect(created.code).toEqual(0);
       const token = await scopesOf();
-      expect(token.scopes).toEqual(["jobs:run", "mcp:workspaces:a,b"]);
+      expect(token.scopes).toEqual(["mcp:all", "mcp:workspaces:a,b"]);
 
       const narrowed = await backend.runCLICommand(
         ["token", "update-scopes", token.token_prefix, "--scope", "scripts:read"],

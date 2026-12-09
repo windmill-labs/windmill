@@ -14,12 +14,22 @@ import { sendUserToast } from '$lib/toast'
  * (e.g. `/w/foo/job_helpers/download_s3_file?file_key=...`).
  */
 export function shouldDownloadViaClient(): boolean {
-	return Boolean(OpenAPI.TOKEN || OpenAPI.HEADERS || OpenAPI.USERNAME)
+	return (
+		Boolean(OpenAPI.TOKEN || OpenAPI.HEADERS || OpenAPI.USERNAME) ||
+		// An opaque-origin page (an app in its sandboxed iframe) is cross-origin to the API, and
+		// the browser ignores a link's `download` name there: the file would be named after the URL.
+		(typeof window !== 'undefined' && window.origin === 'null')
+	)
 }
 
 export async function fetchViaClient(apiPath: string): Promise<Response> {
 	const headers = await getHeaders(OpenAPI, { method: 'GET', url: apiPath })
-	return fetch(`${OpenAPI.BASE}${apiPath}`, { headers, credentials: OpenAPI.CREDENTIALS })
+	// Credentials only when configured, as the generated client sends them: an app in its
+	// sandboxed iframe has an opaque origin, and the browser refuses its credentialed requests.
+	return fetch(`${OpenAPI.BASE}${apiPath}`, {
+		headers,
+		credentials: OpenAPI.WITH_CREDENTIALS ? OpenAPI.CREDENTIALS : undefined
+	})
 }
 
 export async function downloadViaClient(apiPath: string, filename: string): Promise<void> {

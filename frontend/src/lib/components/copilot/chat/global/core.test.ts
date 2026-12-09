@@ -357,6 +357,12 @@ vi.mock('$lib/components/secretArgUtils', () => ({
 	processSecretArgs: vi.fn(async (args: Record<string, any>) => args)
 }))
 
+// jsdom has no canvas to decode an image on.
+vi.mock('../imageUtils', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../imageUtils')>()),
+	normalizeImageDataUrl: vi.fn(async (dataUrl: string) => ({ dataUrl, mediaType: 'image/png' }))
+}))
+
 vi.mock('./rawAppBundlerBridge', () => ({
 	bundleRawAppDraft: vi.fn(async () => ({
 		js: 'bundled js',
@@ -587,6 +593,44 @@ describe('global AI tools', () => {
 		expect(names).toContain('test_run_step')
 		expect(names).toContain('get_run')
 		expect(names).toContain('list_runs')
+	})
+
+	it("hands get_run's result images to a model that reads them, and asks none for one that cannot", async () => {
+		const contexts: any[] = []
+		stubSessionTools(({ context }) => {
+			contexts.push(context)
+			return {
+				text: '{"result": "PNG image", "result_image": "attached"}',
+				is_error: false,
+				effects: [],
+				images: context.reads_images ? [{ data: 'iVBORw0KGgo=', mime_type: 'image/png' }] : []
+			}
+		})
+		const attachToolImage = vi.fn()
+		const model = (name: string) => ({
+			sessionAi: () => ({ model: { provider: 'openai', model: name } })
+		})
+
+		await callGlobalTool(
+			'get_run',
+			{ id: 'j' },
+			{ ...toolCallbacks, attachToolImage },
+			model('gpt-4o')
+		)
+		expect(contexts[0].reads_images).toBe(true)
+		expect(attachToolImage).toHaveBeenCalledExactlyOnceWith('test-get_run', {
+			image: { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mediaType: 'image/png' },
+			caption: 'Image(s) from run j:'
+		})
+
+		await callGlobalTool(
+			'get_run',
+			{ id: 'j' },
+			{ ...toolCallbacks, attachToolImage },
+			model('o1-mini')
+		)
+		expect(contexts[1].reads_images).toBe(false)
+		expect(attachToolImage).toHaveBeenCalledOnce()
 	})
 
 	it('keeps the trigger config schemas out of the tool definitions', async () => {

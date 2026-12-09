@@ -68,7 +68,7 @@
 	import type { IDbTableOps } from './dbOps'
 	import type { TableEditorForeignKey } from './apps/components/display/dbtable/tableEditor'
 	import type { ColumnDef } from './apps/components/display/dbtable/utils'
-	import { untrack } from 'svelte'
+	import { untrack, type Snippet } from 'svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import FilterSearchbar from './FilterSearchbar.svelte'
 	import {
@@ -116,6 +116,14 @@
 		onNewColumn?: () => void
 		/** Hides the button that downloads the loaded rows, for a file whose owner disabled downloads. */
 		disableDownload?: boolean
+		/** The caller's own controls, placed in the toolbar before the row count. */
+		toolbar?: Snippet
+		/** For a narrow container: a short search placeholder, a smaller row count and an
+		 * icon-only Columns button. */
+		compact?: boolean
+		/** The search bar's filters at mount, for a caller that keeps them across remounts. */
+		initialFilters?: Record<string, any>
+		onFiltersChange?: (filters: Record<string, any>) => void
 	}
 	let {
 		dbTableOps,
@@ -126,7 +134,11 @@
 		layoutStorageKey,
 		joinTargets,
 		onNewColumn,
-		disableDownload = false
+		disableDownload = false,
+		toolbar,
+		compact = false,
+		initialFilters,
+		onFiltersChange
 	}: Props = $props()
 
 	const storedLayout = untrack(() =>
@@ -167,13 +179,25 @@
 
 	// ── Filters ──────────────────────────────────────────────────────────────
 	let filterSchema = $derived(buildDbTableFilterSchema(columns))
-	let filters: Record<string, any> = $state({})
+	// Kept filters can name a column this table no longer has (a file reread with another
+	// separator or header row), and the search bar throws on a key its schema lacks.
+	let filters: Record<string, any> = $state(
+		untrack(() =>
+			Object.fromEntries(
+				Object.entries(initialFilters ?? {}).filter(([key]) => key in filterSchema.schema)
+			)
+		)
+	)
 	let quicksearch = $derived(unescapeFreeText(String(filters[FREE_TEXT_KEY] ?? '')))
 	let filterWhere = $derived(
 		renderDbTableFilters(filters, filterSchema, columns, dbTableOps.dbType)
 	)
 	let columnFilters = $derived(columnFiltersOf(filters, filterSchema))
 	let hasFilters = $derived(!!quicksearch || !!filterWhere)
+	function setFilters(next: Record<string, any>) {
+		filters = next
+		onFiltersChange?.(next)
+	}
 	/** The column whose header filter is open, and the value typed there. A header filter
 	 * writes the same entry the search bar does, so each shows the other's filter. */
 	let headerFilter: { column: string; key: string; draft: string } | undefined = $state(undefined)
@@ -186,7 +210,7 @@
 		const trimmed = draft.trim()
 		const value = trimmed ? (boolean ? trimmed === 'true' : trimmed) : undefined
 		if (value === current) return
-		filters = value === undefined ? rest : { ...rest, [key]: value }
+		setFilters(value === undefined ? rest : { ...rest, [key]: value })
 	}
 	function flushHeaderFilter() {
 		clearTimeout(headerFilterTimer)
@@ -1229,25 +1253,39 @@
 		     outside click; close that popover first so the bar gets the focus. -->
 		<div class="contents" onmousedowncapture={() => headerFilter && closeHeaderFilter()}>
 			<FilterSearchbar
-				class="grow min-w-48 rounded-none !border-0"
+				class="grow-[9999] min-w-48 rounded-none !border-0"
 				size="lg"
 				searchIconPosition="left"
 				dropdownMaxWidth={480}
 				dropdownOffsetY={1}
 				schema={filterSchema.schema}
-				bind:value={filters}
-				placeholder="Search, or filter by column..."
+				bind:value={() => filters, setFilters}
+				placeholder={compact ? 'Search' : 'Search, or filter by column...'}
 			/>
 		</div>
-		<!-- Wraps under the search bar in a narrow panel rather than being cut off. -->
-		<div class="ml-auto flex shrink-0 items-center gap-2 pl-2 text-xs text-secondary">
+		<!-- Wraps under the search bar in a narrow panel rather than being cut off. On the search
+		     bar's line it takes no spare width (the bar's grow outweighs it); wrapped, it spans the
+		     line with the caller's controls at its start. -->
+		<div class="ml-auto flex grow shrink-0 items-center justify-end gap-2 pl-2 text-xs text-secondary">
+			{#if toolbar}
+				<div class="mr-auto flex items-center gap-2">{@render toolbar()}</div>
+			{/if}
 			{#if totalRows > 0 && endRow !== 0}
-				<span class="whitespace-nowrap">
-					{Math.min(firstVisible + 1, totalRows)}–{Math.min(lastVisible, totalRows)}
-					{#if rowCount !== undefined || endRow !== undefined}
-						of {endRow ?? rowCount} rows
-					{/if}
-				</span>
+				{#if compact}
+					<span
+						class="whitespace-nowrap text-2xs text-hint"
+						title="Rows {Math.min(firstVisible + 1, totalRows)}–{Math.min(lastVisible, totalRows)}"
+					>
+						{endRow ?? rowCount ?? totalRows} rows
+					</span>
+				{:else}
+					<span class="whitespace-nowrap">
+						{Math.min(firstVisible + 1, totalRows)}–{Math.min(lastVisible, totalRows)}
+						{#if rowCount !== undefined || endRow !== undefined}
+							of {endRow ?? rowCount} rows
+						{/if}
+					</span>
+				{/if}
 			{/if}
 			{#if !disableDownload}
 				<Button
@@ -1271,8 +1309,9 @@
 							startIcon={{ icon: Columns3 }}
 							selected={hidden.length > 0}
 							nonCaptureEvent
-							title="Choose the columns to show"
+							title={compact && hidden.length ? columnsLabel : 'Choose the columns to show'}
 							btnClasses="max-w-64"
+							iconOnly={compact}
 						>
 							<span class="truncate">{hidden.length ? columnsLabel : 'Columns'}</span>
 						</Button>
