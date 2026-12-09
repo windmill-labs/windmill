@@ -10,9 +10,6 @@
 	import Toggle from '../Toggle.svelte'
 	import type { Writable } from 'svelte/store'
 	import UserAIPromptsSettings from './UserAIPromptsSettings.svelte'
-	import Label from '../Label.svelte'
-	import TextInput from '../text_input/TextInput.svelte'
-	import { DEFAULT_AI_FIX_REQUEST, setUserAiFixRequest, userAiFixRequest } from '$lib/aiStore'
 
 	$effect(() => {
 		loadSettings()
@@ -92,29 +89,4 @@
 	</div>
 
 	<UserAIPromptsSettings />
-
-	<div class="mt-4">
-		<Label label="AI Fix request" for="ai-fix-request">
-			<div class="flex flex-col gap-2">
-				<p class="text-xs text-secondary">
-					What the AI Fix button asks for after a failed test run. It is sent as your own message,
-					so it takes precedence over your system prompts. Leave empty for the default. Stored
-					locally in your browser.
-				</p>
-				<TextInput
-					value={$userAiFixRequest}
-					underlyingInputEl="textarea"
-					inputProps={{
-						id: 'ai-fix-request',
-						placeholder: DEFAULT_AI_FIX_REQUEST,
-						rows: 2,
-						maxlength: 2000,
-						onchange: (e) => setUserAiFixRequest(e.currentTarget.value)
-					}}
-					class="min-h-12 resize-y"
-					size="sm"
-				/>
-			</div>
-		</Label>
-	</div>
 </div>
