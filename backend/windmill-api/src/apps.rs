@@ -458,6 +458,12 @@ fn guest_caller_for_mode(
     app_path: &str,
 ) -> Result<Option<ApiAuthed>> {
     let Some(authed) = opt_authed.as_ref() else {
+        // Members run and read their anonymous apps from the workspace's own pages; a caller
+        // with no identity is the app's public page.
+        crate::public_app_layer::refuse_anonymous_app_off_public_domain(matches!(
+            mode,
+            ExecutionMode::Anonymous
+        ))?;
         return Ok(None);
     };
     if !windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
@@ -889,6 +895,8 @@ async fn list_apps(
 }
 
 async fn get_raw_app_data(
+    OptAuthed(opt_authed): OptAuthed,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, secret_with_ext)): Path<(String, String)>,
     Query(query): Query<std::collections::HashMap<String, String>>,
     Extension(db): Extension<DB>,
@@ -911,6 +919,46 @@ async fn get_raw_app_data(
         Some(BUNDLE_SECRET_PREFIX),
     )
     .await?;
+
+    // The wrapper below renders the bundle when opened on its own, so off the public app domain an
+    // anonymous app's bundle goes only to whoever may read the app: its members' own pages, whose
+    // frame navigation carries their session (the cookieless .js/.css then come through the
+    // embedder).
+    if crate::public_app_layer::anonymous_apps_confined_away() {
+        let app = sqlx::query!(
+            "SELECT app.id, app.policy->>'execution_mode' AS mode
+             FROM app_version JOIN app ON app.id = app_version.app_id
+             WHERE app_version.id = $1 AND app.workspace_id = $2",
+            id,
+            &w_id
+        )
+        .fetch_optional(&db)
+        .await?;
+        // Deleting an app leaves its bundle behind, with no app left to say whose it was.
+        let Some(app) = app else {
+            return Err(Error::NotFound("App not found".to_string()));
+        };
+        if app.mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()) {
+            let readable = match opt_authed.as_ref() {
+                Some(authed) => {
+                    let mut tx = user_db.begin(authed).await?;
+                    let visible = sqlx::query_scalar!(
+                        "SELECT EXISTS(SELECT 1 FROM app WHERE id = $1 AND workspace_id = $2)",
+                        app.id,
+                        &w_id
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    visible.unwrap_or(false)
+                }
+                None => false,
+            };
+            if !readable {
+                return Err(Error::NotFound("App not found".to_string()));
+            }
+        }
+    }
 
     let file_type = splitted.next().unwrap_or("");
 
@@ -1604,6 +1652,10 @@ async fn get_public_app_by_secret(
     }
 
     let policy = serde_json::from_str::<Policy>(app.policy.0.get()).map_err(to_anyhow)?;
+    crate::public_app_layer::refuse_anonymous_app_off_public_domain(matches!(
+        policy.execution_mode(),
+        ExecutionMode::Anonymous
+    ))?;
 
     authorize_app_viewer(
         policy.execution_mode(),
@@ -2008,6 +2060,7 @@ pub async fn build_embed_token_response(
         viewer_email,
         trust_prompt,
         icon,
+        moved_to: None,
     })
 }
 
@@ -2107,7 +2160,7 @@ pub struct EmbedTokenQuery {
     pub isolate: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct EmbedTokenResponse {
     /// Narrowly-scoped token for the iframe. `None` for fully anonymous access
     /// (the iframe then calls the public endpoints anonymously).
@@ -2151,6 +2204,10 @@ pub struct EmbedTokenResponse {
     /// The app's icon, an image with its data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
+    /// The domain this anonymous app moved to, when asked for off it: the response then carries
+    /// nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2261,6 +2318,7 @@ pub async fn mint_app_embed_token(
         viewer_email: None,
         trust_prompt: None,
         icon: None,
+        moved_to: None,
     })
 }
 
@@ -2341,6 +2399,11 @@ async fn get_app_embed_token(
     // whose stored policy predates newer required fields must still resolve to
     // its (unsandboxed) render here rather than erroring out of the viewer.
     let policy = parse_embed_policy(&policy_str)?;
+    if let Some(resp) =
+        crate::public_app_layer::anonymous_app_moved(policy.anonymous_execution, id)?
+    {
+        return Ok(Json(resp));
+    }
 
     let authed_for_token = if policy.anonymous_execution {
         // Anonymous app: still mint a scoped token if the viewer happens to be

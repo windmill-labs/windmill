@@ -2270,6 +2270,10 @@ paths:
                   accent_color: {}
                   api_base_url: {}
                   api_base_url_applies_to: {}
+                  public_app_domain:
+                    type: string
+                    nullable: true
+                    description: on Windmill Cloud, the domain anonymous apps are served from (PUBLIC_APP_DOMAIN), null elsewhere
 
   /settings_u/ruff_config:
     get:
@@ -16032,13 +16036,19 @@ paths:
           in: query
           schema:
             type: string
-            enum: [day, user, model]
+            enum: [day, user, model, agent]
         - name: scope
           in: query
           description: workspace-wide usage (admin only) or the calling user's own
           schema:
             type: string
             enum: [workspace, self]
+        - name: source
+          in: query
+          description: only the browser AI chat's usage, or only AI agent and decision steps'; both when omitted
+          schema:
+            type: string
+            enum: [chat, agent]
       responses:
         "200":
           description: usage buckets
@@ -33376,7 +33386,13 @@ components:
       properties:
         key:
           type: string
-          description: the grouped dimension's value; empty when grouping by model
+          description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
+        source:
+          type: string
+          enum: [chat, agent]
+        agent:
+          type: string
+          description: the saved agent the step ran as, empty for an inline step, when grouping by agent; empty otherwise
         provider:
           type: string
         model:
@@ -33395,6 +33411,8 @@ components:
           type: integer
       required:
         - key
+        - source
+        - agent
         - provider
         - model
         - input_tokens
@@ -41229,6 +41247,12 @@ components:
             The app's icon, an image with its `src` data URL. Returned by the
             public and custom-path routes, for the page's tab icon; absent when
             the app has none.
+        moved_to:
+          type: string
+          nullable: true
+          description: >
+            On Windmill Cloud, asked for an anonymous app off the public app
+            domain: the domain the app is served from, and nothing else is set.
       required:
         - raw_app
         - sandbox
@@ -41529,7 +41553,7 @@ components:
           type: string
     DatatableMigrationWithStatus:
       type: object
-      required: [timestamp, name, code_up, status]
+      required: [timestamp, name, code_up, status, modified_since_run]
       properties:
         timestamp:
           type: integer
@@ -41555,6 +41579,9 @@ components:
           type: integer
           format: int64
           description: when not run, the earliest pending migration that must be applied first; when run, the latest applied migration that must be rolled back first
+        modified_since_run:
+          type: boolean
+          description: ran, and its up SQL has been rewritten since, so this data table ran an earlier version of it
     DataTableSchema:
       type: object
       required: [datatable_name, schemas]

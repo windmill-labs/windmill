@@ -1,18 +1,38 @@
+import { get } from 'svelte/store'
 import { AppService, type AppWithLastVersion, type Policy } from '$lib/gen'
 import { isCloudHosted } from '$lib/cloud'
+import { instanceUi } from '$lib/instanceUi'
 
 export type AppAccessMode = 'publisher' | 'guest' | 'anonymous'
 
 export const CUSTOM_PATH_RE = /^[\w-]+(\/[\w-]+)*$/
 
-/** What a custom path is appended to. The workspace is in it on the shared cloud and wherever the
- *  instance setting `app_workspaced_route` is on. */
-export function customUrlBaseOf(workspace: string, workspacedRoute: boolean): string {
-	return `${window.location.origin}/a/${isCloudHosted() || workspacedRoute ? workspace + '/' : ''}`
+/** Where an app's public links open. An app anyone can open is served only from the instance's
+ *  public app domain when it has one; an app that needs a sign-in stays on this host, which holds
+ *  the session. Pass `ui` from a reactive read so a link updates when the settings land. */
+export function appLinkOrigin(anonymous: boolean, ui = get(instanceUi)): string {
+	const domain = anonymous ? ui?.public_app_domain : undefined
+	if (!domain) return window.location.origin
+	const port = window.location.port ? `:${window.location.port}` : ''
+	return `${window.location.protocol}//${domain}${port}`
 }
 
-export function secretUrlOf(workspace: string, secret: string): string {
-	return `${window.location.origin}/public/${workspace}/${secret}`
+/** What a custom path is appended to. The workspace is in it on the shared cloud and wherever the
+ *  instance setting `app_workspaced_route` is on. */
+export function customUrlBaseOf(
+	workspace: string,
+	workspacedRoute: boolean,
+	origin = window.location.origin
+): string {
+	return `${origin}/a/${isCloudHosted() || workspacedRoute ? workspace + '/' : ''}`
+}
+
+export function secretUrlOf(
+	workspace: string,
+	secret: string,
+	origin = window.location.origin
+): string {
+	return `${origin}/public/${workspace}/${secret}`
 }
 
 /** The access a policy grants, on the three rungs the Share dialog offers. `viewer` runs the
