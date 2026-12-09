@@ -36,17 +36,23 @@ tokio::task_local! {
 }
 
 /// The hostname a header names, without its port; the first one of a list.
+/// Hostnames are case-insensitive and may end in a dot, so `WMILL.app.` must still count as the
+/// domain: a variant read as another host would skip the whitelist.
 fn header_hostname<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let value = headers.get(name)?.to_str().ok()?.split(',').next()?.trim();
-    value.split(':').next()
+    value
+        .split(':')
+        .next()
+        .map(|h| h.strip_suffix('.').unwrap_or(h))
 }
 
 /// `X-Forwarded-Host` counts only in debug builds, for the dev server's proxy, which rewrites
 /// `Host`. Page scripts can set it, and a CDN forwards it, so in production it would let a
 /// request on another host pass for the public app domain.
 fn is_public_app_host(headers: &HeaderMap, domain: &str) -> bool {
-    header_hostname(headers, "host") == Some(domain)
-        || (cfg!(debug_assertions) && header_hostname(headers, "x-forwarded-host") == Some(domain))
+    let is_domain =
+        |name| header_hostname(headers, name).is_some_and(|h| h.eq_ignore_ascii_case(domain));
+    is_domain("host") || (cfg!(debug_assertions) && is_domain("x-forwarded-host"))
 }
 
 /// Restricts the public app domain to whitelisted routes, and records whether a request came in
@@ -361,6 +367,10 @@ mod tests {
         );
         assert!(!is_public_app_host(
             &headers(&[("host", "app.example.com")]),
+            domain
+        ));
+        assert!(is_public_app_host(
+            &headers(&[("host", "Apps.Example.NET.:443")]),
             domain
         ));
         assert!(!is_public_app_host(
