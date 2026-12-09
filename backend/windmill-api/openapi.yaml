@@ -6842,6 +6842,33 @@ paths:
               schema:
                 type: string
 
+  /w/{workspace}/workspaces/acknowledge_datatable_migration/{datatable_name}/{timestamp}:
+    post:
+      summary: acknowledge that a migration rewritten since it ran matches this data table, without running it
+      operationId: acknowledgeDatatableMigration
+      tags:
+        - workspace
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: datatable_name
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: timestamp
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: status
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /w/{workspace}/workspaces/upsert_datatable_migration/{datatable_name}:
     post:
       summary: insert or update a single datatable migration at an explicit version
@@ -41415,7 +41442,7 @@ components:
           type: string
     DatatableMigrationWithStatus:
       type: object
-      required: [timestamp, name, code_up, status]
+      required: [timestamp, name, code_up, status, modified_since_run]
       properties:
         timestamp:
           type: integer
@@ -41441,6 +41468,9 @@ components:
           type: integer
           format: int64
           description: when not run, the earliest pending migration that must be applied first; when run, the latest applied migration that must be rolled back first
+        modified_since_run:
+          type: boolean
+          description: ran, and its up SQL has been rewritten since without being acknowledged on this data table
     DataTableSchema:
       type: object
       required: [datatable_name, schemas]

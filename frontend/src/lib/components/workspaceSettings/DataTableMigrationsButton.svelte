@@ -17,7 +17,8 @@
 		Camera,
 		Settings,
 		Power,
-		PowerOff
+		PowerOff,
+		Check
 	} from 'lucide-svelte'
 	import { WorkspaceService, type DatatableMigrationWithStatus } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
@@ -96,10 +97,9 @@
 		addingDown = true
 	}
 
-	// Saving the bare template would attach a down that reverts nothing, and a
-	// down can only be attached once — the upsert refuses to correct it later on a
-	// migration that has already run. So require an actual statement inside the
-	// transaction frame, not just comments.
+	// Saving the bare template would attach a down that reverts nothing, and this
+	// view can only attach a down once, not edit it. So require an actual statement
+	// inside the transaction frame, not just comments.
 	function hasStatement(sql: string): boolean {
 		return (
 			sql
@@ -310,6 +310,14 @@
 	// Revert a single migration. Warn first if a later migration touching the same schemas has
 	// run, since it might depend on this one.
 	async function revertMigration(m: DatatableMigrationWithStatus) {
+		if (m.modified_since_run) {
+			const confirmed = await confirmationModal.ask({
+				title: 'Revert modified migration',
+				confirmationText: 'Revert anyway',
+				children: `"${m.name}" has been modified since it ran on this data table, so its down may not undo what ran. Revert anyway?`
+			})
+			if (!confirmed) return
+		}
 		const blocker = migrations.find((x) => x.timestamp === m.blocked_by)
 		if (blocker) {
 			const confirmed = await confirmationModal.ask({
@@ -320,6 +328,22 @@
 			if (!confirmed) return
 		}
 		await revertOnly(m.timestamp)
+	}
+
+	async function acknowledgeMigration(m: DatatableMigrationWithStatus) {
+		busy = true
+		try {
+			await WorkspaceService.acknowledgeDatatableMigration({
+				workspace,
+				datatableName: datatable,
+				timestamp: m.timestamp
+			})
+			await loadMigrations()
+		} catch (e: any) {
+			sendUserToast(`Failed to acknowledge migration: ${e?.body ?? e?.message ?? e}`, true)
+		} finally {
+			busy = false
+		}
 	}
 
 	async function generateInitial() {
@@ -574,6 +598,15 @@
 								<span class="text-xs text-hint">{m.timestamp}</span>
 							</button>
 							<div class="flex flex-wrap justify-end gap-1 shrink-0 max-w-48">
+								{#if m.modified_since_run}
+									<Badge
+										small
+										color="orange"
+										title="Its SQL has been rewritten since it ran on this data table. It is not run again."
+									>
+										modified since run
+									</Badge>
+								{/if}
 								{#if m.schemas}
 									{#each m.schemas as s (s)}
 										<Badge small>{s}</Badge>
@@ -588,6 +621,17 @@
 									</Badge>
 								{/if}
 							</div>
+							{#if m.modified_since_run}
+								<Button
+									variant="subtle"
+									unifiedSize="xs"
+									iconOnly
+									startIcon={{ icon: Check }}
+									title="Mark as matching this data table"
+									disabled={busy}
+									on:click={() => acknowledgeMigration(m)}
+								/>
+							{/if}
 							<Button
 								variant="subtle"
 								size="xs"
