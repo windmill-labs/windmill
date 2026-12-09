@@ -284,6 +284,13 @@ async fn create_folder(
     Json(mut ng): Json<NewFolder>,
 ) -> Result<String> {
     crate::check_demo_workspace_restriction(&authed, &w_id, "Folder creation")?;
+    // Admins stay allowed: `wmill sync push` recreates exported folders through this endpoint.
+    if !authed.is_admin && windmill_common::RESERVED_FOLDER_NAMES.contains(&ng.name.as_str()) {
+        return Err(Error::BadRequest(format!(
+            "Folder name {} is reserved by Windmill; only an admin can create it",
+            ng.name
+        )));
+    }
     if let Some(labels) = ng.labels.as_mut() {
         dedup_labels(labels);
     }

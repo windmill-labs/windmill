@@ -19,6 +19,7 @@ import type { ReasoningProviderModel } from '../copilot/reasoningRegistry'
 import { workspaceRootId } from './sessionScope.svelte'
 import { type DBSchema, type IDBPDatabase } from 'idb'
 import { userScopedDb } from '$lib/userScopedDb'
+import { isOpaqueOrigin } from '$lib/opaqueOrigin'
 import { emailOfScopedKey, scopedKeyFor } from '$lib/userScopedStorage'
 import { deleteItemsForSession } from '../copilot/chat/files/attachedFilesDB'
 import {
@@ -886,7 +887,10 @@ function retentionPending(email: string): string[] {
 }
 
 function webLocks(): LockManager | undefined {
-	return typeof navigator === 'undefined' ? undefined : (navigator as { locks?: LockManager }).locks
+	// The Locks API throws in a sandboxed app's frame, which keeps no sessions anyway.
+	return typeof navigator === 'undefined' || isOpaqueOrigin()
+		? undefined
+		: (navigator as { locks?: LockManager }).locks
 }
 
 // Held, shared, by every tab from before it reads the user's sessions until it stops using

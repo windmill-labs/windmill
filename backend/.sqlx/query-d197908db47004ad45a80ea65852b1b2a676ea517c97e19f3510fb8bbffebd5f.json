@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT app_version.id, app_version.created_by, app.extra_perms,\n                    app.policy->>'on_behalf_of' AS on_behalf_of, app.policy->>'on_behalf_of_email' AS on_behalf_of_email\n                 FROM app\n                 JOIN app_version ON app_version.id = app.versions[array_upper(app.versions, 1)]\n                 WHERE app.path = $1 AND app.workspace_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "created_by",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "extra_perms",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "on_behalf_of",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "on_behalf_of_email",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "d197908db47004ad45a80ea65852b1b2a676ea517c97e19f3510fb8bbffebd5f"
+}

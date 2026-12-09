@@ -609,11 +609,8 @@ async fn test_interpolated_references_need_the_token_scopes(
 
     let read_probe = |value: serde_json::Value, token: String| {
         let base = base.clone();
-        let probe_only = probe_only.clone();
         async move {
-            let resp = client()
-                .post(format!("{base}/resources/create?update_if_exists=true"))
-                .bearer_auth(&probe_only)
+            let resp = authed(client().post(format!("{base}/resources/create?update_if_exists=true")))
                 .json(&json!({"path": "u/test-user/probe", "value": value, "resource_type": "object", "description": ""}))
                 .send()
                 .await
@@ -1216,5 +1213,99 @@ async fn test_mcp_client_get_job_and_logs(db: Pool<Postgres>) -> anyhow::Result<
     );
 
     client.cancel().await?;
+    Ok(())
+}
+
+/// A non-admin can only save a resource value whose references they can resolve, including the
+/// references an edit keeps.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_resource_value_references_follow_writer_reads(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let post = |token: &str, path: &str, body: serde_json::Value| {
+        client()
+            .post(format!("{base}/{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+    };
+    let with_ref = json!({ "host": "a", "password": "$var:u/test-user/pw" });
+
+    let resp = post(
+        "SECRET_TOKEN",
+        "variables/create",
+        json!({ "path": "u/test-user/pw", "value": "x", "is_secret": true, "description": "" }),
+    )
+    .await?;
+    assert_eq!(resp.status(), 201, "variable: {}", resp.text().await?);
+
+    let create =
+        json!({ "path": "u/test-user-2/db", "resource_type": "postgresql", "value": with_ref });
+    let resp = post("SECRET_TOKEN_2", "resources/create", create.clone()).await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "non-admin create: {}",
+        resp.text().await?
+    );
+    let resp = post("SECRET_TOKEN", "resources/create", create).await?;
+    assert_eq!(resp.status(), 201, "admin create: {}", resp.text().await?);
+
+    let kept = json!({ "value": { "host": "b", "password": "$var:u/test-user/pw" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        kept,
+    )
+    .await?;
+    assert_eq!(resp.status(), 403, "kept reference: {}", resp.text().await?);
+
+    // A reference to a path that does not exist yet is allowed only where the writer could
+    // create it.
+    let ahead = json!({ "value": { "conn": "$res:u/test-user-2/later" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        ahead,
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "own missing path: {}",
+        resp.text().await?
+    );
+    let chained = json!({ "path": "u/test-user-2/chained", "resource_type": "object",
+        "value": { "conn": "$res:u/test-user-2/db" } });
+    let resp = post("SECRET_TOKEN_2", "resources/create", chained).await?;
+    assert_eq!(resp.status(), 201, "chained: {}", resp.text().await?);
+    let squat = json!({ "value": { "password": "$var:u/test-user/later" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        squat,
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "other's missing path: {}",
+        resp.text().await?
+    );
+
+    let plain = json!({ "value": { "host": "b", "password": "y" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        plain,
+    )
+    .await?;
+    assert_eq!(resp.status(), 200, "plain value: {}", resp.text().await?);
     Ok(())
 }

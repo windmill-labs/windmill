@@ -4382,3 +4382,41 @@ describe('take_screenshot targets', () => {
 		expect(describeScreenshotArea({ dataUrl: 'data:,' })).toBe('')
 	})
 })
+
+describe('item settings tools', () => {
+	beforeEach(() => {
+		vi.clearAllMocks()
+	})
+
+	it('write_script sends a settings-only change without code', async () => {
+		const calls: SessionToolCall[] = []
+		stubSessionTools((call) => {
+			calls.push(call)
+			return JSON.stringify({ success: true, message: 'Updated script "u/admin/s"' })
+		})
+		await callGlobalTool('write_script', {
+			path: 'u/admin/s',
+			settings: { tag: 'gpu', cache_ttl: null }
+		})
+		expect(calls.map((c) => [c.name, c.args])).toEqual([
+			['write_script', { path: 'u/admin/s', settings: { tag: 'gpu', cache_ttl: null } }]
+		])
+	})
+
+	it('set_app_access asks the user first, and needs the rights an app deploy needs', async () => {
+		const tool = getGlobalTool('set_app_access')
+		expect(tool.requiresConfirmation).toBe(true)
+		expect(tool.requires).toEqual(['deploy', 'manage_apps'])
+		stubSessionTools(({ name }) =>
+			JSON.stringify({ success: true, message: `${name}: changed` })
+		)
+		const result = await callGlobalTool('set_app_access', {
+			path: 'u/admin/app',
+			access: 'anonymous'
+		})
+		expect(result).toContain('set_app_access: changed')
+		await expect(
+			callGlobalTool('set_app_access', { path: 'u/admin/app', access: 'everyone' })
+		).rejects.toThrow()
+	})
+})

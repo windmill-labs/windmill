@@ -38,7 +38,10 @@
 		rawAppCtx,
 		readRawAppStorage,
 		applyRawAppStorageOp,
-		uiBuilderFiles
+		uiBuilderFiles,
+		filesFromUiBuilder,
+		UNPARSED_CONFIG_NOTICE,
+		type EditorConfigMemory
 	} from './utils'
 	import { runDomQueryOnHtml, type RawAppDomQuery, type RawAppDomRequester } from './rawAppDom'
 	import InlinePrompt from '../copilot/chat/InlinePrompt.svelte'
@@ -776,7 +779,8 @@ addEventListener('message', function (e) {
 	// Documents outside `files` (wmill.ts, ui/, node_modules/) never go through it.
 	function openInIframe(path: string, focus = false) {
 		iframeDocument = path
-		const content = files?.[path]
+		const stored = files?.[path]
+		const content = stored === undefined ? undefined : editorFiles({ [path]: stored })[path]
 		if (iframeLoaded && (content === undefined || iframeFiles?.[path] === content)) {
 			iframeFocusPending = undefined
 			iframe?.contentWindow?.postMessage({ type: 'selectFile', path, focus }, '*')
@@ -1003,6 +1007,34 @@ addEventListener('message', function (e) {
 	// replacements (history, YAML) clear it so they are always sent: the iframe can
 	// hold edits it hasn't reported yet, which a skip would leave in place.
 	let iframeFiles: Record<string, string> | undefined
+	// The builder announces on start that its language service runs no TS server plugins;
+	// until then a config that does not parse stays out of it.
+	let iframeReadsUnparsedConfigs = false
+	const editorConfigs: EditorConfigMemory = {}
+	const editorNotices = new Set<string>()
+	// The builder may announce after the first files are sent. Until it has posted
+	// anything, an unparsed-config notice waits: an announcing builder then receives
+	// the config, and any other first message logs the notice.
+	let uiBuilderSpoke = false
+	let heldUnparsedNotices: string[] = []
+	function logEditorNotice(line: string) {
+		if (editorNotices.has(line)) return
+		editorNotices.add(line)
+		logs += `\n[editor] ${line}\n`
+	}
+	function editorFiles(newFiles: Record<string, string>) {
+		return uiBuilderFiles(newFiles, {
+			held: iframeFiles,
+			unparsedConfigs: iframeReadsUnparsedConfigs,
+			configs: editorConfigs,
+			notice: (path, message) => {
+				const line = `${path}: ${message}`
+				if (message === UNPARSED_CONFIG_NOTICE && !uiBuilderSpoke) {
+					if (!heldUnparsedNotices.includes(line)) heldUnparsedNotices.push(line)
+				} else logEditorNotice(line)
+			}
+		})
+	}
 	// The document the user picked that `openInIframe` left for `populateFiles` to
 	// open. It takes the keyboard only if it is still the document being opened.
 	let iframeFocusPending: string | undefined
@@ -1060,7 +1092,7 @@ addEventListener('message', function (e) {
 			// `files` is reassigned with unchanged content (the session draft sync, history
 			// restores, the iframe's own reports). Re-sending it makes the iframe reopen its
 			// document and rewrite the files under the user's cursor.
-			if (deepEqual(files, iframeFiles)) return
+			if (iframeFiles && deepEqual(editorFiles(files), iframeFiles)) return
 			suppressSetActiveDocument = true
 			if (suppressTimer !== undefined) clearTimeout(suppressTimer)
 			suppressTimer = setTimeout(() => {
@@ -1081,10 +1113,10 @@ addEventListener('message', function (e) {
 	function setFilesInIframe(newFiles: Record<string, string>) {
 		const target = iframe?.contentWindow
 		if (!target) return
-		iframeFiles = { ...newFiles }
+		const files = editorFiles(newFiles)
+		iframeFiles = files
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = uiBuilderFiles(newFiles)
 		target.postMessage(
 			{
 				type: 'setFiles',
@@ -1098,11 +1130,11 @@ addEventListener('message', function (e) {
 		iframeDocument = pathToSelect
 		const target = iframe?.contentWindow
 		if (!target) return
-		iframeFiles = { ...newFiles }
+		const files = editorFiles(newFiles)
+		iframeFiles = files
 		const focus = iframeFocusPending === pathToSelect
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = uiBuilderFiles(newFiles)
 		target.postMessage(
 			{
 				type: 'setFilesAndSelect',
@@ -1552,6 +1584,13 @@ addEventListener('message', function (e) {
 		const fromPreview = e.source === previewIframe?.contentWindow
 		if (!fromUiBuilder && !fromPreview) return
 
+		if (fromUiBuilder && !uiBuilderSpoke) {
+			uiBuilderSpoke = true
+			const held = heldUnparsedNotices
+			heldUnparsedNotices = []
+			if (e.data.type !== 'editorCapabilities') held.forEach(logEditorNotice)
+		}
+
 		// Build output: UI Builder finished bundling. Cache it and forward to
 		// the preview iframe so it renders the new app.
 		if (fromUiBuilder && e.data.type === 'preview') {
@@ -1665,13 +1704,17 @@ addEventListener('message', function (e) {
 		// Everything below this point is editor metadata from the UI Builder.
 		if (!fromUiBuilder) return
 
-		if (e.data.type === 'setFiles') {
+		if (e.data.type === 'editorCapabilities') {
+			iframeReadsUnparsedConfigs = e.data.tsServerPlugins === false
+			if (iframeFiles) populateFiles()
+		} else if (e.data.type === 'setFiles') {
 			// Normalize Windows-style path separators to Linux-style
 			const normalizedFiles = normalizeFilePaths(e.data.files)
+			const nextFiles = filesFromUiBuilder(normalizedFiles, iframeFiles, files, editorConfigs)
 			iframeFiles = { ...normalizedFiles }
 			// Only mark pending changes if files actually changed (ignore echo from setFilesInIframe)
-			if (!deepEqual(files, normalizedFiles)) {
-				files = normalizedFiles
+			if (!deepEqual(files, nextFiles)) {
+				files = nextFiles
 				lastUserInputAt = Date.now()
 				historyManager.markPendingChanges()
 			}

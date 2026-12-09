@@ -131,14 +131,10 @@ map, since that key is the deployed app's authorization to run caller-supplied `
 to it. It reads the value as stored, NUL escapes stripped: a stripped NUL can turn a key it
 ignored into `inlineScript`.
 
-Even with `sandbox` off, the server renders an app isolated for every viewer outside the
-workspace's trust boundary (`viewer_gets_unsandboxed_render` in `apps.rs`). Inside it are the
-workspace's admins, the author of the app's live version, and members who joined by their own
-action or by the workspace's auto-add rules. A member another person added with `add_user` is
-recorded with `added_via.self_joined = false` and is outside it: their session also reaches every
-other workspace they belong to, which the person who added them does not speak for. Inviting them
-instead of adding them (an accepted invite carries no marker), or making them an admin, brings
-them inside. Rows from before the marker carry none and count as joined.
+Even with `sandbox` off, the server renders an app isolated for every viewer who is not a member of
+its workspace (`viewer_gets_unsandboxed_render` in `apps.rs`): anonymous visitors, guests, and
+users of other workspaces. A member other than the author of the live version is asked first
+whether to open it with their session, once per version, and may open it isolated instead.
 
 `update_app` takes a builder too, but settings only: the deploy panel saves a deployed full-code
 app's access and frontend scopes through it with no value. It reaches the same check, so a builder

@@ -213,8 +213,7 @@ impl std::fmt::Display for WorkspaceMatcher {
     }
 }
 
-/// Renders the authored `prod` / `prod*` form rather than the struct fields: `CustomTags` is
-/// `{:?}`-dumped into the "tag is not in the allowed CUSTOM_TAGS" error operators see.
+/// Renders the authored `prod` / `prod*` form rather than the struct fields.
 impl std::fmt::Debug for WorkspaceMatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&self.to_string(), f)

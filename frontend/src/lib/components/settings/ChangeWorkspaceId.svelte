@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { run } from 'svelte/legacy';
+	import { run } from 'svelte/legacy'
 
 	import { workspaceStore, superadmin } from '$lib/stores'
 	import Alert from '../common/alert/Alert.svelte'
@@ -9,13 +9,12 @@
 	import Modal from '../common/modal/Modal.svelte'
 	import { Pen } from 'lucide-svelte'
 	import { isCloudHosted } from '$lib/cloud'
+	import { settingAnchor, workspaceSetting } from '../workspaceSettings/workspaceSettings'
 
 	let newName = $state('')
 	let newId = $state('')
 	let checking = $state(false)
 	let errorId = $state('')
-
-
 
 	async function validateName(id: string): Promise<void> {
 		checking = true
@@ -54,21 +53,21 @@
 	}
 
 	interface Props {
-		open?: boolean;
+		open?: boolean
 	}
 
-	let { open = $bindable(false) }: Props = $props();
+	let { open = $bindable(false) }: Props = $props()
 	run(() => {
 		newId = newName.toLowerCase().replace(/\s/gi, '-')
-	});
+	})
 	run(() => {
 		validateName(newId)
-	});
+	})
 </script>
 
-<div class="flex flex-col gap-1">
-	<p class="font-semibold text-xs text-emphasis">Workspace ID</p>
-	<p class="text-xs text-secondary font-normal">Slug to uniquely identify your workspace</p>
+<div class="flex flex-col gap-1" {...settingAnchor('workspace_id')}>
+	<p class="font-semibold text-xs text-emphasis">{workspaceSetting('workspace_id').label}</p>
+	<p class="text-xs text-secondary font-normal">{workspaceSetting('workspace_id').description}</p>
 	<div class="flex flex-row gap-0.5 items-center">
 		<p class="text-xs font-normal text-primary">{$workspaceStore ?? ''}</p>
 		{#if !isCloudHosted() || $superadmin}
