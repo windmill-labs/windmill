@@ -67,7 +67,7 @@ pub async fn public_app_domain_filter(
     let on_public_domain = is_public_app_host(req.headers(), public_domain);
     if on_public_domain {
         let path = req.uri().path();
-        if !is_public_route_whitelisted(path) {
+        if !is_public_route_allowed(path, anonymous_app_domain().is_none()) {
             tracing::warn!(
                 "Rejected request to {} on public app domain {}",
                 path,
@@ -134,6 +134,26 @@ fn looks_like_frontend_file(path: &str) -> bool {
             .is_some_and(|(stem, ext)| !stem.is_empty() && ext != "html")
 }
 
+/// Sign-in and OAuth routes, off the public app domain on the cloud: only anonymous apps are
+/// served there, so a session there has no use, and its cookie would sit on the origin of
+/// author-written content. A self-hosted public domain may serve login-required apps.
+const SIGN_IN_ROUTES: &[&str] = &[
+    "/api/auth/login",
+    "/api/oauth/login/*",
+    "/api/oauth/connect/*",
+    "/oauth/callback/*",
+    "/api/mcp/oauth/callback",
+    "/user/login_callback/*",
+    "/api/oauth/list_connects",
+    "/api/oauth/list_logins",
+    "/api/oauth/get_connect/*",
+];
+
+fn is_public_route_allowed(path: &str, allows_sign_in: bool) -> bool {
+    (allows_sign_in && SIGN_IN_ROUTES.iter().any(|p| matches_pattern(path, p)))
+        || is_public_route_whitelisted(path)
+}
+
 fn is_public_route_whitelisted(path: &str) -> bool {
     if is_frontend_asset(path) {
         return true;
@@ -153,24 +173,15 @@ fn is_public_route_whitelisted(path: &str) -> bool {
         "/api/w/*/jobs_u/completed/get_result_maybe/*",
         "/api/w/*/jobs_u/get_completed_logs_tail/*",
         "/api/w/*/jobs_u/queue/cancel/*",
-        "/api/auth/login",
         "/api/w/*/folders/listnames",
         "/api/w/*/resources/exists/*",
         "/api/w/*/resources/type/get/*",
         "/api/w/*/resources/type/listnames",
-        "/api/oauth/login/*",
-        "/api/oauth/connect/*",
-        "/oauth/callback/*",
-        "/api/mcp/oauth/callback",
-        "/user/login_callback/*",
         "/api/workspaces/users",
         "/api/users/whoami",
         "/api/apps_u/*",
-        "/api/oauth/list_connects",
-        "/api/oauth/list_logins",
         "/public/*",
         "/a/*",
-        "/api/oauth/get_connect/*",
     ];
 
     for pattern in &whitelist {
@@ -378,5 +389,32 @@ mod tests {
             domain
         ));
         assert!(!is_public_app_host(&headers(&[]), domain));
+    }
+
+    #[test]
+    fn test_sign_in_routes_only_where_sign_in_is_allowed() {
+        for p in [
+            "/api/auth/login",
+            "/api/oauth/login/google",
+            "/api/oauth/connect/github",
+            "/oauth/callback/github",
+            "/api/mcp/oauth/callback",
+            "/user/login_callback/google",
+            "/api/oauth/list_logins",
+            "/api/oauth/list_connects",
+            "/api/oauth/get_connect/github",
+        ] {
+            assert!(is_public_route_allowed(p, true), "{p}");
+            assert!(!is_public_route_allowed(p, false), "{p}");
+        }
+        for p in [
+            "/api/w/ws/users/whoami",
+            "/api/users/whoami",
+            "/api/w/ws/apps_u/public_app/abc",
+            "/api/w/ws/jobs_u/getupdate_sse/0192",
+            "/public/ws/abc",
+        ] {
+            assert!(is_public_route_allowed(p, false), "{p}");
+        }
     }
 }
