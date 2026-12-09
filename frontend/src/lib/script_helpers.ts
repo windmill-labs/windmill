@@ -773,6 +773,7 @@ type TriggerEvent =
       partition: number;
       offset: number;
       group_id: string;
+      headers?: Record<string, string[]>;
     }
   | {
       kind: "nats";
@@ -949,6 +950,7 @@ class KafkaEvent(TypedDict):
     partition: int
     offset: int
     group_id: str
+    headers: Optional[dict[str, list[str]]]
 
 
 class NatsEvent(TypedDict):
@@ -1110,7 +1112,7 @@ export const PHP_PREPROCESSOR_MODULE_CODE = `function preprocessor(object $event
     //
     // Kafka event:
     // ['kind' => 'kafka', 'trigger_path' => '...', 'payload' => '...', 'brokers' => [...], 'topic' => '...',
-    //  'partition' => 0, 'offset' => 0, 'group_id' => '...']
+    //  'partition' => 0, 'offset' => 0, 'group_id' => '...', 'headers' => [...]]
     //
     // NATS event:
     // ['kind' => 'nats', 'trigger_path' => '...', 'payload' => '...', 'servers' => [...], 'subject' => '...',
