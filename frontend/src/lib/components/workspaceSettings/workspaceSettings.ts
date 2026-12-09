@@ -168,6 +168,8 @@ type SettingText = {
 	/** The entry whose element a search pick scrolls to, when this one has none of its own (a
 	 * toggle inside another entry's card). */
 	anchor?: string
+	/** The page renders this entry only in that context; the search leaves it out elsewhere. */
+	onlyIn?: 'ee_fork'
 }
 
 /** Every setting, in the order the search lists them. The key is the `data-setting-key` of the
@@ -289,10 +291,15 @@ export const WORKSPACE_SETTINGS = {
 			"Grouped by day, user or model. Costs are estimated from the workspace's effective model rates unless the provider reported one."
 	},
 
-	deploy_target: { section: 'dev_workspace', label: 'Workspace this one deploys into' },
+	deploy_target: {
+		section: 'dev_workspace',
+		label: 'Workspace this one deploys into',
+		onlyIn: 'ee_fork'
+	},
 	deployable_items: {
 		section: 'dev_workspace',
 		label: 'Deployable items',
+		onlyIn: 'ee_fork',
 		description:
 			'You can filter which items can be deployed to the production workspace. By default everything is deployable.',
 		keywords: 'promote filter'
@@ -421,7 +428,8 @@ const stripHtml = (s: string | undefined) => s?.replace(/<[^>]*>/g, '') ?? ''
 /** The search items for the sections in `groups`, then for their settings. Settings of a section
  * absent from `groups` (hidden on this instance) are left out. */
 export function buildWorkspaceSearchableItems(
-	groups: { title?: string; items: Pick<WorkspaceSettingsSection, 'id' | 'label'>[] }[]
+	groups: { title?: string; items: Pick<WorkspaceSettingsSection, 'id' | 'label'>[] }[],
+	context: { eeFork: boolean }
 ): SearchableSettingItem[] {
 	const sectionLabels = new Map<string, string>()
 	const items: SearchableSettingItem[] = []
@@ -440,6 +448,7 @@ export function buildWorkspaceSearchableItems(
 	for (const [key, s] of Object.entries(WORKSPACE_SETTINGS) as [string, SettingText][]) {
 		const category = sectionLabels.get(s.section)
 		if (!category) continue
+		if (s.onlyIn === 'ee_fork' && !context.eeFork) continue
 		items.push({
 			label: s.label,
 			tabId: s.section,

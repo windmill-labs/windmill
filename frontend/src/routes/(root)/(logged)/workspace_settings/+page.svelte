@@ -1650,7 +1650,9 @@
 		}))
 	)
 	const visibleSections = $derived(sectionGroups.flatMap((g) => g.items))
-	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups))
+	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups, {
+			eeFork: showDeployToTab && !!$enterpriseLicense
+		}))
 	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlighted: Element | undefined
