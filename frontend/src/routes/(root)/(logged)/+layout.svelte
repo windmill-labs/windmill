@@ -10,6 +10,7 @@
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
 	import { isMac, type Item } from '$lib/utils'
+	import { pageManifest } from '$lib/components/apps/installAsApp.svelte'
 
 	import {
 		AppService,
@@ -340,6 +341,9 @@
 	let darkMode = $derived(isDarkMode.val)
 
 	let onSessionsPage = $derived(page.url.pathname.startsWith('/sessions'))
+	// An app page links no manifest until its own is ready: Chromium keeps the manifest it was
+	// fetching at load even if the link changes meanwhile, so the console's would stick.
+	let onAppPage = $derived(/^\/apps(_raw)?\/get\//.test(page.url.pathname))
 	// A session's page points the bottom settings entry at the open session's own
 	// workspace. An unsent session hasn't committed one yet, so it falls back to
 	// the family root.
@@ -1337,10 +1341,13 @@
 
 <!-- A manifest's start_url replaces the URL a home-screen shortcut was added from, so only the
 console links it: shared pages (public apps, public runs, shared sessions, approval links) live
-outside this layout, and their shortcut must reopen the URL that is their credential. -->
+outside this layout, and their shortcut must reopen the URL that is their credential. An app page
+links its own, which installs that app alone. -->
 <svelte:head>
-	<link rel="manifest" href="/manifest.webmanifest" />
-	<meta name="apple-mobile-web-app-title" content="Windmill" />
+	{#if pageManifest.href || !onAppPage}
+		<link rel="manifest" href={pageManifest.href ?? '/manifest.webmanifest'} />
+	{/if}
+	<meta name="apple-mobile-web-app-title" content={pageManifest.name ?? 'Windmill'} />
 </svelte:head>
 
 <!-- Runs lifted to the top of the workspace nav. Excluded from SidebarContent (via
