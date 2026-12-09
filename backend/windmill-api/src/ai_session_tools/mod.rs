@@ -165,6 +165,7 @@ const DESTRUCTIVE: &[&str] = &[
     "rebase_draft",
     "delete_app_file",
     "delete_app_runnable",
+    "set_app_access",
     "delete_s3_file",
     "move_s3_file",
 ];

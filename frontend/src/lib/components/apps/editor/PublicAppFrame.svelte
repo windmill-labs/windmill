@@ -32,10 +32,10 @@
 	import { goto } from '$app/navigation'
 	import { parseHttpUrl, toSameOriginRelativePath } from '$lib/navigationTarget'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
-	import { EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
+	import { APP_TRUSTED_CONTEXT_KEY, EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
 	import { isOpaqueOrigin } from '../markupTrust'
 	import { loadAppPreview } from './loadAppPreview'
-	import { dropPrefetched, loadAppCss } from './publicAppApi'
+	import { dropPrefetched, loadAppCss, type EmbedTokenOpts } from './publicAppApi'
 	import {
 		hasStoredSdkConsent,
 		sdkConsentCovers,
@@ -49,6 +49,7 @@
 				Alert: typeof import('$lib/components/common/alert/Alert.svelte').default
 				Login: typeof import('$lib/components/Login.svelte').default
 				RawAppSdkConsent: typeof import('$lib/components/raw_apps/RawAppSdkConsent.svelte').default
+				AppTrustPrompt: typeof import('./AppTrustPrompt.svelte').default
 		  }>
 		| undefined
 	function loadFrameUi() {
@@ -56,11 +57,13 @@
 			loadAppCss(),
 			import('$lib/components/common/alert/Alert.svelte'),
 			import('$lib/components/Login.svelte'),
-			import('$lib/components/raw_apps/RawAppSdkConsent.svelte')
-		]).then(([, alert, login, consent]) => ({
+			import('$lib/components/raw_apps/RawAppSdkConsent.svelte'),
+			import('./AppTrustPrompt.svelte')
+		]).then(([, alert, login, consent, trust]) => ({
 			Alert: alert.default,
 			Login: login.default,
-			RawAppSdkConsent: consent.default
+			RawAppSdkConsent: consent.default,
+			AppTrustPrompt: trust.default
 		})))
 	}
 
@@ -72,6 +75,7 @@
 		workspace_id?: string | null
 		sdk_scopes?: string[] | null
 		viewer_email?: string | null
+		trust_prompt?: { version: number; deployed_by: string } | null
 	}
 
 	let {
@@ -80,13 +84,14 @@
 		viewer,
 		viewerUrl,
 		guestAppPath = undefined,
-		guestEntry = 'none'
+		guestEntry = 'none',
+		onEdit = undefined
 	}: {
 		/** Embedder-side: validate access + mint the scoped token. Throws with a
 		 * `.status` of 401 (login required) or 404 (not found). Pass
 		 * `sdkConsent` once the viewer accepted the frontend-SDK permission
 		 * banner — only then does the backend mint the raw-app SDK token. */
-		fetchEmbedToken: (opts?: { sdkConsent?: boolean }) => Promise<EmbedToken>
+		fetchEmbedToken: (opts?: EmbedTokenOpts) => Promise<EmbedToken>
 		/** Viewer-side: fired (once per received token) when the embed token is
 		 * available, before the app renders. Use it to kick off data loading.
 		 * `requestTokenRefresh` asks the embedder for a fresh token on a 401. */
@@ -109,6 +114,8 @@
 		 * ordinary sign-in) and refuses to offer one on `error` — a transient fault must
 		 * not become an account and a seat. Nothing else waits on it. */
 		guestEntry?: 'pending' | 'none' | 'guest' | 'error'
+		/** Set when the viewer can edit the app: the trust prompt then points at its settings. */
+		onEdit?: () => void
 	} = $props()
 
 	const EMBED_PARAM = 'wm_embed'
@@ -255,7 +262,7 @@
 	}
 
 	// ---------------------------- embedder mode ----------------------------
-	type FrameStatus = 'loading' | 'ready' | 'noPermission' | 'notExists' | 'sdkPrompt'
+	type FrameStatus = 'loading' | 'ready' | 'noPermission' | 'notExists' | 'sdkPrompt' | 'trustPrompt'
 	let status = $state<FrameStatus>('loading')
 	/** Whether the visitor holds an account session, probed whenever the app denies
 	 * them. An account this app still refuses is not something signing in again can
@@ -323,6 +330,30 @@
 	let modeChangeRestarts = 0
 	const MAX_MODE_CHANGE_RESTARTS = 3
 
+	// Trust prompt: shown before an app runs with the viewer's session, when someone else
+	// deployed its live version. "Continue" is remembered per version; "Open isolated" is
+	// not, so reloading asks again and is the way back to the unsandboxed render.
+	let trustPrompt: { version: number; deployed_by: string } | undefined = $state(undefined)
+	// `<viewer email>:<version>`: a sign-in as someone else through this frame must not
+	// inherit the previous viewer's answer.
+	let trusted: string | undefined = $state(undefined)
+	let isolated = false
+	function trustKey(): string {
+		return `wm_app_trust:${viewerEmail}:${workspaceId ?? ''}:${appPath ?? ''}`
+	}
+	function hasStoredTrust(version: number): boolean {
+		try {
+			return localStorage.getItem(trustKey()) === String(version)
+		} catch (_) {
+			return false
+		}
+	}
+	setContext(APP_TRUSTED_CONTEXT_KEY, {
+		get value() {
+			return trusted !== undefined
+		}
+	})
+
 	// Whether the server says this viewer gets the isolated render (the publisher
 	// opted in, or the viewer is not a member of the app's workspace). Read only from
 	// the embed-token response, and a response without it counts as isolated: the
@@ -377,7 +408,7 @@
 	async function initEmbedder() {
 		status = 'loading'
 		try {
-			const resp = await fetchEmbedToken()
+			const resp = await fetchEmbedToken({ isolate: isolated })
 			embedToken = resp.token ?? null
 			sandboxed = resp.sandbox !== false
 			isRaw = resp.raw_app ?? false
@@ -389,6 +420,14 @@
 			sdkScopes = resp.sdk_scopes?.length ? resp.sdk_scopes : undefined
 			viewerEmail = resp.viewer_email ?? ''
 			sdkToken = undefined
+			trustPrompt = resp.trust_prompt ?? undefined
+			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
+			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt.version)) {
+				trusted = undefined
+				status = 'trustPrompt'
+				return
+			}
+			trusted = answer
 			if (sdkScopes && !sdkTokenless) {
 				if (!hasStoredSdkConsent(viewerEmail, workspaceId ?? '', appPath ?? '', sdkScopes)) {
 					// Ask before the app's code runs: the token is the bundle's only
@@ -418,7 +457,7 @@
 		const wasRaw = isRaw
 		const wasSandboxed = sandboxed
 		try {
-			const resp = await fetchEmbedToken({ sdkConsent: true })
+			const resp = await fetchEmbedToken({ sdkConsent: true, isolate: isolated })
 			// A redeploy during the prompt changes what `token` means (SDK token when
 			// raw, embed token when sandboxed low-code), so rendering from the first
 			// response's mode would bypass new isolation or leave the viewer
@@ -503,6 +542,22 @@
 	function onSdkConsentDecline() {
 		sdkToken = undefined
 		sdkTokenless = true
+		initEmbedder()
+	}
+
+	/** Re-init rather than render from the prompted response: a redeploy while the prompt
+	 * was open must be asked about again. */
+	function onTrustContinue() {
+		if (!trustPrompt) return
+		trusted = `${viewerEmail}:${trustPrompt.version}`
+		try {
+			localStorage.setItem(trustKey(), String(trustPrompt.version))
+		} catch (_) {}
+		initEmbedder()
+	}
+
+	function onTrustIsolate() {
+		isolated = true
 		initEmbedder()
 	}
 
@@ -674,7 +729,7 @@
 		></iframe>
 	{/if}
 {:else}
-	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent }}
+	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt }}
 		{#if status === 'notExists' && !offerSignIn}
 			<div class="px-4 mt-20">
 				<Alert type="error" title="Not found">
@@ -682,6 +737,13 @@
 					<a href="/">Go to Windmill</a>
 				</Alert>
 			</div>
+		{:else if status === 'trustPrompt' && trustPrompt}
+			<AppTrustPrompt
+				deployedBy={trustPrompt.deployed_by}
+				{onEdit}
+				onContinue={onTrustContinue}
+				onIsolate={onTrustIsolate}
+			/>
 		{:else if status === 'sdkPrompt'}
 			<!-- Raw-app frontend SDK: ask before the app's code runs, so the viewer sees
 	     what it will be able to do with their identity. -->

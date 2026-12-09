@@ -3,6 +3,7 @@
 	import { onMount, untrack } from 'svelte'
 	import AppConnect from './AppConnectDrawer.svelte'
 	import ResourceEditorDrawer from './ResourceEditorDrawer.svelte'
+	import { isOpaqueOrigin } from '$lib/opaqueOrigin'
 
 	import { Button } from './common'
 	import { Loader2, Pen, Plus, RotateCw } from 'lucide-svelte'
@@ -293,7 +294,10 @@
 			{/snippet}
 			{#snippet bottomSnippet({ close })}
 				<div class="flex bg-surface border-t divide-x">
-					{#if resourceType?.includes(',')}
+					<!-- Creating a resource calls routes an app's sandbox frame cannot reach (no CORS). -->
+					{#if isOpaqueOrigin()}
+						<div class="flex-1"></div>
+					{:else if resourceType?.includes(',')}
 						<DropdownV2
 							class="flex-1 justify-stretch"
 							enableFlyTransition

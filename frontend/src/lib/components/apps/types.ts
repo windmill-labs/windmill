@@ -405,6 +405,10 @@ export type EditorBreakpoint = 'sm' | 'lg'
 
 export const IS_APP_PUBLIC_CONTEXT_KEY = 'isAppPublicContext' as const
 
+// Set by PublicAppFrame: `value` is true once the viewer trusted this app version in the
+// trust prompt, which covers the markup approval too.
+export const APP_TRUSTED_CONTEXT_KEY = 'appTrustedByViewer' as const
+
 // Set by PublicAppFrame in opaque-viewer mode (WIN-2006). Lets the app relay
 // top-level navigations (e.g. navbar links to another app) to the embedder,
 // since navigating inside the opaque iframe would load the SPA cookieless.

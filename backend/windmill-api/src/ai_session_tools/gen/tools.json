@@ -671,7 +671,7 @@
 					"type": "string"
 				},
 				"language": {
-					"description": "Script language.",
+					"description": "Script language. Required with `content`.",
 					"type": "string",
 					"enum": [
 						"python3",
@@ -702,8 +702,16 @@
 					]
 				},
 				"content": {
-					"description": "Full script source code.",
+					"description": "Full script source code. Required to create a script; omit with `language` to change only `settings` and keep the current code.",
 					"type": "string"
+				},
+				"settings": {
+					"description": "Script settings to change, as `read_workspace_item` shows them under `settings`; keys left out keep their value, `null` clears one. Keys: description, kind, tag, labels, envs, timeout, priority, concurrent_limit, concurrency_time_window_s, concurrency_key, on_concurrency_limit, debounce_delay_s, debounce_key, debounce_args_to_accumulate, max_total_debouncing_time, max_total_debounces_amount, cache_ttl, cache_ignore_s3_path, delete_after_secs, dedicated_worker, restart_unless_cancelled, visible_to_runner_only.",
+					"type": "object",
+					"propertyNames": {
+						"type": "string"
+					},
+					"additionalProperties": {}
 				},
 				"override": {
 					"description": "Overwrite the server draft even if it changed externally since you last read it (resolve a save conflict, your version wins).",
@@ -711,9 +719,7 @@
 				}
 			},
 			"required": [
-				"path",
-				"language",
-				"content"
+				"path"
 			],
 			"additionalProperties": false
 		},
@@ -2380,6 +2386,34 @@
 			"required": [
 				"path",
 				"key"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
+	},
+	{
+		"name": "set_app_access",
+		"description": "Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"description": "Workspace path of the deployed app.",
+					"type": "string"
+				},
+				"access": {
+					"description": "\"publisher\": workspace members only. \"guest\": anyone the instance's identity provider authenticates, member or not. \"anonymous\": anyone with the URL, without logging in.",
+					"type": "string",
+					"enum": [
+						"publisher",
+						"guest",
+						"anonymous"
+					]
+				}
+			},
+			"required": [
+				"path",
+				"access"
 			],
 			"additionalProperties": false
 		},

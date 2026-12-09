@@ -247,6 +247,7 @@ import {
 	type DraftPersistResult
 } from './userDraftAdapter'
 import { describeDeployEdits, takeDeployEdits } from './deployEdits'
+import { FLOW_WRAPPER_SETTINGS_KEYS, SCRIPT_SETTINGS_KEYS } from './itemSettingsKeys'
 import {
 	applySessionToolEffects,
 	applyStatusEffects,
@@ -565,6 +566,22 @@ const readWorkspaceItemSchema = z.object({
 		)
 })
 
+const APP_ACCESS_LABELS = {
+	publisher: 'workspace members only',
+	guest: 'guests',
+	anonymous: 'anyone with the link'
+} as const
+type AppAccess = keyof typeof APP_ACCESS_LABELS
+
+const setAppAccessSchema = z.object({
+	path: z.string().describe('Workspace path of the deployed app.'),
+	access: z
+		.enum(['publisher', 'guest', 'anonymous'])
+		.describe(
+			'"publisher": workspace members only. "guest": anyone the instance\'s identity provider authenticates, member or not. "anonymous": anyone with the URL, without logging in.'
+		)
+})
+
 const draftOverrideField = z
 	.boolean()
 	.optional()
@@ -575,8 +592,21 @@ const draftOverrideField = z
 const writeScriptSchema = z.object({
 	path: z.string().describe('Workspace path of the script, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
-	language: scriptLangSchema.describe('Script language.'),
-	content: z.string().describe('Full script source code.'),
+	language: scriptLangSchema
+		.optional()
+		.describe('Script language. Required with `content`.'),
+	content: z
+		.string()
+		.optional()
+		.describe(
+			'Full script source code. Required to create a script; omit with `language` to change only `settings` and keep the current code.'
+		),
+	settings: z
+		.record(z.string(), z.unknown())
+		.optional()
+		.describe(
+			`Script settings to change, as \`read_workspace_item\` shows them under \`settings\`; keys left out keep their value, \`null\` clears one. Keys: ${SCRIPT_SETTINGS_KEYS.join(', ')}.`
+		),
 	override: draftOverrideField
 })
 
@@ -2070,7 +2100,7 @@ Raw apps:
 - read_workspace_item returns app metadata only. Use read_app_file for file and inline runnable contents.${when(
 		canWriteAppDraft,
 		`
-- A draft app is reachable by nobody; deploying is what exposes its backend runnables. ${canDeployAnyKind ? 'deploy_workspace_item' : 'A deploy'} says so when the deploy widens who may open the app: anonymous means anyone with the URL, without logging in; guest means anyone the instance's identity provider authenticates, member of this workspace or not. Relay that in plain words and carry on. This is disclosure, not a gate: do not stop and ask for permission, and do not refuse the deploy. You cannot change who may open an app from chat; it is set on the app's deploy settings.
+- A draft app is reachable by nobody; deploying is what exposes its backend runnables. ${canDeployAnyKind ? 'deploy_workspace_item' : 'A deploy'} says so when the deploy widens who may open the app: anonymous means anyone with the URL, without logging in; guest means anyone the instance's identity provider authenticates, member of this workspace or not. Relay that in plain words and carry on. This is disclosure, not a gate: do not stop and ask for permission, and do not refuse the deploy. ${!access || (access.has('deploy') && access.has('manage_apps')) ? 'To change who may open an app that is already deployed, use set_app_access.' : "You cannot change who may open an app from chat; it is set on the app's deploy settings."}
 - Use write_app_file, patch_app_file, and delete_app_file for frontend files.
 - Use write_app_runnable and delete_app_runnable for backend runnables.
 - Use init_app for a new app, with framework react19 unless the user named one or points at an app to follow: do not ask about the framework, and write the summary and pick the path (path conventions above) yourself. ${
@@ -2295,7 +2325,7 @@ async function getFlowInstructions(
 - Paths follow the conventions in the system prompt: default to \`u/<current-user>/<name>\` when the user gave a bare name; only use \`f/<folder>/<name>\` when the folder is known to exist. Never invent a folder.
 - \`write_flow\` mirrors flow mode's \`set_flow_json\`: pass \`path\`, optional \`summary\`, optional \`description\`, required \`modules\`, and optional \`schema\`, \`preprocessor_module\`, \`failure_module\`, \`groups\`, and \`notes\`. \`summary\` and \`description\` are top-level flow metadata (not part of the compact value \`patch_flow_json\` edits); the flow-structure arguments are JSON strings, matching the tool schema descriptions. When overwriting an existing flow, top-level flow settings (see below) are preserved from the current flow — use \`patch_flow_json\` to change them.
 - \`read_workspace_item\` returns a compact flow \`value\` object with \`modules\`, \`schema\`, \`preprocessor_module\`, \`failure_module\`, \`groups\`, \`notes\`, and any top-level flow settings that are set.
-- Top-level flow settings appear as top-level keys of the compact flow value and can be added, edited, or removed with \`patch_flow_json\`: ${FLOW_VALUE_SETTINGS_KEYS.join(', ')}. For example, \`chat_input_enabled: true\` marks a flow as chat-style (flow-as-chat); keep it intact when restructuring such a flow.
+- Top-level flow settings appear as top-level keys of the compact flow value and can be added, edited, or removed with \`patch_flow_json\`: ${[...FLOW_VALUE_SETTINGS_KEYS, ...FLOW_WRAPPER_SETTINGS_KEYS].join(', ')}. For example, \`chat_input_enabled: true\` marks a flow as chat-style (flow-as-chat); keep it intact when restructuring such a flow.
 - \`modules\` contains normal sequential modules. Use top-level \`preprocessor_module\` and \`failure_module\` for special modules; do not put \`preprocessor\` or \`failure\` in \`modules\`.
 - Every module needs a stable unique \`id\` and a useful \`summary\` when the schema supports it.
 ${
@@ -4671,6 +4701,23 @@ export const globalTools: SessionTool<{}>[] = [
 				app: true,
 				pending: `Removing runnable "${parsed.key}" from app "${parsed.path}"...`
 			})
+		}
+	},
+	{
+		// apps.rs `update_app` runs `check_operator_can_build` and the deploy rules.
+		requires: ['deploy', 'manage_apps'],
+		def: createToolDef(
+			setAppAccessSchema,
+			'set_app_access',
+			'Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.'
+		),
+		requiresConfirmation: true,
+		confirmAction: 'apply',
+		confirmationMessage: (args) =>
+			`Make ${pathLeaf(args?.path, 'the app')} open to ${APP_ACCESS_LABELS[args?.access as AppAccess] ?? args?.access}`,
+		fn: async (ctx) => {
+			setAppAccessSchema.parse(ctx.args)
+			return (await runServerTool('set_app_access', ctx)).text
 		}
 	},
 	{
