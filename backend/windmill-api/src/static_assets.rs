@@ -62,11 +62,11 @@ impl IntoResponse for StaticFile {
 }
 
 /// The asset a request path names, with empty and dot segments resolved the way a build
-/// served from disk resolves them, so every check on `path` below sees the file that is
-/// served however the request spells it.
+/// served from disk resolves them, and `\` read as `/` as `Asset::get` reads it, so every
+/// check on `path` below sees the file that is served however the request spells it.
 fn asset_path(original_path: &str) -> String {
     let mut segments: Vec<&str> = Vec::new();
-    for segment in original_path.split('/') {
+    for segment in original_path.split(['/', '\\']) {
         match segment {
             "" | "." => {}
             ".." => {
@@ -139,9 +139,13 @@ const UI_BUILDER_CSP: &str = "script-src 'self' 'unsafe-inline' 'unsafe-eval' \
 /// `app-preview.html` runs the app's own code and gets its sandbox policy instead.
 #[cfg(feature = "static_frontend")]
 fn is_ui_builder_document(path: &str) -> bool {
-    path.starts_with("ui_builder/")
-        && path.ends_with(".html")
-        && path != "ui_builder/app-preview.html"
+    path.starts_with("ui_builder/") && path.ends_with(".html") && !is_app_preview(path)
+}
+
+/// Case-insensitive because a debug build reads `Asset` from disk, which may not be.
+#[cfg(feature = "static_frontend")]
+fn is_app_preview(path: &str) -> bool {
+    path.eq_ignore_ascii_case("ui_builder/app-preview.html")
 }
 
 fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<Body> {
@@ -176,7 +180,7 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
             // app's editor preview loads it
             // as served, framed with the same flags (`RAW_APP_SANDBOX_FLAGS` in the
             // frontend); an unsandboxed one loads a same-origin blob: copy.
-            if path == "ui_builder/app-preview.html" {
+            if is_app_preview(path) {
                 res = res.header(
                     header::CONTENT_SECURITY_POLICY,
                     "sandbox allow-scripts allow-forms allow-popups \
@@ -234,6 +238,7 @@ mod asset_path_tests {
             "/ui_builder//app-preview.html",
             "/x/../ui_builder/app-preview.html",
             "/../ui_builder/app-preview.html",
+            "/ui_builder\\app-preview.html",
         ] {
             assert_eq!(asset_path(p), "ui_builder/app-preview.html", "{p}");
         }
