@@ -21,11 +21,11 @@ lazy_static::lazy_static! {
     /// before anonymous apps moved keep working until a cutover is set. An id rather than a date:
     /// ids grow with creation and outlive version retention, which prunes the versions a date
     /// would read.
-    static ref PUBLIC_APP_REDIRECT_MAX_APP_ID: Option<i64> =
-        std::env::var("PUBLIC_APP_REDIRECT_MAX_APP_ID").ok().and_then(|v| {
+    static ref PUBLIC_APP_MOVED_MAX_APP_ID: Option<i64> =
+        std::env::var("PUBLIC_APP_MOVED_MAX_APP_ID").ok().and_then(|v| {
             let parsed = v.trim().parse().ok();
             if parsed.is_none() {
-                tracing::error!("PUBLIC_APP_REDIRECT_MAX_APP_ID={v} is not an app id, ignored");
+                tracing::error!("PUBLIC_APP_MOVED_MAX_APP_ID={v} is not an app id, ignored");
             }
             parsed
         });
@@ -95,13 +95,13 @@ pub fn anonymous_apps_confined_away() -> bool {
 }
 
 /// What an anonymous app's embedder gets off the public app domain, on the cloud: where the app
-/// moved, for an app at most `PUBLIC_APP_REDIRECT_MAX_APP_ID`, and not found past it, so that an
+/// moved, for an app at most `PUBLIC_APP_MOVED_MAX_APP_ID`, and not found past it, so that an
 /// app created after the cutover is never reached through a main-host URL.
 pub fn anonymous_app_moved(anonymous: bool, app_id: i64) -> Result<Option<EmbedTokenResponse>> {
     if !(anonymous && anonymous_apps_confined_away()) {
         return Ok(None);
     }
-    if !PUBLIC_APP_REDIRECT_MAX_APP_ID.is_none_or(|max| app_id <= max) {
+    if !PUBLIC_APP_MOVED_MAX_APP_ID.is_none_or(|max| app_id <= max) {
         return Err(Error::NotFound("App not found".to_string()));
     }
     Ok(Some(EmbedTokenResponse {
