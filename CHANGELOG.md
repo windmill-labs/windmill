@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.905.0](https://github.com/windmill-labs/windmill/compare/v1.904.1...v1.905.0) (2026-12-09)
+
+
+### Features
+
+* add search to workspace settings ([#13049](https://github.com/windmill-labs/windmill/issues/13049)) ([99b8677](https://github.com/windmill-labs/windmill/commit/99b8677716d60fad685a78bd019d268ae3bf1814))
+* **ai-chat:** edit script settings, flow tag/labels and app access ([#12923](https://github.com/windmill-labs/windmill/issues/12923)) ([9ca4477](https://github.com/windmill-labs/windmill/commit/9ca447738a1a0e143bcf59772efb006c1b76d9df))
+* ask viewers to trust unsandboxed apps before they run ([#12982](https://github.com/windmill-labs/windmill/issues/12982)) ([25ac7fb](https://github.com/windmill-labs/windmill/commit/25ac7fbe2689019c8b713fe9c4778fd8cd92a802))
+* **frontend:** link URLs in field descriptions ([#13048](https://github.com/windmill-labs/windmill/issues/13048)) ([d042d93](https://github.com/windmill-labs/windmill/commit/d042d93c244b64c0fe3b8e5430a0e5e47f32f201))
+* let users set what the AI Fix button asks for ([#13053](https://github.com/windmill-labs/windmill/issues/13053)) ([75991c4](https://github.com/windmill-labs/windmill/commit/75991c437d86b6098bb593c0d750a55938227202))
+* link a failed run to its error handler runs ([#13034](https://github.com/windmill-labs/windmill/issues/13034)) ([78983b6](https://github.com/windmill-labs/windmill/commit/78983b60bee91687bc2dd2a4f662bdff8f85b5e7))
+
+
+### Bug Fixes
+
+* evaluate flow expressions with the flow's own token ([#12963](https://github.com/windmill-labs/windmill/issues/12963)) ([e6aa073](https://github.com/windmill-labs/windmill/commit/e6aa07392d22fde8f084d1d115637a96f85b7a74))
+* keep ts server plugins and editor settings out of the raw app editor ([#13044](https://github.com/windmill-labs/windmill/issues/13044)) ([e1ace63](https://github.com/windmill-labs/windmill/commit/e1ace63d88c7439f664ede70ba807214c575c80d))
+* key trigger credential caches by secret and keep product folders canonical ([#13040](https://github.com/windmill-labs/windmill/issues/13040)) ([e2cad12](https://github.com/windmill-labs/windmill/commit/e2cad124432f2fa56c6c31166c54bb021cad8e9d))
+* make sandboxed apps work from their opaque origin ([#13038](https://github.com/windmill-labs/windmill/issues/13038)) ([10dd409](https://github.com/windmill-labs/windmill/commit/10dd409595cd66cf11d5c2dafae43410ad6140d3))
+* only save resource references the writer can resolve ([#12975](https://github.com/windmill-labs/windmill/issues/12975)) ([6a805c7](https://github.com/windmill-labs/windmill/commit/6a805c701162b2bab7098b6d21791cd86a21b588))
+* relock importers as their own author ([#12989](https://github.com/windmill-labs/windmill/issues/12989)) ([5e72391](https://github.com/windmill-labs/windmill/commit/5e723919d404108972f8bec5c67498c273adda00))
+* require whole-domain apps:read on shared_ui get and list ([#13052](https://github.com/windmill-labs/windmill/issues/13052)) ([56928a3](https://github.com/windmill-labs/windmill/commit/56928a3adedde93257b685ec4ae815c8d28baacf))
+* say when an added member has no instance account yet ([#13045](https://github.com/windmill-labs/windmill/issues/13045)) ([a7cfe4b](https://github.com/windmill-labs/windmill/commit/a7cfe4b40e468f95cf14f2fadb3abbc67c0a4417))
+* show the AI provider's error under a failed chat message ([#13046](https://github.com/windmill-labs/windmill/issues/13046)) ([5809e4e](https://github.com/windmill-labs/windmill/commit/5809e4e093b70dda3e0ef2037697a3f385b929a9))
+
 ## [1.904.1](https://github.com/windmill-labs/windmill/compare/v1.904.0...v1.904.1) (2026-12-08)
 
 
