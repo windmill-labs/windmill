@@ -596,8 +596,8 @@ impl McpBackend for WindmillBackend {
         session::generic_session_instructions(session::access(access))
     }
 
-    fn session_tools(&self, access: SessionAccess) -> Vec<Tool> {
-        session::session_tools(access)
+    fn session_tools(&self, access: SessionAccess, granted: SessionAccess) -> Vec<Tool> {
+        session::session_tools(access, granted)
     }
 
     fn session_views(&self) -> &'static [(&'static str, &'static str)] {
@@ -615,6 +615,14 @@ impl McpBackend for WindmillBackend {
     ) -> BackendResult<CallToolResult> {
         let mut ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         ctx.origin = origin;
+        if crate::ai_session_tools::FORK_TOOLS.contains(&name) {
+            // A fork is how a change reaches a workspace that disables direct deployment, so
+            // that rule does not lower these tools' access; the role's limits still do.
+            let limit = self.mcp_limit(auth, workspace_id).await?;
+            let can_run = self.can_run(auth, workspace_id).await.unwrap_or(true);
+            let unlocked = session_in(workspace_id, access, limit.as_ref(), false, can_run)?;
+            ctx.access = session::access(unlocked);
+        }
         session::call_session_tool(&ctx, name, args).await
     }
 }
@@ -1048,7 +1056,7 @@ async fn list_toolset_handler(
         _ => SessionAccess::Full,
     };
     Ok(Json(
-        session::session_tools(access)
+        session::session_tools(access, access)
             .into_iter()
             .map(ToolsetEntry::from)
             .collect(),
