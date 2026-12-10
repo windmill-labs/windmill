@@ -35,7 +35,7 @@
 	import { hasListedMcpTools, rememberListedMcpTools } from './mcpToolsConsent'
 	import { getAllModules } from '../flowExplorer'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { mcpInputName, mcpPassedInputs, wireMcpInputs } from '../mcpPassedInputs'
+	import { mcpInputName, mcpPassedInputs, unwireMcpInput, wireMcpInputs } from '../mcpPassedInputs'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -111,14 +111,17 @@
 	 *  running the agent passes their own. The step is the one holding this tool, nested agents
 	 *  aside: their inputs are filled by the agent using them. */
 	function setPassed(on: boolean) {
-		if (!on) {
-			delete tool.value.input
-			return
-		}
 		const flowStore = flowEditorContext?.flowStore
 		const owner = getAllModules(flowStore?.val?.value?.modules ?? []).find(
 			(m) => m.value.type === 'aiagent' && m.value.tools?.some((t) => t.id === tool.id)
 		)
+		if (!on) {
+			if (tool.value.input && flowStore && owner?.value.type === 'aiagent') {
+				unwireMcpInput(flowStore.val, owner.value.input_transforms, tool.value.input)
+			}
+			delete tool.value.input
+			return
+		}
 		const taken = owner?.value.type === 'aiagent' ? mcpPassedInputs(owner.value.tools) : []
 		tool.value.input = mcpInputName(tool.value.resource_path, taken)
 		logFeatureUsage('ai_agent', 'mcp_per_user')

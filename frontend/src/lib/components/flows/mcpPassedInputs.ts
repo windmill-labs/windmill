@@ -78,3 +78,23 @@ export function wireMcpInputs(
 	flow.schema = withMcpInputs(flow.schema ?? { type: 'object', properties: {} }, missing)
 	return true
 }
+
+/** Undoes `wireMcpInputs` for one input, leaving alone a step input or flow input someone has
+ *  since pointed elsewhere or uses in another step. */
+export function unwireMcpInput(
+	flow: { schema?: Record<string, any>; value?: { modules?: unknown } },
+	inputTransforms: Record<string, InputTransform>,
+	input: string
+): void {
+	const expr = `flow_input.${input}`
+	const t = inputTransforms[input]
+	if (t?.type !== 'javascript' || t.expr !== expr) return
+	delete inputTransforms[input]
+	if (JSON.stringify(flow.value?.modules ?? []).includes(expr)) return
+	const schema = flow.schema
+	if (schema?.properties?.[input]?.format !== 'resource-mcp') return
+	delete schema.properties[input]
+	if (Array.isArray(schema.required)) {
+		schema.required = schema.required.filter((r: string) => r !== input)
+	}
+}

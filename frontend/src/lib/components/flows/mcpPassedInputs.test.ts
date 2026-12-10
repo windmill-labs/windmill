@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mcpInputName, wireMcpInputs } from './mcpPassedInputs'
+import { mcpInputName, unwireMcpInput, wireMcpInputs } from './mcpPassedInputs'
 
 describe('mcpPassedInputs', () => {
 	it('names an input that is a valid identifier and clashes with no agent field', () => {
@@ -25,5 +25,10 @@ describe('mcpPassedInputs', () => {
 		expect(flow.schema?.properties.ln_mcp).toBeUndefined()
 		expect(flow.schema?.required).toEqual(['gh_mcp'])
 		expect(wireMcpInputs(flow, transforms, tools)).toBe(false)
+
+		unwireMcpInput(flow, transforms, 'gh_mcp')
+		expect(transforms.gh_mcp).toBeUndefined()
+		expect(flow.schema?.properties.gh_mcp).toBeUndefined()
+		expect(flow.schema?.required).toEqual([])
 	})
 })
