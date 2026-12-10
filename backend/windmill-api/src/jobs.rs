@@ -9308,13 +9308,14 @@ pub async fn run_wait_result_job_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;
 
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let script_path = script.path();
-    let runnable_id = cross_site.script_runnable(&script)?;
+    let runnable_id = RunnableId::from_ref(&script);
     check_scopes(&authed, || format!("jobs:run:scripts:{script_path}"))?;
 
     if method == http::Method::HEAD {
@@ -9428,6 +9429,7 @@ pub async fn run_wait_result_job_by_path_get(
 }
 
 pub async fn run_wait_result_flow_by_path_get(
+    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -9436,6 +9438,7 @@ pub async fn run_wait_result_flow_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;
@@ -9799,6 +9802,7 @@ pub async fn run_wait_result_flow_by_path(
 }
 
 pub async fn stream_flow_by_path(
+    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9807,6 +9811,7 @@ pub async fn stream_flow_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -9821,6 +9826,7 @@ pub async fn stream_flow_by_path(
 }
 
 pub async fn stream_flow_by_version(
+    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9829,6 +9835,7 @@ pub async fn stream_flow_by_version(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -9852,8 +9859,8 @@ pub async fn stream_script_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    let runnable_id =
-        cross_site.script_runnable(&RunnableRef::from_path(&script_path.0, false)?)?;
+    cross_site.check()?;
+    let runnable_id = RunnableId::from_ref(&RunnableRef::from_path(&script_path.0, false)?);
     stream_job(
         authed,
         db,
@@ -9868,6 +9875,7 @@ pub async fn stream_script_by_path(
 }
 
 pub async fn stream_script_by_hash(
+    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9876,6 +9884,7 @@ pub async fn stream_script_by_hash(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -10072,6 +10081,7 @@ pub async fn run_wait_result_flow_by_path_internal(
 }
 
 pub async fn run_wait_result_flow_by_version_get(
+    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -10080,6 +10090,7 @@ pub async fn run_wait_result_flow_by_version_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;

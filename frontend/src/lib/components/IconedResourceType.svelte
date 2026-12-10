@@ -43,15 +43,15 @@
 		</span>
 	{:else if isFileset}
 		<span class={isSelected ? 'text-secondary' : 'text-secondary grayscale'}>
-			<FolderOpen {height} {width} />
+			<FolderOpen {height} {width} size={widthInPixels} />
 		</span>
 	{:else if formatExtension}
 		<span class={isSelected ? 'text-secondary' : 'text-secondary grayscale'}>
-			<FileText {height} {width} />
+			<FileText {height} {width} size={widthInPixels} />
 		</span>
 	{:else}
 		<span class="text-hint/60">
-			<Boxes {height} {width} strokeWidth={1.5} />
+			<Boxes {height} {width} size={widthInPixels} strokeWidth={1.5} />
 		</span>
 	{/if}
 	{#if !silent && after}

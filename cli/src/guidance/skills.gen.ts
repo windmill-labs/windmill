@@ -6476,7 +6476,7 @@ An approval step is a normal **script** step (\`type: rawscript\` or \`type: scr
 
 - \`approvalPage\` is the link to send to people: the approval page enforces the step's permissions (\`user_auth_required\`, \`user_groups_required\`, \`self_approval_disabled\`)
 - \`resume\` / \`cancel\` are standalone capability URLs for programmatic use: whoever holds one can resume or cancel the step, and those permissions are not checked. When the step sets any of them, send only \`approvalPage\` to people, and return only \`approvalPage\` from the step: the step's result is readable by anyone who can view the run, including the user who triggered it
-- \`self_approval_disabled: true\` only takes effect with \`user_auth_required: true\`: always set both
+- \`self_approval_disabled\` and \`user_groups_required\` only take effect with \`user_auth_required: true\`: always set it alongside them
 
 - \`suspend\` belongs on the flow module object itself, as a sibling of \`id\` and \`value\`
 - Never put \`suspend\` inside \`value\`
@@ -6508,6 +6508,7 @@ Correct shape:
       export async function main(approver?: string) {
         const urls = await wmill.getResumeUrls(approver)
         // send urls.approvalPage to the approver(s), e.g. via Slack or email
+        // this step sets no permissions; with permissions, return { approvalPage: urls.approvalPage }
         return urls
       }
 \`\`\`
@@ -8807,7 +8808,7 @@ write a secret you were not given: keep the placeholder.
 | \`default_app\` | Path of the app shown as the workspace home. |
 | \`default_scripts\` | \`{ order?, hidden?, default_script_content? }\` for the script language picker. |
 | \`deploy_ui\` | \`{ include_path?, include_type? }\`: what the deploy-to-workspace UI offers. |
-| \`role_overrides\` | \`{ <role>: { label?, capabilities, mcp?, workspace_only? } }\`: the workspace's overrides of the instance's roles, and with \`workspace_only: true\` a role of this workspace only (Enterprise). A role the value omits loses its override. Overriding a role the instance does not define is refused. Edit operator rights in \`role_overrides.operator\`. \`mcp\` caps what the role's members may do through MCP: \`{ access: follow_role \\| read_run \\| read_only \\| runnables \\| off, scripts?, flows?, instructions? }\`, the paths and \`instructions\` only with \`runnables\`. \`instructions\` (at most 2000 characters) are appended to the server instructions the member's AI client receives. |
+| \`role_overrides\` | \`{ <role>: { label?, capabilities, mcp?, hub?, workspace_only? } }\`: the workspace's overrides of the instance's roles, and with \`workspace_only: true\` a role of this workspace only (Enterprise). A role the value omits loses its override. Overriding a role the instance does not define is refused. Edit operator rights in \`role_overrides.operator\`. \`mcp\` caps what the role's members may do through MCP: \`{ access: follow_role \\| read_run \\| read_only \\| runnables \\| off, scripts?, flows?, instructions? }\`, the paths and \`instructions\` only with \`runnables\`. \`instructions\` (at most 2000 characters) are appended to the server instructions the member's AI client receives. \`hub\` is what members of a role without code may use from the Hub, applied only to a role that composes or manages schedules or triggers: \`all\` (every integration at write) or \`{ <Hub integration>: none \\| read \\| write }\`, where the \`*\` key sets the level of every integration the list does not name, those the Hub adds later included (\`all\` is \`{"*": "write"}\`), and \`none\` excludes one under it. Left unset, the role follows the instance's setting; \`{}\` allows none, and so does leaving it unset at both levels. |
 | \`operator_settings\` | Legacy view of the \`operator\` role, kept for older servers: page visibility flags (\`runs\`, \`schedules\`, \`resources\`, \`variables\`, \`assets\`, \`audit_logs\`, \`groups\`, \`folders\`, \`workers\`, \`triggers\`) and write rights (\`manage_schedules\`, \`manage_triggers\`, \`builder_flows\`, \`builder_apps\`). Not applied when the document also states \`role_overrides\`. |
 | \`mute_critical_alerts\` | Mute the workspace's critical alerts. |
 | \`slack_team_id\`, \`slack_name\` | Read only: set by connecting Slack on the settings page. |

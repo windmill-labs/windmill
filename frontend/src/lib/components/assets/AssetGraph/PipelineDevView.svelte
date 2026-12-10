@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { devServerPort } from '$lib/itemPath'
 	import { untrack } from 'svelte'
 	import { Loader2, Workflow } from 'lucide-svelte'
 	import { page } from '$app/state'
@@ -38,7 +39,7 @@
 	const sp = page.url.searchParams
 	const token = sp.get('wm_token') ?? undefined
 	const workspace = sp.get('workspace') ?? undefined
-	const port = sp.get('port') ?? '3201'
+	const port = devServerPort(sp.get('port'), '3201')
 	const folder = sp.get('folder') ?? ''
 	// Per-session token gating the dev WS — the server rejects connections without
 	// it so a stray localhost page can't read the pushed script source.

@@ -236,7 +236,7 @@ export const WORKSPACE_SETTINGS = {
 	ai_model_pricing: {
 		section: 'ai',
 		label: 'Model pricing',
-		description: 'Rates in USD per million tokens, used to cost AI chat usage.',
+		description: 'Rates in USD per million tokens, used to cost AI usage.',
 		tooltip:
 			'Built-in list prices are a best-effort snapshot you can adjust. Rates apply only where the provider returned no cost of its own; a cost it returned is used as is. A model with no built-in price starts empty and reports usage without a cost until you set one. An empty cache rate uses the figure shown in the field, and a rate of 0 prices those tokens as free.'
 	},
@@ -286,9 +286,9 @@ export const WORKSPACE_SETTINGS = {
 	ai_usage: {
 		section: 'ai',
 		label: 'AI usage',
-		description: "Token spend across this workspace's AI chats.",
+		description: "Token spend across this workspace's AI sessions and agents.",
 		tooltip:
-			"Grouped by day, user or model. Costs are estimated from the workspace's effective model rates unless the provider reported one."
+			"Grouped by day, user, model or agent. Agents counts AI agent and decision steps on these workspace models, including saved agents, their evaluations and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted. Costs are estimated from the workspace's effective model rates unless the provider reported one."
 	},
 
 	deploy_target: {

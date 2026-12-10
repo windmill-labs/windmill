@@ -3,6 +3,7 @@
 	import { Button } from '$lib/components/common'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { apiPath } from '$lib/apiPathParams'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -17,16 +18,16 @@
 	let workspace = $derived(workspaceId ?? $operatingWorkspace)
 	let filename = $derived(s3object?.s3?.split?.('/')?.pop() ?? 'unnamed_download.file')
 
-	let apiPath = $derived(
+	let downloadPath = $derived(
 		`${
 			appPath
-				? `/w/${workspace}/apps_u/download_s3_file/${appPath}`
-				: `/w/${workspace}/job_helpers/download_s3_file`
+				? apiPath`/w/${workspace}/apps_u/download_s3_file/${appPath}`
+				: apiPath`/w/${workspace}/job_helpers/download_s3_file`
 		}?${appPath ? 's3' : 'file_key'}=${encodeURIComponent(s3object?.s3 ?? '')}${
 			s3object?.storage ? `&storage=${s3object.storage}` : ''
 		}${appPath && s3object?.presigned ? `&${s3object?.presigned}` : ''}`
 	)
-	let href = $derived(`/api${apiPath}`)
+	let href = $derived(`/api${downloadPath}`)
 </script>
 
 {#if s3object && s3object?.s3}
@@ -35,7 +36,7 @@
 			variant="default"
 			unifiedSize="sm"
 			startIcon={{ icon: Download }}
-			onClick={() => downloadViaClient(apiPath, filename)}
+			onClick={() => downloadViaClient(downloadPath, filename)}
 		>
 			Download
 		</Button>

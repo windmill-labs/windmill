@@ -50,6 +50,7 @@ fn header_hostname<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// `Host`. Page scripts can set it, and a CDN forwards it, so in production it would let a
 /// request on another host pass for the public app domain.
 fn is_public_app_host(headers: &HeaderMap, domain: &str) -> bool {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
     let is_domain =
         |name| header_hostname(headers, name).is_some_and(|h| h.eq_ignore_ascii_case(domain));
     is_domain("host") || (cfg!(debug_assertions) && is_domain("x-forwarded-host"))
@@ -67,7 +68,9 @@ pub async fn public_app_domain_filter(
     let on_public_domain = is_public_app_host(req.headers(), public_domain);
     if on_public_domain {
         let path = req.uri().path();
-        if !is_public_route_whitelisted(path) {
+        if has_dot_segment_or_backslash(path)
+            || !is_public_route_allowed(path, anonymous_app_domain().is_none())
+        {
             tracing::warn!(
                 "Rejected request to {} on public app domain {}",
                 path,
@@ -131,7 +134,43 @@ fn looks_like_frontend_file(path: &str) -> bool {
             .rsplit('/')
             .next()
             .and_then(|name| name.rsplit_once('.'))
-            .is_some_and(|(stem, ext)| !stem.is_empty() && ext != "html")
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.eq_ignore_ascii_case("html"))
+}
+
+/// The whitelist matches the raw path and its `*` tails accept anything (`/public/../openapi.html`
+/// matches `/public/*`), so it must not rest on every downstream lookup leaving `.`/`..` unresolved:
+/// rust-embed's disk mode resolves them, and reads `\` as `/`. Refused percent-encoded too.
+fn has_dot_segment_or_backslash(path: &str) -> bool {
+    let decoded = urlencoding::decode_binary(path.as_bytes());
+    let decoded = String::from_utf8_lossy(&decoded);
+    decoded.contains('\\') || decoded.split('/').any(|s| s == "." || s == "..")
+}
+
+/// Sign-in and OAuth routes, and routes that answer only a signed-in caller, refused on the public
+/// app domain on the cloud: only anonymous apps are served there, so a session there has no use,
+/// and its cookie would sit on the origin of author-written content. A self-hosted public domain
+/// may serve login-required apps.
+const SESSION_ROUTES: &[&str] = &[
+    "/api/auth/login",
+    "/api/oauth/login/*",
+    "/api/oauth/connect/*",
+    "/oauth/callback/*",
+    "/api/mcp/oauth/callback",
+    "/user/login_callback/*",
+    "/api/oauth/list_connects",
+    "/api/oauth/list_logins",
+    "/api/oauth/get_connect/*",
+    "/api/w/*/resources/list",
+    "/api/w/*/resources/exists/*",
+    "/api/w/*/resources/type/get/*",
+    "/api/w/*/resources/type/listnames",
+    "/api/w/*/folders/listnames",
+    "/api/workspaces/users",
+];
+
+fn is_public_route_allowed(path: &str, allows_sign_in: bool) -> bool {
+    (allows_sign_in && SESSION_ROUTES.iter().any(|p| matches_pattern(path, p)))
+        || is_public_route_whitelisted(path)
 }
 
 fn is_public_route_whitelisted(path: &str) -> bool {
@@ -144,7 +183,6 @@ fn is_public_route_whitelisted(path: &str) -> bool {
         "/api/ee_license",
         "/api/w/*/users/whoami",
         "/api/w/*/apps_u/*",
-        "/api/w/*/resources/list",
         "/api/w/*/jobs_u/getupdate_sse/*",
         // What an app reads of the jobs it started: raw apps wait on results by polling, and
         // low-code apps fall back to polling where SSE does not get through.
@@ -153,24 +191,10 @@ fn is_public_route_whitelisted(path: &str) -> bool {
         "/api/w/*/jobs_u/completed/get_result_maybe/*",
         "/api/w/*/jobs_u/get_completed_logs_tail/*",
         "/api/w/*/jobs_u/queue/cancel/*",
-        "/api/auth/login",
-        "/api/w/*/folders/listnames",
-        "/api/w/*/resources/exists/*",
-        "/api/w/*/resources/type/get/*",
-        "/api/w/*/resources/type/listnames",
-        "/api/oauth/login/*",
-        "/api/oauth/connect/*",
-        "/oauth/callback/*",
-        "/api/mcp/oauth/callback",
-        "/user/login_callback/*",
-        "/api/workspaces/users",
         "/api/users/whoami",
         "/api/apps_u/*",
-        "/api/oauth/list_connects",
-        "/api/oauth/list_logins",
         "/public/*",
         "/a/*",
-        "/api/oauth/get_connect/*",
     ];
 
     for pattern in &whitelist {
@@ -250,9 +274,6 @@ mod tests {
         assert!(is_public_route_whitelisted(
             "/api/w/my-workspace/apps_u/my-app"
         ));
-        assert!(is_public_route_whitelisted(
-            "/api/w/workspace/resources/list"
-        ));
         assert!(looks_like_frontend_file("/Inter-Variable-Italic.woff2"));
         // The frontend the app pages run, served by the backend where no CDN sits in front.
         assert!(looks_like_frontend_file(
@@ -260,6 +281,7 @@ mod tests {
         ));
         assert!(looks_like_frontend_file("/logo.svg"));
         assert!(!looks_like_frontend_file("/openapi.html"));
+        assert!(!looks_like_frontend_file("/openapi.HTML"));
         // A path that names no file gets the SPA shell, and with it the product's pages.
         assert!(!is_public_route_whitelisted("/apps/get/u/foo/bar.x"));
         assert!(!is_public_route_whitelisted(
@@ -335,9 +357,6 @@ mod tests {
         ));
         assert!(!is_public_route_whitelisted("/api/w//users/whoami"));
         assert!(!is_public_route_whitelisted("/api/w/ws/users/whoami/x"));
-        assert!(is_public_route_whitelisted(
-            "/api/w/ws/resources/type/get/c/my_type"
-        ));
     }
 
     #[test]
@@ -378,5 +397,66 @@ mod tests {
             domain
         ));
         assert!(!is_public_app_host(&headers(&[]), domain));
+        assert!(is_public_app_host(
+            &headers(&[("host", "apps.example.net")]),
+            "Apps.Example.net."
+        ));
+    }
+
+    #[test]
+    fn test_has_dot_segment_or_backslash() {
+        for p in [
+            "/public/../openapi.html",
+            "/a/./x",
+            "/a/x/..",
+            "/public/%2e%2e/openapi.html",
+            "/public/%2E./openapi.html",
+            "/public/..%2fopenapi.html",
+            "/public/%2e",
+            "/public/..\\openapi.html",
+            "/public/x%5copenapi.html",
+            "/public/x%5Copenapi.html",
+        ] {
+            assert!(has_dot_segment_or_backslash(p), "{p}");
+        }
+        for p in [
+            "/a/my-app",
+            "/public/ws/abc123",
+            "/a/my/custom/path",
+            "/_app/immutable/entry/start.Ab1.js",
+            "/api/w/ws/apps_u/public_app/u%2Fadmin%2Fmy.app",
+            "/api/w/ws/apps_u/execute_component/f%2Ffolder%2Fapp...x",
+            "/.well-known/x",
+        ] {
+            assert!(!has_dot_segment_or_backslash(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn test_session_routes_only_where_sign_in_is_allowed() {
+        for p in [
+            "/api/auth/login",
+            "/api/oauth/login/google",
+            "/api/oauth/connect/github",
+            "/oauth/callback/github",
+            "/api/mcp/oauth/callback",
+            "/user/login_callback/google",
+            "/api/oauth/list_logins",
+            "/api/oauth/list_connects",
+            "/api/oauth/get_connect/github",
+            "/api/w/ws/resources/list",
+            "/api/w/ws/resources/exists/u/admin/db",
+            "/api/w/ws/resources/type/get/c/my_type",
+            "/api/w/ws/resources/type/listnames",
+            "/api/w/ws/folders/listnames",
+            "/api/workspaces/users",
+        ] {
+            assert!(is_public_route_allowed(p, true), "{p}");
+            assert!(!is_public_route_allowed(p, false), "{p}");
+        }
+        assert!(is_public_route_allowed(
+            "/api/w/ws/apps_u/public_app/abc",
+            false
+        ));
     }
 }

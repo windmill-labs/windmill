@@ -926,11 +926,15 @@ pub fn has_job_cancel_grant(scopes: Option<&[String]>) -> bool {
 
 /// Whether a job of `runnable_path` is inside a [`job_cancel_path_confinement`] set.
 pub fn cancel_confinement_admits(confinement: &[ScopeDefinition], runnable_path: &str) -> bool {
+    // As in `JobReadConfinement::admits`: a path that is not a scope literal needs a grant
+    // covering every path.
+    let resource = windmill_common::auth::is_scope_literal_path(runnable_path)
+        .then(|| vec![runnable_path.to_string()]);
     let required = ScopeDefinition::new(
         ScopeDomain::Jobs.as_str(),
         ScopeAction::Cancel.as_str(),
         None,
-        Some(vec![runnable_path.to_string()]),
+        resource,
     );
     confinement.iter().any(|scope| scope.includes(&required))
 }
@@ -2158,6 +2162,15 @@ mod tests {
         assert!(cancel_confinement_admits(&conf, "u/svc/kill_me"));
         assert!(!cancel_confinement_admits(&conf, "f/other/etl"));
         assert!(!cancel_confinement_admits(&conf, "f/served_not/etl"));
+        // A stored path with `*` is a literal, not a pattern over the grant.
+        assert!(!cancel_confinement_admits(&conf, "f/served/*"));
+        assert!(!cancel_confinement_admits(&conf, "*"));
+        let all = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:*"]))).unwrap();
+        assert!(cancel_confinement_admits(&all, "f/served/*"));
+
+        let conf = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:f/café/*"]))).unwrap();
+        assert!(cancel_confinement_admits(&conf, "f/café/etl"));
+        assert!(!cancel_confinement_admits(&conf, "f/caféx/etl"));
 
         // A cancel grant that is not path-scoped leaves cancels unconfined.
         for s in [

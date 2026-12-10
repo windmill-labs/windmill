@@ -10,7 +10,9 @@
 pub use windmill_api_workspaces::workspaces::*;
 use windmill_api_workspaces::workspaces::{build_copilot_settings_state, InstanceAISummary};
 
-use crate::ai::{invalidate_ai_request_cache_for_workspace, AIConfig};
+use crate::ai::{
+    attach_custom_ai_reasoning_levels, invalidate_ai_request_cache_for_workspace, AIConfig,
+};
 use crate::db::ApiAuthed;
 #[cfg(feature = "oauth2")]
 use crate::oauth2_oss::workspace_connect_slack;
@@ -171,8 +173,11 @@ pub(crate) async fn edit_copilot_config(
         .and_then(|v| serde_json::from_value::<AIConfig>(v.clone()).ok())
         .filter(|c| c.has_providers());
     let mut effective_ai_config = if workspace_has_config {
-        ai_config
-    } else if let Some(instance_config) = instance_config_with_providers {
+        let mut config = ai_config;
+        attach_custom_ai_reasoning_levels(&db, &mut config, &w_id).await?;
+        config
+    } else if let Some(mut instance_config) = instance_config_with_providers {
+        attach_custom_ai_reasoning_levels(&db, &mut instance_config, "admins").await?;
         instance_config
     } else if let Some(free_config) =
         crate::ai_free_tier_oss::free_tier_copilot_config(&db, &authed.email).await?
@@ -263,8 +268,11 @@ async fn get_copilot_info(
         .filter(|c| c.has_providers());
     let mut effective =
         if let Some(workspace_ai_config) = workspace_ai_config.filter(|c| c.0.has_providers()) {
-            workspace_ai_config.0
-        } else if let Some(instance_config) = instance_config {
+            let mut config = workspace_ai_config.0;
+            attach_custom_ai_reasoning_levels(&db, &mut config, &w_id).await?;
+            config
+        } else if let Some(mut instance_config) = instance_config {
+            attach_custom_ai_reasoning_levels(&db, &mut instance_config, "admins").await?;
             instance_config
         } else if let Some(free_config) =
             crate::ai_free_tier_oss::free_tier_copilot_config(&db, &authed.email).await?

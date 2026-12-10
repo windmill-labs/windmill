@@ -2908,19 +2908,19 @@ pub(crate) async fn validate_operator_composed_app(
     let referenced = check_operator_composed_app(write, raw_app, value, policy)?;
     // A Hub path has no workspace row to be readable in: it is held to the rule for naming one.
     let mut in_workspace = Vec::with_capacity(referenced.len());
+    let mut hub_runnables = vec![];
     for (kind, path) in referenced {
         if kind != AppRunnableKind::Agent {
             let runnable = RunnableRef::from_path(&path, kind == AppRunnableKind::Flow)?;
             if runnable.path().starts_with("hub/") {
-                windmill_api_auth::composed::check_builder_can_name_hub(
-                    &runnable, authed, db, w_id,
-                )
-                .await?;
+                hub_runnables.push(runnable);
                 continue;
             }
         }
         in_workspace.push((kind, path));
     }
+    windmill_api_auth::composed::check_builder_can_name_hub(&hub_runnables, authed, db, w_id)
+        .await?;
     require_runnables_readable(authed, db, user_db, w_id, in_workspace).await
 }
 
@@ -3763,17 +3763,23 @@ async fn delete_app(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Both `app` and `raw_app` draft kinds back the same `app` table.
-    sqlx::query!(
-        "DELETE FROM draft WHERE path = $1 AND workspace_id = $2 AND typ IN ('app', 'raw_app')",
+    // First, and checked: the drafts and deployment metadata below go only with an app row
+    // this statement actually removed.
+    let deleted = sqlx::query!(
+        "DELETE FROM app WHERE path = $1 AND workspace_id = $2",
         path,
         &w_id
     )
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(Error::NotFound(format!("App {path} not found")));
+    }
 
+    // Both `app` and `raw_app` draft kinds back the same `app` table.
     sqlx::query!(
-        "DELETE FROM app WHERE path = $1 AND workspace_id = $2",
+        "DELETE FROM draft WHERE path = $1 AND workspace_id = $2 AND typ IN ('app', 'raw_app')",
         path,
         &w_id
     )
@@ -4821,14 +4827,19 @@ async fn update_app_internal<'a>(
         .fetch_one(&mut *tx)
         .await?;
 
-        sqlx::query!(
+        let updated = sqlx::query!(
             "UPDATE app SET versions = array_append(versions, $1::bigint) WHERE path = $2 AND workspace_id = $3",
             v_id,
             npath,
             w_id
         )
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        // Rolls back the version inserted above when no app row was updated.
+        if updated == 0 {
+            return Err(Error::NotFound(format!("App {npath} not found")));
+        }
         v_id
     } else {
         let v_id = sqlx::query_scalar!(

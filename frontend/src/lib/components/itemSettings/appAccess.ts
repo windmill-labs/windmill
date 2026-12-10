@@ -32,7 +32,7 @@ export function secretUrlOf(
 	secret: string,
 	origin = window.location.origin
 ): string {
-	return `${origin}/public/${workspace}/${secret}`
+	return `${origin}/public/${encodeURIComponent(workspace)}/${secret}`
 }
 
 /** The access a policy grants, on the three rungs the Share dialog offers. `viewer` runs the
