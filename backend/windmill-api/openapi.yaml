@@ -3861,6 +3861,75 @@ paths:
                     enum:
                       - gitlab
 
+  /w/{workspace}/git_sync/fork_pull_requests:
+    get:
+      tags:
+        - Git Sync
+      summary: Pull requests opened from this fork's branch
+      description: >-
+        For each git-sync repository of this fork or dev workspace that Windmill
+        holds a credential for, the pull/merge requests whose head is the branch
+        the workspace deploys to: every open one, then the most recently
+        updated of any state. Empty for a workspace that is neither a fork nor
+        a dev workspace. Operators are refused. Answers are cached per
+        workspace for a few minutes unless `fresh` is set.
+      operationId: listForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: fresh
+          description: ask the git host now rather than serve a cached answer
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: the fork's pull requests, per repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ForkRepoPullRequests"
+
+  /w/{workspace}/git_sync/delete_fork_branch:
+    post:
+      tags:
+        - Git Sync
+      summary: Delete this fork's git branch
+      description: >-
+        Deletes the `wm-fork/**` branch this fork deploys to from each of its
+        git-sync repositories that Windmill holds a credential for. The branch is
+        derived from the workspace, never taken from the request. Deleting it
+        closes any pull request still open from it. Refused for a dev workspace.
+        Requires workspace admin.
+      operationId: deleteForkBranch
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: what happened to the branch in each repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    branch:
+                      type: string
+                    deleted:
+                      type: boolean
+                      description: False when the branch was already gone.
+                    error:
+                      type: string
+                  required:
+                    - git_repo_resource_path
+                    - branch
+                    - deleted
+
   /w/{workspace}/git_sync/credential:
     post:
       tags:
@@ -41876,6 +41945,54 @@ components:
         - endPoint
         - useSSL
         - pathStyle
+
+    ForkRepoPullRequests:
+      type: object
+      properties:
+        git_repo_resource_path:
+          type: string
+        branch:
+          type: string
+          description: The branch the workspace deploys to; every listed request has it as its head.
+        pull_requests:
+          type: array
+          items:
+            $ref: "#/components/schemas/BranchPullRequest"
+        error:
+          type: string
+          description: Set when the git host could not be asked.
+      required:
+        - git_repo_resource_path
+        - branch
+        - pull_requests
+
+    BranchPullRequest:
+      type: object
+      properties:
+        number:
+          type: integer
+          description: GitHub's PR number or GitLab's project-scoped iid.
+        title:
+          type: string
+        url:
+          type: string
+        state:
+          type: string
+          enum:
+            - open
+            - draft
+            - merged
+            - closed
+        base:
+          type: string
+        updated_at:
+          type: string
+      required:
+        - number
+        - title
+        - url
+        - state
+        - base
 
     WorkspaceGitSyncSettings:
       type: object

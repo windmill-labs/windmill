@@ -4,14 +4,14 @@
 anonymous usage-stats payload. It answers "does anyone use this, and which variant do they pick"
 without any identifying data leaving the instance.
 
-It currently carries 124 registered actions across forty-six features (`access_view`, `ai_session`, `ai_chat`,
+It currently carries 126 registered actions across forty-seven features (`access_view`, `ai_session`, `ai_chat`,
 `autoscaling_diagnostics`, `code_mode`,
 `ai_fix`, `ai_agent`, `ai_decision`, `ai_agent_eval`, `app_icon`, `app_sandbox`, `datatable`, `db_manager`, `flow_editor`,
 `flow_run`, `flow_step`, `home`, `header_nav`, `run_form`, `sharing`, `debugger`, `trigger`,
 `command_script`, `mcp`, `mcp_workspace`, `mcp_external_client`, `hub_script`, `usage_meter`, `sso_groups_claim`,
 `cloud_trial_offer`, `job_token_scopes`, `worker_draining`, `worker_group`,
 `worker_resource_stats`, `dev_workspace_isolation`, `slack_agent`, `variable_expiration`,
-`external_secret_ref`, `anthropic_federation`, `vertex_workload_identity`, `deployment_request`, `fork_roles`, `git_sync_review`, `workspace_webhook`, `instance_ip_allowlist`, `post_fork_script`). Nearly all of the
+`external_secret_ref`, `anthropic_federation`, `vertex_workload_identity`, `deployment_request`, `fork_roles`, `git_sync_review`, `workspace_webhook`, `instance_ip_allowlist`, `post_fork_script`, `fork_git`). Nearly all of the
 product is uninstrumented, so new user-facing work is the opportunity to change that.
 
 ## When to instrument
