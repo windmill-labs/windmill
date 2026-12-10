@@ -118,6 +118,8 @@ pub fn workspaced_service(raw_app_body_limit: usize) -> Router {
         .route("/preview_sdk_token", post(mint_preview_sdk_token))
         .route("/get/lite/{*path}", get(get_app_lite))
         .route("/icon/{*path}", get(get_app_icon))
+        .route("/icon_png/{*path}", get(crate::app_icon_png::get_app_icon_png))
+        .route("/manifest/{*path}", get(crate::app_icon_png::get_app_manifest))
         .route("/secret_of/{*path}", get(get_secret_id))
         .route(
             "/secret_of_latest_version/{*path}",

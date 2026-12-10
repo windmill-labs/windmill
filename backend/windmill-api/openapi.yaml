@@ -17143,6 +17143,92 @@ paths:
                 type: string
                 format: binary
 
+  /w/{workspace}/apps/icon_png/{path}:
+    get:
+      summary: get an app's icon as a PNG
+      description: "Requires the same access as reading the app; 404 when the app has no icon or the caller cannot read it. Kept by the browser for a year (private, immutable) when `v` is the icon's current version; served with `private, no-cache` otherwise."
+      operationId: getAppIconPng
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+        - name: size
+          in: query
+          required: false
+          description: edge length of the square PNG in pixels; any other value is a 400
+          schema:
+            type: integer
+            enum: [64, 180, 192, 512]
+            default: 64
+        - name: v
+          in: query
+          required: false
+          description: "the icon's version: `<lucide name>.<rrggbb>` for a Lucide icon, the image hash for an uploaded image"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the icon as a PNG
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+
+  /w/{workspace}/apps/manifest/{path}:
+    get:
+      summary: get the web app manifest that installs an app
+      operationId: getAppManifest
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      responses:
+        "200":
+          description: the web app manifest
+          content:
+            application/manifest+json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                  short_name:
+                    type: string
+                  start_url:
+                    type: string
+                  scope:
+                    type: string
+                  display:
+                    type: string
+                  icons:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        src:
+                          type: string
+                        sizes:
+                          type: string
+                        type:
+                          type: string
+                      required:
+                        - src
+                        - sizes
+                        - type
+                required:
+                  - id
+                  - name
+                  - short_name
+                  - start_url
+                  - scope
+                  - display
+                  - icons
+
   /w/{workspace}/apps/history/p/{path}:
     get:
       summary: get app history by path

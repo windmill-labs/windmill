@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT icon, CASE WHEN icon->>'kind' = 'image' THEN icon_image END AS icon_image\n         FROM app WHERE path = $1 AND workspace_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "icon",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 1,
+        "name": "icon_image",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "9b86778421ce929f8f5bf7c782013287fbaea22f0d76dc215a7fba7a956ae931"
+}

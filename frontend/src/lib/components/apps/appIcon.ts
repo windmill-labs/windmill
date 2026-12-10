@@ -70,7 +70,41 @@ export function appIconImageSrc(
 	path: string
 ): string {
 	if ('src' in icon) return icon.src
-	return OpenAPI.BASE + apiPath`/w/${workspace}/apps/icon/${path}?v=${encodeURIComponent(icon.hash)}`
+	return (
+		OpenAPI.BASE + apiPath`/w/${workspace}/apps/icon/${path}?v=${encodeURIComponent(icon.hash)}`
+	)
+}
+
+/** The sizes the icon PNG endpoint draws (`SIZES` in `app_icon_png.rs`). */
+export type AppIconPngSize = 64 | 180 | 192 | 512
+
+/** The app's icon as a PNG the server draws, for Safari, which draws a tab or installed app's
+ *  icon from neither an SVG nor a `data:` URL. The URL carries the icon's version
+ *  (`icon_version` in `app_icon_png.rs`), so the browser keeps the PNG until the icon changes.
+ *  `undefined` for an image not deployed yet, which has no hash. */
+export function appIconPngUrl(
+	icon: AppIcon,
+	workspace: string,
+	path: string,
+	size: AppIconPngSize = 64
+): string | undefined {
+	const version =
+		icon.kind === 'lucide'
+			? `${icon.name}.${icon.color.replace(/^#/, '')}`
+			: 'hash' in icon
+				? icon.hash
+				: undefined
+	if (version === undefined) return undefined
+	return (
+		OpenAPI.BASE +
+		apiPath`/w/${workspace}/apps/icon_png/${path}?size=${size}&v=${encodeURIComponent(version)}`
+	)
+}
+
+/** The web app manifest that installs the app on its own, with its icon PNGs. The server reads
+ *  it as the viewer, so its `<link rel="manifest">` needs `crossorigin="use-credentials"`. */
+export function appManifestUrl(workspace: string, path: string): string {
+	return OpenAPI.BASE + apiPath`/w/${workspace}/apps/manifest/${path}`
 }
 
 /** A browser tab icon for an app icon, `undefined` where it cannot be drawn. */

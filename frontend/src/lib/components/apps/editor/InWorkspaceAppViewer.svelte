@@ -35,6 +35,7 @@
 	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import {
 		appIconFaviconHref,
+		appIconPngUrl,
 		asAppIcon,
 		asAppIconRef,
 		type AppIcon
@@ -108,7 +109,10 @@
 	let faviconShown = false
 	let destroyed = false
 	async function showIconInTab(next: AppIcon | undefined) {
-		const href = next ? await appIconFaviconHref(next, workspace, path) : undefined
+		// Safari draws a tab icon only from an image URL, not from an SVG or a `data:` URL.
+		const href = next
+			? (appIconPngUrl(next, workspace, path) ?? (await appIconFaviconHref(next, workspace, path)))
+			: undefined
 		// A later load, or leaving the page, settles the tab instead.
 		if (destroyed || next !== icon) return
 		if (href) setFavicon(href)
