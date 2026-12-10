@@ -16,7 +16,11 @@ use windmill_common::{
     utils::{not_found_if_none, StripPath},
 };
 
-use crate::{app_icon::AppIcon, db::ApiAuthed, utils::check_scopes};
+use crate::{
+    app_icon::{check_image_side, decode_image, AppIcon},
+    db::ApiAuthed,
+    utils::check_scopes,
+};
 
 /// 64 for a tab, 180 for `apple-touch-icon`, 192 and 512 for a manifest.
 const SIZES: &[u32] = &[64, 180, 192, 512];
@@ -148,6 +152,10 @@ pub async fn get_app_icon_png(
         "App icon",
         path,
     )?;
+    // An image stored before its size was checked on write could be too large to decode.
+    if let Some(src) = row.icon_image.as_deref() {
+        check_image_side(&decode_image(src)?.1)?;
+    }
     let svg = not_found_if_none(icon_svg(&icon, row.icon_image.as_deref()), "App icon", path)?;
     let png = tokio::task::spawn_blocking(move || render_png(&svg, size))
         .await
@@ -256,5 +264,21 @@ mod tests {
         assert!(icon_svg(&icon("not-an-icon"), None).is_none());
         let png = render_png(&icon_svg(&icon("rocket"), None).unwrap(), 192).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn draws_an_uploaded_image_on_the_rounded_square() {
+        // One opaque red pixel, stretched over the square.
+        let src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let icon = AppIcon::Image { src: None, hash: None };
+        let png = render_png(&icon_svg(&icon, Some(src)).unwrap(), 64).unwrap();
+        let pixmap = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+        let center = pixmap.pixel(32, 32).unwrap();
+        assert_eq!((center.red(), center.alpha()), (255, 255));
+        assert_eq!(
+            pixmap.pixel(0, 0).unwrap().alpha(),
+            0,
+            "the corner is clipped"
+        );
     }
 }

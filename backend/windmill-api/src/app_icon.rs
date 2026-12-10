@@ -125,7 +125,7 @@ pub fn icon_columns(icon: Option<&AppIcon>) -> Result<(Option<serde_json::Value>
                     MAX_IMAGE_DATA_URL_LEN / 1024
                 )));
             }
-            decode_image(src)?;
+            check_image_side(&decode_image(src)?.1)?;
             Ok((
                 Some(json!({ "kind": "image", "hash": image_hash(src) })),
                 IconImage::Set(src.clone()),
@@ -167,7 +167,25 @@ pub async fn check_stored_image(
     Ok(())
 }
 
-fn decode_image(src: &str) -> Result<(&str, Vec<u8>)> {
+/// The editor stores a 512 px square (`ICON_SIDE` in `appIcon.ts`).
+const MAX_IMAGE_SIDE: usize = 1024;
+
+/// Refuses an image whose header declares more than `MAX_IMAGE_SIDE` pixels a side. The icon PNG
+/// route decodes it whole, and a few hundred bytes of WebP can declare 16383×16383, about 1 GB
+/// decoded.
+pub(crate) fn check_image_side(bytes: &[u8]) -> Result<()> {
+    let size = imagesize::blob_size(bytes)
+        .map_err(|_| Error::BadRequest("Could not read the icon image's size".to_string()))?;
+    if size.width > MAX_IMAGE_SIDE || size.height > MAX_IMAGE_SIDE {
+        return Err(Error::BadRequest(format!(
+            "Icon image is over {MAX_IMAGE_SIDE} px a side, got {}×{}",
+            size.width, size.height
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_image(src: &str) -> Result<(&str, Vec<u8>)> {
     let invalid =
         || Error::BadRequest("Icon image must be a base64 PNG, JPEG or WebP data URL".to_string());
     let (header, data) = src
@@ -237,13 +255,17 @@ mod tests {
         };
         assert!(image("data:image/svg+xml;base64,PHN2Zy8+").is_err());
         assert!(image("https://example.com/icon.png").is_err());
-        let (icon, stored) = image("data:image/png;base64,iVBORw0KGgo=").unwrap();
+        // A header alone declaring 2000×2000: the PNG route would decode it at that size.
+        assert!(image(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAfQCAYAAACaOMR5AAAAAElFTkSuQmCC"
+        )
+        .is_err());
+        let (icon, stored) = image(PIXEL_PNG).unwrap();
         assert_eq!(icon.unwrap()["kind"], "image");
-        assert_eq!(
-            stored,
-            IconImage::Set("data:image/png;base64,iVBORw0KGgo=".to_string())
-        );
+        assert_eq!(stored, IconImage::Set(PIXEL_PNG.to_string()));
     }
+
+    const PIXEL_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
 
     #[test]
     fn a_lucide_icon_keeps_the_stored_image_and_removal_clears_it() {

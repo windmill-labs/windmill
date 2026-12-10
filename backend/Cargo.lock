@@ -16171,6 +16171,7 @@ dependencies = [
  "hyper 1.13.1",
  "image",
  "image-webp",
+ "imagesize",
  "indexmap 2.14.2",
  "itertools 0.14.0",
  "jsonwebtoken 10.4.0",

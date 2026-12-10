@@ -623,6 +623,7 @@ bytes = "1.4.0"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 image-webp = "0.2.4"
 # Without its text features, which load system fonts: app icons draw no text.
+imagesize = "0.15.0"
 resvg = { version = "0.51.0", default-features = false, features = ["raster-images"] }
 gethostname = "0.4.3"
 # Not pinned exactly: the excluded `parsers/windmill-parser-wasm` workspace pins
