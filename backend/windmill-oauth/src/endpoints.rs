@@ -10,44 +10,19 @@
 
 use windmill_common::error::{self, Error};
 use windmill_common::ssrf::{
-    is_instance_metadata_ip, validate_url_for_ssrf_allowing, PrivateHostAllowance,
-    SsrfValidationError, ValidatedTarget,
+    is_instance_metadata_ip, validate_url_for_ssrf_allowing,
+    workspace_endpoint_allowance as allowance_from, PrivateHostAllowance, SsrfValidationError,
+    ValidatedTarget,
 };
 
 /// Private hosts a client-credentials token URL override may reach: `true`, `false`, or a
 /// comma-separated list of hosts, `host:port`, IP addresses and CIDR ranges. Unset, it admits
-/// [`DEFAULT_PRIVATE_NETWORKS`] on a self-hosted instance.
+/// [`windmill_common::ssrf::DEFAULT_PRIVATE_NETWORKS`] on a self-hosted instance.
 pub const ALLOW_PRIVATE_OAUTH_TOKEN_URLS_ENV: &str = "ALLOW_PRIVATE_OAUTH_TOKEN_URLS";
 
 /// Private Nextcloud servers a workspace app or a connection's resource may name, in the same
 /// format.
 pub const ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV: &str = "ALLOW_PRIVATE_NEXTCLOUD_URLS";
-
-/// What a self-hosted instance admits when the setting is unset: RFC 1918, shared address space
-/// and unique local ranges. Loopback, the server's own services, is admitted only when listed.
-/// Instance metadata addresses are refused whatever the setting.
-const DEFAULT_PRIVATE_NETWORKS: &str =
-    "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7";
-
-fn allowance_from(env: &str, value: Option<&str>, cloud_hosted: bool) -> PrivateHostAllowance {
-    if cloud_hosted {
-        if value.is_some_and(|v| !v.trim().is_empty()) {
-            tracing::warn!("Ignoring {env}: a cloud-hosted instance reaches public addresses only");
-        }
-        return PrivateHostAllowance::None;
-    }
-    let value = value
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_PRIVATE_NETWORKS);
-    let (allowance, invalid) = PrivateHostAllowance::parse(value);
-    for entry in invalid {
-        tracing::warn!(
-            "Ignoring {env} entry {entry:?}: expected a host, host:port, IP address or CIDR range"
-        );
-    }
-    allowance
-}
 
 fn allowance_for(env: &str) -> PrivateHostAllowance {
     allowance_from(
