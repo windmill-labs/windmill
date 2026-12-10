@@ -12,7 +12,7 @@ import time
 import warnings
 import json
 from json import JSONDecodeError
-from typing import Callable, Dict, Any, Union, Literal, Optional
+from typing import Callable, Dict, Any, Union, Literal, Optional, get_args
 import re
 
 import httpx
@@ -65,7 +65,7 @@ def _sign_s3_objects_body(s3_objects: list, expiry_secs: int | None) -> dict:
 # Google AI is left out: the proxy serves it on its own route, which retries on top of the
 # library's retries and translates only `chat/completions`. Bedrock goes only through its
 # own SDK. TypeSafe and Cloudflare serve decision models only.
-AI_SETTINGS_PROVIDERS = (
+AiSettingsProvider = Literal[
     "openai",
     "azure_openai",
     "azure_foundry",
@@ -76,7 +76,8 @@ AI_SETTINGS_PROVIDERS = (
     "openrouter",
     "togetherai",
     "customai",
-)
+]
+AI_SETTINGS_PROVIDERS = get_args(AiSettingsProvider)
 
 
 class Windmill:
@@ -684,7 +685,9 @@ class Windmill:
         return self.post(f"/w/{self.workspace}/oidc/token/{audience}", params=params).text
 
     def get_ai_settings_connection(
-        self, provider: str, library: Optional[Literal["openai", "anthropic"]] = None
+        self,
+        provider: AiSettingsProvider,
+        library: Optional[Literal["openai", "anthropic"]] = None,
     ) -> dict:
         """Keyword arguments for a provider's own client library that send its calls through
         the models enabled in the workspace AI settings, with their limits, instead of an AI
@@ -2112,7 +2115,7 @@ def get_id_token(audience: str) -> str:
 
 @init_global_client
 def get_ai_settings_connection(
-    provider: str, library: Optional[Literal["openai", "anthropic"]] = None
+    provider: AiSettingsProvider, library: Optional[Literal["openai", "anthropic"]] = None
 ) -> dict:
     """Keyword arguments for ``openai.OpenAI`` (or ``anthropic.Anthropic`` for ``anthropic``,
     or with ``library="anthropic"``) that use the models enabled in the workspace AI
