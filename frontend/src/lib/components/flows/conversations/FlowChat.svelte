@@ -179,10 +179,11 @@
 		// navigation below follows it instead.
 		const linked = untrack(() => openConversation)
 		if (linked) createdPool.select(linked)
-		// Kept for the pool rebuilt when the license arrives, by which time the URL has dropped it.
-		const key = `${ws}:${flowPath}`
+		// Kept for the pool rebuilt when the license arrives, by which time the URL has dropped it;
+		// once it is in, no rebuild of this chat needs it.
+		const key = `${ws}:${flowPath}:${linked}`
 		const text = untrack(() => openMessage) ?? (kept?.key === key ? kept.text : undefined)
-		kept = text ? { key, text } : undefined
+		kept = text && !$enterpriseLicense ? { key, text } : undefined
 		if (text) untrack(() => prefillLinked(createdPool, text))
 		listChat = createdList
 		pool = createdPool
@@ -219,7 +220,7 @@
 		// Into a new chat unless the link names one, as when the message opens the page.
 		if (openMessage && nav.type !== 'enter' && nav.from?.url.pathname === nav.to?.url.pathname) {
 			if (!linked) pool.newChat()
-			kept = { key: `${workspace}:${path}`, text: openMessage }
+			if (!$enterpriseLicense) kept = { key: `${workspace}:${path}:${linked}`, text: openMessage }
 			prefillLinked(pool, openMessage)
 		}
 	})
