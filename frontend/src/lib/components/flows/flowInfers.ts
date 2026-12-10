@@ -398,7 +398,9 @@ export async function loadSchemaFromModule(
 		// The inputs MCP tools take their server from are the step's too. A linked step's tools are
 		// the agent's and not known here, so any key that is no agent field is taken to be one.
 		const mcpInputs = mod.agent
-			? Object.keys(input_transforms).filter((k) => !brainKeys.includes(k))
+			? Object.keys(input_transforms).filter(
+					(k) => !brainKeys.includes(k) && !AGENT_LINKED_STEP_KEYS.includes(k)
+				)
 			: mcpPassedInputs(mod.tools)
 		const keys = [...(mod.agent ? AGENT_LINKED_STEP_KEYS : brainKeys), ...mcpInputs]
 		return {
