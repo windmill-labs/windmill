@@ -1157,6 +1157,9 @@ components:
           description: Blacklist of tools to exclude from this MCP server
           items:
             type: string
+        input:
+          type: string
+          description: Name of the agent step input each run passes its own MCP resource in, so every caller uses their own credentials. resource_path then only names the tool and lists its tools in the editor.
       required:
         - tool_type
         - resource_path

@@ -529,6 +529,8 @@ pub struct McpResourceConfig {
     pub resource_path: String,
     pub include_tools: Option<Vec<String>>,
     pub exclude_tools: Option<Vec<String>>,
+    /// For a tool the run passes its own resource to: the step input's name and what it held.
+    pub passed: Option<(String, Option<serde_json::Value>)>,
 }
 
 /// Apply include/exclude filters to a list of tools
@@ -666,78 +668,11 @@ pub async fn load_mcp_tools(
         tracing::debug!("Loading MCP tools from resource: {}", config.resource_path);
 
         let path = config.resource_path.trim_start_matches("$res:");
-        // Load the resource through the job's permissioned (RLS + scope) path so
-        // a flow author cannot make the agent use an MCP resource their identity
-        // is not allowed to read (resources:read:{path}). Reading through the raw
-        // db pool here would bypass the authorization enforced by the regular MCP
-        // tools API (get_mcp_tools) and act as a confused deputy.
-        let mut mcp_resource = client
-            .get_resource_value::<McpResource>(path)
-            .await
-            .map_err(|e| {
-                Error::internal_err(format!(
-                    "Failed to load MCP resource {}: {}",
-                    config.resource_path, e
-                ))
-            })?;
-
-        let resource_name = mcp_resource.name.clone();
-
-        // Resolve the token through the job's permissioned (RLS + audit) path so
-        // the AI agent cannot exfiltrate a secret its identity is not allowed to
-        // read by pointing an MCP resource's token at it.
-        let token = if let Some(ref token_path) = mcp_resource.token {
-            let token_var_path = token_path.trim_start_matches("$var:");
-            if token_var_path.trim().is_empty() {
-                None
-            } else {
-                // Refresh first (best-effort) so the value we read is current.
-                if let Err(e) =
-                    refresh_token_if_expired(db, workspace_id, token_var_path, &client.token).await
-                {
-                    tracing::warn!(
-                        "Failed to refresh token for MCP resource {}: {}. Proceeding with possibly expired token.",
-                        resource_name, e
-                    );
-                }
-                Some(
-                    client
-                        .get_variable_value(token_var_path)
-                        .await
-                        .map_err(|e| {
-                            Error::internal_err(format!(
-                                "Failed to resolve token variable {} for MCP resource {}: {}",
-                                token_var_path, resource_name, e
-                            ))
-                        })?,
-                )
-            }
-        } else {
-            None
+        let (mcp_resource, token) = match config.passed {
+            Some((input, value)) => passed_mcp_resource(input, value)?,
+            None => read_mcp_resource(db, workspace_id, client, path).await?,
         };
-
-        // A URL can carry the server's key, so it goes through the same
-        // permissioned path as the token.
-        if let Some(var_path) = mcp_resource.url.strip_prefix("$var:") {
-            mcp_resource.url = client.get_variable_value(var_path).await.map_err(|e| {
-                Error::internal_err(format!(
-                    "Failed to resolve variable {} for the url of MCP resource {}: {}",
-                    var_path, resource_name, e
-                ))
-            })?;
-        }
-
-        // Header secrets go through the same permissioned path as the token.
-        for (name, value) in mcp_resource.headers.iter_mut().flatten() {
-            if let Some(var_path) = value.strip_prefix("$var:") {
-                *value = client.get_variable_value(var_path).await.map_err(|e| {
-                    Error::internal_err(format!(
-                        "Failed to resolve variable {} for header {} of MCP resource {}: {}",
-                        var_path, name, resource_name, e
-                    ))
-                })?;
-            }
-        }
+        let resource_name = mcp_resource.name.clone();
 
         // Create new MCP client for this execution
         tracing::debug!("Creating fresh MCP client for {}", resource_name);
@@ -774,6 +709,119 @@ pub async fn load_mcp_tools(
     }
 
     Ok((mcp_clients, all_mcp_tools))
+}
+
+/// The MCP resource a run passed in the step input `input`, and its token.
+///
+/// It arrives resolved: a `$res:` the run passed was read as the caller before the job started,
+/// so nothing in it is resolved again here. Resolving a `$var:` left in it as the job would let a
+/// caller of an agent that runs as someone else read that identity's secrets.
+#[cfg(feature = "mcp")]
+fn passed_mcp_resource(
+    input: String,
+    value: Option<serde_json::Value>,
+) -> Result<(McpResource, Option<String>), Error> {
+    let missing = || {
+        Error::BadRequest(format!(
+            "This agent uses your own MCP server: pass an MCP resource in the `{input}` input"
+        ))
+    };
+    let mut resource = match value {
+        Some(v @ serde_json::Value::Object(_)) => serde_json::from_value::<McpResource>(v)
+            .map_err(|e| {
+                Error::BadRequest(format!("The `{input}` input is not an MCP resource: {e}"))
+            })?,
+        // A path that stayed a string was not resolved: the caller cannot read it.
+        Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            return Err(Error::BadRequest(format!(
+                "The MCP resource passed in `{input}` could not be read: {s}"
+            )))
+        }
+        _ => return Err(missing()),
+    };
+    // Its own name differs from caller to caller: the tools are named after the input so that
+    // approvals and the include list match whoever runs the agent.
+    resource.name = input;
+    let token = resource.token.take().filter(|t| !t.is_empty());
+    Ok((resource, token))
+}
+
+/// The MCP resource a tool names, read as the job, and its token.
+#[cfg(feature = "mcp")]
+async fn read_mcp_resource(
+    db: &DB,
+    workspace_id: &str,
+    client: &AuthedClient,
+    path: &str,
+) -> Result<(McpResource, Option<String>), Error> {
+    // Load the resource through the job's permissioned (RLS + scope) path so
+    // a flow author cannot make the agent use an MCP resource their identity
+    // is not allowed to read (resources:read:{path}). Reading through the raw
+    // db pool here would bypass the authorization enforced by the regular MCP
+    // tools API (get_mcp_tools) and act as a confused deputy.
+    let mut mcp_resource = client
+        .get_resource_value::<McpResource>(path)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to load MCP resource {}: {}", path, e)))?;
+
+    let resource_name = mcp_resource.name.clone();
+
+    // Resolve the token through the job's permissioned (RLS + audit) path so
+    // the AI agent cannot exfiltrate a secret its identity is not allowed to
+    // read by pointing an MCP resource's token at it.
+    let token = if let Some(ref token_path) = mcp_resource.token {
+        let token_var_path = token_path.trim_start_matches("$var:");
+        if token_var_path.trim().is_empty() {
+            None
+        } else {
+            // Refresh first (best-effort) so the value we read is current.
+            if let Err(e) =
+                refresh_token_if_expired(db, workspace_id, token_var_path, &client.token).await
+            {
+                tracing::warn!(
+                    "Failed to refresh token for MCP resource {}: {}. Proceeding with possibly expired token.",
+                    resource_name, e
+                );
+            }
+            Some(
+                client
+                    .get_variable_value(token_var_path)
+                    .await
+                    .map_err(|e| {
+                        Error::internal_err(format!(
+                            "Failed to resolve token variable {} for MCP resource {}: {}",
+                            token_var_path, resource_name, e
+                        ))
+                    })?,
+            )
+        }
+    } else {
+        None
+    };
+
+    // A URL can carry the server's key, so it goes through the same
+    // permissioned path as the token.
+    if let Some(var_path) = mcp_resource.url.strip_prefix("$var:") {
+        mcp_resource.url = client.get_variable_value(var_path).await.map_err(|e| {
+            Error::internal_err(format!(
+                "Failed to resolve variable {} for the url of MCP resource {}: {}",
+                var_path, resource_name, e
+            ))
+        })?;
+    }
+
+    // Header secrets go through the same permissioned path as the token.
+    for (name, value) in mcp_resource.headers.iter_mut().flatten() {
+        if let Some(var_path) = value.strip_prefix("$var:") {
+            *value = client.get_variable_value(var_path).await.map_err(|e| {
+                Error::internal_err(format!(
+                    "Failed to resolve variable {} for header {} of MCP resource {}: {}",
+                    var_path, name, resource_name, e
+                ))
+            })?;
+        }
+    }
+    Ok((mcp_resource, token))
 }
 
 /// Execute an MCP tool by routing the call to the appropriate MCP client

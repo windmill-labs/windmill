@@ -33,6 +33,9 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import { hasListedMcpTools, rememberListedMcpTools } from './mcpToolsConsent'
+	import { getAllModules } from '../flowExplorer'
+	import { logFeatureUsage } from '$lib/utils/featureUsage'
+	import { mcpInputName, mcpPassedInputs, wireMcpInputs } from '../mcpPassedInputs'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -104,6 +107,26 @@
 		}
 	})
 
+	/** Takes the server from a step input, wired to a flow input of the same name, so each person
+	 *  running the agent passes their own. The step is the one holding this tool, nested agents
+	 *  aside: their inputs are filled by the agent using them. */
+	function setPassed(on: boolean) {
+		if (!on) {
+			delete tool.value.input
+			return
+		}
+		const flowStore = flowEditorContext?.flowStore
+		const owner = getAllModules(flowStore?.val?.value?.modules ?? []).find(
+			(m) => m.value.type === 'aiagent' && m.value.tools?.some((t) => t.id === tool.id)
+		)
+		const taken = owner?.value.type === 'aiagent' ? mcpPassedInputs(owner.value.tools) : []
+		tool.value.input = mcpInputName(tool.value.resource_path, taken)
+		logFeatureUsage('ai_agent', 'mcp_per_user')
+		if (flowStore && owner?.value.type === 'aiagent') {
+			wireMcpInputs(flowStore.val, owner.value.input_transforms, [tool])
+		}
+	}
+
 	async function handleOAuthConnected(resourcePath: string, resourceName: string) {
 		await resourcePicker?.refreshResources()
 		allowListing(resourcePath)
@@ -135,6 +158,25 @@
 		{/if}
 
 		{#if resourcePath?.length > 0}
+			<div class="flex flex-col gap-1">
+				<Toggle
+					size="xs"
+					textClass="text-xs font-normal text-primary"
+					disabled={noEditor}
+					bind:checked={() => !!tool.value.input, setPassed}
+					options={{
+						right: 'Each user connects their own server',
+						rightTooltip:
+							'Runs take the MCP server as an input, so whoever runs the agent acts with their own credentials. The resource above only lists the tools here.'
+					}}
+				/>
+				{#if tool.value.input}
+					<span class="text-2xs text-secondary">
+						Passed in the input <code>{tool.value.input}</code>, which the run form and the chat ask
+						for.
+					</span>
+				{/if}
+			</div>
 			<div class="w-full">
 				<Label label="Summary">
 					<input
