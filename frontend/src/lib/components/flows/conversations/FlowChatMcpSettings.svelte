@@ -33,7 +33,7 @@
 		return typeof value === 'string' && value ? value.replace(/^\$res:/, '') : undefined
 	}
 
-	// The reader's own server is picked for them, and shown, so a turn never fails for want of one.
+	// The reader's own server is picked for them, and shown on the chip.
 	$effect(() => {
 		const paths = servers.current
 		if (!paths) return
@@ -43,7 +43,9 @@
 		}
 	})
 
-	function items(name: string): Item[] {
+	// Re-listed on each open: a server connected from the link below is in another tab.
+	async function items(name: string): Promise<Item[]> {
+		await servers.refetch()
 		const current = pathOf(values[name])
 		return [
 			...(servers.current ?? []).map((path) => ({
@@ -54,7 +56,7 @@
 			{
 				displayName: 'Connect an MCP server',
 				icon: Plus,
-				href: `${base}/resources?connect_mcp=true`,
+				href: `${base}/resources?connect_mcp=true${workspace ? `&workspace=${encodeURIComponent(workspace)}` : ''}`,
 				hrefTarget: '_blank' as const
 			}
 		]

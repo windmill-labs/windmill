@@ -48,11 +48,11 @@ describe('mcpPassedInputs', () => {
 		expect(shared.schema?.properties.gh_mcp.format).toBe('resource-mcp')
 	})
 
-	it('preselects the reader own server, else the only one', () => {
+	it('preselects only the reader own server named like the input', () => {
 		const paths = ['u/admin/gh', 'u/alice/a', 'u/alice/gh', 'f/x/gh']
 		expect(preferredMcpResource(paths, 'alice', 'gh')).toBe('u/alice/gh')
-		expect(preferredMcpResource(paths, 'alice', 'other')).toBe('u/alice/a')
-		expect(preferredMcpResource(paths, 'bob', 'gh')).toBeUndefined()
-		expect(preferredMcpResource(['f/x/gh'], 'bob', 'gh')).toBe('f/x/gh')
+		expect(preferredMcpResource(paths, 'alice', 'gh_mcp')).toBe('u/alice/gh')
+		expect(preferredMcpResource(paths, 'alice', 'other')).toBeUndefined()
+		expect(preferredMcpResource(['f/x/gh'], 'bob', 'gh')).toBeUndefined()
 	})
 })

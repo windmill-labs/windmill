@@ -50,20 +50,18 @@ export function mcpSchemaInputs(schema: Record<string, any> | undefined): string
 }
 
 /**
- * The MCP server to preselect for `username` in `input`: their own, the one named like the input
- * first (the input is named after the author's server), else the only one they can see.
+ * The MCP server to preselect for `username` in `input`: only their own one named like the input,
+ * which is named after the author's server. Any other could be someone else's credentials or
+ * another service, so the reader picks it themselves.
  */
 export function preferredMcpResource(
 	paths: string[],
 	username: string | undefined,
 	input: string
 ): string | undefined {
-	const own = username ? paths.filter((p) => p.startsWith(`u/${username}/`)) : []
-	return (
-		own.find((p) => p.split('/').pop() === input) ??
-		own[0] ??
-		(paths.length === 1 ? paths[0] : undefined)
-	)
+	if (!username) return undefined
+	const names = [input, input.replace(/_mcp$/, '')]
+	return paths.find((p) => names.some((n) => p === `u/${username}/${n}`))
 }
 
 /** `schema` with a required MCP resource property for each of `inputs` it lacks. */

@@ -414,6 +414,7 @@
 			: undefined}
 		placeholder="Send a message to run the {subject}"
 		disabled={deploymentInProgress || !!modelGap || !!wrongKindReason}
+		sendBlockedReason={mcpMissing ? 'Pick your MCP server to send' : undefined}
 		disabledMessage={deploymentInProgress
 			? 'Deployment in progress'
 			: (modelGap ?? wrongKindReason ?? '')}
