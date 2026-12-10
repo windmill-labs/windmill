@@ -90,7 +90,10 @@ export function unwireMcpInput(
 	const t = inputTransforms[input]
 	if (t?.type !== 'javascript' || t.expr !== expr) return
 	delete inputTransforms[input]
-	if (JSON.stringify(flow.value?.modules ?? []).includes(expr)) return
+	const used = new RegExp(
+		`flow_input\\s*(\\.\\s*${input}\\b|\\[\\s*\\\\?["'\`]${input}\\\\?["'\`])`
+	)
+	if (used.test(JSON.stringify(flow.value?.modules ?? []))) return
 	const schema = flow.schema
 	if (schema?.properties?.[input]?.format !== 'resource-mcp') return
 	delete schema.properties[input]

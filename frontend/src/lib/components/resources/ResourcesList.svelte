@@ -363,6 +363,7 @@
 
 	async function loadResourcesAndCounts(): Promise<void> {
 		loadResourceCounts()
+		if (tab == 'mcp') loadMcp()
 		await loadResources()
 	}
 

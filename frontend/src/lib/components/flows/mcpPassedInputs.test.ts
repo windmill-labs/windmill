@@ -30,5 +30,16 @@ describe('mcpPassedInputs', () => {
 		expect(transforms.gh_mcp).toBeUndefined()
 		expect(flow.schema?.properties.gh_mcp).toBeUndefined()
 		expect(flow.schema?.required).toEqual([])
+
+		wireMcpInputs(flow, transforms, tools)
+		const shared = {
+			...flow,
+			value: {
+				modules: [{ input_transforms: { x: { type: 'javascript', expr: 'flow_input["gh_mcp"]' } } }]
+			}
+		}
+		unwireMcpInput(shared, transforms, 'gh_mcp')
+		expect(transforms.gh_mcp).toBeUndefined()
+		expect(shared.schema?.properties.gh_mcp.format).toBe('resource-mcp')
 	})
 })
