@@ -49,10 +49,7 @@ export function saveFlowChatInputs(
 	}
 }
 
-/** A first message a link carries: `?message=` puts it in the composer, `&send=true` sends it. */
-export type LinkedMessage = { text: string; send: boolean }
-
-export function linkedMessage(url: URL): LinkedMessage | undefined {
-	const text = url.searchParams.get('message')?.trim()
-	return text ? { text, send: url.searchParams.get('send') === 'true' } : undefined
+/** A first message a link carries in `?message=`, for the reader to send from the composer. */
+export function linkedMessage(url: URL): string | undefined {
+	return url.searchParams.get('message')?.trim() || undefined
 }

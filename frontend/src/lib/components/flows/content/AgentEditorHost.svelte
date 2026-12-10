@@ -5,7 +5,6 @@
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import { Alert, Button, Tab, Tabs } from '$lib/components/common'
 	import FlowChat from '../conversations/FlowChat.svelte'
-	import type { LinkedMessage } from '../conversations/flowChatProps'
 	import {
 		AGENT_CHAT_SCHEMA,
 		agentChatFlow,
@@ -77,7 +76,7 @@
 		/** A chat conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
 		/** A first message for the chat, as a link carries it. */
-		openMessage?: LinkedMessage
+		openMessage?: string
 		/** Takes a view's run once it has started, instead of opening its run page: for a host that
 		 *  is not the app's top-level route (a session tab), or a call waiting on that run. */
 		onRunStarted?: (jobId: string, args: Record<string, any>) => void

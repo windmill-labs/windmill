@@ -11,19 +11,14 @@
 	} from 'windmill-chat'
 	import FlowConversationsSidebar from './FlowConversationsSidebar.svelte'
 	import FlowChatInterface from './FlowChatInterface.svelte'
-	import { getContext, tick, untrack } from 'svelte'
+	import { getContext, untrack } from 'svelte'
 	import { afterNavigate, goto } from '$app/navigation'
 	import { page } from '$app/state'
 	import type { FlowEditorContext } from '../types'
 	import { ApiError, type FlowModule } from '$lib/gen'
 	import { FlowChatPool, type FlowChatPoolState } from './flowChatPool'
 	import { FlowChatViewHost, type ComposerAttachment } from './flowChatViewHost.svelte'
-	import {
-		FRAME_CLASS,
-		loadFlowChatInputs,
-		type ChatFrame,
-		type LinkedMessage
-	} from './flowChatProps'
+	import { FRAME_CLASS, loadFlowChatInputs, type ChatFrame } from './flowChatProps'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -72,8 +67,8 @@
 		composerSettings?: import('svelte').Snippet
 		/** A conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
-		/** A first message, as a link carries it, for the chat shown once it is up. */
-		openMessage?: LinkedMessage
+		/** A first message, as a link carries it, put in the composer of the chat shown. */
+		openMessage?: string
 		/** Pinned at the foot of the conversations sidebar. */
 		sidebarFooter?: import('svelte').Snippet<[{ expanded: boolean }]>
 	}
@@ -184,7 +179,11 @@
 		// navigation below follows it instead.
 		const linked = untrack(() => openConversation)
 		if (linked) createdPool.select(linked)
-		untrack(() => takeLinkedMessage(createdPool, linked))
+		// Kept for the pool rebuilt when the license arrives, by which time the URL has dropped it.
+		const key = `${ws}:${flowPath}`
+		const text = untrack(() => openMessage) ?? (kept?.key === key ? kept.text : undefined)
+		kept = text ? { key, text } : undefined
+		if (text) untrack(() => prefillLinked(createdPool, text))
 		listChat = createdList
 		pool = createdPool
 		return () => {
@@ -195,30 +194,15 @@
 		}
 	})
 
-	// The URL drops it once taken, so neither a reload nor a remount takes it again.
-	// ponytail: a pool rebuilt after that (an EE license arriving late on a cold load) shows a new
-	// chat without it; carry it over the rebuild if that race shows up.
-	function takeLinkedMessage(
+	let kept: { key: string; text: string } | undefined
+	function prefillLinked(
 		created: FlowChatPool<FlowChatViewHost, ComposerAttachment>,
-		conversationId: string | undefined
+		text: string
 	) {
-		const message = openMessage
-		if (!message) return
-		const { chat, host } = created.get(created.getState().shownKey)!
-		if (!message.send) host.prefill(message.text)
-		// Sent once its panel is mounted, which hands it the inputs and model to run with, and once
-		// a linked conversation's history is in, which would otherwise replace it. A send refused
-		// then (no model yet, say) leaves the message in the composer.
-		else
-			void Promise.all([
-				tick(),
-				conversationId && chat.selectConversation(conversationId).catch(() => {})
-			]).then(() => {
-				if (pool === created) void host.sendRequest({ instructions: message.text })
-			})
+		created.get(created.getState().shownKey)!.host.prefill(text)
+		if (!page.url.searchParams.has('message')) return
 		const url = new URL(page.url)
 		url.searchParams.delete('message')
-		url.searchParams.delete('send')
 		// Not `replaceState`, which leaves `page.url` as it was for the route to read again.
 		void goto(url, { replaceState: true, keepFocus: true, noScroll: true })
 	}
@@ -235,7 +219,8 @@
 		// Into a new chat unless the link names one, as when the message opens the page.
 		if (openMessage && nav.type !== 'enter' && nav.from?.url.pathname === nav.to?.url.pathname) {
 			if (!linked) pool.newChat()
-			takeLinkedMessage(pool, linked)
+			kept = { key: `${workspace}:${path}`, text: openMessage }
+			prefillLinked(pool, openMessage)
 		}
 	})
 
