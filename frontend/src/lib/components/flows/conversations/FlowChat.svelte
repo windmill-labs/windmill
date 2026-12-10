@@ -111,16 +111,18 @@
 
 	// The message is the `user_message` input, so a link carries it in the fragment as it carries
 	// any run input, JSON-encoded as the run form writes it (plain text is taken too). Put in the
-	// composer for the reader to send, again in each pool the chat is rebuilt into.
+	// composer for the reader to send, again in each pool the chat is rebuilt into. `page.url`
+	// keeps the link's fragment when the run form rewrites it with `replaceState`.
 	$effect(() => {
 		const created = pool
 		const raw = new URLSearchParams(page.url.hash.slice(1)).get('user_message')
 		if (!created || !raw) return
-		let text: unknown = raw
+		let text = raw
 		try {
-			text = JSON.parse(raw)
+			const parsed = JSON.parse(raw)
+			if (typeof parsed === 'string') text = parsed
 		} catch {}
-		if (typeof text !== 'string' || !text.trim()) return
+		if (!text.trim()) return
 		untrack(() => {
 			if (openConversation) created.select(openConversation)
 			else created.newChat()
