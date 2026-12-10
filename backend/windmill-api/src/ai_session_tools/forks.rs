@@ -35,20 +35,27 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
 }
 
 /// The fork's workspace id: the API requires the `wm-fork-` prefix, which a model told to pick
-/// a short name tends to leave out.
-fn fork_workspace_id(id: &str) -> String {
-    if id.starts_with(WM_FORK_PREFIX) {
+/// a short name tends to leave out. Held to the ids the session's tools can call into: the API
+/// also takes a `.`, which would leave a fork no tool could then reach or delete.
+fn fork_workspace_id(id: &str) -> Result<String, String> {
+    let id = if id.starts_with(WM_FORK_PREFIX) {
         id.to_string()
     } else {
         format!("{WM_FORK_PREFIX}{id}")
+    };
+    if id.len() == WM_FORK_PREFIX.len() || !super::is_plain_workspace_id(&id) {
+        return Err(format!(
+            "\"{id}\" is not a usable fork id: use letters, digits, '-' and '_' only."
+        ));
     }
+    Ok(id)
 }
 
 /// The fork's git branch first, as the fork page and the CLI do: it is validated against the
 /// same rules, so a refused fork leaves no branch, and once it exists the fork's deploys are
 /// pushed to it.
 async fn create_fork(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
-    let fork_id = fork_workspace_id(str_arg(args, "fork_id")?);
+    let fork_id = fork_workspace_id(str_arg(args, "fork_id")?)?;
     let name = opt_str_arg(args, "name")
         .filter(|n| !n.trim().is_empty())
         .map(str::to_string)
@@ -236,8 +243,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fork_id_gets_the_prefix_once() {
-        assert_eq!(fork_workspace_id("billing"), "wm-fork-billing");
-        assert_eq!(fork_workspace_id("wm-fork-billing"), "wm-fork-billing");
+    fn a_fork_id_gets_the_prefix_once_and_stays_reachable() {
+        assert_eq!(fork_workspace_id("billing").unwrap(), "wm-fork-billing");
+        assert_eq!(
+            fork_workspace_id("wm-fork-billing").unwrap(),
+            "wm-fork-billing"
+        );
+        for refused in ["billing.v2", "", "wm-fork-", "a/b"] {
+            assert!(fork_workspace_id(refused).is_err(), "{refused}");
+        }
     }
 }
