@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { WorkspaceService } from '$lib/gen'
+	import { GitSyncService, WorkspaceService, type BranchPullRequest } from '$lib/gen'
+	import { logForkGit } from '$lib/forkPullRequests'
 	import { sendUserToast } from '$lib/toast'
 	import { clearStores, switchWorkspace } from '$lib/storeUtils'
 	import { goto } from '$lib/navigation'
@@ -19,9 +20,17 @@
 		dropOnDelete: boolean
 	}
 
+	type ForkBranch = { branch: string; prState: BranchPullRequest['state'] | undefined }
+
 	let open = $state(false)
 	let forkedDatatables: ForkedDatatable[] = $state([])
 	let deleteForkedChildren = $state(false)
+	let forkBranches: ForkBranch[] = $state([])
+	let deleteBranches = $state(false)
+	// Deleting the head branch closes its PR, so a PR still under review is called out.
+	const openPrBranches = $derived(
+		forkBranches.filter((b) => b.prState === 'open' || b.prState === 'draft')
+	)
 
 	const forkedDescendants = $derived(
 		$workspaceStore ? findWorkspaceDescendants($workspaceStore, $userWorkspaces ?? []) : []
@@ -62,10 +71,55 @@
 	// Load the fork's datatables, then open the confirm modal. The caller only
 	// surfaces the affordance for forked workspaces; the modal also self-guards
 	// its markup on `currentWsIsFork` below.
+	async function loadForkBranches() {
+		if (!$workspaceStore) return
+		try {
+			const repos = await GitSyncService.listForkPullRequests({ workspace: $workspaceStore })
+			forkBranches = repos
+				.filter((r) => !r.error && r.branch)
+				// The host lists the most recently updated first.
+				.map((r) => ({ branch: r.branch, prState: r.pull_requests[0]?.state }))
+		} catch {
+			forkBranches = []
+		}
+	}
+
 	export async function openModal() {
-		await loadForkedDatatables()
+		await Promise.all([loadForkedDatatables(), loadForkBranches()])
 		deleteForkedChildren = false
+		// Offered by default only once the work has landed.
+		deleteBranches = forkBranches.length > 0 && forkBranches.every((b) => b.prState === 'merged')
 		open = true
+	}
+
+	/** False when a branch could not be deleted: the fork is kept so the delete can be retried. */
+	async function deleteBranchesFirst(
+		workspace: string,
+		telemetryWorkspace: string | undefined
+	): Promise<boolean> {
+		try {
+			const results = await GitSyncService.deleteForkBranch({ workspace })
+			const failed = results.filter((r) => r.error)
+			for (const r of results.filter((r) => r.deleted)) {
+				if (!telemetryWorkspace) continue
+				logForkGit(
+					telemetryWorkspace,
+					'branch_delete',
+					forkBranches.find((b) => b.branch === r.branch)?.prState ?? 'none'
+				)
+			}
+			if (failed.length > 0) {
+				sendUserToast(
+					`The fork was not deleted: ${failed.map((r) => `${r.git_repo_resource_path}: ${r.error}`).join('; ')}`,
+					true
+				)
+				return false
+			}
+			return true
+		} catch (err) {
+			sendUserToast(`The fork was not deleted: could not delete its git branch: ${err}`, true)
+			return false
+		}
 	}
 
 	async function deleteFork() {
@@ -76,6 +130,16 @@
 		const parentId = $userWorkspaces.find((w) => w.id === workspace)?.parent_workspace_id
 		const parentStillAccessible = !!(parentId && $userWorkspaces.find((w) => w.id === parentId))
 		const dbsToDrop = forkedDatatables.filter((dt) => dt.dropOnDelete).map((dt) => dt.name)
+
+		// First: once the fork is gone, nothing can reach the credential that deletes its branch.
+		// The usage event is sent through the parent: the batch flushes after the fork is deleted.
+		if (
+			deleteBranches &&
+			forkBranches.length > 0 &&
+			!(await deleteBranchesFirst(workspace, (parentStillAccessible && parentId) || undefined))
+		) {
+			return
+		}
 
 		if (dbsToDrop.length > 0) {
 			const errors = await WorkspaceService.dropForkedDatatableDatabases({
@@ -197,6 +261,34 @@
 							<li class="font-mono truncate" title={child.id}>{child.id}</li>
 						{/each}
 					</ul>
+				</div>
+			{/if}
+			{#if forkBranches.length > 0}
+				<div class="border rounded-md divide-y">
+					<div class="px-4 py-2 flex items-center justify-between gap-2">
+						<div class="flex flex-col min-w-0">
+							<span class="text-xs font-semibold text-secondary">Git branch</span>
+							{#each forkBranches as b}
+								<span class="text-3xs text-hint font-mono truncate" title={b.branch}
+									>{b.branch}</span
+								>
+								<span class="text-3xs text-hint">
+									{b.prState ? `Pull request ${b.prState}` : 'No pull request'}
+								</span>
+							{/each}
+						</div>
+						<Toggle
+							class="shrink-0"
+							size="xs"
+							bind:checked={deleteBranches}
+							options={{ right: 'Also delete branch' }}
+						/>
+					</div>
+					{#if deleteBranches && openPrBranches.length > 0}
+						<div class="px-4 py-2 text-3xs text-orange-600 dark:text-orange-400">
+							Its pull request is still {openPrBranches[0].prState}: deleting the branch closes it.
+						</div>
+					{/if}
 				</div>
 			{/if}
 			{#if forkedDatatables.length > 0}

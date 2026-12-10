@@ -265,6 +265,18 @@ pub fn parse_fork_branch(branch: &str) -> Option<(&str, &str)> {
     Some((base, suffix))
 }
 
+/// The branch a fork or dev workspace deploys to when not in promotion mode: a dev
+/// workspace's environment-label branch, else `wm-fork/<base>/<suffix>`, where a
+/// generated fork drops its `wm-fork-` id prefix. Must agree with the hub script's
+/// `forkBranchName`, which pushes the branch this names.
+pub fn fork_deploy_branch(w_id: &str, base: &str, dev_workspace_label: Option<&str>) -> String {
+    if let Some(label) = dev_workspace_label {
+        return dev_workspace_branch(Some(label));
+    }
+    let suffix = w_id.strip_prefix(WM_FORK_PREFIX).unwrap_or(w_id);
+    format!("wm-fork/{base}/{suffix}")
+}
+
 /// Workspace ids that could own a fork branch with this suffix: a generated fork
 /// (`wm-fork-<suffix>`, whose branch strips the id prefix) or a dev workspace
 /// (prefix-less id used verbatim). Ordered generated-fork first so an ambiguous
@@ -4474,6 +4486,22 @@ mod tests {
         assert_eq!(parse_fork_branch("wm-fork/main/"), None);
         assert_eq!(parse_fork_branch("wm-fork//abc"), None);
         assert_eq!(parse_fork_branch("wm_deploy/main/abc"), None);
+    }
+
+    #[test]
+    fn test_fork_deploy_branch_round_trips() {
+        let b = fork_deploy_branch("wm-fork-abc", "release/v2", None);
+        assert_eq!(b, "wm-fork/release/v2/abc");
+        assert_eq!(parse_fork_branch(&b), Some(("release/v2", "abc")));
+        assert_eq!(
+            fork_deploy_branch("mydev", "main", None),
+            "wm-fork/main/mydev"
+        );
+        assert_eq!(
+            fork_deploy_branch("mydev", "main", Some("staging")),
+            "staging"
+        );
+        assert_eq!(fork_deploy_branch("mydev", "main", Some("")), "dev");
     }
 
     #[test]
