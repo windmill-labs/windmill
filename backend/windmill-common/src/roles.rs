@@ -74,8 +74,9 @@ impl HubAllowance {
         matches!(self, Self::List(l) if l.values().all(|a| *a == HubAccess::None))
     }
 
-    /// Whether a Hub script of integration `app` is allowed, as [`crate::jobs::HubNaming::check`]
-    /// decides it apart from approval. A script the Hub does not flag read-only can write.
+    /// Whether a Hub script of integration `app` is allowed, approval aside: the rule
+    /// [`crate::jobs::HubNaming::check`] enforces at save. A script the Hub does not flag
+    /// read-only can write.
     pub fn allows(&self, app: &str, read_only: bool) -> bool {
         match self.get(&app.to_lowercase()) {
             Some(HubAccess::Write) => true,

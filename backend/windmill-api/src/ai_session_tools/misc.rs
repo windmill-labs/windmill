@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use futures::future::join_all;
 use serde_json::{json, Map, Value};
-use windmill_common::roles::{caller_capabilities, caller_hub_allowance, HubAllowance};
+use windmill_common::roles::{caller_capabilities, caller_hub_allowance, HubAccess, HubAllowance};
 use windmill_common::utils::HTTP_CLIENT;
 
 use super::chat::Effect;
@@ -219,13 +219,23 @@ async fn search_hub_scripts(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     }
     let allowance = hub_allowance(ctx).await?;
     if allowance.as_ref().is_some_and(HubAllowance::is_empty) {
-        return Ok(NO_HUB_ALLOWED.to_string());
+        return Ok(json!({ "results": [], "message": NO_HUB_ALLOWED }).to_string());
     }
     let mut app_param = app
         .map(|app| format!("&app={}", enc(app)))
         .unwrap_or_default();
     if let Some(allowance) = allowance.as_ref().filter(|a| **a != HubAllowance::All) {
-        let allowed = serde_json::to_string(allowance).map_err(|e| e.to_string())?;
+        // Only the listed integration's entry: a browse forwards `allowed` to the Hub in its
+        // URL, and a long list passes the Hub proxy's 8 KB limit (414).
+        let allowed = match app {
+            Some(app) => {
+                let app = app.to_lowercase();
+                let level = allowance.get(&app).unwrap_or(HubAccess::None);
+                json!(HashMap::from([(app, level)]))
+            }
+            None => json!(allowance),
+        }
+        .to_string();
         app_param.push_str(&format!("&allowed={}", enc(&allowed)));
     }
     // Listing an integration goes through the top-scripts endpoint: it applies no

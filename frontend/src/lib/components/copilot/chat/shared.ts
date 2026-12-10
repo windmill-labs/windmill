@@ -1989,7 +1989,7 @@ export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 			return 'Pass query (what the script should do), integration (a slug to list), or both.'
 		}
 		const picks = hubPicksIn(workspace)
-		if (!picks.hub) return NO_HUB_ALLOWED
+		if (!picks.hub) return JSON.stringify({ results: [], message: NO_HUB_ALLOWED })
 		const allowed = await sentAllowed(picks.allowed)
 		const subject = query ? `"${query}"` : `the ${app} integration`
 		toolCallbacks.setToolStatus(toolId, { content: `Searching hub scripts for ${subject}...` })
