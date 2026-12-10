@@ -61,10 +61,12 @@ export function useSessionDraftCounts(getSessions: () => Session[]) {
 		}
 		window.addEventListener('focus', bump)
 		document.addEventListener('visibilitychange', bump)
-		// Autosaves fire on every edit: only a draft the list lacks changes a count.
+		// Autosaves fire on every edit: only a draft appearing in or leaving the list changes a count.
 		const off = UserDraftDbSyncer.onAnySaved((e) => {
 			const list = lists.get(e.workspace)
-			if (list && !list.some((d) => d.kind === e.itemKind && d.path === e.path)) bump()
+			if (!list) return
+			const listed = list.some((d) => d.kind === e.itemKind && d.path === e.path)
+			if (listed === e.deleted) bump()
 		})
 		return () => {
 			clearTimeout(pending)
