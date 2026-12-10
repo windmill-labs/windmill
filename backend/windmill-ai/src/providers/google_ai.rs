@@ -809,6 +809,8 @@ mod tests {
             vertex_workload_identity: None,
             platform,
             custom_headers: HashMap::new(),
+            request_overrides: Default::default(),
+            windmill_ai_proxy: false,
         }
     }
 

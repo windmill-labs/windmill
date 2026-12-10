@@ -35,7 +35,8 @@
 		type Schedule
 	} from '$lib/gen'
 	import { emptyString, formatCron, sendUserToast, cronV1toV2 } from '$lib/utils'
-	import { useEditRights, useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { useEditRights } from '$lib/operatorWriteRights'
+	import { useHubPicks } from '$lib/hubPicks'
 	import Section from '$lib/components/Section.svelte'
 	import { List, Loader2, AlertTriangle } from 'lucide-svelte'
 	import autosize from '$lib/autosize'
@@ -132,7 +133,7 @@
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const wsId = $derived($operatingWorkspace)
-	const roleCaps = useRoleCapabilities()
+	const hubPicks = useHubPicks()
 	// `undefined` while the lookup is in flight or after it failed; the checks below then
 	// refuse rather than fall back to rights that belong to another workspace.
 	const acting = useActingUser(() => wsId)
@@ -756,7 +757,7 @@
 							initialPath={initialScriptPath}
 							kinds={['script']}
 							allowFlow={true}
-							allowHub={$roleCaps.code}
+							allowHub={$hubPicks.hub}
 							allowRefresh={can_write}
 							bind:itemKind
 							bind:scriptPath={script_path}

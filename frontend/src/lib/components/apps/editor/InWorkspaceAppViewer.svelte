@@ -29,6 +29,18 @@
 	import { setOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
+	import { embedTokenQuery, type EmbedTokenOpts } from './publicAppApi'
+	import { openBeside } from '$lib/components/sessions/sessionMode.svelte'
+	import { onDestroy } from 'svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
+	import {
+		appIconFaviconHref,
+		asAppIcon,
+		asAppIconRef,
+		type AppIcon
+	} from '$lib/components/apps/appIcon'
+	import { resetFavicon, setFavicon } from '$lib/favicon'
+	import { appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 
 	let {
 		workspace,
@@ -44,10 +56,10 @@
 		 * renders this inside something else — a session's preview panel, whose band names the
 		 * session — leaves it false, and the app keeps its Edit over its own canvas. */
 		ownsPageHeader?: boolean
-		/** Handle Edit in place instead of following `editHref`. An AI session shows
-		 * this viewer inside a preview tab, where a plain link would navigate the whole
-		 * page out of the session rather than flipping the tab to its editor. */
-		onEdit?: () => void
+		/** Handle Edit in place instead of following `editHref`, which it is passed, since
+		 * low-code and raw apps have different editors. An AI session shows this viewer inside a
+		 * preview tab, where a plain link would navigate the whole page out of the session. */
+		onEdit?: (editHref: string) => void
 		/** How the load ended, for a host that renders its own state around this viewer.
 		 * A 403 is deliberately neither: the app exists, this member just cannot open it. */
 		onLoadState?: (state: 'loaded' | 'not_found') => void
@@ -89,6 +101,24 @@
 	let executionMode = $state<string | undefined>(undefined)
 	/** From the lite read too: a sandboxed low-code app never fills `app`. */
 	let summary = $state<string | undefined>(undefined)
+	let icon = $state.raw<AppIcon | undefined>(undefined)
+
+	// The tab shows the app's icon while this viewer owns the page; an app without one keeps
+	// Windmill's.
+	let faviconShown = false
+	let destroyed = false
+	async function showIconInTab(next: AppIcon | undefined) {
+		const href = next ? await appIconFaviconHref(next, workspace, path) : undefined
+		// A later load, or leaving the page, settles the tab instead.
+		if (destroyed || next !== icon) return
+		if (href) setFavicon(href)
+		else if (faviconShown) resetFavicon()
+		faviconShown = !!href
+	}
+	onDestroy(() => {
+		destroyed = true
+		if (faviconShown) resetFavicon()
+	})
 	let editHref = $derived(`/${isRawApp ? 'apps_raw' : 'apps'}/edit/${path}?nodraft=true`)
 	let refresh: (() => void) | undefined
 
@@ -119,12 +149,12 @@
 	const menuHidden = $derived(isMenuHidden(page.url))
 
 	// Embedder side: mint a scoped embed token (by path) from the member's session.
-	async function fetchEmbedToken(opts?: { sdkConsent?: boolean }): Promise<{ token?: string }> {
+	async function fetchEmbedToken(opts?: EmbedTokenOpts): Promise<{ token?: string }> {
 		const headers: Record<string, string> = {}
 		if (typeof OpenAPI.TOKEN === 'string' && OpenAPI.TOKEN) {
 			headers['Authorization'] = `Bearer ${OpenAPI.TOKEN}`
 		}
-		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
+		const consent = embedTokenQuery(opts)
 		const url = `${OpenAPI.BASE}/w/${encodePathParam('workspace', workspace)}/apps/embed_token/p/${encodePathParam('path', path)}${consent}`
 		const res = await fetch(url, { headers })
 		if (!res.ok) {
@@ -194,18 +224,23 @@
 			isRawApp = !!lite?.raw_app
 			executionMode = lite?.policy?.execution_mode ?? lite?.execution_mode
 			summary = lite?.summary || undefined
+			icon = asAppIcon(lite?.icon)
+			if (ownsPageHeader) void showIconInTab(icon)
 			// Only the route's own page is a visit; a session's preview tab opens it on its own.
 			if (ownsPageHeader && recordVisit) {
 				recentItems.record(workspace, {
 					kind: isRawApp ? 'raw_app' : 'app',
 					path: appPerms.path,
 					summary,
+					icon: asAppIconRef(lite?.icon),
 					via: 'view'
 				})
 			}
 		} catch (_) {
 			appPerms = undefined
 			summary = undefined
+			icon = undefined
+			if (ownsPageHeader) void showIconInTab(undefined)
 		}
 	}
 
@@ -229,7 +264,7 @@
 			}
 			// Built from this viewer's workspace rather than the navigation one, like everything
 			// else here: the two differ inside a session's preview panel.
-			const url = `${window.location.origin}/public/${workspace}/${secret}`
+			const url = secretUrlOf(workspace, secret, appLinkOrigin(executionMode === 'anonymous'))
 			if (tab) tab.location.href = url
 			else sendUserToast('Allow pop-ups for this site to open the app’s public url', true)
 		} catch (e: any) {
@@ -264,7 +299,7 @@
 							displayName: 'Edit',
 							icon: Pen,
 							href: onEdit ? undefined : editHref,
-							action: onEdit ? () => onEdit() : undefined
+							action: onEdit ? () => onEdit(editHref) : undefined
 						}
 					]
 				: [])
@@ -276,6 +311,7 @@
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}
+		onEdit={canWriteApp ? () => (onEdit ? onEdit(editHref) : openBeside(editHref)) : undefined}
 		onViewerReady={(_token, requestTokenRefresh) => {
 			refresh = requestTokenRefresh
 			loadApp()
@@ -300,9 +336,15 @@
 
 <!-- The band names the app for whoever opened it, write access or not: the route alone registers
      no item, and the breadcrumb would fall back to the section name "Apps". -->
+{#snippet headerIcon(size: number)}
+	{#if icon}
+		<ItemIcon kind="app" {icon} {workspace} {path} {size} badgeSize={size} />
+	{/if}
+{/snippet}
+
 {#if ownsPageHeader}
 	<PageHeaderContent
-		item={{ kind: 'app', path, summary }}
+		item={{ kind: 'app', path, summary, icon: icon ? headerIcon : undefined }}
 		actions={(showEdit || showShare) && !menuHidden ? headerActions : undefined}
 		separator="always"
 	/>
@@ -353,7 +395,7 @@
 				startIcon={{ icon: Pen }}
 				variant="default"
 				href={onEdit ? undefined : editHref}
-				on:click={() => onEdit?.()}
+				on:click={() => onEdit?.(editHref)}
 				title="Edit this app"
 				id="app-edit-btn">Edit</Button
 			>

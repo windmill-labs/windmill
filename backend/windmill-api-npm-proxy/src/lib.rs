@@ -339,6 +339,7 @@ async fn fetch_package_json_from(
     auth: &Option<RegistryAuth>,
     package: &str,
 ) -> Result<Arc<JsonValue>> {
+    check_package_name(package)?;
     let registry_url = registry_url.to_string();
     let cache_key = (registry_url.clone(), package.to_string());
     if let Some(cached) = PACKAGE_JSON_CACHE.get(&cache_key) {
@@ -746,6 +747,29 @@ async fn get_npm_registry(
     Ok(None)
 }
 
+/// `name` or `@scope/name` as npm accepts them: each part URL-safe as it stands and not
+/// starting with a dot, nor with an underscore when unscoped. The name is pasted into the
+/// registry URL as is, so anything else would address another path on the registry.
+fn check_package_name(package: &str) -> Result<()> {
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.!~*'()".contains(c))
+    };
+    let valid = match package.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, name)| valid_part(scope) && valid_part(name)),
+        None => valid_part(package) && !package.starts_with('_'),
+    };
+    if !valid {
+        return Err(Error::BadRequest(format!("Invalid package name: {package}")));
+    }
+    Ok(())
+}
+
 /// Format a registry URL for a package
 fn format_registry_url(
     registry_base: &str,
@@ -1069,6 +1093,20 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
     use windmill_common::error::Result;
+
+    #[test]
+    fn package_names_follow_the_npm_grammar() {
+        use super::check_package_name;
+        for name in ["lodash", "JSONStream", "socket.io", "@types/node", "@scope/_private"] {
+            assert!(check_package_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "", "..", ".hidden", "_private", "..\\other\\pkg", "../other", "a/b", "@scope",
+            "@scope/a/b", "@scope/..", "pkg?x=1", "pkg#frag", "pkg%2F",
+        ] {
+            assert!(check_package_name(name).is_err(), "{name}");
+        }
+    }
 
     fn packument() -> serde_json::Value {
         serde_json::json!({

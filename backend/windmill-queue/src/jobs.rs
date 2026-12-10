@@ -1984,7 +1984,12 @@ async fn commit_completed_job<T: Serialize + Send + Sync + ValidableJson>(
                         .await;
                 }
             } else {
-                tracing::error!("Could not apply schedule recovery handler: {}", err);
+                tracing::error!(
+                    "Could not apply the success or recovery handler of schedule {} in {} after job {}: {err}",
+                    schedule.path,
+                    completed_job.workspace_id,
+                    completed_job.id
+                );
             }
         };
     }
@@ -3610,6 +3615,29 @@ async fn error_handler_identity(
     Ok((email.to_string(), ERROR_HANDLER_USER_GROUP.to_string()))
 }
 
+/// The `extra_args` a schedule's author wrote for one of its handlers, which runs as `run_as` when
+/// deployed on behalf of someone: see [`crate::schedule::args_readable_by`].
+pub async fn schedule_handler_args(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    schedule_permissioned_as: &str,
+    run_as: Option<&windmill_common::jobs::OnBehalfOf>,
+    args: HashMap<String, Box<RawValue>>,
+) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
+    match run_as {
+        Some(o) if o.permissioned_as != schedule_permissioned_as => {
+            crate::schedule::args_readable_by(
+                &mut *db.acquire().await?,
+                w_id,
+                schedule_permissioned_as,
+                args,
+            )
+            .await
+        }
+        _ => Ok(args),
+    }
+}
+
 pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     db: &Pool<Postgres>,
     job_id: Uuid,
@@ -3652,7 +3680,12 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     }
 
     if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
+        if let Ok(mut args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get())
+        {
+            if let Some(author) = schedule_permissioned_as {
+                args_m =
+                    schedule_handler_args(db, w_id, author, on_behalf_of.as_ref(), args_m).await?;
+            }
             extra.extend(args_m);
         } else {
             return Err(error::Error::ExecutionErr(
@@ -4714,10 +4747,11 @@ impl PulledJobResult {
 
                 // No accumulation on this path: just clean up the batch rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -4756,6 +4790,8 @@ impl PulledJobResult {
                         UPDATE v2_job_debounce_batch SET consumed_at = now(), consumed_by = $1
                         WHERE debounce_batch = (SELECT debounce_batch FROM mine)
                           AND consumed_at IS NULL
+                          AND EXISTS (SELECT 1 FROM v2_job j
+                                      WHERE j.id = v2_job_debounce_batch.id AND j.workspace_id = $2)
                         RETURNING id
                     )
                     SELECT
@@ -4765,6 +4801,7 @@ impl PulledJobResult {
                         EXISTS (SELECT 1 FROM claimed WHERE id = $1) AS \"claimed_self!\"
                     ",
                     j_id,
+                    &j.workspace_id,
                 )
                 .fetch_one(&mut *tx)
                 .await?;
@@ -4790,9 +4827,10 @@ impl PulledJobResult {
 
                     let mut accumulated_arg: Vec<Box<RawValue>> = vec![];
                     for str_o in sqlx::query_scalar!(
-                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1)",
+                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1) AND workspace_id = $3",
                         &ids,
                         arg_name_to_accumulate,
+                        &j.workspace_id,
                     )
                     .fetch_all(&mut *tx)
                     .await?
@@ -4886,10 +4924,11 @@ impl PulledJobResult {
                 // Debounced but no args to accumulate (plain debounce / dependency job):
                 // consume the batch by removing this job's rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -5785,25 +5824,25 @@ pub fn resolve_debounce_key<'b>(
         original_debounce_key
     );
 
-    // If debounce_key is not too long (< 255 chars), keep it as is, otherwise hash it.
-    // On cloud, we prepend "{workspace_id}:" so we must reserve space for that prefix
-    // to avoid exceeding the VARCHAR(255) column limit.
+    scope_debounce_key(workspace_id, original_debounce_key)
+}
+
+/// `debounce_key` holds every workspace's keys in one VARCHAR(255) primary key, so a key
+/// always carries its workspace, whatever the template or its arguments render to. The prefix
+/// is reserved before hashing an over-long key, so the stored key still fits the column.
+pub fn scope_debounce_key(workspace_id: &str, key: String) -> String {
     const MAX_DEBOUNCE_KEY_LENGTH: usize = 255;
 
-    #[cfg(feature = "cloud")]
     let prefix = format!("{workspace_id}:");
-    #[cfg(not(feature = "cloud"))]
-    let prefix = String::new();
+    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH.saturating_sub(prefix.len());
 
-    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH - prefix.len();
-
-    let resolved = if original_debounce_key.len() <= max_key_length {
-        original_debounce_key
+    let key = if key.len() <= max_key_length {
+        key
     } else {
-        let hash = calculate_hash(&original_debounce_key);
+        let hash = calculate_hash(&key);
         tracing::debug!(
             "Debounce key too long ({}), using hash: {}",
-            original_debounce_key.len(),
+            key.len(),
             hash
         );
         if hash.len() > max_key_length {
@@ -5813,8 +5852,7 @@ pub fn resolve_debounce_key<'b>(
         }
     };
 
-    let resolved = format!("{prefix}{resolved}");
-
+    let resolved = format!("{prefix}{key}");
     tracing::debug!("Final debounce key (len={}): {}", resolved.len(), resolved);
     resolved
 }
@@ -5956,12 +5994,13 @@ fn interpolate_args_with(
     workspace_id: &str,
     render: impl Fn(Option<&RawValue>, &str) -> String,
 ) -> String {
-    // Save this value to avoid parsing twice
-    let workspaced = x.as_str().replace("$workspace", workspace_id).to_string();
-    if RE_ARG_TAG.is_match(&workspaced) {
-        let mut interpolated = workspaced.clone();
-        for cap in RE_ARG_TAG.captures_iter(&workspaced) {
-            let arg_name = cap.get(1).unwrap().as_str();
+    // One pass over the template: a rendered value is never scanned again, so a placeholder
+    // inside an argument value, or one formed by the workspace id, stays literal text.
+    RE_KEY_PLACEHOLDER
+        .replace_all(&x, |cap: &regex::Captures| {
+            let Some(arg_name) = cap.get(1).map(|m| m.as_str()) else {
+                return workspace_id.to_string();
+            };
             let (root, rest) = arg_name.split_once('.').unwrap_or((arg_name, ""));
             // `push` strips a caller's `_MODULES` only after a run handler has authorized the
             // tag, so reading it here would let the authorized tag and the queued one differ.
@@ -5972,14 +6011,9 @@ fn interpolate_args_with(
                         .or(args.extra.as_ref().and_then(|x| x.get(root)))
                 })
                 .flatten();
-            let arg_value = render(root_value.map(|x| &**x), rest);
-            interpolated =
-                interpolated.replace(format!("$args[{}]", arg_name).as_str(), &arg_value);
-        }
-        interpolated
-    } else {
-        workspaced
-    }
+            render(root_value.map(|x| &**x), rest)
+        })
+        .into_owned()
 }
 
 /// The queue an explicit `tag` sends a job pushed with `args` to, or `None` when `push` drops the
@@ -6642,6 +6676,8 @@ pub fn empty_result() -> Box<RawValue> {
 
 lazy_static::lazy_static! {
     pub static ref RE_ARG_TAG: Regex = Regex::new(r#"\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
+    static ref RE_KEY_PLACEHOLDER: Regex =
+        Regex::new(r#"\$workspace|\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
     pub static ref RE_FLOW_EXPR_TAG: Regex =
         Regex::new(r#"\$flow_expr\[((?:\w+\.)*\w+)\]"#).unwrap();
 }
@@ -6814,6 +6850,7 @@ pub async fn push<'c, 'd>(
 async fn fetch_pushed_flow_version(
     tx: &mut PushIsolationLevel<'_>,
     db: &Pool<Postgres>,
+    workspace_id: &str,
     version: i64,
 ) -> error::Result<Arc<FlowData>> {
     // Do not use the lite version unless all workers are updated.
@@ -6825,14 +6862,14 @@ async fn fetch_pushed_flow_version(
     macro_rules! fetch {
         ($e:expr) => {
             if lite {
-                match cache::flow::fetch_version_lite($e, version).await {
+                match cache::flow::fetch_version_lite($e, workspace_id, version).await {
                     Ok(data) => Ok(data),
-                    Err(_) => cache::flow::fetch_version($e, version)
+                    Err(_) => cache::flow::fetch_version($e, workspace_id, version)
                         .await
                         .and_then(cache::flow::as_run_version),
                 }
             } else {
-                cache::flow::fetch_version($e, version)
+                cache::flow::fetch_version($e, workspace_id, version)
                     .await
                     .and_then(cache::flow::as_run_version)
             }
@@ -7293,7 +7330,7 @@ async fn push_inner<'c, 'd>(
             ..Default::default()
         },
         JobPayload::FlowNode { id, path, no_inherited_flow_env } => {
-            let data = cache::flow::fetch_flow(db, id).await?;
+            let data = cache::flow::fetch_flow(db, workspace_id, id).await?;
             let value = data.value();
             let status = Some(FlowStatus { no_inherited_flow_env, ..FlowStatus::new(value) });
             // Keep inserting `value` if not all workers are updated.
@@ -7460,7 +7497,7 @@ async fn push_inner<'c, 'd>(
             let value_o = if !MIN_VERSION_IS_AT_LEAST_1_440.met().await && !skip_compat {
                 let mut ntx = tx.into_tx().await?;
                 // The version has been inserted only within the transaction.
-                let data = cache::flow::fetch_version(&mut *ntx, version).await?;
+                let data = cache::flow::fetch_version(&mut *ntx, workspace_id, version).await?;
                 tx = PushIsolationLevel::Transaction(ntx);
                 Some(data.value().clone())
             } else {
@@ -7825,7 +7862,7 @@ async fn push_inner<'c, 'd>(
             labels,
             job_token_scopes,
         } => {
-            let data = fetch_pushed_flow_version(&mut tx, db, version).await?;
+            let data = fetch_pushed_flow_version(&mut tx, db, workspace_id, version).await?;
 
             let mut value = data.value().clone();
             refuse_step_scopes_on_outdated_workers(&value).await?;
@@ -8027,6 +8064,13 @@ async fn push_inner<'c, 'd>(
             ..Default::default()
         },
     };
+
+    if language == Some(ScriptLang::Deno) {
+        windmill_common::worker::check_deno_enabled(workspace_id)?;
+    }
+    if language == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
 
     // Guard against an already-stored `concurrent_limit <= 0` reaching the queue: it would
     // register a zero-slot concurrency key and permanently block the job. Coerce it to
@@ -8683,6 +8727,29 @@ async fn push_inner<'c, 'd>(
     Ok((job_id, tx))
 }
 
+/// Keys are shared across workspaces by string. On the managed cloud, workspaces belong to
+/// different owners, so the resolved key, not the template, must carry the workspace: a template
+/// can name `$workspace` and still resolve to another workspace's key through its arguments.
+/// Self-hosted, a template naming `$workspace` keeps the key it resolves to.
+#[cfg(feature = "cloud")]
+fn scope_custom_concurrency_key(
+    interpolated: String,
+    template: &str,
+    workspace_id: &str,
+    cloud_hosted: bool,
+) -> String {
+    let scoped = if cloud_hosted {
+        interpolated.starts_with(&format!("{workspace_id}/"))
+    } else {
+        template.contains("$workspace")
+    };
+    if scoped {
+        interpolated
+    } else {
+        format!("{workspace_id}/{interpolated}")
+    }
+}
+
 fn resolve_concurrency_key<'d>(
     workspace_id: &str,
     args: &PushArgs<'d>,
@@ -8693,15 +8760,9 @@ fn resolve_concurrency_key<'d>(
     custom_concurrency_key
         .map(|x| {
             let interpolated = interpolate_args(x.clone(), args, workspace_id);
-            // In cloud mode, enforce workspace isolation by prefixing with workspace
-            // if the custom key doesn't already specify $workspace
             #[cfg(feature = "cloud")]
             {
-                if !x.contains("$workspace") {
-                    format!("{}/{}", workspace_id, interpolated)
-                } else {
-                    interpolated
-                }
+                scope_custom_concurrency_key(interpolated, &x, workspace_id, *CLOUD_HOSTED)
             }
             #[cfg(not(feature = "cloud"))]
             {
@@ -9170,7 +9231,7 @@ pub async fn fetch_restart_flow_version(
             "flow version {version} is not a version of flow {flow_path} in workspace {workspace_id}"
         )));
     }
-    cache::flow::fetch_version(db, version)
+    cache::flow::fetch_version(db, workspace_id, version)
         .await
         .and_then(cache::flow::as_run_version)
 }
@@ -9270,6 +9331,7 @@ async fn restarted_flows_resolution(
     } else {
         cache::job::fetch_flow_or_preview(
             db,
+            workspace_id,
             &row.job_kind,
             row.script_hash,
             &completed_flow_id,
@@ -9879,6 +9941,49 @@ mod render_tag_path_tests {
             interpolate_args("k-$args[r]".to_string(), &push_args, "ws"),
             "k-null"
         );
+    }
+
+    #[test]
+    fn rendered_values_are_not_interpolated_again() {
+        let args = HashMap::from([
+            ("a".to_string(), raw(r#""$args[b]/$workspace""#)),
+            ("b".to_string(), raw(r#""x""#)),
+            ("ws".to_string(), raw(r#""y""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        assert_eq!(
+            interpolate_args("$args[a]-$args[b]".to_string(), &push_args, "ws"),
+            "$args[b]/$workspace-x"
+        );
+        assert_eq!(
+            interpolate_args("$args[$workspace]".to_string(), &push_args, "ws"),
+            "$args[ws]"
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn custom_concurrency_key_resolves_inside_its_workspace() {
+        use super::scope_custom_concurrency_key;
+        let args = HashMap::from([
+            ("ws".to_string(), raw(r#""other/script/f/x""#)),
+            ("k".to_string(), raw(r#""$workspace/$args[ws]""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        let resolve = |key: &str, cloud_hosted: bool| {
+            let interpolated = interpolate_args(key.to_string(), &push_args, "ws");
+            scope_custom_concurrency_key(interpolated, key, "ws", cloud_hosted)
+        };
+        for cloud_hosted in [true, false] {
+            assert_eq!(resolve("foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$workspace/foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$args[ws]", cloud_hosted), "ws/other/script/f/x");
+        }
+        assert_eq!(resolve("$workspace-foo", true), "ws/ws-foo");
+        assert_eq!(resolve("$args[$workspace]", true), "ws/$args[ws]");
+        assert_eq!(resolve("$args[k]", true), "ws/$workspace/$args[ws]");
+        assert_eq!(resolve("$workspace-foo", false), "ws-foo");
+        assert_eq!(resolve("$args[$workspace]", false), "$args[ws]");
     }
 
     fn raw(json: &str) -> Box<RawValue> {

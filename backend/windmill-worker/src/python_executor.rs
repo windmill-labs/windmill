@@ -66,8 +66,6 @@ lazy_static::lazy_static! {
     static ref NON_ALPHANUM_CHAR: Regex = regex::Regex::new(r"[^0-9A-Za-z=.-]").unwrap();
 
     static ref RELATIVE_IMPORT_REGEX: Regex = Regex::new(r#"(import|from)\s(((u|f)\.)|\.)"#).unwrap();
-
-    static ref EPHEMERAL_TOKEN_CMD: Option<String> = var("EPHEMERAL_TOKEN_CMD").ok();
 }
 
 #[cfg(all(feature = "enterprise", feature = "parquet"))]
@@ -116,7 +114,6 @@ async fn handle_piptar_uploads(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pipt
 
 const NSJAIL_CONFIG_DOWNLOAD_PY_CONTENT: &str = include_str!("../nsjail/download.py.config.proto");
 const NSJAIL_CONFIG_RUN_PYTHON3_CONTENT: &str = include_str!("../nsjail/run.python3.config.proto");
-const NSJAIL_CONFIG_LOCK_PY_CONTENT: &str = include_str!("../nsjail/lock.py.config.proto");
 const RELATIVE_PYTHON_LOADER: &str = include_str!("../loader.py");
 
 /// Every file exchanged with a job is UTF-8 by construction, so the interpreter
@@ -154,18 +151,22 @@ use crate::{
     check_no_network_jailed,
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables, proto_str,
-        read_file, read_result, render_nsjail_rlimit_as, render_nsjail_rlimit_fsize,
-        resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars, start_child_process,
-        OccupancyMetrics, StreamNotifier, DEV_CONF_NSJAIL,
+        read_file, read_regular_file, read_result, render_nsjail_rlimit_as,
+        render_nsjail_rlimit_fsize, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
+        script_envars, start_child_process, JobStagingDir, OccupancyMetrics, StreamNotifier,
+        DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::handle_child,
-    is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry,
+    is_sandboxing_enabled, nsjail_clone_newnet,
+    universal_pkg_installer::cache_entry_path,
+    uv_common::{write_uv_jail_profile, PipIndexes},
+    worker::uv_http_envs,
     worker_utils::ping_job_status,
     PyV, DISABLE_NUSER, HOME_ENV, INDEX_CERT, NATIVE_CERT, NSJAIL_AVAILABLE, NSJAIL_PATH,
-    NSJAIL_PY_RLIMIT_AS_MB, NSJAIL_RLIMIT_FSIZE_MB, PATH_ENV, PIP_EXTRA_INDEX_URL, PIP_INDEX_URL,
-    PROXY_ENVS, PY_INSTALL_DIR, TRACING_PROXY_CA_CERT_PATH, TRUSTED_HOST, TZ_ENV, UV_CACHE_DIR,
-    UV_EXCLUDE_NEWER, UV_HTTP_TIMEOUT, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR,
+    NSJAIL_PY_RLIMIT_AS_MB, NSJAIL_RLIMIT_FSIZE_MB, PATH_ENV, PROXY_ENVS, PY_INSTALL_DIR,
+    TRACING_PROXY_CA_CERT_PATH, TRUSTED_HOST, TZ_ENV, UV_CACHE_DIR, UV_EXCLUDE_NEWER,
+    UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR,
 };
 use windmill_common::client::AuthedClient;
 
@@ -181,26 +182,6 @@ pub async fn create_dependencies_dir(job_dir: &str) {
 }
 
 #[inline(always)]
-pub fn handle_ephemeral_token(x: String) -> String {
-    #[cfg(feature = "enterprise")]
-    {
-        if let Some(full_cmd) = EPHEMERAL_TOKEN_CMD.as_ref() {
-            let mut splitted = full_cmd.split(" ");
-            let cmd = splitted.next().unwrap();
-            let args = splitted.collect::<Vec<&str>>();
-            let output = std::process::Command::new(cmd)
-                .args(args)
-                .output()
-                .map(|x| String::from_utf8(x.stdout).unwrap())
-                .unwrap_or_else(|e| panic!("failed to execute  replace_ephemeral command: {}", e));
-            let r = x.replace("EPHEMERAL_TOKEN", &output.trim());
-            tracing::debug!("replaced ephemeral token: '{}'", r);
-            return r;
-        }
-    }
-    x
-}
-
 /// Removes lockfile/requirements entries matching the worker's `pip_local_dependencies`
 /// regexes. Those packages are already provided locally (e.g. via `additional_python_paths`),
 /// so installing them again duplicates files and triggers expensive `postinstall` copies on
@@ -320,7 +301,10 @@ pub async fn uv_pip_compile(
 
     let file = "requirements.in";
 
-    write_file(job_dir, file, &requirements)?;
+    // uv runs (and, resolving an sdist, so does its build backend) in a directory of its own:
+    // only requirements.txt is taken back from it, so nothing it leaves there reaches job_dir.
+    let staging = JobStagingDir::new(job_dir, "lock").await?;
+    write_file(&staging.path, file, &requirements)?;
 
     {
         // Make sure we have python runtime installed
@@ -391,35 +375,18 @@ pub async fn uv_pip_compile(
         // setup.py). When sandboxing is on, confine that under nsjail exactly
         // like the install and run steps already are — otherwise it runs as the
         // worker, in the worker's namespaces, with the worker's env and tokens
-        // readable. The jail gets network to the index, the job dir writable,
+        // readable. The jail gets network to the index, the staging dir writable,
         // and the managed interpreter read-only.
         let mut child_cmd = if is_sandboxing_enabled() {
-            let index_cert_mount = INDEX_CERT
-                .as_ref()
-                .map(|p| {
-                    format!(
-                        "mount {{\n    src: \"{p}\"\n    dst: \"{p}\"\n    is_bind: true\n    mandatory: false\n}}\n"
-                    )
-                })
-                .unwrap_or_default();
             let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
-            write_file(
+            write_uv_jail_profile(
                 job_dir,
                 "lock.config.proto",
-                NSJAIL_CONFIG_LOCK_PY_CONTENT
-                    .replace("{TIMEOUT}", &nsjail_timeout)
-                    .replace("{JOB_DIR}", job_dir)
-                    .replace("{PY_INSTALL_DIR}", &*PY_INSTALL_DIR)
-                    .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
-                    .replace("{INDEX_CERT_MOUNT}", &index_cert_mount)
-                    .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
-                    .replace("#{DEV}", DEV_CONF_NSJAIL)
-                    .replace(
-                        "{TMP_MOUNT_BLOCK}",
-                        &resolve_nsjail_tmp_mount_block(job_dir).await,
-                    )
-                    .as_str(),
-            )?;
+                &staging.path,
+                &staging.path,
+                &nsjail_timeout,
+            )
+            .await?;
 
             let mut nsjail_args = vec!["--config", "lock.config.proto", "--", uv_cmd];
             nsjail_args.extend(args.iter().copied());
@@ -432,6 +399,7 @@ pub async fn uv_pip_compile(
                 .env("PATH", PATH_ENV.to_string())
                 .env("UV_PYTHON_INSTALL_DIR", PY_INSTALL_DIR.to_string())
                 .env("UV_INDEX_STRATEGY", uv_index_strategy)
+                .envs(uv_http_envs())
                 .envs(PROXY_ENVS.clone())
                 .args(nsjail_args)
                 .stdout(Stdio::piped())
@@ -440,12 +408,13 @@ pub async fn uv_pip_compile(
         } else {
             let mut child_cmd = Command::new(uv_cmd);
             child_cmd
-                .current_dir(job_dir)
+                .current_dir(&staging.path)
                 .env_clear()
                 .env("HOME", HOME_ENV.to_string())
                 .env("PATH", PATH_ENV.to_string())
                 .env("UV_PYTHON_INSTALL_DIR", PY_INSTALL_DIR.to_string())
                 .env("UV_INDEX_STRATEGY", uv_index_strategy)
+                .envs(uv_http_envs())
                 .envs(PROXY_ENVS.clone())
                 .args(&args)
                 .stdout(Stdio::piped())
@@ -535,10 +504,8 @@ pub async fn uv_pip_compile(
         })?;
     }
 
-    let path_lock = format!("{job_dir}/requirements.txt");
-    let mut file = File::open(path_lock).await?;
-    let mut req_content = "".to_string();
-    file.read_to_string(&mut req_content).await?;
+    let req_content = read_regular_file(&staging.entry("requirements.txt")).await?;
+    drop(staging);
     let lockfile = format!(
         "# py: {}\n{}",
         py_version.to_string(),
@@ -2297,62 +2264,6 @@ Returned from server: py_version - {:?}, py_version_v2 - {:?}
     Ok((pyv, additional_python_paths))
 }
 
-/// The pip index settings a job resolves and installs from, and whether its workspace
-/// overrides any registry.
-///
-/// Both come from one snapshot of the workspace's overrides: read separately, a settings
-/// reload in between could file an install from an overridden index under a shared cache name.
-struct PipIndexes {
-    extra_index_url: Option<String>,
-    index_url: Option<String>,
-    /// Caches filled through these URLs must not be shared with other workspaces.
-    ws_scoped: bool,
-}
-
-impl PipIndexes {
-    async fn snapshot(w_id: &str) -> Self {
-        let overrides = crate::workspace_registry_overrides(w_id).await;
-        let ws_value = |key: &str| match overrides.get(key) {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            _ => None,
-        };
-        // An empty value means unset, and an empty workspace override unsets the global one.
-        Self {
-            extra_index_url: ws_value("pip_extra_index_url")
-                .or(PIP_EXTRA_INDEX_URL.read().await.clone())
-                .filter(|s| !s.trim().is_empty()),
-            index_url: ws_value("pip_index_url")
-                .or(PIP_INDEX_URL.read().await.clone())
-                .filter(|s| !s.trim().is_empty()),
-            ws_scoped: !overrides.is_empty(),
-        }
-    }
-
-    /// The `(extra index, index)` URLs to hand uv. Kept apart from [`Self::snapshot`]: it runs
-    /// `EPHEMERAL_TOKEN_CMD`, which a caller served from a cache has no reason to pay for.
-    async fn urls(
-        self,
-        job_id: &Uuid,
-        w_id: &str,
-        conn: &Connection,
-    ) -> (Option<String>, Option<String>) {
-        (
-            read_ee_registry(
-                self.extra_index_url,
-                "pip extra index url",
-                job_id,
-                w_id,
-                conn,
-            )
-            .await
-            .map(handle_ephemeral_token),
-            read_ee_registry(self.index_url, "pip index url", job_id, w_id, conn)
-                .await
-                .map(handle_ephemeral_token),
-        )
-    }
-}
-
 lazy_static::lazy_static! {
     static ref PIP_SECRET_VARIABLE: Regex = Regex::new(r"\$\{PIP_SECRET:([^\s\}]+)\}").unwrap();
 
@@ -2371,6 +2282,151 @@ lazy_static::lazy_static! {
     // dir. Keyed by venv_p so distinct deps still install in parallel.
     static ref PY_INSTALL_LOCKS: tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>> =
         tokio::sync::Mutex::new(std::collections::HashMap::new());
+}
+
+/// Directory holding the wheel cache entries of one Python version. Entries are named after
+/// lockfile requirements, so they live in a directory of their own: the version directory
+/// also holds `global-site-packages`, which every job of that version loads.
+fn wheel_cache_dir(py_version: &PyV) -> String {
+    format!("{}/wheels", py_version.to_cache_dir(false))
+}
+
+/// A package or extra name as the index compares it (PEP 503): lowercase, with every run of
+/// `-`, `_` and `.` written `-`.
+fn normalize_package_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// A URL a requirement installs from: http(s) or git+http(s)/git+ssh with a host, or a local
+/// `file:` URL.
+fn is_requirement_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| match u.scheme() {
+        "https" | "http" | "git+https" | "git+http" | "git+ssh" => u.host().is_some(),
+        "file" => u.host().is_none(),
+        _ => false,
+    })
+}
+
+/// The URL at the start of `s`, up to whitespace or a marker's `;`.
+fn leading_url(s: &str) -> &str {
+    &s[..s
+        .find(|c: char| c.is_whitespace() || c == ';')
+        .unwrap_or(s.len())]
+}
+
+/// The name a worker before 1.902.3 gave a pinned requirement's wheel entry, which it kept in
+/// the version directory: the line without its spaces, which is also its object-store tarball
+/// name. Only `name==version` lines: an entry for any other line could be shared by distinct
+/// requirements that wrote the same name once stripped, so it is not trusted.
+fn legacy_wheel_dir_name(req: &str) -> Option<String> {
+    let name = req.replace(' ', "");
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-=[],".contains(c));
+    let pinned = name
+        .split_once("==")
+        .is_some_and(|(n, v)| !n.is_empty() && !v.is_empty() && !v.contains('='));
+    (plain && pinned).then_some(name)
+}
+
+/// A complete entry for `req` in a cache warmed before 1.902.3 (an image, a volume). It is
+/// read from there, never written or repaired.
+async fn verified_legacy_wheel_entry(
+    py_version: &PyV,
+    req: &str,
+    ws_dir_suffix: &str,
+) -> Option<String> {
+    let name = legacy_wheel_dir_name(req)?;
+    let p = cache_entry_path(
+        &py_version.to_cache_dir(false),
+        &format!("{name}{ws_dir_suffix}"),
+    )
+    .ok()?;
+    metadata(format!("{p}/.valid.windmill")).await.ok()?;
+    if !VERIFIED_VENVS.lock().await.contains(&p) {
+        verify_wheel_record(&p).await.ok()?;
+        VERIFIED_VENVS.lock().await.insert(p.clone());
+    }
+    Some(p)
+}
+
+/// The wheel cache directory name of one lockfile requirement, after checking it is one: a
+/// package name, then optional extras and either version specifiers, `@ <url>` or an
+/// environment marker; or a bare URL. A requirement pinned to one version (`name==version`,
+/// `name[extras]==version`) is named after its normalized name, extras and version, so two
+/// spellings of it share one entry; any other is `<name>@<hash of the line>` (`url@` for a
+/// bare URL), so distinct requirements never share one.
+fn wheel_dir_name(req: &str) -> Result<String, Error> {
+    let invalid = || {
+        Error::ExecutionErr(format!(
+            "invalid requirement in lockfile: `{req}`: expected `name==version`, \
+             `name @ <url>`, a URL, or a package name followed by version specifiers"
+        ))
+    };
+    if is_requirement_url(leading_url(req)) {
+        return Ok(format!("url@{}", &calculate_hash(req)[..16]));
+    }
+    let name_len = req
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .unwrap_or(req.len());
+    let name = &req[..name_len];
+    if !(name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.ends_with(|c: char| c.is_ascii_alphanumeric()))
+    {
+        return Err(invalid());
+    }
+    let mut rest = req[name_len..].trim_start();
+    let mut extras: Vec<String> = vec![];
+    if rest.starts_with('[') {
+        let end = rest.find(']').ok_or_else(invalid)?;
+        let extras_s = &rest[1..end];
+        if !extras_s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ',' | ' '))
+        {
+            return Err(invalid());
+        }
+        extras = extras_s
+            .split(',')
+            .map(|e| normalize_package_name(e.trim()))
+            .filter(|e| !e.is_empty())
+            .collect();
+        extras.sort();
+        extras.dedup();
+        rest = rest[end + 1..].trim_start();
+    }
+    if let Some(url) = rest.strip_prefix('@') {
+        if !is_requirement_url(leading_url(url.trim_start())) {
+            return Err(invalid());
+        }
+    } else if !(rest.is_empty() || rest.starts_with(['=', '!', '<', '>', '~', ';'])) {
+        return Err(invalid());
+    }
+    let name = normalize_package_name(name);
+    let pinned = rest
+        .strip_prefix("==")
+        .filter(|v| !v.starts_with('='))
+        .and_then(|v| pep440_rs::Version::from_str(v.trim()).ok());
+    Ok(match pinned {
+        Some(version) if extras.is_empty() => format!("{name}=={version}"),
+        Some(version) => format!("{name}[{}]=={version}", extras.join(",")),
+        None => format!("{name}@{}", &calculate_hash(req)[..16]),
+    })
+}
+
+/// nsjail config of the install into `venv_p`, written in the job dir.
+fn install_nsjail_proto_name(venv_p: &str) -> String {
+    format!("install-{}.config.proto", &calculate_hash(venv_p)[..16])
 }
 
 /// Returns the in-process install lock for a given target cache dir, creating it
@@ -2427,9 +2483,7 @@ async fn spawn_uv_install(
         if *NATIVE_CERT {
             vars.push(("UV_SYSTEM_CERTS", "true"));
         }
-        if let Some(timeout) = UV_HTTP_TIMEOUT.as_ref() {
-            vars.push(("UV_HTTP_TIMEOUT", timeout.as_str()));
-        }
+        vars.extend(uv_http_envs());
 
         let _owner;
         if let Some(py_path) = py_path.as_ref() {
@@ -2450,7 +2504,7 @@ async fn spawn_uv_install(
         }
 
         std::fs::create_dir_all(venv_p)?;
-        let nsjail_proto = format!("{req}.config.proto");
+        let nsjail_proto = install_nsjail_proto_name(venv_p);
         // Prepare NSJAIL
         let _ = write_file(
             job_dir,
@@ -2533,9 +2587,7 @@ async fn spawn_uv_install(
         let mut envs = vec![("PATH", PATH_ENV.as_str())];
         envs.push(("HOME", HOME_ENV.as_str()));
         envs.push(("UV_INDEX_STRATEGY", uv_index_strategy));
-        if let Some(timeout) = UV_HTTP_TIMEOUT.as_ref() {
-            envs.push(("UV_HTTP_TIMEOUT", timeout.as_str()));
-        }
+        envs.extend(uv_http_envs());
         if let Some(mirror) = uv_python_install_mirror.as_ref() {
             envs.push(("UV_PYTHON_INSTALL_MIRROR", mirror));
         }
@@ -2630,31 +2682,41 @@ async fn spawn_uv_install(
     }
 }
 
-/// First field (the path) of a wheel RECORD line. RECORD is CSV (PEP 376 /
-/// RFC 4180): a path containing a comma or a double quote is written quoted,
-/// with inner quotes doubled, so splitting on the first comma turns such an
-/// entry into a name that never exists on disk.
-fn record_first_field(line: &str) -> Option<String> {
-    let Some(quoted) = line.strip_prefix('"') else {
-        return line
-            .split(',')
-            .next()
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned);
-    };
-    let mut field = String::new();
-    let mut chars = quoted.chars();
-    while let Some(c) = chars.next() {
-        if c != '"' {
-            field.push(c);
-        } else if chars.as_str().starts_with('"') {
-            chars.next();
-            field.push('"');
-        } else {
-            return Some(field).filter(|f| !f.is_empty());
+/// Path and size of a wheel RECORD line (`path,hash,size`; the size is empty
+/// for RECORD itself). RECORD is CSV (PEP 376 / RFC 4180): a path containing a
+/// comma or a double quote is written quoted, with inner quotes doubled, so
+/// splitting on the first comma turns such an entry into a name that never
+/// exists on disk.
+fn record_entry(line: &str) -> Option<(String, Option<u64>)> {
+    let (path, rest) = match line.strip_prefix('"') {
+        None => line.split_once(',').unwrap_or((line, "")),
+        Some(quoted) => {
+            let mut field = String::new();
+            let mut chars = quoted.chars();
+            loop {
+                match chars.next()? {
+                    '"' if chars.as_str().starts_with('"') => {
+                        chars.next();
+                        field.push('"');
+                    }
+                    '"' => break,
+                    c => field.push(c),
+                }
+            }
+            let rest = chars.as_str();
+            return Some(field)
+                .filter(|f| !f.is_empty())
+                .map(|f| (f, record_size(rest.strip_prefix(',').unwrap_or(rest))));
         }
-    }
-    None
+    };
+    Some(path)
+        .filter(|p| !p.is_empty())
+        .map(|p| (p.to_owned(), record_size(rest)))
+}
+
+/// Size field of the `hash,size` remainder of a RECORD line.
+fn record_size(hash_and_size: &str) -> Option<u64> {
+    hash_and_size.split(',').nth(1)?.trim().parse().ok()
 }
 
 /// First entry under `root` (or `root` itself) that is neither a directory nor
@@ -2684,7 +2746,8 @@ fn find_non_regular_entry(root: &Path) -> std::io::Result<Option<std::path::Path
 /// `uv pip install`, so a truncated tar or a dropped wheel entry can never
 /// become an authoritative cache entry. Returns Err with a short description
 /// on the first integrity issue (no .dist-info, no RECORD, or any listed
-/// path missing on disk).
+/// path missing on disk or not of the size RECORD gives; `__pycache__/`
+/// entries are only checked for existence).
 async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
     // The install jail writes this directory, while the worker reads it outside
     // the jail (RECORD, postinstall merge, piptar upload, the marker). A wheel
@@ -2743,8 +2806,8 @@ async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let rel_path = match record_first_field(trimmed) {
-            Some(p) => p,
+        let (rel_path, size) = match record_entry(trimmed) {
+            Some(e) => e,
             None => continue,
         };
         // Defensive: skip absolute paths or escaping entries — we only
@@ -2752,8 +2815,16 @@ async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
         if rel_path.starts_with('/') || rel_path.contains("..") {
             continue;
         }
+        // `uv pip install --compile-bytecode` rewrites a wheel's shipped .pyc
+        // files, and a .pyc embeds its source path, so its size follows the
+        // install path length rather than the build path RECORD was written at.
+        let size = size.filter(|_| !rel_path.split('/').any(|c| c == "__pycache__"));
         let full = format!("{venv_p}/{rel_path}");
-        if tokio::fs::metadata(&full).await.is_err() {
+        let intact = match tokio::fs::metadata(&full).await {
+            Ok(m) => size.is_none_or(|size| m.len() == size),
+            Err(_) => false,
+        };
+        if !intact {
             missing.push(rel_path);
             // Bound error size in pathological cases (e.g. wholly empty dir).
             if missing.len() >= 10 {
@@ -2767,7 +2838,7 @@ async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "wheel RECORD lists files missing on disk: {}",
+            "wheel RECORD lists files missing on disk or of another size: {}",
             missing.join(", ")
         ))
     }
@@ -2890,12 +2961,10 @@ pub async fn handle_python_reqs(
         let Some(req) = requirement_from_lockfile_line(req) else {
             continue;
         };
-        let py_prefix = &py_version.to_cache_dir(false);
-
-        let venv_p = format!(
-            "{py_prefix}/{}{ws_dir_suffix}",
-            req.replace(' ', "").replace('/', "").replace(':', "")
-        );
+        let venv_p = cache_entry_path(
+            &wheel_cache_dir(&py_version),
+            &format!("{}{ws_dir_suffix}", wheel_dir_name(req)?),
+        )?;
         if metadata(venv_p.clone() + "/.valid.windmill").await.is_ok() {
             // The .valid.windmill marker is written once at creation time, after
             // verify_wheel_record passes on the install/pull paths. It is an empty
@@ -2944,6 +3013,11 @@ pub async fn handle_python_reqs(
                     req_with_penv.push((req.to_string(), venv_p));
                 }
             }
+        } else if let Some(legacy_p) =
+            verified_legacy_wheel_entry(&py_version, req, &ws_dir_suffix).await
+        {
+            req_paths.push(legacy_p);
+            in_cache.push(req.to_string());
         } else {
             // There is no valid or no wheel at all. Regardless of if there is content or not, we will overwrite it with --reinstall flag
             req_with_penv.push((req.to_string(), venv_p));
@@ -3155,6 +3229,8 @@ pub async fn handle_python_reqs(
         let w_id = w_id.to_owned();
         let req = req.clone();
         let venv_p = venv_p.clone();
+        #[cfg(all(feature = "enterprise", feature = "parquet"))]
+        let ws_dir_suffix = ws_dir_suffix.clone();
         let counter_arc = counter_arc.clone();
         let pip_indexes = pip_indexes.clone();
         let py_path = py_path.clone();
@@ -3276,7 +3352,17 @@ pub async fn handle_python_reqs(
                     tokio::select! {
                         // Cancel was called on the job
                         _ = kill_rx.recv() => return Err(Error::from(anyhow::anyhow!("S3 pull was canceled"))),
-                        pull = pull_from_tar(os, venv_p.clone(), py_version.to_cache_dir_top_level(false), None, false) => {
+                        pull = async {
+                            let lang = py_version.to_cache_dir_top_level(false);
+                            let pulled = pull_from_tar(os.clone(), venv_p.clone(), lang.clone(), None, false).await;
+                            // A tarball pushed before 1.902.3 is named after the legacy entry.
+                            match legacy_wheel_dir_name(&req).map(|n| format!("{n}{ws_dir_suffix}")) {
+                                Some(legacy) if pulled.is_err() && venv_p.rsplit('/').next() != Some(legacy.as_str()) => {
+                                    pull_from_tar(os, venv_p.clone(), lang, Some(legacy), false).await
+                                }
+                                _ => pulled,
+                            }
+                        } => {
                             if let Err(e) = pull {
                                 tracing::info!(
                                     workspace_id = %w_id,
@@ -3463,7 +3549,10 @@ pub async fn handle_python_reqs(
             let s3_push = false;
 
             if is_sandboxing_enabled() {
-                let _ = std::fs::remove_file(format!("{job_dir}/{req}.config.proto"));
+                let _ = std::fs::remove_file(format!(
+                    "{job_dir}/{}",
+                    install_nsjail_proto_name(&venv_p)
+                ));
             }
 
             // Verify the install before declaring success: if uv exited 0 but
@@ -3713,7 +3802,104 @@ fn get_result_postprocessor<'a>(skip: bool) -> &'a str {
 #[cfg(feature = "private")]
 use crate::JobCompletedSender;
 #[cfg(feature = "private")]
-use crate::{common::build_envs_map, dedicated_worker_oss::handle_dedicated_process};
+use crate::{
+    common::build_envs_map,
+    dedicated_worker_oss::{
+        dedicated_envars, handle_dedicated_process, touch_job_io_files, DedicatedCommand,
+    },
+};
+
+/// The run profile's per-job CPU budget: a dedicated process accumulates CPU time over
+/// every job it serves.
+#[cfg(feature = "private")]
+const RUN_PROFILE_RLIMIT_CPU: &str = "rlimit_cpu: 1000";
+
+/// The command of a dedicated python process running `wrapper` from `job_dir`, whose
+/// `modules` (paths relative to `job_dir`, the first being the main script) it imports.
+/// Jailed, the run profile binds them under a `/tmp` on the worker's disk, sets no time,
+/// CPU, address-space or file-size limit, and gives the process `additional_python_paths`
+/// read-only as its `PYTHONPATH`.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_python_command<'a>(
+    job_dir: &str,
+    python_path: &str,
+    py_version: &PyV,
+    modules: &[String],
+    additional_python_paths: &[String],
+    no_network: bool,
+    envs: HashMap<String, String>,
+    launcher_envs: impl IntoIterator<Item = &'a HashMap<String, String>>,
+) -> error::Result<DedicatedCommand> {
+    let args = ["-u", "-m", "wrapper"].map(str::to_string).to_vec();
+    if !(cfg!(unix) && is_sandboxing_enabled()) {
+        return Ok(DedicatedCommand::direct(python_path, args, envs));
+    }
+    let mut cmd = DedicatedCommand::jailed(python_path, args)?;
+    touch_job_io_files(job_dir)?;
+    let tmp_mount = cmd.jail_tmp(job_dir).await;
+    // Sized for one job, not for a process serving the script's jobs, with a /tmp on disk,
+    // for days: lifted unless the operator set one.
+    let lifted = |env_override: Option<&'static str>| {
+        env_override
+            .filter(|v| !v.trim().is_empty())
+            .or(Some("unlimited"))
+    };
+    let bind = |src: &str, dst: &str| {
+        format!(
+            "mount {{\n    src: {}\n    dst: {}\n    is_bind: true\n}}\n",
+            proto_str(src),
+            proto_str(dst)
+        )
+    };
+    let (main, others) = modules
+        .split_first()
+        .ok_or_else(|| error::Error::internal_err("no module to run".to_string()))?;
+    let module_mounts = others
+        .iter()
+        .map(|m| bind(&format!("{job_dir}/{m}"), &format!("/tmp/{m}")))
+        .collect::<String>();
+    let shared_deps = additional_python_paths
+        .iter()
+        .map(|p| bind(p, p))
+        .collect::<String>();
+    write_file(
+        job_dir,
+        "run.config.proto",
+        &NSJAIL_CONFIG_RUN_PYTHON3_CONTENT
+            .replace(RUN_PROFILE_RLIMIT_CPU, "rlimit_cpu_type: INF")
+            .replace(
+                "{RLIMIT_AS}",
+                &render_nsjail_rlimit_as(lifted(NSJAIL_PY_RLIMIT_AS_MB.as_deref()), 4096),
+            )
+            .replace(
+                "{RLIMIT_FSIZE}",
+                &render_nsjail_rlimit_fsize(lifted(NSJAIL_RLIMIT_FSIZE_MB.as_deref()), 1000),
+            )
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{PY_INSTALL_DIR}", &*PY_INSTALL_DIR)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{CLONE_NEWNET}", nsjail_clone_newnet(no_network))
+            .replace("{SHARED_MOUNT}", "")
+            .replace("{SHARED_DEPENDENCIES}", &shared_deps)
+            .replace("{MODULE_MOUNTS}", &module_mounts)
+            .replace(
+                "{GLOBAL_SITE_PACKAGES}",
+                &(py_version.to_cache_dir(true) + "/global-site-packages"),
+            )
+            .replace("{MAIN_SRC}", &proto_str(&format!("{job_dir}/{main}")))
+            .replace("{MAIN_DST}", &proto_str(&format!("/tmp/{main}")))
+            .replace(
+                "{PYTHONPATH}",
+                &proto_str(&format!("PYTHONPATH={}", additional_python_paths.join(":"))),
+            )
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
+            .replace("{TIMEOUT}", "0")
+            .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
+    )?;
+    Ok(cmd)
+}
 #[cfg(feature = "private")]
 use windmill_common::variables;
 #[cfg(feature = "private")]
@@ -3866,14 +4052,25 @@ pub async fn start_worker(
         )
         .await?;
 
-    handle_dedicated_process(
+    let cmd = dedicated_python_command(
+        job_dir,
         &python_path,
+        &py_version,
+        &[format!("{}/{}.py", codegen.dirs, codegen.module_name)],
+        &additional_python_paths,
+        annotations.no_network,
+        envs,
+        [&context_envs, &proc_envs],
+    )
+    .await?;
+    handle_dedicated_process(
+        &cmd.program,
         job_dir,
         context_envs,
-        envs,
+        cmd.envs.clone(),
         reserved_variables,
         proc_envs,
-        ["-u", "-m", "wrapper"].to_vec(),
+        cmd.args(),
         killpill_rx,
         job_completed_tx,
         base_internal_url,
@@ -3890,6 +4087,130 @@ pub async fn start_worker(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "private")]
+    #[test]
+    fn dedicated_python_jail_has_no_cpu_budget() {
+        let profile = super::NSJAIL_CONFIG_RUN_PYTHON3_CONTENT;
+        assert_eq!(profile.matches(super::RUN_PROFILE_RLIMIT_CPU).count(), 1);
+        assert!(profile
+            .lines()
+            .any(|l| l.trim() == super::RUN_PROFILE_RLIMIT_CPU));
+    }
+
+    #[test]
+    fn wheel_dir_of_a_pinned_requirement_is_the_requirement() {
+        for req in ["requests==2.32.3", "uvicorn[standard]==0.30.1", "a==1"] {
+            assert_eq!(super::wheel_dir_name(req).unwrap(), req);
+        }
+    }
+
+    #[test]
+    fn spellings_of_one_pinned_requirement_share_a_wheel_dir() {
+        for req in [
+            "Typing_Extensions==4.12.2",
+            "typing.extensions == 4.12.2",
+            "typing--extensions==4.12.02",
+        ] {
+            assert_eq!(
+                super::wheel_dir_name(req).unwrap(),
+                "typing-extensions==4.12.2"
+            );
+        }
+        assert_eq!(
+            super::wheel_dir_name("Uvicorn[Standard,dev_extra,standard]==0.30.1").unwrap(),
+            "uvicorn[dev-extra,standard]==0.30.1"
+        );
+    }
+
+    #[test]
+    fn wheel_dir_of_an_unpinned_requirement_is_hashed() {
+        for req in [
+            "global-site-packages",
+            "pkg>=1.0",
+            "pkg==1.*",
+            "pkg===1.0",
+            "pkg[x]",
+        ] {
+            let dir = super::wheel_dir_name(req).unwrap();
+            let name = req.split(['>', '=', '[']).next().unwrap();
+            assert!(dir.starts_with(&format!("{name}@")), "{req} -> {dir}");
+        }
+    }
+
+    #[test]
+    fn legacy_wheel_names_only_for_pinned_lines() {
+        let name = super::legacy_wheel_dir_name;
+        assert_eq!(name("six==1.16.0").as_deref(), Some("six==1.16.0"));
+        assert_eq!(name("PyYAML == 6.0.1").as_deref(), Some("PyYAML==6.0.1"));
+        assert_eq!(name("a[x,y]==1").as_deref(), Some("a[x,y]==1"));
+        for req in [
+            "six",
+            "six>=1",
+            "six===1.0",
+            "a @ https://h.example/a.whl",
+            "a==1 ; python_version < '3.9'",
+            "global-site-packages",
+        ] {
+            assert_eq!(name(req), None, "{req}");
+        }
+    }
+
+    #[test]
+    fn wheel_entries_live_in_their_own_directory() {
+        let v = super::PyV(pep440_rs::Version::new([3, 12]));
+        let entry = windmill_common::worker::ROOT_CACHE_DIR.to_string() + "python_3_12/wheels";
+        assert_eq!(super::wheel_cache_dir(&v), entry);
+        assert_ne!(
+            super::wheel_cache_dir(&v),
+            v.to_cache_dir(true),
+            "global-site-packages sits in the version directory"
+        );
+    }
+
+    #[test]
+    fn wheel_dirs_of_url_requirements_are_distinct_children() {
+        assert_ne!(
+            super::wheel_dir_name("https://h.example/a/b.whl").unwrap(),
+            super::wheel_dir_name("https://h.example/ab.whl").unwrap()
+        );
+        let a = super::wheel_dir_name("pkg @ https://h.example/a/b.whl").unwrap();
+        let b = super::wheel_dir_name("pkg @ https://h.example/ab.whl").unwrap();
+        let marker = super::wheel_dir_name("pkg==1.0 ; python_version >= \"3.8\"").unwrap();
+        assert_ne!(a, b);
+        for dir in [&a, &b, &marker] {
+            assert!(dir.starts_with("pkg@") && !dir.contains('/'), "{dir}");
+        }
+        assert!(super::wheel_dir_name("pkg @ git+https://h.example/r.git@v1").is_ok());
+        for req in [
+            "pkg @ file:///opt/wheels/pkg-1.0-py3-none-any.whl",
+            "https://h.example/pkg-1.0-py3-none-any.whl",
+            "file:///opt/wheels/pkg-1.0-py3-none-any.whl ; python_version >= \"3.8\"",
+        ] {
+            let dir = super::wheel_dir_name(req).unwrap();
+            assert!(!dir.contains('/'), "{req} -> {dir}");
+        }
+    }
+
+    #[test]
+    fn requirement_naming_a_path_or_an_unsupported_url_is_rejected() {
+        for req in [
+            "./",
+            ".",
+            "..",
+            "/tmp/pkg",
+            "../pkg",
+            "pkg @ file://h.example/tmp/pkg",
+            "pkg @ ftp://h.example/pkg.whl",
+            "pkg @ ./pkg",
+            "pkg @ /tmp/pkg",
+            "ftp://h.example/pkg.whl",
+            "pkg ./x",
+            "pkg[x/y]==1",
+        ] {
+            assert!(super::wheel_dir_name(req).is_err(), "{req}");
+        }
+    }
+
     #[test]
     fn module_files_are_mounted_next_to_the_main_script() {
         let module = |content: &str| windmill_common::scripts::ScriptModule {
@@ -3903,8 +4224,14 @@ mod tests {
             ("q\"uote.py".to_string(), module("")),
         ]);
         let mounts = super::python_module_mounts("/jobs/1", "u/admin", Some(&modules));
-        assert!(mounts.contains("src: \"/jobs/1/u/admin/lib/util.py\""), "{mounts}");
-        assert!(mounts.contains("dst: \"/tmp/u/admin/lib/util.py\""), "{mounts}");
+        assert!(
+            mounts.contains("src: \"/jobs/1/u/admin/lib/util.py\""),
+            "{mounts}"
+        );
+        assert!(
+            mounts.contains("dst: \"/tmp/u/admin/lib/util.py\""),
+            "{mounts}"
+        );
         assert!(!mounts.contains("escape"), "{mounts}");
         assert!(mounts.contains("q\\\"uote.py"), "{mounts}");
     }
@@ -4152,6 +4479,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_verify_wheel_record_ignores_pycache_size_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pyc = "pkg/__pycache__/__init__.cpython-311.pyc";
+        write_fake_wheel(
+            dir.path(),
+            &["pkg/__init__.py", pyc],
+            &[
+                "pkg/__init__.py,sha256=aaa,1",
+                &format!("{pyc},sha256=bbb,250"),
+                "pkg-1.0.0.dist-info/RECORD,,",
+            ],
+        );
+        let p = dir.path().to_str().unwrap();
+        assert!(verify_wheel_record(p).await.is_ok());
+
+        std::fs::remove_file(dir.path().join(pyc)).unwrap();
+        let err = verify_wheel_record(p).await.unwrap_err();
+        assert!(err.contains(pyc), "{err}");
+    }
+
+    #[tokio::test]
     async fn test_verify_wheel_record_err_when_no_dist_info() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("loose.py"), b"x").unwrap();
@@ -4201,21 +4549,47 @@ mod tests {
     }
 
     #[test]
-    fn test_record_first_field_unquotes_rfc4180() {
+    fn test_record_entry_unquotes_rfc4180() {
+        let entry = |p: &str, s: Option<u64>| Some((p.to_owned(), s));
         assert_eq!(
-            record_first_field("pkg/a.py,sha256=x,1").as_deref(),
-            Some("pkg/a.py")
+            record_entry("pkg/a.py,sha256=x,12"),
+            entry("pkg/a.py", Some(12))
         );
         assert_eq!(
-            record_first_field("\"pkg/a.py,cover\",sha256=x,1").as_deref(),
-            Some("pkg/a.py,cover")
+            record_entry("\"pkg/a.py,cover\",sha256=x,1"),
+            entry("pkg/a.py,cover", Some(1))
         );
         assert_eq!(
-            record_first_field("\"pkg/say \"\"hi\"\".py\",sha256=x,1").as_deref(),
-            Some("pkg/say \"hi\".py")
+            record_entry("\"pkg/say \"\"hi\"\".py\",sha256=x,1"),
+            entry("pkg/say \"hi\".py", Some(1))
         );
-        assert_eq!(record_first_field(",,"), None);
-        assert_eq!(record_first_field("\"unterminated,sha256=x,1"), None);
+        assert_eq!(
+            record_entry("pkg-1.0.dist-info/RECORD,,"),
+            entry("pkg-1.0.dist-info/RECORD", None)
+        );
+        assert_eq!(record_entry(",,"), None);
+        assert_eq!(record_entry("\"unterminated,sha256=x,1"), None);
+    }
+
+    #[tokio::test]
+    async fn test_verify_wheel_record_err_when_size_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fake_wheel(
+            dir.path(),
+            &["pkg/__init__.py", "pkg/mod.py"],
+            &[
+                "pkg/__init__.py,sha256=aaa,1",
+                "pkg/mod.py,sha256=bbb,2",
+                "pkg-1.0.0.dist-info/RECORD,,",
+            ],
+        );
+        let err = verify_wheel_record(dir.path().to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("pkg/mod.py") && !err.contains("__init__"),
+            "{err}"
+        );
     }
 
     // Regression tests for the concurrent-install guard. Two jobs installing the

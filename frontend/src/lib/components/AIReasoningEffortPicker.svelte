@@ -1,7 +1,11 @@
 <script lang="ts">
 	import Select from './select/Select.svelte'
 	import type { AIProvider } from '$lib/gen'
-	import { getReasoningCapability, explicitOffToken } from './copilot/reasoningRegistry'
+	import {
+		getReasoningCapability,
+		explicitOffToken,
+		type CustomAiReasoningLevels
+	} from './copilot/reasoningRegistry'
 
 	interface Props {
 		// The provider-native reasoning token sent to the model (e.g. `high`,
@@ -9,10 +13,12 @@
 		value: string | undefined
 		// The selected provider config; only `kind` and `model` are read.
 		providerConfig: { kind?: AIProvider; model?: string } | string | undefined
+		// The levels a Custom AI resource translates, once read.
+		customAi?: CustomAiReasoningLevels
 		disabled?: boolean
 	}
 
-	let { value = $bindable(), providerConfig, disabled = false }: Props = $props()
+	let { value = $bindable(), providerConfig, customAi, disabled = false }: Props = $props()
 
 	let provider = $derived(
 		typeof providerConfig === 'object'
@@ -23,7 +29,7 @@
 
 	let capability = $derived(
 		provider && model
-			? getReasoningCapability(provider, model)
+			? getReasoningCapability(provider, model, customAi)
 			: { supported: false, levels: [], canDisable: false, known: false }
 	)
 
@@ -31,6 +37,10 @@
 	// (e.g. Gemini/OpenAI 'none'). Undefined means omission already disables it,
 	// so leaving the effort unset is itself off.
 	let offToken = $derived(provider && model ? explicitOffToken(provider, model) : undefined)
+
+	// A Custom AI level is only guessed until the resource's own are read, which may never
+	// happen (a resource the author cannot read): a saved level is kept and shown, not cleared.
+	let guessed = $derived(provider === 'customai' && !capability.known)
 
 	// When the model reasons only on request (Anthropic/Bedrock), an unset effort
 	// already means off, so the default choice is labelled "off". Models that
@@ -49,6 +59,9 @@
 		for (const level of capability.levels) {
 			opts.push({ label: level, value: level })
 		}
+		if (guessed && value !== undefined && !opts.some((o) => o.value === value)) {
+			opts.push({ label: value, value })
+		}
 		return opts
 	})
 
@@ -57,7 +70,7 @@
 	// (e.g. carrying `xhigh` from Opus onto a model that tops out at `high`).
 	// Sending an unsupported token would be rejected by the provider.
 	$effect(() => {
-		if (!provider || !model || value === undefined) return
+		if (!provider || !model || value === undefined || guessed) return
 		// Valid values are exactly the selectable options: the levels, plus the
 		// explicit off token only when this model can actually disable reasoning.
 		const valid =

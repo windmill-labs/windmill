@@ -1,6 +1,7 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { DraftService, type UserDraftItemKind } from './gen'
 import { OpenAPI } from './gen/core/OpenAPI'
+import { apiPath } from './apiPathParams'
 import { createCoalescingKeyedRunner, CoalescingDisplacedError } from './coalescingRunner.svelte'
 import { createDebouncerByKey } from './debouncerByKey.svelte'
 import { setLocalDraftHint } from './localDraftHints.svelte'
@@ -371,6 +372,12 @@ const staleSyncAfterHideFlush = new Set<string>()
  * save). The POST advances `created_at` but we can't read it to update
  * `lastSync` — fine here, the next mount reseeds via `recordRemoteSync`.
  */
+/** The route the generated client's `updateDraft` posts to, encoded the same way: a path it
+ *  would refuse (a `.`/`..` segment) throws here too. */
+function draftUpdatePath(opts: UserDraftDbSyncerSaveOpts): string {
+	return apiPath`/w/${opts.workspace}/drafts/update/${opts.itemKind}/${opts.path}`
+}
+
 function flushOnPageHide(): void {
 	if (pendingSaveOpts.size === 0) return
 	for (const [key, opts] of pendingSaveOpts) {
@@ -381,13 +388,7 @@ function flushOnPageHide(): void {
 		if (!autosaveEnabledState && opts.auto && opts.canBeDisabled) continue
 		debouncer.cancel(key)
 		try {
-			// `encodeURI` (not `encodeURIComponent`), mirroring the
-			// generated client, so slashes in the path pass through.
-			const url =
-				OpenAPI.BASE +
-				`/w/${encodeURI(opts.workspace)}` +
-				`/drafts/update/${encodeURI(opts.itemKind)}` +
-				`/${encodeURI(opts.path)}`
+			const url = OpenAPI.BASE + draftUpdatePath(opts)
 			const lastSync = getLastSyncEntry(key)?.lastSync
 			void fetch(url, {
 				method: 'POST',
@@ -480,6 +481,13 @@ export const UserDraftDbSyncer = {
 		// blocked attempt (the user's first edit) can prompt before overwriting.
 		if (syncLocked.has(key)) {
 			syncLocked.get(key)?.()
+			return
+		}
+		// A path no API route can name is never parked: the unload flush would send it.
+		try {
+			draftUpdatePath(opts)
+		} catch (e) {
+			failures.set(key, formatSaveError(e))
 			return
 		}
 		// Park the latest opts BEFORE the pipeline so the unload flush has

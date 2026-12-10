@@ -10,6 +10,7 @@
 	import { defaultScriptLanguages, processInlineLangs } from '$lib/scripts'
 	import { defaultScripts, enterpriseLicense, hubBaseUrlStore } from '$lib/stores'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { useHubPicks } from '$lib/hubPicks'
 	import type { SupportedLanguage } from '$lib/common'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
@@ -302,8 +303,8 @@
 			: []
 	)
 
-	// The server adds a hub path only for a role that has code, whatever its flows level.
-	let showHub = $derived($roleCaps.code)
+	const hubPicks = useHubPicks()
+	let showHub = $derived($hubPicks.hub)
 
 	// Every result row lives in one keyboard index space, and hovering a row moves that index, so
 	// mouse and keyboard can never highlight two different rows. Offsets follow the render order.

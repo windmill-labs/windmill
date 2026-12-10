@@ -9,6 +9,7 @@
 		type Job,
 		OpenAPI
 	} from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 
 	import { sendUserToast } from '$lib/toast'
 	import { displayDate } from '$lib/utils'
@@ -564,7 +565,7 @@
 		// workaround because EventSource does not support POST requests
 		// https://medium.com/@david.richards.tech/sse-server-sent-events-using-a-post-request-without-eventsource-1c0bd6f14425
 		const response = await fetch(
-			`${OpenAPI.BASE}/w/${$operatingWorkspace}/jobs/run/batch_rerun_jobs`,
+			OpenAPI.BASE + apiPath`/w/${$operatingWorkspace}/jobs/run/batch_rerun_jobs`,
 			{
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },

@@ -52,15 +52,24 @@ use tokio::task;
 #[cfg(feature = "parquet")]
 use windmill_common::error::to_anyhow;
 #[cfg(feature = "parquet")]
-use windmill_common::jobs::is_safe_log_file_path;
+use windmill_common::jobs::job_log_file_index;
 #[cfg(feature = "parquet")]
 use windmill_common::utils::rd_string;
 #[cfg(all(feature = "parquet", feature = "private"))]
 pub mod job_s3_helpers_ee;
 #[cfg(feature = "parquet")]
-pub mod job_s3_helpers_oss;
+mod storage_endpoints;
+#[cfg(feature = "parquet")]
+pub use storage_endpoints::{
+    check_workspace_storage_credentials, check_workspace_storage_url, uses_ambient_credentials,
+    workspace_storage_download_http_client, workspace_storage_http_client,
+    workspace_storage_upload_http_client, PublicOnlyConnector,
+    ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV, DEFAULT_PRIVATE_STORAGE_NETWORKS,
+};
 #[cfg(feature = "parquet")]
 pub mod fork_store;
+#[cfg(feature = "parquet")]
+pub mod job_s3_helpers_oss;
 
 // Re-export object_store types so consumers don't need a direct object_store dep
 #[cfg(feature = "parquet")]
@@ -516,16 +525,42 @@ pub fn render_endpoint(
     }
 }
 
+/// The client for a storage resource a workspace supplies: a named resource or the workspace's
+/// storage. It reaches public addresses and the private hosts
+/// [`ALLOW_PRIVATE_OBJECT_STORAGE_ENDPOINTS_ENV`] admits, never a metadata service. The exception
+/// is an Azure or GCS resource authenticating as the server: its token comes through the same
+/// connector from a link-local metadata endpoint, so its client keeps the server's network
+/// position, and [`check_workspace_storage_credentials`] pins its endpoint instead (GCS has none).
+/// An S3 one gets the server's credentials from the AWS SDK's own client.
 #[cfg(feature = "parquet")]
 pub async fn build_object_store_client(
     resource_ref: &ObjectStoreResource,
 ) -> error::Result<Arc<dyn ObjectStore>> {
+    check_workspace_storage_credentials(resource_ref)?;
+    let token_from_metadata = uses_ambient_credentials(resource_ref)
+        && matches!(
+            resource_ref,
+            ObjectStoreResource::Azure(_) | ObjectStoreResource::Gcs(_)
+        );
+    let connector = (!token_from_metadata).then(PublicOnlyConnector::workspace_storage);
+    build_object_store_client_with(resource_ref, connector).await
+}
+
+#[cfg(feature = "parquet")]
+async fn build_object_store_client_with(
+    resource_ref: &ObjectStoreResource,
+    connector: Option<PublicOnlyConnector>,
+) -> error::Result<Arc<dyn ObjectStore>> {
     match resource_ref {
-        ObjectStoreResource::S3(s3_resource_ref) => build_s3_client(&s3_resource_ref).await,
-        ObjectStoreResource::Azure(azure_blob_resource_ref) => {
-            build_azure_blob_client(&azure_blob_resource_ref)
+        ObjectStoreResource::S3(s3_resource_ref) => {
+            build_s3_client_with(s3_resource_ref, connector).await
         }
-        ObjectStoreResource::Gcs(gcs_resource_ref) => build_gcs_client(&gcs_resource_ref).await,
+        ObjectStoreResource::Azure(azure_blob_resource_ref) => {
+            build_azure_blob_client_with(azure_blob_resource_ref, connector)
+        }
+        ObjectStoreResource::Gcs(gcs_resource_ref) => {
+            build_gcs_client_with(gcs_resource_ref, connector).await
+        }
         ObjectStoreResource::Filesystem(fs) => build_filesystem_client(&fs.root_path),
     }
 }
@@ -572,18 +607,20 @@ pub async fn attempt_fetch_bytes(
     return Ok(bytes);
 }
 
-/// Whether an S3 resource carries static credentials. When it does not, the
-/// ambient AWS chain (env, profile, ECS/EC2 instance role) is used instead.
-/// Shared so callers that sign requests by hand resolve credentials on exactly the
-/// same condition as `build_s3_client`.
+/// Whether an S3 resource carries static credentials: an access key other than `auto`. When it
+/// does not, the ambient AWS chain (env, profile, ECS/EC2 instance role) is used instead.
+/// Shared so callers that sign requests by hand resolve credentials, and pick their client, on
+/// exactly the same condition as `build_object_store_client`.
 #[cfg(feature = "parquet")]
 pub fn s3_resource_has_static_credentials(s3_resource: &S3Resource) -> bool {
-    s3_resource.access_key.as_ref().is_some_and(|x| x != "")
-        || s3_resource.secret_key.as_ref().is_some_and(|x| x != "")
+    s3_resource
+        .access_key
+        .as_deref()
+        .is_some_and(|k| !k.is_empty() && k != "auto")
 }
 
 /// Ambient AWS credentials from the shared, cached provider backing
-/// `build_s3_client`. Callers that sign their own requests must go through this
+/// `build_object_store_client`. Callers that sign their own requests must go through this
 /// rather than resolving the default chain themselves: the cache is what keeps a
 /// burst of requests from hitting the instance metadata service once each.
 ///
@@ -595,177 +632,13 @@ pub fn s3_resource_has_static_credentials(s3_resource: &S3Resource) -> bool {
 ///   in a response, log, or error message, and never hand them to a caller-supplied
 ///   endpoint.
 ///
-/// Prefer `build_s3_client`, which confines them to the object-store client; reach
+/// Prefer `build_object_store_client`, which confines them to the object-store client; reach
 /// for this only where a request must be signed by hand.
 #[cfg(feature = "parquet")]
 pub async fn ambient_aws_credentials(
     region: &str,
 ) -> anyhow::Result<aws_sdk_sts::config::Credentials> {
     ambient_aws_credentials_provider(region).await.get().await
-}
-
-/// An object-store HTTP connector whose client cannot reach a non-public address.
-///
-/// Validating a caller-supplied endpoint up front does not bind the connection: object_store
-/// resolves the host again when it connects, so a name can answer a public address to the check
-/// and an internal one to the connect. This client resolves every host through
-/// [`PublicOnlyResolver`], which judges the very addresses it hands to the connect, refuses IP-literal
-/// hosts that are not public (they never reach a resolver), and follows no redirect.
-///
-/// The environment's egress proxy (`HTTP(S)_PROXY`/`ALL_PROXY`) is still used, and its own host is
-/// exempt from the resolver check: it is operator configuration and typically internal. A request
-/// whose target is the proxy host itself is refused, so the exemption only ever serves the proxy
-/// hop. A proxied request's target is resolved by the proxy, out of this client's reach (see
-/// `ssrf::ValidatedTarget`).
-#[cfg(feature = "parquet")]
-#[derive(Debug, Clone, Copy)]
-pub struct PublicOnlyConnector;
-
-#[cfg(feature = "parquet")]
-impl object_store::client::HttpConnector for PublicOnlyConnector {
-    fn connect(
-        &self,
-        options: &ClientOptions,
-    ) -> object_store::Result<object_store::client::HttpClient> {
-        let allow_http = options
-            .get_config_value(&object_store::ClientConfigKey::AllowHttp)
-            .is_some_and(|v| v == "true");
-        let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
-        let client = reqwest_object_store::Client::builder()
-            .dns_resolver(Arc::new(PublicOnlyResolver {
-                proxy_hosts: proxy_hosts.clone(),
-            }))
-            .redirect(reqwest_object_store::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .default_headers(HeaderMap::from_iter([(
-                reqwest::header::ACCEPT_ENCODING,
-                reqwest::header::HeaderValue::from_static(""),
-            )]))
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .https_only(!allow_http)
-            .build()
-            .map_err(|e| object_store::Error::Generic {
-                store: "HTTP client",
-                source: Box::new(e),
-            })?;
-        Ok(object_store::client::HttpClient::new(PublicOnlyClient {
-            client,
-            proxy_hosts,
-        }))
-    }
-}
-
-#[cfg(feature = "parquet")]
-#[derive(Debug)]
-struct PublicOnlyClient {
-    client: reqwest_object_store::Client,
-    proxy_hosts: Arc<[String]>,
-}
-
-#[cfg(feature = "parquet")]
-#[async_trait]
-impl object_store::client::HttpService for PublicOnlyClient {
-    async fn call(
-        &self,
-        req: object_store::client::HttpRequest,
-    ) -> Result<object_store::client::HttpResponse, object_store::client::HttpError> {
-        let host = req.uri().host().unwrap_or_default();
-        let literal = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .ok();
-        let refused = if literal.is_some_and(|ip| windmill_common::ssrf::is_private_ip(&ip)) {
-            Some("a private, loopback, or link-local address")
-        } else if self
-            .proxy_hosts
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(host))
-        {
-            Some("the egress proxy")
-        } else {
-            None
-        };
-        if let Some(what) = refused {
-            return Err(object_store::client::HttpError::new(
-                object_store::client::HttpErrorKind::Unknown,
-                std::io::Error::other(format!("'{host}' is {what}")),
-            ));
-        }
-        object_store::client::HttpService::call(&self.client, req).await
-    }
-}
-
-#[cfg(feature = "parquet")]
-struct PublicOnlyResolver {
-    proxy_hosts: Arc<[String]>,
-}
-
-/// The hosts of the proxies reqwest picks up from the environment.
-#[cfg(feature = "parquet")]
-fn system_proxy_hosts() -> Vec<String> {
-    [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .into_iter()
-    .filter_map(|k| std::env::var(k).ok())
-    .filter_map(|v| {
-        let v = v.trim();
-        let url = if v.contains("://") {
-            v.to_string()
-        } else {
-            format!("http://{v}")
-        };
-        Some(
-            reqwest::Url::parse(&url)
-                .ok()?
-                .host_str()?
-                .to_ascii_lowercase(),
-        )
-    })
-    .collect()
-}
-
-#[cfg(feature = "parquet")]
-impl reqwest_object_store::dns::Resolve for PublicOnlyResolver {
-    fn resolve(
-        &self,
-        name: reqwest_object_store::dns::Name,
-    ) -> reqwest_object_store::dns::Resolving {
-        let is_proxy = self
-            .proxy_hosts
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(name.as_str()));
-        Box::pin(async move {
-            let host = name.as_str();
-            let addrs: Vec<std::net::SocketAddr> =
-                tokio::net::lookup_host((host, 0)).await?.collect();
-            if !is_proxy
-                && addrs
-                    .iter()
-                    .any(|a| windmill_common::ssrf::is_private_ip(&a.ip()))
-            {
-                return Err(format!(
-                    "'{host}' resolves to a private, loopback, or link-local address"
-                )
-                .into());
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest_object_store::dns::Addrs)
-        })
-    }
-}
-
-#[cfg(feature = "parquet")]
-pub async fn build_s3_client(s3_resource_ref: &S3Resource) -> error::Result<Arc<dyn ObjectStore>> {
-    build_s3_client_with(s3_resource_ref, None).await
 }
 
 #[cfg(feature = "parquet")]
@@ -815,20 +688,19 @@ async fn build_s3_client_with(
         store_builder = store_builder.with_http_connector(connector);
     }
 
-    if let Some(key) = s3_resource.access_key {
-        if key != "" {
+    if static_creds {
+        if let Some(key) = s3_resource.access_key {
             store_builder = store_builder.with_access_key_id(key);
         }
-    }
-
-    if let Some(token) = s3_resource.token {
-        if token != "" {
-            store_builder = store_builder.with_token(token);
+        if let Some(token) = s3_resource.token {
+            if token != "" {
+                store_builder = store_builder.with_token(token);
+            }
         }
-    }
-    if let Some(secret_key) = s3_resource.secret_key {
-        if secret_key != "" {
-            store_builder = store_builder.with_secret_access_key(secret_key);
+        if let Some(secret_key) = s3_resource.secret_key {
+            if secret_key != "" {
+                store_builder = store_builder.with_secret_access_key(secret_key);
+            }
         }
     }
     if !s3_resource.path_style.unwrap_or(true) {
@@ -841,13 +713,6 @@ async fn build_s3_client_with(
     })?;
 
     return Ok(Arc::new(store));
-}
-
-#[cfg(feature = "parquet")]
-fn build_azure_blob_client(
-    azure_blob_resource_ref: &AzureBlobResource,
-) -> error::Result<Arc<dyn ObjectStore>> {
-    build_azure_blob_client_with(azure_blob_resource_ref, None)
 }
 
 #[cfg(feature = "parquet")]
@@ -933,11 +798,6 @@ pub fn gcs_service_account_key_is_blank(service_account_key: &str) -> bool {
         Ok(serde_json::Value::Object(map)) => map.is_empty(),
         _ => false,
     }
-}
-
-#[cfg(feature = "parquet")]
-async fn build_gcs_client(gcs_resource_ref: &GcsResource) -> error::Result<Arc<dyn ObjectStore>> {
-    build_gcs_client_with(gcs_resource_ref, None).await
 }
 
 #[cfg(feature = "parquet")]
@@ -1163,9 +1023,13 @@ pub async fn build_public_object_store_from_settings(
 ) -> error::Result<Arc<dyn ObjectStore>> {
     match settings {
         ObjectSettings::S3(_) | ObjectSettings::Azure(_) | ObjectSettings::Gcs(_) => {
-            build_object_store_from_settings_with(settings, None, Some(PublicOnlyConnector))
-                .await
-                .map(|x| x.store)
+            build_object_store_from_settings_with(
+                settings,
+                None,
+                Some(PublicOnlyConnector::public()),
+            )
+            .await
+            .map(|x| x.store)
         }
         ObjectSettings::AwsOidc(_) | ObjectSettings::Filesystem(_) => {
             Err(error::Error::BadRequest(
@@ -1207,7 +1071,7 @@ async fn build_object_store_from_settings_with(
             )
             .await?;
 
-            build_object_store_client(&res)
+            build_object_store_client_with(&res, None)
                 .await
                 .map(|x| ExpirableObjectStore {
                     store: x,
@@ -2125,15 +1989,13 @@ lazy_static::lazy_static! {
 
 #[cfg(feature = "parquet")]
 pub async fn get_logs_from_store(
+    job_id: &uuid::Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<impl futures::Stream<Item = Result<bytes::Bytes, object_store::Error>>> {
     if log_offset > 0 {
-        if let Some(file_index) = log_file_index.clone() {
-            if file_index.iter().any(|p| !is_safe_log_file_path(p)) {
-                return None;
-            }
+        if let Some(file_index) = job_log_file_index(job_id, log_file_index).cloned() {
             if let Some(os) = get_object_store().await {
                 let logs = logs.to_string();
                 let stream = async_stream::stream! {
@@ -2475,7 +2337,7 @@ mod tests {
             let resource =
                 GcsResource { bucket: "bucket".to_string(), service_account_key: key.to_string() };
             assert!(
-                build_gcs_client(&resource).await.is_ok(),
+                build_gcs_client_with(&resource, None).await.is_ok(),
                 "blank key {:?} should build via instance credentials",
                 key
             );
@@ -2979,7 +2841,7 @@ mod tests {
                     .unwrap()
                     .unwrap_err();
             assert!(
-                format!("{err:?}").contains("private, loopback, or link-local"),
+                format!("{err:?}").contains("is not a public address"),
                 "{endpoint}: {err:?}"
             );
         }
@@ -2998,21 +2860,23 @@ mod tests {
         let root = dir.path().to_str().unwrap().to_string();
         let client = build_filesystem_client(&root).unwrap();
 
-        // Write two log chunk files
-        client
-            .put(
-                &Path::from("logs/chunk1.log"),
-                PutPayload::from(bytes::Bytes::from("chunk1 content\n")),
-            )
-            .await
-            .unwrap();
-        client
-            .put(
-                &Path::from("logs/chunk2.log"),
-                PutPayload::from(bytes::Bytes::from("chunk2 content\n")),
-            )
-            .await
-            .unwrap();
+        let job_id = uuid::Uuid::parse_str("0190d3e2-0000-7000-8000-000000000000").unwrap();
+        let chunk1 = format!("logs/{job_id}/1_15.txt");
+        let chunk2 = format!("logs/{job_id}/2_30.txt");
+        let other_job = "logs/0190d3e2-0000-7000-8000-000000000001/1_15.txt";
+        for (path, content) in [
+            (chunk1.as_str(), "chunk1 content\n"),
+            (chunk2.as_str(), "chunk2 content\n"),
+            (other_job, "other job content\n"),
+        ] {
+            client
+                .put(
+                    &Path::from(path),
+                    PutPayload::from(bytes::Bytes::from(content)),
+                )
+                .await
+                .unwrap();
+        }
 
         // Set the global OBJECT_STORE_SETTINGS to our filesystem store
         {
@@ -3020,14 +2884,11 @@ mod tests {
             *settings = Some(ExpirableObjectStore::from(client));
         }
 
-        let file_index = Some(vec![
-            "logs/chunk1.log".to_string(),
-            "logs/chunk2.log".to_string(),
-        ]);
+        let file_index = Some(vec![chunk1.clone(), chunk2.clone()]);
         let tail_logs = "tail logs here";
 
         // log_offset > 0, file_index Some, object store set → should return a stream
-        let stream = get_logs_from_store(1, tail_logs, &file_index).await;
+        let stream = get_logs_from_store(&job_id, 1, tail_logs, &file_index).await;
         assert!(stream.is_some());
 
         let chunks: Vec<bytes::Bytes> = stream
@@ -3040,6 +2901,12 @@ mod tests {
         assert_eq!(chunks[1], bytes::Bytes::from("chunk2 content\n"));
         assert_eq!(chunks[2], bytes::Bytes::from("tail logs here"));
 
+        // An index naming another job's file is not read at all.
+        let foreign_index = Some(vec![chunk1, other_job.to_string()]);
+        assert!(get_logs_from_store(&job_id, 1, tail_logs, &foreign_index)
+            .await
+            .is_none());
+
         // Clean up global state
         {
             let mut settings = OBJECT_STORE_SETTINGS.write().await;
@@ -3051,8 +2918,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_logs_from_store_zero_offset() {
         // log_offset == 0 → always returns None regardless of other params
-        let file_index = Some(vec!["some/file.log".to_string()]);
-        let result = get_logs_from_store(0, "logs", &file_index).await;
+        let job_id = uuid::Uuid::nil();
+        let file_index = Some(vec![format!("logs/{job_id}/1_1.txt")]);
+        let result = get_logs_from_store(&job_id, 0, "logs", &file_index).await;
         assert!(result.is_none());
     }
 
@@ -3060,7 +2928,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_logs_from_store_no_file_index() {
         // file_index is None → returns None
-        let result = get_logs_from_store(1, "logs", &None).await;
+        let result = get_logs_from_store(&uuid::Uuid::nil(), 1, "logs", &None).await;
         assert!(result.is_none());
     }
 

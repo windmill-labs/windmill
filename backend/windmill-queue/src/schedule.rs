@@ -39,7 +39,180 @@ use windmill_common::{
     schedule::Schedule,
     tz::Tz,
     utils::{now_from_db, report_critical_error, ScheduleType, StripPath},
+    variables::{
+        arg_references, omit_untrusted_interpolation, untrusted_arg_interpolates, ArgReference,
+        UNRESOLVED_RESOURCE,
+    },
 };
+
+/// `args` the author of a schedule, `permissioned_as`, wrote for a job that runs as another
+/// identity. An arg keeps its references only when the author can read every variable and
+/// resource they reach, so that identity reads nothing on the author's behalf the author could
+/// not read. Any other arg the worker would interpolate is rewritten so it no longer is. An
+/// author who is no longer a member reads nothing, so an arg with references is an error then.
+pub async fn args_readable_by(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    permissioned_as: &str,
+    args: HashMap<String, Box<serde_json::value::RawValue>>,
+) -> Result<HashMap<String, Box<serde_json::value::RawValue>>> {
+    use sqlx::Acquire;
+    if !args.values().any(|v| untrusted_arg_interpolates(v.get())) {
+        return Ok(args);
+    }
+    // A savepoint when `conn` is in a transaction: the author's session context set below ends
+    // with it.
+    let mut sp = conn.begin().await?;
+    let authed = windmill_common::auth::fetch_authed_from_permissioned_as(
+        permissioned_as,
+        "",
+        w_id,
+        &mut *sp,
+    )
+    .await;
+    let authed = match &authed {
+        Ok(authed) => authed,
+        Err(e) if !matches!(e, error::Error::NotFound(_)) => {
+            return Err(error::Error::internal_err(format!(
+                "resolving the schedule's author {permissioned_as}: {e}"
+            )))
+        }
+        Err(_) => {
+            sp.rollback().await?;
+            let mut names = args
+                .iter()
+                .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+                .map(|(k, _)| format!("`{k}`"))
+                .collect::<Vec<_>>();
+            names.sort();
+            // NotFound, like a runnable that no longer exists: the schedule cannot run until it is
+            // saved again, so its push disables it and records this error on it.
+            return Err(error::Error::NotFound(format!(
+            "The schedule's author {permissioned_as} is not an active member of workspace {w_id}, \
+             so the variables and resources referenced by argument(s) {} cannot be resolved on \
+             their behalf. Save the schedule again to run it as yourself.",
+            names.join(", ")
+        )));
+        }
+    };
+    sqlx::query!("SET LOCAL ROLE NONE")
+        .execute(&mut *sp)
+        .await?;
+    windmill_common::db::set_session_context(&mut sp, authed).await?;
+    let (mut kept, mut omitted) = (HashMap::new(), HashMap::new());
+    for (k, v) in args {
+        let keep = !untrusted_arg_interpolates(v.get())
+            || match arg_references(v.get()) {
+                Some(refs) => all_readable(&mut sp, w_id, refs).await?,
+                None => false,
+            };
+        if keep { &mut kept } else { &mut omitted }.insert(k, v);
+    }
+    sp.rollback().await?;
+    kept.extend(omit_untrusted_interpolation(omitted, UNRESOLVED_RESOURCE));
+    Ok(kept)
+}
+
+/// What a job running as `runs_as` takes from `args` that `chooser` chose: no reserved control
+/// args, and only the references `chooser` can read ([`args_readable_by`]). Also returns a line
+/// naming what was left out, for the log of the job that chose them.
+pub async fn args_chosen_by(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    chooser: &str,
+    runs_as: &str,
+    target: &str,
+    mut args: HashMap<String, Box<serde_json::value::RawValue>>,
+) -> Result<(
+    HashMap<String, Box<serde_json::value::RawValue>>,
+    Option<String>,
+)> {
+    let mut reserved = windmill_common::jobs::RESERVED_CONTROL_ARGS
+        .iter()
+        .filter(|k| args.contains_key(**k))
+        .map(|k| format!("`{k}`"))
+        .collect::<Vec<_>>();
+    windmill_common::jobs::sanitize_untrusted_args(&mut args);
+    let referencing = args
+        .iter()
+        .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+        .map(|(k, v)| (k.clone(), v.get().to_string()))
+        .collect::<Vec<_>>();
+    let args = args_readable_by(conn, w_id, chooser, args).await?;
+    let mut unresolved = referencing
+        .into_iter()
+        .filter(|(k, v)| args.get(k).is_some_and(|now| now.get() != v))
+        .map(|(k, _)| format!("`{k}`"))
+        .collect::<Vec<_>>();
+    if reserved.is_empty() && unresolved.is_empty() {
+        return Ok((args, None));
+    }
+    reserved.sort();
+    unresolved.sort();
+    let mut log =
+        format!("{target} runs as {runs_as}, so it takes only the arguments {chooser} may set:");
+    if !reserved.is_empty() {
+        log += &format!(" {} not passed;", reserved.join(", "));
+    }
+    if !unresolved.is_empty() {
+        log += &format!(
+            " {} passed unresolved, as they reference variables or resources {chooser} cannot \
+             read (give {chooser} read access to them to pass them);",
+            unresolved.join(", ")
+        );
+    }
+    log.pop();
+    log.push_str(".\n");
+    Ok((args, Some(log)))
+}
+
+/// Whether the session can read every reference in `refs`, and every one the resources among them
+/// hold in turn, which the worker resolves too.
+async fn all_readable(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    mut refs: Vec<ArgReference>,
+) -> Result<bool> {
+    // Resources can reference each other in a cycle: past this many paths the arg is not kept.
+    let mut budget = 100;
+    while let Some(r) = refs.pop() {
+        budget -= 1;
+        if budget == 0 {
+            return Ok(false);
+        }
+        match r {
+            ArgReference::Variable(path) => {
+                let readable = sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2) AS \"readable!\"",
+                    path,
+                    w_id
+                )
+                .fetch_one(&mut *conn)
+                .await?;
+                if !readable {
+                    return Ok(false);
+                }
+            }
+            ArgReference::Resource(path) => {
+                let value = sqlx::query_scalar!(
+                    "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2",
+                    path,
+                    w_id
+                )
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some(value) = value else {
+                    return Ok(false);
+                };
+                match value.map_or(Some(vec![]), |v| arg_references(&v.to_string())) {
+                    Some(nested) => refs.extend(nested),
+                    None => return Ok(false),
+                }
+            }
+        }
+    }
+    Ok(true)
+}
 
 /// Helper to fetch metadata for a schedule's script or flow
 async fn get_schedule_metadata<'c>(
@@ -308,8 +481,7 @@ pub async fn push_scheduled_job<'c>(
 
     // If schedule handler is defined, wrap the scheduled job in a synthetic flow
     // with the handler as the first step (with stop_after_if to skip if handler returns false)
-    let (payload, tag, timeout, on_behalf_of) = if let Some(maintenance_payload) =
-        maintenance_payload
+    let (mut payload, tag, timeout, run_as) = if let Some(maintenance_payload) = maintenance_payload
     {
         maintenance_payload
     } else if let Some(handler_path) = &schedule.dynamic_skip {
@@ -560,6 +732,35 @@ pub async fn push_scheduled_job<'c>(
         }
     };
 
+    let mut args_log = None;
+    if let Some(runs_as) = run_as
+        .as_ref()
+        .filter(|o| o.permissioned_as != schedule.permissioned_as)
+    {
+        (args, args_log) = args_chosen_by(
+            &mut tx,
+            &schedule.workspace_id,
+            &schedule.permissioned_as,
+            &runs_as.permissioned_as,
+            &format!("The runnable of schedule {}", schedule.path),
+            args,
+        )
+        .await?;
+        if let JobPayload::SingleStepFlow { args: step_args, .. } = &mut payload {
+            *step_args = args.clone();
+        }
+    }
+    // A skip handler is the schedule author's script, run as a step of the wrapper flow: the
+    // wrapper runs as the schedule, and the target step still takes its own identity.
+    let on_behalf_of = if matches!(
+        payload,
+        JobPayload::SingleStepFlow { skip_handler: Some(_), .. }
+    ) {
+        None
+    } else {
+        run_as
+    };
+
     if let Err(e) = sqlx::query!(
         "UPDATE schedule SET error = NULL WHERE workspace_id = $1 AND path = $2",
         &schedule.workspace_id,
@@ -644,7 +845,7 @@ pub async fn push_scheduled_job<'c>(
         &schedule.schedule
     );
     let tx = PushIsolationLevel::Transaction(tx);
-    let (_, mut tx) = push(
+    let (job_id, mut tx) = push(
         &db,
         tx,
         &schedule.workspace_id,
@@ -681,6 +882,18 @@ pub async fn push_scheduled_job<'c>(
     )
     .warn_after_seconds_with_sql(1, "push in push_scheduled_job".to_string())
     .await?;
+
+    if let Some(log) = args_log {
+        sqlx::query(
+            "INSERT INTO job_logs (logs, job_id, workspace_id) VALUES ($1, $2, $3)
+             ON CONFLICT (job_id) DO UPDATE SET logs = concat(job_logs.logs, EXCLUDED.logs)",
+        )
+        .bind(log)
+        .bind(job_id)
+        .bind(&schedule.workspace_id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     if revert_to_windmill_user {
         sqlx::query!("SET LOCAL ROLE windmill_user")
@@ -857,12 +1070,30 @@ pub async fn rearm_schedule(db: &DB, w_id: &str, path: &str) -> Result<RearmOutc
             tx.commit().await?;
             Ok(RearmOutcome::Rearmed)
         }
-        // An occurrence that can never be pushed (runnable gone, quota blown) is
-        // reported, not acted on — see the note above on why this never disables.
+        // An occurrence that can never be pushed (runnable gone, quota blown, arguments that
+        // cannot be resolved) is reported on the schedule, not acted on — see the note above
+        // on why this never disables.
         Err(err @ (error::Error::NotFound(_) | error::Error::QuotaExceeded(_))) => {
-            tracing::error!(
-                "Could not re-arm schedule {path} in {w_id}: {err}. Leaving it enabled; it will not run until the cause is fixed."
-            );
+            // The reconciler retries this every pass: only a changed error is written and
+            // logged, so a schedule that stays broken costs no row update per pass.
+            match sqlx::query!(
+                "UPDATE schedule SET error = $1 WHERE workspace_id = $2 AND path = $3 AND enabled IS TRUE \
+                 AND error IS DISTINCT FROM $1",
+                err.to_string(),
+                w_id,
+                path
+            )
+            .execute(db)
+            .await
+            {
+                Ok(r) if r.rows_affected() > 0 => tracing::error!(
+                    "Could not re-arm schedule {path} in {w_id}: {err}. Leaving it enabled; it will not run until the cause is fixed."
+                ),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!("Could not record the error of schedule {path} in {w_id}: {e}")
+                }
+            }
             Ok(RearmOutcome::NoOp)
         }
         Err(err) => Err(err),

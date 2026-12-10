@@ -10,6 +10,7 @@
 	import { LABEL_COLOR_SWATCHES } from '$lib/components/labels/labelColors'
 	import { labelCache, labelSections, loadLabelRegistry } from '$lib/components/labels/labelStore'
 	import { workspaceStore } from '$lib/stores'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import { Check, Plus } from 'lucide-svelte'
 
 	// A group's Edit shows while its header is hovered or focused, and while its dropdown is
@@ -45,10 +46,7 @@
 <!-- Every form opens in a dropdown whose group select renders its list in a `.dropdown-portal`,
      outside the dropdown: `usePointerDownOutside` counts a click there as inside, and a focus
      trap would pull focus back out of the list. -->
-<SettingsPageHeader
-	title="Labels"
-	description="Labels mark scripts, flows, apps, resources, variables, schedules and folders. A group gathers labels an item takes one of, such as the environment it runs in, and gives its color to those without one of their own."
->
+<SettingsPageHeader {...sectionHeaderProps('labels')}>
 	{#snippet actions()}
 		{#if !selecting}
 			<Button

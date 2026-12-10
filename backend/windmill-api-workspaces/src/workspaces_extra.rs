@@ -917,7 +917,7 @@ pub(crate) async fn change_workspace_id(
 
     info!("Duplicating usr table");
     sqlx::query!(
-        "INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, workspace_role) SELECT $1, username, email, is_admin, created_at, operator, disabled, role, workspace_role FROM usr WHERE workspace_id = $2",
+        "INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via) SELECT $1, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via FROM usr WHERE workspace_id = $2",
         &rw.new_id,
         &old_id
     )
@@ -1108,15 +1108,11 @@ pub(crate) async fn delete_workspace(
     authed: ApiAuthed,
     Query(dwq): Query<DeleteWorkspaceQuery>,
 ) -> Result<String> {
-    let w_id = match w_id.as_str() {
-        "starter" => Err(Error::BadRequest(
-            "starter workspace cannot be deleted".to_string(),
-        )),
-        "admins" => Err(Error::BadRequest(
+    if w_id == "admins" {
+        return Err(Error::BadRequest(
             "admins workspace cannot be deleted".to_string(),
-        )),
-        _ => Ok(w_id),
-    }?;
+        ));
+    }
 
     let is_fork = workspace_is_fork(&db, &w_id).await?;
     if dwq.only_delete_forks.unwrap_or(false) && !is_fork {
@@ -2596,16 +2592,7 @@ async fn require_prod_admin_for_dev_workspace(
     .await?
     .flatten()
     {
-        let is_prod_admin = sqlx::query_scalar!(
-            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2",
-            &prod,
-            &authed.email
-        )
-        .fetch_optional(db)
-        .await?
-        .unwrap_or(false)
-            && !authed.admin_withheld;
-        if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(db, &authed).await? {
+        if !windmill_api_auth::is_own_admin_of_other_workspace(db, authed, &prod).await? {
             return Err(Error::PermissionDenied(format!(
                 "Destroying dev workspace '{w_id}' or its data requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
             )));
@@ -2619,9 +2606,12 @@ async fn is_workspace_owner(
     w_id: &str,
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<bool> {
-    let owner = sqlx::query_scalar!("SELECT owner FROM workspace WHERE id = $1", w_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let owner = sqlx::query_scalar!(
+        "SELECT owner::text AS \"owner!\" FROM workspace WHERE id = $1",
+        w_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(owner.map(|o| o == authed.email).unwrap_or(false))
 }
 

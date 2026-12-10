@@ -42,6 +42,7 @@ import { TRIGGER_RUNTIME_IGNORE } from '$lib/utils_deployable'
 import { deployRawAppDraft } from '$lib/rawAppDeploy'
 import { canonicalRawAppDiffValue } from '$lib/components/raw_apps/utils'
 import { classicAppDraftParts } from '$lib/appDiffSides'
+import { asAppIcon, draftIcon, iconField } from '$lib/components/apps/appIcon'
 import {
 	appDraftSettings,
 	draftOrDeployedSettings,
@@ -201,7 +202,8 @@ export function canonicalDraftSideValue(kind: DraftKind, value: unknown): unknow
 			summary: parts.summary ?? '',
 			value: parts.value,
 			...(parts.policy ? { policy: policySettings(parts.policy) } : {}),
-			...(parts.labels ? { labels: parts.labels } : {})
+			...(parts.labels ? { labels: parts.labels } : {}),
+			...(parts.icon !== undefined ? { icon: asAppIcon(parts.icon) ?? null } : {})
 		}
 	}
 	if (kind === 'flow' && value !== null && typeof value === 'object') {
@@ -353,11 +355,13 @@ export async function getDraftDiffValues(
 			// Who can open a deployed app is set from the Share dialog, never drafted.
 			const shared = (v: Record<string, any>) =>
 				draftOnly ? v : { ...v, policy: withoutSharedPolicySettings(v.policy) }
+			const draftSide = canonicalRawAppDiffValue(r.draft ?? r)
+			if (r.draft) draftSide.icon = draftIcon(r.draft, r.icon) ?? null
 			return {
 				deployed: draftOnly
 					? canonicalRawAppDiffValue({})
 					: shared({ ...canonicalRawAppDiffValue(r), path: r.path }),
-				draft: shared({ ...canonicalRawAppDiffValue(r.draft ?? r), path: rawDraftPath }),
+				draft: shared({ ...draftSide, path: rawDraftPath }),
 				hasDraft: r.draft != null,
 				noDeployed: r.no_deployed === true
 			}
@@ -650,9 +654,16 @@ export async function deployDraft(
 			// Same as flows: draft-only apps have no app row → create;
 			// drafts on a deployed app update it.
 			if (draftOnly) {
-				await AppService.createApp({ workspace, requestBody })
+				await AppService.createApp({
+					workspace,
+					requestBody: { ...requestBody, ...iconField(settings.icon, false) }
+				})
 			} else {
-				await AppService.updateApp({ workspace, path, requestBody })
+				await AppService.updateApp({
+					workspace,
+					path,
+					requestBody: { ...requestBody, ...iconField(settings.icon, true) }
+				})
 			}
 		} else if (kind === 'variable') {
 			const { deployed, draft: d } = splitOverlay(await OVERLAY_GETTERS.variable!(workspace, path))

@@ -440,11 +440,55 @@ async fn reads_an_argument_as_jsonb_stores_it(db: Pool<Postgres>) -> anyhow::Res
             Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("22P02") => None,
             Err(e) => return Err(e.into()),
         };
+        let interpolated = stored.as_deref().map_or(true, arg_needs_interpolation);
         assert_eq!(
             untrusted_arg_interpolates(arg),
-            stored.as_deref().map_or(true, arg_needs_interpolation),
+            interpolated,
             "{arg} stored as {stored:?}"
         );
+        assert!(
+            !interpolated || may_hold_reference(arg),
+            "{arg} stored as {stored:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A flow input may carry a reference its caller was allowed to pass, but an expression must not
+/// assemble one from the input's text.
+#[sqlx::test(fixtures("base"))]
+#[serial_test::serial]
+async fn flow_expression_builds_no_reference(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    seed(&db).await?;
+    let flow: FlowValue = serde_json::from_value(json!({"modules": [
+        {"id": "a",
+         "value": {"type": "rawscript", "language": "bun",
+                   "input_transforms": {"v": {"type": "javascript", "expr": "flow_input.v.toLowerCase()"}},
+                   "content": "export function main(v: any) { return v }"}},
+    ]}))?;
+    for (v, resolves) in [
+        ("$var:u/test-user/secret", true),
+        ("$VAR:U/TEST-USER/SECRET", false),
+    ] {
+        let id = RunJob::from(JobPayload::RawFlow {
+            value: flow.clone(),
+            path: None,
+            restarted_from: None,
+        })
+        .arg("v", json!(v))
+        .push(&db)
+        .await;
+        let done = listen_for_completed_jobs(&db).await.find(&id);
+        tokio::time::timeout(Duration::from_secs(60), in_test_worker(&db, done, port))
+            .await
+            .expect("job did not complete");
+        let job = completed_job(id, &db).await;
+        let out = job.json_result().unwrap().to_string();
+        assert_eq!(job.success, resolves, "{out}");
+        assert_eq!(out.contains(SECRET), resolves, "{out}");
     }
     Ok(())
 }
@@ -548,5 +592,211 @@ async fn agent_tool_call_resolves_nothing_the_model_wrote(
         serde_json::from_str::<Value>(&reply)?,
         json!({"pipeline": [{"$match": {"currency": "$USD", "_id": "$category"}}]})
     );
+    Ok(())
+}
+
+const SHARED: &str = "shared-value";
+
+/// A deployed script that runs as `u/test-user` whoever calls it, and a variable of its owner
+/// shared with `u/test-user-2`.
+async fn seed_on_behalf_of_script(db: &Pool<Postgres>) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
+         VALUES ('test-workspace', 'u/test-user/shared', $1, false, '', '{\"u/test-user-2\": false}')",
+    )
+    .bind(SHARED)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO script (workspace_id, hash, path, content, language, kind, created_by, schema,
+             summary, description, lock, on_behalf_of, on_behalf_of_email, extra_perms)
+           VALUES ('test-workspace', 5678, 'f/handlers/as_owner', $1, 'bun', 'script', 'test-user',
+             '{}', '', '', E'{}\n//bun.lock\n<empty>', 'u/test-user', 'test@windmill.dev',
+             '{"u/test-user-2": false}')"#,
+    )
+    .bind(
+        "export function main(v: any) { return { v: v ?? null } }
+         export function other() { return 'other' }",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn run_flow_as(
+    db: &Pool<Postgres>,
+    port: u16,
+    flow: &FlowValue,
+    (username, email): (&str, &str),
+) -> CompletedJob {
+    let id =
+        RunJob::from(JobPayload::RawFlow { value: flow.clone(), path: None, restarted_from: None })
+            .as_user(username, email)
+            .push(db)
+            .await;
+    let done = listen_for_completed_jobs(db).await.find(&id);
+    tokio::time::timeout(Duration::from_secs(60), in_test_worker(db, done, port))
+        .await
+        .expect("job did not complete");
+    completed_job(id, db).await
+}
+
+async fn flow_logs(db: &Pool<Postgres>, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT logs FROM job_logs WHERE job_id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// The expressions evaluated after a step that runs as another identity read with the flow's.
+#[sqlx::test(fixtures("base"))]
+#[serial_test::serial]
+async fn expression_after_on_behalf_of_step_resolves_with_flow_identity(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    seed(&db).await?;
+    seed_on_behalf_of_script(&db).await?;
+    let flow: FlowValue = serde_json::from_value(json!({"modules": [
+        {"id": "a", "value": {"type": "script", "path": "f/handlers/as_owner", "input_transforms": {}}},
+        {"id": "b",
+         "value": {"type": "rawscript", "language": "bun",
+                   "input_transforms": {"v": {"type": "javascript", "expr": "variable('u/test-user/secret')"}},
+                   "content": "export function main(v: any) { return v }"}},
+    ]}))?;
+
+    let job = run_flow_as(&db, port, &flow, ("test-user-2", "test2@windmill.dev")).await;
+    let out = job.json_result().unwrap().to_string();
+    assert!(!job.success, "{out}");
+    assert!(!out.contains(SECRET), "{out}");
+
+    // What the flow's identity can read resolves as before.
+    let shared: FlowValue = serde_json::from_str(
+        &serde_json::to_string(&flow)?.replace("u/test-user/secret", "u/test-user/shared"),
+    )?;
+    let job = run_flow_as(&db, port, &shared, ("test-user-2", "test2@windmill.dev")).await;
+    assert_eq!(
+        job.json_result().unwrap(),
+        json!(SHARED),
+        "{:?}",
+        job.result
+    );
+
+    let job = run_flow_as(&db, port, &flow, ("test-user", "test@windmill.dev")).await;
+    assert!(job.success, "{:?}", job.result);
+    assert!(
+        job.json_result().unwrap().to_string().contains(SECRET),
+        "{:?}",
+        job.result
+    );
+    Ok(())
+}
+
+/// A step that runs as another identity takes from the flow only the references the flow's
+/// identity can read, and none of the reserved control args.
+#[sqlx::test(fixtures("base"))]
+#[serial_test::serial]
+async fn on_behalf_of_step_takes_args_the_flow_identity_can_set(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    seed(&db).await?;
+    seed_on_behalf_of_script(&db).await?;
+    let flow = |inputs: Value| -> anyhow::Result<FlowValue> {
+        Ok(serde_json::from_value(json!({"modules": [
+            {"id": "a", "value": {"type": "script", "path": "f/handlers/as_owner",
+                                  "input_transforms": inputs}},
+        ]}))?)
+    };
+    let reference = json!({"v": {"type": "static", "value": "$var:u/test-user/secret"}});
+    let entrypoint = json!({"_ENTRYPOINT_OVERRIDE": {"type": "static", "value": "other"}});
+
+    let other = ("test-user-2", "test2@windmill.dev");
+    let job = run_flow_as(&db, port, &flow(reference.clone())?, other).await;
+    assert!(job.success, "{:?}", job.result);
+    assert_omitted(&job.json_result().unwrap()["v"]);
+    assert!(
+        flow_logs(&db, job.id)
+            .await
+            .contains("`v` passed unresolved"),
+        "the flow says what its step did not get"
+    );
+    let job = run_flow_as(&db, port, &flow(entrypoint.clone())?, other).await;
+    assert_eq!(job.json_result().unwrap(), json!({"v": null}));
+    assert!(flow_logs(&db, job.id)
+        .await
+        .contains("`_ENTRYPOINT_OVERRIDE` not passed"));
+    let shared = json!({"v": {"type": "static", "value": "$var:u/test-user/shared"}});
+    let job = run_flow_as(&db, port, &flow(shared)?, other).await;
+    assert_eq!(job.json_result().unwrap(), json!({"v": SHARED}));
+
+    let owner = ("test-user", "test@windmill.dev");
+    let job = run_flow_as(&db, port, &flow(reference)?, owner).await;
+    assert!(
+        job.json_result().unwrap()["v"].to_string().contains(SECRET),
+        "{:?}",
+        job.result
+    );
+    let job = run_flow_as(&db, port, &flow(entrypoint)?, owner).await;
+    assert_eq!(job.json_result().unwrap(), json!("other"));
+    Ok(())
+}
+
+/// An agent's tool that runs as another identity takes from the agent's inputs only what the
+/// agent's identity may set, as a flow step does.
+#[sqlx::test(fixtures("base"))]
+#[serial_test::serial]
+async fn on_behalf_of_agent_tool_takes_args_the_agent_identity_can_set(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    seed(&db).await?;
+    seed_on_behalf_of_script(&db).await?;
+    std::env::set_var("ALLOW_PRIVATE_AI_BASE_URLS", "true");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let stub = tokio::spawn(async move { axum::serve(listener, model("{}")).await });
+    let flow: FlowValue = serde_json::from_value(json!({"modules": [{"id": "agent", "value": {
+        "type": "aiagent",
+        "tools": [{"id": "echo", "summary": "echo", "value": {
+            "type": "script", "path": "f/handlers/as_owner", "input_transforms": {
+                "v": {"type": "static", "value": "$var:u/test-user/secret"},
+                "_ENTRYPOINT_OVERRIDE": {"type": "static", "value": "other"}}}}],
+        "input_transforms": {
+            "provider": {"type": "static", "value": {"kind": "customai", "model": "m",
+                "resource": {"base_url": format!("{base}/v1")}}},
+            "user_message": {"type": "static", "value": "go"},
+            "max_iterations": {"type": "static", "value": 2}
+        }
+    }}]}))?;
+    let reply = |job: CompletedJob| -> Value {
+        let out = job.json_result().unwrap();
+        let content = out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        serde_json::from_str(&content).unwrap_or(Value::String(content))
+    };
+
+    let job = run_flow_as(&db, port, &flow, ("test-user-2", "test2@windmill.dev")).await;
+    let out = reply(job);
+    assert_omitted(&out["v"]);
+
+    let job = run_flow_as(&db, port, &flow, ("test-user", "test@windmill.dev")).await;
+    assert_eq!(reply(job), json!("other"));
+    stub.abort();
     Ok(())
 }

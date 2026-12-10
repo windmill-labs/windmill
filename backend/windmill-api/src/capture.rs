@@ -581,11 +581,11 @@ async fn set_config(
     // trigger's, so the URL takes the trigger save's Hub rule. A capture keeps nothing to compare.
     #[cfg(feature = "websocket")]
     if matches!(nc.trigger_kind, TriggerKind::Websocket) {
-        use windmill_api_auth::composed::check_new_hub_paths;
+        use windmill_api_auth::composed::check_builder_can_name_hub;
         use windmill_trigger::TriggerCrud;
         let config = serde_json::to_value(&nc.trigger_config)?;
         let new = windmill_trigger_websocket::WebsocketTrigger::config_runnables(&config);
-        check_new_hub_paths(&new, &[], &authed, &db, &w_id).await?;
+        check_builder_can_name_hub(&new, &authed, &db, &w_id).await?;
         windmill_api_auth::check_run_scopes(&authed, &new)?;
     }
 
@@ -656,11 +656,14 @@ async fn ping_config(
             AND path = $2 
             AND is_flow = $3 
             AND trigger_kind = $4
+            -- the listener runs a config as its owner, so only the owner keeps it active
+            AND owner = $5
         "#,
         &w_id,
         &path.to_path(),
         matches!(runnable_kind, RunnableKind::Flow),
         trigger_kind as TriggerKind,
+        &authed.username,
     )
     .execute(&mut *tx)
     .await?;
@@ -903,7 +906,7 @@ pub async fn get_active_capture_owner_and_email(
         ActiveCaptureOwner,
         r#"
         SELECT 
-            owner, 
+            owner::text AS "owner!",
             email
         FROM 
             capture_config
@@ -953,7 +956,7 @@ async fn get_capture_trigger_config_and_owner<T: DeserializeOwned>(
         r#"
         SELECT 
             trigger_config AS "trigger_config: _", 
-            owner, 
+            owner::text AS "owner!",
             email
         FROM 
             capture_config

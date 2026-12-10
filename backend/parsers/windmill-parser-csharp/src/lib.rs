@@ -229,15 +229,61 @@ fn parse_nuget_req(line: &str) -> Option<(String, Option<String>)> {
         let start_idx = start + 10;
         let end_idx = line[start_idx..].find('"')?;
         let line = &line[start_idx..start_idx + end_idx];
-        let mut splitted = line.split(",");
+        // Only the first comma separates the id from the version: a range has its own.
+        let mut splitted = line.splitn(2, ',');
         if let Some(pkg) = splitted.next() {
             return Some((
                 pkg.trim().to_string(),
-                splitted.next().map(|s| s.trim().to_string()),
+                splitted
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             ));
         }
     }
     None
+}
+
+const NUGET_ID_MAX_LEN: usize = 100;
+const NUGET_VERSION_MAX_LEN: usize = 256;
+
+/// Checks a `#r "nuget: <id>, <version>"` reference against what NuGet accepts and returns
+/// the version with its whitespace removed. The id is ASCII letters, digits and `_`, in
+/// segments joined by `.` or `-`; the version is a version, a floating version or a version
+/// range, made of ASCII letters, digits and `.-+*[](),`.
+pub fn validate_nuget_req(id: &str, version: Option<&str>) -> Result<Option<String>, String> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let id_ok = !id.is_empty()
+        && id.len() <= NUGET_ID_MAX_LEN
+        && id.chars().all(|c| is_word(c) || c == '.' || c == '-')
+        && id
+            .split(|c| c == '.' || c == '-')
+            .all(|seg| !seg.is_empty());
+    if !id_ok {
+        return Err(format!(
+            "invalid NuGet package id `{id}`: expected letters, digits and `_`, in segments \
+             separated by `.` or `-`, at most {NUGET_ID_MAX_LEN} characters"
+        ));
+    }
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let version: String = version.chars().filter(|c| !c.is_whitespace()).collect();
+    if version.is_empty() {
+        return Ok(None);
+    }
+    let version_ok = version.len() <= NUGET_VERSION_MAX_LEN
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-+*[](),".contains(c));
+    if !version_ok {
+        return Err(format!(
+            "invalid version `{version}` for NuGet package `{id}`: expected a version or \
+             version range made of letters, digits and `.-+*[](),`, at most \
+             {NUGET_VERSION_MAX_LEN} characters"
+        ));
+    }
+    Ok(Some(version))
 }
 
 #[cfg(test)]
@@ -359,5 +405,78 @@ using System;
             requirements[2],
             ("Serilog".to_string(), Some("2.10.0".to_string()))
         );
+    }
+
+    #[test]
+    fn test_parse_csharp_reqs_range_and_no_version() {
+        let reqs = parse_csharp_reqs(
+            "#r \"nuget: Humanizer, [2.14, 3.0)\"\n#r \"nuget: Serilog\"\n#r \"nuget: Dapper, \"\n",
+        )
+        .0;
+        assert_eq!(
+            reqs,
+            vec![
+                ("Humanizer".to_string(), Some("[2.14, 3.0)".to_string())),
+                ("Serilog".to_string(), None),
+                ("Dapper".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_nuget_req() {
+        for id in [
+            "Newtonsoft.Json",
+            "Microsoft.Extensions.Http",
+            "my_pkg-2",
+            "A",
+        ] {
+            assert_eq!(validate_nuget_req(id, None), Ok(None), "{id}");
+        }
+        for (v, expected) in [
+            ("13.0.1", "13.0.1"),
+            ("1.0.0-beta.2+build.5", "1.0.0-beta.2+build.5"),
+            ("6.*", "6.*"),
+            ("[1.0, 2.0)", "[1.0,2.0)"),
+            ("(,3.0]", "(,3.0]"),
+            ("[1.2.3]", "[1.2.3]"),
+        ] {
+            assert_eq!(
+                validate_nuget_req("Serilog", Some(v)),
+                Ok(Some(expected.to_string())),
+                "{v}"
+            );
+        }
+        assert_eq!(validate_nuget_req("Serilog", Some("  ")), Ok(None));
+
+        for id in [
+            "",
+            "Foo..Bar",
+            ".Foo",
+            "Foo-",
+            "Foo Bar",
+            "Foo$Bar",
+            "Foo;Bar",
+            "Foo\"Bar",
+            "Foo<Bar>",
+            "Foo%Bar",
+            "Foo@Bar",
+            "Föö",
+            &"a".repeat(101),
+        ] {
+            assert!(validate_nuget_req(id, None).is_err(), "{id}");
+        }
+        for v in [
+            "1.0$",
+            "1.0;2.0",
+            "1.0%",
+            "1.0@x",
+            "1.0\"",
+            "1.0<",
+            "1.0'",
+            &"1".repeat(257),
+        ] {
+            assert!(validate_nuget_req("Serilog", Some(v)).is_err(), "{v}");
+        }
     }
 }

@@ -48,6 +48,7 @@
 	import SettingsFooter from './SettingsFooter.svelte'
 	import InstanceFallbackSettings from './InstanceFallbackSettings.svelte'
 	import SettingCard from '../instanceSettings/SettingCard.svelte'
+	import { sectionHeaderProps, settingCardProps, workspaceSetting } from './workspaceSettings'
 
 	let {
 		initialConfig = undefined,
@@ -58,9 +59,9 @@
 		instanceAiSummary = undefined,
 		customSave = undefined,
 		onSave = undefined,
-		title = 'Windmill AI',
-		description = 'Windmill AI integrates with your favorite AI providers and models.',
-		link = 'https://www.windmill.dev/docs/core_concepts/ai_generation',
+		title = sectionHeaderProps('ai').title,
+		description = sectionHeaderProps('ai').description,
+		link = sectionHeaderProps('ai').link,
 		promptScope = 'workspace'
 	}: {
 		initialConfig?: AIConfig | undefined
@@ -91,6 +92,7 @@
 	let usingOpenaiClientCredentialsOauth = $state(false)
 	let workspaceOverrideEditorOpened = $state(false)
 	let copilotDisabled = $state(false)
+	let workspaceModelsDisabled = $state(false)
 	let sessionsStorageDisabled = $state(false)
 	let sessionsRetentionDays: number | undefined = $state(undefined)
 	let webSearch: AIWebSearchConfig | undefined = $state(undefined)
@@ -106,6 +108,7 @@
 	let initialModelPricing: Record<string, ModelPriceOverride> = $state({})
 	let initialPrompts: Record<string, string> = $state({})
 	let initialCopilotDisabled = $state(false)
+	let initialWorkspaceModelsDisabled = $state(false)
 	let initialSessionsStorageDisabled = $state(false)
 	let initialSessionsRetentionDays: number | undefined = $state(undefined)
 	let initialWebSearch: AIWebSearchConfig | undefined = $state(undefined)
@@ -138,6 +141,7 @@
 		contextWindowPerModel = clone(config?.context_window_per_model ?? {})
 		modelPricing = clone(config?.model_pricing ?? {})
 		copilotDisabled = config?.copilot_disabled === true
+		workspaceModelsDisabled = config?.workspace_models_in_flows_disabled === true
 		sessionsStorageDisabled = config?.sessions_storage_disabled === true
 		sessionsRetentionDays = config?.sessions_retention_days
 		webSearch = config?.web_search ? clone(config.web_search) : undefined
@@ -159,6 +163,7 @@
 		initialModelPricing = clone(modelPricing)
 		initialPrompts = clone(customPrompts)
 		initialCopilotDisabled = copilotDisabled
+		initialWorkspaceModelsDisabled = workspaceModelsDisabled
 		initialSessionsStorageDisabled = sessionsStorageDisabled
 		initialSessionsRetentionDays = sessionsRetentionDays
 		initialWebSearch = webSearch ? clone(webSearch) : undefined
@@ -179,6 +184,7 @@
 		contextWindowPerModel = clone(initialContextWindowPerModel)
 		modelPricing = clone(initialModelPricing)
 		copilotDisabled = initialCopilotDisabled
+		workspaceModelsDisabled = initialWorkspaceModelsDisabled
 		sessionsStorageDisabled = initialSessionsStorageDisabled
 		sessionsRetentionDays = initialSessionsRetentionDays
 		webSearch = initialWebSearch ? clone(initialWebSearch) : undefined
@@ -219,6 +225,7 @@
 			JSON.stringify(contextWindowPerModel) !== JSON.stringify(initialContextWindowPerModel) ||
 			JSON.stringify(modelPricing) !== JSON.stringify(initialModelPricing) ||
 			copilotDisabled !== initialCopilotDisabled ||
+			workspaceModelsDisabled !== initialWorkspaceModelsDisabled ||
 			sessionsStorageDisabled !== initialSessionsStorageDisabled ||
 			sessionsRetentionDays !== initialSessionsRetentionDays ||
 			JSON.stringify(webSearch) !== JSON.stringify(initialWebSearch)
@@ -249,10 +256,11 @@
 	let promptCount = $derived(
 		Object.values(customPrompts).filter((p) => p?.trim().length > 0).length
 	)
-	let promptDescription = $derived(
-		promptScope === 'instance'
-			? 'Customize AI behavior with instance-level system prompts. These apply when a workspace uses instance AI defaults.'
-			: 'Customize AI behavior with workspace-level system prompts. These apply to all workspace members.'
+	// The instance's switch reaches only a workspace that runs on the instance's providers.
+	let instanceWorkspaceModelsOff = $derived(
+		usesInstanceAiConfig &&
+			Object.keys(aiProviders).length === 0 &&
+			instanceAiSummary?.workspace_models_in_flows_disabled === true
 	)
 	let showWorkspaceOverrideEditor = $derived(
 		!usesInstanceAiConfig || Object.keys(aiProviders).length > 0 || workspaceOverrideEditorOpened
@@ -326,12 +334,15 @@
 			.filter(([_, prompt]) => prompt.trim().length > 0)
 			.reduce((acc, [mode, prompt]) => ({ ...acc, [mode]: prompt }), {})
 
-		// The flags, the retention and the search API are what a workspace on instance
-		// defaults still stores of its own.
-		const copilot_disabled = copilotDisabled ? true : undefined
-		const sessions_storage_disabled = sessionsStorageDisabled ? true : undefined
-		const sessions_retention_days = sessionsRetentionDays
-		const web_search = webSearch
+		// The flags, the retention, the search API and the prompts are what a workspace on
+		// instance defaults still stores of its own.
+		const flags = {
+			copilot_disabled: copilotDisabled ? true : undefined,
+			workspace_models_in_flows_disabled: workspaceModelsDisabled ? true : undefined,
+			sessions_storage_disabled: sessionsStorageDisabled ? true : undefined,
+			sessions_retention_days: sessionsRetentionDays,
+			web_search: webSearch
+		}
 		return Object.keys(aiProviders ?? {}).length > 0
 			? {
 					providers: aiProviders,
@@ -344,12 +355,12 @@
 					context_window_per_model:
 						Object.keys(contextWindowPerModel).length > 0 ? contextWindowPerModel : undefined,
 					model_pricing: Object.keys(modelPricing).length > 0 ? modelPricing : undefined,
-					copilot_disabled,
-					sessions_storage_disabled,
-					sessions_retention_days,
-					web_search
+					...flags
 				}
-			: { copilot_disabled, sessions_storage_disabled, sessions_retention_days, web_search }
+			: {
+					custom_prompts: Object.keys(custom_prompts).length > 0 ? custom_prompts : undefined,
+					...flags
+				}
 	}
 
 	// The server refuses anything outside this range; the input holds the same bounds.
@@ -473,12 +484,12 @@
 		<div
 			class="p-3 border border-surface-hover bg-surface-secondary rounded-md text-xs text-secondary"
 		>
-			Workspace AI settings override instance defaults. Remove workspace settings to use instance
-			defaults.
+			This workspace uses its own AI providers and models instead of the instance's. Remove them to
+			use the instance's again.
 		</div>
 	{/if}
 	{#if showWorkspaceOverrideEditor}
-		<SettingCard label="AI Providers">
+		<SettingCard {...settingCardProps('ai_providers')}>
 			<div class="flex flex-col gap-4">
 				{#each Object.entries(AI_PROVIDERS) as [provider, details] (provider)}
 					<div class="flex flex-col">
@@ -528,7 +539,12 @@
 								transition:slide|local={{ duration: 150 }}
 							>
 								<Label label="Resource">
-									<div class="flex flex-row gap-1">
+									<TestAiKey
+										aiProvider={provider as AIProvider}
+										workspace={effectiveWorkspace}
+										resourcePath={aiProviders[provider].resource_path}
+										model={aiProviders[provider].models[0]}
+									>
 										<ResourcePicker
 											selectFirst
 											{workspace}
@@ -549,13 +565,7 @@
 												}
 											}
 										/>
-										<TestAiKey
-											aiProvider={provider as AIProvider}
-											workspace={effectiveWorkspace}
-											resourcePath={aiProviders[provider].resource_path}
-											model={aiProviders[provider].models[0]}
-										/>
-									</div>
+									</TestAiKey>
 								</Label>
 
 								<Label label="Enabled models">
@@ -598,7 +608,7 @@
 			</div>
 		</SettingCard>
 
-		<SettingCard label="Default chat model">
+		<SettingCard {...settingCardProps('ai_default_chat_model')}>
 			{#key Object.keys(aiProviders).length}
 				<Select
 					items={safeSelectItems(selectedAiModels)}
@@ -612,10 +622,7 @@
 			{/key}
 		</SettingCard>
 
-		<SettingCard
-			label="Metadata generation model"
-			description="Used for automatic summaries, descriptions, and tool names. If unset, the default chat model is used."
-		>
+		<SettingCard {...settingCardProps('ai_metadata_model')}>
 			{#key Object.keys(aiProviders).length}
 				<Select
 					items={safeSelectItems(selectedAiModels)}
@@ -631,7 +638,7 @@
 
 		<!-- Code completion group for animation purposes -->
 		<div>
-			<SettingCard label="Code completion">
+			<SettingCard {...settingCardProps('ai_code_completion')}>
 				<Toggle
 					on:change={(e) => {
 						if (e.detail) {
@@ -652,7 +659,7 @@
 
 			{#if codeCompletionModel != undefined}
 				<div transition:slide|local={{ duration: 150 }} class="mt-6">
-					<SettingCard label="Code completion model">
+					<SettingCard {...settingCardProps('ai_code_completion_model')}>
 						<Select
 							items={safeSelectItems(autocompleteModels)}
 							bind:value={codeCompletionModel}
@@ -668,8 +675,7 @@
 		<ModelTokenLimits
 			{aiProviders}
 			bind:limits={maxTokensPerModel}
-			label="Model output limits"
-			description="Configure maximum token limits for each model. These limits apply to all AI chat interactions in the workspace."
+			{...settingCardProps('ai_output_limits')}
 			min={1}
 			max={2_000_000}
 			getDefault={(provider, model) => ({
@@ -682,8 +688,7 @@
 		<ModelTokenLimits
 			{aiProviders}
 			bind:limits={contextWindowPerModel}
-			label="Model context windows"
-			description="The context size AI chat plans for with each model: older messages are summarized as a conversation nears it. Set it for models the built-in list does not know, such as local models served through Custom AI."
+			{...settingCardProps('ai_context_windows')}
 			min={1024}
 			max={10_000_000}
 			getDefault={(_, model) => ({
@@ -691,15 +696,23 @@
 				assumed: getKnownModelContextWindow(model) === undefined
 			})}
 		/>
+	{/if}
 
-		<SettingCard label="Custom system prompts" description={promptDescription}>
+	<!-- A workspace's prompts apply on whichever providers serve it, instance defaults included. -->
+	{#if showWorkspaceOverrideEditor || promptScope === 'workspace'}
+		<SettingCard
+			{...settingCardProps('ai_system_prompts')}
+			tooltip={promptScope === 'instance'
+				? 'These apply in every workspace, before its own prompts.'
+				: workspaceSetting('ai_system_prompts').tooltip}
+		>
 			<div class="flex items-center gap-2 pt-1">
 				<Button
 					onclick={() => (modalOpen = true)}
 					variant="default"
 					unifiedSize="sm"
 					startIcon={{ icon: Settings }}
-					disabled={Object.keys(aiProviders ?? {}).length === 0}
+					disabled={promptScope === 'instance' && Object.keys(aiProviders ?? {}).length === 0}
 				>
 					Configure AI prompts
 				</Button>
@@ -732,10 +745,7 @@
 	{/if}
 
 	{#if promptScope === 'workspace'}
-		<SettingCard
-			label="Web search"
-			description="The search API that AI chat uses to search the web and read pages when the model's provider has no web search of its own, or when that provider's native web search is turned off above. Members search with the key of the resource picked here, without needing access to it."
-		>
+		<SettingCard {...settingCardProps('ai_web_search')}>
 			<div class="flex flex-col gap-2 max-w-lg">
 				<Select
 					items={WEB_SEARCH_PROVIDERS}
@@ -768,10 +778,39 @@
 				{/if}
 			</div>
 		</SettingCard>
-		<SettingCard
-			label="Hide AI sessions"
-			description="Hides AI sessions and every other AI assistant button (chat, code generation and completion, AI fix) from all members of this workspace. AI agent steps and the AI sandbox in flows are not affected and keep using the providers configured above. This hides the assistant in the UI only; it does not restrict API access to the configured providers."
-		>
+	{/if}
+
+	<SettingCard
+		{...settingCardProps('ai_workspace_models')}
+		{...promptScope === 'instance'
+			? {
+					description:
+						'Let AI agent and decision steps, saved agents and eval judges in workspaces using these settings run on these models.',
+					tooltip:
+						'Once turned off, their steps can only use AI resources, and those already on workspace models fail until they are changed. Workspaces with their own providers decide in their own AI settings.'
+				}
+			: {}}
+	>
+		<Toggle
+			checked={workspaceModelsDisabled || instanceWorkspaceModelsOff}
+			disabled={instanceWorkspaceModelsOff}
+			on:change={(e) => {
+				workspaceModelsDisabled = e.detail
+			}}
+			options={{
+				right:
+					promptScope === 'instance'
+						? 'Turn off in workspaces using these settings'
+						: 'Turn off in this workspace'
+			}}
+		/>
+		{#if instanceWorkspaceModelsOff}
+			<p class="text-xs text-secondary mt-1">Turned off in the instance AI settings.</p>
+		{/if}
+	</SettingCard>
+
+	{#if promptScope === 'workspace'}
+		<SettingCard {...settingCardProps('ai_hide_sessions')}>
 			<Toggle
 				checked={copilotDisabled}
 				on:change={(e) => {
@@ -780,10 +819,7 @@
 				options={{ right: 'Hide AI sessions in this workspace' }}
 			/>
 		</SettingCard>
-		<SettingCard
-			label="AI session backups"
-			description="Browsers back their AI sessions up to this workspace's object storage, encrypted with the workspace key, and restore them on a new device or after clearing site data. While the workspace has no object storage configured, the instance object storage stands in if the instance has one and allows it; otherwise nothing is stored. Turn it off to keep sessions in the browser only, for example to spare the storage quota."
-		>
+		<SettingCard {...settingCardProps('ai_session_backups')}>
 			<Toggle
 				checked={sessionsStorageDisabled}
 				on:change={(e) => {
@@ -792,10 +828,7 @@
 				options={{ right: 'Do not back AI sessions up to the workspace storage' }}
 			/>
 		</SettingCard>
-		<SettingCard
-			label="AI session retention"
-			description="Deletes an AI session left untouched for this many days: its backup in the workspace's object storage, counted from the last push that reached it, and the copies a member's browser keeps, counted from the last time it was used there, the next time that browser loads Windmill in a single tab over https. Archived sessions count too. Leave empty to keep sessions until their owner deletes them."
-		>
+		<SettingCard {...settingCardProps('ai_session_retention')}>
 			<div class="flex items-center gap-2">
 				<div class="w-28">
 					<TextInput

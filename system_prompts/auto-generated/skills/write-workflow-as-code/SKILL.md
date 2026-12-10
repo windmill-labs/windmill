@@ -229,6 +229,13 @@ silently renaming the step. A minted URL only resumes while its own step is awai
 approval; used at any other moment it is rejected rather than resuming the wrong one. `getResumeUrls()` / `get_resume_urls()` still works but signs a
 random nonce, so its URLs are not tied to any particular approval step.
 
+Only `approvalPage` enforces `selfApproval: false` / `self_approval=False`: `resume` and
+`cancel` are standalone capability URLs that resume or cancel the step for whoever holds
+them, and the step result that holds them is readable by anyone who can view the run. With
+`selfApproval: false`, send `approvalPage` to approvers rather than `resume` / `cancel` (the
+examples above assume no approval conditions), and keep `resume` / `cancel` for programmatic
+callers. `approvalPage` is not bound to one step: it acts on whichever approval is pending.
+
 `selfApproval: false` and `self_approval=False` are Enterprise-only approval behavior. Do not use them unless the user asks for that behavior.
 
 ## Error Handling
@@ -294,10 +301,17 @@ export interface TaskOptions {
 
 /**
  * Get URLs needed for resuming a flow after this step
+ *
+ * Send `approvalPage` to people who approve: the approval page enforces the step's
+ * approval conditions (sign-in required, required groups, self-approval disabled).
+ * `resume` and `cancel` are standalone capability URLs for programmatic use: whoever
+ * holds one can resume or cancel the step, and the approval conditions are not checked.
+ *
  * @param approver approver name
  * @param flowLevel if true, generate resume URLs for the parent flow instead of the specific step.
  *                  This allows pre-approvals that can be consumed by any later suspend step in the same flow.
- * @returns approval page UI URL, resume and cancel API URLs for resuming the flow
+ * @returns approval page UI URL (enforces approval conditions), resume and cancel API URLs
+ *          (bypass approval conditions)
  */
 export async function getResumeUrls(approver?: string, flowLevel?: boolean): Promise<{ approvalPage: string; resume: string; cancel: string; }>
 
@@ -398,6 +412,11 @@ export function waitForApproval(options?: { timeout?: number; form?: object; sel
  * `resume` and `cancel` are step-bound; `approvalPage` is not — it opens the job's
  * approval page, which acts on whichever approval is pending when it is used.
  *
+ * Only `approvalPage` enforces the step's approval conditions (e.g. `selfApproval:
+ * false`). `resume` and `cancel` are standalone capability URLs: whoever holds one
+ * can resume or cancel the step. When the step sets approval conditions, send
+ * `approvalPage` to approvers instead (the example below assumes none).
+ *
  * @example
  * const urls = await step("urls", () => getApprovalUrls("manager"));
  * await step("notify", () => sendEmail(urls.resume, urls.cancel));
@@ -439,6 +458,12 @@ class TaskError(Exception):
     def __init__(self, message: str, *, step_key: str = '', child_job_id: Optional[str] = None, result = None)
 
 # Get URLs needed for resuming a flow after suspension.
+#
+# Send ``approvalPage`` to people who approve: the approval page enforces the
+# step's approval conditions (sign-in required, required groups, self-approval
+# disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+# programmatic use: whoever holds one can resume or cancel the step, and the
+# approval conditions are not checked.
 #
 # Args:
 #     approver: Optional approver name
@@ -586,6 +611,11 @@ async def wait_for_approval(timeout: int = 1800, form: dict | None = None, self_
 # Unlike :func:`get_resume_urls`, which signs a random nonce, these address the
 # very ``resume_job`` record the step's built-in approval buttons use, so they
 # are stable across replays and safe to embed in a custom notification.
+#
+# Only ``approvalPage`` enforces the step's approval conditions (e.g.
+# ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 #
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to

@@ -17,7 +17,7 @@ rlimit_nofile: 10000
 envar: "HOME=/tmp"
 envar: "LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH"
 
-cwd: "{JOB_DIR}"
+cwd: "{STAGING_DIR}"
 
 clone_newnet: false
 clone_newuser: {CLONE_NEWUSER}
@@ -98,10 +98,11 @@ mount {
 
 {TMP_MOUNT_BLOCK}
 
-# requirements.in -> requirements.txt, cwd of uv
+# requirements.in -> requirements.txt, cwd of uv. A directory of its own, not the job
+# dir: the worker takes back requirements.txt and discards the rest.
 mount {
-    src: "{JOB_DIR}"
-    dst: "{JOB_DIR}"
+    src: "{STAGING_DIR}"
+    dst: "{STAGING_DIR}"
     is_bind: true
     rw: true
 }

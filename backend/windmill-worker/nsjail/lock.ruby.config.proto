@@ -87,8 +87,10 @@ mount {
 	rw: true
 }
 
+# Gemfile -> Gemfile.lock. A directory of its own, not the job dir: the worker takes
+# back Gemfile.lock and discards the rest.
 mount {
-    src: "{JOB_DIR}"
+    src: "{STAGING_DIR}"
     dst: "/tmp"
     is_bind: true
     mandatory: false

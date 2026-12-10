@@ -772,6 +772,21 @@ lazy_static::lazy_static! {
     /// Only forwarded when set; otherwise uv keeps its own default. Lets operators
     /// raise it for slow/contended private registries ("operation timed out").
     pub static ref UV_HTTP_TIMEOUT: Option<String> = non_empty_env("UV_HTTP_TIMEOUT");
+    /// How many times uv retries a failed registry request, with backoff (uv defaults to 3).
+    /// Forwarded like UV_HTTP_TIMEOUT, for registries that fail transiently.
+    pub static ref UV_HTTP_RETRIES: Option<String> = non_empty_env("UV_HTTP_RETRIES");
+    /// bun's counterpart of UV_HTTP_RETRIES (bun defaults to 5). Forwarded to installs only.
+    pub static ref BUN_CONFIG_HTTP_RETRY_COUNT: Option<String> = non_empty_env("BUN_CONFIG_HTTP_RETRY_COUNT");
+}
+
+/// The worker's uv HTTP settings, for uv invocations that run with a cleared environment.
+pub(crate) fn uv_http_envs<'a>() -> impl Iterator<Item = (&'a str, &'a str)> {
+    [
+        ("UV_HTTP_TIMEOUT", UV_HTTP_TIMEOUT.as_deref()),
+        ("UV_HTTP_RETRIES", UV_HTTP_RETRIES.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k, v)))
 }
 
 /// A variable declared but left empty (a common shape in compose/k8s manifests) must not
@@ -2924,6 +2939,73 @@ fn start_interactive_worker_shell(
     })
 }
 
+/// The host directory a `same_worker` step's jail binds as its shared directory. nsjail
+/// resolves a linked mount source on the host, so the source is taken only as one of the
+/// shapes the worker creates: a real `{job_dir}{folder}/shared` directory, or a link from it
+/// to the parent flow's `{worker_dir}/{parent}/shared`. A step nested in a branch, loop or
+/// subflow has a flow as parent whose own `shared` is in turn such a link, so the chain is
+/// followed through links whose target is exactly `{worker_dir}/<uuid>/shared`, up to
+/// [`MAX_SHARED_DIR_LINK_HOPS`], and the real directory it ends on is the source.
+fn shared_dir_mount_source(
+    job_dir: &str,
+    folder: &str,
+    worker_dir: &str,
+    parent_job: Option<Uuid>,
+) -> error::Result<String> {
+    let path = format!("{job_dir}{folder}/shared");
+    let is_real_dir = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let parents_real = |p: &str| {
+        std::path::Path::new(p)
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(worker_dir) && *a != std::path::Path::new(worker_dir))
+            .all(|a| a.to_str().is_some_and(is_real_dir))
+    };
+    if is_real_dir(&path) && parents_real(&path) {
+        return Ok(path);
+    }
+    if let Some(parent) = parent_job {
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        if std::fs::read_link(&path).is_ok_and(|t| t == std::path::Path::new(&parent_shared))
+            && parents_real(&path)
+        {
+            let mut current = parent_shared;
+            for _ in 0..MAX_SHARED_DIR_LINK_HOPS {
+                if !parents_real(&current) {
+                    break;
+                }
+                if is_real_dir(&current) {
+                    return Ok(current);
+                }
+                match std::fs::read_link(&current)
+                    .ok()
+                    .and_then(|t| worker_shared_dir(worker_dir, t.to_str()?))
+                {
+                    Some(next) => current = next,
+                    None => break,
+                }
+            }
+        }
+    }
+    Err(Error::ExecutionErr(format!(
+        "{path} is not a shared directory created by the worker"
+    )))
+}
+
+/// Flows nest a few levels deep at most; the bound also ends a cycle of links.
+const MAX_SHARED_DIR_LINK_HOPS: usize = 16;
+
+/// `target` when it is exactly `{worker_dir}/<uuid>/shared`, the path the worker links a
+/// `same_worker` job's shared directory to.
+fn worker_shared_dir(worker_dir: &str, target: &str) -> Option<String> {
+    let id = target
+        .strip_prefix(worker_dir)?
+        .strip_prefix('/')?
+        .strip_suffix("/shared")?;
+    let canonical = Uuid::parse_str(id).ok()?.to_string();
+    (canonical == id).then(|| format!("{worker_dir}/{canonical}/shared"))
+}
+
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
     let job_dir_path = format!("{}/{}", worker_directory, job_id);
 
@@ -4103,8 +4185,16 @@ pub async fn run_worker(
                     // A dedicated worker or flow runner shares its process between jobs, so a job
                     // with a restricted token runs here, in its own, whichever tag brought it.
                     let restricted = job.job_token_scopes.is_some();
+                    // A dedicated Deno subprocess does not start where Deno is refused, so such a
+                    // job runs here and fails with the reason instead of waiting on it.
+                    let deno_refused = job.script_lang == Some(ScriptLang::Deno)
+                        && windmill_common::worker::check_deno_enabled(&job.workspace_id).is_err();
 
-                    if !dedicated_workers.is_empty() && !fails_before_running && !restricted {
+                    if !dedicated_workers.is_empty()
+                        && !fails_before_running
+                        && !restricted
+                        && !deno_refused
+                    {
                         let dedicated_worker_tx = job
                             .runnable_path
                             .as_ref()
@@ -4172,8 +4262,8 @@ pub async fn run_worker(
                         NextJob::Http(_) => None,
                     };
 
-                    if let Some(flow_runners) =
-                        flow_runners.filter(|_| !fails_before_running && !restricted)
+                    if let Some(flow_runners) = flow_runners
+                        .filter(|_| !fails_before_running && !restricted && !deno_refused)
                     {
                         if let Some(flow_runner_tx) = flow_runners.for_job(&job) {
                             tracing::info!(
@@ -5343,7 +5433,10 @@ pub async fn handle_queued_job(
             let flow_data = match preview_data {
                 Some(RawData::Flow(data)) => data,
                 // Not a preview: fetch from the cache or the database.
-                _ => cache::job::fetch_flow(db, &job.kind, job.runnable_id).await?,
+                _ => {
+                    cache::job::fetch_flow(db, &job.workspace_id, &job.kind, job.runnable_id)
+                        .await?
+                }
             };
             Box::pin(handle_flow(
                 job,
@@ -6011,6 +6104,10 @@ async fn handle_code_execution_job(
     precomputed_agent_info: Option<PrecomputedAgentInfo>,
     has_stream: &mut bool,
 ) -> error::Result<Box<RawValue>> {
+    // Before the code is fetched or any file of the script is written.
+    if job.script_lang == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     let _custom_timeout = crate::common::RunningJobCustomTimeout::register(job.id, job.timeout);
     let script_hash = || {
         job.runnable_id
@@ -6069,6 +6166,7 @@ async fn handle_code_execution_job(
         JobKind::FlowScript => {
             arc_data = Box::pin(cache::flow::fetch_script(
                 conn,
+                &job.workspace_id,
                 FlowNodeId(script_hash()?.0),
             ))
             .await?;
@@ -6084,6 +6182,7 @@ async fn handle_code_execution_job(
         JobKind::AppScript => {
             arc_data = Box::pin(cache::app::fetch_script(
                 conn,
+                &job.workspace_id,
                 AppScriptId(script_hash()?.0),
             ))
             .await?;
@@ -6336,7 +6435,11 @@ pub async fn write_module_files(
     job_dir: &str,
     modules: &std::collections::HashMap<String, ScriptModule>,
     base_dir: Option<&str>,
+    main_lang: Option<ScriptLang>,
 ) -> error::Result<()> {
+    // Checked again here, not only on save: modules saved before the rule existed, and
+    // preview modules, reach the worker too.
+    windmill_common::scripts::check_module_paths(main_lang, modules)?;
     // base_dir is derived from the runnable path, which on a preview run can
     // carry `..` traversal (it is not the validated module-map key). Reject it
     // before it is used to build any write target, otherwise a module could
@@ -6457,6 +6560,76 @@ mod byte_size_tests {
                 "format_byte_size({bytes}) = {rendered:?}, which names a different limit"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shared_dir_mount_source_tests {
+    use super::shared_dir_mount_source;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn shared_dir_resolves_only_to_a_worker_created_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker_dir = tmp.path().to_str().unwrap();
+        let parent = uuid::Uuid::new_v4();
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        std::fs::create_dir_all(&parent_shared).unwrap();
+        let elsewhere = format!("{worker_dir}/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let own = format!("{worker_dir}/own");
+        std::fs::create_dir_all(format!("{own}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&own, "", worker_dir, None).unwrap(),
+            format!("{own}/shared")
+        );
+
+        let child = format!("{worker_dir}/child");
+        std::fs::create_dir_all(&child).unwrap();
+        symlink(&parent_shared, format!("{child}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&child, "", worker_dir, Some(parent)).unwrap(),
+            parent_shared
+        );
+        assert!(shared_dir_mount_source(&child, "", worker_dir, None).is_err());
+
+        let other = format!("{worker_dir}/other");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(&elsewhere, format!("{other}/shared")).unwrap();
+        assert!(shared_dir_mount_source(&other, "", worker_dir, Some(parent)).is_err());
+
+        let linked_folder = format!("{worker_dir}/linked");
+        std::fs::create_dir_all(&linked_folder).unwrap();
+        std::fs::create_dir_all(format!("{elsewhere}/shared")).unwrap();
+        symlink(&elsewhere, format!("{linked_folder}/go")).unwrap();
+        assert!(shared_dir_mount_source(&linked_folder, "/go", worker_dir, None).is_err());
+    }
+
+    #[test]
+    fn shared_dir_follows_nested_flow_links_to_the_root_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = tmp.path().to_str().unwrap();
+        let [root, branch, step, a, b] = [(); 5].map(|_| uuid::Uuid::new_v4());
+        let link = |from: uuid::Uuid, to: &str| {
+            std::fs::create_dir_all(format!("{w}/{from}")).unwrap();
+            symlink(to, format!("{w}/{from}/shared")).unwrap();
+        };
+        std::fs::create_dir_all(format!("{w}/{root}/shared")).unwrap();
+        link(branch, &format!("{w}/{root}/shared"));
+        link(step, &format!("{w}/{branch}/shared"));
+        let source = |parent| shared_dir_mount_source(&format!("{w}/{step}"), "", w, Some(parent));
+        assert_eq!(source(branch).unwrap(), format!("{w}/{root}/shared"));
+
+        // a hop outside the worker dir, and a cycle, are refused
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, tmp.path().parent().unwrap().to_str().unwrap());
+        assert!(source(branch).is_err());
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, &format!("{w}/{a}/shared"));
+        link(a, &format!("{w}/{b}/shared"));
+        link(b, &format!("{w}/{a}/shared"));
+        assert!(source(branch).is_err());
     }
 }
 
@@ -6582,22 +6755,46 @@ mod write_module_files_tests {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         // Sentinel just outside job_dir that a successful traversal would create.
-        let outside = job.path().parent().unwrap().join("wm_escaped_marker");
+        let outside = job.path().parent().unwrap().join("wm_escaped_marker.py");
 
         let mut modules = HashMap::new();
-        modules.insert(
-            "wm_escaped_marker".to_string(),
-            module("* * * * * root id\n"),
-        );
+        modules.insert("wm_escaped_marker.py".to_string(), module("x = 1\n"));
 
         // base_dir derived from a preview path carrying `..` traversal.
-        let res = write_module_files(job_dir, &modules, Some("u/x/../../../../../..")).await;
+        let res = write_module_files(
+            job_dir,
+            &modules,
+            Some("u/x/../../../../../.."),
+            Some(ScriptLang::Python3),
+        )
+        .await;
         assert!(res.is_err(), "traversal base_dir must be rejected");
         assert!(!outside.exists(), "no file may be written outside job_dir");
     }
 
     #[tokio::test]
-    async fn relpath_traversal_is_skipped() {
+    async fn module_named_like_tool_config_is_refused_and_writes_nothing() {
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+
+        let ts = |c: &str| ScriptModule {
+            content: c.to_string(),
+            language: ScriptLang::Bun,
+            lock: None,
+        };
+        let modules = HashMap::from([
+            ("helper.ts".to_string(), ts("export const a = 1")),
+            ("bunfig.toml".to_string(), ts("preload = [\"./helper.ts\"]")),
+        ]);
+
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Bun)).await;
+        assert!(res.is_err());
+        assert!(!job.path().join("bunfig.toml").exists());
+        assert!(!job.path().join("helper.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn relpath_traversal_writes_nothing() {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         let outside = job.path().parent().unwrap().join("wm_relpath_escape.py");
@@ -6605,7 +6802,8 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("../wm_relpath_escape.py".to_string(), module("x = 1"));
 
-        write_module_files(job_dir, &modules, None).await.unwrap();
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Python3)).await;
+        assert!(res.is_err());
         assert!(!outside.exists());
     }
 
@@ -6617,9 +6815,14 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("pkg/sub/mod.py".to_string(), module("VALUE = 42"));
 
-        write_module_files(job_dir, &modules, Some("u/admin"))
-            .await
-            .unwrap();
+        write_module_files(
+            job_dir,
+            &modules,
+            Some("u/admin"),
+            Some(ScriptLang::Python3),
+        )
+        .await
+        .unwrap();
 
         let base = job.path().join("u/admin");
         assert_eq!(
@@ -6709,7 +6912,7 @@ pub async fn run_language_executor(
         };
         #[cfg(not(feature = "python"))]
         let base_dir: Option<String> = None;
-        write_module_files(job_dir, modules, base_dir.as_deref()).await?;
+        write_module_files(job_dir, modules, base_dir.as_deref(), language).await?;
     }
 
     if language == Some(ScriptLang::Postgresql) {
@@ -7002,17 +7205,25 @@ pub async fn run_language_executor(
         job.id
     );
 
+    // Deno is jailed on unix only; elsewhere it reads `./shared` itself.
+    let mounts_shared =
+        job.same_worker && (cfg!(unix) || job.script_lang != Some(ScriptLang::Deno));
     #[allow(unused_mut)]
-    let mut shared_mount = if job.same_worker && job.script_lang != Some(ScriptLang::Deno) {
+    let mut shared_mount = if mounts_shared {
         let folder = if job.script_lang == Some(ScriptLang::Go) {
             "/go"
         } else {
             ""
         };
+        let src = if crate::is_sandboxing_enabled() {
+            shared_dir_mount_source(job_dir, folder, worker_dir, job.parent_job)?
+        } else {
+            format!("{job_dir}{folder}/shared")
+        };
         format!(
             r#"
 mount {{
-    src: "{job_dir}{folder}/shared"
+    src: "{src}"
     dst: "/tmp{folder}/shared"
     is_bind: true
     rw: true
@@ -7109,9 +7320,20 @@ mount {{
             }
             interpolated.push(v);
         }
-        if let Err(e) = windmill_worker_volumes::validate_volume_mounts(&interpolated) {
+        if let Err(e) =
+            windmill_worker_volumes::validate_volume_mounts(&interpolated).and_then(|()| {
+                // Without the sandbox a relative target is a link in the job directory, which
+                // always holds a `shared` folder.
+                windmill_worker_volumes::check_shared_folder_targets(
+                    &interpolated,
+                    language,
+                    job.same_worker || !is_sandboxing_enabled(),
+                )
+            })
+        {
             return Err(Error::ExecutionErr(e));
         }
+        windmill_worker_volumes::order_volume_mounts(&mut interpolated, language);
         interpolated
     };
 
@@ -7237,6 +7459,7 @@ mount {{
                 base_internal_url,
                 worker_name,
                 envs,
+                &shared_mount,
                 new_args,
                 occupancy_metrics,
                 has_stream,

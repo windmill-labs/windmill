@@ -183,15 +183,27 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
-/// Groups Windmill creates lazily (`ON CONFLICT DO NOTHING`) and grants permissions to before
-/// they exist; a member who created one first would inherit those grants.
+/// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
+/// NOTHING`); a member who created one first would inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
+    WM_DEPLOYERS_GROUP,
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
     "post_fork_script",
     "slack",
     "teams",
+];
+
+/// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
+/// tokens, app themes, groups and custom components). Their owners can write everything Windmill
+/// keeps there, so only an admin may create one.
+pub const RESERVED_FOLDER_NAMES: &[&str] = &[
+    "slack_bot",
+    "teams_bot",
+    "app_themes",
+    "app_groups",
+    "app_custom",
 ];
 
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower
@@ -2980,7 +2992,7 @@ pub fn get_latest_deployed_hash_for_path<'e>(
         if let Some(db) = db {
             let authed = db.authed;
             let (cached, authed_hash) =
-                HASH_PERMS_CACHE.check_perms_in_cache(authed, ScriptHash(hash));
+                HASH_PERMS_CACHE.check_perms_in_cache(authed, CachedPermsItem(w_id, hash));
             if !cached {
                 let mut conn = db.acquire().await?;
                 let visible = sqlx::query_scalar!(
@@ -2994,7 +3006,7 @@ pub fn get_latest_deployed_hash_for_path<'e>(
                 if !visible {
                     return Err(Error::NotAuthorized(format!("You are not authorized to access this script: {script_path} (but it exists). Your permissions are: {:?}", authed)));
                 }
-                HASH_PERMS_CACHE.insert(authed_hash, ScriptHash(hash));
+                HASH_PERMS_CACHE.insert(authed_hash, CachedPermsItem(w_id, hash));
             }
         }
 
@@ -3209,7 +3221,8 @@ pub async fn get_script_info_for_hash<'e, E: sqlx::PgExecutor<'e>>(
     match DEPLOYED_SCRIPT_INFO_CACHE.get(&key).filter(|_| use_cache) {
         Some(info)
             if db_authed.as_ref().is_none_or(|x| {
-                let r = HASH_PERMS_CACHE.check_perms_in_cache(x.authed, scripts::ScriptHash(hash));
+                let r =
+                    HASH_PERMS_CACHE.check_perms_in_cache(x.authed, CachedPermsItem(w_id, hash));
                 computed_hash = Some(r.1);
                 return r.0;
             }) =>
@@ -3225,7 +3238,7 @@ pub async fn get_script_info_for_hash<'e, E: sqlx::PgExecutor<'e>>(
                 if hash_info.is_some() {
                     HASH_PERMS_CACHE.insert(
                         computed_hash.unwrap_or_else(|| PermsCache::compute_hash(db_authed.authed)),
-                        ScriptHash(hash),
+                        CachedPermsItem(w_id, hash),
                     );
                 }
                 hash_info
@@ -3310,13 +3323,50 @@ impl FlowVersionInfo {
     }
 }
 
-struct CachedFlowPath(String);
+/// Item key of a [`PermsCache`] entry: the checked item and the workspace it was read in. The
+/// caller half of the key carries no workspace, and the same path or script hash exists in
+/// several workspaces (forks copy scripts with their hash), so the item half must.
+pub struct CachedPermsItem<'a, T: Hash>(pub &'a str, pub T);
 
-impl Into<u64> for CachedFlowPath {
+impl<'a, T: Hash> Into<u64> for CachedPermsItem<'a, T> {
     fn into(self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.0.hash(&mut hasher);
+        self.1.hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+#[cfg(test)]
+mod perms_cache_item_tests {
+    use super::CachedPermsItem;
+    use crate::{auth::PermsCache, db::AuthedRef};
+
+    #[test]
+    fn perms_cache_entry_answers_only_in_its_workspace() {
+        let (groups, folders, scopes, prefix) = (vec![], vec![], None, None);
+        let authed = AuthedRef {
+            email: "a@b.c",
+            username: "u",
+            is_admin: &false,
+            is_operator: &false,
+            groups: &groups,
+            folders: &folders,
+            scopes: &scopes,
+            token_prefix: &prefix,
+            capabilities: None,
+        };
+        let cache = PermsCache::new();
+        let in_cache = |w_id, path| {
+            cache
+                .check_perms_in_cache(&authed, CachedPermsItem(w_id, path))
+                .0
+        };
+        let (_, caller) = cache.check_perms_in_cache(&authed, CachedPermsItem("w1", "f/a/x"));
+        cache.insert(caller, CachedPermsItem("w1", "f/a/x"));
+
+        assert!(in_cache("w1", "f/a/x"));
+        assert!(!in_cache("w2", "f/a/x"));
     }
 }
 pub fn get_latest_flow_version_id_for_path<
@@ -3348,7 +3398,7 @@ where
                 if cached_version.expires_at > std::time::Instant::now()
                     && db_authed.as_ref().is_none_or(|x| {
                         let r = FLOW_PERMS_CACHE
-                            .check_perms_in_cache(x.authed, CachedFlowPath(path.to_string()));
+                            .check_perms_in_cache(x.authed, CachedPermsItem(w_id, path));
                         computed_hash = Some(r.1);
                         return r.0;
                     }) =>
@@ -3365,7 +3415,7 @@ where
                         FLOW_PERMS_CACHE.insert(
                             computed_hash
                                 .unwrap_or_else(|| PermsCache::compute_hash(db_authed.authed)),
-                            CachedFlowPath(path.to_string()),
+                            CachedPermsItem(w_id, path),
                         );
                     } else {
                         drop(conn);
@@ -3518,6 +3568,25 @@ pub async fn get_flow_path_for_version_authed(
     Err(Error::NotFound(format!(
         "flow_version not found at id {version}"
     )))
+}
+
+/// [`get_flow_version_info_from_version`] for running `version` itself. The flow's `on_behalf_of`
+/// was set by whoever deployed its latest version, so only that version runs as it.
+/// Reads with `db` unrestricted: callers must first check the caller can run `path`
+/// (as [`get_flow_path_for_version_authed`] and the token's scopes do).
+pub async fn get_flow_version_info_for_run_by_version(
+    db: &DB,
+    version: i64,
+    w_id: &str,
+    path: &str,
+) -> error::Result<FlowVersionInfo> {
+    let mut info = get_flow_version_info_from_version(db, version, w_id, path).await?;
+    if info.on_behalf_of.is_some()
+        && get_latest_flow_version_for_path(db, w_id, path).await? != Some(version)
+    {
+        info.on_behalf_of = None;
+    }
+    Ok(info)
 }
 
 pub async fn get_latest_flow_version_info_for_path<'e>(

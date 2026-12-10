@@ -35,7 +35,7 @@ use crate::jobs::{
 
 /// The id the agent's step carries in the run, as the editor's chat names it. A token scoped to
 /// `jobs:run:agents:<path>` reads its runs back by it (`require_job_within_read_scope`).
-pub(crate) const AGENT_NODE_ID: &str = "__wm_agent_root";
+pub(crate) const AGENT_NODE_ID: &str = windmill_common::flows::AGENT_STEP_ID;
 
 /// A turn of the agent's chat when `memory_id` names a conversation, a single run otherwise.
 /// Returns the job id.
@@ -335,7 +335,9 @@ pub(crate) fn agent_step_flow(
     if chat {
         flow["chat_input_enabled"] = serde_json::json!(true);
     }
-    Ok(serde_json::from_value(flow)?)
+    let flow = serde_json::from_value(flow)?;
+    windmill_common::flows::check_no_flow_node_refs(&flow)?;
+    Ok(flow)
 }
 
 #[cfg(test)]

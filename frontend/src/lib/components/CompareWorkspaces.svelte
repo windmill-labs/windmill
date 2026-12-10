@@ -497,7 +497,16 @@
 	let hasAheadChanges = $derived(mergeIntoParent && itemsWithAheadChanges.length > 0)
 
 	// Summary cache: stores summaries from both workspaces
-	type SummaryCache = Record<string, { current?: string; parent?: string; loading?: boolean }>
+	type SummaryCache = Record<
+		string,
+		{
+			current?: string
+			parent?: string
+			currentIcon?: unknown
+			parentIcon?: unknown
+			loading?: boolean
+		}
+	>
 	let summaryCache = $state<SummaryCache>({})
 	// Resource rows that are AI agents: titled by their summary and drawn as agents, as a script is.
 	// Per side, since a path can be an agent on one side and another resource type on the other.
@@ -521,12 +530,15 @@
 		return `${diff.kind}:${diff.path}`
 	}
 
-	// Drawn as an agent by the side being deployed, or by the target's when the source deletes it.
+	// A row is drawn from the side being deployed, or from the target's when the source deletes it.
+	function drawnFromCurrent(diff: WorkspaceItemDiff): boolean {
+		return mergeIntoParent ? diff.exists_in_fork : !diff.exists_in_source
+	}
+
 	function isAgentRow(diff: WorkspaceItemDiff): boolean {
 		const sides = agentKeys[getItemKey(diff)]
 		if (!sides) return false
-		const fromCurrent = mergeIntoParent ? diff.exists_in_fork : !diff.exists_in_source
-		return fromCurrent ? sides.current : sides.parent
+		return drawnFromCurrent(diff) ? sides.current : sides.parent
 	}
 
 	/** The two things a row needs from an item — the name it shows and who it runs as — are fields
@@ -536,7 +548,7 @@
 	 *  schedule or a trigger has an identity read from its own endpoint, which `getOnBehalfOf`
 	 *  dispatches. */
 	const SHARED_READ_KINDS = ['script', 'flow', 'app', 'raw_app']
-	type ItemRead = { summary?: string; onBehalfOf?: string }
+	type ItemRead = { summary?: string; onBehalfOf?: string; icon?: unknown }
 	const itemReads = new Map<string, Promise<ItemRead>>()
 
 	function readItem(kind: string, path: string, workspace: string): Promise<ItemRead> {
@@ -565,7 +577,7 @@
 			return { summary: flow.summary, onBehalfOf: flow.on_behalf_of_email }
 		} else if (kind === 'app' || kind === 'raw_app') {
 			const app = await AppService.getAppByPath({ workspace, path })
-			return { summary: app.summary, onBehalfOf: app.policy?.on_behalf_of_email }
+			return { summary: app.summary, onBehalfOf: app.policy?.on_behalf_of_email, icon: app.icon }
 		} else if (kind === 'folder') {
 			const folder = await FolderService.getFolder({ workspace, name: path.replace(/^f\//, '') })
 			return { summary: folder.summary }
@@ -573,13 +585,13 @@
 		return {}
 	}
 
-	async function fetchSummary(
+	async function fetchRead(
 		kind: string,
 		path: string,
 		workspace: string
-	): Promise<string | undefined> {
+	): Promise<ItemRead | undefined> {
 		try {
-			return (await readItem(kind, path, workspace)).summary
+			return await readItem(kind, path, workspace)
 		} catch (error) {
 			console.error(`Failed to fetch summary for ${kind}:${path}`, error)
 			return undefined
@@ -646,15 +658,17 @@
 			// Only the sides that have the item. An item that is only ahead does not exist in the
 			// other workspace, so asking it there is a 404 by construction — a guaranteed-failing
 			// request per one-sided row, and a console error for each.
-			const [currentSummary, parentSummary] = await Promise.all([
-				diff.exists_in_fork ? fetchSummary(diff.kind, diff.path, forkWs) : undefined,
-				diff.exists_in_source ? fetchSummary(diff.kind, diff.path, sourceWs) : undefined
+			const [currentRead, parentRead] = await Promise.all([
+				diff.exists_in_fork ? fetchRead(diff.kind, diff.path, forkWs) : undefined,
+				diff.exists_in_source ? fetchRead(diff.kind, diff.path, sourceWs) : undefined
 			])
 			if (!alive) return
 
 			summaryCache[key] = {
-				current: currentSummary,
-				parent: parentSummary,
+				current: currentRead?.summary,
+				parent: parentRead?.summary,
+				currentIcon: currentRead?.icon,
+				parentIcon: parentRead?.icon,
 				loading: false
 			}
 		}
@@ -1249,12 +1263,12 @@
 	// unexplained disabled line. The other direction stays visible through the
 	// toggle badge counts and the behind/hidden alerts.
 	let deployableItems = $derived(
-		selectableDiffs.map((diff) => ({
-			key: getItemKey(diff),
-			path: diff.path,
-			kind: diff.kind as Kind,
-			diff
-		}))
+		selectableDiffs.map((diff) => {
+			const key = getItemKey(diff)
+			const read = summaryCache[key]
+			const icon = drawnFromCurrent(diff) ? read?.currentIcon : read?.parentIcon
+			return { key, path: diff.path, kind: diff.kind as Kind, icon, diff }
+		})
 	)
 
 	let ciTestResults = $state<Record<string, CiTestResult[]>>({})

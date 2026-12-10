@@ -34,9 +34,12 @@
 		const installation_id = parseInt(installation_id_str, 10)
 
 		let workspace_id: string
+		let install_state: string
 		try {
 			const state = JSON.parse(stateParam)
 			workspace_id = state.workspace_id
+			// Signed state minted by ghes_install_state; the callback verifies it.
+			install_state = state.token
 		} catch {
 			isLoading = false
 			errorMessage = 'Invalid state parameter'
@@ -59,7 +62,8 @@
 					'Content-Type': 'application/json'
 				},
 				body: JSON.stringify({
-					installation_id
+					installation_id,
+					state: install_state
 				})
 			})
 

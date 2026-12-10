@@ -66,6 +66,7 @@
 	import ListFilters from '$lib/components/home/ListFilters.svelte'
 	import NoItemFound from '$lib/components/home/NoItemFound.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import SearchItems from '$lib/components/SearchItems.svelte'
 	import SharedBadge from '$lib/components/SharedBadge.svelte'
@@ -563,7 +564,8 @@
 	const operatorBlocked = $derived(
 		config.operatorGate && !!$operatingWorkspace && !editRights.capabilities.visibility.triggers
 	)
-	const canCreate = $derived(!config.adminOnly || isAdmin)
+	let canDirectDeploy = $state(false)
+	const canCreate = $derived((!config.adminOnly || isAdmin) && canDirectDeploy)
 </script>
 
 {#snippet rowTitle(row: TriggerRow & { marked?: any }, hasDraft: boolean | undefined)}
@@ -977,16 +979,18 @@
 		>
 			<div class="flex flex-row flex-wrap gap-2">
 				{#if triggerKind === 'http'}
-					<Button
-						unifiedSize="md"
-						variant="default"
-						startIcon={{ icon: Plus }}
-						disabled={!!$triggerLock}
-						title={$triggerLock}
-						on:click={() => routesGenerator?.openDrawer()}
-					>
-						From OpenAPI spec
-					</Button>
+					{#if canDirectDeploy}
+						<Button
+							unifiedSize="md"
+							variant="default"
+							startIcon={{ icon: Plus }}
+							disabled={!!$triggerLock}
+							title={$triggerLock}
+							on:click={() => routesGenerator?.openDrawer()}
+						>
+							From OpenAPI spec
+						</Button>
+					{/if}
 					<Button
 						unifiedSize="md"
 						variant="default"
@@ -1010,6 +1014,7 @@
 				{/if}
 			</div>
 		</PageHeader>
+		<NoDirectDeployAlert kind="trigger" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
 
 		{#if config.cloudDisabled && isCloudHosted()}
 			<Alert title="Not compatible with multi-tenant cloud" type="warning">

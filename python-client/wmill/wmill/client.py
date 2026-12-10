@@ -904,7 +904,6 @@ class Windmill:
             value: Progress percentage
             job_id: Job ID (defaults to current WM_JOB_ID)
         """
-        workspace = get_workspace()
         flow_id = os.environ.get("WM_FLOW_JOB_ID")
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
@@ -913,7 +912,7 @@ class Windmill:
             flow_id = job.get("parent_job")
 
         self.post(
-            f"/w/{workspace}/job_metrics/set_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/set_progress/{job_id}",
             json={
                 "percent": value,
                 "flow_job_id": flow_id or None,
@@ -929,11 +928,10 @@ class Windmill:
         Returns:
             Progress value (0-100) or None if not set
         """
-        workspace = get_workspace()
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
         r = self.get(
-            f"/w/{workspace}/job_metrics/get_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/get_progress/{job_id}",
         )
         if r.status_code == 404:
             print(f"Job {job_id} does not exist")
@@ -1539,6 +1537,12 @@ class Windmill:
     def get_resume_urls(self, approver: str = None, flow_level: bool = None) -> dict:
         """Get URLs needed for resuming a flow after suspension.
 
+        Send ``approvalPage`` to people who approve: the approval page enforces the
+        step's approval conditions (sign-in required, required groups, self-approval
+        disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+        programmatic use: whoever holds one can resume or cancel the step, and the
+        approval conditions are not checked.
+
         Args:
             approver: Optional approver name
             flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -1561,6 +1565,11 @@ class Windmill:
 
     def get_approval_urls(self, step_key: str = "approval", approver: str = None) -> dict:
         """Get the resume URLs bound to one ``wait_for_approval`` step of this workflow.
+
+        Only ``approvalPage`` enforces the step's approval conditions (e.g.
+        ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+        URLs: whoever holds one can resume or cancel the step. When the step sets
+        approval conditions, send ``approvalPage`` to approvers instead.
 
         Args:
             step_key: Checkpoint key of the approval step, as passed to
@@ -2442,6 +2451,12 @@ def get_state_path() -> str:
 def get_resume_urls(approver: str = None, flow_level: bool = None) -> dict:
     """Get URLs needed for resuming a flow after suspension.
 
+    Send ``approvalPage`` to people who approve: the approval page enforces the
+    step's approval conditions (sign-in required, required groups, self-approval
+    disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+    programmatic use: whoever holds one can resume or cancel the step, and the
+    approval conditions are not checked.
+
     Args:
         approver: Optional approver name
         flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -2461,6 +2476,11 @@ def get_approval_urls(step_key: str = "approval", approver: str = None) -> dict:
     Unlike :func:`get_resume_urls`, which signs a random nonce, these address the
     very ``resume_job`` record the step's built-in approval buttons use, so they
     are stable across replays and safe to embed in a custom notification.
+
+    Only ``approvalPage`` enforces the step's approval conditions (e.g.
+    ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+    URLs: whoever holds one can resume or cancel the step. When the step sets
+    approval conditions, send ``approvalPage`` to approvers instead.
 
     Args:
         step_key: Checkpoint key of the approval step, as passed to

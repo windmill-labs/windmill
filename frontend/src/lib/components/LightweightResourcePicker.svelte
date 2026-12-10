@@ -11,6 +11,7 @@
 	import { addResourceTitle } from './resourceTypeDisplay'
 	import { loadResourceTypeDisplayName } from './displayNameLoaders'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { isOpaqueOrigin } from '$lib/opaqueOrigin'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -211,7 +212,8 @@
 					startIcon={{ icon: Link2Off }}
 				/>
 			{/if}
-			{#if resourceType}
+			<!-- Creating a resource calls routes an app's sandbox frame cannot reach (no CORS). -->
+			{#if resourceType && !isOpaqueOrigin()}
 				<Button
 					{disabled}
 					color="light"

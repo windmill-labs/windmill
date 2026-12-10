@@ -24,7 +24,7 @@ export async function runScheduleNow(
 		sendUserToast(`Schedule ${path} will run now`, false, [
 			{
 				label: 'Go to the run page',
-				callback: () => window.open('/run/' + run + '?workspace=' + workspace_id, '_blank')
+				callback: () => window.open('/run/' + encodeURIComponent(run) + '?workspace=' + encodeURIComponent(workspace_id), '_blank')
 			}
 		])
 	} catch (err) {

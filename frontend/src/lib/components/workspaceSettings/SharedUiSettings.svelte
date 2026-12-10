@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte'
+	import SettingsPageHeader from '../settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import JSZip from 'jszip'
 	import Button from '../common/button/Button.svelte'
 	import { workspaceStore, userStore } from '$lib/stores'
@@ -103,13 +105,8 @@
 </script>
 
 <div class="mb-6">
-	<h2 class="text-lg font-semibold mb-1">Shared UI folder</h2>
-	<p class="text-sm text-secondary">
-		Workspace-shared frontend files (components, styles, helpers) that the raw app bundler merges
-		under the <code>/ui/</code> path. Raw apps can import shared components with
-		<code>{`import { Button } from '/ui/Button'`}</code>.
-	</p>
-	<p class="text-sm text-secondary mt-2">
+	<SettingsPageHeader {...sectionHeaderProps('shared_ui')} class="mb-2" />
+	<p class="text-xs text-secondary">
 		Editing happens through the Windmill CLI (<code>wmill sync</code> writes/reads the
 		<code>ui/</code> folder at the root of your sync directory). This page lets you inspect or
 		replace the entire folder. Changes do <strong>not</strong> retroactively rebuild deployed raw apps

@@ -5,7 +5,7 @@ use itertools::Itertools;
 use regex::Regex;
 use tokio::{
     fs::{self, File},
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     process::Command,
 };
 use url::Url;
@@ -23,14 +23,15 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 use crate::{
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables, proto_str,
-        read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars,
-        script_overrides, start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
+        read_regular_file, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp,
+        resolve_nsjail_tmp_mount_block, script_envars, script_overrides, start_child_process,
+        JobStagingDir, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang,
     handle_child::{self},
     is_sandboxing_enabled, read_ee_registry_url_list_with_workspace_override,
     universal_pkg_installer::{
-        par_install_language_dependencies_seq, InstallDeps, RequiredDependency,
+        cache_entry_path, par_install_language_dependencies_seq, InstallDeps, RequiredDependency,
     },
     DISABLE_NUSER, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, RUBY_CACHE_DIR, RUBY_REPOS,
     TRACING_PROXY_CA_CERT_PATH,
@@ -309,9 +310,6 @@ Your Gemfile syntax will continue to work as-is."
         }
     }
 
-    let mut file = File::create(job_dir.to_owned() + "/Gemfile").await?;
-    file.write_all(&gemfile.as_bytes()).await?;
-
     let ws_suffix = crate::workspace_registry_cache_suffix(w_id).await;
     let req_hash = format!("ruby-{}{ws_suffix}", calculate_hash(&gemfile));
     if let Some(db) = conn.as_sql() {
@@ -334,19 +332,29 @@ Your Gemfile syntax will continue to work as-is."
         )
         .await;
 
+        // bundler evaluates the Gemfile and gemspecs in a directory of its own: only
+        // Gemfile.lock is taken back from it, so nothing it leaves there reaches job_dir.
+        let staging = JobStagingDir::new(job_dir, "bundle").await?;
+        write_file(&staging.path, "Gemfile", &gemfile)?;
+
         let mut cmd = if !cfg!(windows) && is_sandboxing_enabled() {
             let nsjail_proto = format!("{}.lock.config.proto", Uuid::new_v4());
             let _ = write_file(
                 &job_dir,
                 &nsjail_proto,
                 &NSJAIL_CONFIG_LOCK_RUBY_CONTENT
-                    .replace("{JOB_DIR}", job_dir)
+                    .replace("{STAGING_DIR}", &staging.path)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                     .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                     .replace("#{DEV}", DEV_CONF_NSJAIL), // .replace("{BUILD}", &build_dir),
             )?;
             let mut cmd = Command::new(NSJAIL_PATH.as_str());
-            cmd.args(vec!["--config", &nsjail_proto, "--", BUNDLE_PATH.as_str()]);
+            cmd.args(vec![
+                "--config",
+                &format!("{job_dir}/{nsjail_proto}"),
+                "--",
+                BUNDLE_PATH.as_str(),
+            ]);
             cmd
         } else if cfg!(windows) {
             Command::new("bundle.bat")
@@ -355,7 +363,7 @@ Your Gemfile syntax will continue to work as-is."
         };
 
         cmd.env_clear()
-            .current_dir(job_dir.to_owned())
+            .current_dir(&staging.path)
             .envs(vec![
                 ("PATH".to_owned(), PATH_ENV.clone()),
                 // Make sure there is nothing written to actual home
@@ -428,11 +436,7 @@ Your Gemfile syntax will continue to work as-is."
         )
         .await?;
 
-        let path_lock = format!("{job_dir}/Gemfile.lock");
-        let mut file = File::open(path_lock).await?;
-        let mut req_content = "".to_string();
-        file.read_to_string(&mut req_content).await?;
-        req_content
+        read_regular_file(&staging.entry("Gemfile.lock")).await?
     };
 
     if let Some(db) = conn.as_sql() {
@@ -447,6 +451,56 @@ Your Gemfile syntax will continue to work as-is."
     Ok(lock)
 }
 
+/// RubyGems gem name: `[A-Za-z0-9._-]+`, not starting with `.` or `-`.
+fn is_gem_name(s: &str) -> bool {
+    s.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// RubyGems release or prerelease version, platform suffix removed: `\d+(\.[A-Za-z0-9]+)*`.
+fn is_gem_version(s: &str) -> bool {
+    let mut segments = s.split('.');
+    segments
+        .next()
+        .is_some_and(|first| !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()))
+        && segments.all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Name and version of a `Gemfile.lock` spec line such as `nokogiri (1.18.9-x86_64-linux)`,
+/// with the platform removed from the version. Both become part of a cache directory name
+/// and of the `gem install` command line.
+fn parse_spec_line(line: &str) -> Result<(String, String), Error> {
+    let buf = line.replace(['(', ')'], "");
+    let &[pkg, version, ..] = buf.split_whitespace().collect_vec().as_slice() else {
+        return Err(anyhow!("Cannot determine version and package name for: {line}").into());
+    };
+    // 1.18.9-x86_64-darwin -> 1.18.9
+    let version = version.split('-').next().unwrap_or(version);
+    if !is_gem_name(pkg) || !is_gem_version(version) {
+        return Err(Error::ExecutionErr(format!(
+            "invalid gem in lockfile: `{line}`: expected `name (version)` with a name of letters, \
+             digits, `.`, `_` and `-`, and a numeric version"
+        )));
+    }
+    Ok((pkg.to_owned(), version.to_owned()))
+}
+
+/// The `remote:` of a `GEM` section, which `gem install` receives as `--source`: an http(s) URL.
+fn parse_gem_source(remote: &str) -> Result<String, Error> {
+    let valid = Url::parse(remote.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "https" | "http") && url.host().is_some());
+    if valid {
+        Ok(remote.to_owned())
+    } else {
+        Err(Error::ExecutionErr(format!(
+            "invalid gem source in lockfile: `{remote}`: expected an http(s) URL"
+        )))
+    }
+}
+
 struct InstallRes {
     /// "/tmp/windmill/cache/ruby/gems/ab..xz-name-1.0.0/gems/name-1.0.0/lib:/tmp/windmill/..."
     rubylib: String,
@@ -456,17 +510,9 @@ struct InstallRes {
 }
 
 async fn install<'a>(
-    JobHandlerInput {
-        worker_name,
-        job,
-        conn,
-        job_dir,
-        inner_content,
-        envs,
-        client,
-        parent_runnable_path,
-        ..
-    }: &mut JobHandlerInput<'a>,
+    JobHandlerInput { worker_name, job, conn, job_dir, inner_content, .. }: &mut JobHandlerInput<
+        'a,
+    >,
     lockfile: String,
 ) -> Result<InstallRes, Error> {
     #[derive(Debug, Clone)]
@@ -557,25 +603,17 @@ async fn install<'a>(
             continue 'lock_lines;
         }
 
-        let buf = tl.replace(['(', ')'], "");
-        let &[pkg, version, ..] = buf.split_whitespace().collect_vec().as_slice() else {
-            return Err(anyhow!("Cannot determine version and package name for: {}", tl).into());
-        };
-
-        // Strip platform from version. E.g:
-        // 1.18.9-x86_64-darwin -> 1.18.9
-        let version = version.split('-').next().unwrap_or(version);
+        let (pkg, version) = parse_spec_line(tl)?;
 
         let custom_payload = CustomPayload {
-            version: version.into(),
-            pkg: pkg.into(),
+            version: version.clone(),
+            pkg: pkg.clone(),
             source: match last_source.clone() {
-                CurrentSource::GIT { remote, revision } => FinalSource::GIT {
-                    remote: remote.unwrap_or_default(),
-                    revision: revision.unwrap_or_default(),
-                },
+                CurrentSource::GIT { .. } => {
+                    return Err(anyhow!("{pkg}: git sources are not supported").into())
+                }
                 CurrentSource::GEM { remote } => {
-                    FinalSource::GEM { remote: remote.unwrap_or_default() }
+                    FinalSource::GEM { remote: parse_gem_source(&remote.unwrap_or_default())? }
                 },
                 CurrentSource::INIT => return Err(Error::InternalErr("BUG on installation stage: detected initial enum variant at the stage it was not supposed to be at. Please report this issue.".to_owned())),
             },
@@ -592,7 +630,7 @@ async fn install<'a>(
         // 123...zx-activesupport-8.0.2
         // ^^^^^^^^ hash based on source and type (GEM or GIT)
         let handle = format!("{}-{}-{}", hash, pkg, version);
-        let path = format!("{}/gems/{}", *RUBY_CACHE_DIR, &handle);
+        let path = cache_entry_path(&format!("{}/gems", *RUBY_CACHE_DIR), &handle)?;
 
         deps.push(RequiredDependency {
             path,
@@ -615,11 +653,12 @@ async fn install<'a>(
     )
     .await
     .unwrap_or_default();
-    let (envs, reserved_variables) = (
-        envs.clone(),
-        get_reserved_variables(job, &client.token, conn, parent_runnable_path.clone()).await?,
-    );
-    let nsjail_tmp_mount_block = resolve_nsjail_tmp_mount_block(&job_dir).await;
+    // Each `gem install` reads its source from a gemrc here: the URL can carry registry
+    // credentials, so it stays off the command line, and the directory is removed once
+    // every gem is installed, before the run step mounts `job_dir`.
+    let gemrc_dir = JobStagingDir::new(&job_dir, "gemrc").await?;
+    let gemrc_dir_path = gemrc_dir.path.clone();
+    let nsjail_tmp = resolve_nsjail_tmp(&job_dir).await;
     par_install_language_dependencies_seq(
         InstallDeps::Flat(deps.clone()),
         "ruby",
@@ -672,6 +711,12 @@ async fn install<'a>(
                     .map(Url::to_string)
                     .unwrap_or(source)
             };
+            let gemrc = format!("{gemrc_dir_path}/{}.gemrc", Uuid::new_v4().simple());
+            // A JSON string is a valid YAML double-quoted scalar.
+            std::fs::write(
+                &gemrc,
+                format!(":sources:\n- {}\n", serde_json::to_string(&source)?),
+            )?;
 
             cmd.args(&[
                 "install",
@@ -683,40 +728,23 @@ async fn install<'a>(
                 // Disable transitive dependencies!
                 "--ignore-dependencies",
                 "--no-document",
-                // Do not use default sources
-                "--clear-sources",
-                // Specify the one from lockfile
-                "--source",
-                source.as_str(),
+                // Its `:sources:` replaces the default sources with the lockfile's one
+                "--config-file",
+                gemrc.as_str(),
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-            if !jailed {
-                cmd.envs(&envs);
-            }
-            cmd.envs(&reserved_variables);
             if let Some(nsjail_proto) = &nsjail_proto {
-                let set_before = ["PATH", "HOME"]
-                    .into_iter()
-                    .chain(RUBY_PROXY_ENVS.iter().map(|(k, _)| k.as_str()))
-                    .collect::<Vec<_>>();
                 let _ = write_file(
                     &job_dir,
                     nsjail_proto,
                     &NSJAIL_CONFIG_DOWNLOAD_RUBY_CONTENT
                         .replace("{TARGET}", &proto_str(&dependency.path))
+                        .replace("{GEMRC}", &proto_str(&gemrc))
                         .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                         .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
-                        .replace("{TMP_MOUNT_BLOCK}", &nsjail_tmp_mount_block)
-                        .replace("#{DEV}", DEV_CONF_NSJAIL)
-                        .replace(
-                            "{ENVARS}",
-                            &script_envars(
-                                &envs,
-                                &cmd,
-                                &script_overrides(&set_before, &reserved_variables),
-                            ),
-                        ),
+                        .replace("{TMP_MOUNT_BLOCK}", &nsjail_tmp.mount_block())
+                        .replace("#{DEV}", DEV_CONF_NSJAIL),
                 )?;
             }
 
@@ -749,6 +777,9 @@ async fn install<'a>(
         conn,
     )
     .await?;
+    // Removed here rather than by the guard's drop, which does not wait for the removal.
+    fs::remove_dir_all(&gemrc_dir.path).await?;
+    drop(gemrc_dir);
 
     let mut res = InstallRes {
         rubylib: deps
@@ -992,4 +1023,64 @@ end
         .replace("INNER_CONTENT", inner_content)
         .replace("SPREAD", &spread), // .replace("TRANSFORM", transform)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_and_lock_profiles_use_a_fixed_environment() {
+        for profile in [
+            NSJAIL_CONFIG_DOWNLOAD_RUBY_CONTENT,
+            NSJAIL_CONFIG_LOCK_RUBY_CONTENT,
+        ] {
+            assert!(!profile.contains("{ENVARS}"));
+        }
+    }
+
+    #[test]
+    fn spec_line_keeps_name_and_release_version() {
+        for (line, pkg, version) in [
+            ("activesupport (8.0.2)", "activesupport", "8.0.2"),
+            ("nokogiri (1.18.9-x86_64-linux-gnu)", "nokogiri", "1.18.9"),
+            ("actioncable (8.1.0.alpha)", "actioncable", "8.1.0.alpha"),
+            (
+                "net-http_persistent (4.0.5)",
+                "net-http_persistent",
+                "4.0.5",
+            ),
+        ] {
+            assert_eq!(
+                parse_spec_line(line).unwrap(),
+                (pkg.to_owned(), version.to_owned()),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_line_with_a_path_in_name_or_version_is_rejected() {
+        for line in [
+            "../.. (1.0.0)",
+            "a/b (1.0.0)",
+            ".hidden (1.0.0)",
+            "-opt (1.0.0)",
+            "rake (../1)",
+            "rake (1/..)",
+            "rake (1..0)",
+            "rake (.)",
+        ] {
+            assert!(parse_spec_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn gem_source_must_be_an_http_url() {
+        assert!(parse_gem_source("https://rubygems.org/").is_ok());
+        assert!(parse_gem_source("http://gems.internal:8080/repo/").is_ok());
+        for remote in ["", ".", "file:///tmp/gems", "--clear-sources", "/srv/gems"] {
+            assert!(parse_gem_source(remote).is_err(), "{remote}");
+        }
+    }
 }

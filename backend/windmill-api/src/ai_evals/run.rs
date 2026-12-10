@@ -2,7 +2,7 @@ use super::*;
 
 /// Node id of the agent step. The answer is read back by this id, so it is part of the stored
 /// shape rather than an implementation detail.
-pub const AGENT_NODE_ID: &str = "a";
+pub const AGENT_NODE_ID: &str = windmill_common::flows::EVAL_AGENT_STEP_ID;
 
 /// Node id of the step that assembles what the scorers are handed.
 const PAYLOAD_NODE_ID: &str = "p";
@@ -226,7 +226,7 @@ fn build_run_flow(
         }));
     }
 
-    Ok(serde_json::from_value(serde_json::json!({
+    let flow: windmill_common::flows::FlowValue = serde_json::from_value(serde_json::json!({
         "modules": [
             {
                 "id": CASES_NODE_ID,
@@ -243,7 +243,9 @@ fn build_run_flow(
             // After the loop, so every case has both answered and been scored by the time it runs.
             collect_module(experiment_id),
         ]
-    }))?)
+    }))?;
+    windmill_common::flows::check_no_flow_node_refs(&flow)?;
+    Ok(flow)
 }
 
 /// The agent step, reading its case from the iteration rather than from the flow's arguments.
@@ -775,7 +777,7 @@ async fn push_run_flow(
     // So the job says what it was evaluating when opened cold from the runs page. Every iteration
     // inherits these, so they are the stamp and nothing bulkier.
     args.insert(
-        "_eval".to_string(),
+        windmill_common::flows::EVAL_RUN_ARG.to_string(),
         serde_json::value::to_raw_value(&serde_json::json!({
             "subject": subject.stamp(),
             "dataset": dataset,

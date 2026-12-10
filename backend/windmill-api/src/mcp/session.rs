@@ -8,9 +8,7 @@ use windmill_mcp::server::{
 
 use crate::ai_session_tools::{self as tools, CallRefused};
 
-pub(super) use tools::{
-    generic_session_instructions, prompt_profile, session_instructions, workspace_context, Ctx,
-};
+pub(super) use tools::{generic_session_instructions, prompt_profile, session_instructions, Ctx};
 
 pub(super) fn access(access: SessionAccess) -> tools::SessionAccess {
     match access {
@@ -39,7 +37,7 @@ fn tool_title(name: &str) -> String {
     let words: Vec<String> = name
         .split('_')
         .map(|word| match word {
-            "db" | "sql" | "json" => word.to_uppercase(),
+            "db" | "sql" | "json" | "s3" => word.to_uppercase(),
             _ => word.to_string(),
         })
         .collect();

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { applyDarkModeVariant } from '$lib/darkModeVariant'
 	import { sendUserToast } from '$lib/toast'
 	import { onMount } from 'svelte'
@@ -113,7 +114,7 @@
 				goto(rd ?? '/')
 			} else {
 				let workspaceTarget = parseQueryParams(rd ?? undefined)['workspace']
-				if (rd && workspaceTarget) {
+				if (rd && isWorkspaceId(workspaceTarget)) {
 					$workspaceStore = workspaceTarget
 					goto(rd)
 					return
