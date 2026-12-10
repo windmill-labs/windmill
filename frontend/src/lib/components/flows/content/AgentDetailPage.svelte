@@ -35,6 +35,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import { PLAN_MODE_MESSAGES } from '$lib/components/copilot/chat/planModeMessages'
 	import type { PendingRun } from '$lib/components/details/pendingRun'
+	import type { LinkedMessage } from '$lib/components/flows/conversations/flowChatProps'
 	import {
 		setOperatingWorkspace,
 		useOperatingUser
@@ -63,6 +64,8 @@
 		onSummary?: (summary: string | undefined) => void
 		/** A chat conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
+		/** A first message for the chat, as a link carries it. */
+		openMessage?: LinkedMessage
 		/** Open the evaluations once the agent is known to be evaluable here, as a link to them asks. */
 		openEvals?: boolean
 	}
@@ -77,6 +80,7 @@
 		onLoadState = undefined,
 		onSummary = undefined,
 		openConversation = undefined,
+		openMessage = undefined,
 		openEvals = false
 	}: Props = $props()
 
@@ -413,6 +417,7 @@
 			onOpenConfig={() => configModal?.open()}
 			onRunStarted={embedded || pendingRun ? runStarted : undefined}
 			{openConversation}
+			{openMessage}
 		>
 			{#snippet chatSidebarFooter({ expanded })}
 				{#if ws}

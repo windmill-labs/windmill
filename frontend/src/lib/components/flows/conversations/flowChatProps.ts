@@ -48,3 +48,11 @@ export function saveFlowChatInputs(
 		console.error('Failed to save inputs to localStorage:', e)
 	}
 }
+
+/** A first message a link carries: `?message=` puts it in the composer, `&send=true` sends it. */
+export type LinkedMessage = { text: string; send: boolean }
+
+export function linkedMessage(url: URL): LinkedMessage | undefined {
+	const text = url.searchParams.get('message')?.trim()
+	return text ? { text, send: url.searchParams.get('send') === 'true' } : undefined
+}

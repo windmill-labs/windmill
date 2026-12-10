@@ -11,13 +11,19 @@
 	} from 'windmill-chat'
 	import FlowConversationsSidebar from './FlowConversationsSidebar.svelte'
 	import FlowChatInterface from './FlowChatInterface.svelte'
-	import { getContext, untrack } from 'svelte'
-	import { afterNavigate } from '$app/navigation'
+	import { getContext, tick, untrack } from 'svelte'
+	import { afterNavigate, replaceState } from '$app/navigation'
+	import { page } from '$app/state'
 	import type { FlowEditorContext } from '../types'
 	import { ApiError, type FlowModule } from '$lib/gen'
 	import { FlowChatPool, type FlowChatPoolState } from './flowChatPool'
 	import { FlowChatViewHost, type ComposerAttachment } from './flowChatViewHost.svelte'
-	import { FRAME_CLASS, loadFlowChatInputs, type ChatFrame } from './flowChatProps'
+	import {
+		FRAME_CLASS,
+		loadFlowChatInputs,
+		type ChatFrame,
+		type LinkedMessage
+	} from './flowChatProps'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -66,6 +72,8 @@
 		composerSettings?: import('svelte').Snippet
 		/** A conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
+		/** A first message, as a link carries it, for the chat shown once it is up. */
+		openMessage?: LinkedMessage
 		/** Pinned at the foot of the conversations sidebar. */
 		sidebarFooter?: import('svelte').Snippet<[{ expanded: boolean }]>
 	}
@@ -85,6 +93,7 @@
 		subject = 'flow',
 		composerSettings = undefined,
 		openConversation = undefined,
+		openMessage = undefined,
 		sidebarFooter = undefined
 	}: Props = $props()
 
@@ -175,6 +184,7 @@
 		// navigation below follows it instead.
 		const linked = untrack(() => openConversation)
 		if (linked) createdPool.select(linked)
+		takeLinkedMessage(createdPool)
 		listChat = createdList
 		pool = createdPool
 		return () => {
@@ -184,6 +194,30 @@
 			createdList.destroy()
 		}
 	})
+
+	// Kept past the URL it came from, which drops it so a reload does not send it again. The chat
+	// is rebuilt when the workspace or the license arrives: each rebuild gets it, sent only once.
+	const linkedMessage = untrack(() => openMessage)
+	let linkedSent = false
+	function takeLinkedMessage(created: FlowChatPool<FlowChatViewHost, ComposerAttachment>) {
+		if (!linkedMessage) return
+		const { host } = created.get(created.getState().shownKey)!
+		if (!linkedMessage.send) host.prefill(linkedMessage.text)
+		// Sent once its panel is mounted, which hands it the inputs and model to run with. A send
+		// refused then (no model yet, say) leaves the message in the composer.
+		else
+			void tick().then(() => {
+				if (pool !== created || linkedSent) return
+				linkedSent = true
+				void host.sendRequest({ instructions: linkedMessage.text })
+			})
+		if (page.url.searchParams.has('message')) {
+			const url = new URL(page.url)
+			url.searchParams.delete('message')
+			url.searchParams.delete('send')
+			replaceState(url, page.state)
+		}
+	}
 
 	// A link to another chat of this flow changes only the query, so the page is not remounted
 	// and the pool stays: it is shown here. Compared with what the panel shows, not with the

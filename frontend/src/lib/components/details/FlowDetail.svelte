@@ -86,6 +86,7 @@
 		useOperatingWorkspaceHref
 	} from '$lib/components/operatingWorkspace.svelte'
 	import FlowChat from '$lib/components/flows/conversations/FlowChat.svelte'
+	import { linkedMessage } from '$lib/components/flows/conversations/flowChatProps'
 	import { page } from '$app/state'
 	import { slide } from 'svelte/transition'
 	import { twMerge } from 'tailwind-merge'
@@ -873,6 +874,7 @@
 								wideLayout
 								frame="none"
 								openConversation={page.url.searchParams.get('conversation') ?? undefined}
+								openMessage={linkedMessage(page.url)}
 							>
 								{#snippet sidebarFooter({ expanded })}
 									{#if workspace && flow}
