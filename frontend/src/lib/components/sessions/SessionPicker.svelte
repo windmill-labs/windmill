@@ -417,9 +417,8 @@
 	})
 
 	// Family labels are redundant when scoped to a single family — only show them
-	// if the active-session override surfaces a second family, or the Pinned section
-	// above would otherwise read as holding every row.
-	const showGroupHeaders = $derived(sessionGroups.length > 1 || pinnedSessions.length > 0)
+	// if the active-session override surfaces a second family.
+	const showGroupHeaders = $derived(sessionGroups.length > 1)
 
 	// The list as the user chose to see it. `workspaceId` is set on the groups that
 	// stand for a workspace — the ones whose header offers "new session here".
@@ -429,6 +428,8 @@
 		workspaceId?: string
 		sessions: Session[]
 		showHeader: boolean
+		/** A quiet label rather than a section title: Pinned, and Recents below it. */
+		discrete?: boolean
 	}
 
 	const unpinnedGroups: DisplayGroup[] = $derived.by(() => {
@@ -471,7 +472,7 @@
 			else byWorkspace.set(wsId, [s])
 		}
 		// A lone workspace names itself — its header would label the whole list.
-		const headed = byWorkspace.size > 1 || pinnedSessions.length > 0
+		const headed = byWorkspace.size > 1
 		return [...byWorkspace.entries()]
 			.map(([wsId, sessions]) => {
 				sessions.sort(byActivity)
@@ -493,8 +494,19 @@
 	const displayGroups: DisplayGroup[] = $derived(
 		pinnedSessions.length > 0
 			? [
-					{ key: '__pinned', label: 'Pinned', sessions: pinnedSessions, showHeader: true },
-					...unpinnedGroups
+					{
+						key: '__pinned',
+						label: 'Pinned',
+						sessions: pinnedSessions,
+						showHeader: true,
+						discrete: true
+					},
+					// A list that draws no header of its own would read as part of Pinned.
+					...unpinnedGroups.map((g) =>
+						g.showHeader
+							? g
+							: { ...g, label: 'Recents', workspaceId: undefined, showHeader: true, discrete: true }
+					)
 				]
 			: unpinnedGroups
 	)
@@ -1055,7 +1067,8 @@
 				{@const itemDrafts = rail ? 0 : draftCounts.countFor(session)}
 				{@const customIcon = sessionIconOf(session.icon)}
 				<!-- The picked icon stands in for the workspace mark, but not for a fork that is gone. -->
-				{@const restingIcon = customIcon && !forkDetachedFor(session) ? customRestingIcon : undefined}
+				{@const restingIcon =
+					customIcon && !forkDetachedFor(session) ? customRestingIcon : undefined}
 				{#snippet customRestingIcon()}
 					{#if customIcon}<customIcon.icon class="w-3 h-3 text-secondary" />{/if}
 				{/snippet}
@@ -1332,13 +1345,19 @@
 							class={twMerge(
 								'group flex flex-row items-center gap-1 pl-2 pr-0.5 pt-2 pb-1 min-w-0',
 								// Space groups apart so their boundaries read clearly.
-								groupIdx > 0 ? 'mt-4' : '',
+								groupIdx > 0 ? (group.discrete ? 'mt-2' : 'mt-4') : '',
+								group.discrete ? 'pt-1 pb-0.5' : '',
 								// The rail keeps the header's height, not its words.
 								rail ? 'invisible' : ''
 							)}
 							title={group.label}
 						>
-							<span class="text-secondary text-3xs truncate min-w-0">
+							<span
+								class={twMerge(
+									'text-secondary text-3xs truncate min-w-0',
+									group.discrete ? 'text-tertiary' : ''
+								)}
+							>
 								{group.label}
 							</span>
 							{#if groupWs?.is_dev_workspace}
@@ -1366,7 +1385,7 @@
 						</div>
 					{/if}
 					{#each group.sessions as session (session.id)}
-						{@render sessionRow(session, group.showHeader, undefined)}
+						{@render sessionRow(session, group.showHeader && !group.discrete, undefined)}
 					{/each}
 				{/each}
 			{/if}
