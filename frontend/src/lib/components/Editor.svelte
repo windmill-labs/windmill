@@ -10,6 +10,7 @@
 
 	import { buildWsUrl } from '$lib/wsUrl'
 	import { signLspRequest } from '$lib/components/debug/debugUtils'
+	import { loadInstancePythonVersion, resolveScriptPythonVersion } from '$lib/pythonVersion'
 	import { sendUserToast } from '$lib/toast'
 
 	import { createEventDispatcher, getContext, onDestroy, onMount, tick, untrack } from 'svelte'
@@ -1244,6 +1245,7 @@
 		}
 
 		if (useWebsockets) {
+			const pythonVersion = lang === 'python' ? await scriptPythonVersion() : undefined
 			// Signed afresh on every (re)connection: the windmill_extra gateway checks it at
 			// connect time and it expires within a minute. A connection without one is still
 			// attempted, for an extra image that does not require it.
@@ -1256,6 +1258,7 @@
 			// After the signing round-trip, bail if the editor was destroyed (onDestroy tore the
 			// sockets and interval down) or a newer reload superseded this one.
 			if (destroyed || thisReload !== reloadSeq) return
+			lspPythonVersion = pythonVersion
 			const lspUrl = (path: string) =>
 				lspToken ? `${buildWsUrl(path)}?token=${encodeURIComponent(lspToken)}` : buildWsUrl(path)
 
@@ -1263,7 +1266,7 @@
 				await connectToLanguageServer(
 					lspUrl('/ws/pyright'),
 					'pyright',
-					{},
+					{ pythonVersion },
 					(params, token, next) => {
 						if (params.items.find((x) => x.section === 'python')) {
 							return [
@@ -1297,7 +1300,7 @@
 				connectToLanguageServer(
 					lspUrl('/ws/ruff'),
 					'ruff',
-					{ settings: { configuration: '/tmp/monaco/ruff.toml' } },
+					{ settings: { configuration: '/tmp/monaco/ruff.toml' }, pythonVersion },
 					undefined
 				)
 			} else if (lang === 'go') {
@@ -1382,6 +1385,22 @@
 	}
 
 	let pathTimeout: number | undefined = undefined
+
+	// The version the Python language servers were started with: neither applies a new one
+	// mid-session, so a change of it reconnects them.
+	let lspPythonVersion: string | undefined = undefined
+	let pythonVersionTimeout: number | undefined = undefined
+
+	async function scriptPythonVersion() {
+		return resolveScriptPythonVersion(getCode(), await loadInstancePythonVersion())
+	}
+
+	async function reloadIfPythonVersionChanged() {
+		if (!useWebsockets || lang !== 'python' || destroyed) return
+		if ((await scriptPythonVersion()) !== lspPythonVersion) {
+			reloadWebsocket()
+		}
+	}
 
 	let yPadding = MONACO_Y_PADDING
 
@@ -1644,6 +1663,11 @@
 				},
 				Math.max(0, fireAt - now)
 			)
+
+			if (lang === 'python') {
+				pythonVersionTimeout && clearTimeout(pythonVersionTimeout)
+				pythonVersionTimeout = setTimeout(reloadIfPythonVersionChanged, 1000)
+			}
 
 			ataModel && clearTimeout(ataModel)
 			ataModel = setTimeout(() => {
@@ -1979,6 +2003,7 @@
 		timeoutModel && clearTimeout(timeoutModel)
 		changeChainStart = undefined
 		loadTimeout && clearTimeout(loadTimeout)
+		pythonVersionTimeout && clearTimeout(pythonVersionTimeout)
 		aiChatEditorHandler?.clear()
 		absolutePathExtraLibs.forEach((d) => d.dispose())
 		absolutePathExtraLibs.clear()
@@ -2251,6 +2276,11 @@
 </script>
 
 <HostWindow onkeydown={onKeyDown} />
+<!-- The instance Python version may have changed in another tab meanwhile. -->
+<svelte:document
+	onvisibilitychange={() =>
+		document.visibilityState === 'visible' && reloadIfPythonVersionChanged()}
+/>
 <EditorTheme />
 {#if datatableForMigrations && $operatingWorkspace}
 	<DdlMigrationGuard
