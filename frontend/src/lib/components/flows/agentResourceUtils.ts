@@ -160,6 +160,10 @@ export function flowLocalAgentSchema(schema: any): any {
 			properties[key] = schema.properties[key]
 		}
 	}
+	// The MCP servers runs pass are flow-local too.
+	for (const [key, prop] of Object.entries(schema.properties)) {
+		if ((prop as { format?: string })?.format === 'resource-mcp') properties[key] = prop
+	}
 	return {
 		...schema,
 		properties,

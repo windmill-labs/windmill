@@ -5,7 +5,7 @@ import { emptySchema } from '$lib/utils'
 import type { FlowModule, InputTransform } from '$lib/gen'
 import { AGENT_LINKED_STEP_KEYS } from './agentResourceUtils'
 import { AGENT_UNSEEDED_KEYS } from './agentFormFields'
-import { mcpPassedInputs } from './mcpPassedInputs'
+import { mcpPassedInputs, withMcpInputs } from './mcpPassedInputs'
 
 /** Display names for the memory field's options, so anything else naming the setting an author
  *  picked cannot drift from the button they see. */
@@ -416,7 +416,7 @@ export async function loadSchemaFromModule(
 			// A copy per step, never the shared constant: the form writes back into the property it
 			// renders (`InputTransformForm` binds `schema.properties[argName]`), and the tool names
 			// one step offers would otherwise become every step's.
-			schema: structuredClone(AI_AGENT_SCHEMA)
+			schema: withMcpInputs(structuredClone(AI_AGENT_SCHEMA), mcpInputs)
 		}
 	} else if (mod.type === 'aidecision') {
 		const input_transforms = mod.input_transforms ?? {}
