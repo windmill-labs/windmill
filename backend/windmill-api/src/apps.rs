@@ -3665,17 +3665,23 @@ async fn delete_app(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Both `app` and `raw_app` draft kinds back the same `app` table.
-    sqlx::query!(
-        "DELETE FROM draft WHERE path = $1 AND workspace_id = $2 AND typ IN ('app', 'raw_app')",
+    // First, and checked: the drafts and deployment metadata below go only with an app row
+    // this statement actually removed.
+    let deleted = sqlx::query!(
+        "DELETE FROM app WHERE path = $1 AND workspace_id = $2",
         path,
         &w_id
     )
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(Error::NotFound(format!("App {path} not found")));
+    }
 
+    // Both `app` and `raw_app` draft kinds back the same `app` table.
     sqlx::query!(
-        "DELETE FROM app WHERE path = $1 AND workspace_id = $2",
+        "DELETE FROM draft WHERE path = $1 AND workspace_id = $2 AND typ IN ('app', 'raw_app')",
         path,
         &w_id
     )
@@ -4723,14 +4729,19 @@ async fn update_app_internal<'a>(
         .fetch_one(&mut *tx)
         .await?;
 
-        sqlx::query!(
+        let updated = sqlx::query!(
             "UPDATE app SET versions = array_append(versions, $1::bigint) WHERE path = $2 AND workspace_id = $3",
             v_id,
             npath,
             w_id
         )
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        // Rolls back the version inserted above when no app row was updated.
+        if updated == 0 {
+            return Err(Error::NotFound(format!("App {npath} not found")));
+        }
         v_id
     } else {
         let v_id = sqlx::query_scalar!(
