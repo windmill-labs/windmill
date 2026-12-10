@@ -42,8 +42,8 @@ use windmill_common::auth::JobPerms;
 use windmill_common::bench::BenchmarkIter;
 use windmill_common::jobs::{
     args_contain_nul, normalize_nul_in_args, sanitize_untrusted_args, script_path_to_payload,
-    JobTriggerKind, TriggerKindLabel, EMAIL_ERROR_HANDLER_USER_EMAIL, FLOW_TIMEOUT_CANCELER,
-    MODULES_ARG, TEMP_SCRIPT_REFS_ARG,
+    JobTraceContext, JobTriggerKind, TriggerKindLabel, EMAIL_ERROR_HANDLER_USER_EMAIL,
+    FLOW_TIMEOUT_CANCELER, MODULES_ARG, TEMP_SCRIPT_REFS_ARG, WM_TRACEPARENT,
 };
 use windmill_common::min_version::{
     MIN_VERSION_SUPPORTS_DEBOUNCING, MIN_VERSION_SUPPORTS_DEBOUNCING_V2,
@@ -56,6 +56,7 @@ use windmill_common::triggers::TriggerMetadata;
 use windmill_common::utils::{calculate_hash, configure_client, now_from_db, strip_json_nul};
 use windmill_common::variables::{omit_untrusted_interpolation, omit_untrusted_text};
 use windmill_common::worker::Connection;
+use windmill_common::OTEL_TRACING_ENABLED;
 
 use windmill_common::otel_oss::{
     otel_incr_queue_delete_count, otel_incr_queue_pull_count, otel_incr_queue_push_count,
@@ -4081,6 +4082,9 @@ pub struct MiniPulledJob {
     /// `job_perms.mcp_client`, read only on pull: see `ApiAuthed::mcp_client`.
     #[serde(default)]
     pub mcp_client: Option<String>,
+    /// `v2_job.otel_trace_context`: `None` when nothing was decided at push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otel_trace_context: Option<JobTraceContext>,
 }
 
 impl MiniPulledJob {
@@ -4154,6 +4158,7 @@ impl MiniPulledJob {
             concurrency_time_window_s: None,
             job_token_scopes: None,
             mcp_client: None,
+            otel_trace_context: None,
         }
     }
 }
@@ -4195,6 +4200,9 @@ pub struct MiniCompletedJob {
     /// restart) caps itself with them after the job's `job_perms` row may have been swept.
     #[serde(default)]
     pub job_token_scopes: Option<Vec<String>>,
+    /// Defaulted for agents older than it: `/send_result` reads it back from the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otel_trace_context: Option<JobTraceContext>,
 }
 
 impl From<QueuedJobV2> for MiniCompletedJob {
@@ -4227,6 +4235,7 @@ impl From<QueuedJobV2> for MiniCompletedJob {
             // Nor scopes: a caller whose completion can re-run the job (the monitor's zombie
             // recovery) fills them in from `job_perms` while the job is still queued.
             job_token_scopes: None,
+            otel_trace_context: job.otel_trace_context,
         }
     }
 }
@@ -4258,6 +4267,7 @@ impl From<MiniPulledJob> for MiniCompletedJob {
             cache_ignore_s3_path: job.cache_ignore_s3_path,
             runnable_settings_handle: job.runnable_settings_handle,
             job_token_scopes: job.job_token_scopes.clone(),
+            otel_trace_context: job.otel_trace_context,
             build_binary_only: crate::binary_prebuild::is_build_binary_job(
                 job.args.as_ref().map(|x| &x.0),
             ),
@@ -4291,6 +4301,7 @@ impl From<Arc<MiniPulledJob>> for MiniCompletedJob {
             cache_ignore_s3_path: job.cache_ignore_s3_path,
             runnable_settings_handle: job.runnable_settings_handle,
             job_token_scopes: job.job_token_scopes.clone(),
+            otel_trace_context: job.otel_trace_context,
             build_binary_only: crate::binary_prebuild::is_build_binary_job(
                 job.args.as_ref().map(|x| &x.0),
             ),
@@ -4578,7 +4589,8 @@ pub async fn get_mini_pulled_job<'c>(
         NULL as permissioned_as_end_user_email,
         NULL::boolean as viewer_data_access,
         job_perms.job_token_scopes,
-        job_perms.mcp_client
+        job_perms.mcp_client,
+        v2_job.otel_trace_context as \"otel_trace_context: JobTraceContext\"
         FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id
         LEFT JOIN job_perms ON job_perms.job_id = v2_job_queue.id WHERE v2_job_queue.id = $1",
         job_id,
@@ -4616,6 +4628,7 @@ pub struct QueuedJobV2 {
     pub worker: Option<String>,
     pub memory_peak: Option<i32>,
     pub running: bool,
+    pub otel_trace_context: Option<JobTraceContext>,
 }
 
 impl QueuedJobV2 {
@@ -4656,7 +4669,8 @@ pub async fn get_queued_job_v2<'c>(
                 r.ping as last_ping,
                 worker,
                 memory_peak,
-                running
+                running,
+                otel_trace_context as "otel_trace_context: JobTraceContext"
             FROM v2_job_queue q
                 JOIN v2_job j USING (id)
                 LEFT JOIN v2_job_runtime r USING (id)
@@ -6606,7 +6620,8 @@ pub fn get_mini_completed_job<'a, 'e, A: sqlx::Acquire<'e, Database = Postgres> 
             j.id, j.workspace_id, j.runnable_id AS \"runnable_id: ScriptHash\", q.scheduled_for, q.started_at, j.parent_job, j.flow_innermost_root_job, j.runnable_path, j.kind as \"kind!: JobKind\", j.permissioned_as,
             j.created_by, j.script_lang AS \"script_lang: ScriptLang\", j.permissioned_as_email, j.flow_step_id, j.trigger_kind AS \"trigger_kind: TriggerKindLabel\", j.trigger, j.priority, j.concurrent_limit, j.tag, j.cache_ttl, q.cache_ignore_s3_path, q.runnable_settings_handle,
             COALESCE(j.args->'build_binary_only' = 'true'::jsonb, false) AS \"build_binary_only!\",
-            p.job_token_scopes AS \"job_token_scopes?\"
+            p.job_token_scopes AS \"job_token_scopes?\",
+            j.otel_trace_context AS \"otel_trace_context: JobTraceContext\"
             FROM v2_job j LEFT JOIN v2_job_queue q ON j.id = q.id
             LEFT JOIN job_perms p ON p.job_id = j.id
             WHERE j.id = $1 AND j.workspace_id = $2",
@@ -8543,6 +8558,21 @@ async fn push_inner<'c, 'd>(
         })?,
         Cow::Borrowed(_) => serialized_args,
     };
+    let otel_trace_context = OTEL_TRACING_ENABLED
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(|| {
+            let traceparent = args
+                .extra
+                .as_ref()
+                .and_then(|e| e.get(WM_TRACEPARENT))
+                .or_else(|| args.args.get(WM_TRACEPARENT))
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+            JobTraceContext::new(
+                traceparent.as_deref(),
+                flow_innermost_root_job.unwrap_or(job_id),
+            )
+            .to_bytes()
+        });
     sqlx::query!(
         "WITH inserted_job AS (
             INSERT INTO v2_job (
@@ -8576,7 +8606,8 @@ async fn push_inner<'c, 'd>(
                 trigger_kind, -- 39
                 script_entrypoint_override, -- 12
                 preprocessed, -- 27,
-                labels -- 44
+                labels, -- 44
+                otel_trace_context -- 50
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
             $19, $20, $38, $21, $22, $23, $24, $25, $26, $39::job_trigger_kind,
             ($12::JSONB)->>'_ENTRYPOINT_OVERRIDE', $27,
@@ -8585,7 +8616,7 @@ async fn push_inner<'c, 'd>(
             (SELECT CASE WHEN fl.labels IS NULL THEN $44
                 ELSE (SELECT array_agg(DISTINCT lbl) FROM unnest(COALESCE($44, ARRAY[]::TEXT[]) || fl.labels) lbl)
             END
-            FROM folder_labels($46, $45) AS fl(labels)))
+            FROM folder_labels($46, $45) AS fl(labels)), $50)
         ),
         inserted_runtime AS (
             INSERT INTO v2_job_runtime (id, ping) VALUES ($1, null)
@@ -8663,6 +8694,7 @@ async fn push_inner<'c, 'd>(
         // carries the JWT's own first characters, the same for every guest. The length check
         // spares that lookup to the `job-span-<id>` of the steps workers push.
         token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
+        otel_trace_context,
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -9763,7 +9795,7 @@ pub async fn get_same_worker_job(
                     COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
                     p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
                     p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
-                    p.viewer_data_access, p.mcp_client
+                    p.viewer_data_access, p.mcp_client, v2_job.otel_trace_context
                     FROM v2_job_queue
                     INNER JOIN v2_job ON v2_job.id = v2_job_queue.id
                     LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id

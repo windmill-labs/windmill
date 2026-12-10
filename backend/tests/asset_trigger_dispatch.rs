@@ -246,6 +246,7 @@ fn make_mini(id: Uuid, runnable_path: &str) -> MiniCompletedJob {
         runnable_settings_handle: None,
         build_binary_only: false,
         job_token_scopes: None,
+        otel_trace_context: None,
     }
 }
 

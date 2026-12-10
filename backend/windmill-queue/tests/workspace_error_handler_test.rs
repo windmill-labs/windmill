@@ -40,6 +40,7 @@ mod workspace_error_handler {
             runnable_settings_handle: None,
             build_binary_only: false,
             job_token_scopes: None,
+            otel_trace_context: None,
         }
     }
 

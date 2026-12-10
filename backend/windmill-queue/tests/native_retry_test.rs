@@ -46,6 +46,7 @@ mod native_retry {
             runnable_settings_handle: handle,
             build_binary_only: false,
             job_token_scopes: None,
+            otel_trace_context: None,
         }
     }
 

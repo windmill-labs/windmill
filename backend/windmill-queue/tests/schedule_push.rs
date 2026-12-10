@@ -96,6 +96,7 @@ mod schedule_push {
             runnable_settings_handle: None,
             build_binary_only: false,
             job_token_scopes: None,
+            otel_trace_context: None,
         }
     }
 

@@ -979,7 +979,7 @@ fn format_pull_query(peek: String) -> String {
                 flow_innermost_root_job, root_job, flow_step_id,
                 same_worker, pre_run_error, visible_to_owner, tag, concurrent_limit,
                 concurrency_time_window_s, timeout, cache_ttl, priority, raw_code, raw_lock,
-                raw_flow, script_entrypoint_override, preprocessed
+                raw_flow, script_entrypoint_override, preprocessed, otel_trace_context
             FROM v2_job
             WHERE id = (SELECT id FROM peek)
         ) SELECT j.id, j.workspace_id, j.parent_job, j.created_by, started_at, scheduled_for,
@@ -992,7 +992,7 @@ fn format_pull_query(peek: String) -> String {
             j.script_entrypoint_override, j.preprocessed, p.job_token_scopes, COALESCE(pj.runnable_path, CASE WHEN j.kind = 'preview' THEN j.args->>'_FLOW_PATH' END) as parent_runnable_path,
             COALESCE(p.email, j.permissioned_as_email) as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
             p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
-            p.viewer_data_access, p.mcp_client
+            p.viewer_data_access, p.mcp_client, j.otel_trace_context
         FROM q, j
             LEFT JOIN v2_job_status f USING (id)
             LEFT JOIN job_perms p ON p.job_id = j.id
