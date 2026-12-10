@@ -3930,6 +3930,45 @@ paths:
                     - branch
                     - deleted
 
+  /w/{workspace}/git_sync/close_fork_pull_requests:
+    post:
+      tags:
+        - Git Sync
+      summary: Close this fork's pull requests once it is deployed
+      description: >-
+        Closes, with a comment, the open pull requests from the branch this fork
+        deploys to, once the fork has nothing left to deploy to its parent as the
+        caller sees it. Closes nothing after a partial deploy, or for a caller
+        who cannot see every change. The parent's own git sync carries the
+        deployed changes to the repository. Skips dev workspaces. Operators are
+        refused.
+      operationId: closeForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the pull requests closed, or that the host refused to close
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    number:
+                      type: integer
+                    url:
+                      type: string
+                    error:
+                      type: string
+                      description: Set when the host refused; the request is still open.
+                  required:
+                    - git_repo_resource_path
+                    - number
+                    - url
+
   /w/{workspace}/git_sync/credential:
     post:
       tags:

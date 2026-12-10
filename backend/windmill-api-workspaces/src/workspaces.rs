@@ -4604,7 +4604,9 @@ async fn import_pg_database(
         &schema_only_tables,
     )
     .await?;
-    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
+    let dump = extensions
+        .dump(&db, &source_pg, schema_only, no_acl)
+        .await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
@@ -10311,10 +10313,7 @@ async fn apply_forked_datatable(
     )
     .bind(forked_w_id)
     .bind(&fdt.name)
-    .bind(
-        (!copy.schema_only_tables.is_empty())
-            .then(|| serde_json::json!(copy.schema_only_tables)),
-    )
+    .bind((!copy.schema_only_tables.is_empty()).then(|| serde_json::json!(copy.schema_only_tables)))
     .execute(&mut **tx)
     .await?;
 
@@ -11629,7 +11628,11 @@ async fn write_workspace_fork(
         let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
         windmill_common::feature_usage::log_feature_usage(
             "post_fork_script",
-            if started.is_ok() { "started" } else { "skipped" },
+            if started.is_ok() {
+                "started"
+            } else {
+                "skipped"
+            },
             match (&started, runnable.is_flow()) {
                 (Err(_), _) => "start_failed",
                 (Ok(_), true) => "flow",
@@ -14211,6 +14214,31 @@ pub struct CompareSummary {
     pub triggers_changed: usize,
     pub datatable_migrations_changed: usize,
     pub conflicts: usize, // Items that are both ahead and behind
+}
+
+/// Whether `fork_id` has nothing left to deploy to its parent `parent_id`, as the caller sees
+/// it: the lineage comparison, run as the caller in the parent, lists no change ahead and hides
+/// none from them. False for a fork that predates the diff tally, whose comparison is skipped.
+/// The caller is authorized in the fork; a non-member of the parent sees nothing there, so its
+/// ahead changes count as hidden and the answer is false.
+pub async fn fork_fully_deployed(
+    db: &DB,
+    user_db: UserDB,
+    authed: &ApiAuthed,
+    fork_id: &str,
+    parent_id: &str,
+) -> Result<bool> {
+    let parent_authed = load_workspace_authed(db, authed, parent_id).await?;
+    let Json(cmp) = compare_workspaces(
+        parent_authed,
+        Path((parent_id.to_string(), fork_id.to_string())),
+        Extension(db.clone()),
+        Extension(user_db),
+    )
+    .await?;
+    Ok(!cmp.skipped_comparison
+        && cmp.hidden_ahead.total == 0
+        && cmp.diffs.iter().all(|d| d.ahead == 0))
 }
 
 async fn reset_workspace_diffs(

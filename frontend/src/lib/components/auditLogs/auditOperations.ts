@@ -282,6 +282,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'workspaces.clear_instance_groups',
 	'workspaces.connect_slack',
 	'workspaces.create',
+	'workspaces.close_fork_pull_request',
 	'workspaces.create_datatable_migration',
 	'workspaces.create_fork',
 	'workspaces.create_protection_rule',
