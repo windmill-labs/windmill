@@ -40,7 +40,7 @@ use windmill_mcp::McpClient;
 use crate::ai::tools::McpClientStub as McpClient;
 use windmill_ai::{
     ai_providers::AIProvider,
-    decision::{decision_inputs, run_decision, AIDecisionArgs},
+    decision::{decision_inputs, decision_model, run_decision, AIDecisionArgs},
     image_handler::upload_image_to_s3,
     model_context::model_context_window,
     providers::{
@@ -66,7 +66,9 @@ use windmill_common::{
     error::{self, Error},
     flow_conversations::{memory_key, MessageExtras, MessageType},
     flow_status::AgentAction,
-    flows::{AgentTool, FlowModule, FlowModuleValue, InputTransform, ToolValue},
+    flows::{
+        normalize_agent_ref, AgentTool, FlowModule, FlowModuleValue, InputTransform, ToolValue,
+    },
     get_latest_hash_for_path,
     jobs::JobKind,
     runnable_ref::RunnableRef,
@@ -175,7 +177,7 @@ async fn compact_if_needed(
     include_usage: bool,
     messages: &mut AgentHistory,
     trigger: CompactionTrigger,
-    final_usage: &mut Option<TokenUsage>,
+    spend: &mut AgentSpend,
 ) -> bool {
     let (Some(compactor), Some(timeout)) = (ctx.compactor, ctx.timeout) else {
         return false;
@@ -197,10 +199,7 @@ async fn compact_if_needed(
         )
         .await;
     if let Some(usage) = pass.usage {
-        match final_usage {
-            Some(existing) => existing.accumulate(&usage),
-            None => *final_usage = Some(usage),
-        }
+        spend.add(usage);
     }
     if pass.changed {
         append_logs(
@@ -456,29 +455,28 @@ fn find_module_by_id(
     Ok(found)
 }
 
+/// The tool's module, and the saved agent its parent agent step links to.
 async fn find_ai_agent_tool_module_in_parent_agent(
     modules: &Vec<FlowModule>,
     parent_agent_step_id: &str,
     tool_module_id: &str,
     client: &AuthedClient,
-) -> Result<Option<FlowModule>, Error> {
+) -> Result<(Option<FlowModule>, Option<String>), Error> {
     let Some(parent_agent_module) = find_module_by_id(modules, parent_agent_step_id)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     let FlowModuleValue::AIAgent { tools, agent, tool_inputs, .. } =
         parent_agent_module.get_value()?
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     // A linked parent carries no tools on the module (they live in the resource, resolved only in
     // the main execution branch). Resolve them from the resource here too, so a nested agent tool
     // of a saved+linked agent can still be located when it runs as its own job.
     let mut tools = if let Some(agent_ref) = agent.as_deref() {
-        let agent_path = agent_ref
-            .trim_start_matches("$res:")
-            .trim_start_matches("res://");
+        let agent_path = normalize_agent_ref(agent_ref);
         // Definitions only: resolving their defaults here would hit the same inaccessible resources.
         let resource_value = client.get_agent_value(agent_path).await.map_err(|e| {
             Error::internal_err(format!(
@@ -501,11 +499,11 @@ async fn find_ai_agent_tool_module_in_parent_agent(
 
     for tool in tools {
         if tool.id == tool_module_id {
-            return Ok(Option::<FlowModule>::from(&tool));
+            return Ok((Option::<FlowModule>::from(&tool), agent));
         }
     }
 
-    Ok(None)
+    Ok((None, agent))
 }
 
 /// Resolve the `description` sent to the model for an AI agent tool, in priority order:
@@ -705,10 +703,11 @@ pub async fn handle_ai_agent_job(
     // For nested AI agent tools, it's not set (to avoid triggering flow step
     // machinery on a parent that has no v2_job_status row), so we extract the
     // tool module ID from the runnable_path which has the form ".../tools/{id}".
+    let tool_of = job.runnable_path().rsplit_once("/tools/");
     let flow_step_id = job
         .flow_step_id
         .as_deref()
-        .or_else(|| job.runnable_path().rsplit_once("/tools/").map(|(_, id)| id))
+        .or_else(|| tool_of.map(|(_, id)| id))
         .ok_or_else(|| Error::internal_err("AI agent job has no flow step id".to_string()))?
         .to_string();
     let flow_step_id = &flow_step_id;
@@ -779,7 +778,7 @@ pub async fn handle_ai_agent_job(
             )
             .await?);
 
-    let module = if direct_parent_job_kind == JobKind::AIAgent {
+    let (module, parent_link) = if direct_parent_job_kind == JobKind::AIAgent {
         let parent_agent_step_id = direct_parent_job_flow_step_id.as_deref().ok_or_else(|| {
             Error::internal_err("Parent AI agent job has no flow_step_id".to_string())
         })?;
@@ -791,7 +790,7 @@ pub async fn handle_ai_agent_job(
         )
         .await?
     } else {
-        find_module_by_id(&value.modules, flow_step_id)?
+        (find_module_by_id(&value.modules, flow_step_id)?, None)
     };
 
     let Some(module) = module else {
@@ -803,6 +802,20 @@ pub async fn handle_ai_agent_job(
     let summary = module.summary.clone();
 
     let module_value = module.get_value()?;
+    let own_link = match &module_value {
+        FlowModuleValue::AIAgent { agent, .. } => agent.clone(),
+        _ => None,
+    };
+    // A nested tool's spend is filed under the step that called it.
+    let caller_path = match tool_of {
+        Some((caller, _)) if direct_parent_job_kind == JobKind::AIAgent => caller,
+        _ => job.runnable_path(),
+    };
+    let spend_line = SpendLine {
+        caller_path: caller_path.to_string(),
+        flow_job_id,
+        link: own_link.or(parent_link),
+    };
     if let FlowModuleValue::AIDecision { .. } = module_value {
         return handle_ai_decision(
             conn,
@@ -810,6 +823,7 @@ pub async fn handle_ai_agent_job(
             job,
             &local_args,
             direct_parent_job_kind == JobKind::AIAgent,
+            &spend_line,
             canceled_by,
             mem_peak,
             occupancy_metrics,
@@ -840,9 +854,7 @@ pub async fn handle_ai_agent_job(
     // below.
     let (mut args, tools): (AIAgentArgs, Vec<AgentTool>) = if let Some(agent_ref) = agent.as_deref()
     {
-        let agent_path = agent_ref
-            .trim_start_matches("$res:")
-            .trim_start_matches("res://");
+        let agent_path = normalize_agent_ref(agent_ref);
         // Read raw and interpolate only the brain below. Interpolating the whole resource would also
         // resolve each tool's default `$res:`/`$var:`, which a host flow may be overriding and which
         // may be unreadable to whoever runs this flow — an unused tool could then fail the agent.
@@ -1259,6 +1271,7 @@ pub async fn handle_ai_agent_job(
     /// Grace period for in-flight tool calls to complete after cancellation.
     const CANCEL_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 
+    let mut spend = AgentSpend::default();
     let outcome = {
         let agent_fut = run_agent(
             db,
@@ -1287,6 +1300,7 @@ pub async fn handle_ai_agent_job(
             cancel_rx,
             tool_abort_handles.clone(),
             job_completed_tx,
+            &mut spend,
         );
 
         let mut occupancy_opt = Some(occupancy_metrics);
@@ -1308,6 +1322,21 @@ pub async fn handle_ai_agent_job(
         .await
     };
     // agent_fut and update_job are now dropped — borrows on mcp_clients and canceled_by released
+
+    // Every exit, a park included: each segment records only what it spent.
+    if let Some(usage) = spend.segment.take() {
+        let model = args.provider.get_model();
+        record_ai_spend(
+            db,
+            job,
+            &spend_line,
+            &args.provider,
+            model,
+            usage,
+            spend.requests,
+        )
+        .await;
+    }
 
     let format_cancel_info = |cb: &Option<CanceledBy>| {
         cb.as_ref()
@@ -1612,6 +1641,159 @@ fn approval_park(parked: Option<Error>) -> Error {
     parked.unwrap_or_else(|| Error::internal_err("AI agent approval park was skipped".to_string()))
 }
 
+/// An agent run's token spend, owned by the caller of `run_agent` so it survives a run that
+/// fails, parks or is dropped on cancel or timeout. `usage` is the running total the result
+/// and checkpoints carry; `segment` is this segment's share, the part not yet recorded.
+#[derive(Default)]
+pub(crate) struct AgentSpend {
+    usage: Option<TokenUsage>,
+    segment: Option<TokenUsage>,
+    requests: i64,
+}
+
+impl AgentSpend {
+    fn add(&mut self, usage: TokenUsage) {
+        self.requests += 1;
+        for total in [&mut self.usage, &mut self.segment] {
+            total
+                .get_or_insert_with(TokenUsage::default)
+                .accumulate(&usage);
+        }
+    }
+}
+
+/// The line of the AI usage a step's spend is filed under. Its step is resolved only when there
+/// is spend to record, since that takes a walk up the job's parents.
+struct SpendLine {
+    caller_path: String,
+    flow_job_id: Uuid,
+    /// The saved agent the step links to, or its calling agent's for a nested tool.
+    link: Option<String>,
+}
+
+/// The step a job's spend is filed under: its path without the segments the flow engine adds for
+/// each loop iteration and branch, so a step in a loop is one line rather than one per iteration.
+/// Only segments that are such a job's own are dropped: a flow named like one keeps its name.
+async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
+    if crate::common::extract_flow_root(step_path).is_none() {
+        return step_path.to_string();
+    }
+    let found = sqlx::query!(
+        r#"WITH RECURSIVE up AS (
+            SELECT id, parent_job, runnable_path, 0 AS depth FROM v2_job WHERE id = $1
+            UNION ALL
+            SELECT p.id, p.parent_job, p.runnable_path, up.depth + 1
+            FROM up JOIN v2_job p ON p.id = up.parent_job
+            WHERE starts_with(up.runnable_path, p.runnable_path || '/')
+                AND substr(up.runnable_path, length(p.runnable_path) + 2)
+                    ~ '^(loop|forloop|branchone|branchall)-[0-9]+$'
+        ), outer_job AS (SELECT id, runnable_path FROM up ORDER BY depth DESC LIMIT 1)
+        SELECT (SELECT runnable_path FROM up WHERE depth = 0) AS inner_path,
+            (SELECT runnable_path FROM outer_job) AS outer_path,
+            (SELECT j.args ? $2 FROM v2_job j JOIN outer_job o ON o.id = j.id) AS is_eval"#,
+        flow_job_id,
+        windmill_common::flows::EVAL_RUN_ARG,
+    )
+    .fetch_one(db)
+    .await;
+    match found {
+        Ok(row) => match (row.inner_path, row.outer_path) {
+            (Some(inner), Some(outer)) if step_path.starts_with(&format!("{inner}/")) => {
+                let step = format!("{outer}{}", &step_path[inner.len()..]);
+                match row.is_eval {
+                    Some(true) => eval_usage_step(&step).unwrap_or(step),
+                    _ => step,
+                }
+            }
+            _ => step_path.to_string(),
+        },
+        Err(e) => {
+            tracing::error!("Failed to resolve the usage step of {step_path}: {e}");
+            step_path.to_string()
+        }
+    }
+}
+
+/// The names an evaluation's agent step and judges are filed under in the usage, which the
+/// usage panel reads. Their step ids in the run (`a`, `s_<id>`) are too short to tell apart from
+/// a flow's own steps there.
+const USAGE_EVAL_AGENT: &str = "__wm_eval_agent";
+const USAGE_EVAL_JUDGE: &str = "__wm_eval_judge_";
+
+fn eval_usage_step(step: &str) -> Option<String> {
+    use windmill_common::flows::{EVAL_AGENT_STEP_ID, EVAL_JUDGE_STEP_PREFIX};
+    let (flow, id) = step.rsplit_once('/')?;
+    if id == EVAL_AGENT_STEP_ID {
+        return Some(format!("{flow}/{USAGE_EVAL_AGENT}"));
+    }
+    let scorer = id.strip_prefix(EVAL_JUDGE_STEP_PREFIX)?;
+    Some(format!("{flow}/{USAGE_EVAL_JUDGE}{scorer}"))
+}
+
+/// The saved agent a step's spend is filed under: its link, else the agent whose own run,
+/// conversation turn or evaluation the step is, named by the flow's path.
+fn saved_agent_of(link: Option<&str>, step: &str) -> String {
+    if let Some(link) = link {
+        return normalize_agent_ref(link).to_string();
+    }
+    match step.rsplit_once('/') {
+        Some((flow, windmill_common::flows::AGENT_STEP_ID)) => {
+            flow.trim_end_matches(".chat").to_string()
+        }
+        Some((flow, id)) if id == USAGE_EVAL_AGENT || id.starts_with(USAGE_EVAL_JUDGE) => {
+            flow.to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Adds tokens to the workspace's AI usage, attributed to the user the job runs as. Only a step
+/// on the workspace models counts: a step's own resource is a key and a model the AI settings
+/// neither manage nor price, so its spend does not belong in their usage.
+async fn record_ai_spend(
+    db: &DB,
+    job: &MiniPulledJob,
+    line: &SpendLine,
+    provider: &ProviderWithResource,
+    model: &str,
+    usage: TokenUsage,
+    requests: i64,
+) {
+    if !provider.resource.ai_settings {
+        return;
+    }
+    let totals = usage.billed(requests);
+    if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
+        return;
+    }
+    let Some(kind) = serde_json::to_value(&provider.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+    else {
+        return;
+    };
+    let step = usage_step(db, &line.caller_path, line.flow_job_id).await;
+    let key = windmill_ai::usage::UsageKey {
+        provider: kind,
+        model: model.to_string(),
+        session_id: String::new(),
+        agent: saved_agent_of(line.link.as_deref(), &step),
+        step,
+    };
+    let rows = HashMap::from([(key, totals)]);
+    if let Err(e) = windmill_ai::usage::record_token_usage(
+        db,
+        &job.workspace_id,
+        &job.permissioned_as_email,
+        "agent",
+        rows,
+    )
+    .await
+    {
+        tracing::error!("Failed to record the AI usage of {}: {e}", job.id);
+    }
+}
+
 /// OpenAI rejects a `prompt_cache_key` over 64 characters
 /// (`Invalid 'prompt_cache_key': string too long`), and a runnable path alone can pass
 /// that. Fold an over-long key into a digest of itself: same step still yields the same
@@ -1666,6 +1848,7 @@ pub async fn run_agent(
     // abort handles for spawned tool tasks
     tool_abort_handles: ToolAbortHandles,
     job_completed_tx: crate::JobCompletedSender,
+    spend: &mut AgentSpend,
 ) -> error::Result<Box<RawValue>> {
     let output_type = args.output_type.as_ref().unwrap_or(&OutputType::Text);
     if args.provider.kind.is_decision_provider() {
@@ -1946,7 +2129,7 @@ pub async fn run_agent(
     {
         background = adopt_handed_jobs(db, job, memory_id, step_id).await?;
     }
-    let (mut messages, mut actions, mut content, mut final_usage) = match resumed {
+    let (mut messages, mut actions, mut content) = match resumed {
         Some((checkpoint, answer)) => {
             final_events_str = checkpoint.events;
             final_reasoning = checkpoint.reasoning;
@@ -1956,14 +2139,14 @@ pub async fn run_agent(
             answered = checkpoint.answered;
             keep_structured_answer = checkpoint.structured_answer;
             resumed_answer = answer;
+            spend.usage = checkpoint.usage;
             (
                 AgentHistory::from_checkpoint(checkpoint.history),
                 checkpoint.actions,
                 checkpoint.content,
-                checkpoint.usage,
             )
         }
-        None => (AgentHistory::new(messages), vec![], None, None),
+        None => (AgentHistory::new(messages), vec![], None),
     };
 
     // Check if this provider supports tools with the current output type
@@ -2263,7 +2446,7 @@ pub async fn run_agent(
                 history: messages.checkpoint(),
                 actions: actions.clone(),
                 content: content.clone(),
-                usage: final_usage.clone(),
+                usage: spend.usage.clone(),
                 events: final_events_str.clone(),
                 reasoning: final_reasoning.clone(),
                 next_iteration: i,
@@ -2320,7 +2503,7 @@ pub async fn run_agent(
             include_usage,
             &mut messages,
             CompactionTrigger::Threshold,
-            &mut final_usage,
+            spend,
         )
         .await;
 
@@ -2652,7 +2835,7 @@ pub async fn run_agent(
                         include_usage,
                         &mut messages,
                         CompactionTrigger::ContextRejected,
-                        &mut final_usage,
+                        spend,
                     )
                     .await;
                     if !changed {
@@ -2736,10 +2919,7 @@ pub async fn run_agent(
 
                 // Accumulate usage from this iteration
                 if let Some(u) = usage {
-                    match &mut final_usage {
-                        Some(existing) => existing.accumulate(&u),
-                        None => final_usage = Some(u),
-                    }
+                    spend.add(u);
                 }
                 if let Some(events_str) = events_str {
                     final_events_str.push_str(&events_str);
@@ -3012,7 +3192,7 @@ pub async fn run_agent(
                         history: messages.checkpoint(),
                         actions: actions.clone(),
                         content: content.clone(),
-                        usage: final_usage.clone(),
+                        usage: spend.usage.clone(),
                         events: final_events_str,
                         reasoning: final_reasoning,
                         next_iteration: i + 1,
@@ -3147,7 +3327,7 @@ pub async fn run_agent(
             include_usage,
             &mut messages,
             CompactionTrigger::Storage { capacity_bytes },
-            &mut final_usage,
+            spend,
         )
         .await;
     }
@@ -3225,11 +3405,7 @@ pub async fn run_agent(
             None
         },
         reasoning: (!final_reasoning.is_empty()).then_some(final_reasoning),
-        usage: if final_usage.as_ref().map(|u| u.is_empty()).unwrap_or(true) {
-            None
-        } else {
-            final_usage
-        },
+        usage: spend.usage.clone().filter(|u| !u.is_empty()),
     }))
 }
 
@@ -3242,6 +3418,7 @@ async fn handle_ai_decision(
     job: &MiniPulledJob,
     local_args: &HashMap<String, Box<RawValue>>,
     as_tool: bool,
+    spend_line: &SpendLine,
     canceled_by: &mut Option<CanceledBy>,
     mem_peak: &mut i32,
     occupancy_metrics: &mut OccupancyMetrics,
@@ -3280,6 +3457,10 @@ async fn handle_ai_decision(
         Box::pin(futures::stream::once(async { 0 })),
     )
     .await?;
+    if let Some(usage) = result.usage.clone() {
+        let model = decision_model(&args.provider.kind, args.provider.get_model());
+        record_ai_spend(db, job, spend_line, &args.provider, model, usage, 1).await;
+    }
     windmill_common::feature_usage::log_feature_usage(
         "ai_decision",
         "run",
@@ -3657,6 +3838,42 @@ mod tests {
         let action = &json["messages"][0]["agent_action"];
         assert_eq!(action["type"], "tool_call");
         assert_eq!(action["function_name"], "list_payouts");
+    }
+
+    #[test]
+    fn saved_agent_of_names_the_agent_a_step_ran_as() {
+        assert_eq!(
+            saved_agent_of(Some("$res:u/a/triage"), "f/flow/step"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_agent_root"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage.chat/__wm_agent_root"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_eval_agent"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_eval_judge_tone"),
+            "u/a/triage"
+        );
+        assert_eq!(saved_agent_of(None, "f/flow/step"), "");
+        assert_eq!(saved_agent_of(None, "f/flow/__wm_agent_root_x"), "");
+        assert_eq!(saved_agent_of(None, "f/flow/__wm_eval_agent_x"), "");
+        assert_eq!(
+            eval_usage_step("u/a/triage/a").as_deref(),
+            Some("u/a/triage/__wm_eval_agent")
+        );
+        assert_eq!(
+            eval_usage_step("u/a/triage/s_tone").as_deref(),
+            Some("u/a/triage/__wm_eval_judge_tone")
+        );
+        assert_eq!(eval_usage_step("u/a/triage/ab"), None);
     }
 
     /// Over 64 characters OpenAI rejects the key outright, which costs a wasted round

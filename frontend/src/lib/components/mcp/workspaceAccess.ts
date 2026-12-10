@@ -1,3 +1,4 @@
+import { encodePathParam } from '$lib/apiPathParams'
 import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 import type { McpWorkspaceAccess } from '$lib/gen'
 import type { McpAccess } from './McpAccessPicker.svelte'
@@ -121,7 +122,7 @@ export function connectionLevel(
 
 /** The MCP URL connecting to this workspace alone. */
 export function workspaceMcpUrl(id: string): string {
-	return `${apiBaseUrl('mcp')}/api/mcp/w/${id}/mcp`
+	return `${apiBaseUrl('mcp')}/api/mcp/w/${encodePathParam('workspace', id ?? '')}/mcp`
 }
 
 export type ConnectionDefault = {

@@ -4747,10 +4747,11 @@ impl PulledJobResult {
 
                 // No accumulation on this path: just clean up the batch rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -4789,6 +4790,8 @@ impl PulledJobResult {
                         UPDATE v2_job_debounce_batch SET consumed_at = now(), consumed_by = $1
                         WHERE debounce_batch = (SELECT debounce_batch FROM mine)
                           AND consumed_at IS NULL
+                          AND EXISTS (SELECT 1 FROM v2_job j
+                                      WHERE j.id = v2_job_debounce_batch.id AND j.workspace_id = $2)
                         RETURNING id
                     )
                     SELECT
@@ -4798,6 +4801,7 @@ impl PulledJobResult {
                         EXISTS (SELECT 1 FROM claimed WHERE id = $1) AS \"claimed_self!\"
                     ",
                     j_id,
+                    &j.workspace_id,
                 )
                 .fetch_one(&mut *tx)
                 .await?;
@@ -4823,9 +4827,10 @@ impl PulledJobResult {
 
                     let mut accumulated_arg: Vec<Box<RawValue>> = vec![];
                     for str_o in sqlx::query_scalar!(
-                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1)",
+                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1) AND workspace_id = $3",
                         &ids,
                         arg_name_to_accumulate,
+                        &j.workspace_id,
                     )
                     .fetch_all(&mut *tx)
                     .await?
@@ -4919,10 +4924,11 @@ impl PulledJobResult {
                 // Debounced but no args to accumulate (plain debounce / dependency job):
                 // consume the batch by removing this job's rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -5818,25 +5824,25 @@ pub fn resolve_debounce_key<'b>(
         original_debounce_key
     );
 
-    // If debounce_key is not too long (< 255 chars), keep it as is, otherwise hash it.
-    // On cloud, we prepend "{workspace_id}:" so we must reserve space for that prefix
-    // to avoid exceeding the VARCHAR(255) column limit.
+    scope_debounce_key(workspace_id, original_debounce_key)
+}
+
+/// `debounce_key` holds every workspace's keys in one VARCHAR(255) primary key, so a key
+/// always carries its workspace, whatever the template or its arguments render to. The prefix
+/// is reserved before hashing an over-long key, so the stored key still fits the column.
+pub fn scope_debounce_key(workspace_id: &str, key: String) -> String {
     const MAX_DEBOUNCE_KEY_LENGTH: usize = 255;
 
-    #[cfg(feature = "cloud")]
     let prefix = format!("{workspace_id}:");
-    #[cfg(not(feature = "cloud"))]
-    let prefix = String::new();
+    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH.saturating_sub(prefix.len());
 
-    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH - prefix.len();
-
-    let resolved = if original_debounce_key.len() <= max_key_length {
-        original_debounce_key
+    let key = if key.len() <= max_key_length {
+        key
     } else {
-        let hash = calculate_hash(&original_debounce_key);
+        let hash = calculate_hash(&key);
         tracing::debug!(
             "Debounce key too long ({}), using hash: {}",
-            original_debounce_key.len(),
+            key.len(),
             hash
         );
         if hash.len() > max_key_length {
@@ -5846,8 +5852,7 @@ pub fn resolve_debounce_key<'b>(
         }
     };
 
-    let resolved = format!("{prefix}{resolved}");
-
+    let resolved = format!("{prefix}{key}");
     tracing::debug!("Final debounce key (len={}): {}", resolved.len(), resolved);
     resolved
 }

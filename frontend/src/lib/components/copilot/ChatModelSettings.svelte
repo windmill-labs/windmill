@@ -21,6 +21,7 @@
 		fixedReasoningReason,
 		reasoningControlState,
 		reasoningDisplay,
+		REASONING_PROVIDER_DEFAULT,
 		type ChatModelSettingsConfig,
 		type ChoiceSection
 	} from './chatModelSettings'
@@ -36,7 +37,7 @@
 	const reasoning = $derived(config.reasoning)
 	const capability = $derived(
 		reasoning?.provider && reasoning.model
-			? getReasoningCapability(reasoning.provider, reasoning.model)
+			? getReasoningCapability(reasoning.provider, reasoning.model, reasoning.customAi)
 			: { supported: false, levels: [] as string[], canDisable: false, known: false }
 	)
 	const controlState = $derived(reasoningControlState(reasoning, capability))
@@ -360,7 +361,8 @@
 									{stops}
 									current={currentStop}
 									onSelect={reasoning.onSelect}
-									format={(stop) => (stop === reasoning?.offToken ? 'off' : stop)}
+									format={(stop) =>
+										stop === reasoning?.offToken ? 'off' : stop || REASONING_PROVIDER_DEFAULT}
 									overrideLabel={stops.includes(currentStop) ? undefined : effortLabel}
 								/>
 							</MenuItemWrapper>

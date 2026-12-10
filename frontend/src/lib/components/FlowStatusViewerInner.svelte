@@ -36,6 +36,7 @@
 	} from '$lib/utils'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { appendViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import JobArgs from './JobArgs.svelte'
 	import { ChevronDown, Download, ExternalLink, Hourglass, X } from 'lucide-svelte'
 	import { deepEqual } from 'fast-equals'
@@ -2248,7 +2249,7 @@
 			>
 				{#if !hideDownloadLogs && !isReplay && job?.id}
 					{@const logsApiPath = appendViewToken(
-						`/w/${workspace}/jobs_u/get_flow_all_logs/${job.id}`
+						apiPath`/w/${workspace}/jobs_u/get_flow_all_logs/${job.id}`
 					)}
 					{@const logsName = `windmill_flow_logs_${job.id}.txt`}
 					<div class="flex justify-end p-1">

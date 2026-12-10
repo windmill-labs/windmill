@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { itemRoute } from '$lib/itemPath'
 	import { deployAsksOnBehalfOf } from '$lib/components/itemSettings/onBehalfOf'
 	import {
 		fetchDeployedAccessMode,
@@ -42,7 +43,7 @@
 		applyFirstDeployMembers
 	} from '$lib/components/itemSettings/FirstDeployDialog.svelte'
 	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
-	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
+	import { accessModeOf, appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
 	import { onDestroy, untrack, type Snippet } from 'svelte'
 	import { orderedJsonStringify, type Value, replaceFalseWithUndefined } from '../../utils'
@@ -312,7 +313,7 @@
 			return
 		}
 		if (onOpenFork) onOpenFork(forkPath)
-		else if (tab) tab.location.href = `/apps_raw/edit/${forkPath}?workspace=${workspace}`
+		else if (tab) tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
 	}
 
 	$effect(() => {
@@ -942,7 +943,14 @@
 					workspace: opWorkspace!,
 					path: appPath
 				})
-				window.open(`${window.location.origin}/public/${opWorkspace}/${secretUrl}`, '_blank')
+				window.open(
+					secretUrlOf(
+						opWorkspace!,
+						secretUrl,
+						appLinkOrigin(policy.execution_mode === 'anonymous')
+					),
+					'_blank'
+				)
 			}
 		},
 		{

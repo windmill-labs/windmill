@@ -1,10 +1,10 @@
 //! A migration that has already run may still gain the down it was missing.
 //!
-//! Rewriting an applied migration is refused because its `_wm_migrations` record
-//! would no longer match its SQL. Filling in an absent `code_down` is the one
-//! edit that keeps that record true — and the only way to make an already-run
-//! migration revertable — so it must stay allowed while every other edit stays
-//! refused.
+//! Rewriting an applied migration is refused where `_wm_migrations` cannot record
+//! which SQL ran, as here, where the data table's role may not add the columns
+//! that hold it. Filling in an absent `code_down` leaves the up that ran untouched,
+//! and is the only way to make an already-run migration revertable, so it must
+//! stay allowed while every other edit stays refused.
 
 use serde_json::json;
 use sqlx::{Pool, Postgres};
@@ -120,7 +120,7 @@ async fn test_add_down_to_an_applied_migration(db: Pool<Postgres>) -> anyhow::Re
     assert_eq!(resp.status(), 400);
     assert!(
         resp.text().await?.contains("has already been applied"),
-        "rewriting the up of an applied migration must stay refused"
+        "rewriting the up of an applied migration must stay refused without checksums"
     );
 
     // And so is a down that has already been recorded — only the absent-to-present

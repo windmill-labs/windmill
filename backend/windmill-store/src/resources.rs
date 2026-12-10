@@ -16,6 +16,7 @@ use windmill_api_auth::{
     require_super_admin_email, ApiAuthed, Tokened,
 };
 use windmill_common::db::DB;
+use windmill_common::jobs::HubNaming;
 use windmill_common::per_minute_counter::PerMinuteCounter;
 use windmill_common::scopes::ScopeDefinition;
 use windmill_common::ssrf::{
@@ -1346,6 +1347,11 @@ async fn create_resource(
     )
     .await?;
     authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
+    let hub = if resource.value.is_some() && resource.resource_type == "ai_agent" {
+        agent_hub_naming(&authed, &db, &w_id, parsed_value.as_ref()).await?
+    } else {
+        HubNaming::ANY
+    };
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1367,6 +1373,7 @@ async fn create_resource(
             &res_value,
             resource.preserve_on_behalf_of.unwrap_or(false),
             true,
+            &hub,
         )
         .await?;
     }
@@ -2230,6 +2237,13 @@ async fn update_resource(
     if let Some(nrt) = ns.resource_type.as_deref() {
         check_proper_type_name(nrt)?;
     }
+    // An agent's value, identity and Hub tools included, is resolved from the value the request
+    // carries. Refused before anything is written: a rename moves a linked external secret first.
+    if ns.value.is_none() && ns.resource_type.as_deref() == Some("ai_agent") {
+        return Err(Error::BadRequest(
+            "Send the value when setting a resource's type to ai_agent".to_string(),
+        ));
+    }
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -2274,6 +2288,7 @@ async fn update_resource(
     )
     .await?;
     authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
+    let hub = agent_hub_naming(&authed, &db, &w_id, parsed_value.as_ref()).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2386,30 +2401,15 @@ async fn update_resource(
     }
 
     lock_resource_row(&mut tx, &w_id, path).await?;
-    let current = sqlx::query!(
-        "SELECT resource_type, value AS \"value: sqlx::types::Json<Box<RawValue>>\"
-         FROM resource WHERE workspace_id = $1 AND path = $2",
+    let current = sqlx::query_scalar!(
+        "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2",
         &w_id,
         path
     )
     .fetch_optional(&mut *tx)
     .await?;
-    let resource_type = ns
-        .resource_type
-        .clone()
-        .or_else(|| current.as_ref().map(|c| c.resource_type.clone()));
-    // Retyping a resource into an agent makes its value an agent's, identity included, so it is
-    // resolved as a written one is.
-    let retyped = ns.resource_type.as_deref() == Some("ai_agent")
-        && current
-            .as_ref()
-            .is_some_and(|c| c.resource_type != "ai_agent");
-    let nvalue = match &ns.value {
-        Some(v) => Some(v.clone()),
-        None if retyped => current.and_then(|c| c.value).map(|v| v.0),
-        None => None,
-    };
-    if let Some(nvalue) = nvalue {
+    let resource_type = ns.resource_type.or(current);
+    if let Some(nvalue) = ns.value.clone() {
         let nvalue = if resource_type.as_deref() == Some("ai_agent") {
             resolve_agent_raw_value(
                 &mut tx,
@@ -2420,6 +2420,7 @@ async fn update_resource(
                 &nvalue,
                 ns.preserve_on_behalf_of.unwrap_or(false),
                 false,
+                &hub,
             )
             .await?
         } else {
@@ -2618,9 +2619,11 @@ async fn resolve_agent_on_behalf_of(
     value: &mut serde_json::Value,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<()> {
     if authed.is_operator {
-        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id).await?;
+        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id, hub)
+            .await?;
     }
     let Some(obj) = value.as_object_mut() else {
         return Ok(());
@@ -2699,6 +2702,22 @@ async fn lock_resource_row(
     Ok(())
 }
 
+/// What `resolve_agent_on_behalf_of` checks an operator's agent against, resolved before the
+/// write's transaction from the value it will write.
+async fn agent_hub_naming(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<HubNaming> {
+    match value {
+        Some(value) if authed.is_operator => {
+            windmill_api_auth::composed::resolve_agent_hub_naming(value, authed, db, w_id).await
+        }
+        _ => Ok(HubNaming::ANY),
+    }
+}
+
 /// `resolve_agent_on_behalf_of` on a value as the request carried it.
 async fn resolve_agent_raw_value(
     tx: &mut Transaction<'_, Postgres>,
@@ -2709,9 +2728,21 @@ async fn resolve_agent_raw_value(
     value: &RawValue,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<Box<RawValue>> {
     let mut parsed: serde_json::Value = serde_json::from_str(value.get())?;
-    resolve_agent_on_behalf_of(tx, authed, db, w_id, path, &mut parsed, preserve, created).await?;
+    resolve_agent_on_behalf_of(
+        tx,
+        authed,
+        db,
+        w_id,
+        path,
+        &mut parsed,
+        preserve,
+        created,
+        hub,
+    )
+    .await?;
     Ok(serde_json::value::to_raw_value(&parsed)?)
 }
 
@@ -2731,6 +2762,7 @@ async fn set_resource_value(
 ) -> Result<()> {
     authorize_value_references(authed, db, user_db, w_id, path, value.as_ref()).await?;
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
+    let hub = agent_hub_naming(authed, db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
 
@@ -2745,7 +2777,8 @@ async fn set_resource_value(
         .fetch_optional(&mut *tx)
         .await?;
         if resource_type.as_deref() == Some("ai_agent") {
-            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false).await?;
+            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false, &hub)
+                .await?;
         }
     }
 

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Postgres};
 #[cfg(feature = "embedding")]
 use tinyvector::{
-    db::{Db, Embedding},
+    db::{Collection, Db, Embedding},
     similarity::Distance,
 };
 #[cfg(feature = "embedding")]
@@ -60,6 +60,39 @@ struct HubScriptsQuery {
     limit: Option<i64>,
     kind: Option<String>,
     app: Option<String>,
+    /// A role's Hub list, `{"<integration>" | "*": "none" | "read" | "write"}`, for a picker that
+    /// offers only the scripts that role may use.
+    allowed: Option<String>,
+}
+
+/// What a script search may return. `allowed` (integrations lowercased) is applied inside the
+/// similarity search, so scripts the role cannot use take no place in the top results or the
+/// score cut: filtering them out afterwards could leave nothing.
+#[cfg(feature = "embedding")]
+#[derive(Default)]
+struct ScriptFilter {
+    kind: Option<String>,
+    app: Option<String>,
+    allowed: Option<windmill_common::roles::HubAllowance>,
+}
+
+#[cfg(feature = "embedding")]
+impl ScriptFilter {
+    fn admits(&self, metadata: &HashMap<String, String>) -> bool {
+        use windmill_common::roles::HubAccess;
+        let field = |k: &str| metadata.get(k).map(String::as_str);
+        self.kind
+            .as_deref()
+            .is_none_or(|k| field("kind") == Some(k))
+            && self.app.as_deref().is_none_or(|a| field("app") == Some(a))
+            && self.allowed.as_ref().is_none_or(|allowed| {
+                match field("app").and_then(|a| allowed.get(&a.to_lowercase())) {
+                    Some(HubAccess::Write) => true,
+                    Some(HubAccess::Read) => field("read_only") == Some("true"),
+                    Some(HubAccess::None) | None => false,
+                }
+            })
+    }
 }
 
 #[cfg(feature = "embedding")]
@@ -73,6 +106,7 @@ pub struct HubScriptResult {
     description: Option<String>,
     app: String,
     kind: String,
+    read_only: bool,
     score: f32,
 }
 
@@ -80,11 +114,23 @@ pub struct HubScriptResult {
 async fn query_hub_scripts(
     Query(query): Query<HubScriptsQuery>,
 ) -> JsonResult<Vec<HubScriptResult>> {
+    let allowed = query
+        .allowed
+        .map(|a| {
+            serde_json::from_str::<windmill_common::roles::HubAllowance>(&a).map_err(|e| {
+                windmill_common::error::Error::BadRequest(format!(
+                    "`allowed` must be \"all\" or map integrations to \"none\", \"read\" or \"write\": {e}"
+                ))
+            })
+        })
+        .transpose()?;
+    let filter = ScriptFilter { kind: query.kind, app: query.app, allowed };
+
     let embeddings_db = EMBEDDINGS_DB.read().await;
 
     if let Some(embeddings_db) = embeddings_db.as_ref() {
         let results = embeddings_db
-            .query_hub_scripts(&query.text, query.limit, query.kind, query.app)
+            .query_hub_scripts(&query.text, query.limit, filter)
             .await?;
 
         Ok(Json(results))
@@ -242,7 +288,83 @@ struct HubScript {
     description: Option<String>,
     app: String,
     kind: String,
+    // Absent from a Hub that predates the flag: the script then reads as one that can write.
+    #[serde(default)]
+    read_only: bool,
     embedding: Vec<f32>,
+}
+
+#[cfg(feature = "embedding")]
+fn script_metadata(script: &HubScript) -> HashMap<String, String> {
+    HashMap::from([
+        ("ask_id".to_string(), script.ask_id.to_string()),
+        ("summary".to_string(), script.summary.clone()),
+        (
+            "description".to_string(),
+            script.description.clone().unwrap_or_default(),
+        ),
+        ("app".to_string(), script.app.clone()),
+        ("kind".to_string(), script.kind.clone()),
+        ("id".to_string(), script.id.to_string()),
+        ("version_id".to_string(), script.version_id.to_string()),
+        ("read_only".to_string(), script.read_only.to_string()),
+    ])
+}
+
+#[cfg(feature = "embedding")]
+fn script_result(metadata: &HashMap<String, String>, score: f32) -> Result<HubScriptResult> {
+    let get = |k: &str| metadata.get(k).ok_or_else(|| anyhow!("no {k}"));
+    Ok(HubScriptResult {
+        ask_id: get("ask_id")?.parse()?,
+        summary: get("summary")?.to_owned(),
+        description: metadata
+            .get("description")
+            .filter(|d| !d.is_empty())
+            .map(|d| d.to_owned()),
+        app: get("app")?.to_owned(),
+        kind: get("kind")?.to_owned(),
+        id: get("id")?.parse()?,
+        version_id: get("version_id")?.parse()?,
+        read_only: metadata.get("read_only").is_some_and(|v| v == "true"),
+        score,
+    })
+}
+
+#[cfg(feature = "embedding")]
+fn rank_hub_scripts(
+    collection: &Collection,
+    query_embedding: &[f32],
+    limit: Option<i64>,
+    filter: &ScriptFilter,
+) -> Result<Vec<HubScriptResult>> {
+    let admits = |embedding: &Embedding| {
+        embedding
+            .metadata
+            .as_ref()
+            .is_some_and(|m| filter.admits(m))
+    };
+
+    let results = collection.get_similarity(
+        query_embedding,
+        limit.unwrap_or(10) as usize,
+        Some(&admits),
+        Some(0.8),
+    );
+
+    let results: Result<Vec<_>> = results
+        .iter()
+        .map(|r| {
+            let metadata = r
+                .embedding
+                .metadata
+                .as_ref()
+                .ok_or(Error::msg("no metadata"))?;
+
+            script_result(metadata, r.score)
+        })
+        .collect();
+
+    Ok(trim_to_top_score(results?, 0.05, |r| r.score))
 }
 
 #[cfg(feature = "embedding")]
@@ -470,20 +592,7 @@ impl EmbeddingsDb {
         let hub_scripts = response.json::<Vec<HubScript>>().await?;
 
         for script in &hub_scripts {
-            let mut hm = HashMap::new();
-            hm.insert("ask_id".to_string(), script.ask_id.clone().to_string());
-            hm.insert("summary".to_string(), script.summary.clone());
-            hm.insert(
-                "description".to_string(),
-                script.description.clone().unwrap_or_default(),
-            );
-            hm.insert("app".to_string(), script.app.clone());
-            hm.insert("kind".to_string(), script.kind.clone());
-            hm.insert("id".to_string(), script.id.clone().to_string());
-            hm.insert(
-                "version_id".to_string(),
-                script.version_id.clone().to_string(),
-            );
+            let hm = script_metadata(script);
             let embedding = Embedding {
                 id: script.ask_id.clone().to_string(),
                 vector: script.embedding.clone(),
@@ -570,12 +679,11 @@ impl EmbeddingsDb {
         Ok(())
     }
 
-    pub async fn query_hub_scripts(
+    pub(crate) async fn query_hub_scripts(
         &self,
         query: &str,
         limit: Option<i64>,
-        kind: Option<String>,
-        app: Option<String>,
+        filter: ScriptFilter,
     ) -> Result<Vec<HubScriptResult>> {
         let model_instance = self.model_instance.clone();
         let query_embedding = model_instance.create_embedding(query).await?;
@@ -584,77 +692,7 @@ impl EmbeddingsDb {
 
         let collection = collection.ok_or(Error::msg("no collection found"))?;
 
-        let filter = |embedding: &Embedding| {
-            if let Some(metadata) = embedding.metadata.as_ref() {
-                match (
-                    metadata.get("kind"),
-                    kind.clone(),
-                    metadata.get("app"),
-                    app.clone(),
-                ) {
-                    (Some(script_kind), Some(kind), Some(script_app), Some(app)) => {
-                        &kind == script_kind && &app == script_app
-                    }
-                    (Some(script_kind), Some(kind), _, _) => &kind == script_kind,
-                    (_, _, Some(script_app), Some(app)) => &app == script_app,
-                    (_, None, _, None) => true,
-                    _ => false,
-                }
-            } else {
-                false
-            }
-        };
-
-        let results = collection.get_similarity(
-            &query_embedding,
-            limit.unwrap_or(10) as usize,
-            Some(&filter),
-            Some(0.8),
-        );
-
-        let results: Result<Vec<_>> = results
-            .iter()
-            .map(|r| {
-                let metadata = r
-                    .embedding
-                    .metadata
-                    .as_ref()
-                    .ok_or(Error::msg("no metadata"))?;
-
-                Ok(HubScriptResult {
-                    ask_id: metadata
-                        .get("ask_id")
-                        .ok_or(Error::msg("no ask_id"))?
-                        .parse::<i64>()?,
-                    summary: metadata
-                        .get("summary")
-                        .ok_or(Error::msg("no summary"))?
-                        .to_owned(),
-                    description: metadata
-                        .get("description")
-                        .filter(|d| !d.is_empty())
-                        .map(|d| d.to_owned()),
-                    app: metadata.get("app").ok_or(Error::msg("no app"))?.to_owned(),
-                    kind: metadata
-                        .get("kind")
-                        .ok_or(Error::msg("no kind"))?
-                        .to_owned(),
-                    id: metadata
-                        .get("id")
-                        .ok_or(Error::msg("no id"))?
-                        .parse::<i64>()?,
-                    version_id: metadata
-                        .get("version_id")
-                        .ok_or(Error::msg("no version_id"))?
-                        .parse::<i64>()?,
-                    score: r.score,
-                })
-            })
-            .collect();
-
-        let results = trim_to_top_score(results?, 0.05, |r| r.score);
-
-        Ok(results)
+        rank_hub_scripts(collection, &query_embedding, limit, &filter)
     }
 
     pub async fn query_resource_types(
@@ -975,6 +1013,48 @@ mod tests {
                 None
             );
         }
+    }
+
+    // A role allowed Slack at Read: a Slack script that can write outscores the read-only one by
+    // more than the 5% cut, so filtering after the search would leave the role nothing.
+    #[test]
+    fn a_role_filter_applies_before_the_score_cut() {
+        use super::{rank_hub_scripts, script_metadata, HubScript, ScriptFilter};
+        use tinyvector::{db::Collection, db::Embedding, similarity::Distance};
+
+        let script = |id: i64, read_only: &str, vector: Vec<f32>| {
+            let json = format!(
+                r#"{{"ask_id":{id},"id":{id},"version_id":{id},"summary":"s{id}","app":"Slack","kind":"script","embedding":[]{read_only}}}"#
+            );
+            let hub_script: HubScript = serde_json::from_str(&json).unwrap();
+            Embedding { id: id.to_string(), vector, metadata: Some(script_metadata(&hub_script)) }
+        };
+        let collection = Collection {
+            dimension: 2,
+            distance: Distance::Cosine,
+            embeddings: vec![
+                script(1, "", vec![1.0, 0.0]),
+                script(2, r#","read_only":true"#, vec![0.9, 0.435_89]),
+            ],
+        };
+        let ids = |filter: &ScriptFilter| -> Vec<(i64, bool)> {
+            rank_hub_scripts(&collection, &[1.0, 0.0], Some(20), filter)
+                .unwrap()
+                .iter()
+                .map(|r| (r.ask_id, r.read_only))
+                .collect()
+        };
+
+        assert_eq!(ids(&ScriptFilter::default()), vec![(1, false)]);
+        use windmill_common::roles::{HubAccess, HubAllowance};
+        let at_read = |key: &str| ScriptFilter {
+            allowed: Some(HubAllowance::List(
+                [(key.to_string(), HubAccess::Read)].into(),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(ids(&at_read("slack")), vec![(2, true)]);
+        assert_eq!(ids(&at_read("*")), vec![(2, true)]);
     }
 
     #[test]

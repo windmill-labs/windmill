@@ -613,6 +613,9 @@ struct UserWorkspace {
     /// The member's role in this workspace.
     pub role: String,
     pub capabilities: windmill_common::roles::RoleCapabilities,
+    /// What the Hub pickers offer a role without `code`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub: Option<windmill_common::roles::HubAllowance>,
 }
 
 #[derive(Deserialize)]
@@ -7513,10 +7516,17 @@ async fn user_workspaces(
     let mut workspaces = Vec::with_capacity(rows.len());
     for r in rows {
         let role = windmill_common::roles::resolve_role_name(r.workspace_role, r.operator);
-        let capabilities = if r.is_admin {
-            windmill_common::roles::RoleCapabilities::FULL
+        let (capabilities, hub) = if r.is_admin {
+            (windmill_common::roles::RoleCapabilities::FULL, None)
         } else {
-            windmill_common::roles::role_capabilities_by_name(&db, &r.id, &role).await?
+            match windmill_common::roles::workspace_roles(&db, &r.id)
+                .await?
+                .iter()
+                .find(|found| found.name == role)
+            {
+                Some(found) => (found.capabilities, found.hub.clone()),
+                None => (windmill_common::roles::RoleCapabilities::NONE, None),
+            }
         };
         // The pre-roles shape the frontend gates on: present exactly for a restricted member.
         let operator_settings = (capabilities.is_restricted()).then(|| {
@@ -7538,6 +7548,7 @@ async fn user_workspaces(
             is_service_account: r.is_service_account,
             role,
             capabilities,
+            hub,
         });
     }
     Ok(Json(WorkspaceList { email, workspaces }))

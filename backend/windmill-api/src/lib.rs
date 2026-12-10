@@ -1345,7 +1345,10 @@ pub async fn run_server(
     };
 
     let app = if let Some(domain) = public_app_layer::PUBLIC_APP_DOMAIN.as_ref() {
-        tracing::info!("Public app domain filter enabled for domain: {}", domain);
+        tracing::info!(
+            "Public app domain filter enabled for domain: {domain}, anonymous apps confined to it: {}",
+            windmill_common::apps::anonymous_app_domain().is_some()
+        );
         app.layer(axum::middleware::from_fn(
             public_app_layer::public_app_domain_filter,
         ))

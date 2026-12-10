@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.905.0
+  version: 1.906.0
   title: Windmill API
 
   contact:
@@ -2270,6 +2270,10 @@ paths:
                   accent_color: {}
                   api_base_url: {}
                   api_base_url_applies_to: {}
+                  public_app_domain:
+                    type: string
+                    nullable: true
+                    description: on Windmill Cloud, the domain anonymous apps are served from (PUBLIC_APP_DOMAIN), null elsewhere
 
   /settings_u/ruff_config:
     get:
@@ -11519,6 +11523,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts. A Hub that predates it ignores it; one up to windmillhub#245 must be updated to windmillhub#250, since it reads "*" as an integration name and refuses "none"'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: hub scripts list
@@ -11551,6 +11561,9 @@ paths:
                           type: number
                         views:
                           type: number
+                        read_only:
+                          type: boolean
+                          description: Whether the Hub marks the script read-only. Absent from a Hub that predates the flag.
                       required:
                         - id
                         - ask_id
@@ -11592,6 +11605,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: script details
@@ -11616,6 +11635,9 @@ paths:
                       type: string
                     kind:
                       $ref: "#/components/schemas/HubScriptKind"
+                    read_only:
+                      type: boolean
+                      description: Whether the Hub marks the script read-only. False when the Hub does not say.
                     score:
                       type: number
                   required:
@@ -11625,6 +11647,7 @@ paths:
                     - summary
                     - app
                     - kind
+                    - read_only
                     - score
 
   /w/{workspace}/scripts/list_search:
@@ -16061,13 +16084,19 @@ paths:
           in: query
           schema:
             type: string
-            enum: [day, user, model]
+            enum: [day, user, model, agent]
         - name: scope
           in: query
           description: workspace-wide usage (admin only) or the calling user's own
           schema:
             type: string
             enum: [workspace, self]
+        - name: source
+          in: query
+          description: only the browser AI chat's usage, or only AI agent and decision steps'; both when omitted
+          schema:
+            type: string
+            enum: [chat, agent]
       responses:
         "200":
           description: usage buckets
@@ -33132,6 +33161,18 @@ components:
             maximum: 2000000
         free_tier:
           $ref: "#/components/schemas/FreeTierInfo"
+        custom_ai_reasoning_levels:
+          type: object
+          readOnly: true
+          description: >
+            Response-only. The reasoning effort levels the Custom AI resource's
+            request_overrides translates, keyed by model id or `*`; null for an entry
+            that translates none.
+          additionalProperties:
+            type: array
+            nullable: true
+            items:
+              type: string
         model_pricing:
           type: object
           additionalProperties:
@@ -33405,7 +33446,13 @@ components:
       properties:
         key:
           type: string
-          description: the grouped dimension's value; empty when grouping by model
+          description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
+        source:
+          type: string
+          enum: [chat, agent]
+        agent:
+          type: string
+          description: the saved agent the step ran as, empty for an inline step, when grouping by agent; empty otherwise
         provider:
           type: string
         model:
@@ -33424,6 +33471,8 @@ components:
           type: integer
       required:
         - key
+        - source
+        - agent
         - provider
         - model
         - input_tokens
@@ -40180,6 +40229,9 @@ components:
                 description: The member's workspace role.
               capabilities:
                 $ref: "#/components/schemas/RoleCapabilities"
+              hub:
+                description: The role's own Hub setting, absent for an admin or a role that sets none.
+                $ref: "#/components/schemas/RoleHub"
             required:
               - id
               - name
@@ -41241,7 +41293,7 @@ components:
           nullable: true
           description: >
             Set when the app runs with this viewer's session and the viewer did
-            not deploy its live version: 1.905.0
+            not deploy its live version: 1.906.0
             its code runs, or to open it isolated.
           properties:
             version:
@@ -41258,6 +41310,12 @@ components:
             The app's icon, an image with its `src` data URL. Returned by the
             public and custom-path routes, for the page's tab icon; absent when
             the app has none.
+        moved_to:
+          type: string
+          nullable: true
+          description: >
+            On Windmill Cloud, asked for an anonymous app off the public app
+            domain: the domain the app is served from, and nothing else is set.
       required:
         - raw_app
         - sandbox
@@ -41570,7 +41628,7 @@ components:
           type: string
     DatatableMigrationWithStatus:
       type: object
-      required: [timestamp, name, code_up, status]
+      required: [timestamp, name, code_up, status, modified_since_run]
       properties:
         timestamp:
           type: integer
@@ -41596,6 +41654,9 @@ components:
           type: integer
           format: int64
           description: when not run, the earliest pending migration that must be applied first; when run, the latest applied migration that must be rolled back first
+        modified_since_run:
+          type: boolean
+          description: ran, and its up SQL has been rewritten since, so this data table ran an earlier version of it
     DataTableSchema:
       type: object
       required: [datatable_name, schemas]
@@ -42588,6 +42649,24 @@ components:
           description: With `runnables`, sent to the AI client when it connects, after the server's own instructions. A request to the model, not a permission.
       required: [access]
 
+    HubAccess:
+      type: string
+      enum: [none, read, write]
+      description: What a role without code may do with the Hub scripts of one integration. `read` allows only the scripts an approver marked read-only on the Hub; `write` implies `read`; `none` excludes an integration under a `*` default.
+
+    HubAccessList:
+      type: object
+      description: Hub integrations (lowercased) with the level allowed. The `*` key sets the level of every integration the list does not name, those the Hub adds later included; without it, they get nothing. A key may not contain `/`.
+      additionalProperties:
+        $ref: "#/components/schemas/HubAccess"
+
+    RoleHub:
+      description: What members of a role without `code` may use from the Hub, applied only to a role that composes flows or apps or manages schedules or triggers. `all` is every integration at `write`, those the Hub adds later included, like a list with `*` at `write`; a list allows its integrations; `{}` allows nothing. Unset falls through to the layer below, and with none set the role allows nothing.
+      oneOf:
+        - type: string
+          enum: [all]
+        - $ref: "#/components/schemas/HubAccessList"
+
     RoleDefinition:
       type: object
       description: One entry of the `workspace_roles` instance setting.
@@ -42600,6 +42679,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
       required: [name]
 
     RoleOverride:
@@ -42611,6 +42692,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
 
     RoleOverrides:
       type: object
@@ -42629,6 +42712,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilities"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
         source:
           type: string
           enum: [instance, workspace]
@@ -42650,6 +42735,11 @@ components:
           description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
           additionalProperties:
             $ref: "#/components/schemas/McpRoleSetting"
+        instance_hub:
+          type: object
+          description: The instance's own Hub setting of each role that has one. In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/RoleHub"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42658,7 +42748,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, instance_mcp, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_mcp, instance_hub, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object

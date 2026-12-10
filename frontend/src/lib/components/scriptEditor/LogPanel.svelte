@@ -9,6 +9,7 @@
 		type Preview,
 		type WorkflowStatus
 	} from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 	import { displayDate } from '$lib/utils'
 	import Tabs from '../common/tabs/Tabs.svelte'
 	import Tab from '../common/tabs/Tab.svelte'
@@ -324,7 +325,7 @@
 													const logs = await (
 														await fetch(
 															OpenAPI.BASE +
-																`/w/${workspace ?? $operatingWorkspace}/jobs_u/get_logs/${id}`
+																apiPath`/w/${workspace ?? $operatingWorkspace}/jobs_u/get_logs/${id}`
 														)
 													).text()
 													console.log(logs)

@@ -18,6 +18,7 @@
 
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import Auth0Icon from '$lib/components/icons/Auth0Icon.svelte'
 	import GithubIcon from '$lib/components/icons/GithubIcon.svelte'
 	import GitlabIcon from '$lib/components/icons/GitlabIcon.svelte'
@@ -453,7 +454,7 @@
 			goto(resolvedRd ?? '/')
 		} else {
 			let workspaceTarget = parseQueryParams(resolvedRd ?? undefined)['workspace']
-			if (resolvedRd && workspaceTarget) {
+			if (resolvedRd && isWorkspaceId(workspaceTarget)) {
 				$workspaceStore = workspaceTarget
 				goto(resolvedRd)
 				return

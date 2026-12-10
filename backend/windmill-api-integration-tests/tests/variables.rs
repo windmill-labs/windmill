@@ -214,12 +214,11 @@ async fn test_variable_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
     let resp = authed_get(port, "exists", "u/test-user/new_var").await;
     assert_eq!(resp.json::<bool>().await?, false);
 
-    // delete nonexistent -> 200 (no-op, doesn't error)
     let resp = authed(client().delete(variable_url(port, "delete", "u/test-user/new_var")))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.status(), 404);
 
     // --- delete_bulk ---
     let resp = authed(client().delete(format!("{base}/delete_bulk")))
