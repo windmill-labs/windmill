@@ -7,8 +7,9 @@
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import McpServerOAuthConnect from './McpServerOAuthConnect.svelte'
 	import OauthScopes from '$lib/components/OauthScopes.svelte'
-	import { sameTopDomainOrigin } from '$lib/cookies'
 	import { onDestroy, untrack } from 'svelte'
+	import { connectResultOrigin } from '$lib/cookies'
+	import { clearStoredOAuthResults, listenOAuthChannel, newOAuthChannel } from '$lib/oauthChannel'
 	import { ExternalLink, Pen } from 'lucide-svelte'
 	import { MCP_REGISTRY, findMcpEntry, findMcpEntryByUrl } from './registry'
 	import { OauthService, ResourceService } from '$lib/gen'
@@ -214,6 +215,10 @@
 		pending = { ...target(), client, scopes: [...scopes] }
 		const connectUrl = new URL(`/api/oauth/connect/${encodeURIComponent(client)}`, window.location.origin)
 		connectUrl.searchParams.set('scopes', pending.scopes.join('+'))
+		const channel = newOAuthChannel()
+		connectUrl.searchParams.set('channel', channel)
+		connectUrl.searchParams.set('opener', window.location.origin)
+		cleanupOAuth()
 		popup = window.open(connectUrl.toString(), '_blank', 'popup=true')
 		if (!popup) {
 			pending = undefined
@@ -221,54 +226,46 @@
 			return
 		}
 		window.addEventListener('message', onOAuthMessage)
-		window.addEventListener('storage', onOAuthStorage)
+		closeResultChannel = listenOAuthChannel(channel, onOAuthResult)
 		signingIn = true
 	}
 
+	// Where the callback answers when the provider severed the popup's `window.opener`;
+	// named for this connect only.
+	let closeResultChannel: (() => void) | undefined = undefined
+
 	function onOAuthMessage(event: MessageEvent) {
-		if (!sameTopDomainOrigin(event.origin, window.location.origin)) return
+		if (!connectResultOrigin(event.origin, window.location.origin)) return
 		// The callback page is shared by every connect on this origin, and every open
 		// card listens on the same window: without identifying the popup, another
 		// card's success would be stored as this server's credential and another
 		// card's failure would tear this one down while its own popup is still open.
-		if (!pending || event.source !== popup) return
-		if (event.data?.type === 'success') {
-			if (event.data.resource_type !== pending.client) return
+		if (event.source !== popup) return
+		onOAuthResult(event.data)
+	}
+
+	function onOAuthResult(data: any) {
+		if (!pending) return
+		if (data?.type === 'success') {
+			if (data.resource_type !== pending.client) return
 			cleanupOAuth()
-			void finishProviderOAuth(event.data.res)
-		} else if (event.data?.type === 'error') {
+			void finishProviderOAuth(data.res)
+		} else if (data?.type === 'error') {
 			cleanupOAuth()
 			pending = undefined
 			popup = null
 			signingIn = false
-			sendUserToast(event.data.error, true)
-		}
-	}
-
-	function onOAuthStorage(event: StorageEvent) {
-		if (event.key !== 'oauth-callback') return
-		try {
-			const data = JSON.parse(event.newValue || '{}')
-			if (data.type === 'success' && (!pending || data.resource_type !== pending.client)) return
-			cleanupOAuth()
-			localStorage.removeItem('oauth-callback')
-			if (data.type === 'success') {
-				void finishProviderOAuth(data.res)
-			} else {
-				signingIn = false
-				sendUserToast(data.error, true)
-			}
-		} catch (e) {
-			signingIn = false
-			console.error('Error parsing oauth callback', e)
+			sendUserToast(data.error, true)
 		}
 	}
 
 	function cleanupOAuth() {
 		window.removeEventListener('message', onOAuthMessage)
-		window.removeEventListener('storage', onOAuthStorage)
+		closeResultChannel?.()
+		closeResultChannel = undefined
 	}
 
+	clearStoredOAuthResults()
 	onDestroy(cleanupOAuth)
 
 	/** Store the token like the resource connect does: a secret variable, plus an
