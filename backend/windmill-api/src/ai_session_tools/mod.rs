@@ -63,6 +63,7 @@ mod apps;
 mod data;
 mod deploy;
 mod flows;
+mod forks;
 mod guidance;
 mod images;
 #[cfg(feature = "mcp")]
@@ -648,9 +649,14 @@ fn guarded_url(
         .strip_prefix("/w/")
         .and_then(|rest| rest.strip_prefix(w_id))
         .is_some_and(|rest| rest.starts_with('/'));
+    // `delete_fork` deletes the workspace it is called in, and no other.
+    let deletes_this_workspace =
+        method == "DELETE" && route == format!("/workspaces/delete/{w_id}");
     if path.contains('#')
         || !is_plain_workspace_id(w_id)
-        || !(in_workspace || INSTANCE_ROUTES.iter().any(|r| route.starts_with(r)))
+        || !(in_workspace
+            || deletes_this_workspace
+            || INSTANCE_ROUTES.iter().any(|r| route.starts_with(r)))
     {
         return Err(refused());
     }
@@ -883,6 +889,10 @@ pub(crate) use views::{
     allowed as view_allowed, definitions as view_definitions, APP_ONLY, LOAD_FILE,
 };
 
+/// The tools that create and delete a fork, which only MCP clients are offered.
+#[cfg(feature = "mcp")]
+pub(crate) use forks::{definitions as fork_definitions, TOOLS as FORK_TOOLS};
+
 pub(crate) async fn call_session_tool(
     ctx: &Ctx<'_>,
     name: &str,
@@ -890,6 +900,9 @@ pub(crate) async fn call_session_tool(
 ) -> Result<ToolOutcome, CallRefused> {
     if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
         return Ok(outcome(views::call(ctx, name, &args).await));
+    }
+    if ctx.surface == Surface::Mcp && forks::TOOLS.contains(&name) {
+        return Ok(outcome(forks::call(ctx, name, &args).await));
     }
     let result = call_generated_tool(ctx, name, &args).await?;
     Ok(outcome(result))
@@ -968,6 +981,16 @@ mod tests {
         assert!(url("POST", "/w/ws/variables/create", ReadAndRun).is_ok());
         assert!(url("POST", "/w/ws/variables/update/u/a/b", ReadAndRun).is_err());
         assert!(url("POST", "/w/ws/variables/create", ReadOnly).is_err());
+        // The one route outside the workspace that deletes: this workspace, by a full session.
+        assert!(url(
+            "DELETE",
+            "/workspaces/delete/ws?only_delete_forks=true",
+            Full
+        )
+        .is_ok());
+        assert!(url("DELETE", "/workspaces/delete/other", Full).is_err());
+        assert!(url("POST", "/workspaces/delete/ws", Full).is_err());
+        assert!(url("DELETE", "/workspaces/delete/ws", ReadAndRun).is_err());
     }
 
     #[test]
@@ -992,7 +1015,7 @@ mod tests {
                 "`{name}` is not a session tool any more"
             );
         }
-        for name in views::TOOLS {
+        for name in views::TOOLS.iter().chain(forks::TOOLS) {
             assert!(
                 !TOOL_DEFS.iter().any(|def| def.name == *name),
                 "`{name}` is generated too"
