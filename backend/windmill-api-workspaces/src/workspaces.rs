@@ -4479,9 +4479,7 @@ async fn import_pg_database(
         &schema_only_tables,
     )
     .await?;
-    let dump = extensions
-        .dump(&db, &source_pg, schema_only, no_acl)
-        .await?;
+    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
@@ -10200,7 +10198,10 @@ async fn apply_forked_datatable(
     )
     .bind(forked_w_id)
     .bind(&fdt.name)
-    .bind((!copy.schema_only_tables.is_empty()).then(|| serde_json::json!(copy.schema_only_tables)))
+    .bind(
+        (!copy.schema_only_tables.is_empty())
+            .then(|| serde_json::json!(copy.schema_only_tables)),
+    )
     .execute(&mut **tx)
     .await?;
 
@@ -11515,11 +11516,7 @@ async fn write_workspace_fork(
         let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
         windmill_common::feature_usage::log_feature_usage(
             "post_fork_script",
-            if started.is_ok() {
-                "started"
-            } else {
-                "skipped"
-            },
+            if started.is_ok() { "started" } else { "skipped" },
             match (&started, runnable.is_flow()) {
                 (Err(_), _) => "start_failed",
                 (Ok(_), true) => "flow",
@@ -12343,7 +12340,7 @@ async fn archive_workspace(
         .fetch_optional(&db)
         .await?
         .unwrap_or(false)
-            && !authed.admin_withheld;
+        && !authed.admin_withheld;
         if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
             return Err(Error::PermissionDenied(format!(
                 "Archiving dev workspace '{w_id}' requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
