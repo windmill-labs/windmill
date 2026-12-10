@@ -1013,11 +1013,10 @@ async fn test_impersonation_session_is_never_refreshed(db: Pool<Postgres>) -> an
     )
     .execute(&db)
     .await?;
-    let refreshed = get("IMPERSONATION_TOKEN", "refresh_token")
-        .await?
-        .text()
-        .await?;
-    assert_ne!(refreshed, "token refreshed");
+    let refused = get("IMPERSONATION_TOKEN", "refresh_token").await?;
+    assert_eq!(refused.status(), 400);
+    assert!(refused.headers().get("set-cookie").is_none());
+    assert!(refused.text().await?.contains("not a session"));
 
     // Once the row is gone, as when the monitor sweeps an expired one, the auth cache still
     // accepts the token for a while.
@@ -1025,11 +1024,10 @@ async fn test_impersonation_session_is_never_refreshed(db: Pool<Postgres>) -> an
         .execute(&db)
         .await?;
     assert_eq!(get("IMPERSONATION_TOKEN", "whoami").await?.status(), 200);
-    let refreshed = get("IMPERSONATION_TOKEN", "refresh_token")
-        .await?
-        .text()
-        .await?;
-    assert_ne!(refreshed, "token refreshed");
+    let refused = get("IMPERSONATION_TOKEN", "refresh_token").await?;
+    assert_eq!(refused.status(), 400);
+    assert!(refused.headers().get("set-cookie").is_none());
+    assert!(refused.text().await?.contains("not a session"));
 
     let sessions: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM token WHERE email = 'test2@windmill.dev' AND label = 'session'",
