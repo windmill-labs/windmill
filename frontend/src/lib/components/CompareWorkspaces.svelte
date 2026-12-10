@@ -1049,12 +1049,6 @@
 		onChanged?.()
 	}
 
-	/**
-	 * After a deploy, offer to run the migrations of every cloned datatable that
-	 * received one. `forked_from` is set on the fork's datatable config only when
-	 * the datatable was cloned into a separate database — shared-DB datatables
-	 * have already had the schema change applied and must not be re-run.
-	 */
 	async function closeForkPullRequests(fork: string) {
 		try {
 			const closed = await GitSyncService.closeForkPullRequests({ workspace: fork })
@@ -1073,6 +1067,12 @@
 		}
 	}
 
+	/**
+	 * After a deploy, offer to run the migrations of every cloned datatable that
+	 * received one. `forked_from` is set on the fork's datatable config only when
+	 * the datatable was cloned into a separate database — shared-DB datatables
+	 * have already had the schema change applied and must not be re-run.
+	 */
 	async function maybePromptRunMigrations(
 		deployedMigrationDatatables: Set<string>,
 		runTargetWorkspace: string
