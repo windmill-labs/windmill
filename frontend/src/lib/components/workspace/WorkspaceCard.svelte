@@ -161,9 +161,9 @@
 							</span>
 						{/if}
 						{#if isForked && !isWorkspaceArchived(workspace)}
-							<!-- The row enters the workspace on click; the badge opens the PR instead. -->
-							<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-							<span onclick={(e) => e.stopPropagation()}>
+							<!-- The row enters the workspace on click and Enter; the badge opens the PR instead. -->
+							<!-- svelte-ignore a11y_no_static_element_interactions -->
+							<span onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
 								<ForkPullRequestBadge workspace={workspace.id} place="workspace_list" />
 							</span>
 						{/if}
