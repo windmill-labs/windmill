@@ -31,9 +31,16 @@ export function useSessionDraftCounts(getSessions: () => Session[]) {
 	const lists = new SvelteMap<string, DraftItem[]>()
 	let generation = $state(0)
 
-	// A string, so a write to any listed session does not re-read every list.
+	// Only workspaces where some listed session changed an item can show a count. A string,
+	// so a write to any listed session does not re-read every list.
 	const workspacesKey = $derived(
-		[...new Set(getSessions().flatMap((s) => (s.workspace_id ? [s.workspace_id] : [])))]
+		[
+			...new Set(
+				getSessions().flatMap((s) =>
+					s.workspace_id && (sessionMask(s)?.size ?? 0) > 0 ? [s.workspace_id] : []
+				)
+			)
+		]
 			.sort()
 			.join('\n')
 	)
@@ -78,11 +85,19 @@ export function useSessionDraftCounts(getSessions: () => Session[]) {
 
 	// The latest read per workspace wins, so a slow earlier response cannot overwrite it.
 	const latest = new Map<string, number>()
+	// What each workspace was last read at: a draft invalidation in one workspace re-reads
+	// that one only, while the shared triggers (focus, a turn ending) re-read all.
+	const readAt = new Map<string, { generation: number; version: number }>()
 	$effect(() => {
-		void generation
-		if (!workspacesKey) return
-		for (const ws of workspacesKey.split('\n')) {
-			void getWorkspaceDraftsVersion(ws)
+		const gen = generation
+		const listed = workspacesKey ? workspacesKey.split('\n') : []
+		// A workspace that stops being listed missed the reads meanwhile: it reads again on return.
+		for (const ws of [...readAt.keys()]) if (!listed.includes(ws)) readAt.delete(ws)
+		for (const ws of listed) {
+			const version = getWorkspaceDraftsVersion(ws)
+			const last = readAt.get(ws)
+			if (last && last.generation === gen && last.version === version) continue
+			readAt.set(ws, { generation: gen, version })
 			const seq = (latest.get(ws) ?? 0) + 1
 			latest.set(ws, seq)
 			getDraftItems(ws).then(

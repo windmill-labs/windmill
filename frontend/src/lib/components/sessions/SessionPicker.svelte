@@ -518,7 +518,7 @@
 		sessionState.sessions.filter((s) => {
 			if (!s.archived || s.transient) return false
 			if (s.id === activeRowId) return true
-			if (lastActivityDays.val > 0) {
+			if (lastActivityDays.val > 0 && !s.pinned) {
 				const cutoff = clock - lastActivityDays.val * 24 * 60 * 60 * 1000
 				if (sessionLastActivityAt(s) < cutoff) return false
 			}
@@ -1111,7 +1111,7 @@
 									isFork={isForkFor(session)}
 									forkDetached={forkDetachedFor(session)}
 									resting={restingIcon}
-									restingTitle={customIcon?.label}
+									restingTitle={restingIcon ? customIcon?.label : undefined}
 								/>
 							{/if}
 							<TextInput
@@ -1156,7 +1156,7 @@
 									isFork={isForkFor(session)}
 									forkDetached={forkDetachedFor(session)}
 									resting={restingIcon}
-									restingTitle={customIcon?.label}
+									restingTitle={restingIcon ? customIcon?.label : undefined}
 								/>
 							{/if}
 							<span class={rail ? 'sr-only' : 'truncate flex-1'}
