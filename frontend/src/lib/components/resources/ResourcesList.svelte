@@ -124,6 +124,46 @@
 	// never shown as having 0 resources it was not counted for
 	let resourceCounts: Record<string, number> | undefined = $state(undefined)
 	let tab = $state<'workspace' | 'mcp' | 'types' | 'states' | 'cache' | 'theme'>('workspace')
+
+	// Rarely opened, so kept behind a menu: the strip stays readable on a narrow screen.
+	const MORE_TABS = [
+		{
+			value: 'states',
+			label: 'States',
+			tooltip:
+				'States are actually resources (but excluded from the Workspace tab for clarity). States are used by scripts to keep data persistent between runs of the same script by the same trigger (schedule or user)'
+		},
+		{
+			value: 'cache',
+			label: 'Cache',
+			tooltip:
+				"Cached results are actually resources (but excluded from the Workspace tab for clarity). Cache are used by flows's step to cache result to avoid recomputing unnecessarily"
+		},
+		{
+			value: 'theme',
+			label: 'Theme',
+			tooltip:
+				'Themes are actually resources (but excluded from the Workspace tab for clarity). They are CSS for the legacy low-code app editor only, and are added from the CSS panel of an app rather than from this page.'
+		}
+	] as const
+	const moreTab = $derived(MORE_TABS.find((t) => t.value === tab))
+
+	function selectTab(next: typeof tab) {
+		tab = next
+		if (next == 'mcp') {
+			loading.mcp = true
+			loadMcp()
+		} else if (next == 'cache') {
+			loading.cache = true
+			loadCache()
+		} else if (next == 'states') {
+			loading.states = true
+			loadState()
+		} else if (next == 'theme') {
+			loading.theme = true
+			loadTheme()
+		}
+	}
 	let currentResources = $derived(
 		tab == 'mcp'
 			? mcpResources
@@ -570,6 +610,11 @@
 		const callback = page.url.searchParams.get('callback')
 		if (callback == 'supabase_wizard') {
 			supabaseConnect?.open?.()
+		}
+
+		if (page.url.searchParams.get('connect_mcp')) {
+			selectTab('mcp')
+			mcpConnectDrawer?.openDrawer?.()
 		}
 
 		const connect_app = page.url.searchParams.get('connect_app')
@@ -1215,25 +1260,7 @@
 		</PageHeader>
 		<NoDirectDeployAlert onUpdateCanEditStatus={(v) => (showCreateButtons = v)} />
 		<div class="flex justify-between">
-			<Tabs
-				class="w-full"
-				bind:selected={tab}
-				on:selected={(e) => {
-					if (e.detail == 'mcp') {
-						loading.mcp = true
-						loadMcp()
-					} else if (e.detail == 'cache') {
-						loading.cache = true
-						loadCache()
-					} else if (e.detail == 'states') {
-						loading.states = true
-						loadState()
-					} else if (e.detail == 'theme') {
-						loading.theme = true
-						loadTheme()
-					}
-				}}
-			>
+			<Tabs class="w-full" bind:selected={tab} on:selected={(e) => selectTab(e.detail as typeof tab)}>
 				<Tab value="workspace" label="Workspace" icon={Building} />
 				<Tab value="mcp" label="MCP servers" icon={Plug} />
 				<Tab value="types" label="Resource Types">
@@ -1246,33 +1273,24 @@
 						</Tooltip>
 					{/snippet}
 				</Tab>
-				<Tab value="states" label="States">
-					{#snippet extra()}
-						<Tooltip>
-							States are actually resources (but excluded from the Workspace tab for clarity).
-							States are used by scripts to keep data persistent between runs of the same script by
-							the same trigger (schedule or user)
-						</Tooltip>
-					{/snippet}
-				</Tab>
-				<Tab value="cache" label="Cache">
-					{#snippet extra()}
-						<Tooltip>
-							Cached results are actually resources (but excluded from the Workspace tab for
-							clarity). Cache are used by flows's step to cache result to avoid recomputing
-							unnecessarily
-						</Tooltip>
-					{/snippet}
-				</Tab>
-				<Tab value="theme" label="Theme">
-					{#snippet extra()}
-						<Tooltip>
-							Themes are actually resources (but excluded from the Workspace tab for clarity). They
-							are CSS for the legacy low-code app editor only, and are added from the CSS panel of
-							an app rather than from this page.
-						</Tooltip>
-					{/snippet}
-				</Tab>
+				{#if moreTab}
+					<Tab value={moreTab.value} label={moreTab.label}>
+						{#snippet extra()}
+							<Tooltip>{moreTab.tooltip}</Tooltip>
+						{/snippet}
+					</Tab>
+				{/if}
+				<div class="flex items-center px-1">
+					<Dropdown
+						size="xs"
+						placement="bottom-start"
+						triggerLabel="More tabs"
+						items={MORE_TABS.filter((t) => t.value !== tab).map((t) => ({
+							displayName: t.label,
+							action: () => selectTab(t.value)
+						}))}
+					/>
+				</div>
 			</Tabs>
 			<div class="flex gap-2 grow justify-end">
 				<Button

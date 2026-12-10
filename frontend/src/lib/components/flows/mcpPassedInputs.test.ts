@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { mcpInputName, unwireMcpInput, wireMcpInputs } from './mcpPassedInputs'
+import {
+	mcpInputName,
+	preferredMcpResource,
+	unwireMcpInput,
+	wireMcpInputs
+} from './mcpPassedInputs'
 
 describe('mcpPassedInputs', () => {
 	it('names an input that is a valid identifier and clashes with no agent field', () => {
@@ -41,5 +46,13 @@ describe('mcpPassedInputs', () => {
 		unwireMcpInput(shared, transforms, 'gh_mcp')
 		expect(transforms.gh_mcp).toBeUndefined()
 		expect(shared.schema?.properties.gh_mcp.format).toBe('resource-mcp')
+	})
+
+	it('preselects the reader own server, else the only one', () => {
+		const paths = ['u/admin/gh', 'u/alice/a', 'u/alice/gh', 'f/x/gh']
+		expect(preferredMcpResource(paths, 'alice', 'gh')).toBe('u/alice/gh')
+		expect(preferredMcpResource(paths, 'alice', 'other')).toBe('u/alice/a')
+		expect(preferredMcpResource(paths, 'bob', 'gh')).toBeUndefined()
+		expect(preferredMcpResource(['f/x/gh'], 'bob', 'gh')).toBe('f/x/gh')
 	})
 })

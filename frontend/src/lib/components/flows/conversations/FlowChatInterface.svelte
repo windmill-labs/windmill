@@ -22,6 +22,8 @@
 	} from './agentAttachmentInput'
 	import { deepEqual } from 'fast-equals'
 	import FlowChatModelSettings from './FlowChatModelSettings.svelte'
+	import FlowChatMcpSettings from './FlowChatMcpSettings.svelte'
+	import { mcpSchemaInputs } from '../mcpPassedInputs'
 	import {
 		pendingAgentApproval,
 		type PendingAgentRequest
@@ -139,6 +141,11 @@
 	const modelGap = $derived(agentModelGap(modelWiring, subject))
 	const showModelButton = $derived(showsModelButton(modelWiring))
 
+	const mcpInputs = $derived(mcpSchemaInputs(additionalInputsSchema))
+	const mcpMissing = $derived(
+		mcpInputs.some((name) => !effectiveInputs[name] && additionalInputsSchema?.required?.includes(name))
+	)
+
 	let showInputsModal = $state(false)
 	let modalDraft = $state<Record<string, any>>({})
 
@@ -203,10 +210,10 @@
 				? undefined
 				: 'This workspace has no object storage, so files cannot be attached.',
 		workspace: () => workspace,
-		sendDisabled: () => deploymentInProgress || !!modelGap || !!wrongKindReason,
+		sendDisabled: () => deploymentInProgress || !!modelGap || !!wrongKindReason || mcpMissing,
 		// The model controls only: a retry changes model when the reader did, but replays
 		// the run's own attachments rather than whatever the composer holds now.
-		inputsShownInComposer: () => composerOwnedInputs(modelWiring, undefined),
+		inputsShownInComposer: () => [...composerOwnedInputs(modelWiring, undefined), ...mcpInputs],
 		agentRequest: () => agentRequest
 	})
 	setChatViewHost(chatHost)
@@ -230,7 +237,7 @@
 	// edit itself.
 	const modalSchema = $derived.by(() => {
 		if (!additionalInputsSchema) return undefined
-		const promoted = new Set(composerOwnedInputs(modelWiring, attachmentsTarget))
+		const promoted = new Set([...composerOwnedInputs(modelWiring, attachmentsTarget), ...mcpInputs])
 		const properties = Object.fromEntries(
 			Object.entries(additionalInputsSchema.properties ?? {}).filter(([key]) => !promoted.has(key))
 		)
@@ -364,6 +371,9 @@
 			{/if}
 		</div>
 	{/if}
+	{#if mcpInputs.length > 0}
+		<FlowChatMcpSettings inputs={mcpInputs} values={effectiveInputs} setValue={setInputValue} {workspace} />
+	{/if}
 	{#if modelWiring && showModelButton}
 		<!-- `runInputs`, not `effectiveInputs`: a stored effort the model rejects is dropped
 		     before the run, and the button must not name one the run will not send. -->
@@ -399,7 +409,9 @@
 		hideModeSelector
 		{wideLayout}
 		{emptyHint}
-		footerSettings={modalSchema || showModelButton || extraSettings ? footerSettings : undefined}
+		footerSettings={modalSchema || showModelButton || mcpInputs.length > 0 || extraSettings
+			? footerSettings
+			: undefined}
 		placeholder="Send a message to run the {subject}"
 		disabled={deploymentInProgress || !!modelGap || !!wrongKindReason}
 		disabledMessage={deploymentInProgress

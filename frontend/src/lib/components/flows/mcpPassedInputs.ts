@@ -42,6 +42,30 @@ export function mcpInputSchema(): Record<string, any> {
 	}
 }
 
+/** The properties of `schema` a person passes their own MCP server in. */
+export function mcpSchemaInputs(schema: Record<string, any> | undefined): string[] {
+	return Object.entries(schema?.properties ?? {})
+		.filter(([, p]) => (p as any)?.format === 'resource-mcp')
+		.map(([name]) => name)
+}
+
+/**
+ * The MCP server to preselect for `username` in `input`: their own, the one named like the input
+ * first (the input is named after the author's server), else the only one they can see.
+ */
+export function preferredMcpResource(
+	paths: string[],
+	username: string | undefined,
+	input: string
+): string | undefined {
+	const own = username ? paths.filter((p) => p.startsWith(`u/${username}/`)) : []
+	return (
+		own.find((p) => p.split('/').pop() === input) ??
+		own[0] ??
+		(paths.length === 1 ? paths[0] : undefined)
+	)
+}
+
 /** `schema` with a required MCP resource property for each of `inputs` it lacks. */
 export function withMcpInputs<S extends Record<string, any>>(schema: S, inputs: string[]): S {
 	const missing = inputs.filter((i) => !(i in (schema.properties ?? {})))
