@@ -412,6 +412,22 @@ async getResumeUrls(approver?: string, flowLevel?: boolean): Promise<{
 async getIdToken(audience: string, expiresIn?: number): Promise<string>
 
 /**
+ * Options for a provider's own client library that send its calls through the models
+ * enabled in the workspace AI settings, with their limits, instead of an AI resource.
+ * `anthropic` gives options for `@anthropic-ai/sdk`, every other provider for `openai`;
+ * `library` overrides that, for Claude models on `azure_foundry`.
+ * Google AI and AWS Bedrock are not served.
+ * @example
+ * const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+ * const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+ * const foundryClaude = new Anthropic(wmill.getAiSettingsConnection("azure_foundry", "anthropic"));
+ */
+getAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
  * Convert a base64-encoded string to Uint8Array
  * @param data - Base64-encoded string
  * @returns Decoded Uint8Array
