@@ -83,6 +83,7 @@ import AuthentikIcon from './AuthentikIcon.svelte'
 import AutheliaIcon from './AutheliaIcon.svelte'
 import KanidmIcon from './KanidmIcon.svelte'
 import AsanaIcon from './AsanaIcon.svelte'
+import ElevenlabsIcon from './ElevenlabsIcon.svelte'
 import BitbucketIcon from './BitbucketIcon.svelte'
 import DynatraceIcon from './DynatraceIcon.svelte'
 import EdgeDbIcon from './EdgeDbIcon.svelte'
@@ -459,6 +460,7 @@ export const APP_TO_ICON_COMPONENT = {
 	authelia: AutheliaIcon,
 	kanidm: KanidmIcon,
 	asana: AsanaIcon,
+	elevenlabs: ElevenlabsIcon,
 	bitbucket: BitbucketIcon,
 	dynatrace: DynatraceIcon,
 	edgedb: EdgeDbIcon,
@@ -817,6 +819,7 @@ export {
 	AutheliaIcon,
 	KanidmIcon,
 	AsanaIcon,
+	ElevenlabsIcon,
 	BitbucketIcon,
 	DynatraceIcon,
 	EdgeDbIcon,
