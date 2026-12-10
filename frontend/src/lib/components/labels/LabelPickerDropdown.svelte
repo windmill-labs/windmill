@@ -16,10 +16,9 @@
 	import { labelCache, labelColorOf, labelSections } from './labelStore'
 
 	interface Props {
-		/** The workspace the labels belong to — not necessarily the one being navigated. */
+		/** The workspace the labels belong to — not necessarily the one being navigated. They
+		 * are read from the label cache, which the caller keeps loaded. */
 		workspace: string | undefined
-		/** Every label of the workspace, coloured or not. */
-		labels: Label[]
 		/** Names on the item, shown ticked. */
 		picked: string[]
 		open: boolean
@@ -28,21 +27,10 @@
 		onPick: (name: string) => void
 		/** A ticked label was chosen: the caller takes it off its item. */
 		onUnpick: (name: string) => void
-		/** The registry changed, so the caller can refresh its copy of `labels`. */
-		onLabelsChanged?: () => void
 		inputClass?: string
 	}
 
-	let {
-		workspace,
-		labels,
-		picked,
-		open = $bindable(),
-		onPick,
-		onUnpick,
-		onLabelsChanged,
-		inputClass = ''
-	}: Props = $props()
+	let { workspace, picked, open = $bindable(), onPick, onUnpick, inputClass = '' }: Props = $props()
 
 	type Page = { kind: 'list' } | { kind: 'form'; existing?: Label; initialName: string }
 
@@ -60,13 +48,15 @@
 	// or naming a label no longer listed, it is the first row.
 	let activeKey: string | typeof NEW_ROW | undefined = $state()
 
+	let registry = $derived(workspace ? $labelCache[workspace] : undefined)
 	let choices = $derived(
-		labels.filter((l) => l.name.toLowerCase().includes(filterText.trim().toLowerCase()))
+		(registry?.labels ?? []).filter((l) =>
+			l.name.toLowerCase().includes(filterText.trim().toLowerCase())
+		)
 	)
 	let trimmedFilter = $derived(filterText.trim())
 	let onForm = $derived(page.kind === 'form')
 
-	let registry = $derived(workspace ? $labelCache[workspace] : undefined)
 	let groups = $derived(registry?.groups ?? [])
 	let sections = $derived(labelSections(choices, groups).filter((s) => s.labels.length > 0))
 	// The order the rows are drawn in, which the arrow keys follow.
@@ -115,7 +105,6 @@
 	// ticks it. Editing one leaves the item as it is: the pen was clicked to fix the label.
 	function onSaved(name: string) {
 		const wasCreating = page.kind === 'form' && page.existing == undefined
-		onLabelsChanged?.()
 		if (wasCreating) {
 			onPick(name)
 		}
@@ -262,7 +251,11 @@
 				{/each}
 				{#if ordered.length === 0}
 					<li class="py-6 px-4 text-center text-xs text-secondary">
-						{trimmedFilter ? 'No matching label' : 'No label yet'}
+						{registry == undefined
+							? 'Loading labels...'
+							: trimmedFilter
+								? 'No matching label'
+								: 'No label yet'}
 					</li>
 				{/if}
 			</ul>

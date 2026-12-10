@@ -1,7 +1,6 @@
 <script lang="ts">
 	import Button from './common/button/Button.svelte'
 	import { Plus, Tag } from 'lucide-svelte'
-	import type { Label } from '$lib/gen'
 	import LabelBadge from './labels/LabelBadge.svelte'
 	import LabelPickerDropdown from './labels/LabelPickerDropdown.svelte'
 	import { labelCache, labelGroupOf, loadLabels } from './labels/labelStore'
@@ -33,7 +32,6 @@
 	let workspace = $derived(workspaceProp ?? $operatingWorkspace)
 
 	let adding = $state(false)
-	let existingLabels: Label[] = $state([])
 	let picker: LabelPickerDropdown | undefined = $state()
 
 	// The chips need colors before the picker is ever opened, and `loadLabels` is
@@ -47,17 +45,16 @@
 	// Always refetches: labels appear the moment anyone types a new one onto an
 	// item, so a cached vocabulary would stop suggesting labels created since the
 	// page loaded.
-	async function loadExistingLabels() {
-		if (!workspace) return
-		try {
-			existingLabels = await loadLabels(workspace, true)
-		} catch {}
+	function refreshLabels() {
+		if (workspace) {
+			loadLabels(workspace, true).catch(() => {})
+		}
 	}
 
 	function startAdding() {
 		picker?.reset()
 		adding = true
-		loadExistingLabels()
+		refreshLabels()
 	}
 
 	function addLabel(value: string) {
@@ -98,11 +95,9 @@
 				bind:this={picker}
 				bind:open={adding}
 				{workspace}
-				labels={existingLabels}
 				picked={labels ?? []}
 				onPick={addLabel}
 				onUnpick={removeLabel}
-				onLabelsChanged={loadExistingLabels}
 				inputClass="!h-5 !min-h-0 !py-0 text-2xs"
 			/>
 		</div>
