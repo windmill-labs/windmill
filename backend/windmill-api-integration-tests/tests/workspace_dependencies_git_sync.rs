@@ -540,10 +540,11 @@ async fn wait_for_debounce_key(
 ) -> anyhow::Result<Vec<String>> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let keys: Vec<String> =
-            sqlx::query_scalar!("SELECT key FROM debounce_key WHERE key LIKE 'git_sync:%'")
-                .fetch_all(db)
-                .await?;
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT key FROM debounce_key WHERE key LIKE 'test-workspace:git_sync:%'",
+        )
+        .fetch_all(db)
+        .await?;
         if keys.iter().any(|k| k == expected) {
             return Ok(keys);
         }
@@ -581,8 +582,10 @@ async fn test_promotion_individual_branch_debounces_per_path(
     // so the assertions don't race the second spawned callback.
     // Keys are namespaced by the repo's resource path so multiple promotion
     // repos don't collide on the same key.
-    let expected_alpha = "git_sync:$res:u/test-user/test_git_repo:script:f/target/alpha";
-    let expected_beta = "git_sync:$res:u/test-user/test_git_repo:script:f/target/beta";
+    let expected_alpha =
+        "test-workspace:git_sync:$res:u/test-user/test_git_repo:script:f/target/alpha";
+    let expected_beta =
+        "test-workspace:git_sync:$res:u/test-user/test_git_repo:script:f/target/beta";
     let _ = wait_for_debounce_key(&db, expected_alpha, Duration::from_secs(5)).await?;
     let keys = wait_for_debounce_key(&db, expected_beta, Duration::from_secs(5)).await?;
     assert!(
@@ -1048,8 +1051,9 @@ async fn test_promotion_group_by_folder_debounces_per_folder(
     create_test_script(&client, "f/other/gamma").await?;
 
     // Keys are namespaced by the repo's resource path.
-    let expected_grouped = "git_sync:$res:u/test-user/test_git_repo:folder:f/grouped";
-    let expected_other = "git_sync:$res:u/test-user/test_git_repo:folder:f/other";
+    let expected_grouped =
+        "test-workspace:git_sync:$res:u/test-user/test_git_repo:folder:f/grouped";
+    let expected_other = "test-workspace:git_sync:$res:u/test-user/test_git_repo:folder:f/other";
     // Wait for BOTH folder keys to appear, not just the first one.
     let keys = wait_for_debounce_key(&db, expected_other, Duration::from_secs(5)).await?;
     assert!(
