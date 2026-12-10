@@ -288,6 +288,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'workspaces.datatable_acl',
 	'workspaces.delete',
 	'workspaces.delete_datatable_migration',
+	'workspaces.delete_fork_branch',
 	'workspaces.delete_git_sync_repository',
 	'workspaces.delete_protection_rule',
 	'workspaces.delete_slack_oauth_config',
