@@ -146,10 +146,11 @@ fn has_dot_segment_or_backslash(path: &str) -> bool {
     decoded.contains('\\') || decoded.split('/').any(|s| s == "." || s == "..")
 }
 
-/// Sign-in and OAuth routes, refused on the public app domain on the cloud: only anonymous apps
-/// are served there, so a session there has no use, and its cookie would sit on the origin of
-/// author-written content. A self-hosted public domain may serve login-required apps.
-const SIGN_IN_ROUTES: &[&str] = &[
+/// Sign-in and OAuth routes, and routes that answer only a signed-in caller, refused on the public
+/// app domain on the cloud: only anonymous apps are served there, so a session there has no use,
+/// and its cookie would sit on the origin of author-written content. A self-hosted public domain
+/// may serve login-required apps.
+const SESSION_ROUTES: &[&str] = &[
     "/api/auth/login",
     "/api/oauth/login/*",
     "/api/oauth/connect/*",
@@ -159,10 +160,16 @@ const SIGN_IN_ROUTES: &[&str] = &[
     "/api/oauth/list_connects",
     "/api/oauth/list_logins",
     "/api/oauth/get_connect/*",
+    "/api/w/*/resources/list",
+    "/api/w/*/resources/exists/*",
+    "/api/w/*/resources/type/get/*",
+    "/api/w/*/resources/type/listnames",
+    "/api/w/*/folders/listnames",
+    "/api/workspaces/users",
 ];
 
 fn is_public_route_allowed(path: &str, allows_sign_in: bool) -> bool {
-    (allows_sign_in && SIGN_IN_ROUTES.iter().any(|p| matches_pattern(path, p)))
+    (allows_sign_in && SESSION_ROUTES.iter().any(|p| matches_pattern(path, p)))
         || is_public_route_whitelisted(path)
 }
 
@@ -176,7 +183,6 @@ fn is_public_route_whitelisted(path: &str) -> bool {
         "/api/ee_license",
         "/api/w/*/users/whoami",
         "/api/w/*/apps_u/*",
-        "/api/w/*/resources/list",
         "/api/w/*/jobs_u/getupdate_sse/*",
         // What an app reads of the jobs it started: raw apps wait on results by polling, and
         // low-code apps fall back to polling where SSE does not get through.
@@ -185,11 +191,6 @@ fn is_public_route_whitelisted(path: &str) -> bool {
         "/api/w/*/jobs_u/completed/get_result_maybe/*",
         "/api/w/*/jobs_u/get_completed_logs_tail/*",
         "/api/w/*/jobs_u/queue/cancel/*",
-        "/api/w/*/folders/listnames",
-        "/api/w/*/resources/exists/*",
-        "/api/w/*/resources/type/get/*",
-        "/api/w/*/resources/type/listnames",
-        "/api/workspaces/users",
         "/api/users/whoami",
         "/api/apps_u/*",
         "/public/*",
@@ -272,9 +273,6 @@ mod tests {
         ));
         assert!(is_public_route_whitelisted(
             "/api/w/my-workspace/apps_u/my-app"
-        ));
-        assert!(is_public_route_whitelisted(
-            "/api/w/workspace/resources/list"
         ));
         assert!(looks_like_frontend_file("/Inter-Variable-Italic.woff2"));
         // The frontend the app pages run, served by the backend where no CDN sits in front.
@@ -359,9 +357,6 @@ mod tests {
         ));
         assert!(!is_public_route_whitelisted("/api/w//users/whoami"));
         assert!(!is_public_route_whitelisted("/api/w/ws/users/whoami/x"));
-        assert!(is_public_route_whitelisted(
-            "/api/w/ws/resources/type/get/c/my_type"
-        ));
     }
 
     #[test]
@@ -438,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sign_in_routes_only_where_sign_in_is_allowed() {
+    fn test_session_routes_only_where_sign_in_is_allowed() {
         for p in [
             "/api/auth/login",
             "/api/oauth/login/google",
@@ -449,6 +444,12 @@ mod tests {
             "/api/oauth/list_logins",
             "/api/oauth/list_connects",
             "/api/oauth/get_connect/github",
+            "/api/w/ws/resources/list",
+            "/api/w/ws/resources/exists/u/admin/db",
+            "/api/w/ws/resources/type/get/c/my_type",
+            "/api/w/ws/resources/type/listnames",
+            "/api/w/ws/folders/listnames",
+            "/api/workspaces/users",
         ] {
             assert!(is_public_route_allowed(p, true), "{p}");
             assert!(!is_public_route_allowed(p, false), "{p}");
