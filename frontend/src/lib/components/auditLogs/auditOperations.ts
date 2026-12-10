@@ -322,6 +322,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'workspaces.read_encryption_key',
 	'workspaces.remote_deploy_connect',
 	'workspaces.remote_deploy_disconnect',
+	'workspaces.rewrite_applied_datatable_migration',
 	'workspaces.rollback_datatable_migrations',
 	'workspaces.run_datatable_migrations',
 	'workspaces.set_datatable_permissions',

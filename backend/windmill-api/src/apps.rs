@@ -458,6 +458,12 @@ fn guest_caller_for_mode(
     app_path: &str,
 ) -> Result<Option<ApiAuthed>> {
     let Some(authed) = opt_authed.as_ref() else {
+        // Members run and read their anonymous apps from the workspace's own pages; a caller
+        // with no identity is the app's public page.
+        crate::public_app_layer::refuse_anonymous_app_off_public_domain(matches!(
+            mode,
+            ExecutionMode::Anonymous
+        ))?;
         return Ok(None);
     };
     if !windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
@@ -889,6 +895,8 @@ async fn list_apps(
 }
 
 async fn get_raw_app_data(
+    OptAuthed(opt_authed): OptAuthed,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, secret_with_ext)): Path<(String, String)>,
     Query(query): Query<std::collections::HashMap<String, String>>,
     Extension(db): Extension<DB>,
@@ -911,6 +919,46 @@ async fn get_raw_app_data(
         Some(BUNDLE_SECRET_PREFIX),
     )
     .await?;
+
+    // The wrapper below renders the bundle when opened on its own, so off the public app domain an
+    // anonymous app's bundle goes only to whoever may read the app: its members' own pages, whose
+    // frame navigation carries their session (the cookieless .js/.css then come through the
+    // embedder).
+    if crate::public_app_layer::anonymous_apps_confined_away() {
+        let app = sqlx::query!(
+            "SELECT app.id, app.policy->>'execution_mode' AS mode
+             FROM app_version JOIN app ON app.id = app_version.app_id
+             WHERE app_version.id = $1 AND app.workspace_id = $2",
+            id,
+            &w_id
+        )
+        .fetch_optional(&db)
+        .await?;
+        // Deleting an app leaves its bundle behind, with no app left to say whose it was.
+        let Some(app) = app else {
+            return Err(Error::NotFound("App not found".to_string()));
+        };
+        if app.mode.as_deref() == Some(ExecutionMode::Anonymous.as_str()) {
+            let readable = match opt_authed.as_ref() {
+                Some(authed) => {
+                    let mut tx = user_db.begin(authed).await?;
+                    let visible = sqlx::query_scalar!(
+                        "SELECT EXISTS(SELECT 1 FROM app WHERE id = $1 AND workspace_id = $2)",
+                        app.id,
+                        &w_id
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    visible.unwrap_or(false)
+                }
+                None => false,
+            };
+            if !readable {
+                return Err(Error::NotFound("App not found".to_string()));
+            }
+        }
+    }
 
     let file_type = splitted.next().unwrap_or("");
 
@@ -1604,6 +1652,10 @@ async fn get_public_app_by_secret(
     }
 
     let policy = serde_json::from_str::<Policy>(app.policy.0.get()).map_err(to_anyhow)?;
+    crate::public_app_layer::refuse_anonymous_app_off_public_domain(matches!(
+        policy.execution_mode(),
+        ExecutionMode::Anonymous
+    ))?;
 
     authorize_app_viewer(
         policy.execution_mode(),
@@ -1769,9 +1821,15 @@ async fn mint_viewer_derived_token(
     w_id: &str,
     authed: &ApiAuthed,
     viewer_token: Option<&str>,
-    token_config: NewToken,
+    mut token_config: NewToken,
     job_id: Option<uuid::Uuid>,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
+    if let Some(viewer_token) = viewer_token {
+        token_config.expiration = windmill_api_auth::expiry_within(
+            token_config.expiration,
+            windmill_api_auth::caller_credential_expiry(db, authed, viewer_token).await?,
+        );
+    }
     let requested_exp = token_config
         .expiration
         .ok_or_else(|| Error::internal_err("viewer-derived token without expiry".to_string()))?;
@@ -2002,6 +2060,7 @@ pub async fn build_embed_token_response(
         viewer_email,
         trust_prompt,
         icon,
+        moved_to: None,
     })
 }
 
@@ -2101,7 +2160,7 @@ pub struct EmbedTokenQuery {
     pub isolate: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct EmbedTokenResponse {
     /// Narrowly-scoped token for the iframe. `None` for fully anonymous access
     /// (the iframe then calls the public endpoints anonymously).
@@ -2145,6 +2204,10 @@ pub struct EmbedTokenResponse {
     /// The app's icon, an image with its data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
+    /// The domain this anonymous app moved to, when asked for off it: the response then carries
+    /// nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2255,6 +2318,7 @@ pub async fn mint_app_embed_token(
         viewer_email: None,
         trust_prompt: None,
         icon: None,
+        moved_to: None,
     })
 }
 
@@ -2335,6 +2399,11 @@ async fn get_app_embed_token(
     // whose stored policy predates newer required fields must still resolve to
     // its (unsandboxed) render here rather than erroring out of the viewer.
     let policy = parse_embed_policy(&policy_str)?;
+    if let Some(resp) =
+        crate::public_app_layer::anonymous_app_moved(policy.anonymous_execution, id)?
+    {
+        return Ok(Json(resp));
+    }
 
     let authed_for_token = if policy.anonymous_execution {
         // Anonymous app: still mint a scoped token if the viewer happens to be
@@ -2802,19 +2871,19 @@ pub(crate) async fn validate_operator_composed_app(
     let referenced = check_operator_composed_app(write, raw_app, value, policy)?;
     // A Hub path has no workspace row to be readable in: it is held to the rule for naming one.
     let mut in_workspace = Vec::with_capacity(referenced.len());
+    let mut hub_runnables = vec![];
     for (kind, path) in referenced {
         if kind != AppRunnableKind::Agent {
             let runnable = RunnableRef::from_path(&path, kind == AppRunnableKind::Flow)?;
             if runnable.path().starts_with("hub/") {
-                windmill_api_auth::composed::check_builder_can_name_hub(
-                    &runnable, authed, db, w_id,
-                )
-                .await?;
+                hub_runnables.push(runnable);
                 continue;
             }
         }
         in_workspace.push((kind, path));
     }
+    windmill_api_auth::composed::check_builder_can_name_hub(&hub_runnables, authed, db, w_id)
+        .await?;
     require_runnables_readable(authed, db, user_db, w_id, in_workspace).await
 }
 
@@ -5713,7 +5782,26 @@ async fn execute_component(
             // flow or script:
             (Some(runnable), None, None) => {
                 let viewer = match opt_authed.as_ref() {
-                    Some(viewer) if caller_named_path => Some(viewer.to_authed_ref()),
+                    Some(viewer) if caller_named_path => {
+                        // `apps:run:<app>` covers what the app declares. A runnable the caller
+                        // names is a direct run, scoped as `/jobs/run/p` scopes it; an embed
+                        // token stands for the app's own code and runs only what it declares.
+                        if windmill_api_auth::scopes::has_app_embed_sentinel(
+                            viewer.scopes.as_deref(),
+                        ) {
+                            return Err(Error::NotAuthorized(format!(
+                                "{} is not declared by this app",
+                                runnable.path()
+                            )));
+                        }
+                        let kind = if runnable.is_flow() {
+                            "flows"
+                        } else {
+                            "scripts"
+                        };
+                        check_scopes(viewer, || format!("jobs:run:{kind}:{}", runnable.path()))?;
+                        Some(viewer.to_authed_ref())
+                    }
                     None if caller_named_path => {
                         return Err(Error::NotAuthorized(
                             "Required to be authed in viewer mode".to_string(),

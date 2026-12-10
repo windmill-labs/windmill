@@ -15,7 +15,9 @@ export function isCloudHosted(): boolean {
 	) {
 		return true
 	}
-	return globalThis.window?.location?.hostname == 'app.windmill.dev'
+	const hostname = globalThis.window?.location?.hostname
+	// wmill.app is where the cloud serves anonymous apps.
+	return hostname == 'app.windmill.dev' || hostname == 'wmill.app'
 }
 
 // On the managed cloud, the public demo workspace is kept clean and consistent by

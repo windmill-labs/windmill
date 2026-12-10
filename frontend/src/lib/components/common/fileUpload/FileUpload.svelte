@@ -6,6 +6,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import { AppService, HelpersService } from '$lib/gen'
 	import { OpenAPI } from '$lib/gen/core/OpenAPI'
+	import { apiPath } from '$lib/apiPathParams'
 	import { writable, type Writable } from 'svelte/store'
 	import { Ban, CheckCheck, FileWarning, Files, RefreshCcw, Trash, XIcon } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -328,10 +329,10 @@
 				xhr?.open(
 					'POST',
 					appPath
-						? `/api/w/${
+						? apiPath`/api/w/${
 								workspace ?? $operatingWorkspace
 							}/apps_u/upload_s3_file/${appPath}?${params.toString()}`
-						: `/api/w/${
+						: apiPath`/api/w/${
 								workspace ?? $operatingWorkspace
 							}/job_helpers/upload_s3_file?${params.toString()}`,
 					true

@@ -13,8 +13,8 @@ use windmill_audit::{audit_oss::audit_log, ActionKind};
 use windmill_common::{
     error::{Error, JsonResult, Result},
     roles::{
-        self, instance_roles, load_role_overrides, EffectiveRole, McpRoleSetting, RoleCapabilities,
-        RoleOverrides, RoleSource, OPERATOR_ROLE,
+        self, instance_roles, load_role_overrides, EffectiveRole, HubAllowance, McpRoleSetting,
+        RoleCapabilities, RoleOverrides, RoleSource, OPERATOR_ROLE,
     },
     utils::require_admin,
     DB,
@@ -33,6 +33,8 @@ struct WorkspaceRoles {
     overrides: RoleOverrides,
     /// The instance's own MCP limit per role: `roles` has it replaced by this workspace's setting.
     instance_mcp: HashMap<String, McpRoleSetting>,
+    /// The instance's own Hub list per role: `roles` has it replaced by this workspace's.
+    instance_hub: HashMap<String, HubAllowance>,
     /// Whether this workspace may add roles of its own.
     custom_roles_enabled: bool,
     /// The caller's role, `None` for a caller with no membership (a superadmin, a guest).
@@ -62,15 +64,20 @@ async fn list_roles(
         Some(role) => roles::role_capabilities_by_name(&db, &w_id, role).await?,
         None => roles::RoleCapabilities::NONE,
     };
-    let instance_mcp = instance_roles(&db)
-        .await?
+    let instance = instance_roles(&db).await?;
+    let instance_mcp = instance
         .iter()
         .filter_map(|r| Some((r.name.clone(), r.mcp_limit()?.clone())))
+        .collect();
+    let instance_hub = instance
+        .iter()
+        .filter_map(|r| Some((r.name.clone(), r.hub.clone()?)))
         .collect();
     Ok(Json(WorkspaceRoles {
         roles: roles.as_ref().clone(),
         overrides,
         instance_mcp,
+        instance_hub,
         custom_roles_enabled: roles::custom_roles_enabled(),
         my_role,
         my_capabilities,

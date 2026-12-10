@@ -212,7 +212,7 @@
 		// particular stays editable behind it, and the account records what the grant
 		// was actually asked for: a mismatch there breaks the refresh, not the connect.
 		pending = { ...target(), client, scopes: [...scopes] }
-		const connectUrl = new URL(`/api/oauth/connect/${client}`, window.location.origin)
+		const connectUrl = new URL(`/api/oauth/connect/${encodeURIComponent(client)}`, window.location.origin)
 		connectUrl.searchParams.set('scopes', pending.scopes.join('+'))
 		popup = window.open(connectUrl.toString(), '_blank', 'popup=true')
 		if (!popup) {

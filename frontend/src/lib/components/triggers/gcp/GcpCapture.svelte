@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import type { CaptureInfo } from '../CaptureSection.svelte'
 	import CaptureSection from '../CaptureSection.svelte'
 	import { Url } from '$lib/components/common'
@@ -31,7 +32,7 @@
 		if (!captureInfo) {
 			return
 		}
-		return `${window.location.origin}/api/w/${$operatingWorkspace}/capture_u/gcp/${
+		return `${window.location.origin}/api/w/${encodePathParam('workspace', $operatingWorkspace ?? '')}/capture_u/gcp/${
 			captureInfo.isFlow ? 'flow' : 'script'
 		}/${captureInfo.path}`
 	}

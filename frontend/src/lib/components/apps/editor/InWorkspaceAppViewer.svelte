@@ -40,6 +40,7 @@
 		type AppIcon
 	} from '$lib/components/apps/appIcon'
 	import { resetFavicon, setFavicon } from '$lib/favicon'
+	import { appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 
 	let {
 		workspace,
@@ -263,7 +264,7 @@
 			}
 			// Built from this viewer's workspace rather than the navigation one, like everything
 			// else here: the two differ inside a session's preview panel.
-			const url = `${window.location.origin}/public/${workspace}/${secret}`
+			const url = secretUrlOf(workspace, secret, appLinkOrigin(executionMode === 'anonymous'))
 			if (tab) tab.location.href = url
 			else sendUserToast('Allow pop-ups for this site to open the app’s public url', true)
 		} catch (e: any) {

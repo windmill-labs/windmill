@@ -495,6 +495,7 @@ struct TopHubScriptsQuery {
     limit: Option<i64>,
     app: Option<String>,
     kind: Option<String>,
+    allowed: Option<String>,
 }
 
 async fn get_top_hub_scripts(
@@ -510,6 +511,9 @@ async fn get_top_hub_scripts(
     }
     if let Some(query_kind) = query.kind {
         query_params.push(("kind", query_kind.to_string().clone()));
+    }
+    if let Some(allowed) = query.allowed {
+        query_params.push(("allowed", allowed));
     }
 
     let (status_code, headers, response) = query_elems_from_hub(

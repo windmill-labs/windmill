@@ -3301,6 +3301,14 @@ async fn refresh_token(
             ));
         }
     }
+    // Only a session renews into a session: any other token keeps the expiry it was given.
+    if !authed.is_session_token {
+        return Err(Error::BadRequest(
+            "This token is not a session and cannot be refreshed: create a token with the \
+             expiry you need instead"
+                .to_string(),
+        ));
+    }
     let t_hash = windmill_common::auth::hash_token(&token);
     // Only a live, non-impersonation row may be exchanged for a session: an impersonation must
     // end at its 24h expiry, not become a renewable service-account session billed as active.
@@ -3659,6 +3667,7 @@ async fn create_token(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Tokened { token }: Tokened,
     Json(mut token_config): Json<NewToken>,
 ) -> Result<(StatusCode, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
@@ -3698,13 +3707,23 @@ async fn create_token(
         ));
     }
 
-    token_config.expiration = cap_token_expiration(
-        &db,
-        &authed.email,
-        token_config.workspace_id.as_deref(),
-        token_config.expiration,
-    )
-    .await?;
+    // A session acts as its user, who may create tokens outliving it; any other token's
+    // tokens expire no later than it does.
+    let caller_expiry = if authed.is_session_token {
+        None
+    } else {
+        windmill_api_auth::caller_credential_expiry(&db, &authed, &token).await?
+    };
+    token_config.expiration = windmill_api_auth::expiry_within(
+        cap_token_expiration(
+            &db,
+            &authed.email,
+            token_config.workspace_id.as_deref(),
+            token_config.expiration,
+        )
+        .await?,
+        caller_expiry,
+    );
 
     let mut tx = db.begin().await?;
 
