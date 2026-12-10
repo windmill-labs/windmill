@@ -706,7 +706,7 @@
 							<div class="h-full overflow-auto">
 								<ModulePreview
 									mod={agentModule as FlowModule}
-									schema={flowLocalAgentSchema(schema)}
+									schema={withMcpInputs(flowLocalAgentSchema(schema), mcpInputs)}
 									pickableProperties={stepPropPicker?.pickableProperties}
 									runInputKeys={AGENT_EDITOR_RUN_INPUTS}
 									bind:testJob

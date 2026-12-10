@@ -90,9 +90,8 @@ export function unwireMcpInput(
 	const t = inputTransforms[input]
 	if (t?.type !== 'javascript' || t.expr !== expr) return
 	delete inputTransforms[input]
-	const used = new RegExp(
-		`flow_input\\s*(\\.\\s*${input}\\b|\\[\\s*\\\\?["'\`]${input}\\\\?["'\`])`
-	)
+	// Any access to the input (`.x`, `?.x`, `["x"]`, `?.['x']`) keeps it.
+	const used = new RegExp(`flow_input[\\s?.\\[\\\\"'\`]*${input}\\b`)
 	if (used.test(JSON.stringify(flow.value?.modules ?? []))) return
 	const schema = flow.schema
 	if (schema?.properties?.[input]?.format !== 'resource-mcp') return

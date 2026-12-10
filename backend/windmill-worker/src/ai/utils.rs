@@ -913,6 +913,27 @@ pub fn any_tool_needs_previous_result(tools: &[Tool]) -> bool {
 mod tests {
     use super::*;
 
+    /// A passed server is used only as the resolved object the caller could read: an unresolved
+    /// path or a missing value must fail rather than fall back to the tool's own resource.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn passed_mcp_resource_takes_only_a_resolved_object() {
+        let input = || "gh_mcp".to_string();
+        let (resource, token) = passed_mcp_resource(
+            input(),
+            Some(serde_json::json!({"name": "alice", "url": "https://x", "token": "t"})),
+        )
+        .unwrap();
+        assert_eq!(
+            (resource.name.as_str(), token.as_deref()),
+            ("gh_mcp", Some("t"))
+        );
+        let unresolved = serde_json::json!("The following resource reference was not resolved");
+        assert!(passed_mcp_resource(input(), Some(unresolved)).is_err());
+        assert!(passed_mcp_resource(input(), None).is_err());
+        assert!(passed_mcp_resource(input(), Some(serde_json::json!(""))).is_err());
+    }
+
     /// A tool's schema sits in the prompt prefix the provider caches on, so the
     /// parameters left for the model must keep their order on every run.
     #[test]

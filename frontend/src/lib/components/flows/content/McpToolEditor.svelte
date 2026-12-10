@@ -107,26 +107,41 @@
 		}
 	})
 
-	/** Takes the server from a step input, wired to a flow input of the same name, so each person
-	 *  running the agent passes their own. The step is the one holding this tool, nested agents
-	 *  aside: their inputs are filled by the agent using them. */
-	function setPassed(on: boolean) {
-		const flowStore = flowEditorContext?.flowStore
-		const owner = getAllModules(flowStore?.val?.value?.modules ?? []).find(
+	const flowStore = flowEditorContext?.flowStore
+	let allModules = $derived(getAllModules(flowStore?.val?.value?.modules ?? []))
+	let owner = $derived(
+		allModules.find(
 			(m) => m.value.type === 'aiagent' && m.value.tools?.some((t) => t.id === tool.id)
 		)
+	)
+	// A nested agent's inputs are filled by the model of the agent using it, which cannot pass a
+	// resource, so only a step's own MCP tools can take their server per run.
+	let nested = $derived(
+		!!owner &&
+			allModules.some(
+				(m) => m.value.type === 'aiagent' && m.value.tools?.some((t) => t.id === owner!.id)
+			)
+	)
+
+	/** Takes the server from a step input, wired to a flow input of the same name, so each person
+	 *  running the agent passes their own. */
+	function setPassed(on: boolean) {
+		const agent = owner?.value.type === 'aiagent' ? owner.value : undefined
 		if (!on) {
-			if (tool.value.input && flowStore && owner?.value.type === 'aiagent') {
-				unwireMcpInput(flowStore.val, owner.value.input_transforms, tool.value.input)
+			if (tool.value.input && flowStore && agent) {
+				unwireMcpInput(flowStore.val, agent.input_transforms, tool.value.input)
 			}
 			delete tool.value.input
 			return
 		}
-		const taken = owner?.value.type === 'aiagent' ? mcpPassedInputs(owner.value.tools) : []
+		const taken = [
+			...mcpPassedInputs(agent?.tools),
+			...Object.keys(flowStore?.val?.schema?.properties ?? {})
+		]
 		tool.value.input = mcpInputName(tool.value.resource_path, taken)
 		logFeatureUsage('ai_agent', 'mcp_per_user')
-		if (flowStore && owner?.value.type === 'aiagent') {
-			wireMcpInputs(flowStore.val, owner.value.input_transforms, [tool])
+		if (flowStore && agent) {
+			wireMcpInputs(flowStore.val, agent.input_transforms, [tool])
 		}
 	}
 
@@ -161,25 +176,27 @@
 		{/if}
 
 		{#if resourcePath?.length > 0}
-			<div class="flex flex-col gap-1">
-				<Toggle
-					size="xs"
-					textClass="text-xs font-normal text-primary"
-					disabled={noEditor}
-					bind:checked={() => !!tool.value.input, setPassed}
-					options={{
-						right: 'Each user connects their own server',
-						rightTooltip:
-							'Runs take the MCP server as an input, so whoever runs the agent acts with their own credentials. The resource above only lists the tools here.'
-					}}
-				/>
-				{#if tool.value.input}
-					<span class="text-2xs text-secondary">
-						Passed in the input <code>{tool.value.input}</code>, which the run form and the chat ask
-						for.
-					</span>
-				{/if}
-			</div>
+			{#if !nested || tool.value.input}
+				<div class="flex flex-col gap-1">
+					<Toggle
+						size="xs"
+						textClass="text-xs font-normal text-primary"
+						disabled={noEditor}
+						bind:checked={() => !!tool.value.input, setPassed}
+						options={{
+							right: 'Each user connects their own server',
+							rightTooltip:
+								'Runs take the MCP server as an input, so whoever runs the agent acts with their own credentials. The resource above only lists the tools here.'
+						}}
+					/>
+					{#if tool.value.input}
+						<span class="text-2xs text-secondary">
+							Passed in the input <code>{tool.value.input}</code>, which the run form and the chat
+							ask for.
+						</span>
+					{/if}
+				</div>
+			{/if}
 			<div class="w-full">
 				<Label label="Summary">
 					<input

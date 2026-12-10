@@ -35,7 +35,7 @@ describe('mcpPassedInputs', () => {
 		const shared = {
 			...flow,
 			value: {
-				modules: [{ input_transforms: { x: { type: 'javascript', expr: 'flow_input["gh_mcp"]' } } }]
+				modules: [{ input_transforms: { x: { type: 'javascript', expr: 'flow_input?.gh_mcp' } } }]
 			}
 		}
 		unwireMcpInput(shared, transforms, 'gh_mcp')

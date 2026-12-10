@@ -338,11 +338,12 @@ pub(crate) fn agent_step_flow(
         .iter()
         .filter(|t| t.pointer("/value/tool_type").and_then(|v| v.as_str()) == Some("mcp"))
         .filter_map(|t| t.pointer("/value/input")?.as_str())
-        .filter(|i| windmill_common::variables::is_valid_js_identifier(i))
     {
+        // Bracket access, so a name set through the API that is no identifier still resolves.
+        let expr = format!("flow_input[{}]", serde_json::Value::from(input));
         input_transforms.insert(
             input.to_string(),
-            serde_json::json!({ "type": "javascript", "expr": format!("flow_input.{input}") }),
+            serde_json::json!({ "type": "javascript", "expr": expr }),
         );
     }
     let mut flow = serde_json::json!({
