@@ -4,8 +4,9 @@
 	import Label from '$lib/components/Label.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { upsertSecretVariable } from './secretVariable'
-	import { sameTopDomainOrigin } from '$lib/cookies'
 	import { onDestroy, onMount } from 'svelte'
+	import { connectResultOrigin } from '$lib/cookies'
+	import { clearStoredOAuthResults, listenOAuthChannel, newOAuthChannel } from '$lib/oauthChannel'
 
 	interface Props {
 		/** Carries the workspace the connection was created in: a popup outlives a
@@ -67,7 +68,11 @@
 		const url = new URL(`/api/mcp/oauth/start`, window.location.origin)
 		url.searchParams.set('mcp_server_url', serverUrl)
 		url.searchParams.set('scopes', selectedScopes.join(','))
+		const channel = newOAuthChannel()
+		url.searchParams.set('channel', channel)
+		url.searchParams.set('opener', window.location.origin)
 
+		cleanup()
 		popup = window.open(url.toString(), '_blank', 'popup=true')
 		if (!popup) {
 			pending = undefined
@@ -76,49 +81,42 @@
 		}
 
 		window.addEventListener('message', handleOAuthMessage)
-		window.addEventListener('storage', handleStorageEvent)
+		closeResultChannel = listenOAuthChannel(channel, handleResult)
 		status = 'connecting'
 	}
 
+	// Where the callback answers when the provider severed the popup's `window.opener`;
+	// named for this connect only.
+	let closeResultChannel: (() => void) | undefined = undefined
+
 	function handleOAuthMessage(event: MessageEvent) {
-		if (!sameTopDomainOrigin(event.origin, window.location.origin)) return
+		if (!connectResultOrigin(event.origin, window.location.origin)) return
 
 		// Every connector on the page hears this, so one only takes the completion
 		// for the window it opened — both ways: another connector's completion must
 		// not be taken as ours, nor its failure tear this one down mid-flight.
 		if (event.source !== popup) return
-		if (event.data.type === 'MCP_CONNECTED') {
-			if (event.data.mcp_server_url !== pending?.serverUrl) return
+		handleResult(event.data)
+	}
+
+	function handleResult(data: any) {
+		if (data?.type === 'MCP_CONNECTED') {
+			if (data.mcp_server_url !== pending?.serverUrl) return
 			cleanup()
-			createMcpResource(event.data)
-		} else if (event.data.type === 'MCP_ERROR') {
+			createMcpResource(data)
+		} else if (data?.type === 'MCP_ERROR') {
 			cleanup()
 			pending = undefined
 			popup = null
-			error = event.data.error
+			error = data.error
 			status = 'discovered'
-		}
-	}
-
-	function handleStorageEvent(event: StorageEvent) {
-		if (event.key === 'mcp-oauth-callback') {
-			try {
-				const data = JSON.parse(event.newValue || '{}')
-				if (data.type === 'MCP_CONNECTED') {
-					if (data.mcp_server_url !== pending?.serverUrl) return
-					cleanup()
-					localStorage.removeItem('mcp-oauth-callback')
-					createMcpResource(data)
-				}
-			} catch (e) {
-				console.error('Error parsing MCP OAuth callback', e)
-			}
 		}
 	}
 
 	function cleanup() {
 		window.removeEventListener('message', handleOAuthMessage)
-		window.removeEventListener('storage', handleStorageEvent)
+		closeResultChannel?.()
+		closeResultChannel = undefined
 	}
 
 	async function createMcpResource(data: {
@@ -181,7 +179,10 @@
 		return status === 'connecting'
 	}
 
-	onMount(discoverOAuth)
+	onMount(() => {
+		clearStoredOAuthResults()
+		discoverOAuth()
+	})
 
 	onDestroy(() => {
 		destroyed = true

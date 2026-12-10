@@ -618,9 +618,12 @@
 		}
 	})
 
-	function popupListener(event) {
+	// The window the login was opened in: only its callback page may complete it.
+	let loginPopup: Window | null = null
+
+	function popupListener(event: MessageEvent) {
 		let data = event.data
-		// console.log('popupListener', data, event.origin, window.location.origin)
+		if (event.source !== loginPopup) return
 		if (!sameTopDomainOrigin(event.origin, window.location.origin)) {
 			console.log('popupListener from different origin', event.origin, window.location.origin)
 			return
@@ -718,6 +721,7 @@
 			window.addEventListener('message', popupListener)
 			window.addEventListener('storage', handleStorageEvent)
 			const win = window.open(url, '_blank', 'popup')
+			loginPopup = win
 			if (!win) {
 				window.removeEventListener('message', popupListener)
 				window.removeEventListener('storage', handleStorageEvent)
