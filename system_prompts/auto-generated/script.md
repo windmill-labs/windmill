@@ -2437,7 +2437,7 @@ def get_id_token(audience: str, expires_in: int | None = None) -> str
 #     >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
-def get_ai_settings_connection(provider: str, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
 
 # Get the status of a job.
 # 
