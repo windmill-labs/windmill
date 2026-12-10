@@ -11,9 +11,10 @@ use windmill_common::workspaces::WM_FORK_PREFIX;
 
 pub(crate) const TOOLS: &[&str] = &["create_fork", "delete_fork"];
 
-/// How long `create_fork` waits for a fork created in the background. Without data table copies
-/// it takes seconds; past this the model is told it is still being created.
-const CREATION_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long `create_fork` waits for a fork created in the background, then tells the model it is
+/// still being created. Kept under the 60s after which the MCP SDKs' clients give up on a call by
+/// default, or that answer would never reach them.
+const CREATION_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
     if ctx.access != SessionAccess::Full {
@@ -151,13 +152,33 @@ async fn wait_for_creation(
 }
 
 /// Deletes the workspace the call is in, which must be a fork. A dev workspace is left out: it is
-/// a lasting environment, and deleting it unlocks its parent.
+/// a lasting environment, and deleting it unlocks its parent. Its id may carry the fork prefix, so
+/// only its own flag tells it apart.
 async fn delete_fork(ctx: &Ctx<'_>) -> ToolResult {
     if !ctx.w_id.starts_with(WM_FORK_PREFIX) {
         return Err(format!(
             "\"{}\" is not a fork: delete_fork deletes only a workspace whose id starts with \"{WM_FORK_PREFIX}\". Pass the fork's id as workspace_id.",
             ctx.w_id
         ));
+    }
+    let mine = ctx.get("/workspaces/users").await?;
+    let this = array(mine.get("workspaces"))
+        .iter()
+        .find(|w| w.get("id").and_then(Value::as_str) == Some(ctx.w_id));
+    match this {
+        Some(w) if w.get("is_dev_workspace") == Some(&Value::Bool(false)) => {}
+        Some(_) => {
+            return Err(format!(
+                "\"{}\" is a dev workspace, not a temporary fork: delete it from Windmill if it is meant to go.",
+                ctx.w_id
+            ))
+        }
+        None => {
+            return Err(format!(
+                "\"{}\" is not one of your workspaces: delete it from Windmill if it is meant to go.",
+                ctx.w_id
+            ))
+        }
     }
     let answer = ctx
         .delete(&format!(
