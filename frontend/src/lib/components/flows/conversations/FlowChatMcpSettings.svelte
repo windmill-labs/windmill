@@ -4,7 +4,7 @@
 	import { userStore } from '$lib/stores'
 	import { base } from '$app/paths'
 	import type { Item } from '$lib/utils'
-	import { Plug, Plus, Check } from 'lucide-svelte'
+	import { Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
 	import { resource } from 'runed'
 	import { twMerge } from 'tailwind-merge'
 	import { preferredMcpResource } from '../mcpPassedInputs'
@@ -12,12 +12,14 @@
 	interface Props {
 		/** The flow inputs a person passes their own MCP server in. */
 		inputs: string[]
+		/** What to call each input's server, such as the tool's name. */
+		labels: Record<string, string>
 		values: Record<string, any>
 		setValue: (name: string, value: any) => void
 		workspace?: string
 	}
 
-	let { inputs, values, setValue, workspace }: Props = $props()
+	let { inputs, labels, values, setValue, workspace }: Props = $props()
 
 	const servers = resource(
 		() => workspace,
@@ -63,22 +65,33 @@
 	}
 </script>
 
-{#each inputs as name (name)}
-	{@const path = pathOf(values[name])}
-	<DropdownV2 items={() => items(name)} placement="top-start" triggerLabel="MCP server for {name}">
-		{#snippet buttonReplacement()}
-			<span
-				class={twMerge(
-					'flex items-center gap-1 h-5 px-1.5 rounded text-2xs',
-					path
-						? 'text-secondary hover:bg-surface-hover'
-						: 'text-yellow-700 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-900/30'
-				)}
-			>
-				<Plug size={12} />
-				{#if inputs.length > 1}<span class="text-tertiary">{name}:</span>{/if}
-				<span class="truncate max-w-48">{path ?? 'Pick your MCP server'}</span>
-			</span>
-		{/snippet}
-	</DropdownV2>
-{/each}
+<div class="flex flex-wrap gap-1.5 px-1 pb-1.5">
+	{#each inputs as name (name)}
+		{@const path = pathOf(values[name])}
+		<DropdownV2
+			items={() => items(name)}
+			placement="top-start"
+			triggerLabel="{labels[name]} MCP server"
+		>
+			{#snippet buttonReplacement()}
+				<span
+					class={twMerge(
+						'flex items-center gap-1.5 h-6 px-2 rounded-md border text-xs',
+						path
+							? 'border-border-light text-primary hover:bg-surface-hover'
+							: 'border-yellow-300 dark:border-yellow-700 bg-yellow-50 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-300 font-medium'
+					)}
+				>
+					<Plug size={13} />
+					{#if path}
+						<span class="text-secondary">{labels[name]}</span>
+						<span class="font-medium truncate max-w-56">{path}</span>
+						<ChevronDown size={12} class="text-hint" />
+					{:else}
+						<span>{labels[name]}: pick your server</span>
+					{/if}
+				</span>
+			{/snippet}
+		</DropdownV2>
+	{/each}
+</div>

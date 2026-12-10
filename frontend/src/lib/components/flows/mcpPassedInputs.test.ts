@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
 	mcpInputExpr,
+	mcpInputLabel,
 	mcpInputName,
 	preferredMcpResource,
 	unwireMcpInput,
@@ -14,6 +15,11 @@ describe('mcpPassedInputs', () => {
 		expect(mcpInputName('u/a/github_mcp', ['github_mcp'])).toBe('github_mcp_2')
 		expect(mcpInputName('u/a/memory_id', [])).toBe('memory_id_mcp')
 		expect(mcpInputExpr('gh_mcp')).toBe('flow_input.gh_mcp')
+		const modules = [
+			{ value: { tools: [{ summary: 'GitHub', value: { tool_type: 'mcp', input: 'gh_mcp' } }] } }
+		]
+		expect(mcpInputLabel(modules, 'gh_mcp')).toBe('GitHub')
+		expect(mcpInputLabel(modules, 'linear_mcp')).toBe('Linear')
 		expect(mcpInputExpr('github-mcp')).toBe('flow_input["github-mcp"]')
 	})
 

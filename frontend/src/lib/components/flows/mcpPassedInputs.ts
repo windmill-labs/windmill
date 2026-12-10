@@ -57,6 +57,19 @@ export function mcpSchemaInputs(schema: Record<string, any> | undefined): string
 		.map(([name]) => name)
 }
 
+/** What to call the server of `input`: the summary of the MCP tool reading it, else the input's
+ *  name without its `_mcp` suffix. A linked agent's tools are not in `modules`, hence the name. */
+export function mcpInputLabel(modules: readonly { value?: any }[] | undefined, input: string): string {
+	for (const m of modules ?? []) {
+		const tool = (m.value?.tools ?? []).find(
+			(t: any) => t?.value?.tool_type === 'mcp' && t.value.input === input && t.summary
+		)
+		if (tool) return tool.summary
+	}
+	const name = input.replace(/_mcp$/, '').replace(/_/g, ' ')
+	return name.charAt(0).toUpperCase() + name.slice(1)
+}
+
 /**
  * The MCP server to preselect for `username` in `input`: one of their own, the one named like the
  * input first (it is named after the author's server). Anyone else's could carry another person's
