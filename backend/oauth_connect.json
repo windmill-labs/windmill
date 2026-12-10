@@ -467,6 +467,10 @@
   },
   "zoho_crm": {
     "req_body_auth": true,
+    "connect_fields": {
+      "api_domain": "token.api_domain"
+    },
+    "resource_fields": ["api_domain"],
     "extra_params": {
       "access_type": "offline",
       "prompt": "consent"
@@ -514,15 +518,15 @@
         "ZohoCRM.modules.ALL",
         "ZohoCRM.settings.modules.READ",
         "ZohoCRM.settings.fields.READ"
-      ],
-      "resource_mapping": {
-        "api_domain": "https://www.zohoapis.{instance}"
-      }
+      ]
     }
   },
   "zoho_books": {
     "req_body_auth": true,
-    "resource_fields": ["organization_id"],
+    "connect_fields": {
+      "api_domain": "token.api_domain"
+    },
+    "resource_fields": ["api_domain", "organization_id"],
     "extra_params": {
       "access_type": "offline",
       "prompt": "consent"
@@ -574,10 +578,7 @@
       "req_body_auth": true,
       "scopes": [
         "ZohoBooks.fullaccess.all"
-      ],
-      "resource_mapping": {
-        "api_domain": "https://www.zohoapis.{instance}"
-      }
+      ]
     }
   },
   "snowflake_oauth": {
