@@ -88,7 +88,8 @@
 		branchesLoading = true
 		let loaded: ForkBranch[] = []
 		try {
-			const repos = await GitSyncService.listForkPullRequests({ workspace })
+			// Fresh: a cached "merged" could hide a request opened since, which deleting would close.
+			const repos = await GitSyncService.listForkPullRequests({ workspace, fresh: true })
 			loaded = repos.map((r) => ({
 				repo: r.git_repo_resource_path,
 				branch: r.branch,

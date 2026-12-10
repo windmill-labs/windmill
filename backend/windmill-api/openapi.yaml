@@ -3869,12 +3869,19 @@ paths:
       description: >-
         For each git-sync repository of this fork or dev workspace that Windmill
         holds a credential for, the pull/merge requests whose head is the branch
-        the workspace deploys to, in any state, most recently updated first.
-        Empty for a workspace that is neither a fork nor a dev workspace.
-        Operators are refused.
+        the workspace deploys to: every open one, then the most recently
+        updated of any state. Empty for a workspace that is neither a fork nor
+        a dev workspace. Operators are refused. Answers are cached per
+        workspace for a few minutes unless `fresh` is set.
       operationId: listForkPullRequests
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
+        - name: fresh
+          description: ask the git host now rather than serve a cached answer
+          in: query
+          required: false
+          schema:
+            type: boolean
       responses:
         "200":
           description: the fork's pull requests, per repository
