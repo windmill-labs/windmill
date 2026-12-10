@@ -50,17 +50,24 @@ export function useSessionDraftCounts(getSessions: () => Session[]) {
 	})
 
 	$effect(() => {
+		// Returning to a tab fires both focus and visibilitychange: one read covers them.
+		let pending: ReturnType<typeof setTimeout> | undefined
 		const bump = () => {
-			if (document.visibilityState === 'visible') generation++
+			if (document.visibilityState !== 'visible' || pending) return
+			pending = setTimeout(() => {
+				pending = undefined
+				generation++
+			}, 300)
 		}
 		window.addEventListener('focus', bump)
 		document.addEventListener('visibilitychange', bump)
 		// Autosaves fire on every edit: only a draft the list lacks changes a count.
 		const off = UserDraftDbSyncer.onAnySaved((e) => {
 			const list = lists.get(e.workspace)
-			if (list && !list.some((d) => d.kind === e.itemKind && d.path === e.path)) generation++
+			if (list && !list.some((d) => d.kind === e.itemKind && d.path === e.path)) bump()
 		})
 		return () => {
+			clearTimeout(pending)
 			window.removeEventListener('focus', bump)
 			document.removeEventListener('visibilitychange', bump)
 			off()
