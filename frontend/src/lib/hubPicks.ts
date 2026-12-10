@@ -4,6 +4,7 @@ import { HUB_DEFAULT_KEY, hubAllowance, hubLevel } from '$lib/workspaceRoles'
 import { useRoleCapabilities } from '$lib/operatorWriteRights'
 import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 import { userWorkspaces } from '$lib/stores'
+import { listHubIntegrationNames } from '$lib/components/displayNameLoaders'
 
 export type HubPicks = {
 	/** Whether the user gets the Hub at all. */
@@ -60,6 +61,19 @@ export function shorterAllowed(allowed: string, names: string[]): string {
 	}
 	const other = JSON.stringify(inverted)
 	return other.length < allowed.length ? other : allowed
+}
+
+/** `allowed` as a picker sends it, or as set when the Hub's names fail to load. Pickers still
+ *  filter the results with `allows`: a Hub or search index may predate the filter, and an
+ *  inverted list's `*` admits an integration added since the names were read. */
+export async function sentAllowed(allowed: string | undefined): Promise<string | undefined> {
+	return (
+		allowed &&
+		listHubIntegrationNames().then(
+			(names) => shorterAllowed(allowed, names),
+			() => allowed
+		)
+	)
 }
 
 /** `hubPicks` for the user acting in the operating workspace, from the workspace list its

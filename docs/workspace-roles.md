@@ -77,10 +77,10 @@ and the Hub reports it on each of its versions; a script with no flag can write.
 otherwise, saying which: integration not allowed, script can write but is allowed at read,
 version not approved or not on the Hub, or the Hub unreachable or too old to answer. A role that
 allows nothing refuses without asking. Hub flows stay code-only. The UI offers less than the server
-allows: the flow step, trigger script, error handler and AI agent tool pickers offer the Hub
-scripts the role allows (`frontend/src/lib/hubPicks.ts`), while the "Use pre-made … script"
-panel of a step that has no script yet (`FlowInputs.svelte`), the app and schedule pickers and
-the AI chat (MCP instructions included) still follow `code` alone. Those four pickers send the
+allows: the flow step "+" menu, trigger script, error handler, AI agent tool, "Use pre-made …
+script", app runnable and schedule pickers offer the Hub scripts the role allows
+(`frontend/src/lib/hubPicks.ts`), while the AI chat (MCP instructions included) and the pickers
+that copy a script's code still follow `code` alone. Those pickers send the
 role's list as `allowed` to both sources they list from, which apply it before cutting their
 results, so scripts the role cannot use never push out the ones it can. A list longer than its inverse
 over the Hub's integrations (`*` at write, the others at their own level) is sent inverted
