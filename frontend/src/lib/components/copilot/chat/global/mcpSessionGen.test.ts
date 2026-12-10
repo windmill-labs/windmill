@@ -26,6 +26,7 @@ import { renderPromptTemplate } from './promptTemplate'
 import type { AuthorLevel, ScriptLang } from '$lib/gen'
 import { FULL_CAPABILITIES } from '$lib/roleCapabilities'
 import { capabilitiesForRole } from './sessionAccess'
+import { picksScripts } from '$lib/workspaceRoles'
 import { USE_MODE_ACCESS } from '../sessionCapabilities'
 import {
 	BUILDER_FRAMEWORK_TEMPLATES,
@@ -252,13 +253,18 @@ function profiles(): [key: string, extra: PromptOpts][] {
 								if (!code && (flows === 'full' || apps === 'full')) continue
 								// An admin holds every capability, so only the full role is reachable.
 								if (isAdmin && JSON.stringify(caps) !== JSON.stringify(FULL_CAPABILITIES)) continue
-								const key = `full:${bit(isAdmin)}${bit(deploy)}:${bit(code)}:${flows}:${apps}:${bit(manage_schedules)}${bit(manage_triggers)}`
-								const access = capabilitiesForRole({
-									isAdmin,
-									deployRulesPass: deploy,
-									capabilities: caps
-								})
-								out.push([key, { access }])
+								// Whether a role without code is allowed some Hub integration, which only one
+								// that picks scripts can be.
+								for (const hub of !code && picksScripts(caps) ? [false, true] : [false]) {
+									const key = `full:${bit(isAdmin)}${bit(deploy)}:${bit(code)}:${flows}:${apps}:${bit(manage_schedules)}${bit(manage_triggers)}:${bit(hub)}`
+									const access = capabilitiesForRole({
+										isAdmin,
+										deployRulesPass: deploy,
+										capabilities: caps,
+										hub: hub ? 'all' : undefined
+									})
+									out.push([key, { access }])
+								}
 							}
 	return out
 }

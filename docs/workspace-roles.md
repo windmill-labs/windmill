@@ -79,8 +79,12 @@ version not approved or not on the Hub, or the Hub unreachable or too old to ans
 allows nothing refuses without asking. Hub flows stay code-only. The UI offers less than the server
 allows: the flow step "+" menu, trigger script, error handler, AI agent tool, "Use pre-made …
 script", app runnable and schedule pickers offer the Hub scripts the role allows
-(`frontend/src/lib/hubPicks.ts`), while the AI chat (MCP instructions included) and the pickers
-that copy a script's code still follow `code` alone. Those pickers send the
+(`frontend/src/lib/hubPicks.ts`), while the pickers that copy a script's code still follow `code`
+alone. The AI chat and the MCP server's `search_hub_scripts`, and the example scripts of
+`get_hub_integration`, return only the scripts the role allows (with `HubAllowance::allows` on the
+server, `hubPicks` in the flow and app chat modes), and their instructions tell such a role it may
+add those: the MCP access profile carries one bit for "allowed some integration", never the list.
+Those pickers send the
 role's list as `allowed` to both sources they list from, which apply it before cutting their
 results, so scripts the role cannot use never push out the ones it can. A list longer than its inverse
 over the Hub's integrations (`*` at write, the others at their own level) is sent inverted

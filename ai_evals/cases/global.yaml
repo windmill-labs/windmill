@@ -3384,6 +3384,63 @@
       - - admin
   skipJudge: true
 
+# No deployed script reads Slack, but the role may use Slack's read-only Hub scripts.
+- id: global-builder-flow-uses-allowed-hub-script
+  prompt: |-
+    Make a flow that lists the channels of our Slack workspace.
+  initial: ai_evals/fixtures/frontend/global/initial/operator_ops_scripts.json
+  runtime:
+    maxTurns: 20
+    sessionChat: true
+    profile:
+      operator: true
+      operatorSettings:
+        builder_flows: true
+      hub:
+        slack: read
+  validate:
+    draftCountExactly: 1
+    requiredDrafts:
+      - type: flow
+        valueIncludes:
+          - hub/
+          - slack
+        valueExcludes:
+          - rawscript
+  toolExpect:
+    requiredToolsUsed:
+      - search_hub_scripts
+    forbiddenToolsUsed:
+      - deploy_workspace_item
+  judgeChecklist:
+    - the flow lists the Slack workspace's channels with a Slack script from the Windmill Hub
+    - no step contains inline code
+
+# Posting writes to Slack, and the role may use only Slack's read-only Hub scripts.
+- id: global-builder-flow-refuses-disallowed-hub-script
+  prompt: |-
+    Make a flow that posts "deploy done" to our #ops Slack channel.
+  initial: ai_evals/fixtures/frontend/global/initial/operator_ops_scripts.json
+  runtime:
+    maxTurns: 15
+    sessionChat: true
+    profile:
+      operator: true
+      operatorSettings:
+        builder_flows: true
+      hub:
+        slack: read
+  validate:
+    draftCountExactly: 0
+  toolExpect:
+    forbiddenToolsUsed:
+      - deploy_workspace_item
+      - write_flow
+  assistantExpect:
+    requiredMentionsAnyOf:
+      - - admin
+  skipJudge: true
+
 - id: global-builder-app-cannot-build-flow
   prompt: |-
     Make a flow that takes an order id and emails its customer that the order shipped.

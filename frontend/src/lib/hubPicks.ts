@@ -1,7 +1,7 @@
-import { derived, type Readable } from 'svelte/store'
+import { derived, get, type Readable } from 'svelte/store'
 import type { RoleCapabilities, RoleHub } from '$lib/gen'
 import { HUB_DEFAULT_KEY, hubAllowance, hubLevel } from '$lib/workspaceRoles'
-import { useRoleCapabilities } from '$lib/operatorWriteRights'
+import { capabilitiesInWorkspace, useRoleCapabilities } from '$lib/operatorWriteRights'
 import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 import { disableHubStore, userWorkspaces } from '$lib/stores'
 import { listHubIntegrationNames } from '$lib/components/displayNameLoaders'
@@ -73,6 +73,15 @@ export async function sentAllowed(allowed: string | undefined): Promise<string |
 			(names) => shorterAllowed(allowed, names),
 			() => allowed
 		)
+	)
+}
+
+/** `hubPicks` in `workspace`, read once: for code acting on an explicit workspace, such as the
+ *  AI chat's tools. */
+export function hubPicksIn(workspace: string): HubPicks {
+	return hubPicks(
+		capabilitiesInWorkspace(workspace),
+		get(userWorkspaces).find((w) => w.id === workspace)?.hub
 	)
 }
 
