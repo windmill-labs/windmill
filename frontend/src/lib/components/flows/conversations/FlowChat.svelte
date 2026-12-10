@@ -12,7 +12,7 @@
 	import FlowConversationsSidebar from './FlowConversationsSidebar.svelte'
 	import FlowChatInterface from './FlowChatInterface.svelte'
 	import { getContext, tick, untrack } from 'svelte'
-	import { afterNavigate, replaceState } from '$app/navigation'
+	import { afterNavigate, goto } from '$app/navigation'
 	import { page } from '$app/state'
 	import type { FlowEditorContext } from '../types'
 	import { ApiError, type FlowModule } from '$lib/gen'
@@ -184,7 +184,7 @@
 		// navigation below follows it instead.
 		const linked = untrack(() => openConversation)
 		if (linked) createdPool.select(linked)
-		takeLinkedMessage(createdPool)
+		untrack(() => takeLinkedMessage(createdPool, linked))
 		listChat = createdList
 		pool = createdPool
 		return () => {
@@ -195,38 +195,48 @@
 		}
 	})
 
-	// Kept past the URL it came from, which drops it so a reload does not send it again. The chat
-	// is rebuilt when the workspace or the license arrives: each rebuild gets it, sent only once.
-	const linkedMessage = untrack(() => openMessage)
-	let linkedSent = false
-	function takeLinkedMessage(created: FlowChatPool<FlowChatViewHost, ComposerAttachment>) {
-		if (!linkedMessage) return
-		const { host } = created.get(created.getState().shownKey)!
-		if (!linkedMessage.send) host.prefill(linkedMessage.text)
-		// Sent once its panel is mounted, which hands it the inputs and model to run with. A send
-		// refused then (no model yet, say) leaves the message in the composer.
+	// The URL drops it once taken, so neither a reload nor a remount takes it again.
+	// ponytail: a pool rebuilt after that (an EE license arriving late on a cold load) shows a new
+	// chat without it; carry it over the rebuild if that race shows up.
+	function takeLinkedMessage(
+		created: FlowChatPool<FlowChatViewHost, ComposerAttachment>,
+		conversationId: string | undefined
+	) {
+		const message = openMessage
+		if (!message) return
+		const { chat, host } = created.get(created.getState().shownKey)!
+		if (!message.send) host.prefill(message.text)
+		// Sent once its panel is mounted, which hands it the inputs and model to run with, and once
+		// a linked conversation's history is in, which would otherwise replace it. A send refused
+		// then (no model yet, say) leaves the message in the composer.
 		else
-			void tick().then(() => {
-				if (pool !== created || linkedSent) return
-				linkedSent = true
-				void host.sendRequest({ instructions: linkedMessage.text })
+			void Promise.all([
+				tick(),
+				conversationId && chat.selectConversation(conversationId).catch(() => {})
+			]).then(() => {
+				if (pool === created) void host.sendRequest({ instructions: message.text })
 			})
-		if (page.url.searchParams.has('message')) {
-			const url = new URL(page.url)
-			url.searchParams.delete('message')
-			url.searchParams.delete('send')
-			replaceState(url, page.state)
-		}
+		const url = new URL(page.url)
+		url.searchParams.delete('message')
+		url.searchParams.delete('send')
+		// Not `replaceState`, which leaves `page.url` as it was for the route to read again.
+		void goto(url, { replaceState: true, keepFocus: true, noScroll: true })
 	}
 
 	// A link to another chat of this flow changes only the query, so the page is not remounted
 	// and the pool stays: it is shown here. Compared with what the panel shows, not with the
 	// link last followed: picking a chat in the panel's own sidebar leaves the query as it was,
 	// and the reader can still link back to it.
-	afterNavigate(() => {
+	afterNavigate((nav) => {
 		const linked = openConversation
-		if (!linked || !pool || linked === poolState?.selectedId) return
-		pool.select(linked)
+		if (!pool) return
+		if (linked && linked !== poolState?.selectedId) pool.select(linked)
+		// A message linked from another page, or on load, is the pool's to take as it is built.
+		// Into a new chat unless the link names one, as when the message opens the page.
+		if (openMessage && nav.type !== 'enter' && nav.from?.url.pathname === nav.to?.url.pathname) {
+			if (!linked) pool.newChat()
+			takeLinkedMessage(pool, linked)
+		}
 	})
 
 	// The panel on screen. Every other panel the pool holds stays mounted behind it.
