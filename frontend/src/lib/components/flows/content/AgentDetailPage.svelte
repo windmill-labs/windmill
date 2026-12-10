@@ -63,8 +63,6 @@
 		onSummary?: (summary: string | undefined) => void
 		/** A chat conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
-		/** A first message for the chat, as a link carries it. */
-		openMessage?: string
 		/** Open the evaluations once the agent is known to be evaluable here, as a link to them asks. */
 		openEvals?: boolean
 	}
@@ -79,7 +77,6 @@
 		onLoadState = undefined,
 		onSummary = undefined,
 		openConversation = undefined,
-		openMessage = undefined,
 		openEvals = false
 	}: Props = $props()
 
@@ -416,7 +413,6 @@
 			onOpenConfig={() => configModal?.open()}
 			onRunStarted={embedded || pendingRun ? runStarted : undefined}
 			{openConversation}
-			{openMessage}
 		>
 			{#snippet chatSidebarFooter({ expanded })}
 				{#if ws}

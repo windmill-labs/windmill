@@ -12,7 +12,7 @@
 	import FlowConversationsSidebar from './FlowConversationsSidebar.svelte'
 	import FlowChatInterface from './FlowChatInterface.svelte'
 	import { getContext, untrack } from 'svelte'
-	import { afterNavigate, goto } from '$app/navigation'
+	import { afterNavigate } from '$app/navigation'
 	import { page } from '$app/state'
 	import type { FlowEditorContext } from '../types'
 	import { ApiError, type FlowModule } from '$lib/gen'
@@ -67,8 +67,6 @@
 		composerSettings?: import('svelte').Snippet
 		/** A conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
-		/** A first message, as a link carries it, put in the composer of the chat shown. */
-		openMessage?: string
 		/** Pinned at the foot of the conversations sidebar. */
 		sidebarFooter?: import('svelte').Snippet<[{ expanded: boolean }]>
 	}
@@ -88,7 +86,6 @@
 		subject = 'flow',
 		composerSettings = undefined,
 		openConversation = undefined,
-		openMessage = undefined,
 		sidebarFooter = undefined
 	}: Props = $props()
 
@@ -111,6 +108,25 @@
 	// wherever the chat is rebuilt below, since this component is reused from one flow to the
 	// next and would otherwise send one flow's settings with another's messages.
 	let inputValues = $state<Record<string, any>>({})
+
+	// The message is the `user_message` input, so a link carries it in the fragment as it carries
+	// any run input, JSON-encoded as the run form writes it (plain text is taken too). Put in the
+	// composer for the reader to send, again in each pool the chat is rebuilt into.
+	$effect(() => {
+		const created = pool
+		const raw = new URLSearchParams(page.url.hash.slice(1)).get('user_message')
+		if (!created || !raw) return
+		let text: unknown = raw
+		try {
+			text = JSON.parse(raw)
+		} catch {}
+		if (typeof text !== 'string' || !text.trim()) return
+		untrack(() => {
+			if (openConversation) created.select(openConversation)
+			else created.newChat()
+			created.get(created.getState().shownKey)!.host.prefill(text)
+		})
+	})
 
 	$effect(() => {
 		const ws = workspace
@@ -179,12 +195,6 @@
 		// navigation below follows it instead.
 		const linked = untrack(() => openConversation)
 		if (linked) createdPool.select(linked)
-		// Kept for the pool rebuilt when the license arrives, by which time the URL has dropped it;
-		// once it is in, no rebuild of this chat needs it.
-		const key = `${ws}:${flowPath}:${linked}`
-		const text = untrack(() => openMessage) ?? (kept?.key === key ? kept.text : undefined)
-		kept = text && !$enterpriseLicense ? { key, text } : undefined
-		if (text) untrack(() => prefillLinked(createdPool, text))
 		listChat = createdList
 		pool = createdPool
 		return () => {
@@ -195,34 +205,14 @@
 		}
 	})
 
-	let kept: { key: string; text: string } | undefined
-	function prefillLinked(
-		created: FlowChatPool<FlowChatViewHost, ComposerAttachment>,
-		text: string
-	) {
-		created.get(created.getState().shownKey)!.host.prefill(text)
-		if (!page.url.searchParams.has('message')) return
-		const url = new URL(page.url)
-		url.searchParams.delete('message')
-		// Not `replaceState`, which leaves `page.url` as it was for the route to read again.
-		void goto(url, { replaceState: true, keepFocus: true, noScroll: true })
-	}
-
 	// A link to another chat of this flow changes only the query, so the page is not remounted
 	// and the pool stays: it is shown here. Compared with what the panel shows, not with the
 	// link last followed: picking a chat in the panel's own sidebar leaves the query as it was,
 	// and the reader can still link back to it.
-	afterNavigate((nav) => {
+	afterNavigate(() => {
 		const linked = openConversation
-		if (!pool) return
-		if (linked && linked !== poolState?.selectedId) pool.select(linked)
-		// A message linked from another page, or on load, is the pool's to take as it is built.
-		// Into a new chat unless the link names one, as when the message opens the page.
-		if (openMessage && nav.type !== 'enter' && nav.from?.url.pathname === nav.to?.url.pathname) {
-			if (!linked) pool.newChat()
-			if (!$enterpriseLicense) kept = { key: `${workspace}:${path}:${linked}`, text: openMessage }
-			prefillLinked(pool, openMessage)
-		}
+		if (!linked || !pool || linked === poolState?.selectedId) return
+		pool.select(linked)
 	})
 
 	// The panel on screen. Every other panel the pool holds stays mounted behind it.

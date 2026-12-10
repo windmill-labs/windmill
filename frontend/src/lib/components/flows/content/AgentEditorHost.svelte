@@ -75,8 +75,6 @@
 		onOpenConfig?: () => void
 		/** A chat conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
-		/** A first message for the chat, as a link carries it. */
-		openMessage?: string
 		/** Takes a view's run once it has started, instead of opening its run page: for a host that
 		 *  is not the app's top-level route (a session tab), or a call waiting on that run. */
 		onRunStarted?: (jobId: string, args: Record<string, any>) => void
@@ -113,7 +111,6 @@
 		view = false,
 		onOpenConfig = undefined,
 		openConversation = undefined,
-		openMessage = undefined,
 		onRunStarted = undefined,
 		viewForm = undefined,
 		autosaveToggle = false,
@@ -786,7 +783,6 @@
 							flowModules={chatModules}
 							composerSettings={onOpenConfig ? configButton : undefined}
 							{openConversation}
-							{openMessage}
 							sidebarFooter={chatSidebarFooter}
 						/>
 					</div>
