@@ -33,6 +33,14 @@ export function mcpInputName(resourcePath: string, taken: Iterable<string>): str
 	return name
 }
 
+/** The step input expression reading `input` from the flow inputs. An API-authored name need
+ *  not be an identifier, as `agent_step_flow` also allows. */
+export function mcpInputExpr(input: string): string {
+	return /^[A-Za-z_$][\w$]*$/.test(input)
+		? `flow_input.${input}`
+		: `flow_input[${JSON.stringify(input)}]`
+}
+
 /** The schema of an input a person passes their own MCP server in. */
 export function mcpInputSchema(): Record<string, any> {
 	return {
@@ -96,7 +104,7 @@ export function wireMcpInputs(
 	})
 	if (missing.length === 0) return false
 	for (const input of missing) {
-		inputTransforms[input] = { type: 'javascript', expr: `flow_input.${input}` }
+		inputTransforms[input] = { type: 'javascript', expr: mcpInputExpr(input) }
 	}
 	flow.schema = withMcpInputs(flow.schema ?? { type: 'object', properties: {} }, missing)
 	return true
@@ -109,7 +117,7 @@ export function unwireMcpInput(
 	inputTransforms: Record<string, InputTransform>,
 	input: string
 ): void {
-	const expr = `flow_input.${input}`
+	const expr = mcpInputExpr(input)
 	const t = inputTransforms[input]
 	if (t?.type !== 'javascript' || t.expr !== expr) return
 	delete inputTransforms[input]

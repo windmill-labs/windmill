@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+	mcpInputExpr,
 	mcpInputName,
 	preferredMcpResource,
 	unwireMcpInput,
@@ -12,6 +13,8 @@ describe('mcpPassedInputs', () => {
 		expect(mcpInputName('u/a/9linear', [])).toBe('_9linear_mcp')
 		expect(mcpInputName('u/a/github_mcp', ['github_mcp'])).toBe('github_mcp_2')
 		expect(mcpInputName('u/a/memory_id', [])).toBe('memory_id_mcp')
+		expect(mcpInputExpr('gh_mcp')).toBe('flow_input.gh_mcp')
+		expect(mcpInputExpr('github-mcp')).toBe('flow_input["github-mcp"]')
 	})
 
 	it('wires a missing input to a required flow input, and leaves one the step sets', () => {
