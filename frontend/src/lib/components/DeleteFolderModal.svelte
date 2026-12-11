@@ -32,25 +32,34 @@
 			: []
 	)
 
+	// The folder is bound to the workspace it was opened in: browser history can switch
+	// workspace without remounting, and the same name there is a different folder.
+	let workspace: string | undefined = $state()
+	const isOpen = $derived(name !== undefined && workspace === $workspaceStore)
+
 	export function open(folder: string) {
+		const ws = $workspaceStore
+		if (!ws) return
 		name = folder
+		workspace = ws
 		usage = undefined
 		usageFailed = false
-		FolderService.getFolderUsage({ workspace: $workspaceStore!, name: folder })
+		FolderService.getFolderUsage({ workspace: ws, name: folder })
 			.then((u) => {
-				if (name === folder) usage = u
+				if (name === folder && workspace === ws) usage = u
 			})
 			.catch(() => {
-				if (name === folder) usageFailed = true
+				if (name === folder && workspace === ws) usageFailed = true
 			})
 	}
 
 	async function deleteFolder() {
 		const folder = name
-		if (!folder) return
+		const ws = workspace
+		if (!folder || !ws || !isOpen) return
 		deleting = true
 		try {
-			await FolderService.deleteFolder({ workspace: $workspaceStore!, name: folder })
+			await FolderService.deleteFolder({ workspace: ws, name: folder })
 			name = undefined
 			onDeleted?.(folder)
 		} catch (e) {
@@ -62,7 +71,7 @@
 </script>
 
 <ConfirmationModal
-	open={name !== undefined}
+	open={isOpen}
 	title="Delete folder {name}?"
 	confirmationText="Delete folder"
 	loading={deleting}
@@ -89,6 +98,10 @@
 			A folder created later with the same name gives these items its own permissions.
 		</p>
 	{:else}
-		<p class="mt-2">The folder is empty, so no items are affected.</p>
+		<!-- The usage counts leave out archived scripts and flows. -->
+		<p class="mt-2">
+			The folder holds no active items. Archived scripts and flows under <code>f/{name}/</code>
+			are kept, but users and groups who reach them only through this folder lose access.
+		</p>
 	{/if}
 </ConfirmationModal>
