@@ -2966,8 +2966,9 @@ async fn get_datatable_schema(
     });
 
     // First, get all non-system schemas (including empty ones)
+    // unnamed prepared statements survive transaction-mode poolers #12586
     let schema_rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT nspname::text AS schema_name
             FROM pg_namespace
@@ -2998,7 +2999,7 @@ async fn get_datatable_schema(
 
     // Query column information only for the schemas we found
     let rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT
                 table_schema::text,
@@ -3012,7 +3013,7 @@ async fn get_datatable_schema(
               AND table_name IS NOT NULL
             ORDER BY table_schema, table_name, ordinal_position
             "#,
-            &[&schema_names],
+            &[(&schema_names, tokio_postgres::types::Type::TEXT_ARRAY)],
         )
         .await
         .map_err(|e| {
@@ -3064,7 +3065,7 @@ async fn get_datatable_tables(
     });
 
     let schema_rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT nspname::text AS schema_name, has_schema_privilege(oid, 'CREATE') AS can_create
             FROM pg_namespace
@@ -3081,7 +3082,7 @@ async fn get_datatable_tables(
         })?;
 
     let can_create_schema: bool = client
-        .query_one(
+        .query_typed(
             "SELECT has_database_privilege(current_database(), 'CREATE')",
             &[],
         )
@@ -3092,6 +3093,8 @@ async fn get_datatable_tables(
                 pg_error_message(&e)
             ))
         })?
+        .first()
+        .ok_or_else(|| Error::internal_err("Database privilege query returned no row".to_string()))?
         .get(0);
 
     let mut table_map: TableListMap = HashMap::new();
@@ -3109,7 +3112,7 @@ async fn get_datatable_tables(
         .collect();
 
     let rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT DISTINCT
                 table_schema::text,
@@ -3119,7 +3122,7 @@ async fn get_datatable_tables(
               AND table_name IS NOT NULL
             ORDER BY table_schema, table_name
             "#,
-            &[&schema_names],
+            &[(&schema_names, tokio_postgres::types::Type::TEXT_ARRAY)],
         )
         .await
         .map_err(|e| {
@@ -3161,7 +3164,7 @@ async fn get_datatable_table_columns(
     });
 
     let rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT
                 column_name::text,
@@ -3173,7 +3176,10 @@ async fn get_datatable_table_columns(
               AND table_name = $2
             ORDER BY ordinal_position
             "#,
-            &[&schema_name, &table_name],
+            &[
+                (&schema_name, tokio_postgres::types::Type::TEXT),
+                (&table_name, tokio_postgres::types::Type::TEXT),
+            ],
         )
         .await
         .map_err(|e| {
