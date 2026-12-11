@@ -6001,6 +6001,9 @@ struct WaitingApproval {
     flow_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step_summary: Option<String>,
+    /// The approval step's id in `job_id`'s flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_id: Option<String>,
     started_by: String,
     created_at: chrono::DateTime<chrono::Utc>,
     approvals: i64,
@@ -6248,8 +6251,14 @@ async fn list_nested_approvals(
     Ok(Json(NestedApprovals { approvals, more }))
 }
 
-/// The runs waiting on an approval step set to show on Home that the caller can approve, by the
-/// same check the resume boundary runs. A step that names no groups of approvers is listed only
+#[derive(Deserialize)]
+struct WaitingApprovalsQuery {
+    /// Also list the steps not set to show on Home.
+    all: Option<bool>,
+}
+
+/// The runs waiting on an approval step set to show on Home (any approval step with `all`) that
+/// the caller can approve, by the same check the resume boundary runs. A step that names no groups of approvers is listed only
 /// to those who can read its run, or every member would learn the names of flows they have no
 /// access to.
 async fn list_waiting_approvals(
@@ -6257,6 +6266,7 @@ async fn list_waiting_approvals(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
+    Query(query): Query<WaitingApprovalsQuery>,
 ) -> error::Result<Json<WaitingApprovals>> {
     // A token confined to some tags reads no job outside them, here as in every job read.
     let scope_tags =
@@ -6273,6 +6283,7 @@ async fn list_waiting_approvals(
                NULLIF(f.summary, '') AS flow_summary,
                s.flow_status->'approval_conditions' AS approval_conditions,
                NULLIF(w.m->'home'->>'step_summary', '') AS step_summary,
+               s.flow_status->'modules'->((s.flow_status->>'step')::int - 1)->>'id' AS step_id,
                COALESCE((w.m->>'count')::bigint, 1) AS "required_approvals!",
                -- Counted as the worker counts them: those sent to the approval step's job,
                -- plus those sent to the flow itself.
@@ -6289,15 +6300,16 @@ async fn list_waiting_approvals(
             ON f.workspace_id = j.workspace_id
            AND f.path = COALESCE(rj.runnable_path, j.runnable_path)
         -- The step waiting on the approval, which the worker marks `home` when the approval
-        -- step has `show_on_home`: only those are listed, since many approvals are announced
+        -- step has `show_on_home`: Home lists only those, since many approvals are announced
         -- elsewhere (a resume link sent to a chat) and every admin and owner could give them.
+        -- `all` is for a caller asking for every approval it can give.
         CROSS JOIN LATERAL (
             SELECT s.flow_status->'modules'->((s.flow_status->>'step')::int) AS m
         ) w
         WHERE q.workspace_id = $1
           AND q.suspend > 0
           AND w.m->>'type' = 'WaitingForEvents'
-          AND w.m->'home' IS NOT NULL
+          AND ($5 OR w.m->'home' IS NOT NULL)
           AND ($4::text[] IS NULL OR j.tag = ANY($4))
         ORDER BY j.created_at DESC
         LIMIT $3
@@ -6306,6 +6318,7 @@ async fn list_waiting_approvals(
         &authed.username,
         WAITING_APPROVALS_SCAN,
         scope_tags.as_deref(),
+        query.all.unwrap_or(false),
     )
     .fetch_all(&db)
     .await?;
@@ -6344,6 +6357,7 @@ async fn list_waiting_approvals(
             flow_path: r.flow_path,
             flow_summary: r.flow_summary,
             step_summary: r.step_summary,
+            step_id: r.step_id,
             started_by: r.created_by,
             created_at: r.created_at,
             approvals: r.approvals,
@@ -7064,7 +7078,7 @@ async fn get_suspended_flow_info<'c>(
         )
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("parent flow job not found"))?;
+        .ok_or_else(|| Error::NotFound(format!("Job {job_id} is not waiting to be resumed")))?;
 
     // Try to extract step job_id from FlowStatus modules (classic flow path)
     let step_job_id = flow

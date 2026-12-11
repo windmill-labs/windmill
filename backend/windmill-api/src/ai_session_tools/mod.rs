@@ -158,6 +158,7 @@ const DESTRUCTIVE: &[&str] = &[
     "test_run_app_runnable",
     "test_run_code",
     "cancel_job",
+    "approve_run",
     "exec_datatable_sql",
     "create_datatable_migration",
     "run_datatable_migrations",
@@ -199,8 +200,9 @@ const OPEN_WORLD: &[&str] = &[
 /// nothing on the tools server, so it runs nothing here either.
 const RUNS_A_JOB: &[&str] = &["get_db_schema"];
 
-/// Tools that run a deployed script, flow or agent, the one write a read-and-run token keeps.
-const RUNS_DEPLOYED: &[&str] = &["run_script", "run_flow", "run_agent"];
+/// Tools that run a deployed script, flow or agent, or resume one waiting on an approval: the
+/// writes a read-and-run token keeps.
+const RUNS_DEPLOYED: &[&str] = &["run_script", "run_flow", "run_agent", "approve_run"];
 
 fn allowed(def: &ToolDef, access: SessionAccess) -> bool {
     let read = def.read_only && !RUNS_A_JOB.contains(&def.name.as_str());

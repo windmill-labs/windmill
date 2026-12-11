@@ -14222,6 +14222,13 @@ paths:
         - job
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
+        - name: all
+          in: query
+          description: >
+            also list approval steps not set to show on Home (by default only those with
+            `show_on_home` are listed)
+          schema:
+            type: boolean
       responses:
         "200":
           description: runs waiting for the caller's approval
@@ -14255,6 +14262,9 @@ paths:
                           type: string
                         step_summary:
                           type: string
+                        step_id:
+                          type: string
+                          description: the approval step's id in the flow of `job_id`
                         started_by:
                           type: string
                         created_at:

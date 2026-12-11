@@ -592,9 +592,7 @@ const draftOverrideField = z
 const writeScriptSchema = z.object({
 	path: z.string().describe('Workspace path of the script, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
-	language: scriptLangSchema
-		.optional()
-		.describe('Script language. Required with `content`.'),
+	language: scriptLangSchema.optional().describe('Script language. Required with `content`.'),
 	content: z
 		.string()
 		.optional()
@@ -781,6 +779,25 @@ const getRunSchema = z.object({
 
 const cancelJobSchema = z.object({
 	id: z.string().describe('The UUID of the job to cancel.')
+})
+
+const listPendingApprovalsSchema = z.object({
+	path: z.string().optional().describe('Only runs of the flow at this exact path.')
+})
+
+const approveRunSchema = z.object({
+	id: z.string().describe('The suspended run to answer: a job_id from list_pending_approvals.'),
+	approved: z
+		.boolean()
+		.optional()
+		.describe('false denies the approval, which stops the flow. Defaults to true.'),
+	payload: z
+		.record(z.string(), z.any())
+		.optional()
+		.describe(
+			"The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`."
+		),
+	reason: z.string().optional().describe('Why the run is denied, recorded in the audit log.')
 })
 
 const listRunsSchema = z.object({
@@ -2051,6 +2068,10 @@ ${testDraftRule}
 - After creating or editing a flow draft, run test_run_flow with representative args before reporting that it works. It prefers drafts, so testing does not require deployment.`
 	)}
 - Use list_runs to find recent runs (optionally filtered by path, creator, label, or status), then get_run with a returned id to see what that run was called with, what it returned and what it logged — without starting a new test run.
+- Use list_pending_approvals for the flow runs waiting on an approval the user can give${when(
+		!access || access.has('run'),
+		', and approve_run to approve or deny one the user names'
+	)}.
 - get_run also covers what a flow run did per step — statuses and results across the whole execution tree, subflow steps and loop iterations included — and works while the flow is still running. Pass step to read one step's result in full (capped at 12k chars).
 - Use open_page to show a workspace page with filters applied — Runs, Schedules, Variables, Resources, Assets, Audit logs, or Workspace settings on a specific tab (e.g. "open the failed runs of f/foo/bar", "open the schedule for X", "open the git sync settings"). Carry over every filter the user described — Runs takes the page's whole filter set (time window, path, user, folder, label, tag, worker, trigger kind, args/result, ...), so don't drop a criterion just because it wasn't in the request's main clause. Only the pages listed for this user in the tool are available; don't offer pages that aren't listed. Don't use it as a substitute for list_runs when you just need the data yourself.
 - When you need the user to do a step in the UI that you cannot do for them — fill in a resource's credentials, set a secret variable's value, adjust a schedule or setting — call open_page in the same message, targeted at that item (pass open with its path to land in its editor, or the page's filters otherwise). Never just describe where to click. Once nothing is left for them to do, as when an item is saved, offer to open it instead of opening it.${when(
@@ -4303,6 +4324,59 @@ export const globalTools: SessionTool<{}>[] = [
 					: { content: `Canceled job ${parsed.id}` }
 			)
 			return text
+		}
+	},
+	{
+		requires: NONE,
+		def: createToolDef(
+			listPendingApprovalsSchema,
+			'list_pending_approvals',
+			"List the flow runs suspended on an approval step that the user can approve or deny, newest first, leaving out those the user already approved. Each entry gives the run's job_id, the flow, the approval step, who started it and how many approvals it has of those it needs. Answer one with approve_run."
+		),
+		planModeSafe: true,
+		lookup: true,
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			listPendingApprovalsSchema.parse(args)
+			toolCallbacks.setToolStatus(toolId, { content: 'Listing pending approvals...' })
+			const { text } = await runOnServer('list_pending_approvals', workspace, args)
+			toolCallbacks.setToolStatus(toolId, {
+				content: `Listed ${JSON.parse(text).approvals.length} pending approval(s)`,
+				result: text
+			})
+			return text
+		}
+	},
+	{
+		requires: RUN,
+		def: createToolDef(
+			approveRunSchema,
+			'approve_run',
+			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, pass its values in payload; a call missing required form values approves nothing and returns the form's schema.",
+			{ strict: false }
+		),
+		// Resuming a deployed run is what a production workspace keeps, as running one is.
+		readOnlySafe: true,
+		requiresConfirmation: true,
+		confirmationMessage: (args) =>
+			args?.approved === false ? 'Deny the approval' : 'Approve the run',
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			const parsed = approveRunSchema.parse(args)
+			const verb = parsed.approved === false ? 'deny' : 'approve'
+			toolCallbacks.setToolStatus(toolId, { content: `Sending ${verb} for run ${parsed.id}...` })
+			try {
+				const { text } = await runOnServer('approve_run', workspace, args)
+				toolCallbacks.setToolStatus(toolId, { content: text })
+				return text
+			} catch (e) {
+				const error = e instanceof Error ? e.message : String(e)
+				toolCallbacks.setToolStatus(toolId, {
+					content: `Could not ${verb} run ${parsed.id}`,
+					error
+				})
+				return error
+			}
 		}
 	},
 	{

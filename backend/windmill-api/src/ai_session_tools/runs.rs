@@ -30,6 +30,8 @@ pub(super) const TOOLS: &[&str] = &[
     "list_runs",
     "get_run",
     "cancel_job",
+    "list_pending_approvals",
+    "approve_run",
 ];
 
 pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
@@ -45,6 +47,8 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
         "list_runs" => list_runs(ctx, args).await,
         "get_run" => get_run(ctx, args).await,
         "cancel_job" => cancel_job(ctx, args).await,
+        "list_pending_approvals" => list_pending_approvals(ctx, args).await,
+        "approve_run" => approve_run(ctx, args).await,
         _ => unreachable!("{name} is not a runs tool"),
     }
 }
@@ -1939,6 +1943,107 @@ async fn cancel_job(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             ),
         },
     )
+}
+
+async fn list_pending_approvals(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let listed = ctx.get(&ctx.ws("jobs/approvals/waiting?all=true")).await?;
+    let path = opt_str_arg(args, "path");
+    let approvals: Vec<Value> = listed["approvals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| path.is_none_or(|p| a["flow_path"].as_str() == Some(p)))
+        .cloned()
+        .collect();
+    let total = listed["total"].as_u64().unwrap_or(approvals.len() as u64);
+    let mut out = json!({ "approvals": approvals });
+    // The server returns the most recent of what it lists; a path filter applies to those only.
+    if total > listed["approvals"].as_array().map_or(0, |a| a.len() as u64) {
+        out["note"] = format!(
+            "Only the {} most recent of {total} waiting approvals were read.",
+            listed["approvals"].as_array().map_or(0, Vec::len)
+        )
+        .into();
+    }
+    Ok(pretty(&out))
+}
+
+async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let id = str_arg(args, "id")?;
+    let approved = args
+        .get("approved")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut payload = match args.get("payload") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => return Err("`payload` must be an object".to_string()),
+    };
+    if let Some(reason) = opt_str_arg(args, "reason").filter(|r| !r.trim().is_empty()) {
+        payload.insert("reason".into(), reason.into());
+    }
+    let info = ctx
+        .get(&ctx.ws(&format!("jobs_u/flow/approval_info/{}", enc(id))))
+        .await
+        .map_err(|e| {
+            format!(
+                "Could not read the approval of run {id}: {}",
+                api_message(&e)
+            )
+        })?;
+    if info["can_approve"].as_bool() == Some(false) {
+        return Err(format!(
+            "You cannot approve or deny run {id}: its approval step limits who may answer it."
+        ));
+    }
+    // A form's required fields are the flow's next steps' inputs: approving without them
+    // would resume the run with those inputs missing.
+    // A flow step's form is its `resume_form`, which nests the schema; a workflow as code
+    // hands over the schema itself.
+    let form = info["form_schema"]
+        .get("schema")
+        .unwrap_or(&info["form_schema"]);
+    if approved {
+        let missing: Vec<&str> = form["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|k| !payload.contains_key(*k) && info["default_args"].get(*k).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Run {id} was not approved: its approval form requires {}. Ask the user for them and pass them in `payload`. The form's schema: {}",
+                missing.join(", "),
+                form
+            ));
+        }
+    }
+    let body = json!({ "approved": approved, "payload": Value::Object(payload) });
+    ctx.post(
+        &ctx.ws(&format!("jobs_u/flow/resume_suspended/{}", enc(id))),
+        body,
+    )
+    .await
+    .map_err(|e| {
+        let verb = if approved { "approve" } else { "deny" };
+        if e.starts_with("404") {
+            format!("Failed to {verb} run {id}: it is not waiting on an approval (it may have finished, been canceled or been answered already).")
+        } else {
+            format!("Failed to {verb} run {id}: {}", api_message(&e))
+        }
+    })?;
+    let required = info["required_events"].as_u64().unwrap_or(1);
+    let given = info["approvers"].as_array().map_or(0, Vec::len) as u64 + 1;
+    Ok(if !approved {
+        format!("Run {id} was denied: its flow stops at the approval step.")
+    } else if given < required {
+        format!(
+            "Your approval of run {id} was recorded ({given} of {required} required); the run stays suspended until the rest approve."
+        )
+    } else {
+        format!("Run {id} was approved and resumes.")
+    })
 }
 
 /// Per-entry result budget asked of the server for the tree view.
