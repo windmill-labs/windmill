@@ -18,6 +18,10 @@ use tokio::{io::AsyncReadExt, process::Command};
 /// group's orphans are reaped too (see [`reap_group_orphans`]).
 ///
 /// stdin is null, stdout and stderr are captured, as with `output()`.
+///
+/// Runs `cmd` as given with the process's own privileges: the caller MUST have
+/// authorized the execution and validated every caller-controlled part of it
+/// (program, arguments, environment, working directory).
 pub async fn output_with_timeout(
     mut cmd: Command,
     timeout: Duration,
