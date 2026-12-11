@@ -831,7 +831,12 @@
 
 			{#if !scopes || scopes.length === 0}
 				<div class="mt-4">
-					<ScopesPicker workspaceId={scopeWorkspaceId} bind:value={pickedScopes} bind:readOnly />
+					<ScopesPicker
+						workspaceId={scopeWorkspaceId}
+						bind:value={pickedScopes}
+						bind:readOnly
+						offerProvision={carrySuperAdmin && newTokenReach === 'all'}
+					/>
 				</div>
 			{/if}
 

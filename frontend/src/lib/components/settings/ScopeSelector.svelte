@@ -22,7 +22,8 @@
 		/** Workspace whose folders and items the path pickers list: the token's own, which an
 		 *  edited token may hold apart from the workspace on screen. Defaults to the latter. */
 		workspaceId?: string
-		/** Catalog scopes not offered here, e.g. ones a job token cannot carry. */
+		/** Catalog scopes not offered here, e.g. ones a job token cannot carry. A selected scope
+		 *  is dropped when it becomes hidden. */
 		hiddenScopes?: string[]
 	}
 
@@ -51,7 +52,18 @@
 		hiddenScopes = []
 	}: Props = $props()
 
-	let scopeDomains = $state<ScopeDomain[] | null>(null)
+	let catalog = $state<ScopeDomain[] | null>(null)
+	const scopeDomains = $derived(
+		catalog
+			?.map((d) => ({ ...d, scopes: d.scopes.filter((s) => !hiddenScopes.includes(s.value)) }))
+			.filter((d) => d.scopes.length > 0) ?? null
+	)
+
+	$effect(() => {
+		if (selectedScopes.some((s) => hiddenScopes.includes(s))) {
+			selectedScopes = selectedScopes.filter((s) => !hiddenScopes.includes(s))
+		}
+	})
 	let loading = $state(false)
 	let error = $state<string | null>(null)
 
@@ -109,9 +121,7 @@
 		error = null
 
 		try {
-			scopeDomains = (await TokenService.listAvailableScopes())
-				.map((d) => ({ ...d, scopes: d.scopes.filter((s) => !hiddenScopes.includes(s.value)) }))
-				.filter((d) => d.scopes.length > 0)
+			catalog = await TokenService.listAvailableScopes()
 			initializeDomainStates()
 		} catch (err) {
 			console.error('Error fetching scope domains:', err)
@@ -123,11 +133,12 @@
 	}
 
 	function initializeDomainStates() {
-		if (!scopeDomains) return
+		if (!catalog) return
 
 		const newDomains: Record<string, DomainState> = {}
 
-		for (const domain of scopeDomains) {
+		// Every catalog scope gets a state, so one that `hiddenScopes` later reveals is usable.
+		for (const domain of catalog) {
 			const domainState = createDomainState(domain)
 
 			domainState.hasFullAccess = isFullAccessSelected(domain)

@@ -11,14 +11,23 @@
 		/** Read-only flag, two-way bound so the inline toggle below the
 		 *  "Restrict to specific scopes" switch writes back. */
 		readOnly?: boolean
+		/** Offer `users:provision`, which only a superadmin, instance-wide token can use. */
+		offerProvision?: boolean
 	}
 
 	let {
 		workspaceId = '',
 		initialScopes,
 		value = $bindable(),
-		readOnly = $bindable(false)
+		readOnly = $bindable(false),
+		offerProvision = false
 	}: Props = $props()
+
+	const PROVISION_SCOPE = 'users:provision'
+	// A token that already holds the scope keeps it on screen: dropping it would widen the token.
+	const hiddenScopes = $derived(
+		offerProvision || initialScopes?.includes(PROVISION_SCOPE) ? [] : [PROVISION_SCOPE]
+	)
 
 	// Only meaningful when the user has turned "Limit token permissions" on.
 	// Reset when they un-limit so the flag doesn't quietly stick if they
@@ -53,7 +62,11 @@
 		</p>
 	{/if}
 	{#if limited}
-		<ScopeSelector bind:selectedScopes={standardScopes} workspaceId={workspaceId || undefined}>
+		<ScopeSelector
+			bind:selectedScopes={standardScopes}
+			workspaceId={workspaceId || undefined}
+			{hiddenScopes}
+		>
 			{#snippet topSlot()}
 				<Toggle
 					bind:checked={readOnly}
