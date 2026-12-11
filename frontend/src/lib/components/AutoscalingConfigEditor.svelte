@@ -353,43 +353,48 @@
 				{:else if config.integration.type === 'kubernetes'}
 					<div class="flex flex-col gap-3 p-4 border border-border-light rounded-md">
 						<div class="text-xs text-secondary mb-2">
-							Scales the replicas of a deployment, using the service account of the Windmill
-							server. Leave the fields empty to scale <code>windmill-workers-{worker_group}</code>
-							in the server's own namespace.
+							By default, scales the replicas of <code>windmill-workers-{worker_group}</code> in the
+							server's own namespace, using the service account of the Windmill server.
 						</div>
 
-						<div class="grid grid-cols-2 gap-4">
-							<Label
-								label="Namespace"
-								tooltip="Namespace of the worker deployment, when it differs from the server's. The server's service account needs get and patch on deployments there."
-								for="k8s_namespace"
-							>
-								<TextInput
-									inputProps={{
-										id: 'k8s_namespace',
-										disabled,
-										placeholder: "Server's namespace"
-									}}
-									bind:value={
-										() => kubernetesField('namespace'),
-										(v) => setKubernetesField('namespace', v)
-									}
-								/>
-							</Label>
-							<Label label="Deployment" for="k8s_deployment">
-								<TextInput
-									inputProps={{
-										id: 'k8s_deployment',
-										disabled,
-										placeholder: `windmill-workers-${worker_group}`
-									}}
-									bind:value={
-										() => kubernetesField('deployment'),
-										(v) => setKubernetesField('deployment', v)
-									}
-								/>
-							</Label>
-						</div>
+						<Section
+							label="Custom target"
+							small
+							collapsable
+							initiallyCollapsed={!kubernetesField('namespace') && !kubernetesField('deployment')}
+						>
+							<div class="grid grid-cols-2 gap-4">
+								<Label
+									label="Namespace"
+									tooltip="Namespace of the worker deployment, when it differs from the server's. The server's service account needs get and patch on deployments there."
+									for="k8s_namespace"
+								>
+									<TextInput
+										inputProps={{
+											id: 'k8s_namespace',
+											disabled,
+											placeholder: "Server's namespace"
+										}}
+										bind:value={
+											() => kubernetesField('namespace'), (v) => setKubernetesField('namespace', v)
+										}
+									/>
+								</Label>
+								<Label label="Deployment" for="k8s_deployment">
+									<TextInput
+										inputProps={{
+											id: 'k8s_deployment',
+											disabled,
+											placeholder: `windmill-workers-${worker_group}`
+										}}
+										bind:value={
+											() => kubernetesField('deployment'),
+											(v) => setKubernetesField('deployment', v)
+										}
+									/>
+								</Label>
+							</div>
+						</Section>
 
 						<div class="flex flex-col gap-2">
 							<div class="flex items-center gap-2 justify-between">
