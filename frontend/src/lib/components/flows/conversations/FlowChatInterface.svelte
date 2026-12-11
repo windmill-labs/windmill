@@ -23,7 +23,7 @@
 	import { deepEqual } from 'fast-equals'
 	import FlowChatModelSettings from './FlowChatModelSettings.svelte'
 	import FlowChatMcpSettings from './FlowChatMcpSettings.svelte'
-	import { mcpInputLabel, mcpSchemaInputs } from '../mcpPassedInputs'
+	import { mcpInputLabel, mcpInputProvider, mcpSchemaInputs } from '../mcpPassedInputs'
 	import { pendingAgentApproval, type PendingAgentRequest } from '$lib/components/agentRequest'
 	import {
 		agentModelGap,
@@ -141,6 +141,9 @@
 	const mcpInputs = $derived(mcpSchemaInputs(additionalInputsSchema))
 	const mcpLabels = $derived(
 		Object.fromEntries(mcpInputs.map((name) => [name, mcpInputLabel(flowModules, name)]))
+	)
+	const mcpProviders = $derived(
+		Object.fromEntries(mcpInputs.map((name) => [name, mcpInputProvider(flowModules, name)]))
 	)
 	const mcpMissing = $derived(
 		mcpInputs.some(
@@ -387,6 +390,7 @@
 		<FlowChatMcpSettings
 			inputs={mcpInputs}
 			labels={mcpLabels}
+			providers={mcpProviders}
 			values={effectiveInputs}
 			setValue={setInputValue}
 			{workspace}

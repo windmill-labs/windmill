@@ -64,26 +64,33 @@ export async function listVisibleMcpServers(
 		.map((r) => ({ path: r.path, editedAt: r.edited_at }))
 }
 
-/** A server's provider icon, from the local cache when the server is unchanged since it was
- * stored, else read off the resource's url. `undefined` draws the MCP logo. */
+/** Who serves a server (`providerKey`), from the local cache when the server is unchanged since
+ * it was stored, else read off the resource's url. */
+export async function serverProviderKey(
+	workspace: string,
+	path: string,
+	editedAt?: string
+): Promise<string | null | undefined> {
+	const cached = cachedProviderKey(workspace, path, editedAt)
+	if (cached !== undefined) return cached
+	try {
+		const resource = await ResourceService.getResource({ workspace, path })
+		return rememberProviderKey(
+			workspace,
+			path,
+			(resource.value as { url?: unknown } | undefined)?.url,
+			editedAt
+		)
+	} catch {
+		return undefined
+	}
+}
+
+/** A server's provider icon; `undefined` draws the MCP logo. */
 export async function loadServerIcon(
 	workspace: string,
 	path: string,
 	editedAt?: string
 ): Promise<Component<any> | undefined> {
-	let key = cachedProviderKey(workspace, path, editedAt)
-	if (key === undefined) {
-		try {
-			const resource = await ResourceService.getResource({ workspace, path })
-			key = rememberProviderKey(
-				workspace,
-				path,
-				(resource.value as { url?: unknown } | undefined)?.url,
-				editedAt
-			)
-		} catch {
-			return undefined
-		}
-	}
-	return loadProviderIcon(key)
+	return loadProviderIcon(await serverProviderKey(workspace, path, editedAt))
 }

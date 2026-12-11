@@ -4037,6 +4037,7 @@ mod tests {
                     include_tools: vec![],
                     exclude_tools: vec![],
                     input: None,
+                    provider: None,
                 }),
             },
         ];
@@ -4108,6 +4109,7 @@ mod tests {
                     include_tools: vec![],
                     exclude_tools: vec![],
                     input: None,
+                    provider: None,
                 }),
             }
         }

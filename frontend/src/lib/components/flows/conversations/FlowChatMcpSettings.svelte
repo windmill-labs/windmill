@@ -6,7 +6,9 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import McpConnect from '$lib/components/mcp/McpConnect.svelte'
 	import McpServerIcon from '$lib/components/mcp/McpServerIcon.svelte'
-	import { listVisibleMcpServers, loadServerIcon } from '$lib/components/mcp/ownServers'
+	import { listVisibleMcpServers, serverProviderKey } from '$lib/components/mcp/ownServers'
+	import { loadProviderIcon } from '$lib/components/mcp/providerIcon'
+	import { cachedProviderKey } from '$lib/components/mcp/iconCache'
 	import { userStore } from '$lib/stores'
 	import type { Item } from '$lib/utils'
 	import { Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
@@ -18,13 +20,23 @@
 		inputs: string[]
 		/** What to call each input's server, such as the tool's name. */
 		labels: Record<string, string>
+		/** Who serves the author's server for each input, when the tool records it. */
+		providers: Record<string, string | undefined>
 		values: Record<string, any>
 		setValue: (name: string, value: any) => void
 		workspace?: string
 		subject?: 'flow' | 'agent'
 	}
 
-	let { inputs, labels, values, setValue, workspace, subject = 'agent' }: Props = $props()
+	let {
+		inputs,
+		labels,
+		providers,
+		values,
+		setValue,
+		workspace,
+		subject = 'agent'
+	}: Props = $props()
 
 	const servers = resource(
 		() => workspace,
@@ -35,17 +47,43 @@
 	)
 	const paths = $derived((servers.current ?? []).map((s) => s.path))
 
+	// Each server's provider, cached across visits like the session chat's icons, and read for
+	// at most MAX_COLD_READS uncached servers per load, as that menu caps it. A server left unread
+	// stays in every tool's list rather than being hidden for want of a provider.
+	const MAX_COLD_READS = 20
+	const keys = resource(
+		() => [workspace, servers.current] as const,
+		async ([ws, list]): Promise<Record<string, string | null | undefined> | undefined> => {
+			if (!ws || !list) return undefined
+			let cold = 0
+			const readable = list.filter(
+				(s) => cachedProviderKey(ws, s.path, s.editedAt) !== undefined || cold++ < MAX_COLD_READS
+			)
+			return Object.fromEntries(
+				await Promise.all(
+					readable.map(async (s) => [s.path, await serverProviderKey(ws, s.path, s.editedAt)])
+				)
+			)
+		}
+	)
+
 	let icons = $state<Record<string, Component<any> | undefined>>({})
 	$effect(() => {
-		const ws = workspace
-		const list = servers.current
-		if (!ws || !list) return
-		for (const s of list) {
-			void loadServerIcon(ws, s.path, s.editedAt).then((icon) => {
-				if (icon) icons[s.path] = icon
+		for (const [path, key] of Object.entries(keys.current ?? {})) {
+			void loadProviderIcon(key).then((icon) => {
+				if (icon) icons[path] = icon
 			})
 		}
 	})
+
+	function serversFor(name: string): string[] {
+		const provider = providers[name]
+		if (!provider) return paths
+		return paths.filter((p) => {
+			const key = keys.current?.[p]
+			return key === provider || key === undefined
+		})
+	}
 
 	function pathOf(value: unknown): string | undefined {
 		return typeof value === 'string' && value ? value.replace(/^\$res:/, '') : undefined
@@ -62,18 +100,24 @@
 		draft = Object.fromEntries(
 			inputs.map((name) => [
 				name,
-				pathOf(values[name]) ?? preferredMcpResource(paths, $userStore?.username, name)
+				pathOf(values[name]) ??
+					preferredMcpResource(
+						paths.map((path) => ({ path, provider: keys.current?.[path] })),
+						$userStore?.username,
+						name,
+						providers[name]
+					)
 			])
 		)
 		connectingFor = connectFor
 		open = true
 	}
 
-	// Asked once per visit while a server is missing: which server the agent acts through is
-	// the reader's call, so nothing is picked without them seeing it.
+	// Shown once per visit while a server is not stored yet, suggestions included: the reader
+	// sees which server the agent will act through before it does.
 	let asked = false
 	$effect(() => {
-		if (asked || !servers.current || missing.length === 0) return
+		if (asked || !keys.current || missing.length === 0) return
 		asked = true
 		openModal()
 	})
@@ -97,7 +141,7 @@
 	function serverItems(name: string): Item[] {
 		const current = pathOf(values[name])
 		return [
-			...paths.map((path) => ({
+			...serversFor(name).map((path) => ({
 				displayName: path,
 				icon: McpServerIcon,
 				iconProps: { icon: icons[path], size: 14 },
@@ -107,7 +151,7 @@
 			{
 				displayName: 'Connect a server',
 				icon: Plus,
-				separatorTop: paths.length > 0,
+				separatorTop: serversFor(name).length > 0,
 				action: () => openModal(name)
 			}
 		]
@@ -167,13 +211,12 @@
 </DropdownV2>
 
 <Modal
-	title={connectingFor
-		? `Connect your ${labels[connectingFor]} server`
-		: 'Connect your MCP servers'}
+	title={connectingFor ? `Connect your ${labels[connectingFor]} server` : 'MCP servers'}
 	description={connectingFor
 		? undefined
-		: `This ${subject} reaches these services as you. Pick the server it uses for each; you can change it later from the MCP button below the message box.`}
+		: `This ${subject} reaches these services as you, through the servers below. Change any of them if needed, now or later from the MCP button below the message box.`}
 	bind:open
+	enterConfirms={false}
 >
 	{#if connectingFor && workspace}
 		<McpConnect {workspace} {onConnected} onCancel={() => (connectingFor = undefined)} />
@@ -187,10 +230,10 @@
 					</span>
 					<Select
 						class="grow min-w-0"
-						items={paths.map((path) => ({ label: path, value: path }))}
+						items={serversFor(name).map((path) => ({ label: path, value: path }))}
 						bind:value={() => draft[name], (v) => (draft[name] = v)}
-						placeholder={paths.length > 0 ? 'Pick your server' : 'No server yet'}
-						noItemsMsg="No MCP server you can use yet"
+						placeholder={serversFor(name).length > 0 ? 'Pick your server' : 'No server yet'}
+						noItemsMsg="No {labels[name]} server you can use yet"
 					/>
 					<Button
 						unifiedSize="sm"
@@ -207,7 +250,7 @@
 	{#snippet actions()}
 		{#if !connectingFor}
 			<Button variant="accent" disabled={inputs.some((name) => !draft[name])} onClick={save}>
-				Save
+				Use these servers
 			</Button>
 		{/if}
 	{/snippet}

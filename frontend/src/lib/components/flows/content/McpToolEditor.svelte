@@ -36,6 +36,7 @@
 	import { getAllModules } from '../flowExplorer'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import { mcpInputName, mcpPassedInputs, unwireMcpInput, wireMcpInputs } from '../mcpPassedInputs'
+	import { providerKey } from '$lib/components/mcp/providerIcon'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -132,6 +133,7 @@
 				unwireMcpInput(flowStore.val, agent.input_transforms, tool.value.input)
 			}
 			delete tool.value.input
+			delete tool.value.provider
 			return
 		}
 		const taken = [
@@ -144,6 +146,25 @@
 			wireMcpInputs(flowStore.val, agent.input_transforms, [tool])
 		}
 	}
+
+	// Recorded on the tool rather than read from `resource_path` at chat time: that server is
+	// usually the author's own, which the people chatting cannot read.
+	$effect(() => {
+		const ws = opWs
+		const path = tool.value.input ? resourcePath?.replace(/^\$res:/, '') : undefined
+		if (!ws || !path) return
+		void ResourceService.getResource({ workspace: ws, path })
+			.then((r) => {
+				const provider = providerKey((r.value as { url?: unknown } | undefined)?.url)
+				if (!tool.value.input || tool.value.resource_path !== resourcePath) return
+				if (provider) {
+					if (tool.value.provider !== provider) tool.value.provider = provider
+				} else if (tool.value.provider !== undefined) {
+					delete tool.value.provider
+				}
+			})
+			.catch(() => {})
+	})
 
 	async function handleOAuthConnected(resourcePath: string, resourceName: string) {
 		await resourcePicker?.refreshResources()

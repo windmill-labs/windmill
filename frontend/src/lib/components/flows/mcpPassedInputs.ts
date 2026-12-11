@@ -73,19 +73,39 @@ export function mcpInputLabel(
 	return name.charAt(0).toUpperCase() + name.slice(1)
 }
 
-/**
- * The MCP server to suggest for `username` in `input`: their own one named like the input, which
- * is named after the author's server. Any other pick is the reader's: an unrelated server of
- * theirs, or anyone else's, would reach a service the reader never chose for this agent.
- */
-export function preferredMcpResource(
-	paths: string[],
-	username: string | undefined,
+/** Who serves the server the author picked for `input` (`McpToolValue.provider`), when recorded. */
+export function mcpInputProvider(
+	modules: readonly { value?: any }[] | undefined,
 	input: string
 ): string | undefined {
+	for (const m of modules ?? []) {
+		const tool = (m.value?.tools ?? []).find(
+			(t: any) => t?.value?.tool_type === 'mcp' && t.value.input === input && t.value.provider
+		)
+		if (tool) return tool.value.provider
+	}
+	return undefined
+}
+
+/**
+ * The MCP server to suggest for `username` in `input`: one of their own from the same provider as
+ * the author's server, the one named like the input first. Without a recorded provider, only their
+ * own server named like the input, which is named after the author's. Anyone else's server could
+ * carry another person's credentials, so the reader picks it themselves.
+ */
+export function preferredMcpResource(
+	servers: readonly { path: string; provider?: string | null }[],
+	username: string | undefined,
+	input: string,
+	provider?: string
+): string | undefined {
 	if (!username) return undefined
+	const own = servers.filter(
+		(s) => s.path.startsWith(`u/${username}/`) && (!provider || s.provider === provider)
+	)
 	const names = [input, input.replace(/_mcp$/, '')]
-	return paths.find((p) => names.some((n) => p === `u/${username}/${n}`))
+	const named = own.find((s) => names.some((n) => s.path === `u/${username}/${n}`))
+	return (named ?? (provider ? own[0] : undefined))?.path
 }
 
 /** `schema` with a required MCP resource property for each of `inputs` it lacks. */
