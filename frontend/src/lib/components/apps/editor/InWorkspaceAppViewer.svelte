@@ -302,7 +302,10 @@
 	// Offered in every browser: where it cannot install, the button says where it can.
 	const showInstall = $derived(ownsPageHeader && !menuHidden)
 	let installHelpOpen = $state(false)
-	const showInstallSteps = $derived(installSteps.app === installStepsId(workspace, path))
+	// A session preview of the same app must not show them: the macOS backdrop covers the page.
+	const showInstallSteps = $derived(
+		ownsPageHeader && installSteps.app === installStepsId(workspace, path)
+	)
 	async function installApp() {
 		const prompt = installPrompt.event
 		if (prompt && pageManifest.href && installPrompt.manifest === pageManifest.href) {
