@@ -57,19 +57,18 @@ describe('mcpPassedInputs', () => {
 		expect(shared.schema?.properties.gh_mcp.format).toBe('resource-mcp')
 	})
 
-	it('suggests the reader own server of the author provider, else only one named like the input', () => {
+	it('suggests the reader only own server of the author provider', () => {
 		const servers = [
 			{ path: 'u/admin/gh', provider: 'github' },
-			{ path: 'u/alice/a', provider: 'notion' },
-			{ path: 'u/alice/work', provider: 'github' },
+			{ path: 'u/alice/notes', provider: 'notion' },
 			{ path: 'u/alice/gh', provider: 'github' },
-			{ path: 'f/x/gh', provider: 'github' }
+			{ path: 'u/alice/work', provider: 'github' },
+			{ path: 'f/x/ln', provider: 'linear' },
+			{ path: 'u/bob/ln', provider: 'linear' }
 		]
-		expect(preferredMcpResource(servers, 'alice', 'gh_mcp', 'github')).toBe('u/alice/gh')
-		expect(preferredMcpResource(servers, 'alice', 'other', 'github')).toBe('u/alice/work')
-		expect(preferredMcpResource(servers, 'alice', 'other', 'linear')).toBeUndefined()
-		expect(preferredMcpResource(servers, 'alice', 'gh')).toBe('u/alice/gh')
-		expect(preferredMcpResource(servers, 'alice', 'other')).toBeUndefined()
-		expect(preferredMcpResource(servers, 'bob', 'gh', 'github')).toBeUndefined()
+		expect(preferredMcpResource(servers, 'alice', 'notion')).toBe('u/alice/notes')
+		expect(preferredMcpResource(servers, 'alice', 'github')).toBeUndefined()
+		expect(preferredMcpResource(servers, 'alice', 'linear')).toBeUndefined()
+		expect(preferredMcpResource(servers, 'alice', undefined)).toBeUndefined()
 	})
 })

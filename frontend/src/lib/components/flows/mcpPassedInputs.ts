@@ -88,24 +88,19 @@ export function mcpInputProvider(
 }
 
 /**
- * The MCP server to suggest for `username` in `input`: one of their own from the same provider as
- * the author's server, the one named like the input first. Without a recorded provider, only their
- * own server named like the input, which is named after the author's. Anyone else's server could
- * carry another person's credentials, so the reader picks it themselves.
+ * The MCP server to suggest for `username`: their only own server from the same provider as the
+ * author's. With several, or no recorded provider, nothing: a guess could act as the wrong
+ * account. Anyone else's server could carry another person's credentials, so the reader picks it
+ * themselves.
  */
 export function preferredMcpResource(
 	servers: readonly { path: string; provider?: string | null }[],
 	username: string | undefined,
-	input: string,
-	provider?: string
+	provider: string | undefined
 ): string | undefined {
-	if (!username) return undefined
-	const own = servers.filter(
-		(s) => s.path.startsWith(`u/${username}/`) && (!provider || s.provider === provider)
-	)
-	const names = [input, input.replace(/_mcp$/, '')]
-	const named = own.find((s) => names.some((n) => s.path === `u/${username}/${n}`))
-	return (named ?? (provider ? own[0] : undefined))?.path
+	if (!username || !provider) return undefined
+	const own = servers.filter((s) => s.path.startsWith(`u/${username}/`) && s.provider === provider)
+	return own.length === 1 ? own[0].path : undefined
 }
 
 /** `schema` with a required MCP resource property for each of `inputs` it lacks. */

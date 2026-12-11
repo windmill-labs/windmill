@@ -127,7 +127,6 @@
 					preferredMcpResource(
 						paths.map((path) => ({ path, provider: keys.current?.[path] })),
 						$userStore?.username,
-						name,
 						providers[name]
 					)
 			])
