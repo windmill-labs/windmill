@@ -1018,10 +1018,10 @@
 		!$workspaceStore && !!$devopsRole && isInstanceRoute(page.url.pathname)
 	)
 
-	async function loadDefaultScripts(workspace: string, user: UserExt | undefined) {
-		if (!user?.operator) {
-			$defaultScripts = await WorkspaceService.getDefaultScripts({ workspace })
-		}
+	// Loaded for every member: `operator` is set for any restricted role, including a developer
+	// that keeps `code` and still opens the script editor's language picker.
+	async function loadDefaultScripts(workspace: string) {
+		$defaultScripts = await WorkspaceService.getDefaultScripts({ workspace })
 	}
 	let timeout: number | undefined
 	async function onUserStore(u: UserExt | undefined) {
@@ -1274,7 +1274,7 @@
 		untrack(() => onUserStore($userStore))
 	})
 	$effect(() => {
-		$workspaceStore && $userStore && untrack(() => loadDefaultScripts($workspaceStore!, $userStore))
+		$workspaceStore && $userStore && untrack(() => loadDefaultScripts($workspaceStore!))
 	})
 	$effect(() => {
 		if (
