@@ -25,6 +25,17 @@ describe('stripLocksForDiff', () => {
 		expect(flow.value.modules[0].value.content).toBe('x')
 	})
 
+	it('drops the locks of a single step, as the per-step diff passes it', () => {
+		const loop: any = {
+			id: 'loop',
+			value: { type: 'forloopflow', modules: [step('b', 'b-lock')] }
+		}
+		const single = step('a', 'a-lock')
+		stripLocksForDiff(loop)
+		stripLocksForDiff(single)
+		expect(JSON.stringify([loop, single])).not.toContain('lock')
+	})
+
 	it('leaves a resource whose value has its own modules array untouched', () => {
 		const resource: any = {
 			resource_type: 'custom',

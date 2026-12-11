@@ -97,20 +97,26 @@ export interface DiffDrawerI {
 
 /**
  * Removes, in place, the generated lockfiles from a value about to be diffed: a script's
- * top-level `lock` and the `lock` of every step of a flow (given whole or as its `value`).
- * Editing a step's code drops its lock on purpose (`dropStaleStepLocks`), so leaving them
- * in shows a lock deletion the user never made. Diff-only: `cleanValueProperties` keeps
- * `lock` because unsaved-change checks must still see it.
+ * top-level `lock` and the `lock` of every step of a flow (given whole, as its `value`, or as
+ * one step, as the AI chat's per-step diff passes it). Editing a step's code drops its lock
+ * on purpose (`dropStaleStepLocks`), so leaving them in shows a lock deletion the user never
+ * made. Diff-only: `cleanValueProperties` keeps `lock` because unsaved-change checks must
+ * still see it.
  */
 export function stripLocksForDiff(value: Record<string, any>): void {
 	delete value.lock
-	const flow = Array.isArray(value.modules) ? value : value.value
-	// A resource's `value` is arbitrary data and may hold its own `modules` array.
 	const isStep = (m: any) => typeof m?.id === 'string' && typeof m?.value?.type === 'string'
-	if (!Array.isArray(flow?.modules) || !flow.modules.every(isStep)) return
-	const modules = [...flow.modules, flow.preprocessor_module, flow.failure_module].filter(
-		(m): m is FlowModule => isStep(m)
-	)
+	let modules: FlowModule[]
+	if (isStep(value)) {
+		modules = [value as FlowModule]
+	} else {
+		const flow = Array.isArray(value.modules) ? value : value.value
+		// A resource's `value` is arbitrary data and may hold its own `modules` array.
+		if (!Array.isArray(flow?.modules) || !flow.modules.every(isStep)) return
+		modules = [...flow.modules, flow.preprocessor_module, flow.failure_module].filter(
+			(m): m is FlowModule => isStep(m)
+		)
+	}
 	forEachFlowModule(modules, (m) => {
 		delete (m.value as { lock?: unknown }).lock
 	})
