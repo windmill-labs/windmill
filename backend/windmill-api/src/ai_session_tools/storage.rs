@@ -375,27 +375,21 @@ async fn query_s3_table(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         .unwrap_or(DEFAULT_QUERY_ROWS)
         .clamp(1, MAX_QUERY_ROWS);
     let selection = selection_params(args, storage)?;
-    let file = path_enc(key);
-    let rows_path = ctx.ws(&format!("job_helpers/{endpoint}/{file}"));
-    let filtered = selection
-        .iter()
-        .any(|(k, v)| matches!(*k, "search_term" | "filters") && v.is_some());
-    let sort = match args.get("sort").filter(|s| !s.is_null()) {
-        Some(sort) => Some((str_arg(sort, "column")?.to_string(), bool_arg(sort, "desc"))),
-        None if filtered => first_sortable_column(ctx, &rows_path, &selection)
-            .await?
-            .map(|column| (column, false)),
-        None => None,
-    };
     let mut params = selection.clone();
-    if let Some((column, desc)) = sort {
-        params.push(("sort_col", Some(column)));
-        params.push(("sort_desc", Some(desc.to_string())));
+    if let Some(sort) = args.get("sort").filter(|s| !s.is_null()) {
+        params.push(("sort_col", Some(str_arg(sort, "column")?.to_string())));
+        params.push(("sort_desc", Some(bool_arg(sort, "desc").to_string())));
     }
     params.push(("offset", Some(offset.to_string())));
     // One row past the page says whether more rows match.
     params.push(("limit", Some((limit + 1).to_string())));
-    let mut chunk = ctx.get(&query_path(rows_path, &params)).await?;
+    let file = path_enc(key);
+    let mut chunk = ctx
+        .get(&query_path(
+            ctx.ws(&format!("job_helpers/{endpoint}/{file}")),
+            &params,
+        ))
+        .await?;
     let mut take = |field: &str| match chunk.get_mut(field).map(Value::take) {
         Some(Value::Array(values)) => values,
         _ => vec![],
@@ -438,42 +432,6 @@ async fn query_s3_table(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         out.insert("more".into(), json!({ "offset": offset + shown as u64 }));
     }
     Ok(pretty(&Value::Object(out)))
-}
-
-/// The first column the server can sort on, which orders a filtered read the model left
-/// unsorted: the server reads an unsorted page in file order on one core, which for a filter
-/// matching few rows means the whole file, and a sorted one on all cores. Nested columns are
-/// skipped, as not every sort compares them.
-async fn first_sortable_column(
-    ctx: &Ctx<'_>,
-    rows_path: &str,
-    selection: &[(&'static str, Option<String>)],
-) -> Result<Option<String>, String> {
-    let mut params = selection.to_vec();
-    params.push(("limit", Some("0".to_string())));
-    let head = ctx.get(&query_path(rows_path.to_string(), &params)).await?;
-    let (Some(columns), Some(types)) =
-        (head["columns"].as_array(), head["column_types"].as_array())
-    else {
-        return Ok(None);
-    };
-    let nested = |t: &str| {
-        [
-            "List",
-            "LargeList",
-            "FixedSizeList",
-            "Struct",
-            "Map",
-            "Union",
-        ]
-        .iter()
-        .any(|n| t.starts_with(n))
-    };
-    Ok(columns
-        .iter()
-        .zip(types)
-        .find(|(_, t)| t.as_str().is_some_and(|t| !nested(t)))
-        .and_then(|(c, _)| c.as_str().map(str::to_string)))
 }
 
 /// What selects the rows, sent alike to the rows and to their count.
