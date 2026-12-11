@@ -3,6 +3,7 @@
 	import { FolderService, type GetFolderUsageResponse } from '$lib/gen'
 	import { workspaceStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/utils'
+	import { onMount } from 'svelte'
 
 	type Props = {
 		onDeleted?: (name: string) => void
@@ -34,8 +35,14 @@
 
 	// The folder is bound to the workspace it was opened in: browser history can switch
 	// workspace without remounting, and the same name there is a different folder.
+	// Leaving the workspace cancels the confirmation, so coming back does not reopen it.
 	let workspace: string | undefined = $state()
 	const isOpen = $derived(name !== undefined && workspace === $workspaceStore)
+	onMount(() =>
+		workspaceStore.subscribe((ws) => {
+			if (name !== undefined && ws !== workspace) name = undefined
+		})
+	)
 
 	export function open(folder: string) {
 		const ws = $workspaceStore
@@ -87,21 +94,21 @@
 		</p>
 	{:else if !usage}
 		<p class="mt-2 text-hint">Counting the items in this folder…</p>
-	{:else if contents.length}
-		<p class="mt-2">
-			The folder holds {contents.join(', ')}. These items are not deleted. They keep their path
-			under
-			<code>f/{name}/</code>, but users and groups who reach them only through this folder lose
-			access. Admins, and users granted access on an item itself, keep theirs.
-		</p>
-		<p class="mt-2">
-			A folder created later with the same name gives these items its own permissions.
-		</p>
 	{:else}
 		<!-- The usage counts leave out archived scripts and flows. -->
 		<p class="mt-2">
-			The folder holds no active items. Archived scripts and flows under <code>f/{name}/</code>
-			are kept, but users and groups who reach them only through this folder lose access.
+			{#if contents.length}
+				The folder holds {contents.join(', ')}. These items, and any archived scripts and flows, are
+				not deleted.
+			{:else}
+				The folder holds no active items. Any archived scripts and flows in it are not deleted.
+			{/if}
+			They keep their path under <code>f/{name}/</code>, but users and groups who reach them only
+			through this folder lose access. Admins, and users granted access on an item itself, keep
+			theirs.
+		</p>
+		<p class="mt-2">
+			A folder created later with the same name gives these items its own permissions.
 		</p>
 	{/if}
 </ConfirmationModal>
