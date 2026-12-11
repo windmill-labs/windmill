@@ -23,6 +23,7 @@ use tokio::{spawn, sync::broadcast};
 
 use ee_oss::CriticalErrorChannel;
 use error::Error;
+use pg_params::typed;
 use scripts::ScriptLang;
 use sqlx::{Acquire, Postgres};
 
@@ -119,6 +120,7 @@ pub mod otel_oss;
 pub mod partition_ee;
 pub mod partition_oss;
 pub mod per_minute_counter;
+pub mod pg_params;
 #[cfg(feature = "private")]
 pub use partition_ee as partition;
 #[cfg(not(feature = "private"))]
@@ -2228,7 +2230,7 @@ pub(crate) async fn provision_extensions(
         .await
         .map_err(|e| err("Preparing", e))?;
     let foreign: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT pg_get_userbyid(o.owner)::text FROM (
                  SELECT relowner AS owner FROM pg_class UNION ALL
                  SELECT proowner FROM pg_proc UNION ALL
@@ -2264,7 +2266,7 @@ pub(crate) async fn provision_extensions(
     // Only a schema made here is handed over: one the database already has, `public` and
     // `pg_catalog` among them, keeps its owner.
     let existing: std::collections::BTreeSet<String> = client
-        .query("SELECT nspname::text FROM pg_namespace", &[])
+        .query_typed("SELECT nspname::text FROM pg_namespace", &[])
         .await
         .map_err(|e| err("Checking", e))?
         .iter()
@@ -2297,11 +2299,11 @@ pub(crate) async fn provision_extensions(
     let wrappers: Vec<&String> = extensions.iter().flat_map(|e| &e.wrappers).collect();
     if !wrappers.is_empty() {
         let lacking: Vec<String> = client
-            .query(
+            .query_typed(
                 "SELECT fdwname::text FROM pg_foreign_data_wrapper
                  WHERE fdwname = ANY($1)
                    AND NOT has_foreign_data_wrapper_privilege('custom_instance_user', oid, 'USAGE')",
-                &[&wrappers],
+                &[typed(&wrappers)],
             )
             .await
             .map_err(|e| err("Checking", e))?
@@ -2327,12 +2329,12 @@ pub(crate) async fn provision_extensions(
             continue;
         };
         let statement: Option<String> = client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::text)
                  FROM pg_namespace
                  WHERE nspname = $1::text
                    AND obj_description(oid, 'pg_namespace') IS DISTINCT FROM $2::text",
-                &[&extension.schema, comment],
+                &[typed(&extension.schema), typed(comment)],
             )
             .await
             .map_err(|e| err("Checking", e))?

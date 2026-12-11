@@ -38,6 +38,7 @@ use windmill_common::datatable_roles::ADMIN_DATATABLE_ROLE;
 use windmill_common::db::UserDB;
 use windmill_common::error::{pg_error_message, Error, JsonResult, Result};
 use windmill_common::jobs::{JobPayload, RawCode};
+use windmill_common::pg_params::typed;
 use windmill_common::query_builders::{render_db_quoted_identifier, DbType};
 use windmill_common::runnable_settings::{ConcurrencySettingsWithCustom, DebouncingSettings};
 use windmill_common::scripts::ScriptLang;
@@ -492,17 +493,38 @@ async fn lock_datatable_migration_runs(
     db: &DB,
     w_id: &str,
     datatable_name: &str,
-) -> Result<tokio_postgres::Client> {
+) -> Result<MigrationLock> {
     let db_resource = get_datatable_resource_from_db_unchecked(db, w_id, datatable_name).await?;
     let pg_db: PgDatabase = serde_json::from_value(db_resource)
         .map_err(|e| Error::internal_err(format!("Failed to parse database credentials: {}", e)))?;
-    let (client, connection) = pg_db.connect(Some(db)).await?;
+    lock_migration_runs_on(db, &pg_db, datatable_name).await
+}
+
+/// The migration-run lock, and an autocommit connection to work through while it is held. The
+/// lock is a transaction-level one on a connection of its own, kept in that open transaction:
+/// behind a transaction-mode pooler a session-level lock would stay on whichever server
+/// connection took it, while an open transaction keeps its server connection to itself. The work
+/// cannot share that transaction, since each migration commits in its own job and its
+/// `_wm_migrations` row has to outlive a later one failing.
+pub(crate) struct MigrationLock {
+    client: tokio_postgres::Client,
+    _lock: tokio_postgres::Client,
+}
+
+impl std::ops::Deref for MigrationLock {
+    type Target = tokio_postgres::Client;
+    fn deref(&self) -> &tokio_postgres::Client {
+        &self.client
+    }
+}
+
+async fn connect_migration_client(db: &DB, pg: &PgDatabase) -> Result<tokio_postgres::Client> {
+    let (client, connection) = pg.connect(Some(db)).await?;
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             tracing::error!("Datatable connection error: {}", e);
         }
     });
-    hold_migration_lock(&client, datatable_name, MIGRATION_LOCK_WAIT_SECS).await?;
     Ok(client)
 }
 
@@ -527,19 +549,27 @@ async fn hold_migration_lock(
             pg_error_message(&e)
         );
     }
+    // One message, so a pooler hands all of it to the server connection the transaction then
+    // keeps; the transaction stays open until the client drops. It sits idle while the migration
+    // jobs run, so a role's idle or transaction timeout would end it, and the lock with it,
+    // halfway through a run: both are lifted for this transaction (`transaction_timeout` exists
+    // from Postgres 17).
     let locked = client
         .batch_execute(&format!(
-            "SET lock_timeout = '{wait_secs}s'; \
-             SELECT pg_advisory_lock({MIGRATION_LOCK_KEY}); \
-             RESET lock_timeout"
+            "BEGIN; SET LOCAL lock_timeout = '{wait_secs}s'; \
+             SET LOCAL idle_in_transaction_session_timeout = 0; \
+             DO $$ BEGIN IF current_setting('server_version_num')::int >= 170000 THEN \
+                 PERFORM set_config('transaction_timeout', '0', true); END IF; END $$; \
+             SELECT pg_advisory_xact_lock({MIGRATION_LOCK_KEY})"
         ))
         .await;
     match locked {
         Ok(()) => Ok(()),
         Err(e) if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
+            let _ = client.batch_execute("ROLLBACK").await;
             // The key as `pg_locks` splits it: high half in `classid`, low half in `objid`.
             let holder = client
-                .query_opt(
+                .query_typed_opt(
                     &format!(
                         "SELECT pid FROM pg_locks
                          WHERE locktype = 'advisory' AND granted AND objsubid = 1
@@ -594,15 +624,11 @@ pub(crate) async fn lock_migration_runs_on(
     db: &DB,
     pg: &PgDatabase,
     label: &str,
-) -> Result<tokio_postgres::Client> {
-    let (client, connection) = pg.connect(Some(db)).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            tracing::error!("Datatable connection error: {}", e);
-        }
-    });
-    hold_migration_lock(&client, label, MIGRATION_LOCK_WAIT_SECS).await?;
-    Ok(client)
+) -> Result<MigrationLock> {
+    let lock = connect_migration_client(db, pg).await?;
+    hold_migration_lock(&lock, label, MIGRATION_LOCK_WAIT_SECS).await?;
+    let client = connect_migration_client(db, pg).await?;
+    Ok(MigrationLock { client, _lock: lock })
 }
 
 /// Read every `_wm_migrations` row of the database `client` is connected to, along with the
@@ -618,7 +644,7 @@ pub(crate) async fn read_applied_migrations(
         ))
     };
     let schema: Option<String> = client
-        .query_one(
+        .query_typed_one(
             "SELECT n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              RIGHT JOIN (SELECT to_regclass('_wm_migrations')::oid AS oid) t ON c.oid = t.oid",
             &[],
@@ -637,7 +663,7 @@ pub(crate) async fn read_applied_migrations(
         return Ok(applied);
     };
     let rows = client
-        .query(
+        .query_typed(
             &format!(
                 // ISO 8601 in UTC: `::text` follows the session's `DateStyle`, which the copy's
                 // session need not parse the same way.
@@ -699,13 +725,13 @@ pub(crate) async fn write_applied_migrations(
         )
     };
     client
-        .execute(
+        .execute_typed(
             &insert,
             &[
-                &applied.datatables,
-                &applied.versions,
-                &applied.installed_at,
-                &applied.checksums,
+                typed(&applied.datatables),
+                typed(&applied.versions),
+                typed(&applied.installed_at),
+                typed(&applied.checksums),
             ],
         )
         .await
@@ -744,9 +770,9 @@ async fn read_applied_records_on_client(
 ) -> Result<HashMap<i64, Option<String>>> {
     // Through `to_jsonb` so a table created before the checksum column reads it as NULL.
     match client
-        .query(
+        .query_typed(
             "SELECT version, to_jsonb(m)->>'checksum' FROM _wm_migrations m WHERE datatable = $1",
-            &[&datatable_name],
+            &[typed(&datatable_name)],
         )
         .await
     {
@@ -944,9 +970,9 @@ async fn rollback_datatable_migrations(
     // data table's version.
     let target = match query.only {
         Some(only) => client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT version FROM _wm_migrations WHERE datatable = $1 AND version = $2",
-                &[&datatable_name, &only],
+                &[typed(&datatable_name), typed(&only)],
             )
             .await
             .map_err(|e| {
@@ -956,10 +982,10 @@ async fn rollback_datatable_migrations(
                 ))
             })?,
         None => client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT version FROM _wm_migrations WHERE datatable = $1 \
                  ORDER BY version DESC LIMIT 1",
-                &[&datatable_name],
+                &[typed(&datatable_name)],
             )
             .await
             .map_err(|e| {
@@ -1023,9 +1049,9 @@ async fn rollback_datatable_migrations(
 
     // Forget the version once its down job has succeeded.
     client
-        .execute(
+        .execute_typed(
             "DELETE FROM _wm_migrations WHERE datatable = $1 AND version = $2",
-            &[&datatable_name, &version],
+            &[typed(&datatable_name), typed(&version)],
         )
         .await
         .map_err(|e| {
@@ -1551,18 +1577,22 @@ async fn record_applied(
 ) -> std::result::Result<u64, tokio_postgres::Error> {
     if records_checksum {
         client
-            .execute(
+            .execute_typed(
                 "INSERT INTO _wm_migrations (datatable, version, checksum) VALUES ($1, $2, $3) \
                  ON CONFLICT (datatable, version) DO NOTHING",
-                &[&datatable, &version, &migration_checksum(code_up)],
+                &[
+                    typed(&datatable),
+                    typed(&version),
+                    typed(&migration_checksum(code_up)),
+                ],
             )
             .await
     } else {
         client
-            .execute(
+            .execute_typed(
                 "INSERT INTO _wm_migrations (datatable, version) VALUES ($1, $2) \
                  ON CONFLICT (datatable, version) DO NOTHING",
-                &[&datatable, &version],
+                &[typed(&datatable), typed(&version)],
             )
             .await
     }
@@ -1930,13 +1960,13 @@ async fn upsert_datatable_migration(
                 // ran, since applied migrations could not be rewritten before.
                 if let Some(existing) = existing.as_ref() {
                     client
-                        .execute(
+                        .execute_typed(
                             "UPDATE _wm_migrations SET checksum = $3 \
                              WHERE datatable = $1 AND version = $2 AND checksum IS NULL",
                             &[
-                                &datatable_name,
-                                &payload.timestamp,
-                                &migration_checksum(&existing.code_up),
+                                typed(&datatable_name),
+                                typed(&payload.timestamp),
+                                typed(&migration_checksum(&existing.code_up)),
                             ],
                         )
                         .await
@@ -2267,9 +2297,9 @@ async fn remote_forget_datatable_migrations(db: &DB, w_id: &str, datatable: &str
         let _ = connection.await;
     });
     client
-        .execute(
+        .execute_typed(
             "DELETE FROM _wm_migrations WHERE datatable = $1",
-            &[&datatable],
+            &[typed(&datatable)],
         )
         .await
         .map(|_| ())
@@ -2294,9 +2324,9 @@ async fn remote_rename_datatable_migrations(
         let _ = connection.await;
     });
     client
-        .execute(
+        .execute_typed(
             "UPDATE _wm_migrations SET datatable = $2 WHERE datatable = $1",
-            &[&from, &to],
+            &[typed(&from), typed(&to)],
         )
         .await
         .map(|_| ())
@@ -2467,7 +2497,7 @@ mod tests {
         tokio::spawn(connection);
         hold_migration_lock(&holder, "main", 1).await.unwrap();
         let holder_pid = holder
-            .query_one("SELECT pg_backend_pid()", &[])
+            .query_typed_one("SELECT pg_backend_pid()", &[])
             .await
             .unwrap()
             .get::<_, i32>(0);
@@ -2479,6 +2509,39 @@ mod tests {
             busy.to_string().contains(&format!("pid {holder_pid}:")),
             "{busy}"
         );
+    }
+
+    // The lock's transaction stays idle while the migration jobs run elsewhere.
+    #[sqlx::test(migrations = false)]
+    async fn the_migration_lock_outlives_the_roles_idle_timeouts(pool: DB) {
+        let mut config: tokio_postgres::Config =
+            std::env::var("DATABASE_URL").unwrap().parse().unwrap();
+        config.dbname(pool.connect_options().get_database().unwrap());
+        let (holder, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let (waiter, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let version: i32 = holder
+            .query_typed_one("SELECT current_setting('server_version_num')::int", &[])
+            .await
+            .unwrap()
+            .get(0);
+        holder
+            .batch_execute("SET idle_in_transaction_session_timeout = '1s'")
+            .await
+            .unwrap();
+        if version >= 170000 {
+            holder
+                .batch_execute("SET transaction_timeout = '1s'")
+                .await
+                .unwrap();
+        }
+        hold_migration_lock(&holder, "main", 1).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let busy = hold_migration_lock(&waiter, "main", 1).await.unwrap_err();
+        assert!(is_migration_lock_busy(&busy), "{busy:?}");
     }
 
     #[test]
