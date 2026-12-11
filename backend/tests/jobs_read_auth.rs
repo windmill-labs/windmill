@@ -262,6 +262,32 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
             && body.contains(SHARED_SUBFLOW_APPROVAL),
         "viewer's Home approvals: {body}"
     );
+    // `all` adds the steps not shown on Home, under the same read check.
+    let (status, body) = get(
+        &authed_base,
+        "approvals/waiting?all=true",
+        Some("SECRET_TOKEN_3"),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "approvals/waiting?all (got {status}): {body}"
+    );
+    assert!(
+        !body.contains(APPROVAL_FLOW) && !body.contains(LOGIN_APPROVAL_FLOW),
+        "viewer's approvals with all: {body}"
+    );
+    let (_, home) = get(&authed_base, "approvals/waiting", Some("SECRET_TOKEN_2")).await;
+    let (status, all) = get(
+        &authed_base,
+        "approvals/waiting?all=true",
+        Some("SECRET_TOKEN_2"),
+    )
+    .await;
+    assert!(
+        status.is_success() && !home.contains(APPROVAL_FLOW) && all.contains(APPROVAL_FLOW),
+        "owner's approvals: Home {home}, all {all}"
+    );
 
     let approval_info = |body: &str| -> serde_json::Value {
         serde_json::from_str(body).unwrap_or_else(|_| panic!("approval_info body: {body}"))
