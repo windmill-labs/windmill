@@ -55,7 +55,9 @@
 		await servers.refetch()
 		return [
 			...(inputs.length === 1
-				? serverItems(inputs[0])
+				? serverItems(inputs[0]).map((item, i) =>
+						i === 0 ? { ...item, sectionTitle: `${labels[inputs[0]]} server` } : item
+					)
 				: inputs.map((name) => ({
 						displayName: `${labels[name]}: ${pathOf(values[name]) ?? 'pick your server'}`,
 						icon: Plug,
@@ -73,11 +75,7 @@
 
 	const missing = $derived(inputs.filter((name) => !pathOf(values[name])))
 	const label = $derived(
-		inputs.length === 1
-			? `${labels[inputs[0]]}: ${pathOf(values[inputs[0]]) ?? 'pick your server'}`
-			: missing.length > 0
-				? `MCP: pick ${missing.length === 1 ? `your ${labels[missing[0]]} server` : `${missing.length} servers`}`
-				: `MCP: ${inputs.map((name) => labels[name]).join(', ')}`
+		`${missing.length > 0 ? 'Pick ' : ''}${inputs.length === 1 ? 'MCP' : 'MCPs'}`
 	)
 	const title = $derived(
 		inputs
@@ -110,7 +108,7 @@
 			startIcon={{ icon: Plug }}
 			endIcon={{ icon: ChevronDown }}
 		>
-			<span class="truncate max-w-56">{label}</span>
+			{label}
 		</Button>
 	{/snippet}
 </DropdownV2>
