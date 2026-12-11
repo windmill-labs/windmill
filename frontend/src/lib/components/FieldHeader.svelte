@@ -4,6 +4,7 @@
 	import { capitalize, emptyString } from '$lib/utils'
 	import Tooltip from './meltComponents/Tooltip.svelte'
 	import { InfoIcon } from 'lucide-svelte'
+	import Badge from './common/badge/Badge.svelte'
 
 	interface Props {
 		label: string;
@@ -19,6 +20,7 @@
 		lightHeader?: boolean;
 		SimpleTooltipIcon?: any;
 		simpleTooltipIconClass?: string;
+		deprecated?: boolean;
 	}
 
 	let {
@@ -34,7 +36,8 @@
 		simpleTooltip = undefined,
 		lightHeader = false,
 		SimpleTooltipIcon = InfoIcon,
-		simpleTooltipIconClass = ''
+		simpleTooltipIconClass = '',
+		deprecated = false
 	}: Props = $props();
 </script>
 
@@ -55,6 +58,9 @@
 	</span>
 	{#if !disabled}
 		<Required {required} class="!ml-0" />
+	{/if}
+	{#if deprecated}
+		<Badge verySmall class="px-2 ml-2 shrink-0">Deprecated</Badge>
 	{/if}
 
 	{#if displayType}

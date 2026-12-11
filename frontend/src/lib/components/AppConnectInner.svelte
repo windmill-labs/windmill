@@ -183,6 +183,7 @@
 	// workspace reads from. `created_by` looks like the same signal but isn't: seeded hub
 	// types carry a username too.
 	let customResourceTypes: Set<string> = $state(new Set())
+	let deprecatedResourceTypes: Set<string> = $state(new Set())
 
 	// Hub descriptions are markdown; a row shows one line of it, where fenced blocks and
 	// backticks read as noise.
@@ -675,6 +676,7 @@
 				resourceTypeDescriptions = Object.fromEntries(
 					types.filter((t) => t.description).map((t) => [t.name, t.description!])
 				)
+				deprecatedResourceTypes = new Set(types.filter((t) => t.deprecated).map((t) => t.name))
 				// A type sitting in this workspace was made here too, but only the full list carries
 				// `workspace_id`. Inside `admins` the two are indistinguishable — every type lives
 				// there — so the prefix is all there is to go on.
@@ -935,7 +937,10 @@
 						return
 					}
 				} else {
-					const instanceUrl = new URL(`/api/oauth/connect/${encodeURIComponent(connectClient)}`, window.location.origin)
+					const instanceUrl = new URL(
+						`/api/oauth/connect/${encodeURIComponent(connectClient)}`,
+						window.location.origin
+					)
 					// An empty `scopes` still overrides the instance's bot scopes.
 					instanceUrl.searchParams.append('scopes', useUserToken ? '' : scopes.join('+'))
 					if (useUserToken) {
@@ -1311,11 +1316,17 @@
 				: nativeLanguagesCategory.includes(key)
 					? 2
 					: 3
+	// A deprecated type sinks below everything else, searching or browsing: its description
+	// names the replacement, which should be the one picked.
+	const isDeprecated = (key: string) => (deprecatedResourceTypes.has(key) ? 1 : 0)
 	let navItems = $derived(
-		(searching
-			? (rankedConnectsManual ?? [])
-			: [...(rankedConnectsManual ?? [])].sort((a, b) => browseGroup(a.key) - browseGroup(b.key))
-		).map((x) => x.key)
+		[...(rankedConnectsManual ?? [])]
+			.sort(
+				(a, b) =>
+					isDeprecated(a.key) - isDeprecated(b.key) ||
+					(searching ? 0 : browseGroup(a.key) - browseGroup(b.key))
+			)
+			.map((x) => x.key)
 	)
 
 	// The list starts undefined and renders skeletons; "nothing found" only means something
@@ -1398,6 +1409,9 @@
 					<span class="shrink-0 font-mono text-2xs font-normal text-hint">{key}</span>
 					{#if customResourceTypes.has(key)}
 						<Badge verySmall class="px-2 shrink-0">Custom</Badge>
+					{/if}
+					{#if deprecatedResourceTypes.has(key)}
+						<Badge verySmall class="px-2 shrink-0">Deprecated</Badge>
 					{/if}
 					{#if configured && connectsInfo[key].supports_authorization_code}
 						<Badge verySmall color="blue" class="px-2 shrink-0">Log in with your account</Badge>

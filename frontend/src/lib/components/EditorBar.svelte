@@ -839,7 +839,10 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 		documentationLink="https://www.windmill.dev/docs/core_concepts/resources_and_types"
 		itemName="Resource Type"
 		extraField="name"
-		loadItems={async () => await ResourceService.listResourceType({ workspace: ws ?? 'NO_W' })}
+		loadItems={async () =>
+			(await ResourceService.listResourceType({ workspace: ws ?? 'NO_W' })).sort(
+				(a, b) => Number(!!a.deprecated) - Number(!!b.deprecated)
+			)}
 	/>
 {/if}
 <ResourceEditorDrawer
