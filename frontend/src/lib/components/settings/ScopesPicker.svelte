@@ -23,12 +23,6 @@
 		offerProvision = false
 	}: Props = $props()
 
-	const PROVISION_SCOPE = 'users:provision'
-	// A token that already holds the scope keeps it on screen: dropping it would widen the token.
-	const hiddenScopes = $derived(
-		offerProvision || initialScopes?.includes(PROVISION_SCOPE) ? [] : [PROVISION_SCOPE]
-	)
-
 	// Only meaningful when the user has turned "Limit token permissions" on.
 	// Reset when they un-limit so the flag doesn't quietly stick if they
 	// re-enable later.
@@ -40,6 +34,13 @@
 
 	let limited = $state((initialScopes ?? []).length > 0)
 	let standardScopes = $state<string[]>([...(initialScopes ?? [])])
+
+	const PROVISION_SCOPE = 'users:provision'
+	// A picked provision scope stays on screen: dropping it unseen would widen the token, or
+	// leave it with no scope at all, which means unrestricted.
+	const hiddenScopes = $derived(
+		offerProvision || standardScopes.includes(PROVISION_SCOPE) ? [] : [PROVISION_SCOPE]
+	)
 
 	$effect(() => {
 		value = limited && standardScopes.length > 0 ? standardScopes : null

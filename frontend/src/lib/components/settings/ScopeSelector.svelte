@@ -22,8 +22,7 @@
 		/** Workspace whose folders and items the path pickers list: the token's own, which an
 		 *  edited token may hold apart from the workspace on screen. Defaults to the latter. */
 		workspaceId?: string
-		/** Catalog scopes not offered here, e.g. ones a job token cannot carry. A selected scope
-		 *  is dropped when it becomes hidden. */
+		/** Catalog scopes not offered here, e.g. ones a job token cannot carry. */
 		hiddenScopes?: string[]
 	}
 
@@ -59,11 +58,6 @@
 			.filter((d) => d.scopes.length > 0) ?? null
 	)
 
-	$effect(() => {
-		if (selectedScopes.some((s) => hiddenScopes.includes(s))) {
-			selectedScopes = selectedScopes.filter((s) => !hiddenScopes.includes(s))
-		}
-	})
 	let loading = $state(false)
 	let error = $state<string | null>(null)
 
