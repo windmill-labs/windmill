@@ -719,7 +719,8 @@
 				path: appPath
 			})
 		}
-		if (appPath !== npath) {
+		// Moving the editor to the renamed path would race the details page, and win.
+		if (appPath !== npath && !leavesForDetails()) {
 			onSavedNewAppPath?.(npath)
 		}
 		onDeploy?.({
@@ -736,8 +737,12 @@
 	// confirmation both finish the deploy after `deploy` has returned.
 	let stayAfterDeploy = false
 
+	function leavesForDetails(): boolean {
+		return !stayAfterDeploy && !!detailsHref && !inSessionPane
+	}
+
 	function openDetailsAfterDeploy(path: string) {
-		if (!stayAfterDeploy && detailsHref && !inSessionPane) goto(detailsHref(path))
+		if (leavesForDetails()) goto(detailsHref!(path))
 	}
 
 	function openSettings(setting?: string) {

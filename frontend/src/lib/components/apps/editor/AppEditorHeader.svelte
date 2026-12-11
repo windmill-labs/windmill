@@ -527,7 +527,8 @@
 				path: userDraftPath
 			})
 		}
-		if ($appPath !== npath) {
+		// Moving the editor to the renamed path would race the details page, and win.
+		if ($appPath !== npath && !leavesForDetails()) {
 			onSavedNewAppPath?.(npath)
 		}
 		openDetailsAfterDeploy(npath)
@@ -537,8 +538,14 @@
 	// confirmation both finish the deploy after `deploy` has returned.
 	let stayAfterDeploy = false
 
+	// A session shows a low-code app as an iframe of the full editor page, which
+	// has no `aiChatManager` context: only `isSessionPreviewFrame` tells it apart.
+	function leavesForDetails(): boolean {
+		return !stayAfterDeploy && !!detailsHref && !inSessionPane && !isSessionPreviewFrame()
+	}
+
 	function openDetailsAfterDeploy(path: string) {
-		if (!stayAfterDeploy && detailsHref && !inSessionPane) goto(detailsHref(path))
+		if (leavesForDetails()) goto(detailsHref!(path))
 	}
 
 	function openSettings(setting?: string) {
@@ -1499,9 +1506,7 @@
 										onClick: (message: string) => deploy(message, true)
 									},
 									// `$appPath`, not the edited path: an undeployed rename has no details page.
-									...(newApp
-										? []
-										: [{ label: 'Exit & see details', href: detailsHref($appPath) }])
+									...(newApp ? [] : [{ label: 'Exit & see details', href: detailsHref($appPath) }])
 								]
 							: []),
 						{
