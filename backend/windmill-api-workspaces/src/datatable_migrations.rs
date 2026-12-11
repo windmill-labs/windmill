@@ -550,10 +550,16 @@ async fn hold_migration_lock(
         );
     }
     // One message, so a pooler hands all of it to the server connection the transaction then
-    // keeps; the transaction stays open until the client drops.
+    // keeps; the transaction stays open until the client drops. It sits idle while the migration
+    // jobs run, so a role's idle or transaction timeout would end it, and the lock with it,
+    // halfway through a run: both are lifted for this transaction (`transaction_timeout` exists
+    // from Postgres 17).
     let locked = client
         .batch_execute(&format!(
             "BEGIN; SET LOCAL lock_timeout = '{wait_secs}s'; \
+             SET LOCAL idle_in_transaction_session_timeout = 0; \
+             DO $$ BEGIN IF current_setting('server_version_num')::int >= 170000 THEN \
+                 PERFORM set_config('transaction_timeout', '0', true); END IF; END $$; \
              SELECT pg_advisory_xact_lock({MIGRATION_LOCK_KEY})"
         ))
         .await;
@@ -2503,6 +2509,39 @@ mod tests {
             busy.to_string().contains(&format!("pid {holder_pid}:")),
             "{busy}"
         );
+    }
+
+    // The lock's transaction stays idle while the migration jobs run elsewhere.
+    #[sqlx::test(migrations = false)]
+    async fn the_migration_lock_outlives_the_roles_idle_timeouts(pool: DB) {
+        let mut config: tokio_postgres::Config =
+            std::env::var("DATABASE_URL").unwrap().parse().unwrap();
+        config.dbname(pool.connect_options().get_database().unwrap());
+        let (holder, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let (waiter, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let version: i32 = holder
+            .query_typed_one("SELECT current_setting('server_version_num')::int", &[])
+            .await
+            .unwrap()
+            .get(0);
+        holder
+            .batch_execute("SET idle_in_transaction_session_timeout = '1s'")
+            .await
+            .unwrap();
+        if version >= 170000 {
+            holder
+                .batch_execute("SET transaction_timeout = '1s'")
+                .await
+                .unwrap();
+        }
+        hold_migration_lock(&holder, "main", 1).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let busy = hold_migration_lock(&waiter, "main", 1).await.unwrap_err();
+        assert!(is_migration_lock_busy(&busy), "{busy:?}");
     }
 
     #[test]

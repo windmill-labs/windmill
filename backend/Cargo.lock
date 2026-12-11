@@ -83,7 +83,6 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -3091,7 +3090,7 @@ dependencies = [
  "openssl-sys",
  "pkg-config",
  "vcpkg",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5278,7 +5277,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6912,7 +6911,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.56.0",
 ]
 
 [[package]]
@@ -7574,7 +7573,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cde48f36530cbd91b65f050101e6c056d6eb743cea2a8f0f19beef69c6742ff8"
 dependencies = [
  "scopeguard",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -8692,7 +8691,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10225,7 +10224,7 @@ dependencies = [
 [[package]]
 name = "postgres-native-tls"
 version = "0.5.3"
-source = "git+https://github.com/windmill-labs/rust-postgres?rev=07e39d88d0af6692f48e74e73eb4410366574fbd#07e39d88d0af6692f48e74e73eb4410366574fbd"
+source = "git+https://github.com/windmill-labs/rust-postgres?rev=a65d1dd7e49789289b61fcd8dad66986aea6dc17#a65d1dd7e49789289b61fcd8dad66986aea6dc17"
 dependencies = [
  "native-tls",
  "tokio",
@@ -10236,7 +10235,7 @@ dependencies = [
 [[package]]
 name = "postgres-protocol"
 version = "0.6.13"
-source = "git+https://github.com/windmill-labs/rust-postgres?rev=07e39d88d0af6692f48e74e73eb4410366574fbd#07e39d88d0af6692f48e74e73eb4410366574fbd"
+source = "git+https://github.com/windmill-labs/rust-postgres?rev=a65d1dd7e49789289b61fcd8dad66986aea6dc17#a65d1dd7e49789289b61fcd8dad66986aea6dc17"
 dependencies = [
  "base64 0.23.1",
  "byteorder",
@@ -10253,7 +10252,7 @@ dependencies = [
 [[package]]
 name = "postgres-types"
 version = "0.2.15"
-source = "git+https://github.com/windmill-labs/rust-postgres?rev=07e39d88d0af6692f48e74e73eb4410366574fbd#07e39d88d0af6692f48e74e73eb4410366574fbd"
+source = "git+https://github.com/windmill-labs/rust-postgres?rev=a65d1dd7e49789289b61fcd8dad66986aea6dc17#a65d1dd7e49789289b61fcd8dad66986aea6dc17"
 dependencies = [
  "array-init",
  "bit-vec 0.6.3",
@@ -10700,7 +10699,7 @@ dependencies = [
  "once_cell",
  "socket2 0.5.10",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11724,7 +11723,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11737,7 +11736,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11878,7 +11877,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -12793,7 +12792,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13145,7 +13144,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14010,10 +14009,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -14066,7 +14065,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14408,7 +14407,7 @@ dependencies = [
 [[package]]
 name = "tokio-postgres"
 version = "0.7.19"
-source = "git+https://github.com/windmill-labs/rust-postgres?rev=07e39d88d0af6692f48e74e73eb4410366574fbd#07e39d88d0af6692f48e74e73eb4410366574fbd"
+source = "git+https://github.com/windmill-labs/rust-postgres?rev=a65d1dd7e49789289b61fcd8dad66986aea6dc17#a65d1dd7e49789289b61fcd8dad66986aea6dc17"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -17714,7 +17713,7 @@ dependencies = [
  "lazy_static",
  "native-tls",
  "pg_escape",
- "postgres-native-tls 0.5.3 (git+https://github.com/windmill-labs/rust-postgres?rev=07e39d88d0af6692f48e74e73eb4410366574fbd)",
+ "postgres-native-tls 0.5.3 (git+https://github.com/windmill-labs/rust-postgres?rev=a65d1dd7e49789289b61fcd8dad66986aea6dc17)",
  "quick_cache",
  "rand 0.9.5",
  "rust_decimal",
