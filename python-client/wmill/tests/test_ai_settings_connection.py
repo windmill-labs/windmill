@@ -8,7 +8,7 @@ def _client():
 
 
 def _headers(provider):
-    return {"X-Provider": provider, "x-windmill-ai-settings": "true"}
+    return {"X-Provider": provider, "x-windmill-ai-settings": "sdk"}
 
 
 def test_openai_takes_the_token_as_its_api_key():

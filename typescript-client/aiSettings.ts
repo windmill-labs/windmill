@@ -49,7 +49,7 @@ export const aiSettingsConnection = (
   const baseURL = `${apiBase}/w/${workspace}/ai/proxy`;
   const defaultHeaders = {
     "X-Provider": provider,
-    "x-windmill-ai-settings": "true",
+    "x-windmill-ai-settings": "sdk",
   };
   if (library === "anthropic") {
     // `authToken` is sent as `Authorization: Bearer`, which Windmill authenticates;

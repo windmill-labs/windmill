@@ -709,7 +709,7 @@ class Windmill:
             "base_url": f"{self.base_url}/w/{self.workspace}/ai/proxy",
             "default_headers": {
                 "X-Provider": provider,
-                "x-windmill-ai-settings": "true",
+                "x-windmill-ai-settings": "sdk",
             },
         }
         if (library or ("anthropic" if provider == "anthropic" else "openai")) == "anthropic":

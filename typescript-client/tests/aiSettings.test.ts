@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { aiSettingsConnection, langchainConnection } from "../aiSettings";
 
 const API = "https://wm.example/api";
-const HEADERS = { "X-Provider": "", "x-windmill-ai-settings": "true" };
+const HEADERS = { "X-Provider": "", "x-windmill-ai-settings": "sdk" };
 
 describe("aiSettingsConnection", () => {
   test("openai takes the token as its API key", () => {
