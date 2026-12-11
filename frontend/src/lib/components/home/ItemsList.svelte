@@ -2,6 +2,9 @@
 	import { lazyModule } from '$lib/lazyModule.svelte'
 
 	const folderEditorModule = lazyModule(() => import('../FolderEditorDrawer.svelte'))
+	const publishToHubModule = lazyModule(
+		() => import('../workspaceSettings/PublishFolderToHubDrawer.svelte')
+	)
 </script>
 
 <script lang="ts">
@@ -65,6 +68,7 @@
 	import DrawerContent from '../common/drawer/DrawerContent.svelte'
 	import TreeViewRoot from './TreeViewRoot.svelte'
 	import type FolderEditorDrawer from '../FolderEditorDrawer.svelte'
+	import type PublishFolderToHubDrawer from '../workspaceSettings/PublishFolderToHubDrawer.svelte'
 	import { isDemoWorkspaceRestricted } from '$lib/cloud'
 	import Item from './Item.svelte'
 	import PipelineRow from '../common/table/PipelineRow.svelte'
@@ -1100,6 +1104,25 @@
 		await tick()
 		if (folderEditorDrawer) fn(folderEditorDrawer)
 	}
+	let publishToHubDrawer: PublishFolderToHubDrawer | undefined = $state()
+	async function publishFolderToHub(name: string) {
+		await publishToHubModule.load()
+		await tick()
+		publishToHubDrawer?.open(name)
+	}
+	async function deleteFolder(name: string) {
+		const workspace = $workspaceStore
+		if (!workspace) return
+		try {
+			await FolderService.deleteFolder({ workspace, name })
+		} catch (e) {
+			sendUserToast(`Failed to delete folder ${name}: ${e?.body ?? e?.message ?? e}`, true)
+			return
+		}
+		createdFolders = createdFolders.filter((f) => !(f.workspace === workspace && f.name === name))
+		await folderNamesRes.refetch()
+		await reloadItemsAndCounts()
+	}
 	let viewCodeTitle: string | undefined = $state()
 	let script: Script | undefined = $state()
 	async function showCode(path: string, summary: string) {
@@ -2125,6 +2148,11 @@
 	{opts}
 />
 
+{#if publishToHubModule.current}
+	{@const LoadedPublishToHubDrawer = publishToHubModule.current.default}
+	<LoadedPublishToHubDrawer bind:this={publishToHubDrawer} />
+{/if}
+
 <!-- Permission changes can hide or reveal rows for this user, so a save reloads them. -->
 {#if folderEditorModule.current}
 	{@const LoadedFolderEditorDrawer = folderEditorModule.current.default}
@@ -2466,6 +2494,13 @@
 						framed={false}
 						onManageFolder={$roleCapabilities.visibility.folders
 							? (name) => void withFolderEditor((d) => d.initEdit(name))
+							: undefined}
+						onPublishFolder={$roleCapabilities.visibility.folders &&
+						($userStore?.is_admin || $userStore?.is_super_admin)
+							? (name) => void publishFolderToHub(name)
+							: undefined}
+						onDeleteFolder={$roleCapabilities.visibility.folders
+							? (name) => void deleteFolder(name)
 							: undefined}
 						keepEmptyFolders={keepEmptyFolders && !hideEmptyFolders}
 						{keptFolders}

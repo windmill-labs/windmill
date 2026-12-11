@@ -55,6 +55,10 @@
 		openMemory?: Pick<TreeOpenMemory, 'isOpen' | 'setOpen'>
 		// See TreeView's `onManageFolder`.
 		onManageFolder?: (folderName: string) => void
+		// See TreeView's `onPublishFolder`.
+		onPublishFolder?: (folderName: string) => void
+		// See TreeView's `onDeleteFolder`.
+		onDeleteFolder?: (folderName: string) => void
 		// See TreeView's `ownerLead`.
 		ownerLead?: Snippet<[string]>
 		// See TreeView's `ownerDetail`.
@@ -91,6 +95,8 @@
 		leaf,
 		openMemory,
 		onManageFolder,
+		onPublishFolder,
+		onDeleteFolder,
 		ownerLead,
 		ownerDetail,
 		keepEmptyFolders = false,
@@ -306,6 +312,8 @@
 		{leaf}
 		{openMemory}
 		{onManageFolder}
+		{onPublishFolder}
+		{onDeleteFolder}
 		{ownerLead}
 		{ownerDetail}
 	/>
