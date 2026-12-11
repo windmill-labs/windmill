@@ -62,6 +62,20 @@ pub async fn parse_raw_script_schema(
     Ok(to_raw_value(&schema))
 }
 
+/// A tool's input schema always as a top-level object schema. A script deployed through
+/// the API, or an MCP server, may give one without `type`, and Anthropic refuses the
+/// whole request when any tool's input schema lacks it.
+fn ensure_object_tool_schema(schema: &mut serde_json::Value) {
+    match schema.as_object_mut() {
+        Some(obj) => {
+            if !obj.get("type").is_some_and(|t| !t.is_null()) {
+                obj.insert("type".to_string(), "object".into());
+            }
+        }
+        None => *schema = serde_json::json!({ "type": "object", "properties": {} }),
+    }
+}
+
 /// Filters out properties from a JSON schema that have completed input transforms.
 /// This allows AI agents to only see and fill parameters that don't have user-configured values.
 pub fn filter_schema_by_input_transforms(
@@ -72,15 +86,7 @@ pub fn filter_schema_by_input_transforms(
     let mut schema_value: serde_json::Value = serde_json::from_str(schema.get())
         .context("Failed to parse schema JSON")
         .map_err(|e| Error::ExecutionErr(e.to_string()))?;
-
-    // A script deployed through the API may store a schema without a top-level `type`,
-    // and Anthropic refuses the whole request when a tool's input schema lacks it.
-    match schema_value.as_object_mut() {
-        Some(obj) => {
-            obj.entry("type").or_insert_with(|| "object".into());
-        }
-        None => schema_value = serde_json::json!({ "type": "object", "properties": {} }),
-    }
+    ensure_object_tool_schema(&mut schema_value);
 
     // Collect keys to remove (parameters with completed input transforms)
     let keys_to_remove: HashSet<String> = input_transforms
@@ -497,6 +503,7 @@ fn convert_mcp_tools_to_windmill_tools(
             let mut schema_value = serde_json::to_value(&*mcp_tool.input_schema)
                 .context("Failed to convert MCP schema to JSON value")?;
             McpClient::fix_array_schemas(&mut schema_value);
+            ensure_object_tool_schema(&mut schema_value);
             let parameters = to_raw_value(&schema_value);
 
             // Build the description from title and description
