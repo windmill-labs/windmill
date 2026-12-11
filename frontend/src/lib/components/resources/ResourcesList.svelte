@@ -812,7 +812,11 @@
 			const openingFor = handledHash
 			try {
 				resourceType = (
-					await ResourceService.getResource({ workspace: $operatingWorkspace!, path })
+					await ResourceService.getResource({
+						workspace: $operatingWorkspace!,
+						path,
+						getDraft: true
+					})
 				).resource_type
 			} catch (err) {
 				if (handledHash !== openingFor) return
