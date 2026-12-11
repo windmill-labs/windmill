@@ -686,6 +686,8 @@ export class FlowChatViewHost implements ChatViewHost, DraftSender<ComposerAttac
 	sendInFlight = false
 	sendRequest = async (options: ChatSendRequestOptions = {}): Promise<boolean> =>
 		this.#turns.send(composerDraft(options.instructions ?? '', options.images, options.blobs))
+	/** Puts text in the composer, now or once one shows this conversation. */
+	prefill = (text: string) => this.#turns.adopt(composerDraft(text))
 
 	/**
 	 * `replayInputs` are a failed turn's own run arguments, read back from its job. They

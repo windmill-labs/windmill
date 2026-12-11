@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.907.0](https://github.com/windmill-labs/windmill/compare/v1.906.0...v1.907.0) (2026-12-11)
+
+
+### Features
+
+* close a fork's pull request when it is fully deployed from Windmill ([#13094](https://github.com/windmill-labs/windmill/issues/13094)) ([86e92a9](https://github.com/windmill-labs/windmill/commit/86e92a94ae21edc282b732564f5da8a575e2a66a))
+* create and delete forks from the MCP server ([#13088](https://github.com/windmill-labs/windmill/issues/13088)) ([1792949](https://github.com/windmill-labs/windmill/commit/179294911778aa4e419b1193a5af689598cdccbd))
+* offer a role's allowed hub scripts in the AI chat and MCP ([#13093](https://github.com/windmill-labs/windmill/issues/13093)) ([3b5983e](https://github.com/windmill-labs/windmill/commit/3b5983e9e554e018d84560627f95f6c9aa897f6a))
+* offer allowed hub scripts in app, schedule and pre-made pickers ([#13082](https://github.com/windmill-labs/windmill/issues/13082)) ([c07ea44](https://github.com/windmill-labs/windmill/commit/c07ea44f4087e318e7c1fb0f563e1a1421fc14c0))
+* scale a deployment in any namespace from native kubernetes autoscaling ([#13097](https://github.com/windmill-labs/windmill/issues/13097)) ([baefa4b](https://github.com/windmill-labs/windmill/commit/baefa4b12a8eeb7083ff8b2f028d87c8e6d451a1))
+* show a fork's pull request and delete its branch with it ([#13089](https://github.com/windmill-labs/windmill/issues/13089)) ([4d3de91](https://github.com/windmill-labs/windmill/commit/4d3de91bc88ca12473bef91a411780a16c142b23))
+* take a first chat message from the agent and flow page link ([#13077](https://github.com/windmill-labs/windmill/issues/13077)) ([801a7be](https://github.com/windmill-labs/windmill/commit/801a7bedb45de8998b719e40d564c84520fa42c3))
+
+
+### Bug Fixes
+
+* apply the private network setting to trigger hosts ([#13086](https://github.com/windmill-labs/windmill/issues/13086)) ([582db91](https://github.com/windmill-labs/windmill/commit/582db913d5e959df23f6dbab4829f368122267fa))
+* keep job logs safe when log compaction cannot store them ([#13100](https://github.com/windmill-labs/windmill/issues/13100)) ([c89971e](https://github.com/windmill-labs/windmill/commit/c89971e05f736ae49d7ffa1949b44b176f5c0e3e))
+* **python:** don't compare __pycache__ sizes in the wheel RECORD check ([#13083](https://github.com/windmill-labs/windmill/issues/13083)) ([ebf644d](https://github.com/windmill-labs/windmill/commit/ebf644df97cf62fb3ed8e8c506619a07dd435001))
+* **python:** use the client workspace for job progress ([#13073](https://github.com/windmill-labs/windmill/issues/13073)) ([f58d16d](https://github.com/windmill-labs/windmill/commit/f58d16d66fa85b0785c16c3fab87e24c558f3152))
+* record super_admin in the users.add_global audit entry ([#13098](https://github.com/windmill-labs/windmill/issues/13098)) ([67e30e3](https://github.com/windmill-labs/windmill/commit/67e30e3aaf7b37b4c87b51829545e28a98b212b4))
+* resolve typed resource args of hub scripts for scoped tokens ([#13099](https://github.com/windmill-labs/windmill/issues/13099)) ([0de471d](https://github.com/windmill-labs/windmill/commit/0de471d2382b05d1c7d6453c5846217524b8ed25))
+* return oauth connect results only to the window that started them ([#13063](https://github.com/windmill-labs/windmill/issues/13063)) ([bb4b9fb](https://github.com/windmill-labs/windmill/commit/bb4b9fbee194f29e7da358c11880a09aa5ac1e55))
+
 ## [1.906.0](https://github.com/windmill-labs/windmill/compare/v1.905.0...v1.906.0) (2026-12-10)
 
 

@@ -312,21 +312,13 @@ impl HubNaming {
                 return refuse(r, format!("Hub script version {id} is not on the Hub."));
             };
             let app = &meta.app;
-            match allowance.get(&app.to_lowercase()) {
-                Some(HubAccess::Write) => {}
-                Some(HubAccess::Read) if meta.read_only => {}
-                Some(HubAccess::Read) => {
-                    return refuse(
-                        r,
-                        format!("This Hub script can write to `{app}` and your role may only use its read-only scripts. Ask an admin to allow writing, or a developer to deploy this one to the workspace."),
-                    )
-                }
-                _ => {
-                    return refuse(
-                        r,
-                        format!("Your role may not use the Hub scripts of `{app}`. Ask an admin to allow them, or a developer to deploy this one to the workspace."),
-                    )
-                }
+            if !allowance.allows(app, meta.read_only) {
+                let reason = if allowance.get(&app.to_lowercase()) == Some(HubAccess::Read) {
+                    format!("This Hub script can write to `{app}` and your role may only use its read-only scripts. Ask an admin to allow writing, or a developer to deploy this one to the workspace.")
+                } else {
+                    format!("Your role may not use the Hub scripts of `{app}`. Ask an admin to allow them, or a developer to deploy this one to the workspace.")
+                };
+                return refuse(r, reason);
             }
             if !(meta.script_approved && meta.version_ever_approved) {
                 return refuse(
