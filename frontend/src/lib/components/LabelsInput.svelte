@@ -57,23 +57,24 @@
 		refreshLabels()
 	}
 
-	function addLabel(value: string) {
-		const v = value.trim().slice(0, 50)
-		if (!v) return
+	// `name` is a label's key verbatim, from the list or from the form that just saved it:
+	// trimmed or cut, it would put another label on the item.
+	function addLabel(name: string) {
+		if (!name) return
 		if (!labels) {
 			labels = []
 		}
-		if (labels.includes(v)) {
+		if (labels.includes(name)) {
 			return
 		}
 		// An item takes one label of a group: the new one takes the old one's place. Only
 		// this picker applies it; the API stores whatever labels it is sent.
-		const group = labelGroupOf($labelCache, workspace, v)
+		const group = labelGroupOf($labelCache, workspace, name)
 		const inGroup = (l: string) =>
 			group != undefined && labelGroupOf($labelCache, workspace, l) === group
 		const at = labels.findIndex(inGroup)
 		const kept = labels.filter((l) => !inGroup(l))
-		labels = at === -1 ? [...kept, v] : [...kept.slice(0, at), v, ...kept.slice(at)]
+		labels = at === -1 ? [...kept, name] : [...kept.slice(0, at), name, ...kept.slice(at)]
 		onchange?.()
 	}
 

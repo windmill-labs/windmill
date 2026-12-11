@@ -23,7 +23,7 @@
 	import InheritedLabels from '$lib/components/InheritedLabels.svelte'
 	import LabelBadge from '$lib/components/common/badge/LabelBadge.svelte'
 	import { labelBadgeColor } from '$lib/components/labels/labelColors'
-	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
+	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import { enterpriseLicense } from '$lib/stores'
@@ -460,7 +460,7 @@
 								'subtle'
 							)}
 							icon={Tag}
-							title="Label: {label}"
+							title="Label: {labelWithGroup($labelCache, $operatingWorkspace, label)}"
 							selected={(filters.val.label ?? '').split(',').includes(label)}
 							onclick={() => {
 								const arr = (filters.val.label ?? '').split(',').filter(Boolean)

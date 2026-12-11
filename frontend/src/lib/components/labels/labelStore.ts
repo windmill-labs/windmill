@@ -119,6 +119,25 @@ export function labelGroupOf(
 	return entries[workspace]?.groupOf[name]
 }
 
+/**
+ * Whether a name typed for a new group is already an existing group's. The forms refuse it:
+ * saving such a "new" group would write into the existing one and recolor it.
+ */
+export function isExistingGroupName(groups: LabelGroup[], name: string | undefined): boolean {
+	const trimmed = name?.trim()
+	return trimmed != undefined && groups.some((g) => g.name === trimmed)
+}
+
+/** A label as tooltips name it: with its group, when it has one. */
+export function labelWithGroup(
+	entries: Record<string, WorkspaceLabels>,
+	workspace: string | undefined,
+	name: string
+): string {
+	const group = labelGroupOf(entries, workspace, name)
+	return group == undefined ? name : `${name} (${group})`
+}
+
 /** Each group with its labels, in name order, then the ungrouped labels. */
 export function labelSections(labels: Label[], groups: LabelGroup[]): LabelSection[] {
 	const sections: LabelSection[] = groups.map((group) => ({

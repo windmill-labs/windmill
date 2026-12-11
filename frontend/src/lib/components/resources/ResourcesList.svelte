@@ -38,7 +38,7 @@
 	import DraftBadge from '$lib/components/DraftBadge.svelte'
 	import InheritedLabels from '$lib/components/InheritedLabels.svelte'
 	import { labelBadgeColor } from '$lib/components/labels/labelColors'
-	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
+	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import SupabaseConnect from '$lib/components/SupabaseConnect.svelte'
 	import SyncResourceTypes from '$lib/components/SyncResourceTypes.svelte'
@@ -1340,7 +1340,11 @@
 																	)}
 																	small
 																	class="px-1"
-																	title="Label: {label}"
+																	title="Label: {labelWithGroup(
+																		$labelCache,
+																		$operatingWorkspace,
+																		label
+																	)}"
 																	clickable
 																	onclick={() => {
 																		const arr = (filters.val.label ?? '').split(',').filter(Boolean)

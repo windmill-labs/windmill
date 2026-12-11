@@ -25,6 +25,16 @@
 	let selecting = $state(false)
 	let selected: string[] = $state([])
 	let newLabelBox: HTMLDivElement | undefined = $state()
+	let moveBox: HTMLDivElement | undefined = $state()
+	const labelBoxes: Record<string, HTMLDivElement | undefined> = {}
+	const groupBoxes: Record<string, HTMLDivElement | undefined> = {}
+
+	// Melt focuses `openFocus` once a dropdown is open and in its portal, a move that blurs
+	// anything focused before; left unset, it focuses the trigger, and Tab then walks the whole
+	// page before it reaches the form. `:not(:disabled)` skips an existing label's name field.
+	function firstField(box: HTMLElement | undefined): HTMLElement | null {
+		return box?.querySelector<HTMLElement>('input:not(:disabled)') ?? null
+	}
 
 	function toggle(name: string) {
 		selected = selected.includes(name) ? selected.filter((n) => n !== name) : [...selected, name]
@@ -59,14 +69,12 @@
 				Select
 			</Button>
 		{/if}
-		<!-- Melt focuses `openFocus` once the dropdown is open and in its portal; left unset, it
-		     focuses the trigger. Moving the dropdown into the portal blurs anything focused before. -->
 		<Popover
 			placement="bottom-end"
 			usePointerDownOutside
 			disableFocusTrap
 			closeOnOtherPopoverOpen
-			openFocus={() => newLabelBox?.querySelector('input') ?? null}
+			openFocus={() => firstField(newLabelBox)}
 			contentClasses="p-3"
 			triggerAttrs={{ 'aria-label': 'New label' }}
 		>
@@ -110,6 +118,7 @@
 								usePointerDownOutside
 								disableFocusTrap
 								closeOnOtherPopoverOpen
+								openFocus={() => firstField(groupBoxes[group.name])}
 								contentClasses="p-3"
 								triggerAttrs={{ 'aria-label': `Edit group ${group.name}` }}
 							>
@@ -117,7 +126,7 @@
 									<Button variant="subtle" unifiedSize="sm" nonCaptureEvent>Edit</Button>
 								{/snippet}
 								{#snippet content({ close })}
-									<div class="w-80">
+									<div class="w-80" bind:this={groupBoxes[group.name]}>
 										<LabelGroupForm
 											workspace={$workspaceStore}
 											existing={group}
@@ -153,6 +162,7 @@
 								usePointerDownOutside
 								disableFocusTrap
 								closeOnOtherPopoverOpen
+								openFocus={() => firstField(labelBoxes[label.name])}
 								contentClasses="p-3"
 								class="rounded-md transition-opacity hover:opacity-80"
 								triggerAttrs={{ 'aria-label': `Edit label ${label.name}` }}
@@ -161,7 +171,7 @@
 									<LabelBadge label={label.name} workspace={$workspaceStore} />
 								{/snippet}
 								{#snippet content({ close })}
-									<div class="w-72">
+									<div class="w-72" bind:this={labelBoxes[label.name]}>
 										<LabelForm
 											workspace={$workspaceStore}
 											existing={label}
@@ -196,6 +206,7 @@
 				usePointerDownOutside
 				disableFocusTrap
 				closeOnOtherPopoverOpen
+				openFocus={() => firstField(moveBox)}
 				contentClasses="p-3"
 				disabled={selected.length === 0}
 				triggerAttrs={{ 'aria-label': 'Move to group' }}
@@ -211,7 +222,7 @@
 					</Button>
 				{/snippet}
 				{#snippet content({ close })}
-					<div class="w-72">
+					<div class="w-72" bind:this={moveBox}>
 						<LabelMoveForm
 							workspace={$workspaceStore}
 							labels={selected}

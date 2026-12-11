@@ -43,17 +43,19 @@ export const badgeColors: Record<BadgeColor, string> = {
 
 export const badgeSelectedColors: Record<BadgeColor, string> = {
 	gray: 'bg-surface-input text-primary',
-	blue: 'bg-blue-500 text-white dark:bg-blue-600',
-	red: 'bg-red-500 text-white dark:bg-red-600',
-	green: 'bg-green-500 text-white dark:bg-green-600',
-	yellow: 'bg-yellow-500 text-white dark:bg-yellow-600',
-	orange: 'bg-orange-500 text-white dark:bg-orange-600',
+	// The label hues take 700, the lightest shade where white text reaches 4.5:1 on all of
+	// them: on 500 and 600, yellow, green, lime, cyan and orange fall short.
+	blue: 'bg-blue-700 text-white',
+	red: 'bg-red-700 text-white',
+	green: 'bg-green-700 text-white',
+	yellow: 'bg-yellow-700 text-white',
+	orange: 'bg-orange-700 text-white',
 	indigo: 'bg-indigo-500 text-white dark:bg-indigo-600',
 	violet: 'bg-violet-500 text-white dark:bg-violet-600',
-	purple: 'bg-purple-500 text-white dark:bg-purple-600',
-	pink: 'bg-pink-500 text-white dark:bg-pink-600',
-	cyan: 'bg-cyan-500 text-white dark:bg-cyan-600',
-	lime: 'bg-lime-500 text-white dark:bg-lime-600',
+	purple: 'bg-purple-700 text-white',
+	pink: 'bg-pink-700 text-white',
+	cyan: 'bg-cyan-700 text-white',
+	lime: 'bg-lime-700 text-white',
 	['dark-gray']: 'bg-gray-700 text-gray-100 dark:bg-gray-800 dark:text-gray-200',
 	['dark-blue']: 'bg-blue-700 text-blue-100 dark:bg-blue-800 dark:text-blue-200',
 	['dark-red']: 'bg-red-700 text-white dark:bg-red-800 dark:text-red-100',

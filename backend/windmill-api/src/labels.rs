@@ -115,7 +115,7 @@ async fn list_label_groups(
 /// nothing.
 fn require_label_writer(authed: &ApiAuthed) -> Result<()> {
     if authed.is_operator {
-        return Err(Error::NotAuthorized(
+        return Err(Error::PermissionDenied(
             "Operators cannot edit labels".to_string(),
         ));
     }

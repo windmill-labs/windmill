@@ -6,7 +6,7 @@
 	import { ChevronDown, Plus, X } from 'lucide-svelte'
 	import { keydownHere } from './keydownHere'
 	import { LABEL_COLOR_SWATCHES } from './labelColors'
-	import { labelCache } from './labelStore'
+	import { isExistingGroupName, labelCache } from './labelStore'
 
 	interface Props {
 		/** The workspace the groups belong to — not necessarily the one being navigated. */
@@ -40,6 +40,7 @@
 	let field: HTMLDivElement | undefined = $state()
 
 	let groups = $derived(workspace ? ($labelCache[workspace]?.groups ?? []) : [])
+	let newGroupTaken = $derived(isExistingGroupName(groups, newGroup))
 
 	// An uncolored group gets a hollow ring, as in the Labels settings: a gray dot would read as
 	// the pickable gray.
@@ -98,6 +99,7 @@
 				bind:value={newGroup}
 				size="sm"
 				class="grow"
+				error={newGroupTaken}
 				inputProps={{
 					autofocus: true,
 					placeholder: 'New group name',
@@ -119,7 +121,13 @@
 				onClick={cancelNew}
 			/>
 		</div>
-		<span class="text-2xs text-hint">{createHint} An item takes one label of the group.</span>
+		{#if newGroupTaken}
+			<span class="text-2xs text-red-600 dark:text-red-400">
+				A group named {newGroup.trim()} already exists. Pick it from the list instead.
+			</span>
+		{:else}
+			<span class="text-2xs text-hint">{createHint} An item takes one label of the group.</span>
+		{/if}
 	{:else}
 		{#snippet pickedDot()}
 			<span class="block w-2 h-2 rounded-full {dotClass(dotColor)}"></span>

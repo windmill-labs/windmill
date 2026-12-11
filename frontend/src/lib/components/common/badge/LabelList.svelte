@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { labelBadgeColor } from '$lib/components/labels/labelColors'
-	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
+	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
 	import LabelBadge from './LabelBadge.svelte'
 	import type { BadgeColor, BadgeIconProps } from './model'
 
@@ -26,7 +26,7 @@
 			<LabelBadge
 				color={labelBadgeColor(labelColorOf($labelCache, workspace, label), color)}
 				{icon}
-				title="{titlePrefix}: {label}">{label}</LabelBadge
+				title="{titlePrefix}: {labelWithGroup($labelCache, workspace, label)}">{label}</LabelBadge
 			>
 		{/each}
 		{#if labels.length > max}
@@ -34,7 +34,7 @@
 				{color}
 				title={labels
 					.slice(max)
-					.map((l) => `${titlePrefix}: ${l}`)
+					.map((l) => `${titlePrefix}: ${labelWithGroup($labelCache, workspace, l)}`)
 					.join('\n')}>+{labels.length - max}</LabelBadge
 			>
 		{/if}

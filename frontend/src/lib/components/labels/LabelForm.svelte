@@ -9,7 +9,7 @@
 	import { ArrowLeft } from 'lucide-svelte'
 	import LabelGroupField from './LabelGroupField.svelte'
 	import { LABEL_COLORS, LABEL_COLOR_SWATCHES } from './labelColors'
-	import { labelCache, saveLabel, saveLabelGroup } from './labelStore'
+	import { isExistingGroupName, labelCache, saveLabel, saveLabelGroup } from './labelStore'
 
 	interface Props {
 		/** The workspace the label belongs to — not necessarily the one being navigated. */
@@ -42,9 +42,12 @@
 	let saving = $state(false)
 
 	let trimmedName = $derived(String(name).trim())
+	// An existing label's name is its key verbatim: trimmed, it would name another label.
+	let savedName = $derived(existing?.name ?? trimmedName)
 	let groups = $derived(workspace ? ($labelCache[workspace]?.groups ?? []) : [])
 	let grouped = $derived(newGroup != undefined || group != undefined)
 	let chosenGroup = $derived(newGroup != undefined ? newGroup.trim() || undefined : group)
+	let newGroupTaken = $derived(isExistingGroupName(groups, newGroup))
 	let groupColor = $derived(
 		groupColorEdit ??
 			(newGroup != undefined ? undefined : groups.find((g) => g.name === group)?.color)
@@ -59,7 +62,9 @@
 				: undefined
 			: (ownColor ?? (existing ? undefined : 'blue'))
 	)
-	let canSave = $derived(trimmedName != '' && (newGroup == undefined || chosenGroup != undefined))
+	let canSave = $derived(
+		trimmedName != '' && (newGroup == undefined || (chosenGroup != undefined && !newGroupTaken))
+	)
 
 	function pickColorScope(scope: 'group' | 'own') {
 		colorScope = scope
@@ -97,10 +102,10 @@
 					{ added: [], removed: [] }
 				)
 			}
-			await saveLabel(workspace, trimmedName, { color: labelColor, group: chosenGroup })
-			onSaved?.(trimmedName)
+			await saveLabel(workspace, savedName, { color: labelColor, group: chosenGroup })
+			onSaved?.(savedName)
 		} catch (err) {
-			sendUserToast(`Could not save label ${trimmedName}: ${err}`, true)
+			sendUserToast(`Could not save label ${savedName}: ${err}`, true)
 		} finally {
 			saving = false
 		}

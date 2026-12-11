@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Folder } from '$lib/gen'
 	import LabelBadge from '$lib/components/labels/LabelBadge.svelte'
+	import { labelCache, labelWithGroup } from '$lib/components/labels/labelStore'
 	import { FolderService } from '$lib/gen'
 
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
@@ -211,7 +212,9 @@
 														class="px-1"
 														title={labels
 															.slice(3)
-															.map((l) => 'Label: ' + l)
+															.map(
+																(l) => 'Label: ' + labelWithGroup($labelCache, $workspaceStore, l)
+															)
 															.join('\n')}>+{labels.length - 3}</Badge
 													>
 												{/if}

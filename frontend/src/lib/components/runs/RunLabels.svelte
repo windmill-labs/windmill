@@ -6,8 +6,7 @@
 	import type { Job } from '$lib/gen'
 	import type { Item } from '$lib/utils'
 	import { badgeColors, badgeSelectedColors } from '$lib/components/common/badge/model'
-	import { labelBadgeColor } from '$lib/components/labels/labelColors'
-	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
+	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
 
 	interface Props {
 		job: Job
@@ -64,10 +63,18 @@
 	const hiddenLabels = $derived(labelSplit.hiddenLabels || [])
 
 	// The chips keep their own geometry — the overflow split above is computed from
-	// LABEL_MAX_WIDTH — so they take only the color half of the badge styling.
+	// LABEL_MAX_WIDTH — so they take only the color half of the badge styling. A label
+	// without a color keeps the table's own neutral chip.
 	function chipClass(label: string): string {
-		const color = labelBadgeColor(labelColorOf($labelCache, job?.workspace_id, label))
-		return activeLabel == label ? badgeSelectedColors[color] : badgeColors[color]
+		const color = labelColorOf($labelCache, job?.workspace_id, label)
+		const active = activeLabel == label
+		if (color == undefined) {
+			return twMerge(
+				active ? 'bg-blue-50 dark:bg-blue-900/50' : '',
+				'bg-surface-secondary hover:bg-surface'
+			)
+		}
+		return active ? badgeSelectedColors[color] : badgeColors[color]
 	}
 
 	const dropdownItems = $derived(
@@ -86,10 +93,7 @@
 		{#each visibleLabels as label}
 			<Tooltip openDelay={500} placement="bottom">
 				<button
-					class={twMerge(
-						'flex flex-row items-center px-2 group py-1 rounded-md',
-						chipClass(label)
-					)}
+					class={twMerge('flex flex-row items-center px-2 group py-1 rounded-md', chipClass(label))}
 					style="gap: {GAP}px; width: {LABEL_MAX_WIDTH}px"
 					onclick={() => {
 						onFilterByLabel(label)
@@ -99,7 +103,7 @@
 					<ListFilterPlus size={12} class="shrink-0 text-gray-300 group-hover:text-primary" />
 				</button>
 				{#snippet text()}
-					{`Filter by label: ${label}`}
+					{`Filter by label: ${labelWithGroup($labelCache, job?.workspace_id, label)}`}
 				{/snippet}
 			</Tooltip>
 		{/each}

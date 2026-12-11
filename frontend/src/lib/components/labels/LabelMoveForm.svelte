@@ -5,7 +5,7 @@
 	import type { LabelColor } from '$lib/gen'
 	import LabelGroupField from './LabelGroupField.svelte'
 	import { LABEL_COLORS, LABEL_COLOR_SWATCHES } from './labelColors'
-	import { labelCache, saveLabelGroup } from './labelStore'
+	import { isExistingGroupName, labelCache, saveLabelGroup } from './labelStore'
 
 	interface Props {
 		/** The workspace the labels belong to — not necessarily the one being navigated. */
@@ -28,12 +28,13 @@
 	let groups = $derived(registry?.groups ?? [])
 	let grouped = $derived(newGroup != undefined || group != undefined)
 	let chosenGroup = $derived(newGroup != undefined ? newGroup.trim() || undefined : group)
+	let newGroupTaken = $derived(isExistingGroupName(groups, newGroup))
 	let groupColor = $derived(
 		colorEdit ?? (newGroup != undefined ? undefined : groups.find((g) => g.name === group)?.color)
 	)
 
 	async function move() {
-		if (!workspace || chosenGroup == undefined || labels.length === 0) {
+		if (!workspace || chosenGroup == undefined || newGroupTaken || labels.length === 0) {
 			return
 		}
 		saving = true
@@ -81,7 +82,7 @@
 		<Button
 			variant="accent"
 			unifiedSize="sm"
-			disabled={chosenGroup == undefined || labels.length === 0}
+			disabled={chosenGroup == undefined || newGroupTaken || labels.length === 0}
 			loading={saving}
 			onClick={move}
 		>

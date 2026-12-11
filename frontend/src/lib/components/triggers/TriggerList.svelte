@@ -52,7 +52,7 @@
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import LabelBadge from '$lib/components/common/badge/LabelBadge.svelte'
 	import { labelBadgeColor } from '$lib/components/labels/labelColors'
-	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
+	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
 	import TreeViewRoot from '$lib/components/home/TreeViewRoot.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import TreeViewControls from '$lib/components/home/TreeViewControls.svelte'
@@ -780,7 +780,8 @@
 								'subtle'
 							)}
 							icon={Tag}
-							title="Label: {label}">{label}</LabelBadge
+							title="Label: {labelWithGroup($labelCache, $operatingWorkspace, label)}"
+							>{label}</LabelBadge
 						>
 					{/each}
 				{/if}

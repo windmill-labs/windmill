@@ -20,6 +20,8 @@
 		// Per-chip color, for filters that carry one of their own (a label's picked color).
 		// Falls back to `color` for a filter it has none for.
 		colorOf?: (filter: string) => BadgeColor | undefined
+		// Per-chip tooltip, for filters that need one (a label's group).
+		titleOf?: (filter: string) => string | undefined
 		icon?: BadgeIconProps['icon']
 		// Emit the chips as flex items of the parent instead of a row of their own, so several
 		// ListFilters can share one line. The parent owns layout and spacing, so
@@ -36,6 +38,7 @@
 		bottomMargin = true,
 		color = 'transparent',
 		colorOf,
+		titleOf,
 		icon,
 		inline = false
 	}: Props = $props()
@@ -86,6 +89,7 @@
 			<div data-chip data-selected={filter === selectedFilter ? '' : undefined}>
 				<LabelBadge
 					color={colorOf?.(filter) ?? color}
+					title={titleOf?.(filter)}
 					icon={icon ??
 						(resourceType
 							? undefined

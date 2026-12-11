@@ -151,7 +151,14 @@
 {#if job?.['labels'] && Array.isArray(job?.['labels']) && job?.['labels'].length > 0}
 	{#each job?.['labels'] as label}
 		<div>
-			<LabelBadge {label} workspace={job?.workspace_id} tagIcon size={large ? 'large' : 'small'} />
+			<!-- The run's other badges keep Badge's own px-2; LabelBadge alone narrows it. -->
+			<LabelBadge
+				{label}
+				workspace={job?.workspace_id}
+				tagIcon
+				size={large ? 'large' : 'small'}
+				class="px-2"
+			/>
 		</div>
 	{/each}
 {/if}
