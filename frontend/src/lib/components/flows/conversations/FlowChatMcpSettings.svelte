@@ -11,7 +11,7 @@
 	import { cachedProviderKey } from '$lib/components/mcp/iconCache'
 	import { userStore } from '$lib/stores'
 	import type { Item } from '$lib/utils'
-	import { Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
+	import { ArrowLeft, Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
 	import { resource } from 'runed'
 	import { preferredMcpResource } from '../mcpPassedInputs'
 
@@ -212,7 +212,7 @@
 </DropdownV2>
 
 <Modal
-	title={connectingFor ? `Connect your ${labels[connectingFor]} server` : 'MCP servers'}
+	title="MCP servers"
 	description={connectingFor
 		? undefined
 		: `This ${subject} reaches these services as you, through the servers below. Change any of them if needed, now or later from the MCP button below the message box.`}
@@ -220,29 +220,46 @@
 	enterConfirms={false}
 >
 	{#if connectingFor && workspace}
-		<McpConnect {workspace} {onConnected} onCancel={() => (connectingFor = undefined)} />
+		<!-- The form takes the window over, as in the session chat's MCP settings: a card inside
+		     the window would leave two surfaces, each with its own way out. -->
+		<div class="flex flex-col gap-1">
+			<div class="flex">
+				<Button
+					variant="subtle"
+					unifiedSize="xs"
+					startIcon={{ icon: ArrowLeft }}
+					btnClasses="text-secondary"
+					onClick={() => (connectingFor = undefined)}
+				>
+					MCP servers
+				</Button>
+			</div>
+			<McpConnect bordered={false} {workspace} {onConnected} />
+		</div>
 	{:else}
-		<div class="flex flex-col gap-3">
+		<div class="flex flex-col gap-4">
 			{#each inputs as name (name)}
-				<div class="flex items-center gap-3">
-					<McpServerIcon icon={draft[name] ? icons[draft[name]] : undefined} size={16} />
-					<span class="text-xs font-medium text-primary w-24 shrink-0 truncate">
-						{labels[name]}
-					</span>
+				<div class="flex flex-col gap-1">
+					<div class="flex items-center justify-between gap-2">
+						<span class="flex items-center gap-2 text-emphasis text-xs font-semibold">
+							<McpServerIcon icon={draft[name] ? icons[draft[name]] : undefined} size={16} />
+							{labels[name]}
+						</span>
+						<Button
+							variant="subtle"
+							unifiedSize="xs"
+							startIcon={{ icon: Plus }}
+							btnClasses="text-secondary"
+							onClick={() => (connectingFor = name)}
+						>
+							Connect a server
+						</Button>
+					</div>
 					<Select
-						class="grow min-w-0"
 						items={serversFor(name).map((path) => ({ label: path, value: path }))}
 						bind:value={() => draft[name], (v) => (draft[name] = v)}
 						placeholder={serversFor(name).length > 0 ? 'Pick your server' : 'No server yet'}
 						noItemsMsg="No {labels[name]} server you can use yet"
-					/>
-					<Button
-						unifiedSize="sm"
-						variant="subtle"
-						iconOnly
-						startIcon={{ icon: Plus }}
-						title="Connect a {labels[name]} server"
-						onClick={() => (connectingFor = name)}
 					/>
 				</div>
 			{/each}
