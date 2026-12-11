@@ -10,12 +10,14 @@
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import IconedResourceType from '$lib/components/IconedResourceType.svelte'
+	import SplitPanesOrColumnOnMobile from '$lib/components/splitPanes/SplitPanesOrColumnOnMobile.svelte'
+	import HubScriptsPanel from './HubScriptsPanel.svelte'
 	import { listHubIntegrationNames } from '$lib/components/displayNameLoaders'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { hubBaseUrlStore } from '$lib/stores'
 	import type { HubAccess, HubAccessList } from '$lib/gen'
 	import { HUB_DEFAULT_KEY, hubLevel } from '$lib/workspaceRoles'
-	import { ChevronDown, ExternalLink, RotateCcw } from 'lucide-svelte'
+	import { ChevronDown, RotateCcw } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { untrack, type Snippet } from 'svelte'
 
@@ -150,6 +152,15 @@
 			: `${levels.length} allowed: ${read} read, ${levels.length - read} write`
 	})
 	const allShownSelected = $derived(shown.length > 0 && selected.length === shown.length)
+
+	/** The integration whose scripts the side panel lists. */
+	let openName: string | undefined = $state()
+	// Kept after closing, so the panel still shows it while it slides shut.
+	let shownName: string | undefined = $state()
+	function togglePanel(name: string) {
+		openName = openName === name ? undefined : name
+		if (openName) shownName = openName
+	}
 </script>
 
 {#snippet levelButtons(item: any, onActivate?: (to: HubAccess) => void)}
@@ -247,160 +258,174 @@
 		</div>
 	</div>
 
-	<div class="flex h-[320px] rounded-md border border-border-light overflow-hidden">
-		<div class="relative flex flex-col grow min-w-0 min-h-0 bg-surface-tertiary">
-			{#if !loading}
-				<label
-					class="flex items-center gap-3 px-3 py-1.5 border-b border-border-light text-xs text-secondary cursor-pointer"
+	<div
+		class="flex h-[clamp(320px,50vh,560px)] rounded-md border border-border-light overflow-hidden"
+	>
+		<SplitPanesOrColumnOnMobile
+			leftPaneMinSize={35}
+			rightPaneSize={40}
+			rightPaneMinSize={25}
+			rightPaneOpened={openName !== undefined}
+			right_pane={scriptsPanel}
+		>
+			{#snippet left_pane()}
+				<!-- Clips the selection bar's slide-in, which would otherwise flash the pane's scrollbar. -->
+				<div
+					class="relative flex flex-col h-full min-w-0 min-h-0 overflow-hidden bg-surface-tertiary"
 				>
-					<Checkbox
-						class="w-4 h-4"
-						checked={allShownSelected}
-						indeterminate={selected.length > 0 && !allShownSelected}
-						disabled={shown.length === 0}
-						onChange={() => (allShownSelected ? selection.exit() : selection.selectRendered())}
-					/>
-					Select all {shown.length}
-				</label>
-			{/if}
-			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<div
-				bind:this={listEl}
-				class="grow min-h-0 overflow-y-auto"
-				tabindex={0}
-				aria-label="Integrations"
-				onkeydown={(e) => {
-					if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
-						e.preventDefault()
-						selection.selectRendered()
-					}
-				}}
-			>
-				{#if hubUnavailable}
-					<div class="p-3">
-						<Alert type="warning" size="xs" title="Couldn't reach the Hub">
-							The list of integrations can't be loaded. Only the integrations this role names are
-							shown. The role keeps its setting.
-						</Alert>
-					</div>
-				{/if}
-				{#if loading}
-					<div class="p-3"><Skeleton layout={[[2], 0.5, [2], 0.5, [2]]} /></div>
-				{:else}
-					<div class="flex flex-col divide-y divide-border-light">
-						{#each shown as { name, label } (name)}
-							{@const page = hubNames.has(name) && `${$hubBaseUrlStore}/integrations/${name}`}
-							<!-- svelte-ignore a11y_click_events_have_key_events -->
-							<div
-								data-row-selection-key={name}
-								class={twMerge(
-									'group/row flex items-center gap-3 px-3 py-1.5 hover:bg-surface-hover',
-									selection.has(name) ? 'bg-surface-accent-selected' : '',
-									selection.active ? 'cursor-pointer select-none' : ''
-								)}
-								onclick={(e) => {
-									// As on Home: in selection mode the row toggles, but not through its controls.
-									if (selection.active && !fromInteractiveChild(e))
-										selection.toggle(name, e.shiftKey)
-								}}
-							>
-								<SelectableIcon rowSelection={selection.rowSelection(name)}>
-									{@render icon(name)}
-								</SelectableIcon>
-								<div class="grow min-w-0 flex flex-wrap items-center gap-x-2">
-									{#if page}
-										<Button
-											variant="subtle"
-											unifiedSize="xs"
-											href={page}
-											target="_blank"
-											title="Open its scripts on the Hub"
-											endIcon={{ icon: ExternalLink, classes: 'text-hint' }}
-											wrapperClasses="min-w-0"
-											btnClasses="min-w-0 px-0 hover:bg-transparent hover:underline"
-										>
-											<span class="text-xs font-semibold text-emphasis truncate">{label}</span>
-										</Button>
-									{:else}
-										<span class="text-xs font-semibold text-emphasis truncate">{label}</span>
-									{/if}
-								</div>
-								{#if level(name) !== savedLevel(name)}
-									<span class="shrink-0 text-2xs text-secondary" title="Saved value">
-										<span class="line-through">{LEVEL_LABELS[savedLevel(name)]}</span> →
-									</span>
-								{/if}
-								<div class="shrink-0">
-									<!-- Bound, not passed: once clicked, the group keeps its own copy of a plain
-									     prop and misses a bulk change. The setter also hears bulk changes. -->
-									<ToggleButtonGroup
-										noWFull
-										bind:selected={
-											() => level(name), (v) => v !== level(name) && put([name], v as HubAccess)
-										}
-									>
-										{#snippet children({ item })}
-											<!-- The group reports no change for the level already shown, so picking a
-											     following row's own level pins it here. -->
-											{@render levelButtons(item, (to) => {
-												if (!isSet(name) && to === level(name)) put([name], to)
-											})}
-										{/snippet}
-									</ToggleButtonGroup>
-								</div>
-								<div class="flex items-center justify-end gap-1 w-24 shrink-0">
-									{#if isSet(name)}
-										<Badge color="blue" verySmall>Set here</Badge>
-										<Button
-											variant="subtle"
-											unifiedSize="xs"
-											iconOnly
-											startIcon={{ icon: RotateCcw }}
-											title="Use the default level"
-											aria-label="Use the default level"
-											onclick={() => useDefault([name])}
-										/>
-									{:else}
-										<span class="text-2xs text-hint">Default</span>
-									{/if}
-								</div>
-							</div>
-						{:else}
-							<p class="px-3 py-4 text-xs text-secondary">
-								{query !== '' ? `No integration matches "${search.trim()}".` : view.empty}
-							</p>
-						{/each}
-					</div>
-				{/if}
-			</div>
-
-			{#if selection.active}
-				<SelectionBar
-					class="absolute bottom-3"
-					label={selected.length < shown.length
-						? `${selected.length} selected`
-						: `All ${shown.length} selected`}
-					onExit={() => selection.exit()}
-				>
-					<span class="text-xs text-secondary">Set to</span>
-					<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
-					<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
-						{#snippet children({ item })}
-							{@render levelButtons(item, (to) => put(selected, to))}
-						{/snippet}
-					</ToggleButtonGroup>
-					<Button
-						variant="subtle"
-						unifiedSize="sm"
-						startIcon={{ icon: RotateCcw }}
-						disabled={!selected.some(isSet)}
-						onclick={() => useDefault(selected)}
+					{#if !loading}
+						<label
+							class="flex items-center gap-3 px-3 py-1.5 border-b border-border-light text-xs text-secondary cursor-pointer"
+						>
+							<Checkbox
+								class="w-4 h-4"
+								checked={allShownSelected}
+								indeterminate={selected.length > 0 && !allShownSelected}
+								disabled={shown.length === 0}
+								onChange={() => (allShownSelected ? selection.exit() : selection.selectRendered())}
+							/>
+							Select all {shown.length}
+						</label>
+					{/if}
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						bind:this={listEl}
+						class="grow min-h-0 overflow-y-auto"
+						tabindex={0}
+						aria-label="Integrations"
+						onkeydown={(e) => {
+							if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
+								e.preventDefault()
+								selection.selectRendered()
+							}
+						}}
 					>
-						Use default
-					</Button>
-				</SelectionBar>
-			{/if}
-		</div>
+						{#if hubUnavailable}
+							<div class="p-3">
+								<Alert type="warning" size="xs" title="Couldn't reach the Hub">
+									The list of integrations can't be loaded. Only the integrations this role names
+									are shown. The role keeps its setting.
+								</Alert>
+							</div>
+						{/if}
+						{#if loading}
+							<div class="p-3"><Skeleton layout={[[2], 0.5, [2], 0.5, [2]]} /></div>
+						{:else}
+							<div class="flex flex-col divide-y divide-border-light">
+								{#each shown as { name, label } (name)}
+									<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+									<div
+										data-row-selection-key={name}
+										class={twMerge(
+											'group/row flex items-center gap-3 px-3 py-1.5 hover:bg-surface-hover cursor-pointer',
+											(selection.active ? selection.has(name) : openName === name)
+												? 'bg-surface-accent-selected'
+												: '',
+											selection.active ? 'select-none' : ''
+										)}
+										onclick={(e) => {
+											// As on Home: in selection mode the row toggles, but not through its controls.
+											// Out of it, the row opens or closes its scripts beside the list.
+											if (fromInteractiveChild(e)) return
+											if (selection.active) selection.toggle(name, e.shiftKey)
+											else togglePanel(name)
+										}}
+									>
+										<SelectableIcon rowSelection={selection.rowSelection(name)}>
+											{@render icon(name)}
+										</SelectableIcon>
+										<div class="grow min-w-0 flex flex-wrap items-center gap-x-2">
+											<Button
+												variant="subtle"
+												unifiedSize="xs"
+												btnClasses="px-0 font-semibold text-emphasis hover:bg-transparent"
+												aria-expanded={openName === name}
+												onclick={(e) => {
+													if (selection.active) selection.toggle(name, e.shiftKey)
+													else togglePanel(name)
+												}}
+											>
+												<span class="truncate">{label}</span>
+											</Button>
+										</div>
+										{#if level(name) !== savedLevel(name)}
+											<span class="shrink-0 text-2xs text-secondary" title="Saved value">
+												<span class="line-through">{LEVEL_LABELS[savedLevel(name)]}</span> →
+											</span>
+										{/if}
+										<div class="shrink-0">
+											<!-- Bound, not passed: once clicked, the group keeps its own copy of a plain
+									     prop and misses a bulk change. The setter also hears bulk changes. -->
+											<ToggleButtonGroup
+												noWFull
+												bind:selected={
+													() => level(name), (v) => v !== level(name) && put([name], v as HubAccess)
+												}
+											>
+												{#snippet children({ item })}
+													<!-- The group reports no change for the level already shown, so picking a
+											     following row's own level pins it here. -->
+													{@render levelButtons(item, (to) => {
+														if (!isSet(name) && to === level(name)) put([name], to)
+													})}
+												{/snippet}
+											</ToggleButtonGroup>
+										</div>
+										<div class="flex items-center justify-end gap-1 w-24 shrink-0">
+											{#if isSet(name)}
+												<Badge color="blue" verySmall>Set here</Badge>
+												<Button
+													variant="subtle"
+													unifiedSize="xs"
+													iconOnly
+													startIcon={{ icon: RotateCcw }}
+													title="Use the default level"
+													aria-label="Use the default level"
+													onclick={() => useDefault([name])}
+												/>
+											{:else}
+												<span class="text-2xs text-hint">Default</span>
+											{/if}
+										</div>
+									</div>
+								{:else}
+									<p class="px-3 py-4 text-xs text-secondary">
+										{query !== '' ? `No integration matches "${search.trim()}".` : view.empty}
+									</p>
+								{/each}
+							</div>
+						{/if}
+					</div>
+
+					{#if selection.active}
+						<SelectionBar
+							class="absolute bottom-3"
+							label={selected.length < shown.length
+								? `${selected.length} selected`
+								: `All ${shown.length} selected`}
+							onExit={() => selection.exit()}
+						>
+							<span class="text-xs text-secondary">Set to</span>
+							<!-- The group ignores `undefined`, so a mixed selection is a value no button has. -->
+							<ToggleButtonGroup noWFull selected={selectionLevel ?? ''}>
+								{#snippet children({ item })}
+									{@render levelButtons(item, (to) => put(selected, to))}
+								{/snippet}
+							</ToggleButtonGroup>
+							<Button
+								variant="subtle"
+								unifiedSize="sm"
+								startIcon={{ icon: RotateCcw }}
+								disabled={!selected.some(isSet)}
+								onclick={() => useDefault(selected)}
+							>
+								Use default
+							</Button>
+						</SelectionBar>
+					{/if}
+				</div>
+			{/snippet}
+		</SplitPanesOrColumnOnMobile>
 	</div>
 
 	<!-- Without the Hub's list the counts would miss the integrations the role does not name. -->
@@ -410,3 +435,18 @@
 		</span>
 	{/if}
 </div>
+
+{#snippet scriptsPanel()}
+	<!-- Keyed so each integration starts with an empty search. -->
+	{#key shownName}
+		{#if shownName !== undefined}
+			<HubScriptsPanel
+				name={shownName}
+				level={level(shownName)}
+				followsDefault={!isSet(shownName)}
+				page={hubNames.has(shownName) && `${$hubBaseUrlStore}/integrations/${shownName}`}
+				onclose={() => (openName = undefined)}
+			/>
+		{/if}
+	{/key}
+{/snippet}
