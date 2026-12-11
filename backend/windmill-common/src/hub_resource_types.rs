@@ -70,6 +70,9 @@ pub struct HubResourceType {
     /// Absent from hubs that do not publish filesets, which leaves the stored flag alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_fileset: Option<bool>,
+    /// Absent from hubs that predate deprecation, which leaves the stored flag alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<bool>,
 }
 
 /// An entry of the hub's `/resource_types/list`, whose schema is a JSON string.
@@ -86,6 +89,8 @@ struct HubListing {
     display_name: Option<Option<String>>,
     #[serde(default)]
     is_fileset: Option<bool>,
+    #[serde(default)]
+    deprecated: Option<bool>,
 }
 
 /// One hub's listing. A type whose schema does not parse is left out.
@@ -145,6 +150,7 @@ pub async fn fetch(
                 format_extension: Some(rt.format_extension),
                 display_name: rt.display_name,
                 is_fileset: rt.is_fileset,
+                deprecated: rt.deprecated,
             })
         })
         .collect())
@@ -179,6 +185,7 @@ struct ResourceTypeRow {
     format_extension: Option<String>,
     is_fileset: bool,
     display_name: Option<String>,
+    deprecated: bool,
 }
 
 /// The row a synced type should end up as, given what `admins` already stores for it.
@@ -215,6 +222,9 @@ fn target_row(rt: &HubResourceType, stored: Option<&ResourceTypeRow>) -> Resourc
         format_extension,
         is_fileset,
         display_name,
+        deprecated: rt
+            .deprecated
+            .unwrap_or_else(|| stored.is_some_and(|s| s.deprecated)),
     }
 }
 
@@ -257,19 +267,27 @@ async fn apply(db: &DB, source: SyncSource, types: &[HubResourceType]) -> Result
             Option<String>,
             bool,
             Option<String>,
+            bool,
         ),
     >(
-        "SELECT name, schema, description, format_extension, is_fileset, display_name
+        "SELECT name, schema, description, format_extension, is_fileset, display_name, deprecated
          FROM resource_type WHERE workspace_id = 'admins'",
     )
     .fetch_all(db)
     .await?
     .into_iter()
     .map(
-        |(name, schema, description, format_extension, is_fileset, display_name)| {
+        |(name, schema, description, format_extension, is_fileset, display_name, deprecated)| {
             (
                 name,
-                ResourceTypeRow { schema, description, format_extension, is_fileset, display_name },
+                ResourceTypeRow {
+                    schema,
+                    description,
+                    format_extension,
+                    is_fileset,
+                    display_name,
+                    deprecated,
+                },
             )
         },
     )
@@ -284,12 +302,13 @@ async fn apply(db: &DB, source: SyncSource, types: &[HubResourceType]) -> Result
         }
         sqlx::query(
             "INSERT INTO resource_type
-                (workspace_id, name, schema, description, format_extension, is_fileset, display_name, edited_at)
-             VALUES ('admins', $1, $2, $3, $4, $5, $6, now())
+                (workspace_id, name, schema, description, format_extension, is_fileset, display_name, deprecated, edited_at)
+             VALUES ('admins', $1, $2, $3, $4, $5, $6, $7, now())
              ON CONFLICT (workspace_id, name) DO UPDATE
              SET schema = EXCLUDED.schema, description = EXCLUDED.description,
                  format_extension = EXCLUDED.format_extension, is_fileset = EXCLUDED.is_fileset,
-                 display_name = EXCLUDED.display_name, edited_at = now()",
+                 display_name = EXCLUDED.display_name, deprecated = EXCLUDED.deprecated,
+                 edited_at = now()",
         )
         .bind(&rt.name)
         .bind(&target.schema)
@@ -297,6 +316,7 @@ async fn apply(db: &DB, source: SyncSource, types: &[HubResourceType]) -> Result
         .bind(&target.format_extension)
         .bind(target.is_fileset)
         .bind(&target.display_name)
+        .bind(target.deprecated)
         .execute(db)
         .await?;
         changed.push(rt.name.clone());
@@ -514,6 +534,7 @@ mod tests {
         format_extension: Option<Option<&str>>,
         display_name: Option<Option<&str>>,
         is_fileset: Option<bool>,
+        deprecated: Option<bool>,
     ) -> HubResourceType {
         HubResourceType {
             name: "t".to_string(),
@@ -522,6 +543,7 @@ mod tests {
             format_extension: format_extension.map(|e| e.map(str::to_string)),
             display_name: display_name.map(|n| n.map(str::to_string)),
             is_fileset,
+            deprecated,
         }
     }
 
@@ -529,6 +551,7 @@ mod tests {
         format_extension: Option<&str>,
         display_name: Option<&str>,
         is_fileset: bool,
+        deprecated: bool,
     ) -> ResourceTypeRow {
         ResourceTypeRow {
             schema: None,
@@ -536,28 +559,34 @@ mod tests {
             format_extension: format_extension.map(str::to_string),
             is_fileset,
             display_name: display_name.map(str::to_string),
+            deprecated,
         }
     }
 
     #[test]
     fn absent_keys_keep_the_stored_values_and_nulls_clear_them() {
-        let current = stored(Some("csv"), Some("T"), false);
-        let kept = target_row(&hub_type(None, None, None), Some(&current));
+        let current = stored(Some("csv"), Some("T"), false, true);
+        let kept = target_row(&hub_type(None, None, None, None), Some(&current));
         assert_eq!(kept, current);
-        let cleared = target_row(&hub_type(Some(None), Some(None), None), Some(&current));
-        assert_eq!(cleared, stored(None, None, false));
+        let cleared = target_row(
+            &hub_type(Some(None), Some(None), None, Some(false)),
+            Some(&current),
+        );
+        assert_eq!(cleared, stored(None, None, false, false));
+        let deprecated = target_row(&hub_type(None, None, None, Some(true)), None);
+        assert_eq!(deprecated, stored(None, None, false, true));
     }
 
     #[test]
     fn a_fileset_never_takes_a_format_extension() {
-        let local_fileset = stored(None, None, true);
+        let local_fileset = stored(None, None, true, false);
         let row = target_row(
-            &hub_type(Some(Some("csv")), None, None),
+            &hub_type(Some(Some("csv")), None, None, None),
             Some(&local_fileset),
         );
-        assert_eq!(row, stored(None, None, true));
-        let row = target_row(&hub_type(Some(Some("csv")), None, Some(true)), None);
-        assert_eq!(row, stored(None, None, true));
+        assert_eq!(row, stored(None, None, true, false));
+        let row = target_row(&hub_type(Some(Some("csv")), None, Some(true), None), None);
+        assert_eq!(row, stored(None, None, true, false));
     }
 
     #[sqlx::test(migrations = "../migrations")]
@@ -600,13 +629,19 @@ mod tests {
             path,
             json!([
                 { "name": "cached_type", "schema": null, "description": "image copy" },
-                { "name": "new_type", "schema": null, "description": null }
+                { "name": "new_type", "schema": null, "description": null, "deprecated": true }
             ])
             .to_string(),
         )?;
         let outcome = sync_from_cache_file(&db, path).await?.unwrap();
         assert_eq!(outcome.changed, vec!["new_type".to_string()]);
         assert_eq!(description().await?.as_deref(), Some("hub copy"));
+        let deprecated: bool = sqlx::query_scalar(
+            "SELECT deprecated FROM resource_type WHERE workspace_id = 'admins' AND name = 'new_type'",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert!(deprecated);
         Ok(())
     }
 

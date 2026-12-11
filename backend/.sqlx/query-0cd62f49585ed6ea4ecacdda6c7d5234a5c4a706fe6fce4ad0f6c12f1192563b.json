@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO resource_type (workspace_id, name, schema, description, edited_at, created_by, format_extension, is_fileset, display_name, deprecated)\n         SELECT $2, name, schema, description, edited_at, created_by, format_extension, is_fileset, display_name, deprecated\n         FROM resource_type\n         WHERE workspace_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0cd62f49585ed6ea4ecacdda6c7d5234a5c4a706fe6fce4ad0f6c12f1192563b"
+}

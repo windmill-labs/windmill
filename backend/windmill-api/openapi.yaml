@@ -36549,6 +36549,11 @@ components:
           description: >-
             The name the product goes by, e.g. "Google Sheets" for gsheets.
             Absent where nobody named the type.
+        deprecated:
+          type: boolean
+          description: >-
+            Set by the hub sync for a type the hub has deprecated; its
+            description names the replacement. Absent when false.
       required:
         - name
 
