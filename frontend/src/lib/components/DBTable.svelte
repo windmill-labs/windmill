@@ -87,7 +87,7 @@
 	import Select from './select/Select.svelte'
 	import Checkbox from './common/checkbox/Checkbox.svelte'
 	import TextInput from './text_input/TextInput.svelte'
-	import { copyToClipboard, download } from '$lib/utils'
+	import { apiErrorMessage, copyToClipboard, download } from '$lib/utils'
 	import { readDbTableLayout, saveDbTableLayout, type DbTableLayout } from './dbTableLayoutStorage'
 	import { convertJsonToCsv } from './table/tableUtils'
 	import { twMerge } from 'tailwind-merge'
@@ -433,7 +433,7 @@
 		} catch (e) {
 			if (gen !== generation) return
 			blocks = { ...blocks, [b]: { status: 'error' } }
-			sendUserToast(`Error loading rows: ${(e as Error)?.message ?? e}`, true)
+			sendUserToast(`Error loading rows: ${apiErrorMessage(e)}`, true)
 		}
 	}
 
