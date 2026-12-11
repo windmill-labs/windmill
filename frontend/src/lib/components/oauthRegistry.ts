@@ -66,9 +66,11 @@ export function hasExplicitUrls(tmpl: any, instance: string, cc: any): boolean {
 /**
  * The `connect_config` of a per-instance provider (Snowflake, ServiceNow, Coupa, …), its
  * registry `connect_config_template` with `{instance}` filled in. The instance name is kept
- * in `extra_params`, where the settings page reads it back.
+ * in `extra_params`, where the settings page reads it back. This connect_config replaces the
+ * registry entry in the connect flow, so the entry's own `extra_params` (Zoho's
+ * access_type=offline) are carried over.
  */
-export function templatedConnectConfig(tmpl: any, instance: string) {
+export function templatedConnectConfig(name: string, tmpl: any, instance: string) {
 	return {
 		scopes: tmpl.scopes ?? [],
 		// CC-only templated providers have no auth_url: an empty string still types the entry,
@@ -76,7 +78,10 @@ export function templatedConnectConfig(tmpl: any, instance: string) {
 		auth_url: tmpl.auth_url ? tmpl.auth_url.replaceAll('{instance}', instance) : '',
 		token_url: tmpl.token_url.replaceAll('{instance}', instance),
 		req_body_auth: tmpl.req_body_auth ?? false,
-		extra_params: { [tmpl.extra_params_key ?? 'instance']: instance },
+		extra_params: {
+			...(oauthConnectRegistry as Record<string, any>)[name]?.extra_params,
+			[tmpl.extra_params_key ?? 'instance']: instance
+		},
 		extra_params_callback: {}
 	}
 }
