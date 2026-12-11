@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.908.0](https://github.com/windmill-labs/windmill/compare/v1.907.0...v1.908.0) (2026-12-11)
+
+
+### Features
+
+* add MCP tools to list and answer pending flow approvals ([#13111](https://github.com/windmill-labs/windmill/issues/13111)) ([7d61c7e](https://github.com/windmill-labs/windmill/commit/7d61c7e8f065628a92c4f5a49c86fd3be588bc3a))
+* add publish to hub, delete and folders page link to home folder menu ([#13120](https://github.com/windmill-labs/windmill/issues/13120)) ([3ec0b4e](https://github.com/windmill-labs/windmill/commit/3ec0b4e5a3675a4a83a2d32f53c2321dd2fc8e6b))
+* install an app as its own desktop app ([#13057](https://github.com/windmill-labs/windmill/issues/13057)) ([427b7db](https://github.com/windmill-labs/windmill/commit/427b7db533bbe55dd190e57303a40080598517b7))
+* let scripts use the workspace AI settings through the SDK ([#13087](https://github.com/windmill-labs/windmill/issues/13087)) ([8cb5e09](https://github.com/windmill-labs/windmill/commit/8cb5e0920d85dec5b9c9b1f04788685f6bbd5d5f))
+* per-user mcp servers for agents, mcp wizard from add resource ([#13081](https://github.com/windmill-labs/windmill/issues/13081)) ([cc7ceb9](https://github.com/windmill-labs/windmill/commit/cc7ceb902ec20ae4bbbc7981c41c889935defc47))
+* pin AI sessions, give them an icon, and show their draft count ([#13095](https://github.com/windmill-labs/windmill/issues/13095)) ([1fda08e](https://github.com/windmill-labs/windmill/commit/1fda08e1b6ea245d4f4d4b7e87889f1631cccb0e))
+
+
+### Bug Fixes
+
+* allow the unix-only process group field on Windows builds ([#13119](https://github.com/windmill-labs/windmill/issues/13119)) ([d300505](https://github.com/windmill-labs/windmill/commit/d3005052d3fbe239509ba7412ce723b160eacd5a))
+* answer 4xx for bad app writes and accept labels-only updates ([#12971](https://github.com/windmill-labs/windmill/issues/12971)) ([5cc3ad9](https://github.com/windmill-labs/windmill/commit/5cc3ad9846b56c9bf6bcff1e74d664aeebedb534))
+* apply hidden script languages for restricted developers ([#13112](https://github.com/windmill-labs/windmill/issues/13112)) ([8565e4b](https://github.com/windmill-labs/windmill/commit/8565e4b888a05b6ffd763e222a041d64601bd877))
+* hide AI agents from the resources page listing ([#13113](https://github.com/windmill-labs/windmill/issues/13113)) ([64f435a](https://github.com/windmill-labs/windmill/commit/64f435a9c6d54062a0e105d847c8a17044539126))
+* kill and reap the whole process group of a timed-out git probe ([#13104](https://github.com/windmill-labs/windmill/issues/13104)) ([738af3d](https://github.com/windmill-labs/windmill/commit/738af3dc0f5377319b6b5302c26465fc4041d7f9))
+* lint python scripts against the version they run on ([#13105](https://github.com/windmill-labs/windmill/issues/13105)) ([846064b](https://github.com/windmill-labs/windmill/commit/846064bcb85d57eedfc865c1293b26f3543f72c1))
+* pin the svelte raw-app template to the ui builder's compiler ([#13115](https://github.com/windmill-labs/windmill/issues/13115)) ([23beeac](https://github.com/windmill-labs/windmill/commit/23beeac1a81feaf9916bb9364ef4dcec87cceca1))
+* run datatable queries as unnamed statements behind poolers ([#13114](https://github.com/windmill-labs/windmill/issues/13114)) ([18f1074](https://github.com/windmill-labs/windmill/commit/18f10743c86251df0460dd75ad38954bed2f3c42))
+* send AI agent tool schemas without a type as objects ([#13110](https://github.com/windmill-labs/windmill/issues/13110)) ([cbc3f76](https://github.com/windmill-labs/windmill/commit/cbc3f76b1bd0b9b4bd03459197364ad1673a07ce))
+* send AI_HTTP_HEADERS only to the configured AI endpoints ([#13116](https://github.com/windmill-labs/windmill/issues/13116)) ([6f20401](https://github.com/windmill-labs/windmill/commit/6f20401397efefabaacb5901d11992af72e92606))
+* show the approval group picker on steps saved without a group list ([#13109](https://github.com/windmill-labs/windmill/issues/13109)) ([5a35fc0](https://github.com/windmill-labs/windmill/commit/5a35fc0cd36d7d3175765dcbe90c96a4c3391cd9))
+* truncate long step names in the approval waiting row ([#13108](https://github.com/windmill-labs/windmill/issues/13108)) ([1ebb7ac](https://github.com/windmill-labs/windmill/commit/1ebb7acf31f70e21c0b481b7d31afce291967336))
+* use unnamed prepared statements in datatable schema queries ([#13106](https://github.com/windmill-labs/windmill/issues/13106)) ([d870939](https://github.com/windmill-labs/windmill/commit/d870939655baa82b34470e17adc7c009516dec59))
+
 ## [1.907.0](https://github.com/windmill-labs/windmill/compare/v1.906.0...v1.907.0) (2026-12-11)
 
 
