@@ -163,6 +163,7 @@ pub mod tz;
 pub mod user_drafts;
 pub mod usernames;
 pub mod users;
+pub mod child_process;
 pub mod utils;
 pub mod variables;
 pub mod wac;
