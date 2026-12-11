@@ -22,6 +22,7 @@ import {
 	type User
 } from '$lib/gen'
 import type { UserDraftItemKind } from '$lib/gen'
+import { sendUserToast } from '$lib/toast'
 import { get } from 'svelte/store'
 import { userWorkspaces } from '$lib/stores'
 import { capabilitiesIn } from '$lib/roleCapabilities'
@@ -47,6 +48,7 @@ import {
 	checkItemExists as sharedCheckItemExists,
 	getOnBehalfOf as sharedGetOnBehalfOf,
 	getItemValue as sharedGetItemValue,
+	principalTranslator,
 	type DeployProvider,
 	type DeployKind,
 	type DeployResult,
@@ -283,6 +285,9 @@ function makeProvider(
 		createFolder: (p) => FolderService.createFolder(p),
 		updateFolder: (p) => FolderService.updateFolder(p),
 		deleteFolder: (p) => FolderService.deleteFolder(p),
+		listUsers: (p) => UserService.listUsers(p),
+		listGroups: (p) => GroupService.listGroups(p),
+		listGroupNames: (p) => GroupService.listGroupNames(p),
 		// Triggers
 		existsTriggerByKind: (kind, p) => triggerServiceFor(kind).exists(p),
 		getTriggerForDeploy: async (kind, p) => {
@@ -628,62 +633,22 @@ export async function getOnBehalfOfOrThrow(
 }
 
 /**
- * Every workspace group, not just the first page.
- *
- * `listGroupNames` would be the obvious call but unions in instance groups, which folder rules do
- * not resolve against — a same-named instance group would let an unusable rule through. `listGroups`
- * reads the workspace's own `group_` rows, which is what the server checks, but it paginates: a
- * group missed here reads as "no account in the target", which now refuses a folder copy outright.
+ * Tell the deployer a folder landed with less access than its source: someone who could open it
+ * there cannot open it here, which is not something to learn later from them.
  */
-async function workspaceGroupNames(workspace: string): Promise<Set<string>> {
-	const PER_PAGE = 1000
-	const names = new Set<string>()
-	// Stops on a short page; the size check is the backstop for a server that ignores `page`.
-	for (let page = 1; page <= 50; page++) {
-		const batch = await GroupService.listGroups({ workspace, page, perPage: PER_PAGE })
-		const before = names.size
-		batch.forEach((g) => names.add(g.name))
-		if (batch.length < PER_PAGE || names.size === before) break
-	}
-	return names
-}
-
-/**
- * Resolve a source-workspace principal into the same person or group as the target names them.
- *
- * A `u/<username>` is workspace-local: the same username in the target can be a different account,
- * so copying one verbatim can hand a folder — or an item's execution identity — to a namesake. Email
- * is the only identifier stable across workspaces, so users go source username -> email -> target
- * username, and anyone without an account there resolves to undefined for the caller to deal with.
- */
-async function principalTranslator(workspaceFrom: string, workspaceTo: string) {
-	const [fromUsers, toUsers, targetGroups] = await Promise.all([
-		// `list_users` is unpaginated, unlike the group listing below.
-		UserService.listUsers({ workspace: workspaceFrom }),
-		UserService.listUsers({ workspace: workspaceTo }),
-		workspaceGroupNames(workspaceTo)
-	])
-	const emailOfSourceUsername = new Map(fromUsers.map((u) => [u.username, u.email]))
-	const targetUsernameOfEmail = new Map(toUsers.map((u) => [u.email, u.username]))
-
-	/** The same principal as `workspaceTo` names it, or undefined when it has no account there. */
-	return (principal: string): string | undefined => {
-		if (principal.startsWith('u/')) {
-			const email = emailOfSourceUsername.get(principal.slice(2))
-			const username = email ? targetUsernameOfEmail.get(email) : undefined
-			return username ? `u/${username}` : undefined
-		}
-		if (principal.startsWith('g/')) {
-			return targetGroups.has(principal.slice(2)) ? principal : undefined
-		}
-		// An email is already workspace-independent; it only has to name someone there.
-		return targetUsernameOfEmail.has(principal) ? principal : undefined
-	}
-}
-
-export type CreateFolderResult = DeployResult & {
-	/** Access dropped because its principal has no account in the target, if any. */
-	droppedAccess?: string[]
+export function warnOnDroppedFolderAccess(
+	label: string,
+	result: DeployResult,
+	targetLabel: string
+) {
+	if (!result.droppedAccess?.length) return
+	sendUserToast(
+		`${label}: dropped access for ${result.droppedAccess.join(', ')} (no account in ${targetLabel})`,
+		'warning',
+		[],
+		undefined,
+		10000
+	)
 }
 
 /**
@@ -707,22 +672,20 @@ export type CreateFolderResult = DeployResult & {
  *    it verbatim is worse still: the server validates a rule's shape at folder-create time but its
  *    principal's existence at item-create time, so the folder would be created and then reject
  *    every deploy into it, including the retry.
- *
- * `default_permissioned_as` is carried at all, which the shared folder deploy drops.
  */
 export async function createFolderIfAbsent(
 	name: string,
 	workspaceFrom: string,
 	workspaceTo: string
-): Promise<CreateFolderResult> {
+): Promise<DeployResult> {
 	try {
 		const folder = await FolderService.getFolder({ workspace: workspaceFrom, name })
 		const rules = folder.default_permissioned_as ?? []
 		const owners = folder.owners ?? []
 		const acl = Object.entries((folder.extra_perms ?? {}) as Record<string, boolean>)
-		const translate = await principalTranslator(workspaceFrom, workspaceTo)
+		const translate = await principalTranslator(makeProvider(), workspaceFrom, workspaceTo)
 
-		const unresolvableRule = rules.map((r) => r.permissioned_as).find((p) => !translate(p))
+		const unresolvableRule = rules.map((r) => r.permissioned_as).find((p) => !translate.rule(p))
 		if (unresolvableRule) {
 			return {
 				success: false,
@@ -732,23 +695,25 @@ export async function createFolderIfAbsent(
 			}
 		}
 
-		const droppedAccess = [...owners, ...acl.map(([p]) => p)].filter((p) => !translate(p))
+		const droppedAccess = [...new Set([...owners, ...acl.map(([p]) => p)])].filter(
+			(p) => !translate.access(p)
+		)
 		await FolderService.createFolder({
 			workspace: workspaceTo,
 			requestBody: {
 				name,
 				display_name: folder.display_name,
-				owners: owners.map(translate).filter((p): p is string => !!p),
+				owners: owners.map(translate.access).filter((p): p is string => !!p),
 				extra_perms: Object.fromEntries(
 					acl.flatMap(([p, write]) => {
-						const t = translate(p)
+						const t = translate.access(p)
 						return t ? [[t, write] as const] : []
 					})
 				),
 				summary: folder.summary ?? undefined,
 				default_permissioned_as: rules.map((r) => ({
 					...r,
-					permissioned_as: translate(r.permissioned_as)!
+					permissioned_as: translate.rule(r.permissioned_as)!
 				})),
 				labels: folder.labels
 			}

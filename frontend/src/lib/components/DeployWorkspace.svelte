@@ -36,7 +36,8 @@
 		checkItemExists,
 		deployItem,
 		getItemValue,
-		getOnBehalfOf
+		getOnBehalfOf,
+		warnOnDroppedFolderAccess
 	} from '$lib/utils_workspace_deploy'
 	import type { App } from './apps/types'
 	import { getAllGridItems } from './apps/editor/appUtils'
@@ -401,6 +402,7 @@
 		if (result.success) {
 			allAlreadyExists[statusPath] = true
 			deploymentStatus[statusPath] = { status: 'deployed' }
+			warnOnDroppedFolderAccess(statusPath, result, destinationLabel)
 		} else {
 			deploymentStatus[statusPath] = { status: 'failed', error: result.error }
 		}
