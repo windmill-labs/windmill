@@ -1595,7 +1595,7 @@ addEventListener('message', function (e) {
 		// the preview iframe so it renders the new app.
 		if (fromUiBuilder && e.data.type === 'preview') {
 			lastBuild = { css: e.data.css, js: e.data.js }
-			notifyFirstBuildWaiters()
+			notifyBuilderActivity()
 			feedPreviewIframe(lastBuild)
 			syncExternalPreview()
 			// Give the fed app a moment to run, so a console read after the wait sees its output.
@@ -1611,10 +1611,12 @@ addEventListener('message', function (e) {
 		// heavy bundler activity to avoid O(n²) postMessage traffic.
 		if (fromUiBuilder && e.data.type === 'setLogs') {
 			logs = String(e.data.logs ?? '')
+			notifyBuilderActivity()
 			return
 		}
 		if (fromUiBuilder && e.data.type === 'appendLogs') {
 			logs += String(e.data.delta ?? '')
+			notifyBuilderActivity()
 			return
 		}
 
@@ -1622,10 +1624,8 @@ addEventListener('message', function (e) {
 		if (fromUiBuilder && e.data.type === 'buildError') {
 			buildError = typeof e.data.message === 'string' ? e.data.message : undefined
 			// A successful build settles once the preview has it (see `preview` above).
-			if (buildError !== undefined) {
-				buildTracker.settle()
-				notifyFirstBuildWaiters()
-			}
+			if (buildError !== undefined) buildTracker.settle()
+			notifyBuilderActivity()
 			return
 		}
 
@@ -2073,46 +2073,74 @@ addEventListener('message', function (e) {
 
 	// Covers a cold load: the UI Builder boots, installs the app's packages, then builds.
 	const FIRST_BUILD_TIMEOUT_MS = 60_000
-	let firstBuildWaiters: (() => void)[] = []
-	function notifyFirstBuildWaiters() {
-		const waiters = firstBuildWaiters
-		firstBuildWaiters = []
+	// A new app's first build runs against the template's packages, so it can fail
+	// (e.g. a Svelte app) while the UI Builder is still installing the app's own and
+	// about to build again. A build error is final only once the builder goes quiet.
+	const BUILD_ERROR_SETTLE_MS = 10_000
+	let builderActivityWaiters: (() => void)[] = []
+	function notifyBuilderActivity() {
+		const waiters = builderActivityWaiters
+		builderActivityWaiters = []
 		waiters.forEach((w) => w())
 	}
+	const buildFailedDeployText = (error: string) =>
+		`The app build failed, so there is nothing to deploy:\n${error}`
 
 	// The UI Builder answers `getBundle` at once with whatever it holds, which has no
 	// JS until its first build lands, so a deploy confirmed right after the editor
 	// opens would be refused as an empty bundle.
 	function waitForFirstBuild(): Promise<void> {
 		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
-				firstBuildWaiters = firstBuildWaiters.filter((w) => w !== check)
-				reject(
-					new Error(
-						`The app has not finished building after ${FIRST_BUILD_TIMEOUT_MS / 1000} seconds, so there is nothing to deploy yet. Check the build logs in the preview, then deploy again.`
-					)
-				)
-			}, FIRST_BUILD_TIMEOUT_MS)
+			let errorTimer: ReturnType<typeof setTimeout> | undefined
+			const finish = (error?: Error) => {
+				clearTimeout(timer)
+				clearTimeout(errorTimer)
+				builderActivityWaiters = builderActivityWaiters.filter((w) => w !== check)
+				if (error) reject(error)
+				else resolve()
+			}
+			const timer = setTimeout(
+				() =>
+					finish(
+						new Error(
+							buildError !== undefined
+								? buildFailedDeployText(buildError)
+								: `The app has not finished building after ${FIRST_BUILD_TIMEOUT_MS / 1000} seconds, so there is nothing to deploy yet. Check the build logs in the preview, then deploy again.`
+						)
+					),
+				FIRST_BUILD_TIMEOUT_MS
+			)
 			function check() {
-				if (lastBuild?.js) {
-					clearTimeout(timer)
-					resolve()
-				} else if (buildError !== undefined) {
-					clearTimeout(timer)
-					reject(new Error(`The app build failed, so there is nothing to deploy:\n${buildError}`))
-				} else if (editorDestroyed) {
-					clearTimeout(timer)
-					reject(new Error('The app editor was closed before the app finished building'))
-				} else {
-					firstBuildWaiters.push(check)
+				clearTimeout(errorTimer)
+				if (lastBuild?.js) return finish()
+				if (editorDestroyed) {
+					return finish(new Error('The app editor was closed before the app finished building'))
 				}
+				if (buildError !== undefined) {
+					errorTimer = setTimeout(
+						() => finish(new Error(buildFailedDeployText(buildError ?? ''))),
+						BUILD_ERROR_SETTLE_MS
+					)
+				}
+				builderActivityWaiters.push(check)
 			}
 			check()
 		})
 	}
 
-	async function getBundle(): Promise<{ css: string; js: string }> {
-		await waitForFirstBuild()
+	let bundleRequest: Promise<{ css: string; js: string }> | undefined = undefined
+	// Shared: a second deploy started during the wait would otherwise take over
+	// `getBundleResolve`, leaving the first one pending forever.
+	function getBundle(): Promise<{ css: string; js: string }> {
+		bundleRequest ??= requestBundle().finally(() => (bundleRequest = undefined))
+		return bundleRequest
+	}
+
+	async function requestBundle(): Promise<{ css: string; js: string }> {
+		if (!lastBuild?.js) {
+			sendUserToast('Deploying once the app finishes building…')
+			await waitForFirstBuild()
+		}
 		return new Promise((resolve, reject) => {
 			getBundleResolve = resolve
 			getBundleReject = reject
@@ -2476,7 +2504,7 @@ addEventListener('message', function (e) {
 				resolvePendingPreviewRequest(requestId, undefined)
 			editorDestroyed = true
 			buildTracker.release()
-			notifyFirstBuildWaiters()
+			notifyBuilderActivity()
 		}
 	})
 
