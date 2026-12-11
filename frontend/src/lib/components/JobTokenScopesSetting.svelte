@@ -57,6 +57,7 @@
 		<ScopeSelector
 			bind:selectedScopes={() => value ?? [], (scopes) => (value = [...scopes])}
 			emptyLabel="No scopes selected. The job token can only reach its own job."
+			hiddenScopes={['users:provision']}
 		/>
 	{/if}
 	<p class="text-2xs text-secondary">

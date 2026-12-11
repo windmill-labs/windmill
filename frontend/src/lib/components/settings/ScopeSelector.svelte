@@ -22,6 +22,8 @@
 		/** Workspace whose folders and items the path pickers list: the token's own, which an
 		 *  edited token may hold apart from the workspace on screen. Defaults to the latter. */
 		workspaceId?: string
+		/** Catalog scopes not offered here, e.g. ones a job token cannot carry. */
+		hiddenScopes?: string[]
 	}
 
 	interface ScopeState {
@@ -45,7 +47,8 @@
 		class: className = '',
 		topSlot,
 		emptyLabel = 'No scopes selected. Token will have full access.',
-		workspaceId
+		workspaceId,
+		hiddenScopes = []
 	}: Props = $props()
 
 	let scopeDomains = $state<ScopeDomain[] | null>(null)
@@ -106,7 +109,9 @@
 		error = null
 
 		try {
-			scopeDomains = await TokenService.listAvailableScopes()
+			scopeDomains = (await TokenService.listAvailableScopes())
+				.map((d) => ({ ...d, scopes: d.scopes.filter((s) => !hiddenScopes.includes(s.value)) }))
+				.filter((d) => d.scopes.length > 0)
 			initializeDomainStates()
 		} catch (err) {
 			console.error('Error fetching scope domains:', err)
