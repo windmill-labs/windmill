@@ -6434,6 +6434,20 @@ async function approvalCard(
 		})
 		return `The user dismissed the approval card: run ${parsed.id} was neither approved nor denied.`
 	}
+	// The card is this call's confirmation, so processToolCall's gate never sees the answer, and
+	// plan mode can be switched on while the card waits.
+	if (toolCallbacks.isPlanModeActive?.()) {
+		toolCallbacks.onToolBlockedByPlanMode?.()
+		toolCallbacks.setToolStatus(toolId, {
+			content: PLAN_MODE_MESSAGES.blockedLabel,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			isStreamingArguments: false,
+			error: PLAN_MODE_MESSAGES.blockedResult,
+			blockedByPlanMode: true
+		})
+		return PLAN_MODE_MESSAGES.blockedResult
+	}
 	const settled: ApprovalRequestDisplay = {
 		...display,
 		schema: undefined,
