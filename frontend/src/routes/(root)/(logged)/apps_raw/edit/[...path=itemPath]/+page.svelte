@@ -11,6 +11,7 @@
 	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
 	import type { HiddenRunnable } from '$lib/components/apps/types'
 	import RawAppEditor from '$lib/components/raw_apps/RawAppEditor.svelte'
+	import AppRenderTrustGate from '$lib/components/apps/AppRenderTrustGate.svelte'
 	import { copilotInfo, copilotWorkspace } from '$lib/aiStore'
 	import { loadCopilot } from '$lib/components/copilot/loadCopilot'
 	import { get } from 'svelte/store'
@@ -101,6 +102,15 @@
 	/** Opens the new-app picker on a brand-new draft (`new_draft=true`): build with AI, or pick
 	 * React/Svelte + data config before the editor goes live. */
 	let templatePicker = $state(false)
+	/** Where this load's content came from when it is not a saved app, draft or a built-in
+	 * template (an import): the editor mounts it only once the user runs it. */
+	let seedSource = $state<string | undefined>(undefined)
+	/** Remounts the gate per seeded load, so running one seed does not run the next. */
+	let seedLoad = $state(0)
+	function seededFrom(source: string) {
+		seedSource = source
+		seedLoad++
+	}
 
 	/** Deployed raw-app bundle this load, the baseline the autosave `discardIf`
 	 * compares against. `undefined` for draft-only paths so they never
@@ -206,6 +216,7 @@
 	async function loadApp(opts: { getDraft?: boolean } = {}): Promise<void> {
 		const getDraft = opts.getDraft ?? true
 		const tok = ++loadAppToken
+		seedSource = undefined
 		cleanupNewDraftFlag?.()
 		cleanupNewDraftFlag = undefined
 		// `?new_draft=true` (from `/apps_raw/add`'s redirect): a fresh, never-saved
@@ -281,6 +292,7 @@
 			// Rendering gates on `files`; only honor imports that carry them.
 			if (importedValue?.files) {
 				sendUserToast('Loaded from YAML/JSON')
+				seededFrom('an import')
 				const importedSummary = ('value' in importRaw ? importRaw.summary : '') ?? ''
 				const importedPolicy =
 					('value' in importRaw ? importRaw.policy : undefined) ?? defaultPolicy
@@ -699,89 +711,98 @@
 <RawAppTemplatePicker bind:open={templatePicker} onStart={onTemplatePickerStart} />
 
 {#if files}
-	{#key redraw}
-		<div class="h-full">
-			<RawAppEditor
-				bind:this={rawAppEditor}
-				ownsPageHeader
-				compact={page.url.searchParams.get('view') === 'preview'}
-				detailsHref={(path) => `/apps_raw/get/${path}?workspace=${$workspaceStore}`}
-				onSavedNewAppPath={(savedPath) => {
-					draftSync.remove()
-					goto(`/apps_raw/edit/${savedPath}`)
-					newPath = savedPath
-				}}
-				{onRestore}
-				bind:files
-				bind:runnables
-				bind:data
-				bind:summary
-				bind:pendingDraftPath
-				bind:pendingDraftSettings
-				{newPath}
-				{labels}
-				{icon}
-				path={page.params.path ?? ''}
-				liveEditorDraftStoragePath={path}
-				bind:policy
-				bind:savedApp
-				{diffDrawer}
-				newApp={isNewApp}
-				version={parentVersion ??
-					(deployedHeadVersion != null ? Number(deployedHeadVersion) : undefined)}
-				{draftBaseVersion}
-				onTakeLatest={draftBaseVersion
-					? async (shown?: string) => {
-							// The version the drawer showed as head; see /scripts/edit.
-							const head = Number(shown ?? deployedHeadVersion)
-							if (!Number.isFinite(head)) return
-							parentVersion = head
-							if (deployedBaseline) deployedBaseline = { ...deployedBaseline, parent_version: head }
-							draftBaseVersion = String(head)
-							// See /scripts/edit: the head this page knows moves with the base.
-							deployedHeadVersion = String(head)
-							// Persisted explicitly, as the script and flow routes do: the reactive
-							// bundle mirror is parked while auto-save is off, and a parked write is
-							// dropped on pagehide, so the new base would not survive a reload.
-							if (draftSync.draft) {
-								draftSync.draft = { ...draftSync.draft, parent_version: head }
-								if ($workspaceStore) {
-									await UserDraft.forcePersist('raw_app', page.params.path ?? '', {
-										workspace: $workspaceStore
-									})
+	{#key seedLoad}
+		<AppRenderTrustGate
+			workspace={$workspaceStore ?? ''}
+			path={page.params.path ?? ''}
+			{seedSource}
+		>
+			{#key redraw}
+				<div class="h-full">
+					<RawAppEditor
+						bind:this={rawAppEditor}
+						ownsPageHeader
+						compact={page.url.searchParams.get('view') === 'preview'}
+						detailsHref={(path) => `/apps_raw/get/${path}?workspace=${$workspaceStore}`}
+						onSavedNewAppPath={(savedPath) => {
+							draftSync.remove()
+							goto(`/apps_raw/edit/${savedPath}`)
+							newPath = savedPath
+						}}
+						{onRestore}
+						bind:files
+						bind:runnables
+						bind:data
+						bind:summary
+						bind:pendingDraftPath
+						bind:pendingDraftSettings
+						{newPath}
+						{labels}
+						{icon}
+						path={page.params.path ?? ''}
+						liveEditorDraftStoragePath={path}
+						bind:policy
+						bind:savedApp
+						{diffDrawer}
+						newApp={isNewApp}
+						version={parentVersion ??
+							(deployedHeadVersion != null ? Number(deployedHeadVersion) : undefined)}
+						{draftBaseVersion}
+						onTakeLatest={draftBaseVersion
+							? async (shown?: string) => {
+									// The version the drawer showed as head; see /scripts/edit.
+									const head = Number(shown ?? deployedHeadVersion)
+									if (!Number.isFinite(head)) return
+									parentVersion = head
+									if (deployedBaseline)
+										deployedBaseline = { ...deployedBaseline, parent_version: head }
+									draftBaseVersion = String(head)
+									// See /scripts/edit: the head this page knows moves with the base.
+									deployedHeadVersion = String(head)
+									// Persisted explicitly, as the script and flow routes do: the reactive
+									// bundle mirror is parked while auto-save is off, and a parked write is
+									// dropped on pagehide, so the new base would not survive a reload.
+									if (draftSync.draft) {
+										draftSync.draft = { ...draftSync.draft, parent_version: head }
+										if ($workspaceStore) {
+											await UserDraft.forcePersist('raw_app', page.params.path ?? '', {
+												workspace: $workspaceStore
+											})
+										}
+									}
 								}
+							: undefined}
+						onDeploy={({ version, head, headBy, headAt }) => {
+							// The version this deploy wrote is what the next autosave forks from, so the
+							// editor carries it; the prompt's own pair is what the loader knows, and this
+							// deploy consumed the draft it described, so the route holds no base until it
+							// loads again (the deploy guard covers that window).
+							parentVersion = version
+							// Keep the base the editor just pinned when this deploy is the head: the
+							// prompt has no draft to describe either way, and the drawer needs it to
+							// keep offering Take latest. A raced deploy leaves it unknown, since the
+							// pair would then differ and open the prompt on a draft that is gone.
+							draftBaseVersion = version != null && version === head ? String(version) : undefined
+							draftSavedAt = undefined
+							if (head != null) {
+								// Named by whoever deployed the head, not by the page load's author.
+								deployedHeadVersion = String(head)
+								deployedBy = headBy
+								deployedAt = headAt
 							}
-						}
-					: undefined}
-				onDeploy={({ version, head, headBy, headAt }) => {
-					// The version this deploy wrote is what the next autosave forks from, so the
-					// editor carries it; the prompt's own pair is what the loader knows, and this
-					// deploy consumed the draft it described, so the route holds no base until it
-					// loads again (the deploy guard covers that window).
-					parentVersion = version
-					// Keep the base the editor just pinned when this deploy is the head: the
-					// prompt has no draft to describe either way, and the drawer needs it to
-					// keep offering Take latest. A raced deploy leaves it unknown, since the
-					// pair would then differ and open the prompt on a draft that is gone.
-					draftBaseVersion = version != null && version === head ? String(version) : undefined
-					draftSavedAt = undefined
-					if (head != null) {
-						// Named by whoever deployed the head, not by the page load's author.
-						deployedHeadVersion = String(head)
-						deployedBy = headBy
-						deployedAt = headAt
-					}
-					// Another deploy landed on top of this one: there is no draft for the prompt
-					// to talk about, so say what happened instead.
-					if (version != null && head != null && version !== head) {
-						sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
-					}
-				}}
-				onResetToDeployed={reloadDeployed}
-				{loadedFromDraft}
-				othersDraftsCount={otherDraftsUsers.length}
-				onOpenOthersDrafts={() => (othersModalOpen = true)}
-			/>
-		</div>
+							// Another deploy landed on top of this one: there is no draft for the prompt
+							// to talk about, so say what happened instead.
+							if (version != null && head != null && version !== head) {
+								sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
+							}
+						}}
+						onResetToDeployed={reloadDeployed}
+						{loadedFromDraft}
+						othersDraftsCount={otherDraftsUsers.length}
+						onOpenOthersDrafts={() => (othersModalOpen = true)}
+					/>
+				</div>
+			{/key}
+		</AppRenderTrustGate>
 	{/key}
 {/if}

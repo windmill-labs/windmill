@@ -33,6 +33,10 @@
 	import type { RawAppDomRequester } from '$lib/components/raw_apps/rawAppDom'
 	import type { InspectorElementInfo } from '$lib/components/copilot/chat/app/core'
 	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
+	import AppRenderTrustGate from '$lib/components/apps/AppRenderTrustGate.svelte'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import { createAsyncConfirmationModal } from '$lib/components/common/confirmationModal/asyncConfirmationModal.svelte'
+	import type { Runnable } from '$lib/components/raw_apps/rawAppPolicy'
 
 	let {
 		runtime,
@@ -345,11 +349,39 @@
 		runtime.setScreenshotRequester(requester)
 		return () => runtime.clearScreenshotRequester(requester)
 	})
+
+	// The draft's inline code may come straight from the model, so the preview starts it as a
+	// job only as test_run_app_runnable would: once the user confirms that code, unless the
+	// session's posture accepts that tool's confirmations.
+	const confirmRunModal = createAsyncConfirmationModal()
+	const confirmedInlineCode = new Map<string, string>()
+	let pendingConfirmation: Promise<unknown> = Promise.resolve()
+	function confirmInlineRun(key: string, runnable: Runnable): Promise<boolean> {
+		if (runtime.manager.shouldAutoAcceptTool('test_run_app_runnable')) return Promise.resolve(true)
+		const inline = runnable && 'inlineScript' in runnable ? runnable.inlineScript : undefined
+		const code = JSON.stringify([inline?.language, inline?.content])
+		const asked = pendingConfirmation.then(async () => {
+			if (confirmedInlineCode.get(key) === code) return true
+			const confirmed = await confirmRunModal.ask({
+				title: `Run the backend runnable "${key}" of ${path}?`,
+				confirmationText: 'Run',
+				type: 'info',
+				alwaysPortal: true,
+				children:
+					'<p>The preview asks to run this runnable as its draft code stands, which may have been written in this session. It runs with your permissions.</p>'
+			})
+			if (confirmed) confirmedInlineCode.set(key, code)
+			return confirmed
+		})
+		pendingConfirmation = asked.catch(() => {})
+		return asked
+	}
 </script>
 
 {#if cell.saved.val}
 	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} aiChat={runtime.manager} />
 {/if}
+<ConfirmationModal {...confirmRunModal.props} />
 <SessionEditorTarget
 	{runtime}
 	kind="raw_app"
@@ -374,67 +406,73 @@
 				onStart={onSetup}
 			/>
 		</ViewportOverlays>
-		{#if cell.store.val}
-			<!-- newApp: a draft-only app (no_deployed=true) has a truthy synthesized
+		{#key `${workspaceId}/${path}`}
+			<AppRenderTrustGate workspace={workspaceId} {path}>
+				{#if cell.store.val}
+					<!-- newApp: a draft-only app (no_deployed=true) has a truthy synthesized
 			     savedApp but no deployed row, so it must deploy via createApp — keying
 			     on !savedApp alone would updateApp a never-deployed path and 404
 			     "not found". -->
-			<!-- These bind: targets live on this tab's editor cell (cell.store.val /
+					<!-- These bind: targets live on this tab's editor cell (cell.store.val /
 			     cell.saved.val), reactive state owned by the SessionRuntime class (via
 			     rawAppCell), not by a component ancestor — so Svelte's ownership check
 			     flags a false positive here. -->
-			<!-- version / draftBaseVersion: the pair the session's draft carries, so the
+					<!-- version / draftBaseVersion: the pair the session's draft carries, so the
 			     deploy guard and the drawer compare what the full-page editor does;
 			     without them every deploy from a session tab reads as up to date. -->
-			<!-- svelte-ignore ownership_invalid_binding -->
-			<RawAppEditor
-				bind:files={cell.store.val.files}
-				bind:runnables={cell.store.val.runnables}
-				bind:data={cell.store.val.data}
-				bind:summary={cell.store.val.summary}
-				bind:pendingDraftPath
-				bind:pendingDraftSettings={
-					() => undefined,
-					(s: { labels: string[]; icon: AppIcon | null } | undefined) => {
-						// The header reports its settings on mount too: only a change reaches the draft.
-						const v = cell.store.val
-						if (!s || !v) return
-						if ((v.labels ?? []).join('\n') !== s.labels.join('\n')) v.labels = s.labels
-						if (!sameAppIcon(v.icon ?? undefined, s.icon ?? undefined)) v.icon = s.icon
-					}
-				}
-				labels={cell.store.val.labels}
-				icon={cell.store.val.icon ?? undefined}
-				newPath={cell.store.val.draft_path ?? cell.store.val.path}
-				{path}
-				autosaveWorkspace={workspaceId}
-				autosavePath={path}
-				bind:policy={cell.store.val.policy}
-				bind:savedApp={cell.saved.val}
-				version={cell.store.val?.parent_version ?? cell.saved.val?.deployed_version}
-				draftBaseVersion={cell.store.val?.parent_version != null
-					? String(cell.store.val.parent_version)
-					: undefined}
-				newApp={!cell.saved.val || cell.saved.val.no_deployed === true}
-				{diffDrawer}
-				{onNavigate}
-				onOpenFork={openFork}
-				condensedHeader={true}
-				onResetToDeployed={reloadDeployed}
-				onDeploy={(e) => runtime.itemDeployed(workspaceId, 'raw_app', path, e.path)}
-				sidebarCollapsedState={fullscreen ? fullscreenSidebarCollapsed : panelSidebarCollapsed}
-				splitWithPreviewState={fullscreen ? fullscreenSplitWithPreview : panelSplitWithPreview}
-				defaultSplitWithPreview={false}
-				onRuntimeLogRequester={registerRuntimeLogRequester}
-				onRunsProvider={registerRunsProvider}
-				onDomRequester={registerDomRequester}
-				{onInspectorSelect}
-				{selectedDomSelectors}
-				{onInspectorDeselect}
-				{onInspectorClearAll}
-				{onInlinePrompt}
-				onScreenshotRequester={registerScreenshotRequester}
-			/>
-		{/if}
+					<!-- svelte-ignore ownership_invalid_binding -->
+					<RawAppEditor
+						bind:files={cell.store.val.files}
+						bind:runnables={cell.store.val.runnables}
+						bind:data={cell.store.val.data}
+						bind:summary={cell.store.val.summary}
+						bind:pendingDraftPath
+						bind:pendingDraftSettings={
+							() => undefined,
+							(s: { labels: string[]; icon: AppIcon | null } | undefined) => {
+								// The header reports its settings on mount too: only a change reaches the draft.
+								const v = cell.store.val
+								if (!s || !v) return
+								if ((v.labels ?? []).join('\n') !== s.labels.join('\n')) v.labels = s.labels
+								if (!sameAppIcon(v.icon ?? undefined, s.icon ?? undefined)) v.icon = s.icon
+							}
+						}
+						labels={cell.store.val.labels}
+						icon={cell.store.val.icon ?? undefined}
+						newPath={cell.store.val.draft_path ?? cell.store.val.path}
+						{path}
+						autosaveWorkspace={workspaceId}
+						autosavePath={path}
+						bind:policy={cell.store.val.policy}
+						bind:savedApp={cell.saved.val}
+						version={cell.store.val?.parent_version ?? cell.saved.val?.deployed_version}
+						draftBaseVersion={cell.store.val?.parent_version != null
+							? String(cell.store.val.parent_version)
+							: undefined}
+						newApp={!cell.saved.val || cell.saved.val.no_deployed === true}
+						{diffDrawer}
+						{onNavigate}
+						onOpenFork={openFork}
+						condensedHeader={true}
+						onResetToDeployed={reloadDeployed}
+						onDeploy={(e) => runtime.itemDeployed(workspaceId, 'raw_app', path, e.path)}
+						sidebarCollapsedState={fullscreen ? fullscreenSidebarCollapsed : panelSidebarCollapsed}
+						splitWithPreviewState={fullscreen ? fullscreenSplitWithPreview : panelSplitWithPreview}
+						defaultSplitWithPreview={false}
+						onRuntimeLogRequester={registerRuntimeLogRequester}
+						onRunsProvider={registerRunsProvider}
+						onDomRequester={registerDomRequester}
+						{onInspectorSelect}
+						{selectedDomSelectors}
+						{onInspectorDeselect}
+						{onInspectorClearAll}
+						{onInlinePrompt}
+						onScreenshotRequester={registerScreenshotRequester}
+						forceSandbox
+						{confirmInlineRun}
+					/>
+				{/if}
+			</AppRenderTrustGate>
+		{/key}
 	{/snippet}
 </SessionEditorTarget>

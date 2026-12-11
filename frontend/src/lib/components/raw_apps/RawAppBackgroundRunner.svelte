@@ -8,6 +8,7 @@
 	import type { Runnable } from './rawAppPolicy'
 	import { RAW_APP_PREVIEW_RELAY, rawAppPreviewModules } from './utils'
 	import { undefinedIfEmpty } from '$lib/utils'
+	import { isRunnableByName } from '../apps/inputType'
 	import { apiPath } from '$lib/apiPathParams'
 
 	interface Props {
@@ -39,6 +40,8 @@
 		 * same bundle, sandboxed or not, as the inline preview.
 		 */
 		extraSourceWindow?: () => Window | null | undefined
+		/** Asked before an inline runnable's code runs; a refusal answers the app with an error. */
+		confirmInlineRun?: (runnableId: string, runnable: Runnable) => Promise<boolean>
 	}
 
 	let {
@@ -51,7 +54,8 @@
 		workspace,
 		previewOnBehalfOf,
 		gateJobIds = true,
-		extraSourceWindow
+		extraSourceWindow,
+		confirmInlineRun
 	}: Props = $props()
 
 	// Job ids launched by this app instance — see `gateJobIds`.
@@ -121,6 +125,19 @@
 		if (data.type == 'backend' || data.type == 'backendAsync') {
 			const runnable_id = data.runnable_id
 			let runnable = runnables[runnable_id]
+			if (
+				runnable &&
+				confirmInlineRun &&
+				isRunnableByName(runnable) &&
+				runnable.inlineScript &&
+				!(await confirmInlineRun(runnable_id, runnable))
+			) {
+				respond({
+					result: { message: `The run of "${runnable_id}" was not confirmed` },
+					error: true
+				})
+				return
+			}
 			if (runnable) {
 				// Build args, converting ctx fields to $ctx:property format
 				const args = { ...(data.v ?? {}) }

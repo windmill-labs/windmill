@@ -17210,6 +17210,42 @@ paths:
               schema:
                 $ref: "#/components/schemas/EmbedTokenResponse"
 
+  /w/{workspace}/apps/editor_trust/p/{path}:
+    get:
+      summary: what the app editors ask before running the app's code in the page
+      operationId: getAppEditorTrust
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      responses:
+        "200":
+          description: editor trust
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  trust_prompt:
+                    type: object
+                    description: >
+                      Set when the caller did not deploy the app's live version.
+                      The answer is remembered per version, shared with the viewer's
+                      prompt.
+                    properties:
+                      version:
+                        type: integer
+                      deployed_by:
+                        type: string
+                    required:
+                      - version
+                      - deployed_by
+                  viewer_email:
+                    type: string
+                required:
+                  - viewer_email
+
   /w/{workspace}/apps/get/lite/{path}:
     get:
       summary: get app lite by path

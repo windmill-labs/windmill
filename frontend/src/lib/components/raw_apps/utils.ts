@@ -328,30 +328,7 @@ export const RAW_APP_SANDBOX_FLAGS =
 /** Envelope type for a sandboxed pop-out's relayed messages. */
 export const RAW_APP_PREVIEW_RELAY = 'wm:previewRelay'
 
-/** Where a sandboxed app's (shimmed) localStorage persists, per app. The editor
- * preview has its own store, so testing in it never touches the deployed app's data. */
-export function rawAppStorageKey(workspace: string, path: string, preview = false): string {
-	return `wm_apps_localstorage:${preview ? 'p:' : ''}${workspace}:${path}`
-}
-
-export function readRawAppStorage(storeKey: string): Record<string, string> {
-	try {
-		return JSON.parse(localStorage.getItem(storeKey) || '{}')
-	} catch (_) {
-		return {}
-	}
-}
-
-/** Applies one `wm_ls_op` relayed by a sandboxed app's storage shim. */
-export function applyRawAppStorageOp(storeKey: string, d: any) {
-	try {
-		const s = readRawAppStorage(storeKey)
-		if (d.op === 'set') s[d.key] = String(d.value)
-		else if (d.op === 'remove') delete s[d.key]
-		else if (d.op === 'clear') for (const k in s) delete s[k]
-		localStorage.setItem(storeKey, JSON.stringify(s))
-	} catch (_) {}
-}
+export { applyRawAppStorageOp, rawAppStorageKey, readRawAppStorage } from './rawAppStorage'
 
 /** A full-code app's `window.ctx`, on every path that runs one. `query` is the viewer
  * page's, built as a low-code app's `ctx.query`, and `{}` rather than absent. */

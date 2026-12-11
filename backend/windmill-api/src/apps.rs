@@ -115,6 +115,7 @@ pub fn workspaced_service(raw_app_body_limit: usize) -> Router {
         .route("/list_search", get(list_search_apps))
         .route("/get/p/{*path}", get(get_app))
         .route("/embed_token/p/{*path}", get(get_app_embed_token_for_path))
+        .route("/editor_trust/p/{*path}", get(get_app_editor_trust))
         .route("/preview_sdk_token", post(mint_preview_sdk_token))
         .route("/get/lite/{*path}", get(get_app_lite))
         .route("/icon/{*path}", get(get_app_icon))
@@ -1967,17 +1968,9 @@ pub async fn build_embed_token_response(
         || !viewer_gets_unsandboxed_render(db, w_id, opt_authed, viewer_token).await?;
     // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
     let trust_prompt = match opt_authed {
-        Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => sqlx::query!(
-            "SELECT av.id, av.created_by FROM app a
-                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
-                    WHERE a.workspace_id = $1 AND a.path = $2",
-            w_id,
-            app_path
-        )
-        .fetch_optional(db)
-        .await?
-        .filter(|v| v.created_by != authed.username)
-        .map(|v| TrustPrompt { version: v.id, deployed_by: v.created_by }),
+        Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => {
+            live_version_trust_prompt(db, w_id, app_path, authed).await?
+        }
         _ => None,
     };
     // Only advertise scopes where a token could actually be minted, so the viewer
@@ -2095,6 +2088,50 @@ async fn viewer_gets_unsandboxed_render(
     .fetch_one(db)
     .await?;
     Ok(trusted)
+}
+
+/// The prompt for `authed` before the live version of `app_path` runs with their session:
+/// `None` when they deployed it, or when no version is deployed.
+async fn live_version_trust_prompt(
+    db: &DB,
+    w_id: &str,
+    app_path: &str,
+    authed: &ApiAuthed,
+) -> Result<Option<TrustPrompt>> {
+    Ok(sqlx::query!(
+        "SELECT av.id, av.created_by FROM app a
+                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
+                    WHERE a.workspace_id = $1 AND a.path = $2",
+        w_id,
+        app_path
+    )
+    .fetch_optional(db)
+    .await?
+    .filter(|v| v.created_by != authed.username)
+    .map(|v| TrustPrompt { version: v.id, deployed_by: v.created_by }))
+}
+
+#[derive(Serialize)]
+struct AppEditorTrust {
+    /// Set when the caller did not deploy the app's live version: the editors ask, with
+    /// the viewer's prompt, before running its code in the page. One answer per version
+    /// covers both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_prompt: Option<TrustPrompt>,
+    viewer_email: String,
+}
+
+/// What the editors need to ask before mounting `path`, whose expressions, frontend scripts
+/// and bundle run in the page with the caller's session whatever the app's `sandbox`.
+async fn get_app_editor_trust(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Path((w_id, path)): Path<(String, StripPath)>,
+) -> JsonResult<AppEditorTrust> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("apps:read:{}", path))?;
+    let trust_prompt = live_version_trust_prompt(&db, &w_id, path, &authed).await?;
+    Ok(Json(AppEditorTrust { trust_prompt, viewer_email: authed.email.clone() }))
 }
 
 #[derive(Deserialize)]
@@ -3553,40 +3590,101 @@ async fn list_hub_apps(Extension(db): Extension<DB>) -> impl IntoResponse {
     Ok::<_, Error>((status_code, headers, body))
 }
 
-pub async fn get_hub_app_by_id(
-    Path(id): Path<i32>,
-    Extension(db): Extension<DB>,
-) -> JsonResult<Box<serde_json::value::RawValue>> {
-    let value = http_get_from_hub(
+#[derive(Deserialize)]
+struct HubAppReview {
+    app: Option<HubAppReviewFields>,
+}
+
+#[derive(Deserialize)]
+struct HubAppReviewFields {
+    approved: Option<bool>,
+    project_id: Option<serde::de::IgnoredAny>,
+}
+
+/// The public Hub serves an app by id whether or not a reviewer passed it. Only an approved
+/// one, or an item of a project (which the Hub serves only once its project version is
+/// approved), seeds an editor. An operator-configured Hub (`HUB_BASE_URL` set elsewhere) is
+/// the operator's own and is served as is.
+fn refuse_unapproved_hub_app(raw: &serde_json::value::RawValue, kind: &str, id: i32) -> Result<()> {
+    if **HUB_BASE_URL.load() != windmill_common::DEFAULT_HUB_BASE_URL {
+        return Ok(());
+    }
+    if hub_app_is_approved(raw) {
+        Ok(())
+    } else {
+        Err(Error::NotFound(format!(
+            "hub {kind} {id} has not been approved on the Hub, so it cannot be opened from it here. \
+             To use it anyway, export its JSON from the Hub and import it as a new app"
+        )))
+    }
+}
+
+fn hub_app_is_approved(raw: &serde_json::value::RawValue) -> bool {
+    matches!(
+        serde_json::from_str::<HubAppReview>(raw.get()),
+        Ok(HubAppReview { app: Some(app) }) if app.approved == Some(true) || app.project_id.is_some()
+    )
+}
+
+#[cfg(test)]
+mod hub_app_review_tests {
+    use super::hub_app_is_approved;
+
+    fn approved(json: &str) -> bool {
+        hub_app_is_approved(&serde_json::value::RawValue::from_string(json.to_string()).unwrap())
+    }
+
+    #[test]
+    fn only_reviewed_hub_apps_seed_an_editor() {
+        assert!(approved(
+            r#"{"app":{"approved":true,"project_id":null,"value":{}}}"#
+        ));
+        assert!(approved(
+            r#"{"app":{"approved":false,"project_id":7,"value":{}}}"#
+        ));
+        assert!(!approved(
+            r#"{"app":{"approved":false,"project_id":null,"value":{}}}"#
+        ));
+        assert!(!approved(r#"{"app":{"value":{}}}"#));
+        assert!(!approved(r#"{"error":"Raw app not found"}"#));
+    }
+}
+
+async fn get_hub_app_json(
+    db: &DB,
+    kind: &str,
+    route: &str,
+    id: i32,
+) -> Result<Box<serde_json::value::RawValue>> {
+    let value: Box<serde_json::value::RawValue> = http_get_from_hub(
         &HTTP_CLIENT,
-        &format!("{}/apps/{}/json", **HUB_BASE_URL.load(), id),
+        &format!("{}/{route}/{id}/json", **HUB_BASE_URL.load()),
         false,
         None,
-        Some(&db),
+        Some(db),
     )
     .await?
     .json()
     .await
     .map_err(to_anyhow)?;
-    Ok(Json(value))
+    refuse_unapproved_hub_app(&value, kind, id)?;
+    Ok(value)
+}
+
+pub async fn get_hub_app_by_id(
+    Path(id): Path<i32>,
+    Extension(db): Extension<DB>,
+) -> JsonResult<Box<serde_json::value::RawValue>> {
+    Ok(Json(get_hub_app_json(&db, "app", "apps", id).await?))
 }
 
 pub async fn get_hub_raw_app_by_id(
     Path(id): Path<i32>,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Box<serde_json::value::RawValue>> {
-    let value = http_get_from_hub(
-        &HTTP_CLIENT,
-        &format!("{}/raw_apps/{}/json", **HUB_BASE_URL.load(), id),
-        false,
-        None,
-        Some(&db),
-    )
-    .await?
-    .json()
-    .await
-    .map_err(to_anyhow)?;
-    Ok(Json(value))
+    Ok(Json(
+        get_hub_app_json(&db, "raw app", "raw_apps", id).await?,
+    ))
 }
 
 async fn delete_app(

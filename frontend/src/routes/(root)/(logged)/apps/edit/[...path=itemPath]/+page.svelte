@@ -1,5 +1,6 @@
 <script lang="ts">
 	import AppEditor from '$lib/components/apps/editor/AppEditor.svelte'
+	import AppRenderTrustGate from '$lib/components/apps/AppRenderTrustGate.svelte'
 	import { AppService, type AppWithLastVersion } from '$lib/gen'
 	import { workspaceStore } from '$lib/stores'
 	import { replaceState } from '$app/navigation'
@@ -15,6 +16,7 @@
 	import { stateSnapshot } from '$lib/svelte5Utils.svelte'
 	import { emptyApp } from '$lib/components/apps/editor/appUtils'
 	import { importStore } from '$lib/components/apps/store'
+	import { seedKey, takeSeedConsent } from '$lib/components/apps/seedConsent'
 	import { onDestroy, untrack } from 'svelte'
 	import { page } from '$app/state'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
@@ -32,6 +34,17 @@
 	let app = $state(undefined as (AppWithLastVersion & { value: any }) | undefined)
 	/** Seeded from a hub app this load; AppEditor relaxes a few authoring affordances. */
 	let fromHub = $state(false)
+	/** Where this load's content came from when it is not a saved app or draft (an import,
+	 * a template, the Hub): the editor mounts it only once the user runs it. */
+	let seedSource = $state<string | undefined>(undefined)
+	/** Remounts the gate per seeded load, so running one seed does not run the next. */
+	let seedLoad = $state(0)
+	function seededFrom(source: string, consentKey?: string) {
+		// The product's own Fork / Duplicate / Restore controls were the user's action already.
+		if (consentKey && takeSeedConsent(consentKey)) return
+		seedSource = source
+		seedLoad++
+	}
 	let savedApp:
 		| {
 				value: App
@@ -73,6 +86,7 @@
 	async function loadApp(opts: { getDraft?: boolean } = {}): Promise<void> {
 		const getDraft = opts.getDraft ?? true
 		const tok = ++loadAppToken
+		seedSource = undefined
 		cleanupNewDraftFlag?.()
 		cleanupNewDraftFlag = undefined
 		// `?new_draft=true` (from `/apps/add`'s redirect): a fresh, never-saved
@@ -136,6 +150,7 @@
 				} else {
 					seedValue = importRaw
 				}
+				seededFrom('an import')
 			} else if (templatePath) {
 				try {
 					const template = await AppService.getAppByPath({
@@ -144,6 +159,7 @@
 					})
 					if (tok !== loadAppToken) return
 					seedValue = template.value
+					seededFrom(`the app ${templatePath}`, seedKey('template', templatePath, $workspaceStore!))
 					sendUserToast('App loaded from template')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -158,6 +174,10 @@
 					})
 					if (tok !== loadAppToken) return
 					seedValue = template.value
+					seededFrom(
+						`version ${templateId} of the app ${template.path}`,
+						seedKey('template_id', templateId, $workspaceStore!)
+					)
 					sendUserToast('App loaded from template')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -176,6 +196,7 @@
 					}
 					seedSummary = hub.app.summary
 					fromHub = true
+					seededFrom(`the Hub (app ${hubId})`, seedKey('hub', hubId))
 					sendUserToast('App loaded from Hub')
 				} catch (err: any) {
 					if (tok !== loadAppToken) return
@@ -497,58 +518,66 @@
 	}}
 />
 
-{#key redraw}
-	{#if app}
-		<div class="h-full">
-			<AppEditor
-				ownsPageHeader
-				{fromHub}
-				onSavedNewAppPath={(url) => {
-					goto(`/apps/edit/${url}`)
-					if (app) {
-						app.path = url
-					}
-				}}
-				{onRestore}
-				summary={app.summary}
-				app={app.value}
-				labels={app.labels}
-				icon={asAppIcon(app.icon)}
-				{deployedBaseline}
-				newPath={app.value?.draft_path ?? app.path}
-				path={page.params.path ?? ''}
-				bind:policy={app.policy}
-				bind:savedApp
-				{diffDrawer}
-				version={app.versions ? app.versions[app.versions.length - 1] : undefined}
-				newApp={isNewApp}
-				replaceStateFn={(path) => replaceState(path, page.state)}
-				gotoFn={(path, opt) => goto(path, opt)}
-				onResetToDeployed={reloadDeployed}
-				{loadedFromDraft}
-				othersDraftsCount={otherDraftsUsers.length}
-				onOpenOthersDrafts={() => (othersModalOpen = true)}
-				onDeploy={({ version, head, headBy, headAt }) => {
-					// The editor stays open across a deploy and pins what it wrote onto the value
-					// itself. Keep that as the prompt's base while this deploy is the head, so
-					// the pair still describes the draft the next edit starts; a raced deploy
-					// leaves it unknown, or the pair would differ and open the prompt on the
-					// draft this deploy consumed.
-					draftBaseVersion = version != null && version === head ? String(version) : undefined
-					draftSavedAt = undefined
-					if (head != null) {
-						// Named by whoever deployed the head, not by the page load's author.
-						deployedHeadVersion = String(head)
-						deployedBy = headBy
-						deployedAt = headAt
-					}
-					// Another deploy landed on top of this one: there is no draft for the prompt
-					// to talk about, so say what happened instead.
-					if (version != null && head != null && version !== head) {
-						sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
-					}
-				}}
-			/>
-		</div>
-	{/if}
-{/key}
+{#if app}
+	{#key seedLoad}
+		<AppRenderTrustGate
+			workspace={$workspaceStore ?? ''}
+			path={page.params.path ?? ''}
+			{seedSource}
+		>
+			{#key redraw}
+				<div class="h-full">
+					<AppEditor
+						ownsPageHeader
+						{fromHub}
+						onSavedNewAppPath={(url) => {
+							goto(`/apps/edit/${url}`)
+							if (app) {
+								app.path = url
+							}
+						}}
+						{onRestore}
+						summary={app.summary}
+						app={app.value}
+						labels={app.labels}
+						icon={asAppIcon(app.icon)}
+						{deployedBaseline}
+						newPath={app.value?.draft_path ?? app.path}
+						path={page.params.path ?? ''}
+						bind:policy={app.policy}
+						bind:savedApp
+						{diffDrawer}
+						version={app.versions ? app.versions[app.versions.length - 1] : undefined}
+						newApp={isNewApp}
+						replaceStateFn={(path) => replaceState(path, page.state)}
+						gotoFn={(path, opt) => goto(path, opt)}
+						onResetToDeployed={reloadDeployed}
+						{loadedFromDraft}
+						othersDraftsCount={otherDraftsUsers.length}
+						onOpenOthersDrafts={() => (othersModalOpen = true)}
+						onDeploy={({ version, head, headBy, headAt }) => {
+							// The editor stays open across a deploy and pins what it wrote onto the value
+							// itself. Keep that as the prompt's base while this deploy is the head, so
+							// the pair still describes the draft the next edit starts; a raced deploy
+							// leaves it unknown, or the pair would differ and open the prompt on the
+							// draft this deploy consumed.
+							draftBaseVersion = version != null && version === head ? String(version) : undefined
+							draftSavedAt = undefined
+							if (head != null) {
+								// Named by whoever deployed the head, not by the page load's author.
+								deployedHeadVersion = String(head)
+								deployedBy = headBy
+								deployedAt = headAt
+							}
+							// Another deploy landed on top of this one: there is no draft for the prompt
+							// to talk about, so say what happened instead.
+							if (version != null && head != null && version !== head) {
+								sendUserToast(`Version ${head} was deployed on top of yours (${version})`)
+							}
+						}}
+					/>
+				</div>
+			{/key}
+		</AppRenderTrustGate>
+	{/key}
+{/if}

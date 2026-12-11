@@ -1,4 +1,5 @@
 <script lang="ts">
+	import MarkupApprovalGate from '$lib/components/MarkupApprovalGate.svelte'
 	import { AppService, FlowService, type OpenFlow, type Script } from '$lib/gen'
 	import { roleCapabilities, userStore, workspaceStore } from '$lib/stores'
 	import { HOME_COLUMN_WIDTH } from '$lib/consts'
@@ -53,6 +54,7 @@
 	import { onDestroy, onMount, untrack } from 'svelte'
 	import { homeSnapshotShown, releaseHomeSnapshot, watchHomeForSnapshot } from '$lib/homeSnapshot'
 	import OperatorTour from '$lib/components/tutorials/OperatorTour.svelte'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 	import {
 		hasSeenOperatorTour,
 		TOUR_PARAM,
@@ -320,6 +322,7 @@
 
 			<Button
 				href="/apps/add?hub={appViewerApp?.app?.id}"
+				onClick={() => consentToSeed(seedKey('hub', appViewerApp?.app?.id ?? ''))}
 				startIcon={{ icon: GitFork }}
 				variant="accent"
 				disabled={appViewerApp == undefined}
@@ -331,27 +334,37 @@
 
 		{#if appViewerApp?.app}
 			<div class="p-4">
-				{#await import('$lib/components/apps/editor/AppPreview.svelte')}
-					<Loader2 class="animate-spin" />
-				{:then Module}
-					<Module.default
-						app={appViewerApp?.app?.value}
-						appPath="''"
-						{breakpoint}
-						policy={{}}
-						workspace="hub"
-						isEditor={false}
-						context={{
-							username: $userStore?.username ?? 'anonymous',
-							email: $userStore?.email ?? 'anonymous',
-							groups: $userStore?.groups ?? []
-						}}
-						summary={appViewerApp?.app.summary ?? ''}
-						noBackend
-						replaceStateFn={(path) => replaceState(path, page.state)}
-						gotoFn={(path, opt) => goto(path, opt)}
-					/>
-				{/await}
+				<!-- Keyed so each Hub app asks again: its expressions run in this page. -->
+				{#key appViewerApp.app.id}
+					<MarkupApprovalGate title="This Hub app has not run" approveLabel="Preview the app">
+						{#snippet message()}
+							<p>
+								Previewing it runs code written by its Hub author in this page, with your session.
+							</p>
+						{/snippet}
+						{#await import('$lib/components/apps/editor/AppPreview.svelte')}
+							<Loader2 class="animate-spin" />
+						{:then Module}
+							<Module.default
+								app={appViewerApp?.app?.value}
+								appPath="''"
+								{breakpoint}
+								policy={{}}
+								workspace="hub"
+								isEditor={false}
+								context={{
+									username: $userStore?.username ?? 'anonymous',
+									email: $userStore?.email ?? 'anonymous',
+									groups: $userStore?.groups ?? []
+								}}
+								summary={appViewerApp?.app.summary ?? ''}
+								noBackend
+								replaceStateFn={(path) => replaceState(path, page.state)}
+								gotoFn={(path, opt) => goto(path, opt)}
+							/>
+						{/await}
+					</MarkupApprovalGate>
+				{/key}
 			</div>
 		{/if}
 	</DrawerContent>

@@ -29,11 +29,16 @@
 	import { page } from '$app/state'
 	import { onDestroy, onMount, setContext, type Snippet } from 'svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
-	import { goto } from '$app/navigation'
-	import { parseHttpUrl, toSameOriginRelativePath } from '$lib/navigationTarget'
+	import { APP_VIEW_PREFIXES, appNavigationTarget } from '$lib/components/apps/appNavigation'
+	import {
+		applyRawAppStorageOp,
+		rawAppStorageKey,
+		readRawAppStorage
+	} from '$lib/components/raw_apps/rawAppStorage'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
 	import { APP_TRUSTED_CONTEXT_KEY, EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
 	import { isOpaqueOrigin } from '../markupTrust'
+	import { hasStoredAppTrust, storeAppTrust } from '../appTrust'
 	import { loadAppPreview } from './loadAppPreview'
 	import { dropPrefetched, loadAppCss, type EmbedTokenOpts } from './publicAppApi'
 	import {
@@ -349,15 +354,8 @@
 	// inherit the previous viewer's answer.
 	let trusted: string | undefined = $state(undefined)
 	let isolated = false
-	function trustKey(): string {
-		return `wm_app_trust:${viewerEmail}:${workspaceId ?? ''}:${appPath ?? ''}`
-	}
 	function hasStoredTrust(version: number): boolean {
-		try {
-			return localStorage.getItem(trustKey()) === String(version)
-		} catch (_) {
-			return false
-		}
+		return hasStoredAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', version)
 	}
 	setContext(APP_TRUSTED_CONTEXT_KEY, {
 		get value() {
@@ -569,9 +567,7 @@
 	function onTrustContinue() {
 		if (!trustPrompt) return
 		trusted = `${viewerEmail}:${trustPrompt.version}`
-		try {
-			localStorage.setItem(trustKey(), String(trustPrompt.version))
-		} catch (_) {}
+		storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt.version)
 		initEmbedder()
 	}
 
@@ -594,23 +590,10 @@
 	// so one sandboxed app cannot read or clobber another's storage. Updated with
 	// per-key ops so concurrent frames of the same app merge instead of clobbering.
 	function lsKey(): string {
-		return `wm_apps_localstorage:${workspaceId ?? ''}:${appPath ?? ''}`
+		return rawAppStorageKey(workspaceId ?? '', appPath ?? '')
 	}
 	function readSharedLs(): Record<string, string> {
-		try {
-			return JSON.parse(localStorage.getItem(lsKey()) || '{}')
-		} catch (_) {
-			return {}
-		}
-	}
-	function applyLsOp(d: any) {
-		const s = readSharedLs()
-		if (d.op === 'set') s[d.key] = String(d.value)
-		else if (d.op === 'remove') delete s[d.key]
-		else if (d.op === 'clear') for (const k in s) delete s[k]
-		try {
-			localStorage.setItem(lsKey(), JSON.stringify(s))
-		} catch (_) {}
+		return readRawAppStorage(lsKey())
 	}
 
 	function handleEmbedderMessage(e: MessageEvent) {
@@ -625,7 +608,7 @@
 		} else if (e.data?.type === 'wm_ls_req') {
 			iframeEl?.contentWindow?.postMessage({ type: 'wm_ls_hydrate', data: readSharedLs() }, '*')
 		} else if (e.data?.type === 'wm_ls_op') {
-			applyLsOp(e.data)
+			applyRawAppStorageOp(lsKey(), e.data)
 		} else if (e.data?.type === 'wm_embed_hash') {
 			// Mirror the viewer's in-app hash + query onto our own URL (shareable
 			// deep links). Keep our pathname (an app can't rewrite the address bar
@@ -646,20 +629,32 @@
 			}
 		} else if (e.data?.type === 'wm_embed_navigate') {
 			// App-initiated same-window navigation (navbar app items, frontend-script
-			// `goto`, button `gotoUrl`): this page navigates itself, exactly like when
-			// the app ran on it pre-sandbox. Same-origin paths use SPA navigation;
-			// full http(s) URLs do a real load (pre-sandbox apps could already do
-			// this via window.location, so it grants nothing new). Everything else —
-			// javascript:, data:, protocol-relative `//host`, and this instance's own
-			// `/api/` routes, which this page would reach as a same-origin request — is
-			// rejected.
+			// `goto`, button `gotoUrl`, plain links), honoured only on a user activation.
+			// Within this instance it goes only to another app's view: any other page here
+			// (an editor, settings, OAuth) would run with the viewer's session on a request
+			// the app's code made. Other http(s) sites load in place.
 			const href = typeof e.data.href === 'string' ? e.data.href : ''
-			if (href.startsWith('/')) {
-				const path = toSameOriginRelativePath(href)
-				if (path) goto(path)
-			} else if (/^https?:\/\//i.test(href)) {
-				const url = parseHttpUrl(href)
-				if (url) window.location.href = url.href
+			// Sticky, not transient, activation: a button's `gotoUrl` runs once its job is done,
+			// often after the few seconds a transient activation lasts.
+			if (navigator.userActivation && !navigator.userActivation.hasBeenActive) {
+				console.warn(
+					`This app asked to navigate to ${href.slice(0, 200)} before any click; it was not followed. ` +
+						'An app navigates this page only once the user has interacted with it.'
+				)
+				return
+			}
+			const target = appNavigationTarget(href, window.location.origin)
+			if (target) {
+				// A page load, never client-side routing: the server decides which pages each host
+				// serves (the public app domain refuses the product's own), and routing from one app
+				// page to another keeps the first app mounted.
+				window.location.href = target.href
+			} else {
+				console.warn(
+					`This app asked to navigate to ${href.slice(0, 200)}; it was not followed. In this page an ` +
+						`app navigates only to app views (${APP_VIEW_PREFIXES.join(', ')}) and http(s) URLs. ` +
+						'Open other pages in a new tab, with a link whose target is "_blank".'
+				)
 			}
 		}
 	}
@@ -742,7 +737,7 @@
 			src={buildViewerUrl()}
 			title="App"
 			style="display: block; width: 100%; height: 100%; border: 0"
-			sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-top-navigation"
+			sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
 			allow="clipboard-read; clipboard-write; fullscreen"
 			referrerpolicy="no-referrer"
 		></iframe>
