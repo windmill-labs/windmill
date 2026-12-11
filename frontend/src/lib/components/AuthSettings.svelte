@@ -136,6 +136,28 @@
 		...windmillBuiltinsWithSandbox.map((n) => `${n}_sandbox`),
 		...windmillBuiltinsTemplated
 	]
+	// Keys the SSO section renders with its own tile. An SSO entry shares its `oauths` key
+	// with the connect list, so one that is not also a connect provider must stay out of
+	// that list: shown there it reads as a broken custom provider, and removing it deletes
+	// the SSO login.
+	const ssoTileKeys = [
+		'authelia',
+		'authentik',
+		'google',
+		'microsoft',
+		'github',
+		'gitlab',
+		'jumpcloud',
+		'okta',
+		'auth0',
+		'keycloak',
+		'slack',
+		'kanidm',
+		'zitadel',
+		'nextcloud',
+		'pocketid'
+	]
+	const ssoOnlyKeys = ssoTileKeys.filter((k) => !windmillBuiltins.includes(k))
 
 	/** Resolve a `<name>_sandbox` key to its parent registry entry (sandbox
 	 * variants inherit the parent's grant_types), matching the connect dialog. */
@@ -452,7 +474,7 @@
 				<ZitadelSetting bind:value={oauths['zitadel']} />
 				<NextcloudSetting bind:value={oauths['nextcloud']} {baseUrl} />
 				{#each Object.keys(oauths) as k}
-					{#if !['authelia', 'authentik', 'google', 'microsoft', 'github', 'gitlab', 'jumpcloud', 'okta', 'auth0', 'keycloak', 'slack', 'kanidm', 'zitadel', 'nextcloud', 'pocketid'].includes(k) && oauths[k] && 'login_config' in oauths[k]}
+					{#if !ssoTileKeys.includes(k) && oauths[k] && 'login_config' in oauths[k]}
 						{#if oauths[k]}
 							<div class="flex flex-col gap-2 pb-4">
 								<div class="flex flex-row items-center gap-2">
@@ -556,7 +578,7 @@
 			<div class="h-6"></div>
 
 			{#each Object.keys(oauths) as k}
-				{#if oauths[k] && !(oauths[k] && 'login_config' in oauths[k])}
+				{#if oauths[k] && !('login_config' in oauths[k]) && !ssoOnlyKeys.includes(k)}
 					<!-- 'teams' is the pre-rename key of ms_teams, kept for rolling upgrades -->
 					{#if !['slack', 'ms_teams', 'teams'].includes(k) && oauths[k]}
 						{@const IconComponent = getOAuthProviderIcon(k) as any}
