@@ -16678,6 +16678,7 @@ dependencies = [
  "mail-send",
  "memchr",
  "native-tls",
+ "nix 0.27.1",
  "once_cell",
  "openidconnect",
  "opentelemetry 0.30.0",

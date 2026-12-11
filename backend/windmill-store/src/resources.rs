@@ -4405,7 +4405,7 @@ async fn get_git_ssh_cmd(
 /// Run a git remote probe with a hard per-command deadline. The auto-pull poller
 /// walks every repository sequentially in one monitor pass, so a single
 /// unresponsive remote must not stall the whole pass (or leave a hung child
-/// process behind — `kill_on_drop` reaps it when the timeout fires).
+/// process behind — `output_with_timeout` kills and reaps its whole process group).
 const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `git` command for a remote probe, with HTTP redirects disabled. `validate_git_url`
@@ -4504,13 +4504,13 @@ where
     })
 }
 
-async fn run_git_probe(mut git_cmd: Command, what: &str) -> Result<std::process::Output> {
-    git_cmd.kill_on_drop(true);
-    match tokio::time::timeout(GIT_PROBE_TIMEOUT, git_cmd.output()).await {
-        Ok(output) => {
-            output.map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))
-        }
-        Err(_) => Err(Error::internal_err(format!(
+async fn run_git_probe(git_cmd: Command, what: &str) -> Result<std::process::Output> {
+    match windmill_common::child_process::output_with_timeout(git_cmd, GIT_PROBE_TIMEOUT)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))?
+    {
+        Some(output) => Ok(output),
+        None => Err(Error::internal_err(format!(
             "git {} timed out after {}s",
             what,
             GIT_PROBE_TIMEOUT.as_secs()
