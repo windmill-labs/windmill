@@ -73,6 +73,15 @@ pub fn filter_schema_by_input_transforms(
         .context("Failed to parse schema JSON")
         .map_err(|e| Error::ExecutionErr(e.to_string()))?;
 
+    // A script deployed through the API may store a schema without a top-level `type`,
+    // and Anthropic refuses the whole request when a tool's input schema lacks it.
+    match schema_value.as_object_mut() {
+        Some(obj) => {
+            obj.entry("type").or_insert_with(|| "object".into());
+        }
+        None => schema_value = serde_json::json!({ "type": "object", "properties": {} }),
+    }
+
     // Collect keys to remove (parameters with completed input transforms)
     let keys_to_remove: HashSet<String> = input_transforms
         .iter()
@@ -892,5 +901,17 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(filtered.get()).unwrap();
         let remaining: Vec<&String> = value["properties"].as_object().unwrap().keys().collect();
         assert_eq!(remaining, ["b", "d", "e", "g", "h"]);
+    }
+
+    #[test]
+    fn a_tool_schema_without_a_type_is_sent_as_an_object() {
+        let schema = RawValue::from_string(
+            r#"{"properties":{"event":{"type":"string"}},"required":["event"]}"#.to_string(),
+        )
+        .unwrap();
+        let filtered = filter_schema_by_input_transforms(schema, &HashMap::new()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(filtered.get()).unwrap();
+        assert_eq!(value["type"], "object");
+        assert_eq!(value["required"], serde_json::json!(["event"]));
     }
 }
