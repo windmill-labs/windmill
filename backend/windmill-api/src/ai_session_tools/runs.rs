@@ -1968,6 +1968,20 @@ async fn list_pending_approvals(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     Ok(pretty(&out))
 }
 
+/// An approval step's form as the approval page reads it: a flow step's `resume_form` nests the
+/// schema under `schema`, and a workflow as code may give the field map alone, with no
+/// `properties`, which would otherwise read as a step without a form.
+fn approval_form(form_schema: &Value) -> Value {
+    let raw = form_schema.get("schema").unwrap_or(form_schema);
+    match raw.as_object() {
+        Some(fields) if !fields.is_empty() && !fields.contains_key("properties") => json!({
+            "properties": raw,
+            "order": fields.keys().collect::<Vec<_>>(),
+        }),
+        _ => raw.clone(),
+    }
+}
+
 async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     let id = str_arg(args, "id")?;
     let approved = args
@@ -1993,11 +2007,7 @@ async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             "You cannot approve or deny run {id}: its approval step limits who may answer it."
         ));
     }
-    // A flow step's form is its `resume_form`, which nests the schema; a workflow as code
-    // hands over the schema itself.
-    let form = info["form_schema"]
-        .get("schema")
-        .unwrap_or(&info["form_schema"]);
+    let form = &approval_form(&info["form_schema"]);
     let has_form = form["properties"]
         .as_object()
         .is_some_and(|p| !p.is_empty());
@@ -3955,6 +3965,20 @@ fn step_result(response: &Value, step: &str, images: Option<&ImageNote>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A workflow as code may hand over its form as a bare field map: read as a schema with no
+    // `properties`, it would be approved past with empty values.
+    #[test]
+    fn approval_form_reads_every_shape_the_approval_page_does() {
+        let fields = json!({ "budget": { "type": "number" } });
+        let as_form = json!({ "properties": fields, "order": ["budget"] });
+        assert_eq!(approval_form(&fields), as_form);
+        assert_eq!(approval_form(&json!({ "schema": fields })), as_form);
+        let flow = json!({ "schema": { "properties": fields, "required": ["budget"] } });
+        assert_eq!(approval_form(&flow), flow["schema"]);
+        assert_eq!(approval_form(&Value::Null), Value::Null);
+        assert_eq!(approval_form(&json!({})), json!({}));
+    }
 
     // The text is all a client that draws no card shows of a run: it must carry the outcome
     // and the link, and a running run must not invite the model to poll by showing it again.
