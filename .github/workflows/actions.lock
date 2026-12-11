@@ -90,7 +90,7 @@ workflows:
         - 'depot/setup-action@v1.7.2'
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
-        - 'sigstore/cosign-installer@v4.1.2'
+        - 'sigstore/cosign-installer@v4.1.4'
     '.github/workflows/build_windows_worker_.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'
@@ -142,6 +142,7 @@ workflows:
         - 'reggionick/s3-deploy@v4.0.0'
         - 'shrink/actions-docker-extract@v3.1.0'
         - 'sigstore/cosign-installer@v4.1.2'
+        - 'sigstore/cosign-installer@v4.1.4'
         - 'softprops/action-gh-release@v2.6.2'
     '.github/workflows/frontend-check.yml':
         - 'actions/checkout@v4.4.0'
@@ -201,6 +202,7 @@ workflows:
         - 'github/codeql-action@v4.39.3'
         - 'oven-sh/setup-bun@v2.2.0'
         - 'sigstore/cosign-installer@v4.1.2'
+        - 'sigstore/cosign-installer@v4.1.4'
         - 'softprops/action-gh-release@v2.6.2'
     '.github/workflows/publish_windows_worker.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
@@ -467,6 +469,11 @@ dependencies:
     'sigstore/cosign-installer@v4.1.2':
         ref: 'v4.1.2'
         commit: 'sha1-6f9f17788090df1f26f669e9d70d6ae9567deba6'
+        owner_id: 71096353
+        repo_id: 351211695
+    'sigstore/cosign-installer@v4.1.4':
+        ref: 'v4.1.4'
+        commit: 'sha1-881c63bd87e38389154debd8331404ce7ca8a3ab'
         owner_id: 71096353
         repo_id: 351211695
     'softprops/action-gh-release@v2.6.2':
