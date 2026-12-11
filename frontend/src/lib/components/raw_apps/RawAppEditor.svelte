@@ -67,6 +67,7 @@
 	import { rawAppLintStore } from './lintStore'
 	import { dbSchemas, userStore } from '$lib/stores'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
+	import { bundleRawAppDraft } from '$lib/components/copilot/chat/global/rawAppBundlerBridge'
 	import { useActingUser } from '$lib/actingUser.svelte'
 	import { appPreviewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
 	import RawAppSdkConsent from './RawAppSdkConsent.svelte'
@@ -2067,7 +2068,39 @@ addEventListener('message', function (e) {
 	let getBundleResolve: (({ css, js }: { css: string; js: string }) => void) | undefined = undefined
 	let getBundleReject: ((reason: Error) => void) | undefined = undefined
 
-	async function getBundle(): Promise<{ css: string; js: string }> {
+	type DeployBundle = { css: string; js: string; files?: Record<string, string> }
+	let bundleRequest: Promise<DeployBundle> | undefined = undefined
+	// Shared: a second deploy started before the first gets its bundle would otherwise
+	// take over `getBundleResolve`, leaving the first one pending forever.
+	function getBundle(): Promise<DeployBundle> {
+		bundleRequest ??= requestBundle().finally(() => (bundleRequest = undefined))
+		return bundleRequest
+	}
+
+	async function requestBundle(): Promise<DeployBundle> {
+		// The UI Builder answers `getBundle` at once with whatever it holds, which has no JS
+		// until its first build lands, and it does not report whether a failed build will be
+		// retried (a new app's first build runs before its own packages are installed). A
+		// one-shot bundle of the current files answers with exactly one result or error.
+		if (!lastBuild?.js && opWorkspace) {
+			sendUserToast('Building the app before deploying…')
+			// Returned with the bundle so the deploy stores the source it was built from: an
+			// edit made during the build reaches `files` before the deploy reads them.
+			const bundledFiles = $state.snapshot(files)
+			try {
+				const bundle = await bundleRawAppDraft({
+					workspace: opWorkspace,
+					files: bundledFiles,
+					sharedUiFiles: sharedUiLoaded ? $state.snapshot(sharedUiFiles) : undefined,
+					bundlerType
+				})
+				return { ...bundle, files: bundledFiles }
+			} catch (e) {
+				throw new Error(
+					`The app build failed, so there is nothing to deploy:\n${e instanceof Error ? e.message : String(e)}`
+				)
+			}
+		}
 		return new Promise((resolve, reject) => {
 			getBundleResolve = resolve
 			getBundleReject = reject
