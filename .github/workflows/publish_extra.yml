@@ -254,7 +254,7 @@ jobs:
             scan/${{ matrix.image }}.trivy.json
             scan/${{ matrix.image }}.cves.txt
 
-      - uses: sigstore/cosign-installer@v4.1.2
+      - uses: sigstore/cosign-installer@v4.1.4
         with:
           cosign-release: "v2.6.5"
 
