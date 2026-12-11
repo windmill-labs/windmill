@@ -11,6 +11,7 @@
 	import VariablePicker from './VariablePicker.svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
+	import Toggle from './Toggle.svelte'
 	import { getResourceTypes } from './resourceTypesStore'
 	import ArgInput from './ArgInput.svelte'
 	import { createEventDispatcher, untrack } from 'svelte'
@@ -31,6 +32,8 @@
 	interface Props {
 		schema: Schema | any
 		hiddenArgs?: string[]
+		/** Puts empty `deprecated` fields behind a toggle. A field holding a value always shows. */
+		collapseDeprecated?: boolean
 		schemaFieldTooltip?: Record<string, string>
 		/** Per-field warning, shown on hover of a warning icon next to the field name. */
 		schemaFieldWarnings?: Record<string, string>
@@ -87,6 +90,7 @@
 	let {
 		schema = $bindable(),
 		hiddenArgs = [],
+		collapseDeprecated = false,
 		schemaFieldTooltip = {},
 		schemaFieldWarnings = {},
 		args = $bindable(undefined),
@@ -218,6 +222,18 @@
 	}
 
 	let hidden: Record<string, boolean> = $state({})
+
+	let showDeprecated = $state(false)
+	let emptyDeprecated = $derived(
+		collapseDeprecated
+			? keys.filter(
+					(k) =>
+						schema?.properties?.[k]?.deprecated === true &&
+						[undefined, null, ''].includes(args?.[k])
+				)
+			: []
+	)
+	let collapsedArgs = $derived(showDeprecated ? [] : emptyDeprecated)
 	let fields = $derived(items ?? keys.map((x) => ({ id: x, value: x })))
 
 	function handleHiddenFields(schema: Schema | any, args: Record<string, any>) {
@@ -327,7 +343,7 @@
 				innerClass="w-full"
 			>
 				<!-- svelte-ignore a11y_click_events_have_key_events -->
-				{#if !hiddenArgs.includes(argName) && keys.includes(argName)}
+				{#if !hiddenArgs.includes(argName) && !collapsedArgs.includes(argName) && keys.includes(argName)}
 					{#if typeof diff[argName] === 'object' && diff[argName].oldSchema}
 						{@const formerProperty = diff[argName].oldSchema}
 						<div class="px-2">
@@ -508,6 +524,13 @@
 		<div class="text-secondary text-xs">No inputs</div>
 	{/if}
 </div>
+{#if emptyDeprecated.length > 0}
+	<Toggle
+		size="xs"
+		bind:checked={showDeprecated}
+		options={{ right: `Show deprecated fields (${emptyDeprecated.length})` }}
+	/>
+{/if}
 {#if !noVariablePicker}
 	<VariablePicker
 		bind:itemPicker
