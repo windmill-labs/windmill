@@ -224,15 +224,23 @@
 	let hidden: Record<string, boolean> = $state({})
 
 	let showDeprecated = $state(false)
-	let emptyDeprecated = $derived(
+	const isEmptyArg = (k: string) => [undefined, null, ''].includes(args?.[k])
+	// Recorded once per schema, and a field leaves it for good once it holds a value: re-deriving
+	// it from `args` would hide a field the moment the user clears it.
+	let emptyDeprecated: string[] = $state([])
+	$effect.pre(() => {
+		keys
 		collapseDeprecated
-			? keys.filter(
-					(k) =>
-						schema?.properties?.[k]?.deprecated === true &&
-						[undefined, null, ''].includes(args?.[k])
-				)
-			: []
-	)
+		untrack(() => {
+			emptyDeprecated = collapseDeprecated
+				? keys.filter((k) => schema?.properties?.[k]?.deprecated === true && isEmptyArg(k))
+				: []
+		})
+	})
+	$effect.pre(() => {
+		const stillEmpty = emptyDeprecated.filter(isEmptyArg)
+		if (stillEmpty.length !== emptyDeprecated.length) emptyDeprecated = stillEmpty
+	})
 	let collapsedArgs = $derived(showDeprecated ? [] : emptyDeprecated)
 	let fields = $derived(items ?? keys.map((x) => ({ id: x, value: x })))
 
