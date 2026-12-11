@@ -79,8 +79,8 @@ version not approved or not on the Hub, or the Hub unreachable or too old to ans
 allows nothing refuses without asking. Hub flows stay code-only. The UI offers less than the server
 allows: the flow step "+" menu, trigger script, error handler, AI agent tool, "Use pre-made …
 script", app runnable and schedule pickers offer the Hub scripts the role allows
-(`frontend/src/lib/hubPicks.ts`), while the AI chat (MCP instructions included) and the pickers
-that copy a script's code still follow `code` alone. Those pickers send the
+(`frontend/src/lib/hubPicks.ts`), while the pickers that copy a script's code still follow `code`
+alone. Those pickers send the
 role's list as `allowed` to both sources they list from, which apply it before cutting their
 results, so scripts the role cannot use never push out the ones it can. A list longer than its inverse
 over the Hub's integrations (`*` at write, the others at their own level) is sent inverted
@@ -92,6 +92,13 @@ of the Hub's search index, pulled at startup and then every `HUB_EMBEDDINGS_PULL
 (a day by default), so it trails the Hub: it can offer a script the Hub no longer flags
 read-only, which the save then refuses, and it lists nothing in an integration allowed at Read
 until a pull brings the flags.
+
+The AI chat and the MCP server's `search_hub_scripts`, and the example scripts of
+`get_hub_integration`, also return only the scripts the role allows (with `HubAllowance::allows` on
+the server, `hubPicks` in the flow, app and script chat modes), and their instructions tell such a
+role it may add those: the MCP access profile carries one bit for "allowed some integration", never
+the list. The server's browse of one integration sends the Hub only that integration's entry, so it
+needs no inversion; its typed search sends the list as set to Windmill's copy of the index.
 
 A save resolves the rule before opening its transaction (`HubNaming::resolve`: the caller's role,
 what it allows and the Hub's answer for every Hub path the save may name) and only decides inside it

@@ -230,6 +230,13 @@ async function seedUser(
   if (profile?.operator && profile.operatorSettings) {
     await api("POST", "workspaces/operator_settings", profile.operatorSettings);
   }
+  if (profile?.operator && profile.hub) {
+    const { overrides } = await api("GET", "workspaces/roles");
+    await api("POST", "workspaces/role_overrides", {
+      ...overrides,
+      operator: { ...overrides?.operator, hub: profile.hub },
+    });
+  }
   for (const folder of readable) {
     await api("POST", "folders/create", {
       name: folder,

@@ -92,6 +92,7 @@ impl WindmillBackend {
         let access = self.session_access(auth, w_id, access).await?;
         Ok(session::Ctx::new(
             auth,
+            &self.db,
             w_id,
             &self.base_internal_url,
             session::access(access),

@@ -278,6 +278,7 @@ pub(crate) struct ToolImage {
 /// The caller, and the API reached as them.
 pub(crate) struct Ctx<'a> {
     pub auth: &'a ApiAuthed,
+    pub db: &'a windmill_common::DB,
     pub w_id: &'a str,
     pub base_internal_url: &'a str,
     pub access: SessionAccess,
@@ -301,12 +302,14 @@ pub(crate) struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     pub(crate) fn new(
         auth: &'a ApiAuthed,
+        db: &'a windmill_common::DB,
         w_id: &'a str,
         base_internal_url: &'a str,
         access: SessionAccess,
     ) -> Self {
         Ctx {
             auth,
+            db,
             w_id,
             base_internal_url,
             access,

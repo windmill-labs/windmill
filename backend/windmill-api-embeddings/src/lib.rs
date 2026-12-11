@@ -79,18 +79,13 @@ struct ScriptFilter {
 #[cfg(feature = "embedding")]
 impl ScriptFilter {
     fn admits(&self, metadata: &HashMap<String, String>) -> bool {
-        use windmill_common::roles::HubAccess;
         let field = |k: &str| metadata.get(k).map(String::as_str);
         self.kind
             .as_deref()
             .is_none_or(|k| field("kind") == Some(k))
             && self.app.as_deref().is_none_or(|a| field("app") == Some(a))
             && self.allowed.as_ref().is_none_or(|allowed| {
-                match field("app").and_then(|a| allowed.get(&a.to_lowercase())) {
-                    Some(HubAccess::Write) => true,
-                    Some(HubAccess::Read) => field("read_only") == Some("true"),
-                    Some(HubAccess::None) | None => false,
-                }
+                field("app").is_some_and(|a| allowed.allows(a, field("read_only") == Some("true")))
             })
     }
 }
