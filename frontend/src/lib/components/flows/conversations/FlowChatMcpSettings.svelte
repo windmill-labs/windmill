@@ -48,8 +48,9 @@
 	const paths = $derived((servers.current ?? []).map((s) => s.path))
 
 	// Each server's provider, cached across visits like the session chat's icons, and read for
-	// at most MAX_COLD_READS uncached servers per load, as that menu caps it. A server left unread
-	// stays in every tool's list rather than being hidden for want of a provider.
+	// at most MAX_COLD_READS uncached servers per load, as that menu caps it. A server whose
+	// provider is unknown (left unread, self-hosted, or a url held in a variable) stays in every
+	// tool's list: only a known different provider hides it.
 	const MAX_COLD_READS = 20
 	const keys = resource(
 		() => [workspace, servers.current] as const,
@@ -81,7 +82,7 @@
 		if (!provider) return paths
 		return paths.filter((p) => {
 			const key = keys.current?.[p]
-			return key === provider || key === undefined
+			return key === provider || !key
 		})
 	}
 

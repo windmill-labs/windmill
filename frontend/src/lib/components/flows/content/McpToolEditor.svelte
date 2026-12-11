@@ -151,12 +151,15 @@
 	// usually the author's own, which the people chatting cannot read.
 	$effect(() => {
 		const ws = opWs
-		const path = tool.value.input ? resourcePath?.replace(/^\$res:/, '') : undefined
+		const requested = resourcePath
+		const path = tool.value.input ? requested?.replace(/^\$res:/, '') : undefined
 		if (!ws || !path) return
 		void ResourceService.getResource({ workspace: ws, path })
 			.then((r) => {
 				const provider = providerKey((r.value as { url?: unknown } | undefined)?.url)
-				if (!tool.value.input || tool.value.resource_path !== resourcePath) return
+				// Compared to the path this read was for, so a slower read of a previous server
+				// cannot record that server's provider.
+				if (!tool.value.input || tool.value.resource_path !== requested || opWs !== ws) return
 				if (provider) {
 					if (tool.value.provider !== provider) tool.value.provider = provider
 				} else if (tool.value.provider !== undefined) {
