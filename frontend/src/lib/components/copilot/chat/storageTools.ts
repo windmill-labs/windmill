@@ -73,7 +73,9 @@ const queryS3TableSchema = z.object({
 	sort: z
 		.object({ column: z.string(), desc: z.boolean().optional() })
 		.optional()
-		.describe('Sort the matching rows by one column, ascending unless `desc` is true.'),
+		.describe(
+			'Sort the matching rows by one column, ascending unless `desc` is true. Without it, they come in file order, or sorted by the first column when you filter or search.'
+		),
 	offset: z
 		.number()
 		.int()

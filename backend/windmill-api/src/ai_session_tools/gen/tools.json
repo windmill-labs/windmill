@@ -2811,7 +2811,7 @@
 					}
 				},
 				"sort": {
-					"description": "Sort the matching rows by one column, ascending unless `desc` is true.",
+					"description": "Sort the matching rows by one column, ascending unless `desc` is true. Without it, they come in file order, or sorted by the first column when you filter or search.",
 					"type": "object",
 					"properties": {
 						"column": {
