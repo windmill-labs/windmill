@@ -454,6 +454,34 @@ pub struct AnthropicUsage {
     pub cache_read_input_tokens: Option<i32>,
 }
 
+impl AnthropicUsage {
+    /// Applies a `message_delta`'s usage field by field, so the prompt counts from
+    /// `message_start` survive a delta that only reports the completion.
+    pub fn merge_into(total: &mut Option<AnthropicUsage>, u: AnthropicUsage) {
+        match total {
+            Some(existing) => {
+                existing.input_tokens = u.input_tokens.or(existing.input_tokens);
+                existing.output_tokens = u.output_tokens.or(existing.output_tokens);
+                existing.cache_read_input_tokens = u
+                    .cache_read_input_tokens
+                    .or(existing.cache_read_input_tokens);
+                existing.cache_creation_input_tokens = u
+                    .cache_creation_input_tokens
+                    .or(existing.cache_creation_input_tokens);
+            }
+            None => *total = Some(u),
+        }
+    }
+
+    pub fn to_token_usage(self) -> TokenUsage {
+        TokenUsage::from_input_output(self.input_tokens, self.output_tokens)
+            .with_cache_beside_input(
+                self.cache_read_input_tokens,
+                self.cache_creation_input_tokens,
+            )
+    }
+}
+
 /// Anthropic SSE event structure
 #[derive(Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -743,21 +771,7 @@ impl SSEParser for AnthropicSSEParser {
                         self.complete = true;
                     }
                     if let Some(u) = usage {
-                        match &mut self.usage {
-                            // Field by field, so the prompt counts from `message_start`
-                            // survive a delta that only reports the completion.
-                            Some(existing) => {
-                                existing.input_tokens = u.input_tokens.or(existing.input_tokens);
-                                existing.output_tokens = u.output_tokens.or(existing.output_tokens);
-                                existing.cache_read_input_tokens = u
-                                    .cache_read_input_tokens
-                                    .or(existing.cache_read_input_tokens);
-                                existing.cache_creation_input_tokens = u
-                                    .cache_creation_input_tokens
-                                    .or(existing.cache_creation_input_tokens);
-                            }
-                            None => self.usage = Some(u),
-                        }
+                        AnthropicUsage::merge_into(&mut self.usage, u);
                     }
                 }
                 AnthropicSSEEvent::MessageStop {} => self.complete = true,

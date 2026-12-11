@@ -50,7 +50,10 @@ use windmill_ai::request_overrides::{
 };
 use windmill_ai::retry::{send_error, send_with_retries};
 use windmill_ai::types::{OpenAIContent, OpenAIMessage};
-use windmill_ai::usage::{record_token_usage, UsageKey, UsageTotals};
+use windmill_ai::usage::{
+    record_token_usage, rejects_stream_usage, usage_step, UsageFormat, UsageKey, UsageMeter,
+    UsageTotals,
+};
 use windmill_ai::vertex_workload_identity::{
     check_vertex_base_url, exchange_oidc_token, GcpAccessToken, VertexWorkloadIdentity,
 };
@@ -1637,7 +1640,7 @@ struct ListAIUsageQuery {
     days: Option<i32>,
     group_by: Option<String>,
     scope: Option<String>,
-    /// `chat` or `agent`; both when absent.
+    /// `chat`, `agent` or `script`; all when absent.
     source: Option<String>,
 }
 
@@ -1647,10 +1650,11 @@ struct ListAIUsageQuery {
 #[derive(Serialize)]
 struct AITokenUsageBucket {
     key: String,
-    /// `chat` or `agent`: grouped by agent, a chat row has no step.
+    /// `chat`, `agent` or `script`: grouped by agent, a chat row has no step.
     source: String,
     /// Grouped by agent, the key is the step and this the saved agent it ran as, empty for an
-    /// inline step. Empty for every other grouping.
+    /// inline step. A script's call carries its runnable instead (`script:<path>`, `app:<path>`),
+    /// empty for an inline one. Empty for every other grouping.
     agent: String,
     provider: String,
     model: String,
@@ -1698,7 +1702,10 @@ async fn list_ai_usage(
     // lives only in the browser that made it, so a bucket keyed on one is a label
     // nobody can resolve. `session_id` is still stored, at the grain the client
     // batches on, should sessions ever gain a server-side name.
-    if !matches!(query.source.as_deref(), None | Some("chat" | "agent")) {
+    if !matches!(
+        query.source.as_deref(),
+        None | Some("chat" | "agent" | "script")
+    ) {
         return Err(Error::BadRequest("Unsupported source".to_string()));
     }
     if !matches!(group_by, "day" | "user" | "model" | "agent") {
@@ -2136,6 +2143,287 @@ fn forwarded_response_headers(upstream: &http::HeaderMap) -> http::HeaderMap {
         .collect()
 }
 
+/// The job a call on the workspace models was made from, as `script_usage_line` reads it.
+#[derive(Debug, Default)]
+struct UsageJob {
+    kind: String,
+    path: Option<String>,
+    flow_step_id: Option<String>,
+    /// The app whose runnable the job is.
+    app: Option<String>,
+    parent: Option<UsageParent>,
+}
+
+#[derive(Debug)]
+struct UsageParent {
+    id: uuid::Uuid,
+    kind: String,
+    path: Option<String>,
+    parent_job: Option<uuid::Uuid>,
+    /// Whether this is a sub-agent: a tool of the agent `parent_job`, whose flow is
+    /// `grandparent_job`.
+    parent_is_agent: bool,
+    grandparent_job: Option<uuid::Uuid>,
+}
+
+/// Where a script's call is filed in the AI usage (`UsageKey::step`), the job whose loop and
+/// branch segments `usage_step` strips from it, and what it ran as (`UsageKey::agent`). `None`
+/// for an AI agent or decision step, whose calls the worker records.
+fn script_usage_line(job: &UsageJob) -> Option<(String, Option<uuid::Uuid>, String)> {
+    const NO_PATH: &str = "tmp/main";
+    if job.kind == "aiagent" {
+        return None;
+    }
+    let path = job.path.as_deref().unwrap_or(NO_PATH);
+    if let Some(app) = &job.app {
+        return Some((path.to_string(), None, format!("app:{app}")));
+    }
+    let saved = |saved: bool| saved.then(|| format!("script:{path}")).unwrap_or_default();
+    match (&job.parent, &job.flow_step_id) {
+        // A tool's calls are its agent step's, as a nested agent tool's are.
+        (Some(agent), _) if agent.kind == "aiagent" => {
+            // From the agent job, as the worker files the agent's own spend: a tool's own path
+            // is its saved script's, or one its inline script names, as often as it is generated.
+            let caller = agent.path.as_deref().unwrap_or(NO_PATH);
+            // A sub-agent's spend is filed under the step calling it, so its tools' is too.
+            let (caller, flow_job) = if agent.parent_is_agent {
+                let outer = caller.rsplit_once("/tools/");
+                (
+                    outer.map_or(caller, |(outer, _)| outer),
+                    agent.grandparent_job,
+                )
+            } else {
+                (caller, agent.parent_job)
+            };
+            Some((caller.to_string(), flow_job, saved(job.kind == "script")))
+        }
+        (Some(flow), Some(step_id))
+            if matches!(flow.kind.as_str(), "flow" | "flowpreview" | "flownode") =>
+        {
+            let flow_path = flow.path.as_deref().unwrap_or(NO_PATH);
+            Some((
+                format!("{flow_path}/{step_id}"),
+                Some(flow.id),
+                saved(job.kind == "script"),
+            ))
+        }
+        _ if job.kind == "script" => Some((path.to_string(), None, saved(true))),
+        // A test run in an editor: its path may name no saved script, as an app runnable's does.
+        _ => Some((NO_PATH.to_string(), None, String::new())),
+    }
+}
+
+/// What a script's call is recorded under, or `None` when the call is not a script's.
+async fn script_usage(
+    db: &DB,
+    w_id: &str,
+    email: &str,
+    job_id: uuid::Uuid,
+    provider: &AIProvider,
+    model: String,
+    ai_path: &str,
+) -> Option<ScriptUsage> {
+    let row = sqlx::query!(
+        r#"SELECT j.kind::text AS "kind!", j.runnable_path, j.flow_step_id,
+            CASE WHEN j.trigger_kind = 'app' THEN j.trigger END AS app,
+            p.id AS "parent_id?", p.kind::text AS parent_kind, p.runnable_path AS "parent_path?",
+            p.parent_job AS "grandparent?", COALESCE(g.kind = 'aiagent', false) AS "parent_is_agent!",
+            g.parent_job AS "great_grandparent?"
+        FROM v2_job j LEFT JOIN v2_job p ON p.id = j.parent_job
+            LEFT JOIN v2_job g ON g.id = p.parent_job
+        WHERE j.id = $1 AND j.workspace_id = $2"#,
+        job_id,
+        w_id,
+    )
+    .fetch_optional(db)
+    .await
+    .inspect_err(|e| tracing::error!("Failed to read job {job_id} for its AI usage: {e}"))
+    .ok()??;
+    let job = UsageJob {
+        kind: row.kind,
+        path: row.runnable_path,
+        flow_step_id: row.flow_step_id,
+        app: row.app,
+        parent: row.parent_id.map(|id| UsageParent {
+            id,
+            kind: row.parent_kind.unwrap_or_default(),
+            path: row.parent_path,
+            parent_job: row.grandparent,
+            parent_is_agent: row.parent_is_agent,
+            grandparent_job: row.great_grandparent,
+        }),
+    };
+    let (step, flow_job, agent) = script_usage_line(&job)?;
+    let step = match flow_job {
+        Some(flow_job) => usage_step(db, &step, flow_job).await,
+        None => step,
+    };
+    let provider = serde_json::to_value(provider)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))?;
+    Some(ScriptUsage {
+        db: db.clone(),
+        w_id: w_id.to_string(),
+        email: email.to_string(),
+        key: UsageKey { provider, model, step, agent, ..Default::default() },
+        meter: UsageMeter::new(UsageFormat::of_path(ai_path)),
+        json: Some(Vec::new()),
+    })
+}
+
+/// A script's call, recorded when its response is dropped: a script that stops reading
+/// mid-stream has still spent what the stream reported so far.
+struct ScriptUsage {
+    db: DB,
+    w_id: String,
+    email: String,
+    key: UsageKey,
+    meter: UsageMeter,
+    /// A JSON response read so far, `None` past `MAX_METERED_JSON_BYTES`. Read only here: a
+    /// response with a `content-length` stops being polled once it is sent, never at its end.
+    json: Option<Vec<u8>>,
+}
+
+impl Drop for ScriptUsage {
+    fn drop(&mut self) {
+        if let Some(json) = self.json.take() {
+            self.meter.read(&String::from_utf8_lossy(&json));
+        }
+        let Some(usage) = self.meter.usage() else {
+            return;
+        };
+        let key = std::mem::take(&mut self.key);
+        let totals = usage.billed(1);
+        if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
+            return;
+        }
+        let (db, w_id, email) = (self.db.clone(), self.w_id.clone(), self.email.clone());
+        tokio::spawn(async move {
+            let rows = HashMap::from([(key, totals)]);
+            if let Err(e) = record_token_usage(&db, &w_id, &email, "script", rows).await {
+                tracing::error!("Failed to record a script's AI usage in {w_id}: {e}");
+            }
+        });
+    }
+}
+
+/// The body with `stream_options.include_usage` set, for a chat completions stream whose caller
+/// left it unset: without it the stream reports no usage.
+fn with_stream_usage(body: &Bytes) -> Option<Bytes> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let request = value.as_object_mut()?;
+    if request.get("stream") != Some(&serde_json::Value::Bool(true)) {
+        return None;
+    }
+    let options = request
+        .entry("stream_options")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()?;
+    if options.contains_key("include_usage") {
+        return None;
+    }
+    options.insert("include_usage".to_string(), serde_json::Value::Bool(true));
+    serde_json::to_vec(&value).ok().map(Bytes::from)
+}
+
+/// A response's bytes are read for its usage only up to this size.
+const MAX_METERED_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// The end of the first complete SSE event in `buf`, whose first `scanned` bytes held none.
+fn sse_event_end(buf: &[u8], scanned: usize) -> Option<usize> {
+    (scanned.saturating_sub(3)..buf.len()).find_map(|i| {
+        if buf[i..].starts_with(b"\n\n") {
+            Some(i + 2)
+        } else if buf[i..].starts_with(b"\r\n\r\n") {
+            Some(i + 4)
+        } else {
+            None
+        }
+    })
+}
+
+/// Forwards a script's response while reading the usage it reports. With `strip_usage_chunk`,
+/// the stream is forwarded event by event without the usage chunk the proxy asked for, since a
+/// caller that did not ask for it may read every chunk's `choices[0]`.
+fn meter_script_usage<S>(
+    upstream: S,
+    mut usage: ScriptUsage,
+    is_sse: bool,
+    strip_usage_chunk: bool,
+) -> impl futures::Stream<Item = std::result::Result<Bytes, reqwest::Error>>
+where
+    S: futures::Stream<Item = std::result::Result<Bytes, reqwest::Error>>,
+{
+    async_stream::stream! {
+        tokio::pin!(upstream);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut scanned = 0;
+        let mut unread = false;
+        if is_sse {
+            usage.json = None;
+        }
+        while let Some(item) = upstream.next().await {
+            let bytes = match item {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    yield Err(e);
+                    break;
+                }
+            };
+            if let Some(json) = usage.json.as_mut() {
+                if json.len() + bytes.len() <= MAX_METERED_JSON_BYTES {
+                    json.extend_from_slice(&bytes);
+                } else {
+                    usage.json = None;
+                }
+            }
+            if !is_sse || unread {
+                yield Ok(bytes);
+                continue;
+            }
+            buf.extend_from_slice(&bytes);
+            let mut forwarded = Vec::new();
+            while let Some(end) = sse_event_end(&buf, scanned) {
+                scanned = 0;
+                let event: Vec<u8> = buf.drain(..end).collect();
+                let usage_only = read_sse_event(&mut usage.meter, &event);
+                if strip_usage_chunk && !usage_only {
+                    forwarded.extend_from_slice(&event);
+                }
+            }
+            scanned = buf.len();
+            // Once an unfinished event passes the SSE size cap, the rest of the response is
+            // forwarded as it comes, unread, rather than held in memory until the event ends.
+            if buf.len() > windmill_ai::sse::MAX_SSE_EVENT_BYTES {
+                unread = true;
+                forwarded.append(&mut buf);
+            }
+            if !strip_usage_chunk {
+                yield Ok(bytes);
+            } else if !forwarded.is_empty() {
+                yield Ok(Bytes::from(forwarded));
+            }
+        }
+        if is_sse {
+            read_sse_event(&mut usage.meter, &buf);
+            if strip_usage_chunk && !buf.is_empty() {
+                yield Ok(Bytes::from(buf));
+            }
+        }
+    }
+}
+
+/// Reads an SSE event's `data:` lines into the meter, and returns whether it only carried usage.
+fn read_sse_event(meter: &mut UsageMeter, event: &[u8]) -> bool {
+    let mut usage_only = false;
+    for line in String::from_utf8_lossy(event).lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            usage_only |= meter.read(data.trim());
+        }
+    }
+    usage_only
+}
+
 /// A call made with a job's token names that job, so the audit logs' job filter lists the AI
 /// requests of a run's steps.
 async fn audit_ai_request(db: &DB, authed: &ApiAuthed, w_id: &str, ai_path: &str) -> Result<()> {
@@ -2409,44 +2697,84 @@ async fn proxy(
         ));
     }
 
-    let request = match proxy_mode {
-        ProxyExecutionMode::HttpForward => {
-            // Azure AI Foundry routes Claude deployments through the Anthropic
-            // Messages API, so the builder is chosen from the request's model.
-            let model = AIProvider::extract_model_from_body(&body).unwrap_or_default();
-            let query_builder = create_query_builder(&credentials, &model);
-            let proxy_request = query_builder.build_proxy_request(&ProxyBuildArgs {
+    if !matches!(proxy_mode, ProxyExecutionMode::HttpForward) {
+        return Err(Error::internal_err(
+            "AI proxy mode was not handled".to_string(),
+        ));
+    }
+    let client = pinned_ai_client_for(&credentials.base_url).await?;
+    let build_request = |body: &Bytes| -> Result<RequestBuilder> {
+        // Azure AI Foundry routes Claude deployments through the Anthropic
+        // Messages API, so the builder is chosen from the request's model.
+        let model = AIProvider::extract_model_from_body(body).unwrap_or_default();
+        let proxy_request =
+            create_query_builder(&credentials, &model).build_proxy_request(&ProxyBuildArgs {
                 method: &method,
                 path: &ai_path,
                 headers: &headers,
-                body: &body,
+                body,
                 credentials: &credentials,
             })?;
-            let client = pinned_ai_client_for(&credentials.base_url).await?;
-            proxy_request_to_request_builder(&client, proxy_request)
-        }
-        ProxyExecutionMode::NativeGoogleAi => {
-            return Err(Error::internal_err(
-                "Google AI proxy route was not handled".to_string(),
-            ))
-        }
-        ProxyExecutionMode::NativeAwsBedrock => {
-            return Err(Error::BadRequest(
-                "Unsupported AWS Bedrock proxy request".to_string(),
-            ))
-        }
+        Ok(proxy_request_to_request_builder(&client, proxy_request))
     };
+
+    let mut script_usage = match authed.job_id {
+        Some(job_id) if settings_only => {
+            let model = match &policy {
+                Some((_, model)) => model.clone(),
+                None => AIProvider::extract_model_from_body(&body).unwrap_or_default(),
+            };
+            script_usage(
+                &db,
+                &w_id,
+                &authed.email,
+                job_id,
+                &provider,
+                model,
+                &ai_path,
+            )
+            .await
+        }
+        _ => None,
+    };
+    // Set when the proxy asked the stream for a usage report the caller did not.
+    let with_usage = script_usage
+        .as_ref()
+        .filter(|_| UsageFormat::of_path(&ai_path) == UsageFormat::OpenAIChat)
+        .and_then(|_| with_stream_usage(&body));
 
     // An error status is passed through as the provider sent it, so the caller's own retries
     // (the worker's for a step, the provider library's for a script using the SDK's AI
     // settings connection) see its status and `retry-after`. Retrying here too multiplies them.
     let response = if settings_only {
-        request
-            .send()
-            .await
-            .map_err(|e| send_error(e, "Failed to reach the AI provider"))
+        let send = |body: &Bytes| {
+            let request = build_request(body);
+            async move {
+                request?
+                    .send()
+                    .await
+                    .map_err(|e| send_error(e, "Failed to reach the AI provider"))
+            }
+        };
+        match &with_usage {
+            Some(asked) => match send(asked).await {
+                Ok(response) if response.status() == StatusCode::BAD_REQUEST => {
+                    let status_code = response.status();
+                    let headers = forwarded_response_headers(response.headers());
+                    let text = windmill_ai::retry::read_error_body(response).await;
+                    if !rejects_stream_usage(&text) {
+                        audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
+                        return Ok((status_code, headers, axum::body::Body::from(text)));
+                    }
+                    script_usage = None;
+                    send(&body).await
+                }
+                other => other,
+            },
+            None => send(&body).await,
+        }
     } else {
-        send_with_retries(request).await
+        send_with_retries(build_request(&body)?).await
     };
 
     audit_ai_request(&db, &authed, &w_id, &ai_path).await?;
@@ -2455,6 +2783,19 @@ async fn proxy(
     let status_code = response.status();
     let headers = forwarded_response_headers(response.headers());
     let is_sse = is_sse_response(&headers);
+
+    if let Some(usage) = script_usage.filter(|_| status_code.is_success()) {
+        let body = meter_script_usage(response.bytes_stream(), usage, is_sse, with_usage.is_some());
+        let body = if is_sse {
+            axum::body::Body::from_stream(inject_keepalives(
+                Box::pin(body),
+                Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+            ))
+        } else {
+            axum::body::Body::from_stream(body)
+        };
+        return Ok((status_code, headers, body));
+    }
 
     // Free tier: reconcile the cost reserved up-front against what the response actually
     // used, holding the per-user lock (via the lease) until it is recorded. The chat
@@ -2505,6 +2846,147 @@ mod tests {
     use windmill_ai::ai_providers::AIPlatform;
 
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn files_a_scripts_call_where_it_ran() {
+        let flow = uuid::Uuid::from_u128(1);
+        let job =
+            |kind: &str, path: Option<&str>, step: Option<&str>, parent: Option<(&str, &str)>| {
+                UsageJob {
+                    kind: kind.to_string(),
+                    path: path.map(str::to_string),
+                    flow_step_id: step.map(str::to_string),
+                    app: None,
+                    parent: parent.map(|(kind, path)| UsageParent {
+                        id: flow,
+                        kind: kind.to_string(),
+                        path: Some(path.to_string()),
+                        parent_job: Some(uuid::Uuid::from_u128(2)),
+                        parent_is_agent: false,
+                        grandparent_job: None,
+                    }),
+                }
+            };
+        let line = |job: UsageJob| script_usage_line(&job);
+        let owned = |step: &str, flow_job, agent: &str| {
+            Some((step.to_string(), flow_job, agent.to_string()))
+        };
+
+        // The worker records an agent or decision step's calls: a script must not file them again.
+        assert_eq!(
+            line(job(
+                "aiagent",
+                Some("f/x/flow/ag"),
+                Some("ag"),
+                Some(("flow", "f/x/flow"))
+            )),
+            None
+        );
+        assert_eq!(
+            line(job(
+                "script",
+                Some("f/x/s"),
+                Some("a"),
+                Some(("flow", "f/x/flow"))
+            )),
+            owned("f/x/flow/a", Some(flow), "script:f/x/s")
+        );
+        assert_eq!(
+            line(job(
+                "flowscript",
+                Some("f/x/flow/a"),
+                Some("a"),
+                Some(("flow", "f/x/flow"))
+            )),
+            owned("f/x/flow/a", Some(flow), "")
+        );
+        assert_eq!(
+            line(job(
+                "preview",
+                Some("f/x/flow/ag/tools/t"),
+                None,
+                Some(("aiagent", "f/x/flow/ag"))
+            )),
+            owned("f/x/flow/ag", Some(uuid::Uuid::from_u128(2)), "")
+        );
+        let mut sub_agent_tool = job(
+            "preview",
+            Some("f/x/flow/ag/tools/sub/tools/t"),
+            None,
+            Some(("aiagent", "f/x/flow/ag/tools/sub")),
+        );
+        let sub_agent = sub_agent_tool.parent.as_mut().unwrap();
+        sub_agent.parent_is_agent = true;
+        sub_agent.grandparent_job = Some(uuid::Uuid::from_u128(3));
+        assert_eq!(
+            line(sub_agent_tool),
+            owned("f/x/flow/ag", Some(uuid::Uuid::from_u128(3)), "")
+        );
+        assert_eq!(
+            line(job(
+                "script",
+                Some("f/tools/helper"),
+                None,
+                Some(("aiagent", "f/x/flow/ag"))
+            )),
+            owned(
+                "f/x/flow/ag",
+                Some(uuid::Uuid::from_u128(2)),
+                "script:f/tools/helper"
+            )
+        );
+        assert_eq!(
+            line(job("script", Some("f/x/s"), None, None)),
+            owned("f/x/s", None, "script:f/x/s")
+        );
+        assert_eq!(
+            line(job("preview", Some("f/x/app/ask"), None, None)),
+            owned("tmp/main", None, "")
+        );
+        let mut app = job("appscript", Some("f/x/app/ask"), None, None);
+        app.app = Some("f/x/app".to_string());
+        assert_eq!(line(app), owned("f/x/app/ask", None, "app:f/x/app"));
+    }
+
+    /// The usage chunk the proxy asked for is cut out of the stream it forwards, whatever the
+    /// chunk boundaries and line endings, and nothing else is.
+    #[tokio::test]
+    async fn forwards_a_stream_without_the_usage_it_asked_for() {
+        let content = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"o\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"k\"}}]}\r\n\r\n",
+        ]
+        .concat();
+        let usage_chunk =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3}}\n\n";
+        let done = "data: [DONE]";
+        let upstream = format!("{content}{usage_chunk}{done}");
+        let forward = |strip: bool| {
+            let chunks: Vec<std::result::Result<Bytes, reqwest::Error>> = upstream
+                .as_bytes()
+                .chunks(7)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            let usage = ScriptUsage {
+                db: sqlx::postgres::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+                w_id: String::new(),
+                email: String::new(),
+                key: UsageKey::default(),
+                meter: UsageMeter::new(UsageFormat::OpenAIChat),
+                json: None,
+            };
+            async move {
+                let out: Vec<Bytes> =
+                    meter_script_usage(futures::stream::iter(chunks), usage, true, strip)
+                        .map(|b| b.unwrap())
+                        .collect()
+                        .await;
+                String::from_utf8(out.concat()).unwrap()
+            }
+        };
+        assert_eq!(forward(true).await, format!("{content}{done}"));
+        assert_eq!(forward(false).await, upstream);
+    }
 
     fn sample_provider_credentials() -> ProviderCredentials {
         ProviderCredentials {
