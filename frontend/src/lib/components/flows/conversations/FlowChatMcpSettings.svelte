@@ -10,8 +10,9 @@
 	import { loadProviderIcon } from '$lib/components/mcp/providerIcon'
 	import { cachedProviderKey } from '$lib/components/mcp/iconCache'
 	import { userStore } from '$lib/stores'
+	import { ApiError, ResourceService } from '$lib/gen'
 	import type { Item } from '$lib/utils'
-	import { ArrowLeft, Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
+	import { Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
 	import { resource } from 'runed'
 	import { preferredMcpResource } from '../mcpPassedInputs'
 
@@ -89,6 +90,30 @@
 	function pathOf(value: unknown): string | undefined {
 		return typeof value === 'string' && value ? value.replace(/^\$res:/, '') : undefined
 	}
+
+	// A stored server that was deleted, or is no longer shared with the reader, counts as not
+	// picked, so the window asks again instead of every run failing on it. Checked one by one:
+	// the list is capped, so a server missing from it may still be readable.
+	const checked = new Set<string>()
+	$effect(() => {
+		const list = servers.current
+		const ws = workspace
+		if (!list || !ws) return
+		for (const name of inputs) {
+			const path = pathOf(values[name])
+			if (!path || list.some((s) => s.path === path) || checked.has(`${ws}:${path}`)) continue
+			checked.add(`${ws}:${path}`)
+			ResourceService.getResource({ workspace: ws, path }).catch((e: unknown) => {
+				if (
+					e instanceof ApiError &&
+					(e.status === 404 || e.status === 403) &&
+					pathOf(values[name]) === path
+				) {
+					setValue(name, undefined)
+				}
+			})
+		}
+	})
 
 	const missing = $derived(inputs.filter((name) => !pathOf(values[name])))
 
@@ -213,6 +238,12 @@
 
 <Modal
 	title="MCP servers"
+	trail={connectingFor
+		? [
+				{ label: 'MCP servers', onclick: () => (connectingFor = undefined) },
+				{ label: `${labels[connectingFor]} server` }
+			]
+		: undefined}
 	description={connectingFor
 		? undefined
 		: `This ${subject} reaches these services as you, through the servers below. Change any of them if needed, now or later from the MCP button below the message box.`}
@@ -222,45 +253,35 @@
 	{#if connectingFor && workspace}
 		<!-- The form takes the window over, as in the session chat's MCP settings: a card inside
 		     the window would leave two surfaces, each with its own way out. -->
-		<div class="flex flex-col gap-1">
-			<div class="flex">
-				<Button
-					variant="subtle"
-					unifiedSize="xs"
-					startIcon={{ icon: ArrowLeft }}
-					btnClasses="text-secondary"
-					onClick={() => (connectingFor = undefined)}
-				>
-					MCP servers
-				</Button>
-			</div>
-			<McpConnect bordered={false} {workspace} {onConnected} />
-		</div>
+		<McpConnect bordered={false} {workspace} {onConnected} />
 	{:else}
 		<div class="flex flex-col gap-4">
 			{#each inputs as name (name)}
 				<div class="flex flex-col gap-1">
-					<div class="flex items-center justify-between gap-2">
-						<span class="flex items-center gap-2 text-emphasis text-xs font-semibold">
-							<McpServerIcon icon={draft[name] ? icons[draft[name]] : undefined} size={16} />
-							{labels[name]}
-						</span>
-						<Button
-							variant="subtle"
-							unifiedSize="xs"
-							startIcon={{ icon: Plus }}
-							btnClasses="text-secondary"
-							onClick={() => (connectingFor = name)}
-						>
-							Connect a server
-						</Button>
-					</div>
+					<span class="flex items-center gap-2 text-emphasis text-xs font-semibold">
+						<McpServerIcon icon={draft[name] ? icons[draft[name]] : undefined} size={16} />
+						{labels[name]}
+					</span>
 					<Select
 						items={serversFor(name).map((path) => ({ label: path, value: path }))}
 						bind:value={() => draft[name], (v) => (draft[name] = v)}
 						placeholder={serversFor(name).length > 0 ? 'Pick your server' : 'No server yet'}
 						noItemsMsg="No {labels[name]} server you can use yet"
-					/>
+					>
+						{#snippet bottomSnippet({ close })}
+							<!-- As FolderPicker's "Create folder": the way to add one ends the list. -->
+							<button
+								class="sticky py-2 px-4 w-full text-xs font-medium hover:bg-surface-hover flex items-center justify-center gap-2 border-t border-border-light"
+								onclick={() => {
+									close()
+									connectingFor = name
+								}}
+							>
+								<Plus size={16} />
+								Connect a server
+							</button>
+						{/snippet}
+					</Select>
 				</div>
 			{/each}
 		</div>

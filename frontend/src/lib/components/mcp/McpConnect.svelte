@@ -191,13 +191,13 @@
 		}
 	}
 
-	async function createMcpResource(t: Target, tokenRef: string) {
+	async function createMcpResource(t: Target, tokenRef?: string) {
 		await ResourceService.createResource({
 			workspace: t.workspace,
 			requestBody: {
 				resource_type: 'mcp',
 				path: t.path,
-				value: { name: t.name, url: t.url, token: tokenRef },
+				value: { name: t.name, url: t.url, ...(tokenRef ? { token: tokenRef } : {}) },
 				description: `${t.label} MCP server`
 			}
 		})
@@ -212,7 +212,10 @@
 		// particular stays editable behind it, and the account records what the grant
 		// was actually asked for: a mismatch there breaks the refresh, not the connect.
 		pending = { ...target(), client, scopes: [...scopes] }
-		const connectUrl = new URL(`/api/oauth/connect/${encodeURIComponent(client)}`, window.location.origin)
+		const connectUrl = new URL(
+			`/api/oauth/connect/${encodeURIComponent(client)}`,
+			window.location.origin
+		)
 		connectUrl.searchParams.set('scopes', pending.scopes.join('+'))
 		popup = window.open(connectUrl.toString(), '_blank', 'popup=true')
 		if (!popup) {
@@ -308,16 +311,20 @@
 	async function saveManual() {
 		const token = manualToken
 		const t = target()
-		if (!t.url || !token || !t.path) return
+		if (!t.url || !t.path) return
 		saving = true
 		try {
-			await upsertSecretVariable({
-				workspace: t.workspace,
-				path: `${t.path}_token`,
-				value: token,
-				resourcePath: t.path
-			})
-			await createMcpResource(t, `$var:${t.path}_token`)
+			// A server that needs no authentication is saved without a token, which the
+			// resource allows: its client then connects with no Authorization header.
+			if (token) {
+				await upsertSecretVariable({
+					workspace: t.workspace,
+					path: `${t.path}_token`,
+					value: token,
+					resourcePath: t.path
+				})
+			}
+			await createMcpResource(t, token ? `$var:${t.path}_token` : undefined)
 			sendUserToast(`Connected ${t.label}`)
 		} catch (e) {
 			sendUserToast(`Failed to connect: ${e.body ?? e.message}`, true)
@@ -384,7 +391,7 @@
 
 	{#if hasTarget && !awaitingConnects}
 		{#if showToken || !canSignIn}
-			<Label label="Token">
+			<Label label="Token (optional)">
 				{#if entry?.tokenHint || tokenNote}
 					<span class="text-xs text-secondary">
 						{entry?.tokenHint ?? ''}
@@ -474,7 +481,7 @@
 					variant="accent"
 					wrapperClasses="self-start"
 					onClick={saveManual}
-					disabled={saving || !url || !manualToken || !manualPath || manualPathError !== ''}
+					disabled={saving || !url || !manualPath || manualPathError !== ''}
 				>
 					Save
 				</Button>
