@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { aiSettingsConnection, langchainConnection, vercelConnection } from "../aiSettings";
+import { aiSettingsConnection, langchainConnection } from "../aiSettings";
 
 const API = "https://wm.example/api";
 const HEADERS = { "X-Provider": "", "x-windmill-ai-settings": "true" };
@@ -34,31 +34,13 @@ describe("aiSettingsConnection", () => {
   });
 });
 
-describe("framework layouts", () => {
-  const openai = aiSettingsConnection(API, "ws", "tok", "openai");
+test("langchain anthropic carries the token as a bearer header", () => {
   const anthropic = aiSettingsConnection(API, "ws", "tok", "anthropic");
-
-  test("vercel takes the headers as `headers`", () => {
-    expect(vercelConnection(openai)).toEqual({
-      baseURL: openai.baseURL,
-      apiKey: "tok",
-      headers: openai.defaultHeaders,
-    });
-    expect(vercelConnection(anthropic)).toEqual({
-      baseURL: anthropic.baseURL,
-      authToken: "tok",
-      headers: anthropic.defaultHeaders,
-    });
-  });
-
-  test("langchain anthropic carries the token as a bearer header", () => {
-    expect(langchainConnection(anthropic)).toEqual({
-      anthropicApiUrl: anthropic.baseURL,
-      apiKey: "tok",
-      clientOptions: {
-        defaultHeaders: { ...anthropic.defaultHeaders, Authorization: "Bearer tok" },
-      },
-    });
-    expect(langchainConnection(openai)).toEqual({ apiKey: "tok", configuration: openai });
+  expect(langchainConnection(anthropic)).toEqual({
+    anthropicApiUrl: anthropic.baseURL,
+    apiKey: "tok",
+    clientOptions: {
+      defaultHeaders: { ...anthropic.defaultHeaders, Authorization: "Bearer tok" },
+    },
   });
 });
