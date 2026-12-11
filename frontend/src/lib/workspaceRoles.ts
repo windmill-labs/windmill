@@ -2,6 +2,9 @@ import {
 	WorkspaceService,
 	type AuthorLevel,
 	type EffectiveRole,
+	type HubAccess,
+	type HubAccessList,
+	type RoleHub,
 	type McpRoleSetting,
 	type RoleCapabilities,
 	type RoleCapabilitiesPatch,
@@ -40,6 +43,37 @@ const ALL_VISIBLE: RoleVisibility = {
 	groups: true,
 	folders: true,
 	workers: true
+}
+
+/** How many capabilities let the role pick scripts. */
+export function pickingWays(caps: RoleCapabilities): number {
+	return [
+		caps.flows !== 'none',
+		caps.apps !== 'none',
+		caps.manage_schedules,
+		caps.manage_triggers
+	].filter(Boolean).length
+}
+
+/** Mirrors `RoleCapabilities::picks_scripts`: only such a role without code gets Hub scripts. */
+export function picksScripts(caps: RoleCapabilities): boolean {
+	return pickingWays(caps) > 0
+}
+
+/** `HUB_DEFAULT_KEY` in `windmill_common::roles`: a list's level for the integrations it does not
+ *  name, those the Hub adds later included. */
+export const HUB_DEFAULT_KEY = '*'
+
+/** What a role without code may use from the Hub, as `EffectiveRole::hub_allowance` decides, with
+ *  `"all"` as the list it stands for. */
+export function hubAllowance(caps: RoleCapabilities, hub: RoleHub | undefined): HubAccessList {
+	if (!picksScripts(caps) || hub === undefined) return {}
+	return hub === 'all' ? { [HUB_DEFAULT_KEY]: 'write' } : hub
+}
+
+/** The level `list` gives `integration`, lowercased. */
+export function hubLevel(list: HubAccessList, integration: string): HubAccess {
+	return list[integration] ?? list[HUB_DEFAULT_KEY] ?? 'none'
 }
 
 // Mirror `RoleCapabilities::FULL` and `RoleCapabilities::OPERATOR` in `windmill_common::roles`.
@@ -193,7 +227,8 @@ export function isDefaultInstanceRoles(roles: RoleDefinition[]): boolean {
 				r.name === DEFAULT_INSTANCE_ROLES[i].name &&
 				(r.label ?? '') === DEFAULT_INSTANCE_ROLES[i].label &&
 				isEmptyPatch(r.capabilities) &&
-				r.mcp == null
+				r.mcp == null &&
+				r.hub == null
 		)
 	)
 }

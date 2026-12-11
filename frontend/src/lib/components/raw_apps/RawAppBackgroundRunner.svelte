@@ -8,6 +8,7 @@
 	import type { Runnable } from './rawAppPolicy'
 	import { RAW_APP_PREVIEW_RELAY, rawAppPreviewModules } from './utils'
 	import { undefinedIfEmpty } from '$lib/utils'
+	import { apiPath } from '$lib/apiPathParams'
 
 	interface Props {
 		iframe: HTMLIFrameElement | undefined
@@ -236,7 +237,7 @@
 				params.set('only_result', 'true')
 				if (streamOffset !== undefined) params.set('stream_offset', String(streamOffset))
 
-				const sseUrl = `/api/w/${workspace}/jobs_u/getupdate_sse/${jobId}?${params.toString()}`
+				const sseUrl = apiPath`/api/w/${workspace}/jobs_u/getupdate_sse/${jobId}?${params.toString()}`
 				const eventSource = new EventSource(sseUrl)
 
 				eventSource.onmessage = (sseEvent) => {

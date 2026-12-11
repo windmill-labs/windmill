@@ -613,6 +613,9 @@ struct UserWorkspace {
     /// The member's role in this workspace.
     pub role: String,
     pub capabilities: windmill_common::roles::RoleCapabilities,
+    /// What the Hub pickers offer a role without `code`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub: Option<windmill_common::roles::HubAllowance>,
 }
 
 #[derive(Deserialize)]
@@ -7513,10 +7516,17 @@ async fn user_workspaces(
     let mut workspaces = Vec::with_capacity(rows.len());
     for r in rows {
         let role = windmill_common::roles::resolve_role_name(r.workspace_role, r.operator);
-        let capabilities = if r.is_admin {
-            windmill_common::roles::RoleCapabilities::FULL
+        let (capabilities, hub) = if r.is_admin {
+            (windmill_common::roles::RoleCapabilities::FULL, None)
         } else {
-            windmill_common::roles::role_capabilities_by_name(&db, &r.id, &role).await?
+            match windmill_common::roles::workspace_roles(&db, &r.id)
+                .await?
+                .iter()
+                .find(|found| found.name == role)
+            {
+                Some(found) => (found.capabilities, found.hub.clone()),
+                None => (windmill_common::roles::RoleCapabilities::NONE, None),
+            }
         };
         // The pre-roles shape the frontend gates on: present exactly for a restricted member.
         let operator_settings = (capabilities.is_restricted()).then(|| {
@@ -7538,6 +7548,7 @@ async fn user_workspaces(
             is_service_account: r.is_service_account,
             role,
             capabilities,
+            hub,
         });
     }
     Ok(Json(WorkspaceList { email, workspaces }))
@@ -14200,6 +14211,31 @@ pub struct CompareSummary {
     pub triggers_changed: usize,
     pub datatable_migrations_changed: usize,
     pub conflicts: usize, // Items that are both ahead and behind
+}
+
+/// Whether `fork_id` has nothing left to deploy to its parent `parent_id`, as the caller sees
+/// it: the lineage comparison, run as the caller in the parent, lists no change ahead and hides
+/// none from them. False for a fork that predates the diff tally, whose comparison is skipped.
+/// The caller is authorized in the fork; a non-member of the parent sees nothing there, so its
+/// ahead changes count as hidden and the answer is false.
+pub async fn fork_fully_deployed(
+    db: &DB,
+    user_db: UserDB,
+    authed: &ApiAuthed,
+    fork_id: &str,
+    parent_id: &str,
+) -> Result<bool> {
+    let parent_authed = load_workspace_authed(db, authed, parent_id).await?;
+    let Json(cmp) = compare_workspaces(
+        parent_authed,
+        Path((parent_id.to_string(), fork_id.to_string())),
+        Extension(db.clone()),
+        Extension(user_db),
+    )
+    .await?;
+    Ok(!cmp.skipped_comparison
+        && cmp.hidden_ahead.total == 0
+        && cmp.diffs.iter().all(|d| d.ahead == 0))
 }
 
 async fn reset_workspace_diffs(

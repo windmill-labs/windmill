@@ -16,6 +16,19 @@ pub use windmill_types::apps::*;
 
 lazy_static::lazy_static! {
     pub static ref APP_WORKSPACED_ROUTE: AtomicBool = AtomicBool::new(false);
+    pub static ref PUBLIC_APP_DOMAIN: Option<String> =
+        std::env::var("PUBLIC_APP_DOMAIN").ok().filter(|d| !d.is_empty());
+}
+
+/// The domain anonymous apps are served from, and only from. Cloud only: on a self-hosted
+/// instance `PUBLIC_APP_DOMAIN` restricts what that domain serves, and the main host keeps
+/// serving every app.
+pub fn anonymous_app_domain() -> Option<&'static str> {
+    if *crate::worker::CLOUD_HOSTED {
+        PUBLIC_APP_DOMAIN.as_deref()
+    } else {
+        None
+    }
 }
 
 /// Whether the app value carries an `inlineScript` anywhere.

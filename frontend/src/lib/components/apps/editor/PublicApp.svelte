@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { applyDarkModeVariant } from '$lib/darkModeVariant'
 	import type { UserExt } from '$lib/stores'
 	import { isCloudHosted } from '$lib/cloud'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
@@ -9,7 +8,7 @@
 	import type { AppWithLastVersion } from '$lib/gen/types.gen'
 	import RawAppPreview from '$lib/components/raw_apps/RawAppPreview.svelte'
 	import type { Runnable } from '$lib/components/raw_apps/rawAppPolicy'
-	import { loadAppCss } from './publicAppApi'
+	import { applyViewerDarkMode, loadAppCss } from './publicAppApi'
 
 	let {
 		notExists,
@@ -60,17 +59,7 @@
 	// in-workspace viewer renders it verbatim. See getAppMarkupTrust.
 	setContext(IS_APP_PUBLIC_CONTEXT_KEY, !inWorkspace)
 
-	const darkMode =
-		window.localStorage.getItem('dark-mode') ??
-		(window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-
-	if (darkMode === 'dark') {
-		document.documentElement.classList.add('dark')
-	} else {
-		document.documentElement.classList.remove('dark')
-	}
-	// This route bypasses the (root) layout, so restore the variant class too.
-	applyDarkModeVariant()
+	applyViewerDarkMode()
 </script>
 
 <!-- Only the raw-app branch is imported statically: everything else waits for app.css and

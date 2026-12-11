@@ -629,22 +629,7 @@ pub async fn http_get_from_hub(
         None => None,
     };
 
-    let mut request = http_client.get(url).header(
-        "Accept",
-        if plain {
-            "text/plain"
-        } else {
-            "application/json"
-        },
-    );
-
-    if let Some(uid) = uid {
-        request = request.header("X-uid", uid);
-    }
-
-    if let Some(hub_api_secret) = (**HUB_API_SECRET.load()).clone() {
-        request = request.header("X-api-secret", hub_api_secret);
-    }
+    let mut request = hub_request(http_client, url, plain, uid);
 
     if let Some(query_params) = query_params {
         for (key, value) in query_params {
@@ -658,6 +643,136 @@ pub async fn http_get_from_hub(
         .context(format!("error fetching script at {url} from hub"))?;
 
     Ok(response)
+}
+
+fn hub_request(
+    http_client: &reqwest::Client,
+    url: &str,
+    plain: bool,
+    uid: Option<String>,
+) -> reqwest::RequestBuilder {
+    let mut request = http_client.get(url).header(
+        "Accept",
+        if plain {
+            "text/plain"
+        } else {
+            "application/json"
+        },
+    );
+    if let Some(uid) = uid {
+        request = request.header("X-uid", uid);
+    }
+    if let Some(hub_api_secret) = (**HUB_API_SECRET.load()).clone() {
+        request = request.header("X-api-secret", hub_api_secret);
+    }
+    request
+}
+
+/// What the Hub says about one script version, for [`crate::jobs::check_can_name_runnable`].
+#[derive(Deserialize, Clone, Debug)]
+pub struct HubScriptMeta {
+    pub version_id: i32,
+    /// The integration, as the Hub spells it ("Slack" and "slack" both occur).
+    pub app: String,
+    /// Whether an approver marked the script read-only; the Hub reports it on each of its versions.
+    /// Absent counts as able to write.
+    #[serde(default)]
+    pub read_only: bool,
+    pub script_approved: bool,
+    pub version_ever_approved: bool,
+}
+
+lazy_static::lazy_static! {
+    /// Keyed by the configured Hub too, so a changed `hub_base_url` is not answered from the old one.
+    static ref HUB_SCRIPT_META: quick_cache::sync::Cache<(String, i32), (HubScriptMeta, std::time::Instant)> =
+        quick_cache::sync::Cache::new(10_000);
+}
+
+const HUB_SCRIPT_META_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The Hub's metadata of each known version in `ids`; unknown ones are left out. Cached per version
+/// for [`HUB_SCRIPT_META_TTL`], so an unapproval takes up to that long to be seen.
+pub async fn hub_script_meta(
+    db: &DB,
+    ids: &[i32],
+) -> Result<std::collections::HashMap<i32, HubScriptMeta>> {
+    let hub = (**crate::HUB_BASE_URL.load()).clone();
+    let mut out = std::collections::HashMap::new();
+    let mut missing = vec![];
+    for &id in ids {
+        match HUB_SCRIPT_META.get(&(hub.clone(), id)) {
+            Some((m, at)) if at.elapsed() < HUB_SCRIPT_META_TTL => {
+                out.insert(id, m);
+            }
+            _ => missing.push(id),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(out);
+    }
+    let uid = get_license_id_or_uid(db).await.ok();
+    let mut found = fetch_hub_script_meta(&hub, &missing, uid.clone()).await?;
+    if hub != crate::DEFAULT_HUB_BASE_URL {
+        // Same fallback as the script fetch: low ids a private Hub lacks are public Hub scripts.
+        let public: Vec<i32> = missing
+            .into_iter()
+            .filter(|id| {
+                *id < crate::PRIVATE_HUB_MIN_VERSION && !found.iter().any(|m| m.version_id == *id)
+            })
+            .collect();
+        if !public.is_empty() {
+            found.extend(fetch_hub_script_meta(crate::DEFAULT_HUB_BASE_URL, &public, uid).await?);
+        }
+    }
+    let now = std::time::Instant::now();
+    for m in found {
+        HUB_SCRIPT_META.insert((hub.clone(), m.version_id), (m.clone(), now));
+        out.insert(m.version_id, m);
+    }
+    Ok(out)
+}
+
+/// The Hub's URL goes to the log only: a private Hub's address is not every member's business.
+fn hub_meta_err(hub: &str, what: &str, e: impl Display) -> Error {
+    tracing::warn!("hub script access lookup at {hub}: {what}: {e}");
+    Error::BadGateway(what.to_string())
+}
+
+async fn fetch_hub_script_meta(
+    hub: &str,
+    ids: &[i32],
+    uid: Option<String>,
+) -> Result<Vec<HubScriptMeta>> {
+    let mut out = vec![];
+    for chunk in ids.chunks(100) {
+        let resp = hub_request(
+            &HTTP_CLIENT,
+            &format!("{hub}/scripts/access_meta"),
+            false,
+            uid.clone(),
+        )
+        .query(&[("ids", chunk.iter().join(","))])
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| hub_meta_err(hub, "the Hub is unreachable", e))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(hub_meta_err(
+                hub,
+                "the Hub cannot report script approvals and needs an update",
+                "404",
+            ));
+        }
+        let resp = resp
+            .error_for_status()
+            .map_err(|e| hub_meta_err(hub, "the Hub failed", e))?;
+        out.extend(
+            resp.json::<Vec<HubScriptMeta>>()
+                .await
+                .map_err(|e| hub_meta_err(hub, "the Hub answered badly", e))?,
+        );
+    }
+    Ok(out)
 }
 
 pub fn rd_string(len: usize) -> String {
@@ -1806,6 +1921,92 @@ pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
         format!("{}...", truncated)
     } else {
         s.to_string()
+    }
+}
+
+/// The origin of the window that started an OAuth connect, when this instance may hand it the
+/// connect's result: an `http(s)` origin on the base URL's host (any port), or on
+/// `cookie_domain` or a host under it. Those are the origins a browser already sends this
+/// instance's session cookie from; any wider set would hand provider tokens to a page that
+/// never held the session.
+pub fn connect_opener_origin(
+    raw: &str,
+    base_url: &str,
+    cookie_domain: Option<&str>,
+) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    if origin != raw.trim_end_matches('/') {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let base_host = url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let under_cookie_domain = cookie_domain
+        .map(|d| d.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .is_some_and(|d| host == d || host.ends_with(&format!(".{d}")));
+    (base_host.as_deref() == Some(host.as_str()) || under_cookie_domain).then_some(origin)
+}
+
+#[cfg(test)]
+mod connect_opener_origin_tests {
+    use super::connect_opener_origin;
+
+    #[test]
+    fn accepts_origins_that_share_the_instance_session() {
+        let base = "https://windmill.example.com";
+        let ok = |raw: &str, domain| connect_opener_origin(raw, base, domain);
+        assert_eq!(ok(base, None).as_deref(), Some(base));
+        assert_eq!(
+            ok("https://windmill.example.com/", None).as_deref(),
+            Some(base)
+        );
+        // A proxy or dev server on another port of the same host.
+        assert_eq!(
+            ok("http://windmill.example.com:3000", None).as_deref(),
+            Some("http://windmill.example.com:3000")
+        );
+        assert_eq!(
+            ok("https://app.example.com", Some(".example.com")).as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            ok("https://example.com", Some("example.com")).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            connect_opener_origin("http://localhost:3000", "http://localhost:8000", None)
+                .as_deref(),
+            Some("http://localhost:3000")
+        );
+    }
+
+    #[test]
+    fn refuses_everything_else() {
+        let base = "https://windmill.example.com";
+        for raw in [
+            "https://app.example.com",
+            "https://windmill.example.com.other.net",
+            "https://otherexample.com",
+            "https://windmill.example.com/path",
+            "https://windmill.example.com?x=1",
+            "https://user@windmill.example.com",
+            "file:///etc",
+            "javascript:alert(1)",
+            "null",
+            "",
+        ] {
+            assert_eq!(connect_opener_origin(raw, base, None), None, "{raw}");
+        }
+        assert_eq!(
+            connect_opener_origin("https://badexample.com", base, Some("example.com")),
+            None
+        );
     }
 }
 

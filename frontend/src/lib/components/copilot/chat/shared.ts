@@ -84,6 +84,7 @@ import type { S3FileRef } from '$lib/components/sessions/previewRouter'
 import { runOnServer } from './global/backendSessionTools'
 import { mcpUnavailableMessage } from './global/mcpUnavailable'
 import { isAgentStream } from '../../aiAgentResult'
+import { hubPicksIn, sentAllowed, type HubPicks } from '$lib/hubPicks'
 
 // Prettify function for code arguments - extracts and formats code from JSON
 function prettifyCodeArguments(content: string): string {
@@ -1827,6 +1828,7 @@ type HubScriptHit = {
 	app: string
 	summary: string
 	description?: string | null
+	read_only?: boolean
 }
 
 type HubIntegration = { name: string; displayName?: string | null; documented: boolean }
@@ -1873,8 +1875,12 @@ async function documentedIntegrations(): Promise<Set<string>> {
 	return new Set(available.filter((i) => i.documented).map((i) => i.name.toLowerCase()))
 }
 
-async function suggestHubIntegrations(query: string): Promise<string[]> {
-	const available = await loadHubIntegrations()
+async function suggestHubIntegrations(
+	query: string,
+	allows: HubPicks['allows'] = () => true
+): Promise<string[]> {
+	// An integration allowed at read may still hold read-only scripts.
+	const available = (await loadHubIntegrations()).filter(({ name }) => allows(name, true))
 	const tokens = query
 		.toLowerCase()
 		.split(/[^a-z0-9]+/)
@@ -1965,12 +1971,16 @@ export const getHubIntegrationTool = {
 	}
 } satisfies SessionTool<{}>
 
+/** Mirrors `NO_HUB_ALLOWED` in `ai_session_tools/misc.rs`. */
+const NO_HUB_ALLOWED =
+	"This user's role is allowed no Hub integrations, so it cannot add any Hub script."
+
 export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 	requires: NONE,
 	def: searchHubScriptsToolDef,
 	planModeSafe: true,
 	lookup: true,
-	fn: async ({ args, toolId, toolCallbacks }) => {
+	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 		const parsedArgs = searchHubScriptsSchema.parse(args)
 		// The hub's own query param is `app`; the tool exposes it as `integration`,
 		// since `app` already means a Windmill app everywhere else in this surface.
@@ -1978,6 +1988,9 @@ export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 		if (!query && !app) {
 			return 'Pass query (what the script should do), integration (a slug to list), or both.'
 		}
+		const picks = hubPicksIn(workspace)
+		if (!picks.hub) return JSON.stringify({ results: [], message: NO_HUB_ALLOWED })
+		const allowed = await sentAllowed(picks.allowed)
 		const subject = query ? `"${query}"` : `the ${app} integration`
 		toolCallbacks.setToolStatus(toolId, { content: `Searching hub scripts for ${subject}...` })
 		// Started alongside the search, not after it: this is where the model learns a
@@ -1989,22 +2002,28 @@ export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 		// than the semantic one: it takes no query, and it applies no similarity
 		// floor, so the near-misses worth reading as examples of how the integration
 		// is used survive instead of being cut.
-		const scripts: HubScriptHit[] = query
-			? await ScriptService.queryHubScripts({ text: query, kind: 'script', app })
-			: ((
-					await ScriptService.getTopHubScripts({
-						app,
-						kind: 'script',
-						limit: MAX_BROWSED_HUB_SCRIPTS
-					})
-				).asks ?? [])
+		const scripts: HubScriptHit[] = (
+			query
+				? await ScriptService.queryHubScripts({ text: query, kind: 'script', app, allowed })
+				: ((
+						await ScriptService.getTopHubScripts({
+							app,
+							kind: 'script',
+							limit: MAX_BROWSED_HUB_SCRIPTS,
+							allowed
+						})
+					).asks ?? [])
+		).filter((s: HubScriptHit) => picks.allows(s.app, s.read_only))
 
 		if (scripts.length === 0) {
 			// A whiffed search still leaves the integration browsable, which is what
 			// turns "no exact match" into a worked example to follow. Suggest against
 			// the slug too, so a browse for a misremembered one lands on the real name
 			// instead of dead-ending on an empty list.
-			const suggested = await suggestHubIntegrations([app, query].filter(Boolean).join(' '))
+			const suggested = await suggestHubIntegrations(
+				[app, query].filter(Boolean).join(' '),
+				picks.allows
+			)
 			toolCallbacks.setToolStatus(toolId, { content: `No hub script found for ${subject}` })
 			return JSON.stringify({ results: [], suggested_integrations: suggested })
 		}

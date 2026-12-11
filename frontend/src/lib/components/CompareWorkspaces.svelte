@@ -24,6 +24,7 @@
 		AppService,
 		FlowService,
 		FolderService,
+		GitSyncService,
 		ResourceService,
 		ScriptService,
 		UserService,
@@ -1037,11 +1038,33 @@
 			} catch (e) {
 				console.error('Failed to resolve open deployment request after merge', e)
 			}
+			// The parent's own git sync now carries these changes, so the pull request from the
+			// fork's branch has nothing left to merge. The server closes it only once nothing is
+			// left to deploy, so a partial deploy leaves it open.
+			closeForkPullRequests(currentWorkspaceId)
 		}
 
 		// Deployed items are now in sync and should drop off the comparison; ask
 		// the page to re-fetch so the list and toggle badges reflect the new state.
 		onChanged?.()
+	}
+
+	async function closeForkPullRequests(fork: string) {
+		try {
+			const closed = await GitSyncService.closeForkPullRequests({ workspace: fork })
+			const done = closed.filter((c) => !c.error)
+			if (done.length > 0) {
+				sendUserToast(
+					`Closed ${done.map((c) => `#${c.number}`).join(', ')} on the git host: deployed from Windmill`
+				)
+			}
+			if (closed.some((c) => c.error)) {
+				sendUserToast('Could not close the fork pull request on the git host', true)
+			}
+		} catch (e) {
+			// Absent outside EE, and a fork without git sync has nothing to close.
+			console.debug('Closing the fork pull requests failed', e)
+		}
 	}
 
 	/**

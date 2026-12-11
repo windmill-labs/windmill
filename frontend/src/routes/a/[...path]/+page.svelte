@@ -197,8 +197,8 @@
 
 <!-- The route is what gives the app a height: nothing above it has one (`app.html` wraps the
      body in `display: contents`), and the viewer's own boxes are full-height. Styled
-     inline: a raw app renders here without app.css. -->
-<div style="height: 100vh; width: 100%">
+     inline: a raw app renders here without app.css. `flow-root`: see the `public/` route. -->
+<div style="height: 100vh; width: 100%; display: flow-root">
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}

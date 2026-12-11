@@ -317,8 +317,9 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
     /// The instructions for a client reaching several workspaces: what holds in all of them.
     fn generic_session_instructions(&self, access: SessionAccess) -> String;
 
-    /// The tools a token with this access is offered.
-    fn session_tools(&self, access: SessionAccess) -> Vec<Tool>;
+    /// The tools a token with this access is offered. `granted` is the token's own access,
+    /// before any workspace lowers it.
+    fn session_tools(&self, access: SessionAccess, granted: SessionAccess) -> Vec<Tool>;
 
     /// The MCP Apps views (`ui://` HTML) session tools render their results in, as
     /// `(uri, html)`.

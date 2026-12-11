@@ -13,6 +13,7 @@
 	// refresh is seconds and a cold one is a download.
 	import { onDestroy, untrack } from 'svelte'
 	import { JobService, OpenAPI, type ScriptModule } from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 	import { Button } from '$lib/components/common'
 	import { Loader2, RefreshCw } from 'lucide-svelte'
 	import { displayDate } from '$lib/utils'
@@ -145,8 +146,8 @@
 			// and is reachable no other way. Otherwise the deployed version's, by
 			// hash, so an editor open on an older version draws that one.
 			const path = refreshJob
-				? `/w/${workspace}/jobs/dbt_graph/${refreshJob}`
-				: `/w/${workspace}/assets/graph`
+				? apiPath`/w/${workspace}/jobs/dbt_graph/${refreshJob}`
+				: apiPath`/w/${workspace}/assets/graph`
 			if (!refreshJob && deployedHash != undefined) {
 				params.set('dbt_script_hash', String(deployedHash))
 			}

@@ -5,6 +5,7 @@
 
 import { VariableService, UserService } from '$lib/gen'
 import { needsSuperAdminFor } from '$lib/stores'
+import { apiPath } from '$lib/apiPathParams'
 
 /**
  * Fetch contextual variables (WM_WORKSPACE, WM_TOKEN, etc.) for the debugger.
@@ -60,7 +61,7 @@ export async function signDebugRequest(
 		throw new Error('No workspace selected')
 	}
 
-	const response = await fetch(`/api/w/${workspace}/debug/sign`, {
+	const response = await fetch(apiPath`/api/w/${workspace}/debug/sign`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ code, language })
@@ -103,7 +104,7 @@ async function signSessionRequest(
 		throw new Error('No workspace selected')
 	}
 
-	const response = await fetch(`/api/w/${workspace}/debug/${endpoint}`, {
+	const response = await fetch(apiPath`/api/w/${workspace}/debug/${endpoint}`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({})

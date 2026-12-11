@@ -13,6 +13,7 @@ import type {
 import Anthropic from '@anthropic-ai/sdk'
 import { get, type Writable } from 'svelte/store'
 import { OpenAPI, ResourceService, type Script } from '../../gen'
+import { apiPath } from '$lib/apiPathParams'
 import { EDIT_CONFIG, FIX_CONFIG, GEN_CONFIG } from './prompts'
 import {
 	getKnownModelMaxOutputTokens,
@@ -128,11 +129,11 @@ export async function fetchAvailableModels(
 
 		// Fetch both foundation models and inference profiles
 		const [foundationModelsResp, inferenceProfilesResp] = await Promise.all([
-			fetch(`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/foundation-models`, {
+			fetch(location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/foundation-models`, {
 				signal,
 				headers
 			}),
-			fetch(`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/inference-profiles`, {
+			fetch(location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/inference-profiles`, {
 				signal,
 				headers
 			})
@@ -200,7 +201,7 @@ export async function fetchAvailableModels(
 	// Standard provider handling
 	const endpoint = 'models'
 	const models = await fetch(
-		`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/${endpoint}`,
+		location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/${endpoint}`,
 		{
 			signal,
 			headers: {
@@ -451,7 +452,7 @@ export const PROVIDER_COMPLETION_CONFIG_MAP: Record<ChatAIProvider, ChatCompleti
 
 export function getAiProxyBaseURL(workspace?: string): string {
 	return workspace
-		? `${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy`
+		? location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy`
 		: `${location.origin}${OpenAPI.BASE}/ai/proxy`
 }
 
@@ -1076,7 +1077,7 @@ export async function getFimCompletion(
 	}
 
 	const response = await fetch(
-		`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/fim/completions`,
+		location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/fim/completions`,
 		{
 			method: 'POST',
 			body: JSON.stringify({

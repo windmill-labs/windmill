@@ -992,6 +992,8 @@ pub struct AutoscalingConfig {
 ///
 /// The `type` field selects the backend: `"script"`, `"dryrun"`, or `"kubernetes"`.
 /// For `"script"`, `path` is required and `tag` is optional.
+/// For `"kubernetes"`, `namespace` and `deployment` are optional and default to the server's
+/// own namespace and `windmill-workers-<worker group>`.
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 #[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
 pub struct AutoscalingIntegration {
@@ -1001,6 +1003,10 @@ pub struct AutoscalingIntegration {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

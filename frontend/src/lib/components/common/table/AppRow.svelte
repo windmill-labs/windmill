@@ -29,8 +29,6 @@
 		Trash,
 		Copy
 	} from 'lucide-svelte'
-	import { goto as gotoUrl } from '$app/navigation'
-	import { page } from '$app/state'
 	import type DeployWorkspaceDrawer from '$lib/components/DeployWorkspaceDrawer.svelte'
 	import { copyToClipboard } from '$lib/utils'
 	import AppDeploymentHistory from '$lib/components/apps/editor/AppDeploymentHistory.svelte'
@@ -40,6 +38,7 @@
 	import { editInForkAllowed, editInForkLabel, onEditInForkClick } from '$lib/utils/editInFork'
 	import EditInForkButton from './EditInForkButton.svelte'
 	import { isCloudHosted } from '$lib/cloud'
+	import { appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 
 	interface Props {
 		app: ListableApp & { draft_only?: boolean; canWrite: boolean }
@@ -256,11 +255,11 @@
 									workspace: $workspaceStore ?? '',
 									path
 								})
-								let url =
-									page.url.protocol +
-									'//' +
-									`${page.url.hostname}/public/${$workspaceStore}/${secretUrl}`
-								gotoUrl(url)
+								window.location.href = secretUrlOf(
+									$workspaceStore ?? '',
+									secretUrl,
+									appLinkOrigin(true)
+								)
 							},
 							hide: execution_mode != 'anonymous'
 						},
