@@ -1,6 +1,7 @@
 import type { AiAgent, FlowModule, InputTransform, OpenFlow } from '$lib/gen'
 import { AGENT_FLOW_LOCAL_KEYS } from '../agentResourceUtils'
 import { agentMemoryMode, keepsManagedMemory } from '../agentFormFields'
+import { mcpInputExpr, mcpPassedInputs, withMcpInputs } from '../mcpPassedInputs'
 
 /**
  * What an agent's chat runs, and files its conversations, under. Conversations are keyed by path
@@ -73,6 +74,7 @@ export const AGENT_CHAT_SCHEMA = {
  */
 export function agentChatFlow(agent: FlowModule): OpenFlow {
 	const value = agent.value as AiAgent
+	const mcpInputs = mcpPassedInputs(value.tools)
 	const brain = Object.fromEntries(
 		Object.entries(value.input_transforms ?? {}).filter(
 			([key]) => !(AGENT_FLOW_LOCAL_KEYS as readonly string[]).includes(key)
@@ -90,13 +92,16 @@ export function agentChatFlow(agent: FlowModule): OpenFlow {
 						input_transforms: {
 							...brain,
 							user_message: { type: 'javascript', expr: 'flow_input.user_message' },
-							user_attachments: { type: 'javascript', expr: 'flow_input.user_attachments' }
+							user_attachments: { type: 'javascript', expr: 'flow_input.user_attachments' },
+							...Object.fromEntries(
+								mcpInputs.map((i) => [i, { type: 'javascript', expr: mcpInputExpr(i) }])
+							)
 						} as AiAgent['input_transforms']
 					}
 				}
 			]
 		},
-		schema: AGENT_CHAT_SCHEMA
+		schema: withMcpInputs(AGENT_CHAT_SCHEMA, mcpInputs)
 	}
 }
 

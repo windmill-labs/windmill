@@ -1019,6 +1019,16 @@ pub async fn handle_ai_agent_job(
                         resource_path: mcp_config.resource_path.clone(),
                         include_tools: Some(mcp_config.include_tools.clone()),
                         exclude_tools: Some(mcp_config.exclude_tools.clone()),
+                        // Read from the step's own args even for a linked agent, whose brain is
+                        // the agent's: the run passes the resource, the agent never holds it.
+                        passed: mcp_config.input.as_ref().map(|input| {
+                            (
+                                input.clone(),
+                                local_args
+                                    .get(input)
+                                    .and_then(|v| serde_json::from_str(v.get()).ok()),
+                            )
+                        }),
                     });
                 }
 
@@ -4026,6 +4036,8 @@ mod tests {
                     resource_path: "u/test/mcp".to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             },
         ];
@@ -4096,6 +4108,8 @@ mod tests {
                     resource_path: path.to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             }
         }

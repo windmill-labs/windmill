@@ -43,6 +43,7 @@
 		type AIAgentConfig
 	} from '../agentResourceUtils'
 	import { agentArgsToTransforms } from '../linkedAgentDrafts'
+	import { mcpPassedInputs, withMcpInputs } from '../mcpPassedInputs'
 	import {
 		AGENT_EDITOR_RUN_INPUTS,
 		AGENT_TOOLS_ROW,
@@ -267,13 +268,15 @@
 
 	// With memory off a run keeps no history of its own, so the form also takes the one to answer
 	// from; managed memory and an older setting would ignore one.
+	let mcpInputs = $derived(mcpPassedInputs(agentValue?.tools))
+	let chatSchema = $derived(withMcpInputs(AGENT_CHAT_SCHEMA, mcpInputs))
 	let formSchema = $derived(
 		agentMemoryMode((agentValue?.input_transforms?.memory as any)?.value) !== 'off'
-			? AGENT_CHAT_SCHEMA
+			? chatSchema
 			: {
-					...AGENT_CHAT_SCHEMA,
+					...chatSchema,
 					properties: {
-						...AGENT_CHAT_SCHEMA.properties,
+						...chatSchema.properties,
 						previous_messages: {
 							type: 'array',
 							items: { type: 'object' },
@@ -703,7 +706,7 @@
 							<div class="h-full overflow-auto">
 								<ModulePreview
 									mod={agentModule as FlowModule}
-									schema={flowLocalAgentSchema(schema)}
+									schema={withMcpInputs(flowLocalAgentSchema(schema), mcpInputs)}
 									pickableProperties={stepPropPicker?.pickableProperties}
 									runInputKeys={AGENT_EDITOR_RUN_INPUTS}
 									bind:testJob
@@ -779,7 +782,7 @@
 							conversationKind={view ? 'deployed' : 'test'}
 							subject="agent"
 							frame="none"
-							inputSchema={AGENT_CHAT_SCHEMA}
+							inputSchema={chatSchema}
 							flowModules={chatModules}
 							composerSettings={onOpenConfig ? configButton : undefined}
 							{openConversation}

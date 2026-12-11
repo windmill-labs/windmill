@@ -1157,6 +1157,12 @@ components:
           description: Blacklist of tools to exclude from this MCP server
           items:
             type: string
+        input:
+          type: string
+          description: Name of the agent step input each run passes its own MCP resource in, so every caller uses their own credentials. resource_path then only names the tool and lists its tools in the editor.
+        provider:
+          type: string
+          description: Who serves the MCP server at resource_path (a known server's id such as github, else the first meaningful label of its host), recorded with input so the chat can offer each caller their own servers of the same provider. Never the URL, which can carry a secret.
       required:
         - tool_type
         - resource_path

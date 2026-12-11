@@ -15,6 +15,7 @@ import { flowLocalInputs, type AIAgentConfig } from './agentResourceUtils'
 import { AGENT_HISTORY_KEYS } from './agentFormFields'
 import type { AgentResourceState } from './agentDraft.svelte'
 import type { AgentTool } from './agentToolUtils'
+import { mcpPassedInputs } from './mcpPassedInputs'
 
 /** A step names its agent bare or as `$res:<path>`/`res://<path>`; all three are the same agent,
  *  and a draft index has to answer for a lookup written any of those ways. Same normalization as
@@ -223,7 +224,10 @@ export function inlineAgentDraft(value: AiAgentValue, args: AIAgentConfig): AiAg
 		tools: (args.tools ?? []) as AgentTool[],
 		input_transforms: {
 			...brain,
-			...flowLocalInputs(value.input_transforms as Record<string, InputTransform>)
+			...flowLocalInputs(
+				value.input_transforms as Record<string, InputTransform>,
+				mcpPassedInputs(args.tools)
+			)
 		}
 	} as AiAgentValue
 }

@@ -1091,6 +1091,15 @@ pub struct McpToolValue {
     pub include_tools: Vec<String>,
     #[serde(default)]
     pub exclude_tools: Vec<String>,
+    /// The agent step input each run passes its own MCP resource in, so every caller acts with
+    /// their own credentials. `resource_path` then only names the tool and lists its tools in the
+    /// editor: the run never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Who serves `resource_path`'s server, as the frontend's `providerKey` names it, so the chat
+    /// can offer each caller their own servers of that provider. Unused by the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

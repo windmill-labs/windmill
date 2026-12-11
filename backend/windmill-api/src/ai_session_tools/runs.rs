@@ -1591,7 +1591,18 @@ fn inline_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) {
                 transforms.insert(key.clone(), json!({ "type": "static", "value": arg }));
             }
         }
-        for key in AGENT_FLOW_LOCAL_KEYS.into_iter().chain(AGENT_OVERRIDE_KEYS) {
+        // A per-user MCP server reaches the step in an input of its own, as in `inlineAgentDraft`.
+        let mcp_inputs: Vec<&str> = draft["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["value"]["input"].as_str())
+            .collect();
+        for key in AGENT_FLOW_LOCAL_KEYS
+            .into_iter()
+            .chain(AGENT_OVERRIDE_KEYS)
+            .chain(mcp_inputs)
+        {
             if let Some(own) = map
                 .get("input_transforms")
                 .and_then(|t| t.get(key))
