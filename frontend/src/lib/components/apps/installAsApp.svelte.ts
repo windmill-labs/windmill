@@ -1,4 +1,5 @@
 import { BROWSER } from 'esm-env'
+import { goto } from '$app/navigation'
 import { appIconImageSrc, defaultIconColor, type AppIcon } from './appIcon'
 
 /** What the console layout links as the page's manifest: an app page links its own, so the
@@ -50,6 +51,49 @@ function detectInstallRoute(): InstallRoute {
 	const firefox = Number(/Firefox\/(\d+)/.exec(ua)?.[1] ?? 0)
 	if (firefox && (/Android/.test(ua) || (/Windows/.test(ua) && firefox >= 144))) return 'firefox'
 	return 'none'
+}
+
+const INSTALL_STEPS_KEY = 'wm_install_steps'
+
+// The installed app itself: Safari opens a Dock or Home Screen app standalone.
+const inInstalledApp =
+	BROWSER &&
+	(window.matchMedia('(display-mode: standalone)').matches ||
+		(navigator as { standalone?: boolean }).standalone === true)
+
+/** The app (`<workspace>:<path>`) whose Safari install steps the tab shows until the user says
+ * they are done. Kept in sessionStorage because the tab cannot see the install happen, and the
+ * steps must outlive the switch to the app alone and any reload. */
+export const installSteps = $state<{ app?: string }>({
+	app: BROWSER && !inInstalledApp ? (readInstallSteps() ?? undefined) : undefined
+})
+
+function readInstallSteps(): string | null {
+	try {
+		return sessionStorage.getItem(INSTALL_STEPS_KEY)
+	} catch {
+		return null
+	}
+}
+
+export function installStepsId(workspace: string, path: string): string {
+	return `${workspace}:${path}`
+}
+
+/** Shows the app alone, the page Safari adds, with the steps to add it above it. */
+export async function startInstallSteps(workspace: string, path: string): Promise<void> {
+	installSteps.app = installStepsId(workspace, path)
+	try {
+		sessionStorage.setItem(INSTALL_STEPS_KEY, installSteps.app)
+	} catch {}
+	await goto(installedAppUrl(workspace, path))
+}
+
+export function endInstallSteps(): void {
+	installSteps.app = undefined
+	try {
+		sessionStorage.removeItem(INSTALL_STEPS_KEY)
+	} catch {}
 }
 
 /** The name an app installs under: its summary, else its path's last segment, since a Dock entry

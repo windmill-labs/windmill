@@ -21,17 +21,21 @@
 	import { AppService, OpenAPI } from '$lib/gen'
 	import { userStore, workspaceStore, type UserExt } from '$lib/stores'
 	import { getUserExt } from '$lib/user'
-	import { ExternalLink, MonitorDown, Pen, UserPlus } from 'lucide-svelte'
+	import { ArrowUp, Check, ExternalLink, MonitorDown, Pen, UserPlus } from 'lucide-svelte'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import Modal from '$lib/components/common/modal/Modal.svelte'
+	import ConditionalPortal from '$lib/components/common/drawer/ConditionalPortal.svelte'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
 	import { page } from '$app/state'
-	import { goto } from '$app/navigation'
 	import {
 		installedAppName,
-		installedAppUrl,
+		endInstallSteps,
 		installPrompt,
+		installSteps,
+		installStepsId,
+		startInstallSteps,
 		installRoute,
 		linkAppManifest,
 		pageManifest
@@ -298,6 +302,7 @@
 	// Offered in every browser: where it cannot install, the button says where it can.
 	const showInstall = $derived(ownsPageHeader && !menuHidden)
 	let installHelpOpen = $state(false)
+	const showInstallSteps = $derived(installSteps.app === installStepsId(workspace, path))
 	async function installApp() {
 		const prompt = installPrompt.event
 		if (prompt && pageManifest.href && installPrompt.manifest === pageManifest.href) {
@@ -307,12 +312,7 @@
 		}
 		if (installRoute === 'safari-mac' || installRoute === 'ios') {
 			// These add the page they are on, so it must be the app alone first.
-			await goto(installedAppUrl(workspace, path))
-			sendUserToast(
-				installRoute === 'safari-mac'
-					? 'Choose File › Add to Dock to install this app'
-					: 'Tap Share › Add to Home Screen to install this app'
-			)
+			await startInstallSteps(workspace, path)
 			return
 		}
 		installHelpOpen = true
@@ -376,6 +376,62 @@
 		{/snippet}
 	</PublicAppFrame>
 </div>
+
+<!-- Only "The app is installed" closes the steps, with no Cancel, Escape or Enter: the tab cannot
+     see Safari add the app, so they stay until the user says they are through. -->
+{#if installRoute === 'ios'}
+	<ConfirmationModal
+		open={showInstallSteps}
+		title="Install {installedAppName(summary, path)} as an app"
+		confirmationText="The app is installed"
+		confirmIcon={Check}
+		type="info"
+		hideCancel
+		keyListen={false}
+		onConfirmed={endInstallSteps}
+	>
+		<ol class="flex list-decimal flex-col gap-1.5 pl-5 text-sm text-secondary">
+			<li>Tap <span class="font-medium text-primary">Share</span>.</li>
+			<li>Tap <span class="font-medium text-primary">Add to Home Screen</span>.</li>
+			<li>Tap <span class="font-medium text-primary">Add</span>.</li>
+		</ol>
+	</ConfirmationModal>
+{:else if showInstallSteps}
+	<!-- Pinned to the top right, under Safari's toolbar Share button, which the arrow points up to. -->
+	<ConditionalPortal condition>
+		<div class="fixed inset-0 z-[9999] bg-gray-500/75"></div>
+		<div class="fixed right-6 top-4 z-[9999] flex w-[28rem] flex-col items-end">
+			<ArrowUp size={44} strokeWidth={3} class="mr-10 animate-bounce text-white drop-shadow" />
+			<div
+				role="dialog"
+				aria-label="Install {installedAppName(summary, path)} as an app"
+				class="flex w-full flex-col gap-3 rounded-md bg-surface p-5 shadow-xl"
+			>
+				<h3 class="text-base font-semibold text-emphasis">
+					Install {installedAppName(summary, path)} as an app
+				</h3>
+				<ol class="flex list-decimal flex-col gap-1.5 pl-5 text-sm text-secondary">
+					<li>
+						In Safari's toolbar, click <span class="font-medium text-primary">Share</span>, then
+						<span class="font-medium text-primary">Add to Dock</span>. It is also under
+						<span class="font-medium text-primary">File › Add to Dock</span> in the menu bar.
+					</li>
+					<li>Click <span class="font-medium text-primary">Add</span>.</li>
+				</ol>
+				<div class="flex justify-end">
+					<Button
+						variant="accent"
+						unifiedSize="sm"
+						startIcon={{ icon: Check }}
+						onClick={endInstallSteps}
+					>
+						The app is installed
+					</Button>
+				</div>
+			</div>
+		</div>
+	</ConditionalPortal>
+{/if}
 
 <!-- The band names the app for whoever opened it, write access or not: the route alone registers
      no item, and the breadcrumb would fall back to the section name "Apps". -->

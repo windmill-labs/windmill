@@ -6,7 +6,7 @@
 		overlayHostActive,
 		overlayShown
 	} from '$lib/components/common/overlayHost.svelte'
-	import { createEventDispatcher, type Snippet } from 'svelte'
+	import { createEventDispatcher, type Component, type Snippet } from 'svelte'
 	import { fade } from 'svelte/transition'
 	import Button from '../button/Button.svelte'
 	import { AlertTriangle, CornerDownLeft, Info, Loader2, RefreshCcw } from 'lucide-svelte'
@@ -38,6 +38,8 @@
 		/** A third way out, drawn between Cancel and the confirm button. */
 		extraAction?: Snippet
 		cancelVariant?: 'default' | 'subtle'
+		/** Drawn before the confirm button's label. */
+		confirmIcon?: Component
 		children?: Snippet
 		onConfirmed?: () => void | Promise<void>
 		onCanceled?: () => void
@@ -59,6 +61,7 @@
 		hideCancel = false,
 		extraAction,
 		cancelVariant = 'default',
+		confirmIcon,
 		children,
 		onConfirmed,
 		onCanceled
@@ -236,6 +239,7 @@
 								shortCut={{ Icon: CornerDownLeft, hide: !keyListen, withoutModifier: true }}
 								variant="accent"
 								destructive={type === 'danger'}
+								startIcon={confirmIcon && !loading ? { icon: confirmIcon } : undefined}
 							>
 								{#if loading}
 									<Loader2 class="animate-spin" />
