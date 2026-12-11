@@ -1646,6 +1646,20 @@ pub async fn get_global_setting(
         .map(|x| x.value);
 
     let mut value = value.unwrap_or(serde_json::Value::Null);
+    if key == INSTANCE_PYTHON_VERSION_SETTING {
+        // The editor lints against the version a worker runs, which takes the forced variable
+        // over the stored value and the plain variable when nothing is stored. This reads the
+        // server's environment, which deployments set the same as the workers'.
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        if let Some(v) = env("FORCE_INSTANCE_PYTHON_VERSION").or_else(|| {
+            value
+                .is_null()
+                .then(|| env("INSTANCE_PYTHON_VERSION"))
+                .flatten()
+        }) {
+            value = serde_json::Value::String(v);
+        }
+    }
     if !reveal.dangerously_reveal_secrets {
         instance_config::redact_setting_secrets(&key, &mut value);
     }

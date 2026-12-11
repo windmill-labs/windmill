@@ -353,14 +353,17 @@ class PyrightPolicy(ServerPolicy):
     def initialization_options(self, value):
         # pyright's language server reads the Python version only from a config file or the
         # interpreter, so a session asking for one gets a project root of its own holding it.
+        # A client may send initialize more than once on one socket: it reuses the folder, since
+        # close() removes only the one it knows.
         self.python_version = _python_version(value)
         if self.python_version:
-            self.project_dir = os.path.join(PYRIGHT_SESSIONS_DIR, uuid.uuid4().hex)
+            if not self.project_dir:
+                self.project_dir = os.path.join(PYRIGHT_SESSIONS_DIR, uuid.uuid4().hex)
             self._write_config({})
         return None
 
     def root(self):
-        return self.project_dir
+        return self.project_dir if self.python_version else None
 
     def _write_config(self, analysis):
         """With a config file present, pyright ignores the client's typeCheckingMode,
@@ -390,13 +393,13 @@ class PyrightPolicy(ServerPolicy):
                 settings["analysis"] = analysis
             if PYTHON_INTERPRETER:
                 settings["pythonPath"] = PYTHON_INTERPRETER
-            if self.project_dir:
+            if self.root():
                 # Written before the answer reaches pyright, which reads the file on receiving it.
                 self._write_config(analysis)
             return settings
         if section == "python.analysis":
             analysis = _pick(value, self.ANALYSIS)
-            if self.project_dir:
+            if self.root():
                 self._write_config(analysis)
             return analysis
         if section == "pyright":
