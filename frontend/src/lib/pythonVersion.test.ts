@@ -28,4 +28,11 @@ describe('resolveScriptPythonVersion', () => {
 		const pep723 = '# /// script\n# requires-python = ">=3.14"\n# dependencies = []\n# ///\n'
 		expect(resolveScriptPythonVersion(pep723 + body, '3.13')).toBe('3.14')
 	})
+
+	it('reads compatible-release and excluded-series specifiers', () => {
+		expect(resolveScriptPythonVersion('# py: ~=3.13.0\n' + body, '3.12')).toBe('3.13')
+		expect(resolveScriptPythonVersion('# py: ~=3.13\n' + body, '3.12')).toBe('3.13')
+		expect(resolveScriptPythonVersion('# py: !=3.12.*\n' + body, '3.12')).toBe('3.13')
+		expect(resolveScriptPythonVersion('# py: >=3.12, !=3.13.*\n' + body, '3.13')).toBe('3.14')
+	})
 })

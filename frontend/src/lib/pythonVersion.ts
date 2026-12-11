@@ -134,18 +134,21 @@ export function resolveScriptPythonVersion(
 }
 
 let instanceVersionLoad: { at: number; value: Promise<string | null | undefined> } | undefined
+let lastInstanceVersion: string | null | undefined
 
 /**
  * The instance Python version setting: null when unset, undefined when this backend does not
  * let the user read it. Cached for a few seconds, since every Python editor on a page asks.
+ * A failed read keeps the last value read: an editor reconnects its language servers whenever
+ * the resolved version changes, so a network blip must not change it.
  */
 export function loadInstancePythonVersion(): Promise<string | null | undefined> {
 	if (!instanceVersionLoad || Date.now() - instanceVersionLoad.at > 5000) {
 		instanceVersionLoad = {
 			at: Date.now(),
 			value: SettingService.getGlobal({ key: 'instance_python_version' }).then(
-				(v) => (typeof v === 'string' ? v : null),
-				() => undefined
+				(v) => (lastInstanceVersion = typeof v === 'string' ? v : null),
+				() => lastInstanceVersion
 			)
 		}
 	}
