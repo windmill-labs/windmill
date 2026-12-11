@@ -14,7 +14,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import type { Script } from '$lib/gen'
 	import Select from './select/Select.svelte'
-	import type { DiffAiReview, DiffVersionOption } from './diff_drawer'
+	import { stripLocksForDiff, type DiffAiReview, type DiffVersionOption } from './diff_drawer'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import type { AIChatManager } from '$lib/components/copilot/chat/AIChatManager.svelte'
 	import { untrack } from 'svelte'
@@ -148,8 +148,9 @@
 		diffViewer?.closeDrawer()
 	}
 
-	function prepareDiff(data: Value) {
+	function prepareDiff(data: Value, keepLocks = false) {
 		const metadata = structuredClone(cleanValueProperties(replaceFalseWithUndefined(data)))
+		if (!keepLocks) stripLocksForDiff(metadata)
 		const content = metadata['content']
 		if (metadata['content'] !== undefined) {
 			metadata['content'] = 'check content diff'
@@ -316,6 +317,7 @@
 					original: Value
 					current: Value
 					title: string
+					keepLocks?: boolean
 					button?: { text: string; onClick: () => void }
 					aiReview?: DiffAiReview
 			  },
@@ -377,12 +379,12 @@
 				aiReviewScope = reviewScope(aiReviewTarget.review, deployed, current)
 			}
 		} else {
-			const { original, current, title, button } = diff
+			const { original, current, title, keepLocks, button } = diff
 			data = {
 				title,
 				mode: 'simple',
-				original: prepareDiff(original),
-				current: prepareDiff(current),
+				original: prepareDiff(original, keepLocks),
+				current: prepareDiff(current, keepLocks),
 				button
 			}
 			diffType = 'custom'
