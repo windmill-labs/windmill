@@ -681,6 +681,13 @@
 					if (fetched?.resource_type === 'json_schema') {
 						clearJsonSchemaResourceCache(ini.path, ws)
 					}
+					// A rename moves the resource's `<path>_<field>` secrets and rewrites their
+					// references server-side; without the saved value, the next save would write
+					// the old paths back.
+					if (s.path !== ini.path && fetched?.resource_type !== 'ai_agent') {
+						const saved = await ResourceService.getResource({ workspace: ws, path: s.path })
+						s.args = (saved.value as Record<string, any>) ?? s.args
+					}
 				} else {
 					await ResourceService.createResource({
 						workspace: ws,

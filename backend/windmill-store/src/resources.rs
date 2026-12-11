@@ -1859,10 +1859,17 @@ fn is_owned_linked_var(resource_path: &str, var_path: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('_'))
 }
 
-/// The variables a rename of `resource_path` moves: the same-path twin always, and each
-/// `<path>_<field>` secret its value references that no other resource does, since moving that
-/// one would break its other referrer. Reads off the non-RLS pool, like the scan it runs.
-async fn owned_vars_to_move(db: &DB, w_id: &str, resource_path: &str) -> Result<Vec<String>> {
+/// The variables a rename of `resource_path` to `npath` moves: the same-path twin always, and
+/// each `<path>_<field>` secret its value references that no other resource does, since moving
+/// that one would break its other referrer. Runs on the non-RLS pool before the rename's
+/// transaction opens: a second connection taken while that one holds its row locks can wait out
+/// a small pool, and a destination the caller cannot read is still taken.
+async fn owned_vars_to_move(
+    db: &DB,
+    w_id: &str,
+    resource_path: &str,
+    npath: &str,
+) -> Result<Vec<String>> {
     let value = sqlx::query_scalar!(
         "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2",
         resource_path,
@@ -1881,9 +1888,30 @@ async fn owned_vars_to_move(db: &DB, w_id: &str, resource_path: &str) -> Result<
     let shared =
         linked_vars_referenced_elsewhere(db, w_id, &field_vars, &[resource_path.to_string()])
             .await?;
-    Ok(std::iter::once(resource_path.to_string())
+    let to_move: Vec<String> = std::iter::once(resource_path.to_string())
         .chain(field_vars.into_iter().filter(|v| !shared.contains(v)))
-        .collect())
+        .collect();
+    // Refused here rather than when the row moves: an external secret is renamed outside the
+    // transaction before its row, so a later conflict could not undo it.
+    let taken = sqlx::query_scalar!(
+        "SELECT d.path FROM variable s
+         JOIN variable d ON d.workspace_id = s.workspace_id
+          AND d.path = $3 || substr(s.path, length($2) + 1)
+         WHERE s.workspace_id = $1 AND s.path = ANY($4)
+         LIMIT 1",
+        w_id,
+        resource_path,
+        npath,
+        &to_move
+    )
+    .fetch_optional(db)
+    .await?;
+    if let Some(taken) = taken {
+        return Err(Error::BadRequest(format!(
+            "Variable {taken} already exists"
+        )));
+    }
+    Ok(to_move)
 }
 
 /// Which of `var_paths` a resource outside `excluded_resource_paths` still references.
@@ -2359,7 +2387,7 @@ async fn update_resource(
     // Read before the transaction opens: the scan for other referrers takes a connection from
     // the non-RLS pool, and doing that while holding the resource's row lock stalls a small pool.
     let vars_to_move = match ns.path.as_deref() {
-        Some(npath) if npath != path => owned_vars_to_move(&db, &w_id, path).await?,
+        Some(npath) if npath != path => owned_vars_to_move(&db, &w_id, path, npath).await?,
         _ => vec![],
     };
 
@@ -2397,9 +2425,7 @@ async fn update_resource(
             .await?;
 
             // Every refusal comes before anything moves: an external secret is renamed outside
-            // the transaction, so a later refusal could not undo an earlier rename. The
-            // destination is checked on the non-RLS pool, since a variable the caller cannot
-            // read still takes the path.
+            // the transaction, so a later refusal could not undo an earlier rename.
             for var in &owned_vars {
                 let new_var_path = format!("{npath}{}", &var.path[path.len()..]);
                 // The variable moves with the resource, so a scoped token needs write access to it
@@ -2408,19 +2434,6 @@ async fn update_resource(
                 check_scopes(&authed, || format!("variables:write:{}", new_var_path))?;
                 if var.is_secret && is_http_store_stored_value(&var.value) {
                     return Err(http_store_rename_error(&var.path));
-                }
-                let taken = sqlx::query_scalar!(
-                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
-                    new_var_path,
-                    w_id
-                )
-                .fetch_one(&db)
-                .await?
-                .unwrap_or(false);
-                if taken {
-                    return Err(Error::BadRequest(format!(
-                        "Variable {new_var_path} already exists"
-                    )));
                 }
             }
             renamed_stored_value = resource.value;
