@@ -1396,7 +1396,8 @@ pub async fn do_postgresql(
                 let query = remove_comments(query);
                 // Used by the data table typechecker to set default schemas
                 if query.starts_with("SET search_path") || query.starts_with("RESET search_path") {
-                    let _ = client.batch_execute(&query).await;
+                    // Extended protocol: refuses a second command smuggled into the string.
+                    let _ = client.execute_typed(&query, &[]).await;
                     continue;
                 }
                 let prepared = client.describe_typed(&query, &[]).await;

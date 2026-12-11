@@ -2967,7 +2967,6 @@ async fn get_datatable_schema(
     });
 
     // First, get all non-system schemas (including empty ones)
-    // unnamed prepared statements survive transaction-mode poolers #12586
     let schema_rows = client
         .query_typed(
             r#"
@@ -3094,8 +3093,6 @@ async fn get_datatable_tables(
                 pg_error_message(&e)
             ))
         })?
-        .first()
-        .ok_or_else(|| Error::internal_err("Database privilege query returned no row".to_string()))?
         .get(0);
 
     let mut table_map: TableListMap = HashMap::new();

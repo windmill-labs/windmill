@@ -8,7 +8,8 @@
 //! tokio-postgres only checks the pairing at run time.
 //!
 //! A result column of a type the client has not seen yet (an enum, a domain, an extension type)
-//! is still looked up with a named statement, so cast such columns (`::text`) in these queries.
+//! is looked up while the rows are already streaming, so on a large result the lookup waits
+//! behind unread rows: cast such columns (`::text`) in these queries.
 
 use tokio_postgres::types::{ToSql, Type};
 
