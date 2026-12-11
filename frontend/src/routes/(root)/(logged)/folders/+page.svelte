@@ -7,15 +7,15 @@
 	import FolderEditorDrawer from '$lib/components/FolderEditorDrawer.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
 	import { userStore, workspaceStore, roleCapabilities } from '$lib/stores'
-	import { Button, Drawer, DrawerContent, EmptyState, Skeleton } from '$lib/components/common'
+	import { Button, EmptyState, Skeleton } from '$lib/components/common'
 	import FolderInfo from '$lib/components/FolderInfo.svelte'
 	import FolderUsageInfo from '$lib/components/FolderUsageInfo.svelte'
-	import { sendUserToast } from '$lib/utils'
 	import { latestRequest } from '$lib/utils/latestRequest'
 	import DataTable from '$lib/components/table/DataTable.svelte'
 	import Cell from '$lib/components/table/Cell.svelte'
 	import { Pen, Trash, Plus, UploadCloud, FolderOpen, Users } from 'lucide-svelte'
-	import DeployToHub from '$lib/components/workspaceSettings/DeployToHub.svelte'
+	import PublishFolderToHubDrawer from '$lib/components/workspaceSettings/PublishFolderToHubDrawer.svelte'
+	import DeleteFolderModal from '$lib/components/DeleteFolderModal.svelte'
 	import Head from '$lib/components/table/Head.svelte'
 	import Row from '$lib/components/table/Row.svelte'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
@@ -29,8 +29,9 @@
 
 	let folders: Folder[] | undefined = $state(undefined)
 	let folderEditorDrawer: FolderEditorDrawer | undefined = $state()
-	let hubDrawer: Drawer | undefined = $state()
-	let publishFolderName: string = $state('')
+	let hubDrawer: PublishFolderToHubDrawer | undefined = $state()
+	let deleteModal: DeleteFolderModal | undefined = $state()
+	let canPublishToHub = $derived(!!($userStore?.is_admin || $userStore?.is_super_admin))
 
 	const folderLoads = latestRequest()
 	async function loadFolders(): Promise<void> {
@@ -95,21 +96,11 @@
 
 <FolderEditorDrawer bind:this={folderEditorDrawer} onSaved={onFolderSaved} />
 
-<Drawer bind:this={hubDrawer} size="1100px">
-	<DrawerContent
-		title="Publish {publishFolderName} to Hub"
-		on:close={() => {
-			hubDrawer?.closeDrawer()
-			publishFolderName = ''
-		}}
-	>
-		{#if publishFolderName}
-			{#key publishFolderName}
-				<DeployToHub folder={publishFolderName} />
-			{/key}
-		{/if}
-	</DrawerContent>
-</Drawer>
+<PublishFolderToHubDrawer bind:this={hubDrawer} />
+<DeleteFolderModal
+	bind:this={deleteModal}
+	onDeleted={(name) => (folders = folders?.filter((f) => f.name !== name))}
+/>
 
 {#if $workspaceStore && !$roleCapabilities.visibility.folders}
 	<div class="bg-red-100 border-l-4 border-red-600 text-orange-700 p-4 m-4 mt-12" role="alert">
@@ -231,32 +222,21 @@
 													disabled: !canWrite,
 													action: () => folderEditorDrawer?.initEdit(name)
 												},
-												{
-													displayName: 'Publish to Hub',
-													icon: UploadCloud,
-													disabled: !($userStore?.is_admin || $userStore?.is_super_admin),
-													action: () => {
-														publishFolderName = name
-														hubDrawer?.openDrawer()
-													}
-												},
+												...(canPublishToHub
+													? [
+															{
+																displayName: 'Publish to Hub',
+																icon: UploadCloud,
+																action: () => hubDrawer?.open(name)
+															}
+														]
+													: []),
 												{
 													displayName: `Delete${canWrite ? '' : ' (require owner permissions)'}`,
 													icon: Trash,
 													type: 'delete',
 													disabled: !canWrite,
-													action: async () => {
-														try {
-															await FolderService.deleteFolder({
-																workspace: $workspaceStore ?? '',
-																name
-															})
-															folders = folders?.filter((f) => f.name !== name)
-														} catch (e) {
-															sendUserToast(e.body, true)
-															loadFolders()
-														}
-													}
+													action: () => deleteModal?.open(name)
 												}
 											]}
 										/>
