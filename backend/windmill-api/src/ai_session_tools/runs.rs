@@ -1974,14 +1974,11 @@ async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         .get("approved")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let mut payload = match args.get("payload") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(m)) => m.clone(),
+    let given_payload = match args.get("payload") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m.clone()),
         Some(_) => return Err("`payload` must be an object".to_string()),
     };
-    if let Some(reason) = opt_str_arg(args, "reason").filter(|r| !r.trim().is_empty()) {
-        payload.insert("reason".into(), reason.into());
-    }
     let info = ctx
         .get(&ctx.ws(&format!("jobs_u/flow/approval_info/{}", enc(id))))
         .await
@@ -1996,26 +1993,57 @@ async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             "You cannot approve or deny run {id}: its approval step limits who may answer it."
         ));
     }
-    // A form's required fields are the flow's next steps' inputs: approving without them
-    // would resume the run with those inputs missing.
     // A flow step's form is its `resume_form`, which nests the schema; a workflow as code
     // hands over the schema itself.
     let form = info["form_schema"]
         .get("schema")
         .unwrap_or(&info["form_schema"]);
+    let has_form = form["properties"]
+        .as_object()
+        .is_some_and(|p| !p.is_empty());
+    // What the approval page shows the user: the form prefilled with the step's defaults,
+    // its fields' options, and the step's description.
+    let form_text = || {
+        let mut out = json!({ "schema": form });
+        for key in ["default_args", "enums", "description"] {
+            if !info[key].is_null() {
+                out[key] = info[key].clone();
+            }
+        }
+        out.to_string()
+    };
+    let mut payload = Map::new();
+    if approved {
+        // The form is the flow's next steps' inputs: the model is shown it before approving,
+        // as the user would be, rather than approving past it with empty values.
+        if has_form && given_payload.is_none() {
+            return Err(format!(
+                "Run {id} was not approved: its approval step has a form. Fill it with the user and pass its values in `payload` (`{{}}` keeps the defaults). The form: {}",
+                form_text()
+            ));
+        }
+        // As the approval page submits it: the step's defaults, under the values given.
+        if let Some(defaults) = info["default_args"].as_object() {
+            payload.extend(defaults.clone());
+        }
+    }
+    payload.extend(given_payload.unwrap_or_default());
+    if let Some(reason) = opt_str_arg(args, "reason").filter(|r| !r.trim().is_empty()) {
+        payload.insert("reason".into(), reason.into());
+    }
     if approved {
         let missing: Vec<&str> = form["required"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|k| !payload.contains_key(*k) && info["default_args"].get(*k).is_none())
+            .filter(|k| payload.get(*k).is_none_or(Value::is_null))
             .collect();
         if !missing.is_empty() {
             return Err(format!(
-                "Run {id} was not approved: its approval form requires {}. Ask the user for them and pass them in `payload`. The form's schema: {}",
+                "Run {id} was not approved: its approval form requires {}. Ask the user for them and pass them in `payload`. The form: {}",
                 missing.join(", "),
-                form
+                form_text()
             ));
         }
     }
@@ -2033,16 +2061,17 @@ async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             format!("Failed to {verb} run {id}: {}", api_message(&e))
         }
     })?;
-    let required = info["required_events"].as_u64().unwrap_or(1);
     let given = info["approvers"].as_array().map_or(0, Vec::len) as u64 + 1;
-    Ok(if !approved {
-        format!("Run {id} was denied: its flow stops at the approval step.")
-    } else if given < required {
-        format!(
+    Ok(match info["required_events"].as_u64() {
+        _ if !approved => format!("Run {id} was denied: its flow stops at the approval step."),
+        Some(required) if given < required => format!(
             "Your approval of run {id} was recorded ({given} of {required} required); the run stays suspended until the rest approve."
-        )
-    } else {
-        format!("Run {id} was approved and resumes.")
+        ),
+        Some(_) => format!("Run {id} was approved and resumes."),
+        // A workflow as code does not say how many approvals its step needs.
+        None => format!(
+            "Your approval of run {id} was recorded; the run resumes once it has every approval it needs."
+        ),
     })
 }
 

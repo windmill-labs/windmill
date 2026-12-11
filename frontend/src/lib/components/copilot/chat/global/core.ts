@@ -795,7 +795,7 @@ const approveRunSchema = z.object({
 		.record(z.string(), z.any())
 		.optional()
 		.describe(
-			"The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`."
+			"The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`. `{}` approves with the form's defaults."
 		),
 	reason: z.string().optional().describe('Why the run is denied, recorded in the audit log.')
 })
@@ -4352,7 +4352,7 @@ export const globalTools: SessionTool<{}>[] = [
 		def: createToolDef(
 			approveRunSchema,
 			'approve_run',
-			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, pass its values in payload; a call missing required form values approves nothing and returns the form's schema.",
+			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, an approval without payload approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload. Fields left out keep their defaults.",
 			{ strict: false }
 		),
 		// Resuming a deployed run is what a production workspace keeps, as running one is.
