@@ -1595,6 +1595,7 @@ addEventListener('message', function (e) {
 		// the preview iframe so it renders the new app.
 		if (fromUiBuilder && e.data.type === 'preview') {
 			lastBuild = { css: e.data.css, js: e.data.js }
+			notifyFirstBuildWaiters()
 			feedPreviewIframe(lastBuild)
 			syncExternalPreview()
 			// Give the fed app a moment to run, so a console read after the wait sees its output.
@@ -1621,7 +1622,10 @@ addEventListener('message', function (e) {
 		if (fromUiBuilder && e.data.type === 'buildError') {
 			buildError = typeof e.data.message === 'string' ? e.data.message : undefined
 			// A successful build settles once the preview has it (see `preview` above).
-			if (buildError !== undefined) buildTracker.settle()
+			if (buildError !== undefined) {
+				buildTracker.settle()
+				notifyFirstBuildWaiters()
+			}
 			return
 		}
 
@@ -2067,7 +2071,48 @@ addEventListener('message', function (e) {
 	let getBundleResolve: (({ css, js }: { css: string; js: string }) => void) | undefined = undefined
 	let getBundleReject: ((reason: Error) => void) | undefined = undefined
 
+	// Covers a cold load: the UI Builder boots, installs the app's packages, then builds.
+	const FIRST_BUILD_TIMEOUT_MS = 60_000
+	let firstBuildWaiters: (() => void)[] = []
+	function notifyFirstBuildWaiters() {
+		const waiters = firstBuildWaiters
+		firstBuildWaiters = []
+		waiters.forEach((w) => w())
+	}
+
+	// The UI Builder answers `getBundle` at once with whatever it holds, which has no
+	// JS until its first build lands, so a deploy confirmed right after the editor
+	// opens would be refused as an empty bundle.
+	function waitForFirstBuild(): Promise<void> {
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				firstBuildWaiters = firstBuildWaiters.filter((w) => w !== check)
+				reject(
+					new Error(
+						`The app has not finished building after ${FIRST_BUILD_TIMEOUT_MS / 1000} seconds, so there is nothing to deploy yet. Check the build logs in the preview, then deploy again.`
+					)
+				)
+			}, FIRST_BUILD_TIMEOUT_MS)
+			function check() {
+				if (lastBuild?.js) {
+					clearTimeout(timer)
+					resolve()
+				} else if (buildError !== undefined) {
+					clearTimeout(timer)
+					reject(new Error(`The app build failed, so there is nothing to deploy:\n${buildError}`))
+				} else if (editorDestroyed) {
+					clearTimeout(timer)
+					reject(new Error('The app editor was closed before the app finished building'))
+				} else {
+					firstBuildWaiters.push(check)
+				}
+			}
+			check()
+		})
+	}
+
 	async function getBundle(): Promise<{ css: string; js: string }> {
+		await waitForFirstBuild()
 		return new Promise((resolve, reject) => {
 			getBundleResolve = resolve
 			getBundleReject = reject
@@ -2431,6 +2476,7 @@ addEventListener('message', function (e) {
 				resolvePendingPreviewRequest(requestId, undefined)
 			editorDestroyed = true
 			buildTracker.release()
+			notifyFirstBuildWaiters()
 		}
 	})
 
