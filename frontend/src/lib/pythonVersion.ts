@@ -154,3 +154,8 @@ export function loadInstancePythonVersion(): Promise<string | null | undefined> 
 	}
 	return instanceVersionLoad.value
 }
+
+/** The instance Python version last read by `loadInstancePythonVersion`, without a request. */
+export function lastInstancePythonVersion(): string | null | undefined {
+	return lastInstanceVersion
+}

@@ -10,7 +10,11 @@
 
 	import { buildWsUrl } from '$lib/wsUrl'
 	import { signLspRequest } from '$lib/components/debug/debugUtils'
-	import { loadInstancePythonVersion, resolveScriptPythonVersion } from '$lib/pythonVersion'
+	import {
+		lastInstancePythonVersion,
+		loadInstancePythonVersion,
+		resolveScriptPythonVersion
+	} from '$lib/pythonVersion'
 	import { sendUserToast } from '$lib/toast'
 
 	import { createEventDispatcher, getContext, onDestroy, onMount, tick, untrack } from 'svelte'
@@ -1400,9 +1404,14 @@
 		return resolveScriptPythonVersion(getCode(), await loadInstancePythonVersion())
 	}
 
-	async function reloadIfPythonVersionChanged() {
+	// Edits re-resolve against the setting value already read: it changes rarely, and connecting
+	// and the page becoming visible again read it afresh.
+	async function reloadIfPythonVersionChanged(readSetting: boolean) {
 		if (!useWebsockets || lang !== 'python' || destroyed) return
-		if ((await scriptPythonVersion()) !== lspPythonVersion) {
+		const version = readSetting
+			? await scriptPythonVersion()
+			: resolveScriptPythonVersion(getCode(), lastInstancePythonVersion())
+		if (version !== lspPythonVersion) {
 			reloadWebsocket()
 		}
 	}
@@ -1671,7 +1680,7 @@
 
 			if (lang === 'python') {
 				pythonVersionTimeout && clearTimeout(pythonVersionTimeout)
-				pythonVersionTimeout = setTimeout(reloadIfPythonVersionChanged, 1000)
+				pythonVersionTimeout = setTimeout(() => reloadIfPythonVersionChanged(false), 1000)
 			}
 
 			ataModel && clearTimeout(ataModel)
@@ -2284,7 +2293,7 @@
 <!-- The instance Python version may have changed in another tab meanwhile. -->
 <svelte:document
 	onvisibilitychange={() =>
-		document.visibilityState === 'visible' && reloadIfPythonVersionChanged()}
+		document.visibilityState === 'visible' && reloadIfPythonVersionChanged(true)}
 />
 <EditorTheme />
 {#if datatableForMigrations && $operatingWorkspace}

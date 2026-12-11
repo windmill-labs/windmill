@@ -333,6 +333,8 @@ PYRIGHT_RULE_LEVELS = frozenset({"none", "information", "warning", "error"})
 
 class PyrightPolicy(ServerPolicy):
     commands = frozenset({"pyright.organizeimports"})
+    # Once a session has its config file, pyright ignores the client's analysis settings: an
+    # option the editor sends works only if it is listed here and written by _write_config.
     ANALYSIS = frozenset(
         {
             "typeCheckingMode",
@@ -366,8 +368,6 @@ class PyrightPolicy(ServerPolicy):
         return self.project_dir if self.python_version else None
 
     def _write_config(self, analysis):
-        """With a config file present, pyright ignores the client's typeCheckingMode,
-        useLibraryCodeForTypes and diagnosticSeverityOverrides: the file carries them instead."""
         config = {"pythonVersion": self.python_version}
         if analysis.get("typeCheckingMode") in PYRIGHT_TYPE_CHECKING_MODES:
             config["typeCheckingMode"] = analysis["typeCheckingMode"]
