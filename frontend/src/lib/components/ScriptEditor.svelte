@@ -2771,6 +2771,7 @@
 			bind:websocketAlive
 			bind:this={editor}
 			schemaContractMarkers={contractMarkers}
+			pythonVersionCode={activeModuleTab !== null ? code : undefined}
 			{yContent}
 			awareness={collab?.provider.awareness}
 			on:change={(e) => {

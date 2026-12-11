@@ -192,6 +192,9 @@
 		// mirror) from the buffer's asset refs vs captured producer schemas.
 		// Warning severity only — contracts never block; empty clears.
 		schemaContractMarkers?: ContractMarker[]
+		// The code whose annotations set the Python version, when the editor shows another file:
+		// a module of a multi-file script runs at its main script's version.
+		pythonVersionCode?: string
 	}
 
 	let {
@@ -227,7 +230,8 @@
 		rawAppRunnableKey = undefined,
 		preparedAssetsSqlQueries,
 		customTag,
-		schemaContractMarkers = []
+		schemaContractMarkers = [],
+		pythonVersionCode = undefined
 	}: Props = $props()
 
 	$effect.pre(() => {
@@ -1401,7 +1405,7 @@
 	let pythonVersionTimeout: number | undefined = undefined
 
 	async function scriptPythonVersion() {
-		return resolveScriptPythonVersion(getCode(), await loadInstancePythonVersion())
+		return resolveScriptPythonVersion(pythonVersionCode ?? getCode(), await loadInstancePythonVersion())
 	}
 
 	// Edits re-resolve against the setting value already read: it changes rarely, and connecting
@@ -1410,7 +1414,7 @@
 		if (!useWebsockets || lang !== 'python' || destroyed) return
 		const version = readSetting
 			? await scriptPythonVersion()
-			: resolveScriptPythonVersion(getCode(), lastInstancePythonVersion())
+			: resolveScriptPythonVersion(pythonVersionCode ?? getCode(), lastInstancePythonVersion())
 		if (version !== lspPythonVersion) {
 			reloadWebsocket()
 		}
