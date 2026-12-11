@@ -899,7 +899,7 @@ fn expand_npmrc_value(value: &str, home: &str, envs: &HashMap<String, String>) -
 /// names one: the worker's env, its HOME config, and `registry_file`, the job dir file the
 /// worker just wrote from the registry settings. Any other `.npmrc` or `bunfig.toml` in the
 /// job dir is the job's own and is never read for mounts.
-fn install_ca_mounts(
+pub(crate) fn install_ca_mounts(
     job_dir: &str,
     registry_file: Option<&str>,
     home: &str,
@@ -2232,6 +2232,8 @@ async fn generate_bun_bundle_unpinning_imports(
 
 struct PulledCodebase {
     is_esm: bool,
+    /// The cache file `{job_dir}/main.js` was linked to, when it was.
+    linked_main_js: Option<String>,
 }
 async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCodebase> {
     let path = windmill_object_store::bundle(&w_id, &id);
@@ -2249,9 +2251,11 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
         if is_tar { "codebase.tar" } else { "main.js" }
     );
 
+    let mut linked = false;
     if std::fs::metadata(&bun_cache_path).is_ok() {
         tracing::info!("loading {bun_cache_path} from cache");
         extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+        linked = true;
     } else {
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
         let object_store = windmill_object_store::get_object_store().await;
@@ -2301,11 +2305,12 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
                     false,
                 )?;
                 extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+                linked = true;
             }
         }
     }
 
-    Ok(PulledCodebase { is_esm })
+    Ok(PulledCodebase { is_esm, linked_main_js: (linked && !is_tar).then_some(bun_cache_path) })
 }
 
 /// Unpack a codebase tar into the job dir, refusing anything but regular files and
@@ -2821,7 +2826,9 @@ pub async fn handle_bun_job(
     let inner_content = inner_content.as_str();
 
     let mut format = BundleFormat::Cjs;
+    let mut linked_main_js = None;
     if has_bundle_cache {
+        linked_main_js = Some(local_path.clone());
         let target;
         let symlink;
 
@@ -2846,6 +2853,7 @@ pub async fn handle_bun_job(
         if pulled_codebase.is_esm {
             format = BundleFormat::Esm;
         }
+        linked_main_js = pulled_codebase.linked_main_js;
     } else {
         match &maybe_lock {
             MaybeLock::Resolved { lock } => {
@@ -3481,6 +3489,7 @@ try {{
     if annotation.native {
         #[cfg(not(feature = "deno_core"))]
         {
+            let _ = linked_main_js;
             tracing::error!(
                 r#""deno_core" feature is not activated, but "//native" annotation used. Returning empty value..."#
             );
@@ -3494,7 +3503,11 @@ try {{
                 &reserved_variables,
                 annotation.no_network,
             );
-            let js_code = read_file_content(&format!("{job_dir}/main.js")).await?;
+            // A cached bundle or codebase is linked in as main.js, which read_file_content
+            // refuses: read the cache file the worker linked rather than follow a link in the
+            // job dir.
+            let main_js = linked_main_js.unwrap_or_else(|| format!("{job_dir}/main.js"));
+            let js_code = read_file_content(&main_js).await?;
             let started_at = Instant::now();
             let args = crate::common::build_args_map(job, client, conn)
                 .await?
@@ -5009,7 +5022,11 @@ pub fn build_nativets_env_code(
 
 #[cfg(feature = "private")]
 use crate::{
-    common::build_envs_map, dedicated_worker_oss::handle_dedicated_process, JobCompletedSender,
+    common::{build_envs_map, proto_str},
+    dedicated_worker_oss::{
+        dedicated_envars, handle_dedicated_process, touch_job_io_files, DedicatedCommand,
+    },
+    JobCompletedSender,
 };
 #[cfg(feature = "private")]
 use tokio::sync::mpsc::Receiver;
@@ -5579,59 +5596,110 @@ pub async fn start_worker(
         .await?;
     }
 
-    if annotation.nodejs {
-        let wrapper_path = format!("{job_dir}/wrapper.mjs");
+    let cmd = dedicated_bun_command(
+        job_dir,
+        annotation.nodejs,
+        annotation.no_network,
+        &[],
+        envs,
+        [&context_envs, &common_bun_proc_envs],
+    )
+    .await?;
+    handle_dedicated_process(
+        &cmd.program,
+        job_dir,
+        context_envs,
+        cmd.envs.clone(),
+        context,
+        common_bun_proc_envs,
+        cmd.args(),
+        killpill_rx,
+        job_completed_tx,
+        base_internal_url,
+        jobs_rx,
+        worker_name,
+        db,
+        script_path,
+        if annotation.nodejs { "nodejs" } else { "bun" },
+        false,
+        concurrency_semaphore,
+    )
+    .await
+}
 
-        handle_dedicated_process(
-            &*NODE_BIN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![&wrapper_path],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "nodejs",
-            false,
-            concurrency_semaphore,
-        )
-        .await
+/// The command of a dedicated bun (or node) process running `wrapper.mjs` from `job_dir`.
+/// Jailed, the run profile binds the job dir's files under `/tmp/<lang>`, plus `extra_files`
+/// (a runner group's scripts), over a `/tmp` on the worker's disk, and sets no time limit.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_bun_command<'a>(
+    job_dir: &str,
+    nodejs: bool,
+    no_network: bool,
+    extra_files: &[String],
+    envs: HashMap<String, String>,
+    launcher_envs: impl IntoIterator<Item = &'a HashMap<String, String>>,
+) -> Result<DedicatedCommand> {
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
+    let lang = if nodejs { "nodejs" } else { "bun" };
+    let root = if jailed {
+        format!("/tmp/{lang}")
     } else {
-        handle_dedicated_process(
-            &*BUN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![
+        job_dir.to_string()
+    };
+    let (program, args): (&str, Vec<String>) = if nodejs {
+        (&NODE_BIN_PATH, vec![format!("{root}/wrapper.mjs")])
+    } else {
+        (
+            &BUN_PATH,
+            [
                 "run",
                 "--preserve-symlinks",
                 "-i",
                 "--prefer-offline",
                 "-r",
                 "./loader.bun.js",
-                &format!("{job_dir}/wrapper.mjs"),
-            ],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "bun",
-            false,
-            concurrency_semaphore,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .chain([format!("{root}/wrapper.mjs")])
+            .collect(),
         )
-        .await
+    };
+    if !jailed {
+        return Ok(DedicatedCommand::direct(program, args, envs));
     }
+    let mut cmd = DedicatedCommand::jailed(program, args)?;
+    touch_job_io_files(job_dir)?;
+    let tmp_mount = cmd.jail_tmp(job_dir).await;
+    let extra_mounts = extra_files
+        .iter()
+        .map(|f| {
+            format!(
+                "mount {{\n    src: {}\n    dst: {}\n    is_bind: true\n}}\n",
+                proto_str(&format!("{job_dir}/{f}")),
+                proto_str(&format!("{root}/{f}"))
+            )
+        })
+        .collect::<String>();
+    write_file(
+        job_dir,
+        "run.config.proto",
+        &NSJAIL_CONFIG_RUN_BUN_CONTENT
+            .replace("{LANG}", lang)
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{CLONE_NEWNET}", nsjail_clone_newnet(no_network))
+            .replace("{UIDGIDMAP}", if *DISABLE_NUSER { "" } else {
+                "uidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}\n\ngidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}"
+            })
+            .replace("{SHARED_MOUNT}", &extra_mounts)
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
+            .replace("{TIMEOUT}", "0")
+            .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
+    )?;
+    Ok(cmd)
 }
 
 #[cfg(test)]

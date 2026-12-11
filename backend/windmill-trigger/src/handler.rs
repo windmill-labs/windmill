@@ -13,7 +13,8 @@ use sql_builder::{bind::Bind, SqlBuilder};
 use sqlx::{FromRow, PgConnection};
 use std::fmt::Debug;
 use windmill_api_auth::{
-    build_scope_path_predicate, check_run_scopes, check_scopes, composed::check_new_hub_paths,
+    build_scope_path_predicate, check_run_scopes, check_scopes,
+    composed::{check_builder_can_name_hub, check_new_hub_paths, resolve_hub_naming},
     ApiAuthed,
 };
 use windmill_common::{
@@ -612,7 +613,7 @@ async fn create_trigger<T: TriggerCrud>(
         .await?;
     let new = trigger_save_runnables::<T>(&new_trigger)?;
     check_run_scopes(&authed, &new)?;
-    check_new_hub_paths(&new, &[], &authed, &db, &workspace_id).await?;
+    check_builder_can_name_hub(&new, &authed, &db, &workspace_id).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -886,6 +887,13 @@ async fn update_trigger<T: TriggerCrud>(
     .await?;
     if edit_trigger.base.path != path {
         check_proper_path(&edit_trigger.base.path)?;
+        windmill_api_auth::require_rename_destination_writer(
+            &authed,
+            &edit_trigger.base.path,
+            &workspace_id,
+            &db,
+        )
+        .await?;
     }
     ensure_available_on_instance::<T>()?;
 
@@ -897,6 +905,7 @@ async fn update_trigger<T: TriggerCrud>(
         .await?;
     let new_runnables = trigger_save_runnables::<T>(&edit_trigger)?;
     check_run_scopes(&authed, &new_runnables)?;
+    let hub = resolve_hub_naming(&new_runnables, &authed, &db, &workspace_id).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -941,16 +950,13 @@ async fn update_trigger<T: TriggerCrud>(
     let before =
         trigger_history::snapshot_row(&mut *tx, T::TABLE_NAME, &workspace_id, path).await?;
     check_new_hub_paths(
+        &hub,
         &new_runnables,
         &before
             .as_ref()
             .map(trigger_runnables::<T>)
             .unwrap_or_default(),
-        &authed,
-        &db,
-        &workspace_id,
-    )
-    .await?;
+    )?;
 
     handler
         .update_trigger(&db, &mut *tx, &authed, &workspace_id, path, edit_trigger)

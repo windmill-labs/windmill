@@ -1088,15 +1088,11 @@ pub(crate) async fn delete_workspace(
     authed: ApiAuthed,
     Query(dwq): Query<DeleteWorkspaceQuery>,
 ) -> Result<String> {
-    let w_id = match w_id.as_str() {
-        "starter" => Err(Error::BadRequest(
-            "starter workspace cannot be deleted".to_string(),
-        )),
-        "admins" => Err(Error::BadRequest(
+    if w_id == "admins" {
+        return Err(Error::BadRequest(
             "admins workspace cannot be deleted".to_string(),
-        )),
-        _ => Ok(w_id),
-    }?;
+        ));
+    }
 
     let is_fork = workspace_is_fork(&db, &w_id).await?;
     if dwq.only_delete_forks.unwrap_or(false) && !is_fork {
@@ -2576,16 +2572,7 @@ async fn require_prod_admin_for_dev_workspace(
     .await?
     .flatten()
     {
-        let is_prod_admin = sqlx::query_scalar!(
-            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled",
-            &prod,
-            &authed.email
-        )
-        .fetch_optional(db)
-        .await?
-        .unwrap_or(false)
-            && !authed.admin_withheld;
-        if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(db, &authed).await? {
+        if !windmill_api_auth::is_own_admin_of_other_workspace(db, authed, &prod).await? {
             return Err(Error::PermissionDenied(format!(
                 "Destroying dev workspace '{w_id}' or its data requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
             )));

@@ -38,6 +38,8 @@ pub enum SsrfValidationError {
     /// The URL targets (or resolves to) a private/internal address. `resolved`
     /// is true when the host was a DNS name that resolved to a private IP.
     Private { resolved: bool },
+    /// The host is (or resolves to) an instance metadata address, which no setting admits.
+    InstanceMetadata,
 }
 
 impl std::fmt::Display for SsrfValidationError {
@@ -63,6 +65,9 @@ impl std::fmt::Display for SsrfValidationError {
             }
             SsrfValidationError::Private { resolved: true } => {
                 write!(f, "URL resolves to a private/internal IP address")
+            }
+            SsrfValidationError::InstanceMetadata => {
+                write!(f, "it is an instance metadata address")
             }
         }
     }
@@ -535,6 +540,82 @@ impl PrivateHostAllowance {
     }
 }
 
+/// What a self-hosted instance lets an endpoint a workspace chooses reach when its
+/// `ALLOW_PRIVATE_*` setting is unset: RFC 1918, shared address space and unique local ranges.
+/// Loopback, the server's own services, is admitted only when listed.
+pub const DEFAULT_PRIVATE_NETWORKS: &str =
+    "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7";
+
+/// The private hosts the setting `env`, whose value is `value`, lets an endpoint a workspace
+/// chooses reach: what it lists, [`DEFAULT_PRIVATE_NETWORKS`] when it is unset, and nothing on
+/// a cloud-hosted instance, which ignores it.
+pub fn workspace_endpoint_allowance(
+    env: &str,
+    value: Option<&str>,
+    cloud_hosted: bool,
+) -> PrivateHostAllowance {
+    if cloud_hosted {
+        if value.is_some_and(|v| !v.trim().is_empty()) {
+            tracing::warn!("Ignoring {env}: a cloud-hosted instance reaches public addresses only");
+        }
+        return PrivateHostAllowance::None;
+    }
+    let value = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_PRIVATE_NETWORKS);
+    let (allowance, invalid) = PrivateHostAllowance::parse(value);
+    for entry in invalid {
+        tracing::warn!(
+            "Ignoring {env} entry {entry:?}: expected a host, host:port, IP address or CIDR range"
+        );
+    }
+    allowance
+}
+
+/// [`validate_url_for_ssrf_allowing`] for an endpoint given as a host and a port (a database or
+/// a broker), which also refuses instance metadata addresses whatever `allowance` admits, even
+/// behind a name `allowance` trusts.
+pub async fn validate_host_allowing(
+    host: &str,
+    port: u16,
+    allowance: &PrivateHostAllowance,
+) -> Result<(), SsrfValidationError> {
+    let check = |ip: &IpAddr, trusted: bool, resolved: bool| {
+        if is_instance_metadata_ip(ip) {
+            Err(SsrfValidationError::InstanceMetadata)
+        } else if !trusted && is_private_ip(ip) && !allowance.admits_ip(ip, Some(port)) {
+            Err(SsrfValidationError::Private { resolved })
+        } else {
+            Ok(())
+        }
+    };
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return check(&ip, false, false);
+    }
+    if host.is_empty() {
+        return Err(SsrfValidationError::MissingHost);
+    }
+    let trusted = allowance.admits_name(host, Some(port));
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| SsrfValidationError::ResolutionFailed {
+            host: host.to_string(),
+            source: e.to_string(),
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(SsrfValidationError::NoAddresses(host.to_string()));
+    }
+    addrs
+        .iter()
+        .try_for_each(|addr| check(&addr.ip(), trusted, true))
+}
+
 /// [`validate_url_for_ssrf`], except that the URL may also reach the private hosts
 /// `allowance` names.
 ///
@@ -608,6 +689,25 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` is where cloud providers serve instance metadata and credentials: link-local
+/// (169.254.0.0/16 and fe80::/10, used by AWS, GCP, Azure, ECS and others), 100.100.100.200
+/// (Alibaba Cloud) and fd00:ec2::/32 (AWS over IPv6), judged on the address a request is
+/// delivered to. Destinations that admit private networks still refuse these.
+pub fn is_instance_metadata_ip(ip: &IpAddr) -> bool {
+    let v4 = |ip: &Ipv4Addr| ip.is_link_local() || *ip == Ipv4Addr::new(100, 100, 100, 200);
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => {
+            let seg = ip.segments();
+            (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
+                // A site's own NAT64 prefix places its IPv4 where only the site knows.
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                || embedded_ipv4(ip).is_some_and(|e| v4(&e))
+        }
+    }
+}
+
 fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
     ip.is_loopback()              // 127.0.0.0/8
         || ip.is_private()        // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
@@ -621,6 +721,9 @@ fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
         || ip.is_documentation()  // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
         // CGNAT / shared address space
         || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64) // 100.64.0.0/10
+        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 0) // 192.0.0.0/24
+        || (ip.octets()[0] == 198 && (ip.octets()[1] & 0xFE) == 18) // 198.18.0.0/15
+        || ip.octets()[0] >= 240 // 240.0.0.0/4 (reserved)
 }
 
 fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
@@ -743,6 +846,10 @@ mod tests {
             "192.168.1.1",
             "169.254.169.254",
             "100.64.0.1",
+            "192.0.0.170",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
             // The whole 0.0.0.0/8 block, not just the unspecified address.
             "0.0.0.0",
             "0.0.0.1",
@@ -770,6 +877,9 @@ mod tests {
         for s in [
             "8.8.8.8",
             "1.1.1.1",
+            "192.0.1.1",
+            "198.20.0.1",
+            "223.255.255.1",
             "2001:4860:4860::8888",
             "2606:4700:4700::1111",
             "64:ff9b::808:808",      // NAT64 of 8.8.8.8
@@ -779,6 +889,39 @@ mod tests {
             let ip: IpAddr = s.parse().unwrap();
             assert!(!is_private_ip(&ip), "{s} should be public");
         }
+    }
+
+    /// Loopback is only reached when listed, a metadata address never.
+    #[tokio::test]
+    async fn validate_host_applies_the_allowance_and_always_refuses_metadata() {
+        let default = workspace_endpoint_allowance("X", None, false);
+        for host in ["127.0.0.1", "[::1]", "localhost", "169.254.169.254"] {
+            assert!(
+                validate_host_allowing(host, 5432, &default).await.is_err(),
+                "{host}"
+            );
+        }
+        assert!(validate_host_allowing("10.1.2.3", 5432, &default)
+            .await
+            .is_ok());
+        assert!(
+            validate_host_allowing("10.1.2.3", 5432, &PrivateHostAllowance::None)
+                .await
+                .is_err()
+        );
+
+        let listed = workspace_endpoint_allowance("X", Some("localhost"), false);
+        assert!(validate_host_allowing("localhost", 5432, &listed)
+            .await
+            .is_ok());
+
+        assert!(matches!(
+            validate_host_allowing("169.254.169.254", 80, &PrivateHostAllowance::All).await,
+            Err(SsrfValidationError::InstanceMetadata)
+        ));
+        assert!(
+            workspace_endpoint_allowance("X", Some("true"), true) == PrivateHostAllowance::None
+        );
     }
 
     #[tokio::test]

@@ -11,7 +11,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use sqlx::FromRow;
 use windmill_api_auth::ApiAuthed;
-use windmill_common::workspaces::get_datatable_replication_resource_from_db_unchecked;
+use windmill_common::workspaces::{
+    get_datatable_replication_resource_from_db_unchecked, resolve_governing_datatable,
+    DataTableCatalogResourceType,
+};
 use windmill_common::{
     db::UserDB,
     error::{to_anyhow, Error, Result},
@@ -20,7 +23,7 @@ use windmill_common::{
     DB,
 };
 use windmill_store::resources::try_get_resource_from_db_as;
-use windmill_trigger::trigger_helpers::TriggerJobArgs;
+use windmill_trigger::trigger_helpers::{check_trigger_host, TriggerJobArgs};
 
 mod bool;
 mod converter;
@@ -424,14 +427,37 @@ pub async fn resolve_postgres_resource(
         // as the dedicated replication user on custom-instance databases.
         let resource_value =
             get_datatable_replication_resource_from_db_unchecked(db, w_id, datatable_name).await?;
-        serde_json::from_value::<Postgres>(resource_value).map_err(|e| Error::SerdeJson {
-            error: e,
-            location: "resolve_postgres_resource".to_string(),
-        })
+        let database = serde_json::from_value::<Postgres>(resource_value).map_err(|e| {
+            Error::SerdeJson { error: e, location: "resolve_postgres_resource".to_string() }
+        })?;
+        // Only an instance database is the server's own; one on a workspace's Postgres resource
+        // names whatever host that resource does.
+        let governing = resolve_governing_datatable(db, w_id, datatable_name).await?;
+        if governing
+            .datatable
+            .database
+            .as_ref()
+            .is_some_and(|d| d.resource_type == DataTableCatalogResourceType::Postgresql)
+        {
+            check_host(&database).await?;
+        }
+        Ok(database)
     } else {
-        try_get_resource_from_db_as::<Postgres>(authed, user_db, db, postgres_resource_path, w_id)
-            .await
+        let database = try_get_resource_from_db_as::<Postgres>(
+            authed,
+            user_db,
+            db,
+            postgres_resource_path,
+            w_id,
+        )
+        .await?;
+        check_host(&database).await?;
+        Ok(database)
     }
+}
+
+async fn check_host(database: &Postgres) -> Result<()> {
+    check_trigger_host(&database.host, database.port.unwrap_or(5432)).await
 }
 
 pub async fn get_pg_connection(

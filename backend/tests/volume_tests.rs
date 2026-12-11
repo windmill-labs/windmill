@@ -726,6 +726,74 @@ export function main() {
     Ok(())
 }
 
+/// A caller allowed only to read a volume gets a read lease: it downloads and releases, and
+/// neither uploads nor commits.
+#[cfg(all(feature = "parquet", feature = "private"))]
+#[sqlx::test(fixtures("base"))]
+async fn test_read_lease_does_not_write(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let (_storage_dir, vol_dir) = setup_filesystem_volume(&db).await?;
+    sqlx::query!(
+        "INSERT INTO volume (workspace_id, name, size_bytes, created_by, extra_perms)
+         VALUES ('test-workspace', 'test-vol', 0, 'u/test-user',
+                 '{\"u/test-user-2\": false, \"u/test-user-3\": true}')"
+    )
+    .execute(&db)
+    .await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/volumes/test-vol",
+        server.addr.port()
+    );
+    let http = reqwest::Client::new();
+
+    for (token, writable) in [("SECRET_TOKEN_2", false), ("SECRET_TOKEN_3", true)] {
+        let begin: serde_json::Value = http
+            .post(format!("{base}/begin"))
+            .bearer_auth(token)
+            .json(&json!({ "worker_name": "w" }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(begin["writable"], json!(writable), "{token}");
+        let upload = http
+            .put(format!("{base}/file/new.txt?worker_name=w"))
+            .bearer_auth(token)
+            .body("written")
+            .send()
+            .await?;
+        let commit = http
+            .post(format!("{base}/commit"))
+            .bearer_auth(token)
+            .json(&json!({
+                "worker_name": "w",
+                "deleted_keys": ["hello.txt"],
+                "symlinks": {},
+                "file_count": 1,
+                "size_bytes": 7
+            }))
+            .send()
+            .await?;
+        assert_eq!(upload.status().is_success(), writable, "{token} upload");
+        assert_eq!(commit.status().is_success(), writable, "{token} commit");
+        if !writable {
+            assert!(!vol_dir.join("new.txt").exists());
+            assert!(vol_dir.join("hello.txt").exists());
+            http.post(format!("{base}/release"))
+                .bearer_auth(token)
+                .json(&json!({ "worker_name": "w" }))
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(vol_dir.join("new.txt"))?, "written");
+    assert!(!vol_dir.join("hello.txt").exists());
+    Ok(())
+}
+
 #[cfg(feature = "parquet")]
 fn raw_code_job(language: ScriptLang, code: &str) -> JobPayload {
     JobPayload::Code(RawCode {

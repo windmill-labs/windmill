@@ -1,5 +1,23 @@
 //this is purely for cloudflare pages redirection purposes
 
+const DEFAULT_TARGET = "app.windmill.dev";
+// Backends a `remote_url` cookie may select. Any other value falls back to the default;
+// session credentials are only ever sent to the default.
+const ALLOWED_TARGETS = new Set<string>([DEFAULT_TARGET]);
+
+// `ignored` is the cookie's raw value when it named no allowed backend.
+function resolveTarget(cookieHeader: string): { target: string; ignored?: string } {
+  const match = cookieHeader.match(/(?:^|;\s*)remote_url=([^;]*)/);
+  if (!match) return { target: DEFAULT_TARGET };
+  let value: string | undefined;
+  try {
+    value = decodeURIComponent(match[1]).trim().toLowerCase();
+  } catch {}
+  return value !== undefined && ALLOWED_TARGETS.has(value)
+    ? { target: value }
+    : { target: DEFAULT_TARGET, ignored: match[1] };
+}
+
 export async function onRequest(context) {
   // Contents of context object
   const {
@@ -14,18 +32,17 @@ export async function onRequest(context) {
   try {
     const url = new URL(request.url);
 
-    // Check for remote_url cookie
-    const cookies = request.headers.get("cookie") || "";
-    const remoteUrlMatch = cookies.match(/remote_url=([^;]+)/);
-    const targetHostname = remoteUrlMatch
-      ? decodeURIComponent(remoteUrlMatch[1])
-      : "app.windmill.dev";
-
+    const { target: targetHostname, ignored } = resolveTarget(request.headers.get("cookie") || "");
     url.hostname = targetHostname;
+    const headers = new Headers(request.headers);
+    if (targetHostname !== DEFAULT_TARGET) {
+      headers.delete("cookie");
+      headers.delete("authorization");
+    }
     const res = await fetch(url.toString(), {
       method: request.method,
       body: request.body,
-      headers: request.headers,
+      headers,
       redirect: "manual",
     });
     const newResponse = new Response(res.body, res);
@@ -47,6 +64,14 @@ export async function onRequest(context) {
       for (const c of setCookies) {
         newResponse.headers.append("set-cookie", c.replace(/;\s*Domain=[^;]*/gi, ""));
       }
+    }
+
+    if (ignored !== undefined) {
+      newResponse.headers.set(
+        "X-Windmill-Preview-Target",
+        `remote_url=${ignored.slice(0, 200)} is not an allowed backend; using ${DEFAULT_TARGET} (allowed: ${[...ALLOWED_TARGETS].join(", ")})`
+      );
+      newResponse.headers.append("set-cookie", "remote_url=; Path=/; Max-Age=0; Secure; SameSite=Strict");
     }
 
     newResponse.headers.set("Cross-Origin-Resource-Policy", "cross-origin");

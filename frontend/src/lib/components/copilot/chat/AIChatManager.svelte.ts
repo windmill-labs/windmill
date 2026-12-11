@@ -62,6 +62,7 @@ import { AI_PROVIDERS, workspaceAIClients, getStreamedCompletionText } from '../
 import { logFeatureUsage } from '$lib/utils/featureUsage'
 import { logDisplayBlocks } from '$lib/components/display/displayTelemetry'
 import { modelSupportsVision } from '../modelConfig'
+import { summarizeProviderError, type ProviderErrorContext } from '../providerError'
 import { getEffectiveModelContextWindow } from '../modelConfig'
 import {
 	getCompactionSummaryPrompt,
@@ -215,7 +216,11 @@ import { scopedKey, onUserChange, migrateLegacyLocalStorage } from '$lib/userSco
 import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 import { AttachedFilesStore } from './files/attachedFiles.svelte'
 import { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
-import type { ArtifactVersionTarget, ImageSource } from '$lib/components/sessions/previewRouter'
+import type {
+	ArtifactVersionTarget,
+	ImageSource,
+	S3FileRef
+} from '$lib/components/sessions/previewRouter'
 import { appendAttachedFilesRoster } from './files/fileTools'
 import { ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL } from './planMode'
 import { PlanModeController, type PlanModeHost } from './planModeController.svelte'
@@ -691,6 +696,7 @@ export class AIChatManager implements ChatViewHost {
 	/** Show an image in the session's preview panel. Set by a session runtime only. */
 	openImage?: (source: ImageSource, label: string) => void
 	closeArtifact?: (artifactId: string) => void
+	openS3File?: (file: S3FileRef) => void
 	#loading = $state<boolean>(false)
 	get loading(): boolean {
 		return this.#loading
@@ -3222,6 +3228,7 @@ export class AIChatManager implements ChatViewHost {
 						access: this.#toolAccess,
 						getChatId: () => this.historyManager.getCurrentChatId(),
 						openArtifact: this.openArtifact,
+						openS3File: this.openS3File,
 						openImage: this.openImage
 					}
 				: {}),
@@ -3532,6 +3539,7 @@ export class AIChatManager implements ChatViewHost {
 		if (message && message.role === 'user') {
 			this.restartGeneration(messageIndex)
 			message.error = false
+			message.errorDetail = undefined
 		} else {
 			throw new Error('No user message found at the specified index')
 		}
@@ -3546,11 +3554,15 @@ export class AIChatManager implements ChatViewHost {
 		}
 	}
 
-	private flagLastMessageAsError = () => {
+	/** Returns whether a message now shows the error, so the caller toasts only when none does. */
+	private flagLastMessageAsError = (err: unknown, context: ProviderErrorContext): boolean => {
 		const lastUserMessage = this.getLastUserMessage()
-		if (lastUserMessage) {
-			lastUserMessage.error = true
+		if (!lastUserMessage) {
+			return false
 		}
+		lastUserMessage.error = true
+		lastUserMessage.errorDetail = summarizeProviderError(err, context)
+		return true
 	}
 
 	// The transcript an interrupted turn leaves behind: the stored history, the
@@ -5078,6 +5090,7 @@ export class AIChatManager implements ChatViewHost {
 				}
 			}
 		} catch (err) {
+			let shownUnderMessage = false
 			stopCheckpoints()
 			console.error(err)
 			// Request failure: keep the usable output as context for a follow-up.
@@ -5128,12 +5141,25 @@ export class AIChatManager implements ChatViewHost {
 				} catch (saveErr) {
 					console.error('Failed to persist partial chat after error', saveErr)
 				}
-				this.flagLastMessageAsError()
+				const model = failingModel ?? sendModel ?? this.currentModel
+				shownUnderMessage = this.flagLastMessageAsError(
+					err instanceof OutputTokenLimitError && this.aiInfo?.freeTier
+						? new Error(FREE_TIER_OUTPUT_TOKEN_LIMIT_MESSAGE)
+						: err,
+					{
+						provider: model?.provider,
+						model: model?.model,
+						hint: webSearchUnavailable ? WEB_SEARCH_ERROR_HINT : undefined,
+						at: new Date()
+					}
+				)
 			}
-			sendUserToast(
-				getSendRequestErrorMessage(err, webSearchUnavailable, !!this.aiInfo?.freeTier),
-				true
-			)
+			if (!shownUnderMessage) {
+				sendUserToast(
+					getSendRequestErrorMessage(err, webSearchUnavailable, !!this.aiInfo?.freeTier),
+					true
+				)
+			}
 		} finally {
 			this.loading = false
 			this.#turnScope = undefined

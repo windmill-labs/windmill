@@ -46,10 +46,11 @@ use windmill_ai::proxy::{
     ProxyExecutionMode, ProxyRequest, AI_SETTINGS_ONLY_HEADER,
 };
 use windmill_ai::request_overrides::{
-    apply_request_overrides_to_proxied_body, parse_request_overrides,
+    apply_request_overrides_to_proxied_body, parse_request_overrides, reasoning_levels,
 };
 use windmill_ai::retry::{send_error, send_with_retries};
 use windmill_ai::types::{OpenAIContent, OpenAIMessage};
+use windmill_ai::usage::{record_token_usage, UsageKey, UsageTotals};
 use windmill_ai::vertex_workload_identity::{
     check_vertex_base_url, exchange_oidc_token, GcpAccessToken, VertexWorkloadIdentity,
 };
@@ -842,6 +843,7 @@ pub struct ExpiringProviderCredentials {
 pub struct ModelPolicy {
     models: std::collections::HashSet<String>,
     max_tokens: HashMap<String, i64>,
+    workspace_models_in_flows_disabled: bool,
 }
 
 /// The fields of a proxied body that [`ModelPolicy::check_body`] reads.
@@ -889,7 +891,11 @@ impl ModelPolicy {
                 Some((key.strip_prefix(&prefix)?.to_string(), i64::from(*limit)))
             })
             .collect();
-        Self { models, max_tokens }
+        Self {
+            models,
+            max_tokens,
+            workspace_models_in_flows_disabled: config.workspace_models_in_flows_disabled,
+        }
     }
 
     /// The output limit to send `model` with: `requested` capped at the configured limit, or
@@ -1091,6 +1097,11 @@ pub struct AIConfig {
     /// free-tier marker. Only the server sets it, per-request.
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub free_tier: Option<FreeTierInfo>,
+    /// Response-only, like `free_tier`: the reasoning levels the Custom AI resource's
+    /// `request_overrides` translates, per model id or `*`. Only the level names leave the
+    /// server, since members may not read the resource itself.
+    #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub custom_ai_reasoning_levels: Option<HashMap<String, Option<Vec<String>>>>,
     /// Per-model price overrides, keyed `provider:model` like `max_tokens_per_model`.
     /// Only models whose rates differ from the built-in table are stored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1212,7 +1223,8 @@ impl AIConfig {
 /// The AI config requests in `w_id` are served from: the workspace's own when it
 /// configures a provider, else the instance's, with the workspace the configured resource
 /// paths live in and, for the instance config, the revision its cache entries are tied to.
-/// `None` when neither configures a provider.
+/// `None` when neither configures a provider. On the instance's config,
+/// `workspace_models_in_flows_disabled` also holds when the workspace turned it on for itself.
 async fn effective_ai_config(
     db: &DB,
     w_id: &str,
@@ -1223,12 +1235,14 @@ async fn effective_ai_config(
     )
     .fetch_one(db)
     .await?;
-    if let Some(config) = workspace_ai_config
-        .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
-        .filter(AIConfig::has_providers)
-    {
-        return Ok(Some((config, w_id.to_string(), None)));
-    }
+    let workspace_ai_config =
+        workspace_ai_config.and_then(|v| serde_json::from_value::<AIConfig>(v).ok());
+    let workspace_flows_disabled = match workspace_ai_config {
+        Some(config) if config.has_providers() => {
+            return Ok(Some((config, w_id.to_string(), None)))
+        }
+        config => config.is_some_and(|c| c.workspace_models_in_flows_disabled),
+    };
     let instance_config =
         sqlx::query_scalar!("SELECT value FROM global_settings WHERE name = 'ai_config'")
             .fetch_optional(db)
@@ -1240,7 +1254,8 @@ async fn effective_ai_config(
     Ok(instance_config
         .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
         .filter(AIConfig::has_providers)
-        .map(|config| {
+        .map(|mut config| {
+            config.workspace_models_in_flows_disabled |= workspace_flows_disabled;
             (
                 config,
                 "admins".to_string(),
@@ -1298,6 +1313,43 @@ async fn configured_credentials(
         ),
     );
     Ok(Some((credentials, policy)))
+}
+
+/// Fills `custom_ai_reasoning_levels` from the Custom AI resource of `config`, a config whose
+/// resources live in `resource_workspace`. Malformed overrides leave it unset rather than failing
+/// the config: the proxy reports them when a request uses them.
+pub(crate) async fn attach_custom_ai_reasoning_levels(
+    db: &DB,
+    config: &mut AIConfig,
+    resource_workspace: &str,
+) -> Result<()> {
+    let Some(resource_path) = config
+        .providers
+        .as_ref()
+        .and_then(|providers| providers.get(&AIProvider::CustomAI))
+        .map(|provider| provider.resource_path.as_str())
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(());
+    };
+    // The raw pool, as for the proxy's credentials: an admin picked the resource, and a member
+    // gets the level names only.
+    let overrides = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT value->'request_overrides' FROM resource WHERE path = $1 AND workspace_id = $2",
+    )
+    .bind(resource_path)
+    .bind(resource_workspace)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    match parse_request_overrides(overrides.as_ref()) {
+        Ok(overrides) if !overrides.is_empty() => {
+            config.custom_ai_reasoning_levels = Some(reasoning_levels(&overrides));
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Ignoring the request overrides of {resource_path}: {e}"),
+    }
+    Ok(())
 }
 
 fn parse_ai_resource(
@@ -1526,7 +1578,7 @@ async fn record_ai_usage(
 ) -> Result<StatusCode> {
     // Pre-sum duplicate keys: two rows hitting the same conflict target in a single
     // INSERT error out ("cannot affect row a second time").
-    let mut agg: HashMap<(String, String, String), AIUsageTotals> = HashMap::new();
+    let mut agg: HashMap<UsageKey, UsageTotals> = HashMap::new();
     for e in payload.events.into_iter().take(MAX_AI_USAGE_EVENTS) {
         if AIProvider::try_from(e.provider.as_str()).is_err()
             || !is_model_shaped(&e.model, 255)
@@ -1535,8 +1587,13 @@ async fn record_ai_usage(
             continue;
         }
         let totals = agg
-            .entry((e.provider, e.model, e.session_id))
-            .or_insert_with(AIUsageTotals::default);
+            .entry(UsageKey {
+                provider: e.provider,
+                model: e.model,
+                session_id: e.session_id,
+                ..Default::default()
+            })
+            .or_insert_with(UsageTotals::default);
         totals.input += e.input_tokens.clamp(0, MAX_TOKENS_PER_EVENT);
         totals.cache_read += e.cache_read_tokens.clamp(0, MAX_TOKENS_PER_EVENT);
         totals.cache_write += e.cache_write_tokens.clamp(0, MAX_TOKENS_PER_EVENT);
@@ -1548,77 +1605,9 @@ async fn record_ai_usage(
             );
         }
     }
-    if agg.is_empty() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let mut providers = Vec::with_capacity(agg.len());
-    let mut models = Vec::with_capacity(agg.len());
-    let mut session_ids = Vec::with_capacity(agg.len());
-    let mut inputs = Vec::with_capacity(agg.len());
-    let mut cache_reads = Vec::with_capacity(agg.len());
-    let mut cache_writes = Vec::with_capacity(agg.len());
-    let mut outputs = Vec::with_capacity(agg.len());
-    let mut reported_costs: Vec<Option<i64>> = Vec::with_capacity(agg.len());
-    let mut requests = Vec::with_capacity(agg.len());
-    for ((provider, model, session_id), totals) in agg {
-        providers.push(provider);
-        models.push(model);
-        session_ids.push(session_id);
-        inputs.push(totals.input);
-        cache_reads.push(totals.cache_read);
-        cache_writes.push(totals.cache_write);
-        outputs.push(totals.output);
-        reported_costs.push(totals.reported_cost);
-        requests.push(totals.requests);
-    }
-
-    sqlx::query!(
-        "INSERT INTO ai_token_usage (workspace_id, email, provider, model, session_id, \
-            input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, \
-            reported_cost_nano_usd, requests)
-         SELECT $1, $2, * FROM UNNEST($3::text[], $4::text[], $5::text[], $6::bigint[], \
-            $7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[])
-         ON CONFLICT (workspace_id, day, email, provider, model, session_id)
-         DO UPDATE SET
-            input_tokens = ai_token_usage.input_tokens + EXCLUDED.input_tokens,
-            cache_read_tokens = ai_token_usage.cache_read_tokens + EXCLUDED.cache_read_tokens,
-            cache_write_tokens = ai_token_usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
-            output_tokens = ai_token_usage.output_tokens + EXCLUDED.output_tokens,
-            reported_cost_nano_usd = CASE
-                WHEN EXCLUDED.reported_cost_nano_usd IS NULL
-                    THEN ai_token_usage.reported_cost_nano_usd
-                ELSE COALESCE(ai_token_usage.reported_cost_nano_usd, 0)
-                    + EXCLUDED.reported_cost_nano_usd
-            END,
-            requests = ai_token_usage.requests + EXCLUDED.requests,
-            updated_at = now()",
-        &w_id,
-        &authed.email,
-        &providers,
-        &models,
-        &session_ids,
-        &inputs,
-        &cache_reads,
-        &cache_writes,
-        &outputs,
-        &reported_costs as &[Option<i64>],
-        &requests
-    )
-    .execute(&db)
-    .await?;
+    record_token_usage(&db, &w_id, &authed.email, "chat", agg).await?;
 
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Default)]
-struct AIUsageTotals {
-    input: i64,
-    cache_read: i64,
-    cache_write: i64,
-    output: i64,
-    reported_cost: Option<i64>,
-    requests: i64,
 }
 
 #[derive(Deserialize)]
@@ -1626,6 +1615,8 @@ struct ListAIUsageQuery {
     days: Option<i32>,
     group_by: Option<String>,
     scope: Option<String>,
+    /// `chat` or `agent`; both when absent.
+    source: Option<String>,
 }
 
 /// A bucket always carries its provider and model: the caller prices it from a
@@ -1634,6 +1625,11 @@ struct ListAIUsageQuery {
 #[derive(Serialize)]
 struct AITokenUsageBucket {
     key: String,
+    /// `chat` or `agent`: grouped by agent, a chat row has no step.
+    source: String,
+    /// Grouped by agent, the key is the step and this the saved agent it ran as, empty for an
+    /// inline step. Empty for every other grouping.
+    agent: String,
     provider: String,
     model: String,
     input_tokens: i64,
@@ -1680,7 +1676,10 @@ async fn list_ai_usage(
     // lives only in the browser that made it, so a bucket keyed on one is a label
     // nobody can resolve. `session_id` is still stored, at the grain the client
     // batches on, should sessions ever gain a server-side name.
-    if !matches!(group_by, "day" | "user" | "model") {
+    if !matches!(query.source.as_deref(), None | Some("chat" | "agent")) {
+        return Err(Error::BadRequest("Unsupported source".to_string()));
+    }
+    if !matches!(group_by, "day" | "user" | "model" | "agent") {
         return Err(Error::BadRequest(format!(
             "Unsupported group_by: {}",
             group_by
@@ -1691,14 +1690,20 @@ async fn list_ai_usage(
     // by cost: rates are applied by the caller, so this query cannot know what a
     // bucket cost. Volume is the closest proxy available here, and the caller is told
     // the listing was capped rather than being left to sum a partial set silently.
+    // Rows with and without a reported cost stay in separate buckets: the caller uses a
+    // bucket's reported cost for all of its tokens, so a merged bucket would drop the
+    // estimate of the rest (an AI step's tokens beside an OpenRouter chat's cost).
     let mut rows = sqlx::query_as!(
         AITokenUsageBucket,
         r#"SELECT
             (CASE $3::text
                 WHEN 'day' THEN day::text
                 WHEN 'user' THEN email
+                WHEN 'agent' THEN step
                 ELSE ''
             END) AS "key!",
+            source AS "source!",
+            (CASE WHEN $3::text = 'agent' THEN agent ELSE '' END) AS "agent!",
             provider AS "provider!",
             model AS "model!",
             SUM(input_tokens)::bigint AS "input_tokens!",
@@ -1710,14 +1715,16 @@ async fn list_ai_usage(
          FROM ai_token_usage
          WHERE workspace_id = $1 AND day > CURRENT_DATE - $2::int
             AND ($5::text IS NULL OR email = $5)
-         GROUP BY 1, provider, model
+            AND ($6::text IS NULL OR source = $6)
+         GROUP BY 1, 2, 3, provider, model, reported_cost_nano_usd IS NULL
          ORDER BY SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens) DESC
          LIMIT $4"#,
         &w_id,
         days,
         group_by,
         AI_USAGE_MAX_BUCKETS + 1,
-        own_email.as_deref()
+        own_email.as_deref(),
+        query.source.as_deref()
     )
     .fetch_all(&db)
     .await?;
@@ -2081,27 +2088,6 @@ async fn global_proxy(
     Ok((status_code, headers, body))
 }
 
-/// The workspace's own switch, which holds even when its providers come from the instance, or
-/// the instance's when they do.
-async fn workspace_models_in_flows_disabled(db: &DB, w_id: &str) -> Result<bool> {
-    let Some((config, _, instance_revision)) = effective_ai_config(db, w_id).await? else {
-        return Ok(false);
-    };
-    // The revision, not the source workspace, marks the instance's config: `admins` runs on it too.
-    if config.workspace_models_in_flows_disabled || instance_revision.is_none() {
-        return Ok(config.workspace_models_in_flows_disabled);
-    }
-    let workspace_ai_config = sqlx::query_scalar!(
-        "SELECT ai_config FROM workspace_settings WHERE workspace_id = $1",
-        w_id
-    )
-    .fetch_one(db)
-    .await?;
-    Ok(workspace_ai_config
-        .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
-        .is_some_and(|c| c.workspace_models_in_flows_disabled))
-}
-
 /// A call made with a job's token names that job, so the audit logs' job filter lists the AI
 /// requests of a run's steps.
 async fn audit_ai_request(db: &DB, authed: &ApiAuthed, w_id: &str, ai_path: &str) -> Result<()> {
@@ -2151,12 +2137,6 @@ async fn proxy(
     {
         return Err(Error::BadRequest(
             "A call that uses the AI settings can't name a resource".to_string(),
-        ));
-    }
-    if settings_only && workspace_models_in_flows_disabled(&db, &w_id).await? {
-        return Err(Error::BadRequest(
-            "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
-                .to_string(),
         ));
     }
 
@@ -2237,6 +2217,12 @@ async fn proxy(
         if let Some((credentials, configured)) =
             configured_credentials(&db, &w_id, &provider).await?
         {
+            if settings_only && configured.workspace_models_in_flows_disabled {
+                return Err(Error::BadRequest(
+                    "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
+                        .to_string(),
+                ));
+            }
             policy = configured
                 .check_body(&method, &body)?
                 .map(|model| (configured, model));

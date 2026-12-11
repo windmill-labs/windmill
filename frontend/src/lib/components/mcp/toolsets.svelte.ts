@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/apiPathParams'
 import { SvelteMap } from 'svelte/reactivity'
 
 export type ToolsetEntry = {
@@ -32,5 +33,5 @@ export function toolset(level: ToolsetLevel): ToolsetEntry[] | undefined {
 /** The scripts and flows a connection to `workspace` lists where the caller's role offers them
  *  as tools. */
 export function runnableToolset(workspace: string): ToolsetEntry[] | undefined {
-	return load(`/api/w/${encodeURIComponent(workspace)}/mcp/runnable_tools`)
+	return load(apiPath`/api/w/${workspace}/mcp/runnable_tools`)
 }

@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.902.5
+  version: 1.907.0
   title: Windmill API
 
   contact:
@@ -2270,6 +2270,10 @@ paths:
                   accent_color: {}
                   api_base_url: {}
                   api_base_url_applies_to: {}
+                  public_app_domain:
+                    type: string
+                    nullable: true
+                    description: on Windmill Cloud, the domain anonymous apps are served from (PUBLIC_APP_DOMAIN), null elsewhere
 
   /settings_u/ruff_config:
     get:
@@ -3856,6 +3860,114 @@ paths:
                     type: string
                     enum:
                       - gitlab
+
+  /w/{workspace}/git_sync/fork_pull_requests:
+    get:
+      tags:
+        - Git Sync
+      summary: Pull requests opened from this fork's branch
+      description: >-
+        For each git-sync repository of this fork or dev workspace that Windmill
+        holds a credential for, the pull/merge requests whose head is the branch
+        the workspace deploys to: every open one, then the most recently
+        updated of any state. Empty for a workspace that is neither a fork nor
+        a dev workspace. Operators are refused. Answers are cached per
+        workspace for a few minutes unless `fresh` is set.
+      operationId: listForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: fresh
+          description: ask the git host now rather than serve a cached answer
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: the fork's pull requests, per repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ForkRepoPullRequests"
+
+  /w/{workspace}/git_sync/delete_fork_branch:
+    post:
+      tags:
+        - Git Sync
+      summary: Delete this fork's git branch
+      description: >-
+        Deletes the `wm-fork/**` branch this fork deploys to from each of its
+        git-sync repositories that Windmill holds a credential for. The branch is
+        derived from the workspace, never taken from the request. Deleting it
+        closes any pull request still open from it. Refused for a dev workspace.
+        Requires workspace admin.
+      operationId: deleteForkBranch
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: what happened to the branch in each repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    branch:
+                      type: string
+                    deleted:
+                      type: boolean
+                      description: False when the branch was already gone.
+                    error:
+                      type: string
+                  required:
+                    - git_repo_resource_path
+                    - branch
+                    - deleted
+
+  /w/{workspace}/git_sync/close_fork_pull_requests:
+    post:
+      tags:
+        - Git Sync
+      summary: Close this fork's pull requests once it is deployed
+      description: >-
+        Closes, with a comment, the open pull requests from the branch this fork
+        deploys to, once the fork has nothing left to deploy to its parent as the
+        caller sees it. Closes nothing after a partial deploy, or for a caller
+        who cannot see every change. The parent's own git sync carries the
+        deployed changes to the repository. Skips dev workspaces. Operators are
+        refused.
+      operationId: closeForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the pull requests closed, or that the host refused to close
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    number:
+                      type: integer
+                    url:
+                      type: string
+                    error:
+                      type: string
+                      description: Set when the host refused; the request is still open.
+                  required:
+                    - git_repo_resource_path
+                    - number
+                    - url
 
   /w/{workspace}/git_sync/credential:
     post:
@@ -9593,6 +9705,35 @@ paths:
               schema:
                 $ref: "#/components/schemas/TokenResponse"
 
+  /oauth/connect_return:
+    get:
+      summary: where a failed connect's error goes back to
+      description: >
+        The result channel and opener origin of the connect the signed-in user started in
+        this browser with this state, for the callback page to report a failure to the
+        window that started it. 404 when no such connect exists.
+      operationId: connectReturn
+      tags:
+        - oauth
+      parameters:
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: where to report the connect's result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    type: string
+                  opener_origin:
+                    type: string
+
   /w/{workspace}/oauth/create_account:
     post:
       summary: create OAuth account
@@ -11390,6 +11531,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/CustomPath"
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -11489,6 +11631,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts. A Hub that predates it ignores it; one up to windmillhub#245 must be updated to windmillhub#250, since it reads "*" as an integration name and refuses "none"'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: hub scripts list
@@ -11521,6 +11669,9 @@ paths:
                           type: number
                         views:
                           type: number
+                        read_only:
+                          type: boolean
+                          description: Whether the Hub marks the script read-only. Absent from a Hub that predates the flag.
                       required:
                         - id
                         - ask_id
@@ -11562,6 +11713,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: script details
@@ -11586,6 +11743,9 @@ paths:
                       type: string
                     kind:
                       $ref: "#/components/schemas/HubScriptKind"
+                    read_only:
+                      type: boolean
+                      description: Whether the Hub marks the script read-only. False when the Hub does not say.
                     score:
                       type: number
                   required:
@@ -11595,6 +11755,7 @@ paths:
                     - summary
                     - app
                     - kind
+                    - read_only
                     - score
 
   /w/{workspace}/scripts/list_search:
@@ -13236,7 +13397,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/RunRetry"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a workspace script (not a hub script), a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -16031,13 +16192,19 @@ paths:
           in: query
           schema:
             type: string
-            enum: [day, user, model]
+            enum: [day, user, model, agent]
         - name: scope
           in: query
           description: workspace-wide usage (admin only) or the calling user's own
           schema:
             type: string
             enum: [workspace, self]
+        - name: source
+          in: query
+          description: only the browser AI chat's usage, or only AI agent and decision steps'; both when omitted
+          schema:
+            type: string
+            enum: [chat, agent]
       responses:
         "200":
           description: usage buckets
@@ -16858,6 +17025,8 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -16911,6 +17080,8 @@ paths:
                       type: array
                       items:
                         type: string
+                    icon:
+                      $ref: "#/components/schemas/AppIcon"
                     skip_draft_deletion:
                       type: boolean
                       description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17030,6 +17201,7 @@ paths:
         - $ref: "#/components/parameters/WorkspaceId"
         - $ref: "#/components/parameters/ScriptPath"
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -17054,6 +17226,30 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AppWithLastVersion"
+
+  /w/{workspace}/apps/icon/{path}:
+    get:
+      summary: get the app's uploaded icon image
+      description: "Kept by the browser for a year when `v` is the image's current hash, as the app list returns it; revalidated on every load otherwise."
+      operationId: getAppIcon
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+        - name: v
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the icon image
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
 
   /w/{workspace}/apps/history/p/{path}:
     get:
@@ -17194,6 +17390,7 @@ paths:
           schema:
             type: string
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -17325,6 +17522,11 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  description: "Absent keeps the icon; null removes it."
+                  nullable: true
+                  allOf:
+                    - $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17397,6 +17599,8 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17466,6 +17670,11 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  description: "Absent keeps the icon; null removes it."
+                  nullable: true
+                  allOf:
+                    - $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17522,6 +17731,11 @@ paths:
                       type: array
                       items:
                         type: string
+                    icon:
+                      description: "Absent keeps the icon; null removes it."
+                      nullable: true
+                      allOf:
+                        - $ref: "#/components/schemas/AppIcon"
                     skip_draft_deletion:
                       type: boolean
                       description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -18065,7 +18279,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18133,7 +18347,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18248,7 +18462,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the restarted run invisible to the flow owner (a restarted flow preview keeps it as sent). A restart runs as its caller; for a deployed flow, a restart of one deployed visible to its runner only is invisible to its owner whatever this says, and a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18330,7 +18544,7 @@ paths:
         - $ref: "#/components/parameters/RunRetry"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a deployed script, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -26703,6 +26917,12 @@ paths:
                       type: string
                     tag:
                       type: string
+                    namespace:
+                      description: kubernetes only, defaults to the server's own namespace
+                      type: string
+                    deployment:
+                      description: kubernetes only, defaults to windmill-workers-<worker group>
+                      type: string
                   required:
                     - type
               required:
@@ -26726,6 +26946,22 @@ paths:
       operationId: nativeKubernetesAutoscalingHealthcheck
       tags:
         - config
+      parameters:
+        - name: worker_group
+          description: Also check that the group's deployment exists
+          in: query
+          schema:
+            type: string
+        - name: namespace
+          description: Namespace to check, defaults to the server's own namespace
+          in: query
+          schema:
+            type: string
+        - name: deployment
+          description: Deployment to check, defaults to windmill-workers-<worker_group>
+          in: query
+          schema:
+            type: string
       responses:
         "200":
           description: Kubernetes autoscaling is healthy
@@ -31045,6 +31281,15 @@ components:
         it the response only advertises the declared sdk_scopes.
       schema:
         type: boolean
+    EmbedIsolate:
+      name: isolate
+      in: query
+      required: false
+      description: >
+        The viewer declined the trust prompt: render the app isolated even
+        where its policy would run it with the viewer's session.
+      schema:
+        type: boolean
     PathId:
       name: id
       in: path
@@ -31117,13 +31362,13 @@ components:
         format: uuid
     WorkerTag:
       name: tag
-      description: Override the tag to use
+      description: Override the tag to use. A token scoped to specific runnables cannot set it on a run route.
       in: query
       schema:
         type: string
     CacheTtl:
       name: cache_ttl
-      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl
+      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl. A token scoped to specific runnables cannot set it, and it is ignored for a runnable that runs as its deployed on-behalf-of identity rather than the caller.
       in: query
       schema:
         type: string
@@ -33049,6 +33294,18 @@ components:
             maximum: 2000000
         free_tier:
           $ref: "#/components/schemas/FreeTierInfo"
+        custom_ai_reasoning_levels:
+          type: object
+          readOnly: true
+          description: >
+            Response-only. The reasoning effort levels the Custom AI resource's
+            request_overrides translates, keyed by model id or `*`; null for an entry
+            that translates none.
+          additionalProperties:
+            type: array
+            nullable: true
+            items:
+              type: string
         model_pricing:
           type: object
           additionalProperties:
@@ -33322,7 +33579,13 @@ components:
       properties:
         key:
           type: string
-          description: the grouped dimension's value; empty when grouping by model
+          description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
+        source:
+          type: string
+          enum: [chat, agent]
+        agent:
+          type: string
+          description: the saved agent the step ran as, empty for an inline step, when grouping by agent; empty otherwise
         provider:
           type: string
         model:
@@ -33341,6 +33604,8 @@ components:
           type: integer
       required:
         - key
+        - source
+        - agent
         - provider
         - model
         - input_tokens
@@ -33518,7 +33783,7 @@ components:
       description: |
         A row in the merged runnables listing. `type` is the discriminator;
         kind-specific fields (hash/language/kind for scripts, execution_mode/
-        version for apps, agent_memory/ws_specific for agents) are present only
+        version/icon for apps, agent_memory/ws_specific for agents) are present only
         for that kind. An agent is an `ai_agent` resource whose description is
         reported as `summary`. `edited_at` is the unified last-updated time (a
         script's created_at, a flow/app/agent's edit time).
@@ -33597,6 +33862,8 @@ components:
         version:
           type: integer
           format: int64
+        icon:
+          $ref: "#/components/schemas/AppIcon"
         agent_memory:
           description: agent-only. The agent's `memory` setting.
         ws_specific:
@@ -34756,6 +35023,9 @@ components:
             - $ref: "#/components/schemas/UserSource"
         is_service_account:
           type: boolean
+        has_instance_account:
+          type: boolean
+          description: "Set by the workspace user list and get: false when the member's email has no account on the instance, so they cannot log in until one is created (or until they first sign in through SSO). Service accounts never have one."
         non_member:
           type: boolean
           description: "True when this is a superadmin viewing a workspace they are not a member of (is_admin/role reflect the superadmin fallback, not an actual membership)."
@@ -34786,7 +35056,7 @@ components:
           description: "The instance group name (when source is 'instance_group')"
         self_joined:
           type: boolean
-          description: "False when another person added the user (source is 'manual'); apps then render isolated for them unless they are an admin of the workspace or the app's author"
+          description: "False when another person added the user (source is 'manual')"
       required:
         - source
 
@@ -40092,6 +40362,9 @@ components:
                 description: The member's workspace role.
               capabilities:
                 $ref: "#/components/schemas/RoleCapabilities"
+              hub:
+                description: The role's own Hub setting, absent for an admin or a role that sets none.
+                $ref: "#/components/schemas/RoleHub"
             required:
               - id
               - name
@@ -40653,6 +40926,32 @@ components:
             flow_conversations:write). Every such token can call whoami without
             consent, whether `users:read` is declared or not.
 
+    AppIcon:
+      type: object
+      description: |
+        The icon an app's author picks: a Lucide icon on a color, or an uploaded image.
+        An image carries `src` where the image itself is sent or read whole (create, update,
+        the full get) and `hash` where it is not (the app list, the lite get): the image is
+        then at `/apps/icon/{path}?v={hash}`. An update may name an image by `hash` alone to
+        set the image the app stores under it: setting a Lucide icon keeps the stored image,
+        and removing the icon (`null`) deletes it.
+      properties:
+        kind:
+          type: string
+          enum: [lucide, image]
+        name:
+          type: string
+          description: Lucide icon name, kebab-case.
+        color:
+          type: string
+          description: Background color, `#rrggbb`.
+        src:
+          type: string
+          description: Base64 PNG, JPEG or WebP data URL, up to 64 KB.
+        hash:
+          type: string
+      required:
+        - kind
     ListableApp:
       type: object
       properties:
@@ -40685,6 +40984,8 @@ components:
           items:
             type: string
           default: []
+        icon:
+          $ref: "#/components/schemas/AppIcon"
         is_draft:
           type: boolean
           description: |
@@ -41022,6 +41323,8 @@ components:
           items:
             type: string
           default: []
+        icon:
+          $ref: "#/components/schemas/AppIcon"
       required:
         - id
         - workspace_id
@@ -41116,8 +41419,36 @@ components:
           type: string
           nullable: true
           description: >
-            The caller's own email, returned alongside sdk_scopes so the viewer
-            can key its stored "do not ask again" per person.
+            The caller's own email, returned alongside sdk_scopes and
+            trust_prompt so the viewer can key its stored answer per person.
+        trust_prompt:
+          type: object
+          nullable: true
+          description: >
+            Set when the app runs with this viewer's session and the viewer did
+            not deploy its live version: 1.907.0
+            its code runs, or to open it isolated.
+          properties:
+            version:
+              type: integer
+              description: The live app version; an answer is remembered per version.
+            deployed_by:
+              type: string
+          required:
+            - version
+            - deployed_by
+        icon:
+          $ref: "#/components/schemas/AppIcon"
+          description: >
+            The app's icon, an image with its `src` data URL. Returned by the
+            public and custom-path routes, for the page's tab icon; absent when
+            the app has none.
+        moved_to:
+          type: string
+          nullable: true
+          description: >
+            On Windmill Cloud, asked for an anonymous app off the public app
+            domain: the domain the app is served from, and nothing else is set.
       required:
         - raw_app
         - sandbox
@@ -41178,6 +41509,18 @@ components:
             Resource fields the provider's `connect_fields` picked on connect
             (Salesforce's instance_url, Docusign's account_id and base_uri,
             QuickBooks' realmId), for the connect dialog to prefill.
+        channel:
+          type: string
+          description: >
+            The result channel the opening window named when it started the
+            connect, for the callback page to answer on when it has no
+            `window.opener`.
+        opener_origin:
+          type: string
+          description: >
+            The origin of the window that started the connect, which can
+            differ from the base URL's the callback page runs on, for the
+            callback page to post the result to.
 
       required:
         - access_token
@@ -41418,7 +41761,7 @@ components:
           type: string
     DatatableMigrationWithStatus:
       type: object
-      required: [timestamp, name, code_up, status]
+      required: [timestamp, name, code_up, status, modified_since_run]
       properties:
         timestamp:
           type: integer
@@ -41444,6 +41787,9 @@ components:
           type: integer
           format: int64
           description: when not run, the earliest pending migration that must be applied first; when run, the latest applied migration that must be rolled back first
+        modified_since_run:
+          type: boolean
+          description: ran, and its up SQL has been rewritten since, so this data table ran an earlier version of it
     DataTableSchema:
       type: object
       required: [datatable_name, schemas]
@@ -41663,6 +42009,54 @@ components:
         - endPoint
         - useSSL
         - pathStyle
+
+    ForkRepoPullRequests:
+      type: object
+      properties:
+        git_repo_resource_path:
+          type: string
+        branch:
+          type: string
+          description: The branch the workspace deploys to; every listed request has it as its head.
+        pull_requests:
+          type: array
+          items:
+            $ref: "#/components/schemas/BranchPullRequest"
+        error:
+          type: string
+          description: Set when the git host could not be asked.
+      required:
+        - git_repo_resource_path
+        - branch
+        - pull_requests
+
+    BranchPullRequest:
+      type: object
+      properties:
+        number:
+          type: integer
+          description: GitHub's PR number or GitLab's project-scoped iid.
+        title:
+          type: string
+        url:
+          type: string
+        state:
+          type: string
+          enum:
+            - open
+            - draft
+            - merged
+            - closed
+        base:
+          type: string
+        updated_at:
+          type: string
+      required:
+        - number
+        - title
+        - url
+        - state
+        - base
 
     WorkspaceGitSyncSettings:
       type: object
@@ -42436,6 +42830,24 @@ components:
           description: With `runnables`, sent to the AI client when it connects, after the server's own instructions. A request to the model, not a permission.
       required: [access]
 
+    HubAccess:
+      type: string
+      enum: [none, read, write]
+      description: What a role without code may do with the Hub scripts of one integration. `read` allows only the scripts an approver marked read-only on the Hub; `write` implies `read`; `none` excludes an integration under a `*` default.
+
+    HubAccessList:
+      type: object
+      description: Hub integrations (lowercased) with the level allowed. The `*` key sets the level of every integration the list does not name, those the Hub adds later included; without it, they get nothing. A key may not contain `/`.
+      additionalProperties:
+        $ref: "#/components/schemas/HubAccess"
+
+    RoleHub:
+      description: What members of a role without `code` may use from the Hub, applied only to a role that composes flows or apps or manages schedules or triggers. `all` is every integration at `write`, those the Hub adds later included, like a list with `*` at `write`; a list allows its integrations; `{}` allows nothing. Unset falls through to the layer below, and with none set the role allows nothing.
+      oneOf:
+        - type: string
+          enum: [all]
+        - $ref: "#/components/schemas/HubAccessList"
+
     RoleDefinition:
       type: object
       description: One entry of the `workspace_roles` instance setting.
@@ -42448,6 +42860,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
       required: [name]
 
     RoleOverride:
@@ -42459,6 +42873,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
 
     RoleOverrides:
       type: object
@@ -42477,6 +42893,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilities"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
         source:
           type: string
           enum: [instance, workspace]
@@ -42498,6 +42916,11 @@ components:
           description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
           additionalProperties:
             $ref: "#/components/schemas/McpRoleSetting"
+        instance_hub:
+          type: object
+          description: The instance's own Hub setting of each role that has one. In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/RoleHub"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42506,7 +42929,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, instance_mcp, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_mcp, instance_hub, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object

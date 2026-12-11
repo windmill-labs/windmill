@@ -305,7 +305,7 @@ pub async fn create_many_http_triggers(
         let new = trigger_save_runnables::<HttpTrigger>(new_http_trigger)?;
         let checked = match windmill_api_auth::check_run_scopes(&authed, &new) {
             Ok(()) => {
-                windmill_api_auth::composed::check_new_hub_paths(&new, &[], &authed, &db, &w_id)
+                windmill_api_auth::composed::check_builder_can_name_hub(&new, &authed, &db, &w_id)
                     .await
             }
             err => err,

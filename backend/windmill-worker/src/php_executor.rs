@@ -236,6 +236,12 @@ pub async fn composer_install(
     let composer_download_cache = staging.entry(".composer-cache");
     tokio::fs::create_dir(&composer_home).await?;
     tokio::fs::create_dir(&composer_download_cache).await?;
+    // Operators keep private-repository credentials in `<cache>/composer/auth.json`, which no
+    // job can write. Only that file is carried into the job's home, not a `config.json`
+    // beside it. `COMPOSER_AUTH` works too.
+    if let Ok(auth) = read_regular_file(&format!("{}/auth.json", *COMPOSER_CACHE_DIR)).await {
+        write_file(&composer_home, "auth.json", &auth)?;
+    }
 
     // `composer install` runs the plugin and script code of installed packages, so
     // when sandboxing is on it is confined under nsjail like the run step, with only

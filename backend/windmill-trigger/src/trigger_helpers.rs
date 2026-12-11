@@ -918,7 +918,7 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
     });
     let error_handler_args = error_handler_args.map(|args| args.0.clone());
 
-    let (job_payload, tag, delete_after_use, delete_after_secs, timeout, on_behalf_of) = {
+    let (job_payload, tag, delete_after_use, delete_after_secs, timeout, _) = {
         let db_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
         script_path_to_payload(
             script,
@@ -947,14 +947,9 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
             Some(authed.clone().into()),
             PushIsolationLevel::Transaction(tx),
         )
-    } else if let Some(on_behalf_of) = on_behalf_of.as_ref() {
-        (
-            on_behalf_of.email.as_str(),
-            on_behalf_of.permissioned_as.clone(),
-            None,
-            PushIsolationLevel::IsolatedRoot(db.clone()),
-        )
     } else {
+        // The wrapper can run the trigger author's error handler, so it runs as the trigger:
+        // the script step still takes the script's own `on_behalf_of`.
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
@@ -1061,4 +1056,81 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
         tx.commit().await?;
         Ok((uuid, resolved_delete_secs, None))
     }
+}
+
+/// Private hosts the database or broker of a trigger may be on: `true`, `false`, or a
+/// comma-separated list of hosts, `host:port`, IP addresses and CIDR ranges.
+/// Unset, it admits [`windmill_common::ssrf::DEFAULT_PRIVATE_NETWORKS`] on a self-hosted
+/// instance.
+pub const ALLOW_PRIVATE_TRIGGER_HOSTS_ENV: &str = "ALLOW_PRIVATE_TRIGGER_HOSTS";
+
+lazy_static::lazy_static! {
+    static ref TRIGGER_HOST_ALLOWANCE: windmill_common::ssrf::PrivateHostAllowance =
+        windmill_common::ssrf::workspace_endpoint_allowance(
+            ALLOW_PRIVATE_TRIGGER_HOSTS_ENV,
+            std::env::var(ALLOW_PRIVATE_TRIGGER_HOSTS_ENV).ok().as_deref(),
+            *windmill_common::worker::CLOUD_HOSTED,
+        );
+}
+
+/// [`check_trigger_host`] for an address given as a URL (`https://host/path`, `nats://host:port`)
+/// or as `host:port`, with `default_port` when it names none.
+pub async fn check_trigger_address(address: &str, default_port: u16) -> Result<()> {
+    let url = if address.contains("://") {
+        address.to_string()
+    } else {
+        format!("tcp://{address}")
+    };
+    let parsed = reqwest::Url::parse(&url).map_err(|e| {
+        windmill_common::error::Error::BadRequest(format!("Invalid address {address}: {e}"))
+    })?;
+    let host = parsed.host_str().unwrap_or_default();
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+    check_trigger_host(host, port).await
+}
+
+/// Checks the database or broker host a trigger connects to.
+pub async fn check_trigger_host(host: &str, port: u16) -> Result<()> {
+    use windmill_common::ssrf::{PrivateHostAllowance, SsrfValidationError};
+    // A Unix socket has no address to judge.
+    if host.starts_with('/') {
+        return if *TRIGGER_HOST_ALLOWANCE == PrivateHostAllowance::All {
+            Ok(())
+        } else {
+            Err(windmill_common::error::Error::BadRequest(format!(
+                "The host {host} cannot be used: a Unix socket is only reachable when \
+                 {ALLOW_PRIVATE_TRIGGER_HOSTS_ENV}=true"
+            )))
+        };
+    }
+    windmill_common::ssrf::validate_host_allowing(host, port, &TRIGGER_HOST_ALLOWANCE)
+        .await
+        .map_err(|e| {
+            // A name that does not resolve for now is retried by a listener, not given up on.
+            if matches!(
+                e,
+                SsrfValidationError::ResolutionFailed { .. } | SsrfValidationError::NoAddresses(_)
+            ) {
+                return crate::listener::transient_error(e.to_string());
+            }
+            let reason = match e {
+                SsrfValidationError::Private { .. } => {
+                    let hint = if *windmill_common::worker::CLOUD_HOSTED {
+                        String::new()
+                    } else {
+                        format!(
+                            ". To use one on a private network, add its host (host, host:port \
+                             or CIDR range) to the comma-separated \
+                             {ALLOW_PRIVATE_TRIGGER_HOSTS_ENV} environment variable of the \
+                             Windmill servers"
+                        )
+                    };
+                    format!("it is a private address{hint}")
+                }
+                e => e.to_string(),
+            };
+            windmill_common::error::Error::BadRequest(format!(
+                "The host {host} cannot be used: {reason}"
+            ))
+        })
 }

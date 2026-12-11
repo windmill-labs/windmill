@@ -28,6 +28,7 @@ import {
 } from './stores'
 import { getLocalSetting, storeLocalSetting } from './utils'
 import {
+	type CustomAiReasoningLevels,
 	type ReasoningProviderModel,
 	stripLegacyThinkingSuffix
 } from './components/copilot/reasoningRegistry'
@@ -107,6 +108,8 @@ export type CopilotInfo = {
 	/** Workspace models are turned off for flows and agents, by the workspace or by the instance it runs on
 	 *  (`workspace_models_in_flows_disabled`): the proxy refuses every step on `$ai_settings`. */
 	workspaceModelsDisabled?: boolean
+	/** The reasoning levels the Custom AI resource translates (`custom_ai_reasoning_levels`). */
+	customAiReasoningLevels?: CustomAiReasoningLevels
 }
 
 export const copilotInfo = writable<CopilotInfo>({
@@ -206,7 +209,8 @@ function buildCopilotInfo(aiConfig: AIConfig, userDisabled: boolean): CopilotInf
 			webSearchBackend: aiConfig.web_search?.provider,
 			modelPricing: aiConfig.model_pricing ?? {},
 			freeTier: aiConfig.free_tier,
-			workspaceModelsDisabled: aiConfig.workspace_models_in_flows_disabled === true
+			workspaceModelsDisabled: aiConfig.workspace_models_in_flows_disabled === true,
+			customAiReasoningLevels: aiConfig.custom_ai_reasoning_levels
 		}
 	} else {
 		return {
@@ -387,6 +391,20 @@ export type AiTarget = { workspace: string; info: CopilotInfo }
 /** What an AI session sends with, for code that otherwise reads the tab's model and config.
  * Both are undefined while the session's config is loading. */
 export type SessionAi = { model: ReasoningProviderModel | undefined; info: CopilotInfo | undefined }
+
+const AI_FIX_REQUEST_KEY = 'userAiFixRequest'
+export const DEFAULT_AI_FIX_REQUEST = 'Find out why it failed, then fix the code.'
+
+/** What the AI Fix button asks for after describing the failing run. The button sends it as
+ * the user's own message, so it outranks a system prompt that says to leave the code alone:
+ * a user who wants a diagnosis only has to change this, not argue with it. Empty = default. */
+export const userAiFixRequest = writable<string>(getLocalSetting(AI_FIX_REQUEST_KEY) ?? '')
+
+export function setUserAiFixRequest(value: string) {
+	const trimmed = value.trim()
+	userAiFixRequest.set(trimmed)
+	storeLocalSetting(AI_FIX_REQUEST_KEY, trimmed || undefined)
+}
 
 export function getUserCustomPrompts(): Record<string, string> {
 	const stored = getLocalSetting(USER_CUSTOM_PROMPTS_KEY)

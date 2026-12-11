@@ -825,6 +825,8 @@ pub async fn prepare_push_args(
             main_args.insert(k, to_raw_value(&v));
         }
     }
+    // A tool's arguments are the runnable's inputs, never how it runs.
+    windmill_common::jobs::sanitize_untrusted_args(&mut main_args);
 
     // MCP is not one of the `TRIGGER_KIND` enum values and does not need to be:
     // the per-kind arms of the no-preprocessor heuristic are payload-shape

@@ -7,8 +7,7 @@ edition.workspace = true
 [lib]
 name = "windmill_trigger_azure"
 path = "src/lib.rs"
-# src/ has no unit tests or doctests: remove both lines before adding one, or cargo test never runs it.
-test = false
+# src/ has no doctests: remove this line before adding one, or cargo test never runs it.
 doctest = false
 
 [features]

@@ -495,6 +495,7 @@ struct TopHubScriptsQuery {
     limit: Option<i64>,
     app: Option<String>,
     kind: Option<String>,
+    allowed: Option<String>,
 }
 
 async fn get_top_hub_scripts(
@@ -510,6 +511,9 @@ async fn get_top_hub_scripts(
     }
     if let Some(query_kind) = query.kind {
         query_params.push(("kind", query_kind.to_string().clone()));
+    }
+    if let Some(allowed) = query.allowed {
+        query_params.push(("allowed", allowed));
     }
 
     let (status_code, headers, response) = query_elems_from_hub(
@@ -1394,6 +1398,12 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
+    if ns.language == ScriptLang::Deno {
+        windmill_common::worker::check_deno_enabled(&w_id)?;
+    }
+    if ns.language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     if !authed.is_admin {
         let mut paths = vec![ns.path.clone()];
         paths.extend(supersede_head_at.clone());
@@ -1864,6 +1874,10 @@ async fn create_script_internal<'c>(
                 // and re-registering them under that token's identity.
                 check_scopes(&authed, || format!("scripts:write:{}", ps.path))?;
                 require_owner_of_path(&authed, &ps.path)?;
+                windmill_api_auth::require_rename_destination_writer(
+                    &authed, &ns.path, &w_id, &mut *tx,
+                )
+                .await?;
             }
 
             let ph = {
