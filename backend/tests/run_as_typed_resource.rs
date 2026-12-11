@@ -219,8 +219,10 @@ async fn hub_script_resource_inputs_resolve_for_a_scoped_token(
 ) -> anyhow::Result<()> {
     initialize_tracing().await;
     seed(&db).await?;
-    // Served from the Hub cache, so the test reaches no Hub. An id no Hub assigns.
-    let hub_id = i32::MAX - 7;
+    // Served from the Hub cache, so the test reaches no Hub. An id no Hub assigns, distinct per
+    // process: the cache directory is shared with concurrent test runs.
+    let hub_id = i32::MAX - (std::process::id() % 100_000) as i32;
+    tokio::fs::create_dir_all(&*windmill_common::worker::HUB_CACHE_DIR).await?;
     windmill_common::worker::write_file(
         &windmill_common::worker::HUB_CACHE_DIR,
         &hub_id.to_string(),

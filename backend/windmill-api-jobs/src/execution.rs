@@ -635,7 +635,7 @@ async fn input_formats(
         .collect())
 }
 
-/// The deployed JSON schema of the runnable's inputs.
+/// The JSON schema of the runnable's inputs: the deployed one, or a Hub script's own.
 async fn runnable_schema(
     db: &DB,
     w_id: &str,
