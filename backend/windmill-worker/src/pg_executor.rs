@@ -847,7 +847,7 @@ fn do_postgresql_inner<'a>(
     // (binding, type) pair that the encoder can actually serialize. If both
     // hold for every arg, we send the query as an unnamed prepared statement
     // (query_typed_raw) — see the dispatch comment below. Otherwise we fall
-    // back to prepare + query_raw and let the server resolve the parameter
+    // back to describe_typed + query_typed_raw and let the server resolve the parameter
     // types from the SQL context.
     let mut all_types_resolved = true;
 
@@ -1951,7 +1951,7 @@ fn convert_val(
             "varchar" | "character varying" => Ok((Box::new(None::<String>), Type::VARCHAR)),
             "text" => Ok((Box::new(None::<String>), Type::TEXT)),
             // Unrecognised arg_t — bind as TEXT NULL. The dispatch will fall
-            // back to prepare + query_raw, where the server resolves the
+            // back to describe_typed + query_typed_raw, where the server resolves the
             // actual column type and `Option<String>`'s ToSql will accept the
             // resolved Type for any text-like base; for enum/domain kinds
             // None is encoded as the literal NULL message body, so the
@@ -3002,7 +3002,7 @@ mod tests {
             ("varchar", Type::VARCHAR),
             ("character varying", Type::VARCHAR),
             // Unknown / custom type: convert_val falls back to TEXT NULL — the
-            // dispatch then takes the prepare + query_raw path so the server
+            // dispatch then takes the describe_typed + query_typed_raw path so the server
             // resolves the actual column type.
             ("my_custom_enum", Type::TEXT),
         ];
@@ -3417,7 +3417,7 @@ mod tests {
         );
         // Unknown arg_t parses to Typ::Str (parser's catch-all), so the
         // text-coercion arm picks it up — Box<String> + TEXT. The dispatch
-        // then takes the prepare + query_raw path because otyp_to_pg_type
+        // then takes the describe_typed + query_typed_raw path because otyp_to_pg_type
         // returns Err for the unknown name, letting the server resolve the
         // actual column type (e.g. a custom enum that accepts JSON via cast).
         assert_convert_val_consistent(

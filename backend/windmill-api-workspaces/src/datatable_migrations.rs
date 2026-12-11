@@ -493,17 +493,38 @@ async fn lock_datatable_migration_runs(
     db: &DB,
     w_id: &str,
     datatable_name: &str,
-) -> Result<tokio_postgres::Client> {
+) -> Result<MigrationLock> {
     let db_resource = get_datatable_resource_from_db_unchecked(db, w_id, datatable_name).await?;
     let pg_db: PgDatabase = serde_json::from_value(db_resource)
         .map_err(|e| Error::internal_err(format!("Failed to parse database credentials: {}", e)))?;
-    let (client, connection) = pg_db.connect(Some(db)).await?;
+    lock_migration_runs_on(db, &pg_db, datatable_name).await
+}
+
+/// The migration-run lock, and an autocommit connection to work through while it is held. The
+/// lock is a transaction-level one on a connection of its own, kept in that open transaction:
+/// behind a transaction-mode pooler a session-level lock would stay on whichever server
+/// connection took it, while an open transaction keeps its server connection to itself. The work
+/// cannot share that transaction, since each migration commits in its own job and its
+/// `_wm_migrations` row has to outlive a later one failing.
+pub(crate) struct MigrationLock {
+    client: tokio_postgres::Client,
+    _lock: tokio_postgres::Client,
+}
+
+impl std::ops::Deref for MigrationLock {
+    type Target = tokio_postgres::Client;
+    fn deref(&self) -> &tokio_postgres::Client {
+        &self.client
+    }
+}
+
+async fn connect_migration_client(db: &DB, pg: &PgDatabase) -> Result<tokio_postgres::Client> {
+    let (client, connection) = pg.connect(Some(db)).await?;
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             tracing::error!("Datatable connection error: {}", e);
         }
     });
-    hold_migration_lock(&client, datatable_name, MIGRATION_LOCK_WAIT_SECS).await?;
     Ok(client)
 }
 
@@ -528,16 +549,18 @@ async fn hold_migration_lock(
             pg_error_message(&e)
         );
     }
+    // One message, so a pooler hands all of it to the server connection the transaction then
+    // keeps; the transaction stays open until the client drops.
     let locked = client
         .batch_execute(&format!(
-            "SET lock_timeout = '{wait_secs}s'; \
-             SELECT pg_advisory_lock({MIGRATION_LOCK_KEY}); \
-             RESET lock_timeout"
+            "BEGIN; SET LOCAL lock_timeout = '{wait_secs}s'; \
+             SELECT pg_advisory_xact_lock({MIGRATION_LOCK_KEY})"
         ))
         .await;
     match locked {
         Ok(()) => Ok(()),
         Err(e) if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
+            let _ = client.batch_execute("ROLLBACK").await;
             // The key as `pg_locks` splits it: high half in `classid`, low half in `objid`.
             let holder = client
                 .query_typed_opt(
@@ -595,15 +618,11 @@ pub(crate) async fn lock_migration_runs_on(
     db: &DB,
     pg: &PgDatabase,
     label: &str,
-) -> Result<tokio_postgres::Client> {
-    let (client, connection) = pg.connect(Some(db)).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            tracing::error!("Datatable connection error: {}", e);
-        }
-    });
-    hold_migration_lock(&client, label, MIGRATION_LOCK_WAIT_SECS).await?;
-    Ok(client)
+) -> Result<MigrationLock> {
+    let lock = connect_migration_client(db, pg).await?;
+    hold_migration_lock(&lock, label, MIGRATION_LOCK_WAIT_SECS).await?;
+    let client = connect_migration_client(db, pg).await?;
+    Ok(MigrationLock { client, _lock: lock })
 }
 
 /// Read every `_wm_migrations` row of the database `client` is connected to, along with the

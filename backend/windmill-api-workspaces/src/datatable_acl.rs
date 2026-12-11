@@ -80,6 +80,23 @@ impl AclTarget {
         }
     }
 
+    /// Postgres truncates a quoted identifier past 63 bytes, but a name compared as text in the
+    /// catalog lookups does not match the truncated object: the plan would miss what the DDL acts
+    /// on.
+    fn check_name_lengths(&self) -> Result<()> {
+        let names: &[&String] = match self {
+            AclTarget::Database => &[],
+            AclTarget::Schema { schema } => &[schema],
+            AclTarget::Table { schema, table } => &[schema, table],
+        };
+        match names.iter().find(|n| n.len() > 63) {
+            Some(name) => Err(Error::BadRequest(format!(
+                "'{name}' is longer than the 63 bytes a Postgres identifier can hold"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// What it is called in a message.
     pub(crate) fn label(&self, dbname: &str) -> String {
         match self {
@@ -100,7 +117,7 @@ pub struct AclTargetQuery {
 impl TryFrom<AclTargetQuery> for AclTarget {
     type Error = Error;
     fn try_from(q: AclTargetQuery) -> Result<Self> {
-        match (q.kind.as_str(), q.schema, q.table) {
+        let target = match (q.kind.as_str(), q.schema, q.table) {
             ("database", _, _) => Ok(AclTarget::Database),
             ("schema", Some(schema), _) => Ok(AclTarget::Schema { schema }),
             ("table", Some(schema), Some(table)) => Ok(AclTarget::Table { schema, table }),
@@ -111,7 +128,9 @@ impl TryFrom<AclTargetQuery> for AclTarget {
                 "A table target needs a table".to_string(),
             )),
             (kind, _, _) => Err(Error::BadRequest(format!("Unknown ACL target '{kind}'"))),
-        }
+        }?;
+        target.check_name_lengths()?;
+        Ok(target)
     }
 }
 
@@ -1486,6 +1505,7 @@ async fn build_plan(
     target: &AclTarget,
     change: &AclChange,
 ) -> Result<AclPlan> {
+    target.check_name_lengths()?;
     let role = change.role();
     // `admin` is the login the data table itself reaches Postgres through, and the one every
     // change here runs as: a revoke that lands leaves nothing able to grant it back.
