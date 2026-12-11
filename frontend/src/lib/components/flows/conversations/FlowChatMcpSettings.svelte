@@ -104,12 +104,9 @@
 			if (!path || list.some((s) => s.path === path) || checked.has(`${ws}:${path}`)) continue
 			checked.add(`${ws}:${path}`)
 			ResourceService.getResource({ workspace: ws, path }).catch((e: unknown) => {
-				if (
-					e instanceof ApiError &&
-					(e.status === 404 || e.status === 403) &&
-					pathOf(values[name]) === path
-				) {
-					setValue(name, undefined)
+				if (!(e instanceof ApiError && (e.status === 404 || e.status === 403))) return
+				for (const other of inputs) {
+					if (pathOf(values[other]) === path) setValue(other, undefined)
 				}
 			})
 		}
