@@ -750,3 +750,74 @@ async fn test_scoped_token_needs_both_halves_of_a_linked_pair(
 
     Ok(())
 }
+
+/// A rename moves the resource's `<path>_<field>` secrets with it and rewrites its value to
+/// match, even when the request carries no value; one another resource also references stays.
+#[sqlx::test(fixtures("ws_specific"))]
+async fn test_rename_moves_field_secrets(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace");
+
+    let creates = [
+        (
+            "variables",
+            json!({ "path": "u/test-user/db_password", "value": "p", "is_secret": true, "description": "" }),
+        ),
+        (
+            "variables",
+            json!({ "path": "u/test-user/db_shared", "value": "s", "is_secret": true, "description": "" }),
+        ),
+        (
+            "resources",
+            json!({
+                "path": "u/test-user/db",
+                "resource_type": "object",
+                "value": { "password": "$var:u/test-user/db_password", "s": "$var:u/test-user/db_shared" }
+            }),
+        ),
+        (
+            "resources",
+            json!({
+                "path": "u/test-user/other",
+                "resource_type": "object",
+                "value": { "s": "$var:u/test-user/db_shared" }
+            }),
+        ),
+    ];
+    for (kind, body) in creates {
+        let resp = authed(
+            client().post(format!("{base}/{kind}/create")),
+            "SECRET_TOKEN",
+        )
+        .json(&body)
+        .send()
+        .await?;
+        assert_eq!(resp.status(), 201, "create {kind}: {}", resp.text().await?);
+    }
+
+    let resp = authed(
+        client().post(format!("{base}/resources/update/u/test-user/db")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({ "path": "u/test-user/pg" }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    assert!(variable_exists(&db, "test-workspace", "u/test-user/pg_password").await?);
+    assert!(!variable_exists(&db, "test-workspace", "u/test-user/db_password").await?);
+    assert!(variable_exists(&db, "test-workspace", "u/test-user/db_shared").await?);
+    let value: serde_json::Value = sqlx::query_scalar(
+        "SELECT value FROM resource WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/pg'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(
+        value,
+        json!({ "password": "$var:u/test-user/pg_password", "s": "$var:u/test-user/db_shared" })
+    );
+
+    Ok(())
+}

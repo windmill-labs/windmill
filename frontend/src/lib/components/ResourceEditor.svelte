@@ -630,8 +630,9 @@
 
 	/** Sole writer of `current.path` — an arg still holding `$var:<the path being
 	 * replaced>` is the resource's own linked secret, which the backend renames
-	 * along with the resource, so the reference moves with it. An arg pointing at
-	 * any other variable was set by the user and is left alone. */
+	 * along with the resource, so the reference moves with it. `<path>_<field>`
+	 * secrets are left as they are: the backend moves only those no other resource
+	 * references, and rewrites the saved value to match. */
 	function setPath(npath: string): void {
 		if (!current) return
 		const prev = current.path

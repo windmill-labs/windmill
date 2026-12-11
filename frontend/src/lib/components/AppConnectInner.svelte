@@ -38,7 +38,7 @@
 	import Toggle from './Toggle.svelte'
 	import { Pen, Search } from 'lucide-svelte'
 	import GfmMarkdown from './GfmMarkdown.svelte'
-	import { apiTokenApps, forceSecretValue, linkedSecretValue } from './app_connect'
+	import { apiTokenApps, defaultSecretFields } from './app_connect'
 	import type { SchemaProperty } from '$lib/common'
 	import TextInput from './text_input/TextInput.svelte'
 	import { connectResultOrigin } from '$lib/cookies'
@@ -195,33 +195,8 @@
 	let args: any = $state({})
 	let renderDescription = $state(true)
 
-	function computeCandidates(resourceType: string, argsKeys: string[], passwords: string[]) {
-		return apiTokenApps[resourceType]?.linkedSecret
-			? ([apiTokenApps[resourceType]?.linkedSecret] as string[])
-			: argsKeys.filter(
-					(x) =>
-						passwords.includes(x) ||
-						['token', 'secret', 'key', 'pass', 'private'].some((y) => x.toLowerCase().includes(y))
-				)
-	}
-
 	let linkedSecrets: string[] = $state([])
 	let linkedSecretCandidates: string[] | undefined = $state(undefined)
-	function computeDefaultLinkedSecrets(
-		resourceType: string,
-		argsKeys: string[],
-		passwords: string[]
-	): string[] {
-		linkedSecretCandidates = computeCandidates(resourceType, argsKeys, passwords)
-		const forced = forceSecretValue(resourceType)
-		if (forced) {
-			return [forced]
-		}
-		const best = linkedSecretCandidates?.sort(
-			(ua, ub) => linkedSecretValue(ub) - linkedSecretValue(ua)
-		)?.[0]
-		return best ? [best] : []
-	}
 
 	let scopes: string[] = $state([])
 	/** The authorization-code default scopes (instance entry / registry), kept so
@@ -819,13 +794,9 @@
 			})
 			addResourceTypeDisplayName(resourceTypeInfo)
 			const props: Record<string, SchemaProperty> = resourceTypeInfo?.schema?.['properties'] ?? {}
-			const newArgsKeys = Object.keys(props).filter((x) => props?.[x]?.type == 'string') ?? []
-
-			const passwords = newArgsKeys.filter((x) => {
-				return props?.[x]?.password
-			})
+			linkedSecretCandidates = Object.keys(props).filter((x) => props?.[x]?.type == 'string')
 			if (linkedSecrets.length === 0) {
-				linkedSecrets = computeDefaultLinkedSecrets(resourceType, newArgsKeys, passwords)
+				linkedSecrets = defaultSecretFields(resourceType, props)
 			}
 		} catch (err) {
 			resourceTypeInfo = undefined
@@ -935,7 +906,10 @@
 						return
 					}
 				} else {
-					const instanceUrl = new URL(`/api/oauth/connect/${encodeURIComponent(connectClient)}`, window.location.origin)
+					const instanceUrl = new URL(
+						`/api/oauth/connect/${encodeURIComponent(connectClient)}`,
+						window.location.origin
+					)
 					// An empty `scopes` still overrides the instance's bot scopes.
 					instanceUrl.searchParams.append('scopes', useUserToken ? '' : scopes.join('+'))
 					if (useUserToken) {
@@ -1592,7 +1566,7 @@
 						{resourceTypeInfo}
 						workspace={effectiveWorkspace}
 						onCredentialStored={() => {
-							// `forceSecretValue` files a git_repository's `url` in a secret
+							// `defaultSecretFields` files a git_repository's `url` in a secret
 							// variable, for the URLs that carry a token in them. A GitLab or
 							// GitHub App picker's does not: its token is held server-side, so
 							// that variable would hold nothing secret, and a GitHub App
