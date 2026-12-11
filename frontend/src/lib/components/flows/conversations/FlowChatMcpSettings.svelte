@@ -1,12 +1,12 @@
 <script lang="ts">
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
-	import { ResourceService } from '$lib/gen'
+	import { Button } from '$lib/components/common'
+	import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
 	import { userStore } from '$lib/stores'
 	import { base } from '$app/paths'
 	import type { Item } from '$lib/utils'
 	import { Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
 	import { resource } from 'runed'
-	import { twMerge } from 'tailwind-merge'
 	import { preferredMcpResource } from '../mcpPassedInputs'
 
 	interface Props {
@@ -24,11 +24,7 @@
 	const servers = resource(
 		() => workspace,
 		async (workspace) =>
-			workspace
-				? (await ResourceService.listResource({ workspace, resourceType: 'mcp', perPage: 1000 }))
-						.map((r) => r.path)
-						.sort()
-				: []
+			workspace ? (await listVisibleMcpServers(workspace)).map((r) => r.path).sort() : []
 	)
 
 	function pathOf(value: unknown): string | undefined {
@@ -56,7 +52,8 @@
 				action: () => setValue(name, `$res:${path}`)
 			})),
 			{
-				displayName: 'Connect an MCP server',
+				displayName: 'Manage connections',
+				separatorTop: true,
 				icon: Plus,
 				href: `${base}/resources?connect_mcp=true${workspace ? `&workspace=${encodeURIComponent(workspace)}` : ''}`,
 				hrefTarget: '_blank' as const
@@ -65,33 +62,32 @@
 	}
 </script>
 
-<div class="flex flex-wrap gap-1.5 px-1 pb-1.5">
-	{#each inputs as name (name)}
-		{@const path = pathOf(values[name])}
-		<DropdownV2
-			items={() => items(name)}
-			placement="top-start"
-			triggerLabel="{labels[name]} MCP server"
-		>
-			{#snippet buttonReplacement()}
-				<span
-					class={twMerge(
-						'flex items-center gap-1.5 h-6 px-2 rounded-md border text-xs',
-						path
-							? 'border-border-light text-primary hover:bg-surface-hover'
-							: 'border-yellow-300 dark:border-yellow-700 bg-yellow-50 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-300 font-medium'
-					)}
-				>
-					<Plug size={13} />
-					{#if path}
-						<span class="text-secondary">{labels[name]}</span>
-						<span class="font-medium truncate max-w-56">{path}</span>
-						<ChevronDown size={12} class="text-hint" />
-					{:else}
-						<span>{labels[name]}: pick your server</span>
-					{/if}
-				</span>
-			{/snippet}
-		</DropdownV2>
-	{/each}
-</div>
+{#each inputs as name (name)}
+	{@const path = pathOf(values[name])}
+	<DropdownV2
+		items={() => items(name)}
+		placement="top-start"
+		fixedHeight={false}
+		triggerLabel="{labels[name]} MCP server"
+		class="min-w-0 max-w-full"
+	>
+		{#snippet buttonReplacement()}
+			<Button
+				nonCaptureEvent
+				unifiedSize="2xs"
+				variant="subtle"
+				title={path
+					? `This chat reaches ${labels[name]} as ${path}`
+					: `Pick the ${labels[name]} MCP server this chat uses`}
+				wrapperClasses="min-w-0 shrink"
+				btnClasses={path
+					? 'min-w-0 font-normal text-secondary'
+					: 'min-w-0 bg-yellow-50 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-300'}
+				startIcon={{ icon: Plug }}
+				endIcon={{ icon: ChevronDown }}
+			>
+				<span class="truncate max-w-56">{labels[name]}: {path ?? 'pick your server'}</span>
+			</Button>
+		{/snippet}
+	</DropdownV2>
+{/each}

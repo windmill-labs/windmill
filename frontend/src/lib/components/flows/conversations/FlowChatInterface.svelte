@@ -24,10 +24,7 @@
 	import FlowChatModelSettings from './FlowChatModelSettings.svelte'
 	import FlowChatMcpSettings from './FlowChatMcpSettings.svelte'
 	import { mcpInputLabel, mcpSchemaInputs } from '../mcpPassedInputs'
-	import {
-		pendingAgentApproval,
-		type PendingAgentRequest
-	} from '$lib/components/agentRequest'
+	import { pendingAgentApproval, type PendingAgentRequest } from '$lib/components/agentRequest'
 	import {
 		agentModelGap,
 		chatLinkedAgentPaths,
@@ -146,7 +143,9 @@
 		Object.fromEntries(mcpInputs.map((name) => [name, mcpInputLabel(flowModules, name)]))
 	)
 	const mcpMissing = $derived(
-		mcpInputs.some((name) => !effectiveInputs[name] && additionalInputsSchema?.required?.includes(name))
+		mcpInputs.some(
+			(name) => !effectiveInputs[name] && additionalInputsSchema?.required?.includes(name)
+		)
 	)
 
 	let showInputsModal = $state(false)
@@ -356,16 +355,6 @@
 	</div>
 {/snippet}
 
-{#snippet mcpPreface()}
-	<FlowChatMcpSettings
-		inputs={mcpInputs}
-		labels={mcpLabels}
-		values={effectiveInputs}
-		setValue={setInputValue}
-		{workspace}
-	/>
-{/snippet}
-
 {#snippet footerSettings()}
 	{#if modalSchema}
 		<div class="relative">
@@ -390,6 +379,15 @@
 		<FlowChatModelSettings
 			wiring={modelWiring}
 			values={runInputs}
+			setValue={setInputValue}
+			{workspace}
+		/>
+	{/if}
+	{#if mcpInputs.length > 0}
+		<FlowChatMcpSettings
+			inputs={mcpInputs}
+			labels={mcpLabels}
+			values={effectiveInputs}
 			setValue={setInputValue}
 			{workspace}
 		/>
@@ -419,11 +417,12 @@
 		hideModeSelector
 		{wideLayout}
 		{emptyHint}
-		footerSettings={modalSchema || showModelButton || extraSettings ? footerSettings : undefined}
-		inputPreface={mcpInputs.length > 0 ? mcpPreface : undefined}
+		footerSettings={modalSchema || showModelButton || extraSettings || mcpInputs.length > 0
+			? footerSettings
+			: undefined}
 		placeholder="Send a message to run the {subject}"
 		disabled={deploymentInProgress || !!modelGap || !!wrongKindReason}
-		sendBlockedReason={mcpMissing ? 'Pick your MCP server above to send' : undefined}
+		sendBlockedReason={mcpMissing ? 'Pick your MCP server below to send' : undefined}
 		disabledMessage={deploymentInProgress
 			? 'Deployment in progress'
 			: (modelGap ?? wrongKindReason ?? '')}
