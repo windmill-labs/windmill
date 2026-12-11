@@ -26914,6 +26914,12 @@ paths:
                       type: string
                     tag:
                       type: string
+                    namespace:
+                      description: kubernetes only, defaults to the server's own namespace
+                      type: string
+                    deployment:
+                      description: kubernetes only, defaults to windmill-workers-<worker group>
+                      type: string
                   required:
                     - type
               required:
@@ -26937,6 +26943,22 @@ paths:
       operationId: nativeKubernetesAutoscalingHealthcheck
       tags:
         - config
+      parameters:
+        - name: worker_group
+          description: Also check that the group's deployment exists
+          in: query
+          schema:
+            type: string
+        - name: namespace
+          description: Namespace to check, defaults to the server's own namespace
+          in: query
+          schema:
+            type: string
+        - name: deployment
+          description: Deployment to check, defaults to windmill-workers-<worker_group>
+          in: query
+          schema:
+            type: string
       responses:
         "200":
           description: Kubernetes autoscaling is healthy
