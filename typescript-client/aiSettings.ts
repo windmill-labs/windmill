@@ -58,3 +58,52 @@ export const aiSettingsConnection = (
   }
   return { baseURL, apiKey: token, defaultHeaders };
 }
+
+/** Options for `createOpenAI` from `@ai-sdk/openai`. */
+export type VercelOpenAiConnection = {
+  baseURL: string;
+  apiKey: string;
+  headers: Record<string, string>;
+};
+
+/** Options for `createAnthropic` from `@ai-sdk/anthropic`. */
+export type VercelAnthropicConnection = {
+  baseURL: string;
+  authToken: string;
+  headers: Record<string, string>;
+};
+
+/** Fields for `new ChatOpenAI({ model, ...connection })` from `@langchain/openai`. */
+export type LangchainOpenAiConnection = {
+  apiKey: string;
+  configuration: OpenAiConnection;
+};
+
+/** Fields for `new ChatAnthropic({ model, ...connection })` from `@langchain/anthropic`. */
+export type LangchainAnthropicConnection = {
+  anthropicApiUrl: string;
+  apiKey: string;
+  clientOptions: { defaultHeaders: Record<string, string> };
+};
+
+export const vercelConnection = (
+  c: OpenAiConnection | AnthropicConnection
+): VercelOpenAiConnection | VercelAnthropicConnection =>
+  "authToken" in c
+    ? { baseURL: c.baseURL, authToken: c.authToken, headers: c.defaultHeaders }
+    : { baseURL: c.baseURL, apiKey: c.apiKey, headers: c.defaultHeaders };
+
+export const langchainConnection = (
+  c: OpenAiConnection | AnthropicConnection
+): LangchainOpenAiConnection | LangchainAnthropicConnection =>
+  "authToken" in c
+    ? {
+        // ChatAnthropic always sends its key as `x-api-key`, which Windmill does not
+        // authenticate, and refuses an `authToken` next to it: the bearer goes in a header.
+        anthropicApiUrl: c.baseURL,
+        apiKey: c.authToken,
+        clientOptions: {
+          defaultHeaders: { ...c.defaultHeaders, Authorization: `Bearer ${c.authToken}` },
+        },
+      }
+    : { apiKey: c.apiKey, configuration: c };

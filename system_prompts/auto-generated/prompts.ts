@@ -2513,6 +2513,31 @@ getAiSettingsConnection<
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
 
 /**
+ * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
+ * \`anthropic\`, \`@ai-sdk/openai\` for every other provider; \`library\` overrides that.
+ * @example
+ * const openai = createOpenAI(wmill.getVercelAiSettingsConnection("openai"));
+ * const anthropic = createAnthropic(wmill.getVercelAiSettingsConnection("anthropic"));
+ */
+getVercelAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? VercelAnthropicConnection : VercelOpenAiConnection
+
+/**
+ * \`getAiSettingsConnection\` laid out for LangChain: fields for \`ChatAnthropic\` from
+ * \`@langchain/anthropic\` for \`anthropic\`, \`ChatOpenAI\` from \`@langchain/openai\` for every
+ * other provider; \`library\` overrides that.
+ * @example
+ * const gpt = new ChatOpenAI({ model: "gpt-5", ...wmill.getLangchainAiSettingsConnection("openai") });
+ * const claude = new ChatAnthropic({ model: "claude-sonnet-4-5", ...wmill.getLangchainAiSettingsConnection("anthropic") });
+ */
+getLangchainAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? LangchainAnthropicConnection : LangchainOpenAiConnection
+
+/**
  * Convert a base64-encoded string to Uint8Array
  * @param data - Base64-encoded string
  * @returns Decoded Uint8Array
@@ -5419,6 +5444,8 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
 
+With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations. The \`wmill.S3Object\` type covers both the \`s3://storage/key\` URI form (\`s3:///key\` for the workspace default storage) and the \`{ s3, storage? }\` record form — always use it instead of redefining your own.
@@ -5565,6 +5592,8 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 \`\`\`
 
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
+
+With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
 
 ## S3 Object Operations
 
@@ -5716,6 +5745,8 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 \`\`\`
 
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
+
+With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
 
 ## Preprocessor Scripts
 

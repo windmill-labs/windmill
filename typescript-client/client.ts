@@ -17,9 +17,15 @@ import { isSuspendSignal, stepErrorMarker, taskErrorFromMarker } from "./wacErro
 import { getParamNames } from "./taskParams";
 import {
   aiSettingsConnection,
+  langchainConnection,
+  vercelConnection,
   type AiSettingsProvider,
   type AnthropicConnection,
+  type LangchainAnthropicConnection,
+  type LangchainOpenAiConnection,
   type OpenAiConnection,
+  type VercelAnthropicConnection,
+  type VercelOpenAiConnection,
 } from "./aiSettings";
 // import type { DenoS3LightClientSettings } from "./index";
 import {
@@ -29,7 +35,15 @@ import {
   type S3Object,
 } from "./s3Types";
 
-export type { AiSettingsProvider, AnthropicConnection, OpenAiConnection } from "./aiSettings";
+export type {
+  AiSettingsProvider,
+  AnthropicConnection,
+  LangchainAnthropicConnection,
+  LangchainOpenAiConnection,
+  OpenAiConnection,
+  VercelAnthropicConnection,
+  VercelOpenAiConnection,
+} from "./aiSettings";
 
 export {
   parseS3Object,
@@ -1347,6 +1361,41 @@ export function getAiSettingsConnection<
     provider,
     library
   ) as any;
+}
+
+/**
+ * `getAiSettingsConnection` laid out for the Vercel AI SDK: `@ai-sdk/anthropic` for
+ * `anthropic`, `@ai-sdk/openai` for every other provider; `library` overrides that.
+ * @example
+ * const openai = createOpenAI(wmill.getVercelAiSettingsConnection("openai"));
+ * const anthropic = createAnthropic(wmill.getVercelAiSettingsConnection("anthropic"));
+ */
+export function getVercelAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(
+  provider: P,
+  library?: L
+): L extends "anthropic" ? VercelAnthropicConnection : VercelOpenAiConnection {
+  return vercelConnection(getAiSettingsConnection(provider, library)) as any;
+}
+
+/**
+ * `getAiSettingsConnection` laid out for LangChain: fields for `ChatAnthropic` from
+ * `@langchain/anthropic` for `anthropic`, `ChatOpenAI` from `@langchain/openai` for every
+ * other provider; `library` overrides that.
+ * @example
+ * const gpt = new ChatOpenAI({ model: "gpt-5", ...wmill.getLangchainAiSettingsConnection("openai") });
+ * const claude = new ChatAnthropic({ model: "claude-sonnet-4-5", ...wmill.getLangchainAiSettingsConnection("anthropic") });
+ */
+export function getLangchainAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(
+  provider: P,
+  library?: L
+): L extends "anthropic" ? LangchainAnthropicConnection : LangchainOpenAiConnection {
+  return langchainConnection(getAiSettingsConnection(provider, library)) as any;
 }
 
 /**
