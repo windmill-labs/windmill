@@ -35,6 +35,9 @@ export interface ATABootstrapConfig {
 	depsParser: (code: string) => string[]
 	/** If you need a custom logger instead of the console global */
 	logger?: Logger
+	/** Leave queued downloads alone: by default a new instance cancels those of the previous one,
+	 * which are an open editor's when the instance is not the editor's. */
+	keepQueue?: boolean
 }
 
 type ModuleMeta = { state: 'loading' }
@@ -76,7 +79,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 	const moduleMap = new Map<string, ModuleMeta>()
 	const fsMap = new Map<string, string>()
 
-	limit.clearQueue()
+	if (!config.keepQueue) limit.clearQueue()
 	let estimatedToDownload = 0
 	let estimatedDownloaded = 0
 
@@ -163,6 +166,18 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		const trees = await Promise.all(
 			depsToGet.map((f) => getFileTreeForModuleWithTag(f.module, f.version, f.raw, resLimit))
 		)
+		const reportOverBudget = (results: object[], names: string[]) => {
+			if (!isOverlimit(resLimit)) return
+			results.forEach((t, i) => {
+				if ('error' in t) {
+					config.logger?.error(`Exceeded the types download budget: could not resolve ${names[i]}`)
+				}
+			})
+		}
+		reportOverBudget(
+			trees,
+			depsToGet.map((d) => d.raw)
+		)
 		const treesOnly = trees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 
 		// These are the modules which we can grab directly
@@ -186,6 +201,10 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 			)
 		)
 
+		reportOverBudget(
+			dtTrees,
+			mightBeOnDT.map((f) => `@types/${getDTName(f.raw)}`)
+		)
 		const dtTreesOnly = dtTrees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 		const dtsFilesFromDT = dtTreesOnly.map((t) =>
 			treeToDTSFiles(t, `/node_modules/@types/${getDTName(t.raw).replace('types__', '')}`)
@@ -225,6 +244,9 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 				allDTSFiles.map(async (dts) => {
 					if (isOverlimit(resLimit)) {
 						console.warn('Exceeded limit of types downloaded for the needs of the assistant')
+						config.logger?.error(
+							`Exceeded the types download budget: skipped ${dts.path} for ${dts.moduleName}`
+						)
 						return
 					}
 					const dtsCode = await getDTSFileForModuleWithVersion(
