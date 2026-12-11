@@ -194,6 +194,16 @@ fn build_standard_scope_domains() -> Vec<ScopeDomain> {
                     requires_resource_path: *req,
                 });
             }
+            // Neither write nor run, so the domain checkbox never adds it: the scope
+            // confines the whole token to account provisioning routes.
+            if *key == "users" {
+                scopes.push(ScopeOption {
+                    value: windmill_api_auth::scopes::PROVISION_SCOPE.to_string(),
+                    label: "Provision accounts (superadmin token, excludes every other route)"
+                        .to_string(),
+                    requires_resource_path: false,
+                });
+            }
             ScopeDomain {
                 name: name.to_string(),
                 description: if desc.is_empty() {
@@ -647,6 +657,14 @@ mod tests {
             .find(|s| s.value == "apps:run")
             .expect("apps:run must be selectable");
         assert!(opt.requires_resource_path, "apps:run is path-scoped");
+    }
+
+    #[test]
+    fn users_provision_scope_is_exposed() {
+        assert!(ALL_SCOPES
+            .iter()
+            .flat_map(|d| d.scopes.iter())
+            .any(|s| s.value == "users:provision" && !s.requires_resource_path));
     }
 
     /// The `data_metrics` route enforces its own scope domain, so `data_metrics:read`
