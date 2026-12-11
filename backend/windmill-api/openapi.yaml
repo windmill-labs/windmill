@@ -17719,12 +17719,15 @@ paths:
               properties:
                 app:
                   type: object
+                  required:
+                    - value
                   properties:
                     path:
                       type: string
                     summary:
                       type: string
-                    value: {}
+                    value:
+                      description: "The new version's value. Required: js and css are stored under the version this update creates. Change only metadata through updateApp."
                     policy:
                       $ref: "#/components/schemas/Policy"
                     deployment_message:
