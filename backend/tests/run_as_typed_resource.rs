@@ -210,3 +210,81 @@ async fn references_resolve_within_the_caller_scopes(db: Pool<Postgres>) -> anyh
     assert_eq!(resolve(&[hook], None, "other", own_db).await?, None);
     Ok(())
 }
+
+/// A Hub script's own schema types its resource inputs, as a deployed script's does: a scoped
+/// token cannot hold `resources:read` alongside its MCP scopes, so it reads them only that way.
+#[sqlx::test(fixtures("base"))]
+async fn hub_script_resource_inputs_resolve_for_a_scoped_token(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    seed(&db).await?;
+    // Served from the Hub cache, so the test reaches no Hub. An id no Hub assigns, distinct per
+    // process: the cache directory is shared with concurrent test runs.
+    let hub_id = i32::MAX - (std::process::id() % 100_000) as i32;
+    tokio::fs::create_dir_all(&*windmill_common::worker::HUB_CACHE_DIR).await?;
+    windmill_common::worker::write_file(
+        &windmill_common::worker::HUB_CACHE_DIR,
+        &hub_id.to_string(),
+        &json!({
+            "content": "export async function main(db: any, other: any) { return db }",
+            "lockfile": null,
+            "language": "bun",
+            "schema": { "type": "object", "properties": {
+                "db": { "type": "object", "format": "resource-c_db" }, "other": {} } },
+            "summary": null,
+        })
+        .to_string(),
+    )?;
+    let authed = windmill_api_auth::ApiAuthed {
+        email: "test2@windmill.dev".into(),
+        username: "test-user-2".into(),
+        scopes: Some(vec!["mcp:hub:c".into()]),
+        ..Default::default()
+    };
+    let mut run_query = windmill_api::jobs::RunJobQuery::default();
+    let reference = serde_json::value::to_raw_value("$res:u/test-user-2/db")?;
+    let args = windmill_api::jobs::caller_run_args(
+        &db,
+        &windmill_common::db::UserDB::new(db.clone()),
+        &authed,
+        "test-workspace",
+        None,
+        Some(windmill_api::jobs::RunSchema::Hub(format!(
+            "hub/{hub_id}/c/typed"
+        ))),
+        &mut run_query,
+        windmill_queue::PushArgsOwned {
+            args: [
+                ("db".to_string(), reference.clone()),
+                ("other".to_string(), reference),
+            ]
+            .into(),
+            extra: None,
+        },
+    )
+    .await;
+    let _ = std::fs::remove_file(format!(
+        "{}/{hub_id}",
+        *windmill_common::worker::HUB_CACHE_DIR
+    ));
+    let args = args?;
+    let id = run_query
+        .job_id
+        .expect("a job id to encrypt for")
+        .to_string();
+    let mc = build_crypt_with_key_suffix(&db, "test-workspace", &id).await?;
+    let db_arg: String = serde_json::from_str(args.args["db"].get())?;
+    let encrypted = db_arg
+        .strip_prefix("$encrypted:")
+        .unwrap_or_else(|| panic!("db must be encrypted: {db_arg}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&decrypt(&mc, encrypted.to_string())?)?,
+        json!({ "host": "mine" })
+    );
+    assert_eq!(
+        serde_json::from_str::<String>(args.args["other"].get())?,
+        "The following resource reference was not resolved: u/test-user-2/db"
+    );
+    Ok(())
+}
