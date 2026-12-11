@@ -70,6 +70,9 @@ export type DiffDrawerDiff =
 			original: Value
 			current: Value
 			title: string
+			/** Show lockfiles, which the drawer otherwise hides. For a comparison between two
+			 *  workspaces, where a re-locked dependency is a real difference to review. */
+			keepLocks?: boolean
 			button?: { text: string; onClick: () => void }
 			aiReview?: DiffAiReview
 	  }

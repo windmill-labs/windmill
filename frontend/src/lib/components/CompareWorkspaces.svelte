@@ -793,7 +793,8 @@
 				mode: 'simple',
 				original: values?.[0] as any,
 				current: values?.[1] as any,
-				title: `${workspaceFrom} <> ${workspaceTo}`
+				title: `${workspaceFrom} <> ${workspaceTo}`,
+				keepLocks: true
 			})
 		}
 	}

@@ -1454,8 +1454,8 @@ function replaceFalseWithUndefinedRec(obj: any) {
 //
 // `lock` and `extra_perms` are deliberately NOT in this set: unsaved-change checks must
 // see a lock change, and workspace/fork diffs surface lockfile and folder
-// sharing-permission changes. The editor Diff drawer drops locks itself
-// (`stripLocksForDiff` in `components/diff_drawer.ts`).
+// sharing-permission changes. The Diff drawer drops locks itself
+// (`stripLocksForDiff` in `components/diff_drawer.ts`) unless opened with `keepLocks`.
 const CLEANED_VALUE_KEYS = new Set([
 	'parent_hash',
 	'hash',
