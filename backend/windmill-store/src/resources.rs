@@ -1891,8 +1891,6 @@ async fn owned_vars_to_move(
     let to_move: Vec<String> = std::iter::once(resource_path.to_string())
         .chain(field_vars.into_iter().filter(|v| !shared.contains(v)))
         .collect();
-    // Refused here rather than when the row moves: an external secret is renamed outside the
-    // transaction before its row, so a later conflict could not undo it.
     let taken = sqlx::query_scalar!(
         "SELECT d.path FROM variable s
          JOIN variable d ON d.workspace_id = s.workspace_id
@@ -2384,8 +2382,6 @@ async fn update_resource(
     authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
     let hub = agent_hub_naming(&authed, &db, &w_id, parsed_value.as_ref()).await?;
 
-    // Read before the transaction opens: the scan for other referrers takes a connection from
-    // the non-RLS pool, and doing that while holding the resource's row lock stalls a small pool.
     let vars_to_move = match ns.path.as_deref() {
         Some(npath) if npath != path => owned_vars_to_move(&db, &w_id, path, npath).await?,
         _ => vec![],
@@ -2424,8 +2420,9 @@ async fn update_resource(
             .fetch_all(&mut *tx)
             .await?;
 
-            // Every refusal comes before anything moves: an external secret is renamed outside
-            // the transaction, so a later refusal could not undo an earlier rename.
+            // Every refusal, `owned_vars_to_move`'s taken destination included, comes before
+            // anything moves: an external secret is renamed outside the transaction, so a later
+            // refusal could not undo an earlier rename.
             for var in &owned_vars {
                 let new_var_path = format!("{npath}{}", &var.path[path.len()..]);
                 // The variable moves with the resource, so a scoped token needs write access to it

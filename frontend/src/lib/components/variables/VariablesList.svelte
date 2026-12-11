@@ -531,7 +531,7 @@
 																{:else}
 																	This variable holds a secret of the resource
 																	<span class="break-all">{linked_resource}</span>, and is deleted
-																	and renamed with it.
+																	and renamed with it unless another resource also references it.
 																{/if}
 															</div>
 														{/snippet}
