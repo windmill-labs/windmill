@@ -1127,7 +1127,12 @@
 				messageTransports: transports,
 				clientOptions: {
 					outputChannel,
-					documentSelector: [lang],
+					// A Python session lints at this script's version, so it must not also sync
+					// the other Python models on the page (hidden session tabs keep theirs).
+					documentSelector:
+						lang === 'python'
+							? [{ language: lang, pattern: vscode.Uri.parse(uri).fsPath }]
+							: [lang],
 					errorHandler: {
 						error: () => ({ action: ErrorAction.Continue }),
 
