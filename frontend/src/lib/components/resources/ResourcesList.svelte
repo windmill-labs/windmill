@@ -888,9 +888,9 @@
 			>?</span
 		>
 		{#if deleteIsLinked}
-			<Alert type="warning" title="Linked variable">
-				This resource is linked with a variable of the same path. That variable is deleted with it,
-				unless another resource still references it.
+			<Alert type="warning" title="Linked variables">
+				This resource stores its secrets in linked variables. They are deleted with it, unless
+				another resource still references them.
 			</Alert>
 		{/if}
 		<Alert type="info" title="Bypass confirmation">
@@ -1399,8 +1399,8 @@
 																<Link size={16} />
 																{#snippet text()}
 																	<div>
-																		This resource is linked with a variable of the same path. They
-																		are deleted and renamed together.
+																		This resource stores its secrets in linked variables, which are
+																		deleted and renamed with it.
 																	</div>
 																{/snippet}
 															</Popover>

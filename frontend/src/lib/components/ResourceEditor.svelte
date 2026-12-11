@@ -630,8 +630,9 @@
 
 	/** Sole writer of `current.path` — an arg still holding `$var:<the path being
 	 * replaced>` is the resource's own linked secret, which the backend renames
-	 * along with the resource, so the reference moves with it. An arg pointing at
-	 * any other variable was set by the user and is left alone. */
+	 * along with the resource, so the reference moves with it. `<path>_<field>`
+	 * secrets are left as they are: the backend moves only those no other resource
+	 * references, and rewrites the saved value to match. */
 	function setPath(npath: string): void {
 		if (!current) return
 		const prev = current.path
@@ -679,6 +680,13 @@
 					})
 					if (fetched?.resource_type === 'json_schema') {
 						clearJsonSchemaResourceCache(ini.path, ws)
+					}
+					// A rename moves the resource's `<path>_<field>` secrets and rewrites their
+					// references server-side; without the saved value, the next save would write
+					// the old paths back.
+					if (s.path !== ini.path && fetched?.resource_type !== 'ai_agent') {
+						const saved = await ResourceService.getResource({ workspace: ws, path: s.path })
+						s.args = (saved.value as Record<string, any>) ?? s.args
 					}
 				} else {
 					await ResourceService.createResource({

@@ -152,7 +152,8 @@
 	})
 
 	let deleteConfirmedCallback: (() => void) | undefined = $state(undefined)
-	let deleteIsLinked = $state(false)
+	let deletePath: string | undefined = $state(undefined)
+	let deleteLinkedResource: string | undefined = $state(undefined)
 	let open = $derived(Boolean(deleteConfirmedCallback))
 
 	// Filter variables client-side for user folder filtering (admin feature)
@@ -443,7 +444,7 @@
 								</tr>
 							</Head>
 							<tbody class="divide-y">
-								{#each filteredItems as { path, value, is_secret, description, extra_perms, workspace_id, account, is_refreshed, is_expired, refresh_error, is_linked, labels, inherited_labels, ws_specific, draft_only, is_draft, value_valid_until }}
+								{#each filteredItems as { path, value, is_secret, description, extra_perms, workspace_id, account, is_refreshed, is_expired, refresh_error, is_linked, linked_resource, labels, inherited_labels, ws_specific, draft_only, is_draft, value_valid_until }}
 									{@const hasDraft =
 										getLocalDraftHint($operatingWorkspace, 'variable', path) ?? is_draft}
 									{@const canWrite =
@@ -524,8 +525,14 @@
 														<Link size={16} />
 														{#snippet text()}
 															<div>
-																This variable is linked with a resource of the same path. They are
-																deleted and renamed together.
+																{#if linked_resource === path}
+																	This variable is linked with a resource of the same path. They are
+																	deleted and renamed together.
+																{:else}
+																	This variable holds a secret of the resource
+																	<span class="break-all">{linked_resource}</span>, and is deleted
+																	and renamed with it unless another resource also references it.
+																{/if}
 															</div>
 														{/snippet}
 													</Popover>
@@ -633,7 +640,8 @@
 																if (event['shiftKey']) {
 																	deleteVariable(path, account)
 																} else {
-																	deleteIsLinked = is_linked ?? false
+																	deletePath = path
+																	deleteLinkedResource = is_linked ? linked_resource : undefined
 																	deleteConfirmedCallback = () => {
 																		deleteVariable(path, account)
 																	}
@@ -769,10 +777,16 @@
 >
 	<div class="flex flex-col w-full space-y-4">
 		<span>Are you sure you want to remove this variable?</span>
-		{#if deleteIsLinked}
+		{#if deleteLinkedResource && deleteLinkedResource === deletePath}
 			<Alert type="warning" title="Linked resource">
 				This variable is linked with a resource of the same path. The linked resource will also be
 				deleted.
+			</Alert>
+		{:else if deleteLinkedResource}
+			<Alert type="warning" title="Linked resource">
+				This variable holds a secret of the resource
+				<span class="font-semibold break-all">{deleteLinkedResource}</span>. That resource is kept,
+				and fails to resolve until the field is set again.
 			</Alert>
 		{/if}
 		<Alert type="info" title="Bypass confirmation">

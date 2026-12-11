@@ -496,10 +496,14 @@ pub struct ListableVariable {
     pub is_expired: Option<bool>,
     pub is_refreshed: Option<bool>,
     pub refresh_error: Option<String>,
-    /// A resource at the same path whose value references `$var:<path>`. Deleting the variable
-    /// deletes only such a resource: one whose value was edited to a literal no longer depends
-    /// on the variable and survives it.
+    /// A resource owns this variable: its value references `$var:<path>` and the variable sits at
+    /// the resource's path or at `<resource path>_<field>`. That resource is `linked_resource`.
     pub is_linked: Option<bool>,
+    /// Deleting the variable deletes this resource only when it is at the variable's own path;
+    /// a `_<field>` secret's resource survives, left referencing a variable that is gone.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_resource: Option<String>,
     pub expires_at: Option<chrono::DateTime<Utc>>,
     pub value_valid_until: Option<chrono::DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -35648,6 +35648,10 @@ components:
           type: string
         is_linked:
           type: boolean
+          description: A resource owns this variable, at the variable's own path or as one of its `<resource path>_<field>` secrets
+        linked_resource:
+          type: string
+          description: Path of the resource that owns this variable, when is_linked
         is_refreshed:
           type: boolean
         expires_at:
