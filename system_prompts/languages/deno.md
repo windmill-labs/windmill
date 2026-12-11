@@ -58,6 +58,23 @@ import * as wmill from "windmill-client";
 
 The full `windmill-client` API reference (every exported function and its signature) is included below — consult it for the exact method instead of guessing or falling back to `fetch`.
 
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```typescript
+import * as wmill from "windmill-client";
+import OpenAI from "npm:openai";
+import Anthropic from "npm:@anthropic-ai/sdk";
+
+const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+```
+
+`anthropic` gives options for `@anthropic-ai/sdk`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives options for `openai`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `@anthropic-ai/sdk`. The model is one the workspace enables.
+
+With the Vercel AI SDK, `getVercelAiSettingsConnection` takes the same arguments and gives options for `createOpenAI` / `createAnthropic`. With LangChain, spread `getLangchainAiSettingsConnection` into `ChatOpenAI` / `ChatAnthropic`: `new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })`.
+
 ## Preprocessor Scripts
 
 For preprocessor scripts, the function should be named `preprocessor` and receives an `event` parameter:

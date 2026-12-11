@@ -15,6 +15,18 @@ import type { Retry } from "./types.gen";
 import { OpenAPI } from "./core/OpenAPI";
 import { isSuspendSignal, stepErrorMarker, taskErrorFromMarker } from "./wacError";
 import { getParamNames } from "./taskParams";
+import {
+  aiSettingsConnection,
+  langchainConnection,
+  vercelConnection,
+  type AiSettingsProvider,
+  type AnthropicConnection,
+  type LangchainAnthropicConnection,
+  type LangchainOpenAiConnection,
+  type OpenAiConnection,
+  type VercelAnthropicConnection,
+  type VercelOpenAiConnection,
+} from "./aiSettings";
 // import type { DenoS3LightClientSettings } from "./index";
 import {
   DenoS3LightClientSettings,
@@ -22,6 +34,16 @@ import {
   parseS3Object,
   type S3Object,
 } from "./s3Types";
+
+export type {
+  AiSettingsProvider,
+  AnthropicConnection,
+  LangchainAnthropicConnection,
+  LangchainOpenAiConnection,
+  OpenAiConnection,
+  VercelAnthropicConnection,
+  VercelOpenAiConnection,
+} from "./aiSettings";
 
 export {
   parseS3Object,
@@ -1312,6 +1334,68 @@ export async function getIdToken(
     audience,
     expiresIn,
   });
+}
+
+/**
+ * Options for a provider's own client library that send its calls through the models
+ * enabled in the workspace AI settings, with their limits, instead of an AI resource.
+ * `anthropic` gives options for `@anthropic-ai/sdk`, every other provider for `openai`;
+ * `library` overrides that, for Claude models on `azure_foundry`.
+ * Google AI and AWS Bedrock are not served.
+ * @example
+ * const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+ * const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+ * const foundryClaude = new Anthropic(wmill.getAiSettingsConnection("azure_foundry", "anthropic"));
+ */
+export function getAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(
+  provider: P,
+  library?: L
+): L extends "anthropic" ? AnthropicConnection : OpenAiConnection {
+  return aiSettingsConnection(
+    OpenAPI.BASE,
+    getWorkspace(),
+    `${OpenAPI.TOKEN}`,
+    provider,
+    library
+  ) as any;
+}
+
+/**
+ * `getAiSettingsConnection` laid out for the Vercel AI SDK: `@ai-sdk/anthropic` for
+ * `anthropic`, `@ai-sdk/openai` for every other provider; `library` overrides that.
+ * @example
+ * const openai = createOpenAI(wmill.getVercelAiSettingsConnection("openai"));
+ * const anthropic = createAnthropic(wmill.getVercelAiSettingsConnection("anthropic"));
+ */
+export function getVercelAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(
+  provider: P,
+  library?: L
+): L extends "anthropic" ? VercelAnthropicConnection : VercelOpenAiConnection {
+  return vercelConnection(getAiSettingsConnection(provider, library)) as any;
+}
+
+/**
+ * `getAiSettingsConnection` laid out for LangChain: fields for `ChatAnthropic` from
+ * `@langchain/anthropic` for `anthropic`, `ChatOpenAI` from `@langchain/openai` for every
+ * other provider; `library` overrides that.
+ * @example
+ * const gpt = new ChatOpenAI({ model: "gpt-5", ...wmill.getLangchainAiSettingsConnection("openai") });
+ * const claude = new ChatAnthropic({ model: "claude-sonnet-4-5", ...wmill.getLangchainAiSettingsConnection("anthropic") });
+ */
+export function getLangchainAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(
+  provider: P,
+  library?: L
+): L extends "anthropic" ? LangchainAnthropicConnection : LangchainOpenAiConnection {
+  return langchainConnection(getAiSettingsConnection(provider, library)) as any;
 }
 
 /**
