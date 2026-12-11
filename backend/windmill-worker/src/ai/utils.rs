@@ -62,6 +62,20 @@ pub async fn parse_raw_script_schema(
     Ok(to_raw_value(&schema))
 }
 
+/// A tool's input schema always as a top-level object schema. A script deployed through
+/// the API, or an MCP server, may give one without `type`, and Anthropic refuses the
+/// whole request when any tool's input schema lacks it.
+fn ensure_object_tool_schema(schema: &mut serde_json::Value) {
+    match schema.as_object_mut() {
+        Some(obj) => {
+            if !obj.get("type").is_some_and(|t| !t.is_null()) {
+                obj.insert("type".to_string(), "object".into());
+            }
+        }
+        None => *schema = serde_json::json!({ "type": "object", "properties": {} }),
+    }
+}
+
 /// Filters out properties from a JSON schema that have completed input transforms.
 /// This allows AI agents to only see and fill parameters that don't have user-configured values.
 pub fn filter_schema_by_input_transforms(
@@ -72,6 +86,7 @@ pub fn filter_schema_by_input_transforms(
     let mut schema_value: serde_json::Value = serde_json::from_str(schema.get())
         .context("Failed to parse schema JSON")
         .map_err(|e| Error::ExecutionErr(e.to_string()))?;
+    ensure_object_tool_schema(&mut schema_value);
 
     // Collect keys to remove (parameters with completed input transforms)
     let keys_to_remove: HashSet<String> = input_transforms
@@ -488,6 +503,7 @@ fn convert_mcp_tools_to_windmill_tools(
             let mut schema_value = serde_json::to_value(&*mcp_tool.input_schema)
                 .context("Failed to convert MCP schema to JSON value")?;
             McpClient::fix_array_schemas(&mut schema_value);
+            ensure_object_tool_schema(&mut schema_value);
             let parameters = to_raw_value(&schema_value);
 
             // Build the description from title and description
@@ -892,5 +908,17 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(filtered.get()).unwrap();
         let remaining: Vec<&String> = value["properties"].as_object().unwrap().keys().collect();
         assert_eq!(remaining, ["b", "d", "e", "g", "h"]);
+    }
+
+    #[test]
+    fn a_tool_schema_without_a_type_is_sent_as_an_object() {
+        let schema = RawValue::from_string(
+            r#"{"properties":{"event":{"type":"string"}},"required":["event"]}"#.to_string(),
+        )
+        .unwrap();
+        let filtered = filter_schema_by_input_transforms(schema, &HashMap::new()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(filtered.get()).unwrap();
+        assert_eq!(value["type"], "object");
+        assert_eq!(value["required"], serde_json::json!(["event"]));
     }
 }
