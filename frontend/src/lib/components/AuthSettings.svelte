@@ -158,6 +158,10 @@
 		'pocketid'
 	]
 	const ssoOnlyKeys = ssoTileKeys.filter((k) => !windmillBuiltins.includes(k))
+	function hasConnectUrls(entry: any): boolean {
+		const c = entry?.connect_config
+		return !!(c && (c.auth_url || c.token_url))
+	}
 
 	/** Resolve a `<name>_sandbox` key to its parent registry entry (sandbox
 	 * variants inherit the parent's grant_types), matching the connect dialog. */
@@ -285,6 +289,13 @@
 
 	function submitCustomOAuthClient() {
 		const trimmedName = customOAuthName.trim()
+		if (ssoOnlyKeys.includes(trimmedName)) {
+			sendUserToast(
+				`"${trimmedName}" is reserved for the ${trimmedName} SSO login, pick another name`,
+				true
+			)
+			return
+		}
 		if (trimmedName) {
 			createOAuthClient(trimmedName)
 			showCustomOAuthForm = false
@@ -578,7 +589,7 @@
 			<div class="h-6"></div>
 
 			{#each Object.keys(oauths) as k}
-				{#if oauths[k] && !('login_config' in oauths[k]) && !ssoOnlyKeys.includes(k)}
+				{#if oauths[k] && !('login_config' in oauths[k]) && (!ssoOnlyKeys.includes(k) || hasConnectUrls(oauths[k]))}
 					<!-- 'teams' is the pre-rename key of ms_teams, kept for rolling upgrades -->
 					{#if !['slack', 'ms_teams', 'teams'].includes(k) && oauths[k]}
 						{@const IconComponent = getOAuthProviderIcon(k) as any}
@@ -605,7 +616,14 @@
 									destructive
 									onclick={() => {
 										if (oauths) {
-											delete oauths[k]
+											if (ssoOnlyKeys.includes(k)) {
+												// The same key is also the SSO login: drop only the connect part.
+												const { connect_config, grant_types, share_client_credentials, ...rest } =
+													oauths[k]
+												oauths[k] = rest
+											} else {
+												delete oauths[k]
+											}
 											oauths = { ...oauths }
 										}
 									}}
