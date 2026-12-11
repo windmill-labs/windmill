@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Alert, Badge, Button, Drawer, DrawerContent, Section, Skeleton } from './common'
+	import Modal from './common/modal/Modal.svelte'
 	import TextInput from './text_input/TextInput.svelte'
 	import Select from './select/Select.svelte'
 	import DataTable from './table/DataTable.svelte'
@@ -16,8 +17,16 @@
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import { pluralize, type Item } from '$lib/utils'
 	import { itemHref } from './offboarding-utils'
+	import NeededAccess from './access/NeededAccess.svelte'
 	import GrantNavigator, { navigatorMaxHeight } from './access/GrantNavigator.svelte'
 	import { KIND_LABELS, setGrant, type GrantLevel } from './access/access'
+	import {
+		hasGap,
+		isScannable,
+		opensItem,
+		runGrantCheck,
+		type GrantCheck
+	} from './access/neededAccess'
 	import {
 		buildAccessTree,
 		flattenAccessTree,
@@ -66,6 +75,12 @@
 	let changing: string | undefined = $state()
 	let grantPopover: Popover | undefined = $state()
 	let grantAnchor: HTMLElement | undefined = $state()
+	/** What the last grant on a script, flow or app left missing, shown when anything is. */
+	let grantCheck: GrantCheck | undefined = $state()
+	let checkOpen = $state(false)
+	/** Every row the dialog lists has been granted since it opened. */
+	let checkFixed = $state(false)
+	let checkId = 0
 	// Responses are not ordered: a slow answer for the previous principal must not land on this one.
 	let requestId = 0
 
@@ -79,6 +94,8 @@
 		openState = {}
 		expandAll = undefined
 		grantOpen = false
+		checkOpen = false
+		checkId++
 		drawer?.openDrawer()
 		logFeatureUsage('access_view', 'opened', { key: target })
 		await reload()
@@ -121,6 +138,32 @@
 			fitViewport: true,
 			overlap: false
 		})
+	}
+
+	/** After a grant from the navigator: reloads, then checks what the item reads. No check on a
+	 * folder, which can hold hundreds of items. */
+	async function granted(change: { kind: string; path: string; level: GrantLevel }) {
+		const id = ++checkId
+		const target = principal
+		await reload()
+		const { kind, path, level } = change
+		if (level === 'none' || !isScannable(kind) || !access || id !== checkId) return
+		let check: GrantCheck
+		try {
+			check = await runGrantCheck($operatingWorkspace!, { kind, path }, target, access)
+		} catch (e) {
+			if (id === checkId) sendUserToast(`Could not check what ${path} reads: ${e?.body ?? e}`, true)
+			return
+		}
+		if (id !== checkId) return
+		if (hasGap(check)) {
+			grantCheck = check
+			checkFixed = false
+			grantOpen = false
+			checkOpen = true
+		} else {
+			sendUserToast(`${target} can ${opensItem(kind) ? 'open' : 'run'} ${path}`)
+		}
 	}
 
 	/** The principal's own entry on an item: `true` for write, `false` for read. */
@@ -267,8 +310,25 @@
 	// necessarily the one the new tab would otherwise open.
 	function withWorkspace(href: string): string {
 		const [route, hash] = href.split(/#(.*)/s)
-		const query = `?workspace=${encodeURIComponent($operatingWorkspace ?? '')}`
+		const query = `${route.includes('?') ? '&' : '?'}workspace=${encodeURIComponent($operatingWorkspace ?? '')}`
 		return route + query + (hash !== undefined ? `#${hash}` : '')
+	}
+
+	function checkTitle(check: GrantCheck): string {
+		const { kind, path } = check.item
+		if (checkFixed && !check.noAccount) {
+			return check.grantee.length
+				? `${principal} can ${opensItem(kind) ? 'open' : 'run'} ${path}`
+				: `${path} works for everyone again`
+		}
+		if (check.grantee.length) {
+			return opensItem(kind)
+				? `${principal} can't use all of ${path} yet`
+				: `${principal} can't run ${path} yet`
+		}
+		return check.account?.rows.length
+			? `${path} fails for everyone`
+			: `${path}'s runnables have no account`
 	}
 
 	function itemLink(kind: string, path: string): string | undefined {
@@ -397,7 +457,7 @@
 								{/snippet}
 								{#snippet content()}
 									{#if access}
-										<GrantNavigator bind:this={navigator} {principal} {access} onChange={reload} />
+										<GrantNavigator bind:this={navigator} {principal} {access} onChange={granted} />
 									{/if}
 								{/snippet}
 							</Popover>
@@ -584,3 +644,25 @@
 		</div>
 	</DrawerContent>
 </Drawer>
+
+<Modal
+	bind:open={checkOpen}
+	title={grantCheck ? checkTitle(grantCheck) : ''}
+	kind="X"
+	enterConfirms={false}
+	class="sm:max-w-2xl"
+>
+	{#if grantCheck}
+		<NeededAccess
+			check={grantCheck}
+			{principal}
+			href={withWorkspace}
+			grant={(row, to) => setGrant($operatingWorkspace!, row.kind, row.path, to, row.level)}
+			onGranted={(fixed) => {
+				checkFixed = fixed
+				reload()
+			}}
+			onClose={() => (checkOpen = false)}
+		/>
+	{/if}
+</Modal>
