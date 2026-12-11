@@ -359,7 +359,12 @@
 	}
 
 	async function loadResources(): Promise<void> {
-		const result = await loadResourceInternal('workspace', undefined, 'cache,state,app_theme')
+		// Agents are listed with the other runnables on the home page.
+		const result = await loadResourceInternal(
+			'workspace',
+			undefined,
+			'cache,state,app_theme,ai_agent'
+		)
 		if (result) resources = result
 	}
 
