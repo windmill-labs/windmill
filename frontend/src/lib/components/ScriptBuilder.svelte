@@ -1206,8 +1206,8 @@
 		const deployed = deployedValue ?? savedScript
 		// `script` comes from the full DB row (since #9351), so it carries `lock`/`extra_perms`
 		// while the deployed side is trimmed in `syncWithDeployed` — null them here to match
-		// that strip. They stay in the shared `cleanValueProperties` so version-to-version and
-		// folder workspace/fork diffs still surface lockfile / sharing-permission changes.
+		// that strip. They stay in the shared `cleanValueProperties` so folder workspace/fork
+		// diffs still surface sharing-permission changes.
 		const current = {
 			...script,
 			lock: undefined,

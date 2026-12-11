@@ -1,4 +1,6 @@
 import type { Value } from '$lib/utils'
+import type { FlowModule } from '$lib/gen'
+import { forEachFlowModule } from './flows/dfs'
 
 export type DiffVersionOption = {
 	/** Opaque to the drawer — a script hash, a flow version id, an app version id. */
@@ -88,4 +90,23 @@ export interface DiffDrawerI {
 	ownsOpening: (token: number) => boolean
 	/** Drop that opening and, when it still owns the drawer, what it put on screen. */
 	abandonOpening: (token: number) => void
+}
+
+/**
+ * Removes, in place, the generated lockfiles from a value about to be diffed: a script's
+ * top-level `lock` and the `lock` of every step of a flow (given whole or as its `value`).
+ * Editing a step's code drops its lock on purpose (`dropStaleStepLocks`), so leaving them
+ * in shows a lock deletion the user never made. Diff-only: `cleanValueProperties` keeps
+ * `lock` because unsaved-change checks must still see it.
+ */
+export function stripLocksForDiff(value: Record<string, any>): void {
+	delete value.lock
+	const flow = Array.isArray(value.modules) ? value : value.value
+	if (!flow || !Array.isArray(flow.modules)) return
+	const modules = [...flow.modules, flow.preprocessor_module, flow.failure_module].filter(
+		(m): m is FlowModule => m != null
+	)
+	forEachFlowModule(modules, (m) => {
+		delete (m.value as { lock?: unknown }).lock
+	})
 }

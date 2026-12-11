@@ -412,7 +412,7 @@ describe('cleanValueProperties', () => {
 		expect(cleaned).not.toHaveProperty('created_at')
 	})
 
-	it('preserves lock so version-to-version diffs still surface lockfile changes', () => {
+	it('preserves lock so unsaved-change checks still see a lockfile change', () => {
 		const cleaned = cleanValueProperties({ summary: 'hi', lock: 'resolved deps' } as any) as any
 		expect(cleaned.lock).toBe('resolved deps')
 	})

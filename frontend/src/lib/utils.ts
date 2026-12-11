@@ -1452,11 +1452,10 @@ function replaceFalseWithUndefinedRec(obj: any) {
 // fork/workspace or version diff. `starred` is the viewer's own favorite flag, and a
 // starred item's `starred: true` survives `replaceFalseWithUndefined`.
 //
-// `lock` and `extra_perms` are deliberately NOT in this set: both are legitimate,
-// user-meaningful fields in some diff contexts (lockfile changes in version-to-version
-// diffs, folder sharing-permission changes in workspace/fork diffs). The script-editor
-// noise they would otherwise cause is stripped at the source instead (the deployed side
-// in `ScriptBuilder.syncWithDeployed`, the current side in `ScriptBuilder.openDiffDrawer`).
+// `lock` and `extra_perms` are deliberately NOT in this set: unsaved-change checks must
+// see a lock change, and workspace/fork diffs surface lockfile and folder
+// sharing-permission changes. The editor Diff drawer drops locks itself
+// (`stripLocksForDiff` in `components/diff_drawer.ts`).
 const CLEANED_VALUE_KEYS = new Set([
 	'parent_hash',
 	'hash',

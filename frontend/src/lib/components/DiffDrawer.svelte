@@ -14,7 +14,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import type { Script } from '$lib/gen'
 	import Select from './select/Select.svelte'
-	import type { DiffAiReview, DiffVersionOption } from './diff_drawer'
+	import { stripLocksForDiff, type DiffAiReview, type DiffVersionOption } from './diff_drawer'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import type { AIChatManager } from '$lib/components/copilot/chat/AIChatManager.svelte'
 	import { untrack } from 'svelte'
@@ -150,6 +150,7 @@
 
 	function prepareDiff(data: Value) {
 		const metadata = structuredClone(cleanValueProperties(replaceFalseWithUndefined(data)))
+		stripLocksForDiff(metadata)
 		const content = metadata['content']
 		if (metadata['content'] !== undefined) {
 			metadata['content'] = 'check content diff'
