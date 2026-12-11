@@ -931,7 +931,7 @@ export const svelte5Template = {
 	'/index.css': indexCss,
 	'/package.json': `{
     "dependencies": {
-        "svelte": "^5.56.8"
+        "svelte": "^5.60.2"
     }
 }`
 }
