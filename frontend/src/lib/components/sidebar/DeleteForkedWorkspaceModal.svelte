@@ -99,11 +99,35 @@
 		} catch {
 			loaded = []
 		}
+		// Offered by default only once the work has landed everywhere it would be deleted: merged
+		// through the pull request, or deployed to the parent from Windmill, which closes it.
+		const landed =
+			loaded.length > 0 &&
+			loaded.every((b) => b.checked) &&
+			(loaded.every((b) => b.prState === 'merged') || (await forkFullyDeployed(workspace)))
 		if (seq !== branchesSeq) return
 		forkBranches = loaded
 		branchesLoading = false
-		// Offered by default only once the work has landed everywhere it would be deleted.
-		deleteBranches = loaded.length > 0 && loaded.every((b) => b.checked && b.prState === 'merged')
+		deleteBranches = landed
+	}
+
+	/** Nothing left to deploy to the parent, as the caller sees it. */
+	async function forkFullyDeployed(workspace: string): Promise<boolean> {
+		const parent = $userWorkspaces?.find((w) => w.id === workspace)?.parent_workspace_id
+		if (!parent) return false
+		try {
+			const cmp = await WorkspaceService.compareWorkspaces({
+				workspace: parent,
+				targetWorkspaceId: workspace
+			})
+			return (
+				!cmp.skipped_comparison &&
+				cmp.hidden_ahead.total === 0 &&
+				cmp.diffs.every((d) => d.ahead === 0)
+			)
+		} catch {
+			return false
+		}
 	}
 
 	// The caller only surfaces the affordance for forked workspaces; the modal also self-guards its
