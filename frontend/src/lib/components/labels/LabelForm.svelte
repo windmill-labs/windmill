@@ -22,10 +22,9 @@
 		onSaved?: (name: string) => void
 		/** Renders the header with a back arrow. Absent means the surface has its own chrome. */
 		onBack?: () => void
-		autofocus?: boolean
 	}
 
-	let { workspace, existing, initialName = '', onSaved, onBack, autofocus }: Props = $props()
+	let { workspace, existing, initialName = '', onSaved, onBack }: Props = $props()
 
 	let name = $state(existing?.name ?? initialName)
 	let group: string | undefined = $state(existing?.group)
@@ -130,7 +129,6 @@
 			bind:value={name}
 			size="sm"
 			inputProps={{
-				autofocus,
 				placeholder: 'Label name',
 				// A label's name is the key of every `labels[]` entry that carries it and
 				// nothing rewrites those arrays, so an existing label's name is fixed.

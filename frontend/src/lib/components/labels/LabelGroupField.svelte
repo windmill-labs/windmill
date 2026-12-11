@@ -4,6 +4,7 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import type { LabelColor } from '$lib/gen'
 	import { ChevronDown, Plus, X } from 'lucide-svelte'
+	import { keydownHere } from './keydownHere'
 	import { LABEL_COLOR_SWATCHES } from './labelColors'
 	import { labelCache } from './labelStore'
 
@@ -76,6 +77,16 @@
 		}
 		listOpen = false
 	}
+
+	// Escape closes the open list and goes no further: left to bubble, it also closes the
+	// dropdown or page holding this field.
+	function onFieldKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && listOpen) {
+			e.preventDefault()
+			e.stopPropagation()
+			listOpen = false
+		}
+	}
 </script>
 
 <svelte:document onpointerdown={closeList} />
@@ -113,19 +124,7 @@
 		{#snippet pickedDot()}
 			<span class="block w-2 h-2 rounded-full {dotClass(dotColor)}"></span>
 		{/snippet}
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
-		<div
-			bind:this={field}
-			onkeydown={(e) => {
-				// Escape closes the open list and goes no further: left to bubble, it also closes
-				// the dropdown or page holding this field.
-				if (e.key === 'Escape' && listOpen) {
-					e.preventDefault()
-					e.stopPropagation()
-					listOpen = false
-				}
-			}}
-		>
+		<div bind:this={field} {@attach keydownHere(onFieldKeydown)}>
 			<Select
 				items={groups.map((g) => ({ label: g.name, value: g.name }))}
 				bind:value={() => group, pick}

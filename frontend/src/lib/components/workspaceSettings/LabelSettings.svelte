@@ -24,6 +24,7 @@
 	// While on, a click on a label ticks it for a move instead of opening its edit.
 	let selecting = $state(false)
 	let selected: string[] = $state([])
+	let newLabelBox: HTMLDivElement | undefined = $state()
 
 	function toggle(name: string) {
 		selected = selected.includes(name) ? selected.filter((n) => n !== name) : [...selected, name]
@@ -58,11 +59,14 @@
 				Select
 			</Button>
 		{/if}
+		<!-- Melt focuses `openFocus` once the dropdown is open and in its portal; left unset, it
+		     focuses the trigger. Moving the dropdown into the portal blurs anything focused before. -->
 		<Popover
 			placement="bottom-end"
 			usePointerDownOutside
 			disableFocusTrap
 			closeOnOtherPopoverOpen
+			openFocus={() => newLabelBox?.querySelector('input') ?? null}
 			contentClasses="p-3"
 			triggerAttrs={{ 'aria-label': 'New label' }}
 		>
@@ -72,8 +76,8 @@
 				</Button>
 			{/snippet}
 			{#snippet content({ close })}
-				<div class="w-72">
-					<LabelForm workspace={$workspaceStore} autofocus onSaved={() => close()} />
+				<div class="w-72" bind:this={newLabelBox}>
+					<LabelForm workspace={$workspaceStore} onSaved={() => close()} />
 				</div>
 			{/snippet}
 		</Popover>

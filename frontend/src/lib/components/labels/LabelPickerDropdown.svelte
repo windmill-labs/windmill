@@ -12,6 +12,7 @@
 	import { tick } from 'svelte'
 	import { twMerge } from 'tailwind-merge'
 	import LabelForm from './LabelForm.svelte'
+	import { keydownHere } from './keydownHere'
 	import { LABEL_COLOR_SWATCHES } from './labelColors'
 	import { labelCache, labelColorOf, labelSections } from './labelStore'
 
@@ -83,12 +84,11 @@
 	async function openForm(existing?: Label) {
 		page = { kind: 'form', existing, initialName: existing ? '' : trimmedFilter }
 		// The form sits in the dropdown's portal, away from the filter input, so its keys reach
-		// `onFormKeydown` only from focus inside it. A new label's name field takes focus itself.
+		// `onFormKeydown` only from focus inside it: a new label's name field, or the form.
 		// `preventScroll`: the frame clips the sliding pages, and a focus scroll would shift them.
-		if (existing) {
-			await tick()
-			formEl?.focus({ preventScroll: true })
-		}
+		await tick()
+		const target = existing ? formEl : formEl?.querySelector('input')
+		target?.focus({ preventScroll: true })
 	}
 
 	function moveActive(by: 1 | -1) {
@@ -176,7 +176,7 @@
 		type="text"
 		placeholder="label"
 		oninput={() => (activeKey = undefined)}
-		onkeydown={onKeydown}
+		{@attach keydownHere(onKeydown)}
 		onpointerdown={() => (open = true)}
 		class={twMerge(
 			inputBaseClass,
@@ -273,7 +273,6 @@
 				</Button>
 			</div>
 		</div>
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
 			bind:this={formEl}
 			bind:clientHeight={formHeight}
@@ -281,7 +280,7 @@
 			class="absolute inset-x-0 top-0 outline-none transition-transform duration-200 ease-out"
 			style="transform: translateX({onForm ? '0' : '100%'})"
 			inert={!onForm}
-			onkeydown={onFormKeydown}
+			{@attach keydownHere(onFormKeydown)}
 		>
 			{#if page.kind === 'form'}
 				{#key `${page.existing?.name ?? ''}:${page.initialName}`}
@@ -290,7 +289,6 @@
 							{workspace}
 							existing={page.existing}
 							initialName={page.initialName}
-							autofocus={page.existing == undefined}
 							onBack={backToList}
 							{onSaved}
 						/>
