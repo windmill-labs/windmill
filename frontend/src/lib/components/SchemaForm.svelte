@@ -300,8 +300,9 @@
 		untrack(() => handleHiddenFields(schema, args ?? {}))
 	})
 	$effect.pre(() => {
-		// A field that left the schema keeps its last check here; it must not block validity.
-		isValid = keys.every((k) => !(k in inputCheck) || !!inputCheck[k])
+		// A field that left the schema, or was collapsed, keeps its last check here; it must not
+		// block validity.
+		isValid = keys.every((k) => collapsedArgs.includes(k) || !(k in inputCheck) || !!inputCheck[k])
 	})
 </script>
 
