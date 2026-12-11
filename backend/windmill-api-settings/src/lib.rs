@@ -73,12 +73,12 @@ use windmill_common::{
         DISABLE_HUB_SETTING, EMAIL_DOMAIN_SETTING, ENV_SETTINGS, EXTERNAL_INSTANCE_PG_SETTING,
         GITHUB_APP_WEBHOOK_BASE_URL_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_ACCESSIBLE_URL_SETTING, HUB_BASE_URL_SETTING,
-        INSTANCE_BANNER_SETTING, MAX_RETENTION_OVERRIDE_WORKSPACES,
-        MAX_TOKEN_EXPIRATION_DAYS_SETTING, MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING,
-        RETENTION_PERIOD_SECS_OVERRIDES_SETTING, RUFF_CONFIG_SETTING, UNIQUE_ID_SETTING,
-        WORKSPACE_FAIRNESS_DURATION_SECS_SETTING, WORKSPACE_FAIRNESS_ENABLED_SETTING,
-        WORKSPACE_FAIRNESS_MAX_PERCENT_SETTING, WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING,
-        WORKSPACE_ROLES_SETTING, WS_BASE_URL_SETTING,
+        INSTANCE_BANNER_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
+        MAX_RETENTION_OVERRIDE_WORKSPACES, MAX_TOKEN_EXPIRATION_DAYS_SETTING,
+        MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING, RETENTION_PERIOD_SECS_OVERRIDES_SETTING,
+        RUFF_CONFIG_SETTING, UNIQUE_ID_SETTING, WORKSPACE_FAIRNESS_DURATION_SECS_SETTING,
+        WORKSPACE_FAIRNESS_ENABLED_SETTING, WORKSPACE_FAIRNESS_MAX_PERCENT_SETTING,
+        WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING, WORKSPACE_ROLES_SETTING, WS_BASE_URL_SETTING,
     },
     instance_config::{self, ApplyMode, InstanceConfig},
     server::Smtp,
@@ -1629,6 +1629,9 @@ pub async fn get_global_setting(
         // A devops editing a worker group reads it to know whether a fairness reserve would
         // ever pull a job.
         && key != WORKSPACE_FAIRNESS_ENABLED_SETTING
+        // The Python editor lints a script against the version it runs on, which falls back
+        // to this one when the script names none.
+        && key != INSTANCE_PYTHON_VERSION_SETTING
     {
         require_super_admin(&db, &authed).await?;
     }
@@ -1643,6 +1646,20 @@ pub async fn get_global_setting(
         .map(|x| x.value);
 
     let mut value = value.unwrap_or(serde_json::Value::Null);
+    if key == INSTANCE_PYTHON_VERSION_SETTING {
+        // The editor lints against the version a worker runs, which takes the forced variable
+        // over the stored value and the plain variable when nothing is stored. This reads the
+        // server's environment, which deployments set the same as the workers'.
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        if let Some(v) = env("FORCE_INSTANCE_PYTHON_VERSION").or_else(|| {
+            value
+                .is_null()
+                .then(|| env("INSTANCE_PYTHON_VERSION"))
+                .flatten()
+        }) {
+            value = serde_json::Value::String(v);
+        }
+    }
     if !reveal.dangerously_reveal_secrets {
         instance_config::redact_setting_secrets(&key, &mut value);
     }
