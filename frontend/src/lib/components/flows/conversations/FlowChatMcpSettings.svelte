@@ -1,9 +1,13 @@
 <script lang="ts">
+	import type { Component } from 'svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { Button } from '$lib/components/common'
-	import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
+	import Select from '$lib/components/select/Select.svelte'
+	import McpConnect from '$lib/components/mcp/McpConnect.svelte'
+	import McpServerIcon from '$lib/components/mcp/McpServerIcon.svelte'
+	import { listVisibleMcpServers, loadServerIcon } from '$lib/components/mcp/ownServers'
 	import { userStore } from '$lib/stores'
-	import { base } from '$app/paths'
 	import type { Item } from '$lib/utils'
 	import { Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
 	import { resource } from 'runed'
@@ -17,75 +21,124 @@
 		values: Record<string, any>
 		setValue: (name: string, value: any) => void
 		workspace?: string
+		subject?: 'flow' | 'agent'
 	}
 
-	let { inputs, labels, values, setValue, workspace }: Props = $props()
+	let { inputs, labels, values, setValue, workspace, subject = 'agent' }: Props = $props()
 
 	const servers = resource(
 		() => workspace,
 		async (workspace) =>
-			workspace ? (await listVisibleMcpServers(workspace)).map((r) => r.path).sort() : []
+			workspace
+				? (await listVisibleMcpServers(workspace)).sort((a, b) => a.path.localeCompare(b.path))
+				: []
 	)
+	const paths = $derived((servers.current ?? []).map((s) => s.path))
+
+	let icons = $state<Record<string, Component<any> | undefined>>({})
+	$effect(() => {
+		const ws = workspace
+		const list = servers.current
+		if (!ws || !list) return
+		for (const s of list) {
+			void loadServerIcon(ws, s.path, s.editedAt).then((icon) => {
+				if (icon) icons[s.path] = icon
+			})
+		}
+	})
 
 	function pathOf(value: unknown): string | undefined {
 		return typeof value === 'string' && value ? value.replace(/^\$res:/, '') : undefined
 	}
 
-	// The reader's own server is picked for them, and shown on the chip.
+	const missing = $derived(inputs.filter((name) => !pathOf(values[name])))
+
+	let open = $state(false)
+	let draft = $state<Record<string, string | undefined>>({})
+	/** The input a server is being connected for, while the connect form shows in the modal. */
+	let connectingFor = $state<string | undefined>(undefined)
+
+	function openModal(connectFor?: string) {
+		draft = Object.fromEntries(
+			inputs.map((name) => [
+				name,
+				pathOf(values[name]) ?? preferredMcpResource(paths, $userStore?.username, name)
+			])
+		)
+		connectingFor = connectFor
+		open = true
+	}
+
+	// Asked once per visit while a server is missing: which server the agent acts through is
+	// the reader's call, so nothing is picked without them seeing it.
+	let asked = false
 	$effect(() => {
-		const paths = servers.current
-		if (!paths) return
-		for (const name of inputs) {
-			const preferred = preferredMcpResource(paths, $userStore?.username, name)
-			if (preferred && !pathOf(values[name])) setValue(name, `$res:${preferred}`)
-		}
+		if (asked || !servers.current || missing.length === 0) return
+		asked = true
+		openModal()
 	})
+
+	function save() {
+		for (const name of inputs) {
+			const path = draft[name]
+			if (path) setValue(name, `$res:${path}`)
+		}
+		open = false
+	}
+
+	async function onConnected(connectedWorkspace: string, path: string) {
+		const name = connectingFor
+		connectingFor = undefined
+		if (connectedWorkspace !== workspace) return
+		await servers.refetch()
+		if (name) draft[name] = path
+	}
 
 	function serverItems(name: string): Item[] {
 		const current = pathOf(values[name])
-		return (servers.current ?? []).map((path) => ({
-			displayName: path,
-			icon: path === current ? Check : undefined,
-			action: () => setValue(name, `$res:${path}`)
-		}))
-	}
-
-	// Re-listed on each open: a server connected from the link below is in another tab.
-	async function items(): Promise<Item[]> {
-		await servers.refetch()
 		return [
-			...(inputs.length === 1
-				? serverItems(inputs[0]).map((item, i) =>
-						i === 0 ? { ...item, sectionTitle: `${labels[inputs[0]]} server` } : item
-					)
-				: inputs.map((name) => ({
-						displayName: `${labels[name]}: ${pathOf(values[name]) ?? 'pick your server'}`,
-						icon: Plug,
-						submenuItems: serverItems(name)
-					}))),
+			...paths.map((path) => ({
+				displayName: path,
+				icon: McpServerIcon,
+				iconProps: { icon: icons[path], size: 14 },
+				extra: path === current ? checkMark : undefined,
+				action: () => setValue(name, `$res:${path}`)
+			})),
 			{
-				displayName: 'Manage connections',
-				separatorTop: true,
+				displayName: 'Connect a server',
 				icon: Plus,
-				href: `${base}/resources?connect_mcp=true${workspace ? `&workspace=${encodeURIComponent(workspace)}` : ''}`,
-				hrefTarget: '_blank' as const
+				separatorTop: paths.length > 0,
+				action: () => openModal(name)
 			}
 		]
 	}
 
-	const missing = $derived(inputs.filter((name) => !pathOf(values[name])))
+	// Re-listed on each open: a server can be connected elsewhere in the meantime.
+	async function items(): Promise<Item[]> {
+		await servers.refetch()
+		return inputs.length === 1
+			? serverItems(inputs[0]).map((item, i) =>
+					i === 0 ? { ...item, sectionTitle: `${labels[inputs[0]]} server` } : item
+				)
+			: inputs.map((name) => ({
+					displayName: `${labels[name]}: ${pathOf(values[name]) ?? 'pick your server'}`,
+					icon: McpServerIcon,
+					iconProps: { icon: icons[pathOf(values[name]) ?? ''], size: 14 },
+					submenuItems: serverItems(name)
+				}))
+	}
+
 	const label = $derived(
 		`${missing.length > 0 ? 'Pick ' : ''}${inputs.length === 1 ? 'MCP' : 'MCPs'}`
 	)
 	const title = $derived(
-		inputs
-			.map((name) => {
-				const path = pathOf(values[name])
-				return path ? `${labels[name]}: ${path}` : `${labels[name]}: not picked`
-			})
-			.join('\n')
+		inputs.map((name) => `${labels[name]}: ${pathOf(values[name]) ?? 'not picked'}`).join('\n')
 	)
 </script>
+
+{#snippet checkMark()}
+	<Check size={14} class="ml-auto shrink-0 text-secondary" />
+{/snippet}
 
 <DropdownV2
 	{items}
@@ -112,3 +165,50 @@
 		</Button>
 	{/snippet}
 </DropdownV2>
+
+<Modal
+	title={connectingFor
+		? `Connect your ${labels[connectingFor]} server`
+		: 'Connect your MCP servers'}
+	description={connectingFor
+		? undefined
+		: `This ${subject} reaches these services as you. Pick the server it uses for each; you can change it later from the MCP button below the message box.`}
+	bind:open
+>
+	{#if connectingFor && workspace}
+		<McpConnect {workspace} {onConnected} onCancel={() => (connectingFor = undefined)} />
+	{:else}
+		<div class="flex flex-col gap-3">
+			{#each inputs as name (name)}
+				<div class="flex items-center gap-3">
+					<McpServerIcon icon={draft[name] ? icons[draft[name]] : undefined} size={16} />
+					<span class="text-xs font-medium text-primary w-24 shrink-0 truncate">
+						{labels[name]}
+					</span>
+					<Select
+						class="grow min-w-0"
+						items={paths.map((path) => ({ label: path, value: path }))}
+						bind:value={() => draft[name], (v) => (draft[name] = v)}
+						placeholder={paths.length > 0 ? 'Pick your server' : 'No server yet'}
+						noItemsMsg="No MCP server you can use yet"
+					/>
+					<Button
+						unifiedSize="sm"
+						variant="subtle"
+						iconOnly
+						startIcon={{ icon: Plus }}
+						title="Connect a {labels[name]} server"
+						onClick={() => (connectingFor = name)}
+					/>
+				</div>
+			{/each}
+		</div>
+	{/if}
+	{#snippet actions()}
+		{#if !connectingFor}
+			<Button variant="accent" disabled={inputs.some((name) => !draft[name])} onClick={save}>
+				Save
+			</Button>
+		{/if}
+	{/snippet}
+</Modal>

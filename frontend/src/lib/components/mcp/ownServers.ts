@@ -2,6 +2,9 @@ import { get } from 'svelte/store'
 import { userStore } from '$lib/stores'
 import { getWorkspaceRole } from '$lib/user'
 import { ResourceService } from '$lib/gen'
+import type { Component } from 'svelte'
+import { cachedProviderKey, rememberProviderKey } from './iconCache'
+import { loadProviderIcon } from './providerIcon'
 
 /** The principals an `extra_perms` entry can name to grant this user access. */
 export type McpViewer = { username: string | undefined; pgroups: string[] }
@@ -59,4 +62,28 @@ export async function listVisibleMcpServers(
 	return resources
 		.filter((r) => isOwnOrSharedMcpPath(r.path, r.extra_perms, viewer))
 		.map((r) => ({ path: r.path, editedAt: r.edited_at }))
+}
+
+/** A server's provider icon, from the local cache when the server is unchanged since it was
+ * stored, else read off the resource's url. `undefined` draws the MCP logo. */
+export async function loadServerIcon(
+	workspace: string,
+	path: string,
+	editedAt?: string
+): Promise<Component<any> | undefined> {
+	let key = cachedProviderKey(workspace, path, editedAt)
+	if (key === undefined) {
+		try {
+			const resource = await ResourceService.getResource({ workspace, path })
+			key = rememberProviderKey(
+				workspace,
+				path,
+				(resource.value as { url?: unknown } | undefined)?.url,
+				editedAt
+			)
+		} catch {
+			return undefined
+		}
+	}
+	return loadProviderIcon(key)
 }

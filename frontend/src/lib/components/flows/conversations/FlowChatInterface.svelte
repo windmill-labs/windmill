@@ -390,6 +390,7 @@
 			values={effectiveInputs}
 			setValue={setInputValue}
 			{workspace}
+			{subject}
 		/>
 	{/if}
 	{@render extraSettings?.()}

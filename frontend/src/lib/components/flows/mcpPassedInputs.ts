@@ -59,7 +59,10 @@ export function mcpSchemaInputs(schema: Record<string, any> | undefined): string
 
 /** What to call the server of `input`: the summary of the MCP tool reading it, else the input's
  *  name without its `_mcp` suffix. A linked agent's tools are not in `modules`, hence the name. */
-export function mcpInputLabel(modules: readonly { value?: any }[] | undefined, input: string): string {
+export function mcpInputLabel(
+	modules: readonly { value?: any }[] | undefined,
+	input: string
+): string {
 	for (const m of modules ?? []) {
 		const tool = (m.value?.tools ?? []).find(
 			(t: any) => t?.value?.tool_type === 'mcp' && t.value.input === input && t.summary
@@ -71,9 +74,9 @@ export function mcpInputLabel(modules: readonly { value?: any }[] | undefined, i
 }
 
 /**
- * The MCP server to preselect for `username` in `input`: one of their own, the one named like the
- * input first (it is named after the author's server). Anyone else's could carry another person's
- * credentials, so the reader picks it themselves.
+ * The MCP server to suggest for `username` in `input`: their own one named like the input, which
+ * is named after the author's server. Any other pick is the reader's: an unrelated server of
+ * theirs, or anyone else's, would reach a service the reader never chose for this agent.
  */
 export function preferredMcpResource(
 	paths: string[],
@@ -81,9 +84,8 @@ export function preferredMcpResource(
 	input: string
 ): string | undefined {
 	if (!username) return undefined
-	const own = paths.filter((p) => p.startsWith(`u/${username}/`))
 	const names = [input, input.replace(/_mcp$/, '')]
-	return own.find((p) => names.some((n) => p === `u/${username}/${n}`)) ?? own[0]
+	return paths.find((p) => names.some((n) => p === `u/${username}/${n}`))
 }
 
 /** `schema` with a required MCP resource property for each of `inputs` it lacks. */
