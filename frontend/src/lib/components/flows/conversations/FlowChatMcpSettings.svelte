@@ -41,16 +41,26 @@
 		}
 	})
 
-	// Re-listed on each open: a server connected from the link below is in another tab.
-	async function items(name: string): Promise<Item[]> {
-		await servers.refetch()
+	function serverItems(name: string): Item[] {
 		const current = pathOf(values[name])
+		return (servers.current ?? []).map((path) => ({
+			displayName: path,
+			icon: path === current ? Check : undefined,
+			action: () => setValue(name, `$res:${path}`)
+		}))
+	}
+
+	// Re-listed on each open: a server connected from the link below is in another tab.
+	async function items(): Promise<Item[]> {
+		await servers.refetch()
 		return [
-			...(servers.current ?? []).map((path) => ({
-				displayName: path,
-				icon: path === current ? Check : undefined,
-				action: () => setValue(name, `$res:${path}`)
-			})),
+			...(inputs.length === 1
+				? serverItems(inputs[0])
+				: inputs.map((name) => ({
+						displayName: `${labels[name]}: ${pathOf(values[name]) ?? 'pick your server'}`,
+						icon: Plug,
+						submenuItems: serverItems(name)
+					}))),
 			{
 				displayName: 'Manage connections',
 				separatorTop: true,
@@ -60,34 +70,47 @@
 			}
 		]
 	}
+
+	const missing = $derived(inputs.filter((name) => !pathOf(values[name])))
+	const label = $derived(
+		inputs.length === 1
+			? `${labels[inputs[0]]}: ${pathOf(values[inputs[0]]) ?? 'pick your server'}`
+			: missing.length > 0
+				? `MCP: pick ${missing.length === 1 ? `your ${labels[missing[0]]} server` : `${missing.length} servers`}`
+				: `MCP: ${inputs.map((name) => labels[name]).join(', ')}`
+	)
+	const title = $derived(
+		inputs
+			.map((name) => {
+				const path = pathOf(values[name])
+				return path ? `${labels[name]}: ${path}` : `${labels[name]}: not picked`
+			})
+			.join('\n')
+	)
 </script>
 
-{#each inputs as name (name)}
-	{@const path = pathOf(values[name])}
-	<DropdownV2
-		items={() => items(name)}
-		placement="top-start"
-		fixedHeight={false}
-		triggerLabel="{labels[name]} MCP server"
-		class="min-w-0 max-w-full"
-	>
-		{#snippet buttonReplacement()}
-			<Button
-				nonCaptureEvent
-				unifiedSize="2xs"
-				variant="subtle"
-				title={path
-					? `This chat reaches ${labels[name]} as ${path}`
-					: `Pick the ${labels[name]} MCP server this chat uses`}
-				wrapperClasses="min-w-0 shrink"
-				btnClasses={path
-					? 'min-w-0 font-normal text-secondary'
-					: 'min-w-0 bg-yellow-50 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-300'}
-				startIcon={{ icon: Plug }}
-				endIcon={{ icon: ChevronDown }}
-			>
-				<span class="truncate max-w-56">{labels[name]}: {path ?? 'pick your server'}</span>
-			</Button>
-		{/snippet}
-	</DropdownV2>
-{/each}
+<DropdownV2
+	{items}
+	placement="top-start"
+	fixedHeight={false}
+	customWidth={300}
+	triggerLabel="MCP servers"
+	class="min-w-0 max-w-full"
+>
+	{#snippet buttonReplacement()}
+		<Button
+			nonCaptureEvent
+			unifiedSize="2xs"
+			variant="subtle"
+			{title}
+			wrapperClasses="min-w-0 shrink"
+			btnClasses={missing.length === 0
+				? 'min-w-0 font-normal text-secondary'
+				: 'min-w-0 bg-yellow-50 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-300'}
+			startIcon={{ icon: Plug }}
+			endIcon={{ icon: ChevronDown }}
+		>
+			<span class="truncate max-w-56">{label}</span>
+		</Button>
+	{/snippet}
+</DropdownV2>
