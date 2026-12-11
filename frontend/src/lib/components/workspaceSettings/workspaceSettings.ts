@@ -255,11 +255,11 @@ export const WORKSPACE_SETTINGS = {
 	},
 	ai_workspace_models: {
 		section: 'ai',
-		label: 'Workspace models in flows and agents',
+		label: 'Workspace models in flows, agents and scripts',
 		description:
-			'Let AI agent and decision steps, saved agents and eval judges run on these models, with no AI resource of their own.',
+			'Let AI agent and decision steps, saved agents, eval judges and scripts run on these models, with no AI resource of their own.',
 		tooltip:
-			"Once turned off, these steps can only use AI resources, and those already on workspace models fail until they are changed. Otherwise every flow author can spend the workspace's AI budget, within the output limits above. Scripts that call the providers through the API are not restricted."
+			"Once turned off, these can only use AI resources, and those already on workspace models fail until they are changed. Otherwise every flow and script author can spend the workspace's AI budget, within the output limits above. Scripts reach these models through the SDK's AI settings connection; those that call the AI proxy without it are not affected by this setting."
 	},
 	ai_hide_sessions: {
 		section: 'ai',

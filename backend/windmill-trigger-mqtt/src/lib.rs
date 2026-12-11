@@ -22,7 +22,7 @@ use windmill_common::{
 };
 
 use crate::listener::EventLoop;
-use windmill_trigger::trigger_helpers::TriggerJobArgs;
+use windmill_trigger::trigger_helpers::{check_trigger_host, TriggerJobArgs};
 
 pub mod handler;
 pub mod listener;
@@ -209,6 +209,7 @@ impl<'client> MqttClientBuilder<'client> {
     }
 
     pub async fn build_client(&self) -> Result<MqttClientResult, Error> {
+        check_trigger_host(&self.mqtt_resource.broker, self.mqtt_resource.port).await?;
         match self.mqtt_client_version {
             Some(MqttClientVersion::V5) | None => self.build_v5_client().await,
             Some(MqttClientVersion::V3) => self.build_v3_client().await,

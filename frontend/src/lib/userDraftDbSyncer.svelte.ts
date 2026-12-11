@@ -251,7 +251,13 @@ const saveListeners = new Map<string, Set<() => void>>()
  * on persisted draft state (the chat diff snapshot): the moment a save
  * commits, the affected item can be marked stale without polling.
  */
-type DraftSavedEvent = { workspace: string; itemKind: UserDraftItemKind; path: string }
+type DraftSavedEvent = {
+	workspace: string
+	itemKind: UserDraftItemKind
+	path: string
+	/** The write removed the draft rather than storing one. */
+	deleted: boolean
+}
 const anySavedListeners = new Set<(event: DraftSavedEvent) => void>()
 
 function notifyAnySaved(event: DraftSavedEvent): void {
@@ -340,7 +346,12 @@ async function postSave(opts: UserDraftDbSyncerSaveOpts): Promise<void> {
 		// Global subscribers hear deletes too — a removed row invalidates
 		// cached state the same way an upsert does. Listener errors must never
 		// make a committed save read as failed.
-		notifyAnySaved({ workspace: opts.workspace, itemKind: opts.itemKind, path: opts.path })
+		notifyAnySaved({
+			workspace: opts.workspace,
+			itemKind: opts.itemKind,
+			path: opts.path,
+			deleted: opts.value === null
+		})
 		// The item had moved and the write landed where its drafts went — a discard
 		// included, since the editor that sent it is on a path the item has left. Last,
 		// so the editor that reacts (by leaving this path) sees a settled key.
@@ -408,7 +419,12 @@ function flushOnPageHide(): void {
 			// subscribers conservatively (this path bypasses postSave; on a
 			// bfcache restore a cache must not serve the pre-flush state).
 			staleSyncAfterHideFlush.add(key)
-			notifyAnySaved({ workspace: opts.workspace, itemKind: opts.itemKind, path: opts.path })
+			notifyAnySaved({
+				workspace: opts.workspace,
+				itemKind: opts.itemKind,
+				path: opts.path,
+				deleted: opts.value === null
+			})
 		} catch (e) {
 			console.error('UserDraftDbSyncer: keepalive flush threw', e)
 		}

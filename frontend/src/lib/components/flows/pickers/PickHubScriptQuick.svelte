@@ -16,12 +16,7 @@
 			refreshCount?: number
 		}) => {
 			try {
-				const sent =
-					allowed &&
-					(await listHubIntegrationNames().then(
-						(names) => shorterAllowed(allowed, names),
-						() => allowed
-					))
+				const sent = await sentAllowed(allowed)
 				return get(userStore)
 					? filter.length > 0
 						? await ScriptService.queryHubScripts({
@@ -58,10 +53,7 @@
 	import { Skeleton } from '$lib/components/common'
 	import { classNames, createCache } from '$lib/utils'
 	import { appIconMap } from '$lib/components/icons/appIcon.svelte'
-	import {
-		listHubIntegrationNames,
-		listHubIntegrationsShared
-	} from '$lib/components/displayNameLoaders'
+	import { listHubIntegrationsShared } from '$lib/components/displayNameLoaders'
 	import { ScriptService, type HubScriptKind } from '$lib/gen'
 	import { Circle, ExternalLink } from 'lucide-svelte'
 	import Popover from '$lib/components/Popover.svelte'
@@ -78,7 +70,7 @@
 		localCountsByIntegration
 	} from '$lib/components/pickerPopularity'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
-	import { shorterAllowed, useHubPicks } from '$lib/hubPicks'
+	import { sentAllowed, useHubPicks } from '$lib/hubPicks'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const hubPicks = useHubPicks()
@@ -197,8 +189,6 @@
 				})
 			)
 
-			// The server filters already, except where a Hub or search index predates the filter, or
-			// an inverted list's `*` admits an integration added since the names were read.
 			items = mappedItems.filter(
 				(x) => (!appFilter || x.app === appFilter) && picks.allows(x.app, x.read_only)
 			)

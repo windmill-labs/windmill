@@ -722,18 +722,14 @@ fn git_sync_deploy_pr_head_branch(
     // A dev workspace with promotion on falls through to the wm_deploy/**
     // formula below; the label/fork branches only apply when promotion is off.
     if !(is_dev && use_individual_branch) {
-        if is_dev {
-            return Some(windmill_common::workspaces::dev_workspace_branch(
-                dev_workspace_label,
-            ));
-        }
         let is_fork = parent_workspace_id.is_some()
             || workspace_id.starts_with(windmill_common::workspaces::WM_FORK_PREFIX);
-        if is_fork {
-            let suffix = workspace_id
-                .strip_prefix(windmill_common::workspaces::WM_FORK_PREFIX)
-                .unwrap_or(workspace_id);
-            return Some(format!("wm-fork/{base}/{suffix}"));
+        if is_dev || is_fork {
+            return Some(windmill_common::workspaces::fork_deploy_branch(
+                workspace_id,
+                base,
+                dev_workspace_label,
+            ));
         }
     }
     if !use_individual_branch {

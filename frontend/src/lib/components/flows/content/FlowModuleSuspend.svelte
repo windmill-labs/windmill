@@ -67,6 +67,23 @@
 		}
 	})
 
+	// A step saved with `user_auth_required` but no group list (written by hand, the CLI or the
+	// AI) leaves the group picker with no value to edit, so it renders nothing. An empty static
+	// list is what the login toggle seeds and means the same as no list.
+	$effect(() => {
+		if (
+			suspendTabSelected === 'permissions' &&
+			flowModule.suspend?.user_auth_required &&
+			flowModule.suspend.user_groups_required === undefined
+		) {
+			untrack(() => {
+				if (flowModule.suspend) {
+					flowModule.suspend.user_groups_required = { type: 'static', value: [] }
+				}
+			})
+		}
+	})
+
 	$effect(() => {
 		// If the schema is empty, remove the form
 		if (Object.keys(flowModule?.suspend?.resume_form?.schema?.properties ?? {}).length === 0) {

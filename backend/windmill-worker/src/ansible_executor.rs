@@ -966,15 +966,15 @@ async fn read_ansible_python_version(playbook_path: &str) -> anyhow::Result<PyV>
     let script = tokio::fs::read(playbook_path).await?;
     let interpreter = parse_shebang_interpreter(&script)
         .ok_or_else(|| anyhow!("{playbook_path} has no python shebang"))?;
-    let output = tokio::time::timeout(
+    let mut cmd = Command::new(&interpreter[0]);
+    cmd.args(&interpreter[1..])
+        .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"]);
+    let output = windmill_common::child_process::output_with_timeout(
+        cmd,
         std::time::Duration::from_secs(20),
-        Command::new(&interpreter[0])
-            .args(&interpreter[1..])
-            .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"])
-            .stdin(Stdio::null())
-            .output(),
     )
-    .await??;
+    .await?
+    .ok_or_else(|| anyhow!("{} timed out", interpreter.join(" ")))?;
     if !output.status.success() {
         return Err(anyhow!(
             "{} exited with {}: {}",

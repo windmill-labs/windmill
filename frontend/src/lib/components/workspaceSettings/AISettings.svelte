@@ -785,9 +785,9 @@
 		{...promptScope === 'instance'
 			? {
 					description:
-						'Let AI agent and decision steps, saved agents and eval judges in workspaces using these settings run on these models.',
+						'Let AI agent and decision steps, saved agents, eval judges and scripts in workspaces using these settings run on these models.',
 					tooltip:
-						'Once turned off, their steps can only use AI resources, and those already on workspace models fail until they are changed. Workspaces with their own providers decide in their own AI settings.'
+						"Once turned off, they can only use AI resources, and those already on workspace models fail until they are changed. Scripts that call the AI proxy without the SDK's AI settings connection are not affected by this setting. Workspaces with their own providers decide in their own AI settings."
 				}
 			: {}}
 	>

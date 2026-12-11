@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.905.0
+  version: 1.907.0
   title: Windmill API
 
   contact:
@@ -3860,6 +3860,114 @@ paths:
                     type: string
                     enum:
                       - gitlab
+
+  /w/{workspace}/git_sync/fork_pull_requests:
+    get:
+      tags:
+        - Git Sync
+      summary: Pull requests opened from this fork's branch
+      description: >-
+        For each git-sync repository of this fork or dev workspace that Windmill
+        holds a credential for, the pull/merge requests whose head is the branch
+        the workspace deploys to: every open one, then the most recently
+        updated of any state. Empty for a workspace that is neither a fork nor
+        a dev workspace. Operators are refused. Answers are cached per
+        workspace for a few minutes unless `fresh` is set.
+      operationId: listForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: fresh
+          description: ask the git host now rather than serve a cached answer
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: the fork's pull requests, per repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ForkRepoPullRequests"
+
+  /w/{workspace}/git_sync/delete_fork_branch:
+    post:
+      tags:
+        - Git Sync
+      summary: Delete this fork's git branch
+      description: >-
+        Deletes the `wm-fork/**` branch this fork deploys to from each of its
+        git-sync repositories that Windmill holds a credential for. The branch is
+        derived from the workspace, never taken from the request. Deleting it
+        closes any pull request still open from it. Refused for a dev workspace.
+        Requires workspace admin.
+      operationId: deleteForkBranch
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: what happened to the branch in each repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    branch:
+                      type: string
+                    deleted:
+                      type: boolean
+                      description: False when the branch was already gone.
+                    error:
+                      type: string
+                  required:
+                    - git_repo_resource_path
+                    - branch
+                    - deleted
+
+  /w/{workspace}/git_sync/close_fork_pull_requests:
+    post:
+      tags:
+        - Git Sync
+      summary: Close this fork's pull requests once it is deployed
+      description: >-
+        Closes, with a comment, the open pull requests from the branch this fork
+        deploys to, once the fork has nothing left to deploy to its parent as the
+        caller sees it. Closes nothing after a partial deploy, or for a caller
+        who cannot see every change. The parent's own git sync carries the
+        deployed changes to the repository. Skips dev workspaces. Operators are
+        refused.
+      operationId: closeForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the pull requests closed, or that the host refused to close
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    number:
+                      type: integer
+                    url:
+                      type: string
+                    error:
+                      type: string
+                      description: Set when the host refused; the request is still open.
+                  required:
+                    - git_repo_resource_path
+                    - number
+                    - url
 
   /w/{workspace}/git_sync/credential:
     post:
@@ -9597,6 +9705,35 @@ paths:
               schema:
                 $ref: "#/components/schemas/TokenResponse"
 
+  /oauth/connect_return:
+    get:
+      summary: where a failed connect's error goes back to
+      description: >
+        The result channel and opener origin of the connect the signed-in user started in
+        this browser with this state, for the callback page to report a failure to the
+        window that started it. 404 when no such connect exists.
+      operationId: connectReturn
+      tags:
+        - oauth
+      parameters:
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: where to report the connect's result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    type: string
+                  opener_origin:
+                    type: string
+
   /w/{workspace}/oauth/create_account:
     post:
       summary: create OAuth account
@@ -14085,6 +14222,13 @@ paths:
         - job
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
+        - name: all
+          in: query
+          description: >
+            also list approval steps not set to show on Home (by default only those with
+            `show_on_home` are listed)
+          schema:
+            type: boolean
       responses:
         "200":
           description: runs waiting for the caller's approval
@@ -14118,6 +14262,9 @@ paths:
                           type: string
                         step_summary:
                           type: string
+                        step_id:
+                          type: string
+                          description: the approval step's id in the flow of `job_id`
                         started_by:
                           type: string
                         created_at:
@@ -26777,6 +26924,12 @@ paths:
                       type: string
                     tag:
                       type: string
+                    namespace:
+                      description: kubernetes only, defaults to the server's own namespace
+                      type: string
+                    deployment:
+                      description: kubernetes only, defaults to windmill-workers-<worker group>
+                      type: string
                   required:
                     - type
               required:
@@ -26800,6 +26953,22 @@ paths:
       operationId: nativeKubernetesAutoscalingHealthcheck
       tags:
         - config
+      parameters:
+        - name: worker_group
+          description: Also check that the group's deployment exists
+          in: query
+          schema:
+            type: string
+        - name: namespace
+          description: Namespace to check, defaults to the server's own namespace
+          in: query
+          schema:
+            type: string
+        - name: deployment
+          description: Deployment to check, defaults to windmill-workers-<worker_group>
+          in: query
+          schema:
+            type: string
       responses:
         "200":
           description: Kubernetes autoscaling is healthy
@@ -41264,7 +41433,7 @@ components:
           nullable: true
           description: >
             Set when the app runs with this viewer's session and the viewer did
-            not deploy its live version: 1.905.0
+            not deploy its live version: 1.907.0
             its code runs, or to open it isolated.
           properties:
             version:
@@ -41347,6 +41516,18 @@ components:
             Resource fields the provider's `connect_fields` picked on connect
             (Salesforce's instance_url, Docusign's account_id and base_uri,
             QuickBooks' realmId), for the connect dialog to prefill.
+        channel:
+          type: string
+          description: >
+            The result channel the opening window named when it started the
+            connect, for the callback page to answer on when it has no
+            `window.opener`.
+        opener_origin:
+          type: string
+          description: >
+            The origin of the window that started the connect, which can
+            differ from the base URL's the callback page runs on, for the
+            callback page to post the result to.
 
       required:
         - access_token
@@ -41835,6 +42016,54 @@ components:
         - endPoint
         - useSSL
         - pathStyle
+
+    ForkRepoPullRequests:
+      type: object
+      properties:
+        git_repo_resource_path:
+          type: string
+        branch:
+          type: string
+          description: The branch the workspace deploys to; every listed request has it as its head.
+        pull_requests:
+          type: array
+          items:
+            $ref: "#/components/schemas/BranchPullRequest"
+        error:
+          type: string
+          description: Set when the git host could not be asked.
+      required:
+        - git_repo_resource_path
+        - branch
+        - pull_requests
+
+    BranchPullRequest:
+      type: object
+      properties:
+        number:
+          type: integer
+          description: GitHub's PR number or GitLab's project-scoped iid.
+        title:
+          type: string
+        url:
+          type: string
+        state:
+          type: string
+          enum:
+            - open
+            - draft
+            - merged
+            - closed
+        base:
+          type: string
+        updated_at:
+          type: string
+      required:
+        - number
+        - title
+        - url
+        - state
+        - base
 
     WorkspaceGitSyncSettings:
       type: object

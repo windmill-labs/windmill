@@ -15,6 +15,7 @@
 	import { page } from '$app/state'
 	import { isCloudHosted } from '$lib/cloud'
 	import { getCookie } from '$lib/cookies'
+	import { confirmPendingLoginMethod } from '$lib/lastLoginMethod'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
 	import { decodeNativeOAuthState } from '$lib/components/triggers/native/utils'
 	// import { getAndDeleteCookie } from '$lib/cookies'
@@ -82,6 +83,9 @@
 				sendUserToast(e.body ?? e.message, true)
 				return
 			}
+			// The session exists from here on. Confirm now: several of the redirects below land on
+			// pages that never fetch the user, and an unconfirmed method leaves an older one badged.
+			confirmPendingLoginMethod()
 
 			if (rd?.startsWith('http')) {
 				if (closeUponLogin) {

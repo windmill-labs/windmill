@@ -1535,6 +1535,56 @@
 		"read_only": false
 	},
 	{
+		"name": "list_pending_approvals",
+		"description": "List the flow runs suspended on an approval step that the user can approve or deny, newest first, leaving out those the user already approved. Each entry gives the run's job_id, the flow, the approval step, who started it and how many approvals it has of those it needs. Answer one with approve_run.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"description": "Only runs of the flow at this exact path.",
+					"type": "string"
+				}
+			},
+			"additionalProperties": false,
+			"required": []
+		},
+		"read_only": true
+	},
+	{
+		"name": "approve_run",
+		"description": "Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, put the user's values in payload; fields left out keep their defaults. Where the user is shown an approval card, they review the form and decide there, and the result says what they chose. Otherwise an approval without payload on a step with a form approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"description": "The suspended run to answer: a job_id from list_pending_approvals.",
+					"type": "string"
+				},
+				"approved": {
+					"description": "false denies the approval, which stops the flow. Defaults to true.",
+					"type": "boolean"
+				},
+				"payload": {
+					"description": "The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`. `{}` approves with the form's defaults.",
+					"type": "object",
+					"propertyNames": {
+						"type": "string"
+					},
+					"additionalProperties": {}
+				},
+				"reason": {
+					"description": "Why the run is denied, recorded in the audit log.",
+					"type": "string"
+				}
+			},
+			"required": [
+				"id"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
+	},
+	{
 		"name": "deploy_workspace_item",
 		"description": "Deploy a draft to the workspace. Mutates the workspace.",
 		"parameters": {

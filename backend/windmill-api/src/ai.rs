@@ -1132,9 +1132,10 @@ pub struct AIConfig {
     /// workspace's own row like `copilot_disabled`, its resource from that workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchConfig>,
-    /// Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents and
-    /// eval judges included); other callers of the proxy are not restricted. Set on the instance,
-    /// it applies to the workspaces running on the instance's providers.
+    /// Refuses the calls sent with `AI_SETTINGS_ONLY_HEADER`: AI agent and AI decision steps on
+    /// `$ai_settings` (saved agents and eval judges included) and scripts using the SDK's AI
+    /// settings connection. Other callers of the proxy are not refused. Set on the instance, it
+    /// applies to the workspaces running on the instance's providers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace_models_in_flows_disabled: bool,
 }
@@ -2132,6 +2133,17 @@ async fn proxy(
     };
 
     let settings_only = headers.contains_key(AI_SETTINGS_ONLY_HEADER);
+    // The SDK's AI settings connection sends `sdk`, agent and decision steps `true`, and the
+    // browser's chats no header. Caller-set, so good for telemetry only.
+    windmill_common::feature_usage::log_feature_usage(
+        "ai_proxy",
+        "request",
+        match headers.get(AI_SETTINGS_ONLY_HEADER) {
+            None => "chat",
+            Some(v) if v == "sdk" => "sdk",
+            Some(_) => "agent",
+        },
+    );
     if settings_only
         && (headers.contains_key("X-Resource-Path") || headers.contains_key("X-Resource-Value"))
     {
@@ -2219,7 +2231,7 @@ async fn proxy(
         {
             if settings_only && configured.workspace_models_in_flows_disabled {
                 return Err(Error::BadRequest(
-                    "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
+                    "Workspace models are turned off for flows, agents and scripts in the AI settings: use an AI resource instead"
                         .to_string(),
                 ));
             }
@@ -2380,8 +2392,9 @@ async fn proxy(
         }
     };
 
-    // An error status is passed through as the provider sent it, so the worker's own retries
-    // see its status and `retry-after`.
+    // An error status is passed through as the provider sent it, so the caller's own retries
+    // (the worker's for a step, the provider library's for a script using the SDK's AI
+    // settings connection) see its status and `retry-after`. Retrying here too multiplies them.
     let response = if settings_only {
         request
             .send()

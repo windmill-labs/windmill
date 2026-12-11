@@ -6,6 +6,7 @@ import {
 	FlowService,
 	GcpTriggerService,
 	HttpTriggerService,
+	JobService,
 	KafkaTriggerService,
 	MqttTriggerService,
 	AmqpTriggerService,
@@ -127,6 +128,7 @@ import {
 	type PreviewCardKind,
 	type RunFormAnswer,
 	type RunFormDisplay,
+	type ApprovalRequestDisplay,
 	type ToolCallbacks,
 	type ToolDisplayAction
 } from '../shared'
@@ -153,7 +155,7 @@ import { UserDraft } from '$lib/userDraft.svelte'
 import { agentEditHref } from '../workspaceItems.svelte'
 import { markAgentWritten } from '$lib/components/flows/agentEditorStore.svelte'
 import { emptySchema } from '$lib/utils'
-import type { Schema } from '$lib/common'
+import { mergeSchema, type Schema } from '$lib/common'
 import { inferArgs } from '$lib/infer'
 import {
 	resourceRequestSchema,
@@ -592,9 +594,7 @@ const draftOverrideField = z
 const writeScriptSchema = z.object({
 	path: z.string().describe('Workspace path of the script, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
-	language: scriptLangSchema
-		.optional()
-		.describe('Script language. Required with `content`.'),
+	language: scriptLangSchema.optional().describe('Script language. Required with `content`.'),
 	content: z
 		.string()
 		.optional()
@@ -781,6 +781,25 @@ const getRunSchema = z.object({
 
 const cancelJobSchema = z.object({
 	id: z.string().describe('The UUID of the job to cancel.')
+})
+
+const listPendingApprovalsSchema = z.object({
+	path: z.string().optional().describe('Only runs of the flow at this exact path.')
+})
+
+const approveRunSchema = z.object({
+	id: z.string().describe('The suspended run to answer: a job_id from list_pending_approvals.'),
+	approved: z
+		.boolean()
+		.optional()
+		.describe('false denies the approval, which stops the flow. Defaults to true.'),
+	payload: z
+		.record(z.string(), z.any())
+		.optional()
+		.describe(
+			"The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`. `{}` approves with the form's defaults."
+		),
+	reason: z.string().optional().describe('Why the run is denied, recorded in the audit log.')
 })
 
 const listRunsSchema = z.object({
@@ -1593,13 +1612,16 @@ Path conventions:
 // the drafts rule opens and the rules come before the path conventions.
 // Each gated block mirrors a tool the server refuses this access: what a read-only token or a
 // restricted role cannot do is stated up front rather than left to a failed call.
+const HUB_ALLOWED_RULE =
+	"This user's role may add only the hub scripts of the integrations it allows, and search_hub_scripts returns only those: when no deployed script does the job, look there before suggesting asking a workspace admin."
+
 export const EXTERNAL_PROMPT = `This server works in a Windmill workspace as the user "{{username}}".{{#read_only}}{{#runs_deployed}}
 
 This connection can read the workspace's items, runs and data, and run scripts, flows and agents that are already deployed. It cannot create, edit, deploy or delete anything, nor test-run code that is not deployed: when the user asks for such a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{^runs_deployed}}
 
 This connection is read-only: it can read the workspace's items, runs and data, but cannot run, create, edit, deploy or delete anything. When the user asks for a run or a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{/read_only}}{{^read_only}}{{^can_write_draft}}
 
-This user's role does not let them create or edit {{refused_kinds}} here, so when they ask for such a change, say plainly that you cannot make it rather than describing steps as if you had, and suggest asking a workspace admin, who can grant their role more.{{#builds_flows}} Their role does let them compose flows out of scripts and flows that are already deployed: write flows with write_flow and patch_flow_json, every step calling a deployed script or flow by path. The server refuses inline code anywhere in the flow, so when a flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script.{{/builds_flows}}{{#builds_apps}} Their role does let them build raw apps whose backend runnables are path runnables to deployed scripts or flows; call get_instructions with subject "app" first. The server refuses inline and hub runnables, and runs an app they deploy sandboxed, as the user who deployed it.{{/builds_apps}}{{#has_draft_tools}} They can draft with {{draft_tools}}.{{/has_draft_tools}}{{/can_write_draft}}{{/read_only}}
+This user's role does not let them create or edit {{refused_kinds}} here, so when they ask for such a change, say plainly that you cannot make it rather than describing steps as if you had, and suggest asking a workspace admin, who can grant their role more.{{#builds_flows}} Their role does let them compose flows out of scripts and flows that are already deployed: write flows with write_flow and patch_flow_json, every step calling a deployed script or flow{{#hub_allowed}}, or a hub script their role allows,{{/hub_allowed}} by path. The server refuses inline code anywhere in the flow, so when a flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script.{{/builds_flows}}{{#builds_apps}} Their role does let them build raw apps whose backend runnables are path runnables to deployed scripts or flows{{#hub_allowed}}, or to hub scripts their role allows{{/hub_allowed}}; call get_instructions with subject "app" first. The server refuses inline runnables and {{#hub_allowed}}other {{/hub_allowed}}hub runnables, and runs an app they deploy sandboxed, as the user who deployed it.{{/builds_apps}}{{#has_draft_tools}} They can draft with {{draft_tools}}.{{/has_draft_tools}}{{/can_write_draft}}{{/read_only}}
 
 Rules:{{#can_write_any_draft}}
 - What you write is a per-user draft, saved server-side and visible only to this user. {{#can_deploy}}Nothing reaches the workspace until deploy_workspace_item deploys it, which you call only when the user asks.{{/can_deploy}}{{^can_deploy}}{{#can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, and this workspace's deploy rules let this user deploy only the schedules and triggers their role manages: call deploy_workspace_item for those only when the user asks, and for anything else give them the draft's link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{^can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, which this workspace's deploy rules do not let this user do: when a draft is ready, give them its link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{/can_deploy}}{{/can_write_any_draft}}
@@ -1618,7 +1640,8 @@ Rules:{{#can_write_any_draft}}
 - This workspace does not let this user change {{unmanaged_kinds}}, here or in Windmill: suggest asking a workspace admin.{{/unmanaged}}{{/read_only}}
 - Listings return only what this user can see. When an item they name is missing, say it may be in a folder they cannot read, not that it does not exist.
 - No one can read a variable's value through these tools.{{#can_draft_variables}} When editing a variable, pass only the fields that change.{{/can_draft_variables}}{{#can_write_draft}}
-- Before writing code against a third-party API, look for its integration with search_hub_scripts and get_hub_integration.{{/can_write_draft}}
+- Before writing code against a third-party API, look for its integration with search_hub_scripts and get_hub_integration.{{/can_write_draft}}{{#hub_allowed}}
+- ${HUB_ALLOWED_RULE}{{/hub_allowed}}
 - {{#can_write_app_draft}}Only raw apps (\`rawApp\` true) can be read, edited and deployed here. When a deploy says it widens who may open an app, tell the user in plain words.{{/can_write_app_draft}}{{^can_write_app_draft}}Only raw apps (\`rawApp\` true) can be read here.{{/can_write_app_draft}}
 - Datatables are set up in the workspace settings. Start from list_datatables; one with \`migrations_enabled\` changes its schema through migrations only.{{#can_draft_resources}}{{#can_create_resource_type}}
 - create_resource_type adds a resource type: show the user the schema first and create it once they agree.{{/can_create_resource_type}}{{^can_create_resource_type}}
@@ -1649,7 +1672,8 @@ export function externalPromptProfile(access: SessionAccess | undefined, runsDep
 		can_run_flow_preview: a.canRunFlowPreview,
 		unmanaged: !a.canManageSchedules || !a.canManageTriggers,
 		can_create_resource_type: a.canCreateResourceType,
-		can_create_folder: a.canCreateFolder
+		can_create_folder: a.canCreateFolder,
+		hub_allowed: a.hubAllowed
 	}
 	return {
 		flags: new Set(Object.keys(flags).filter((f) => flags[f])),
@@ -1752,6 +1776,7 @@ function accessFlags(access: SessionAccess | undefined) {
 	// resource type text.
 	const canCreateFolder = !access || access.has('deploy')
 	const canCreateResourceType = !access || access.has('deploy')
+	const hubAllowed = !!access && access.has('add_allowed_hub_scripts')
 	return {
 		canWriteDraft,
 		canWriteFlowDraft,
@@ -1779,7 +1804,8 @@ function accessFlags(access: SessionAccess | undefined) {
 		canManageSchedules,
 		canManageTriggers,
 		canCreateFolder,
-		canCreateResourceType
+		canCreateResourceType,
+		hubAllowed
 	}
 }
 
@@ -1822,7 +1848,8 @@ const buildGlobalSystemPrompt = (
 		canManageSchedules,
 		canManageTriggers,
 		canCreateFolder,
-		canCreateResourceType
+		canCreateResourceType,
+		hubAllowed
 	} = accessFlags(access)
 	// Each gated block carries its own leading newline, so dropping one leaves no blank
 	// line behind and a full-access prompt is byte-for-byte the ungated text.
@@ -1930,10 +1957,10 @@ ${
 					' To make something recur, they can schedule a deployed script or flow themselves; only when none does the job is there something to ask an admin for, and it is that script.'
 				)} When you decline something, give the reason stated here and keep to it.${when(
 					buildsFlows,
-					'\n\nFlows are the exception: this workspace lets them compose flows out of scripts and flows that are already deployed. Write flow drafts with write_flow and patch_flow_json, using only steps that call a deployed script or flow by path. The server refuses inline code anywhere in the flow, so never add a rawscript step or inline code; when the flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An AI agent step may link a saved agent they can read, which runs its tools as the agent defines them. Its `tool_inputs` may only fill tool inputs the agent leaves for the AI to fill: the server refuses a step that changes an input the agent sets.'
+					`\n\nFlows are the exception: this workspace lets them compose flows out of scripts and flows that are already deployed. Write flow drafts with write_flow and patch_flow_json, using only steps that call a deployed script or flow${hubAllowed ? ', or a hub script their role allows,' : ''} by path. The server refuses inline code anywhere in the flow, so never add a rawscript step or inline code; when the flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An AI agent step may link a saved agent they can read, which runs its tools as the agent defines them. Its \`tool_inputs\` may only fill tool inputs the agent leaves for the AI to fill: the server refuses a step that changes an input the agent sets.`
 				)}${when(
 					buildsApps,
-					`\n\nRaw apps are ${buildsFlows ? 'an exception too' : 'the exception'}: this workspace lets them build raw apps whose backend calls scripts and flows that are already deployed. Call get_instructions with subject "app" first, then write app drafts with init_app and the app file and runnable tools, making every backend runnable a path runnable to a deployed script or flow. The server refuses inline and hub runnables, so never write one; when the app needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An app this user deploys always runs sandboxed, and runs its runnables as the user who deployed it: turning the sandbox off or running them as the viewer is refused. If asked, say operators cannot, because the app's code would then run with the permissions of whoever opens it.`
+					`\n\nRaw apps are ${buildsFlows ? 'an exception too' : 'the exception'}: this workspace lets them build raw apps whose backend calls scripts and flows that are already deployed. Call get_instructions with subject "app" first, then write app drafts with init_app and the app file and runnable tools, making every backend runnable a path runnable to a deployed script or flow${hubAllowed ? ', or to a hub script their role allows' : ''}. The server refuses inline runnables and ${hubAllowed ? 'other ' : ''}hub runnables, so never write one; when the app needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An app this user deploys always runs sandboxed, and runs its runnables as the user who deployed it: turning the sandbox off or running them as the viewer is refused. If asked, say operators cannot, because the app's code would then run with the permissions of whoever opens it.`
 				)}${when(
 					!!draftedOperatorKinds,
 					`\n\nThis workspace lets them create and edit ${draftedOperatorKinds}: write them as drafts with ${listJoin(
@@ -1982,7 +2009,9 @@ ${groupMembershipRule}- Listings and reads return only what this user can see: i
 		buildsFlows,
 		canWriteDraft
 			? ' Its tools, like flow steps, may only reference deployed scripts and flows, or hub scripts, by path: the server refuses inline code.'
-			: ' Its tools, like flow steps, may only reference deployed scripts and flows by path: the server refuses inline code and hub scripts.'
+			: hubAllowed
+				? ' Its tools, like flow steps, may only reference deployed scripts and flows, or hub scripts their role allows, by path: the server refuses inline code and other hub scripts.'
+				: ' Its tools, like flow steps, may only reference deployed scripts and flows by path: the server refuses inline code and hub scripts.'
 	)}${when(
 		canRunFlowPreview,
 		' Test an agent, its draft included, with test_run_agent.'
@@ -2028,6 +2057,9 @@ ${groupMembershipRule}- Listings and reads return only what this user can see: i
 ${resourceTypeRule}${when(canRunPreview, '- Use get_db_schema with a database resource path to fetch its tables and columns before writing SQL (or a script querying that database).\n')}${instructionsRule}
 ${pipelineBullet}`
 	)}${when(!canWriteDraft && canDraftResources, `\n${resourceTypeRule.trimEnd()}`)}${when(
+		hubAllowed,
+		`\n- ${HUB_ALLOWED_RULE}`
+	)}${when(
 		canRunPreview && canWriteDraft,
 		`
 ${testDraftRule}
@@ -2038,6 +2070,10 @@ ${testDraftRule}
 - After creating or editing a flow draft, run test_run_flow with representative args before reporting that it works. It prefers drafts, so testing does not require deployment.`
 	)}
 - Use list_runs to find recent runs (optionally filtered by path, creator, label, or status), then get_run with a returned id to see what that run was called with, what it returned and what it logged — without starting a new test run.
+- Use list_pending_approvals for the flow runs waiting on an approval the user can give${when(
+		!access || access.has('run'),
+		', and approve_run to approve or deny one the user names'
+	)}.
 - get_run also covers what a flow run did per step — statuses and results across the whole execution tree, subflow steps and loop iterations included — and works while the flow is still running. Pass step to read one step's result in full (capped at 12k chars).
 - Use open_page to show a workspace page with filters applied — Runs, Schedules, Variables, Resources, Assets, Audit logs, or Workspace settings on a specific tab (e.g. "open the failed runs of f/foo/bar", "open the schedule for X", "open the git sync settings"). Carry over every filter the user described — Runs takes the page's whole filter set (time window, path, user, folder, label, tag, worker, trigger kind, args/result, ...), so don't drop a criterion just because it wasn't in the request's main clause. Only the pages listed for this user in the tool are available; don't offer pages that aren't listed. Don't use it as a substitute for list_runs when you just need the data yourself.
 - When you need the user to do a step in the UI that you cannot do for them — fill in a resource's credentials, set a secret variable's value, adjust a schedule or setting — call open_page in the same message, targeted at that item (pass open with its path to land in its editor, or the page's filters otherwise). Never just describe where to click. Once nothing is left for them to do, as when an item is saved, offer to open it instead of opening it.${when(
@@ -2311,7 +2347,7 @@ async function getFlowInstructions(
 	workspace: string | undefined,
 	composeOnly: boolean,
 	external: boolean,
-	hub: boolean
+	hub: HubScripts
 ): Promise<string> {
 	// An external client's catalog is rendered where no workspace is known, so it gets none.
 	const aiAgentProviders = external
@@ -2330,8 +2366,8 @@ async function getFlowInstructions(
 - Every module needs a stable unique \`id\` and a useful \`summary\` when the schema supports it.
 ${
 	composeOnly
-		? hub
-			? '- Compose only path modules (`script` / `flow`) that reference items already deployed in the workspace or hub scripts. Rawscript modules are refused for this user.'
+		? hub !== 'none'
+			? `- Compose only path modules (\`script\` / \`flow\`) that reference items already deployed in the workspace or hub scripts${allowedOnly(hub)}. Rawscript modules are refused for this user.`
 			: '- Compose only path modules (`script` / `flow`) that reference items already deployed in the workspace. Rawscript modules and hub scripts are refused for this user.'
 		: `- Prefer path/script/flow modules when composing existing workspace logic. Use rawscript modules only when new inline code is needed.
 - When writing rawscript module code, call \`get_instructions\` with \`subject: "script"\` and the rawscript language first.`
@@ -2362,8 +2398,8 @@ ${
 
 ${
 	composeOnly
-		? hub
-			? 'This reference is written for every author. For this user, skip what it says about inline code (rawscript steps, inline AI agent tools): the server refuses it. Compose only path steps that reference deployed scripts and flows or hub scripts.\n\n'
+		? hub !== 'none'
+			? `This reference is written for every author. For this user, skip what it says about inline code (rawscript steps, inline AI agent tools): the server refuses it. Compose only path steps that reference deployed scripts and flows or hub scripts${allowedOnly(hub)}.\n\n`
 			: 'This reference is written for every author. For this user, skip what it says about inline code (rawscript steps, inline AI agent tools) and hub scripts: the server refuses them. Compose only path steps that reference deployed scripts and flows.\n\n'
 		: ''
 }${getFlowPrompt()}`
@@ -2371,11 +2407,20 @@ ${
 
 type InstructionSubject = (typeof ALL_INSTRUCTION_SUBJECTS)[number]
 
+/** What a composing role may add from the Hub: any script with `code`, the integrations its Hub
+ * setting allows without it (`add_allowed_hub_scripts`), or nothing. */
+type HubScripts = 'all' | 'allowed' | 'none'
+
+const allowedOnly = (hub: HubScripts) =>
+	hub === 'allowed'
+		? " (only those of the integrations this user's role allows, which are all search_hub_scripts returns)"
+		: ''
+
 function getAppInstructions(
 	language: ScriptLang | undefined,
 	composeOnly: boolean,
 	external: boolean,
-	hub: boolean
+	hub: HubScripts
 ): string {
 	// getRawAppPrompt swaps in the Python SDK for python3, so the pointer has to swap with
 	// it: telling the model to re-fetch a reference it is already holding wastes a turn, and
@@ -2405,8 +2450,8 @@ ${
 - Frontend file paths start with \`/\` (e.g. \`/index.tsx\`, \`/App.tsx\`, \`/styles.css\`). Use \`write_app_file\` / \`patch_app_file\` / \`delete_app_file\`.
 ${
 	composeOnly
-		? hub
-			? '- Every backend runnable is a path runnable (`script` / `flow` / `hubscript`) referencing an item already deployed in the workspace or a hub script, created with `write_app_runnable` and removed with `delete_app_runnable`. Inline runnables are refused for this user.'
+		? hub !== 'none'
+			? `- Every backend runnable is a path runnable (\`script\` / \`flow\` / \`hubscript\`) referencing an item already deployed in the workspace or a hub script${allowedOnly(hub)}, created with \`write_app_runnable\` and removed with \`delete_app_runnable\`. Inline runnables are refused for this user.`
 			: '- Every backend runnable is a path runnable (`script` / `flow`) referencing an item already deployed in the workspace, created with `write_app_runnable` and removed with `delete_app_runnable`. Inline and hub runnables are refused for this user.'
 		: `- Backend inline runnables are addressed as \`backend/<key>/main.{ts|py}\` from the file tools, but you create or update them via \`write_app_runnable\` / \`delete_app_runnable\` (which take the runnable shape directly: \`{ name, type, inlineScript?, path?, staticInputs? }\`).`
 }
@@ -2425,8 +2470,8 @@ ${composeOnly ? '' : `${sdkLine}\n`}- Use \`deploy_workspace_item\` after explic
 
 ${
 	composeOnly
-		? hub
-			? 'This reference is written for every author. For this user, skip what it says about inline runnables and the data setup: the server refuses inline runnables. Every runnable is a path runnable referencing a deployed script or flow, or a hub script.\n\n'
+		? hub !== 'none'
+			? `This reference is written for every author. For this user, skip what it says about inline runnables and the data setup: the server refuses inline runnables. Every runnable is a path runnable referencing a deployed script or flow, or a hub script${allowedOnly(hub)}.\n\n`
 			: 'This reference is written for every author. For this user, skip what it says about inline runnables, hub scripts and the data setup: the server refuses inline and hub runnables. Every runnable is a path runnable referencing a deployed script or flow.\n\n'
 		: ''
 }${getRawAppPrompt(language)}`
@@ -2466,7 +2511,7 @@ async function getAgentInstructions(
 	composeOnly: boolean,
 	/** The session cannot run `test_run_agent`. */
 	untestable: boolean,
-	hub: boolean
+	hub: HubScripts
 ): Promise<string> {
 	const aiAgentProviders = external
 		? ''
@@ -2483,9 +2528,9 @@ async function getAgentInstructions(
 - The user can review the agent on its page, ${external ? 'the url `write_resource` returns' : '`/agents/edit/<path>`'}. Deploy it with \`deploy_workspace_item\` (type "resource") once they ask, as for any other draft.
 ${
 	composeOnly
-		? hub
+		? hub === 'all'
 			? '- This user cannot write inline code, so skip what the reference says about inline tools: every script tool points at a deployed script, found with the workspace search tools, or at a hub script. When none does the job, draft the script, and point the tool at it once it is deployed; never add a rawscript tool.'
-			: '- This user cannot write inline code, so skip what the reference says about inline tools: every script tool points at a deployed script, found with the workspace search tools. When none does the job, say so and suggest asking a workspace admin for that script; never add a rawscript tool.'
+			: `- This user cannot write inline code, so skip what the reference says about inline tools: every script tool points at a deployed script, found with the workspace search tools${hub === 'allowed' ? `, or at a hub script${allowedOnly(hub)}` : ''}. When none does the job, say so and suggest asking a workspace admin for that script; never add a rawscript tool.`
 		: '- Before writing an inline tool, look for a deployed script that already does the job with the workspace search tools.'
 }
 ${aiAgentProviders ? `\n${aiAgentProviders}\n` : ''}
@@ -2521,8 +2566,7 @@ export function getInstructions(
 	external = false,
 	/** The session cannot run a flow preview, which an agent's test run is. */
 	untestable = false,
-	/** The role has code, so it may add any hub path. The Hub scripts a role without code may use are not offered here. */
-	hub = true
+	hub: HubScripts = 'all'
 ): string | Promise<string> {
 	switch (subject) {
 		case 'script':
@@ -3581,6 +3625,10 @@ export const globalTools: SessionTool<{}>[] = [
 				false,
 				!!access && !access.has('run_flow_preview'),
 				!access || access.has('write_draft')
+					? 'all'
+					: access.has('add_allowed_hub_scripts')
+						? 'allowed'
+						: 'none'
 			)
 		}
 	},
@@ -4278,6 +4326,79 @@ export const globalTools: SessionTool<{}>[] = [
 					: { content: `Canceled job ${parsed.id}` }
 			)
 			return text
+		}
+	},
+	{
+		requires: NONE,
+		def: createToolDef(
+			listPendingApprovalsSchema,
+			'list_pending_approvals',
+			"List the flow runs suspended on an approval step that the user can approve or deny, newest first, leaving out those the user already approved. Each entry gives the run's job_id, the flow, the approval step, who started it and how many approvals it has of those it needs. Answer one with approve_run."
+		),
+		planModeSafe: true,
+		lookup: true,
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			listPendingApprovalsSchema.parse(args)
+			toolCallbacks.setToolStatus(toolId, { content: 'Listing pending approvals...' })
+			const { text } = await runOnServer('list_pending_approvals', workspace, args)
+			toolCallbacks.setToolStatus(toolId, {
+				content: `Listed ${JSON.parse(text).approvals.length} pending approval(s)`,
+				result: text
+			})
+			return text
+		}
+	},
+	{
+		requires: RUN,
+		def: createToolDef(
+			approveRunSchema,
+			'approve_run',
+			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, put the user's values in payload; fields left out keep their defaults. Where the user is shown an approval card, they review the form and decide there, and the result says what they chose. Otherwise an approval without payload on a step with a form approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload.",
+			{ strict: false }
+		),
+		// Resuming a deployed run is what a production workspace keeps, as running one is.
+		readOnlySafe: true,
+		// No requiresConfirmation: the approval card is the confirmation, and the bypass posture
+		// answers with the model's own arguments.
+		bypassedByAutoAccept: true,
+		confirmationMessage: (args) =>
+			args?.approved === false ? 'Deny the approval' : 'Approve the run',
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			const parsed = approveRunSchema.parse(args)
+			const card =
+				toolCallbacks.requestApproval &&
+				!toolCallbacks.shouldAutoAcceptToolConfirmations?.('approve_run')
+			let sent = parsed
+			let display: ApprovalRequestDisplay | undefined
+			if (card) {
+				const shown = await approvalCard(parsed, workspace, toolId, toolCallbacks)
+				if (typeof shown === 'string') return shown
+				;({ sent, display } = shown)
+			}
+			const verb = sent.approved === false ? 'deny' : 'approve'
+			toolCallbacks.setToolStatus(toolId, { content: `Sending ${verb} for run ${sent.id}...` })
+			try {
+				const { text } = await runOnServer('approve_run', workspace, sent)
+				toolCallbacks.setToolStatus(toolId, { content: text, isLoading: false })
+				if (!display) return text
+				const values =
+					sent.approved !== false && Object.keys(sent.payload ?? {}).length
+						? ` with ${JSON.stringify(sent.payload)}`
+						: sent.reason
+							? ` (reason: ${sent.reason})`
+							: ''
+				return `The user chose to ${verb} on the approval card${values}. ${text}`
+			} catch (e) {
+				const error = e instanceof Error ? e.message : String(e)
+				toolCallbacks.setToolStatus(toolId, {
+					content: `Could not ${verb} run ${sent.id}`,
+					error,
+					isLoading: false
+				})
+				return error
+			}
 		}
 	},
 	{
@@ -6243,6 +6364,106 @@ async function runDeployedScript(
 		},
 		ctx
 	)
+}
+
+/** Shows the approval step on a card and waits for the user. A string is what the model reads
+ * when nothing is to be sent: the step could not be read, or the user dismissed the card. */
+async function approvalCard(
+	parsed: z.infer<typeof approveRunSchema>,
+	workspace: string,
+	toolId: string,
+	toolCallbacks: ToolCallbacks
+): Promise<string | { sent: z.infer<typeof approveRunSchema>; display: ApprovalRequestDisplay }> {
+	let info: Awaited<ReturnType<typeof JobService.getApprovalInfo>>
+	try {
+		info = await JobService.getApprovalInfo({ workspace, jobId: parsed.id })
+	} catch (e: any) {
+		const error = `Run ${parsed.id} is not waiting on an approval you can give: ${e?.body ?? e?.message ?? e}`
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Could not read the approval of run ${parsed.id}`,
+			error,
+			isLoading: false
+		})
+		return error
+	}
+	if (!info.can_approve) {
+		const error = `You cannot approve run ${parsed.id}.`
+		toolCallbacks.setToolStatus(toolId, { content: error, error, isLoading: false })
+		return error
+	}
+	// The approval page's reading of the form: a flow step nests it under `schema`, a
+	// workflow-as-code step gives the fields map alone.
+	const raw = ((info.form_schema as any)?.schema ?? info.form_schema ?? {}) as Record<string, any>
+	const form =
+		Object.keys(raw).length === 0
+			? undefined
+			: 'properties' in raw
+				? raw
+				: { properties: raw, order: Object.keys(raw) }
+	const job = await JobService.getJob({ workspace, id: parsed.id, noCode: true, noLogs: true })
+		.then((j) => j.script_path ?? undefined)
+		.catch(() => undefined)
+	const display: ApprovalRequestDisplay = {
+		workspace,
+		jobId: parsed.id,
+		flowPath: job,
+		description: info.description ?? undefined,
+		schema: form
+			? (mergeSchema(form, ((info as any).enums as Record<string, any>) ?? {}) as any)
+			: undefined,
+		args: {
+			...(((info as any).default_args as Record<string, any>) ?? {}),
+			...(parsed.payload ?? {})
+		},
+		proposed: parsed.approved === false ? 'deny' : 'approve',
+		reason: parsed.reason
+	}
+	toolCallbacks.setToolStatus(toolId, {
+		content: `Waiting for you to answer the approval of run ${parsed.id}`,
+		approvalRequest: display,
+		isLoading: true
+	})
+	const answer = await toolCallbacks.requestApproval!(toolId, display)
+	if (!answer) {
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Approval of run ${parsed.id} dismissed`,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			error: 'Dismissed by user',
+			declinedByUser: true
+		})
+		return `The user dismissed the approval card: run ${parsed.id} was neither approved nor denied.`
+	}
+	// The card is this call's confirmation, so processToolCall's gate never sees the answer, and
+	// plan mode can be switched on while the card waits.
+	if (toolCallbacks.isPlanModeActive?.()) {
+		toolCallbacks.onToolBlockedByPlanMode?.()
+		toolCallbacks.setToolStatus(toolId, {
+			content: PLAN_MODE_MESSAGES.blockedLabel,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			isStreamingArguments: false,
+			error: PLAN_MODE_MESSAGES.blockedResult,
+			blockedByPlanMode: true
+		})
+		return PLAN_MODE_MESSAGES.blockedResult
+	}
+	const settled: ApprovalRequestDisplay = {
+		...display,
+		schema: undefined,
+		args: answer.approved ? answer.payload : {},
+		answered: { approved: answer.approved }
+	}
+	toolCallbacks.setToolStatus(toolId, { approvalRequest: settled, parameters: answer })
+	return {
+		sent: {
+			id: parsed.id,
+			approved: answer.approved,
+			payload: answer.approved ? answer.payload : undefined,
+			reason: answer.reason
+		},
+		display: settled
+	}
 }
 
 async function runDeployedFlow(

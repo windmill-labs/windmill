@@ -12,6 +12,7 @@ use windmill_api_auth::{
 };
 use windmill_api_users::users::WorkspaceInvite;
 use windmill_common::email_oss::send_email_if_possible;
+use windmill_common::pg_params::typed;
 use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::ssrf::{validate_webhook_url, webhook_ssrf_error_message};
 use windmill_common::usernames::{
@@ -2967,7 +2968,7 @@ async fn get_datatable_schema(
 
     // First, get all non-system schemas (including empty ones)
     let schema_rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT nspname::text AS schema_name
             FROM pg_namespace
@@ -2998,7 +2999,7 @@ async fn get_datatable_schema(
 
     // Query column information only for the schemas we found
     let rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT
                 table_schema::text,
@@ -3012,7 +3013,7 @@ async fn get_datatable_schema(
               AND table_name IS NOT NULL
             ORDER BY table_schema, table_name, ordinal_position
             "#,
-            &[&schema_names],
+            &[typed(&schema_names)],
         )
         .await
         .map_err(|e| {
@@ -3064,7 +3065,7 @@ async fn get_datatable_tables(
     });
 
     let schema_rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT nspname::text AS schema_name, has_schema_privilege(oid, 'CREATE') AS can_create
             FROM pg_namespace
@@ -3081,7 +3082,7 @@ async fn get_datatable_tables(
         })?;
 
     let can_create_schema: bool = client
-        .query_one(
+        .query_typed_one(
             "SELECT has_database_privilege(current_database(), 'CREATE')",
             &[],
         )
@@ -3109,7 +3110,7 @@ async fn get_datatable_tables(
         .collect();
 
     let rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT DISTINCT
                 table_schema::text,
@@ -3119,7 +3120,7 @@ async fn get_datatable_tables(
               AND table_name IS NOT NULL
             ORDER BY table_schema, table_name
             "#,
-            &[&schema_names],
+            &[typed(&schema_names)],
         )
         .await
         .map_err(|e| {
@@ -3161,7 +3162,7 @@ async fn get_datatable_table_columns(
     });
 
     let rows = client
-        .query(
+        .query_typed(
             r#"
             SELECT
                 column_name::text,
@@ -3173,7 +3174,7 @@ async fn get_datatable_table_columns(
               AND table_name = $2
             ORDER BY ordinal_position
             "#,
-            &[&schema_name, &table_name],
+            &[typed(&schema_name), typed(&table_name)],
         )
         .await
         .map_err(|e| {
@@ -4220,7 +4221,7 @@ pub(crate) async fn copy_database_settings(
         }
     });
     let settings: Vec<String> = source_client
-        .query(
+        .query_typed(
             "SELECT unnest(setconfig) FROM pg_db_role_setting WHERE setrole = 0 \
              AND setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())",
             &[],
@@ -4273,8 +4274,11 @@ pub(crate) async fn copy_database_settings(
         // `default_transaction_read_only` would make every later `ALTER DATABASE` fail.
         let applied = async {
             let tx = client.transaction().await?;
-            tx.execute("SELECT set_config($1, $2, true)", &[&name, &value])
-                .await?;
+            tx.execute_typed(
+                "SELECT set_config($1, $2, true)",
+                &[typed(&name), typed(&value)],
+            )
+            .await?;
             tx.batch_execute(&format!(
                 "ALTER DATABASE {quoted_db} SET {quoted_name} FROM CURRENT"
             ))
@@ -4392,9 +4396,9 @@ pub(crate) async fn create_database_on_server(
     let join_handle = tokio::spawn(async move { connection.await });
 
     let row = client
-        .query_one(
+        .query_typed_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1)",
-            &[&dbname],
+            &[typed(&dbname)],
         )
         .await
         .map_err(|e| {
@@ -4414,7 +4418,7 @@ pub(crate) async fn create_database_on_server(
     }
 
     client
-        .execute(&format!("CREATE DATABASE \"{dbname}\""), &[])
+        .execute_typed(&format!("CREATE DATABASE \"{dbname}\""), &[])
         .await
         .map_err(|e| {
             Error::internal_err(format!(
@@ -14211,6 +14215,31 @@ pub struct CompareSummary {
     pub triggers_changed: usize,
     pub datatable_migrations_changed: usize,
     pub conflicts: usize, // Items that are both ahead and behind
+}
+
+/// Whether `fork_id` has nothing left to deploy to its parent `parent_id`, as the caller sees
+/// it: the lineage comparison, run as the caller in the parent, lists no change ahead and hides
+/// none from them. False for a fork that predates the diff tally, whose comparison is skipped.
+/// The caller is authorized in the fork; a non-member of the parent sees nothing there, so its
+/// ahead changes count as hidden and the answer is false.
+pub async fn fork_fully_deployed(
+    db: &DB,
+    user_db: UserDB,
+    authed: &ApiAuthed,
+    fork_id: &str,
+    parent_id: &str,
+) -> Result<bool> {
+    let parent_authed = load_workspace_authed(db, authed, parent_id).await?;
+    let Json(cmp) = compare_workspaces(
+        parent_authed,
+        Path((parent_id.to_string(), fork_id.to_string())),
+        Extension(db.clone()),
+        Extension(user_db),
+    )
+    .await?;
+    Ok(!cmp.skipped_comparison
+        && cmp.hidden_ahead.total == 0
+        && cmp.diffs.iter().all(|d| d.ahead == 0))
 }
 
 async fn reset_workspace_diffs(
