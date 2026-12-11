@@ -165,9 +165,12 @@
 		data: RawAppData
 		jobs: string[]
 		jobsById: Record<string, any>
+		/** `files`, when set, is the source the bundle was built from, to deploy in place of
+		 * the editor's current files. */
 		getBundle: () => Promise<{
 			js: string
 			css: string
+			files?: Record<string, string>
 		}>
 		canUndo?: boolean
 		canRedo?: boolean
@@ -431,13 +434,15 @@
 		// Read for the path being created: the first-deploy dialog may have just chosen it.
 		setDeployedOnBehalfOf(policy, actingUser, await folderDefault.refetch())
 		try {
-			const { js, css } = await getBundle()
+			const bundle = await getBundle()
+			const { js, css } = bundle
+			const value = valueToDeploy(bundle.files)
 			const deployedPolicy = await policyWithTriggerables()
 			await AppService.createAppRaw({
 				workspace: opWorkspace!,
 				formData: {
 					app: {
-						value: app,
+						value,
 						path,
 						summary: summary,
 						policy: deployedPolicy,
@@ -459,7 +464,7 @@
 			invalidateWorkspacePaths(opWorkspace!)
 			savedApp = {
 				summary: summary,
-				value: structuredClone(stateSnapshot(app)),
+				value: structuredClone(stateSnapshot(value)),
 				path: path,
 				policy: deployedPolicy,
 				custom_path: customPath,
@@ -663,7 +668,9 @@
 			sendUserToast(`App hasn't been loaded yet`, true)
 			return
 		}
-		const { js, css } = await getBundle()
+		const bundle = await getBundle()
+		const { js, css } = bundle
+		const value = valueToDeploy(bundle.files)
 		setDeployedOnBehalfOf(policy, actingUser)
 		const deployedPolicy = await policyWithTriggerables()
 		const deployed = await AppService.updateAppRaw({
@@ -671,7 +678,7 @@
 			path: appPath!,
 			formData: {
 				app: {
-					value: app!,
+					value,
 					summary: summary,
 					// Without the mode, which the Share dialog sets: the server keeps the deployed one,
 					// read under the row lock a mode change also takes.
@@ -694,7 +701,7 @@
 		if (accessMode) policy.execution_mode = deployedPolicy.execution_mode = accessMode
 		savedApp = {
 			summary: summary,
-			value: structuredClone(stateSnapshot(app)),
+			value: structuredClone(stateSnapshot(value)),
 			path: npath,
 			policy: deployedPolicy,
 			custom_path: customPath,
@@ -995,6 +1002,12 @@
 	let jobsDrawerOpen = $state(false)
 
 	let app = $derived(files ? { runnables: runnables, files, data } : undefined)
+
+	// The deployed JS must come from the deployed source, so a bundle built from a snapshot
+	// deploys that snapshot rather than files edited since.
+	function valueToDeploy(bundledFiles: Record<string, string> | undefined) {
+		return bundledFiles ? { ...app!, files: bundledFiles } : app!
+	}
 
 	// Editor-side value for diffing/comparison against the deployed app, with the
 	// same noise stripped as the deployed side (see stripRawAppDiffNoise).
