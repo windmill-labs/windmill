@@ -18,6 +18,7 @@ use tracing::info;
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
 
+use windmill_common::pg_params::typed;
 use windmill_common::worker::CLOUD_HOSTED;
 
 use windmill_common::{
@@ -1883,22 +1884,22 @@ async fn drop_database_with_sessions(
     dbname: &str,
 ) -> std::result::Result<(), tokio_postgres::Error> {
     let version = client
-        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .query_typed_one("SELECT current_setting('server_version_num')::int", &[])
         .await?
         .get::<_, i32>(0);
     if version >= 130000 {
         client
-            .execute(&format!("DROP DATABASE \"{dbname}\" WITH (FORCE)"), &[])
+            .execute_typed(&format!("DROP DATABASE \"{dbname}\" WITH (FORCE)"), &[])
             .await?;
         return Ok(());
     }
     // No `FORCE` before 13. The drop below waits a few seconds for the sessions to exit, and
     // reports the ones this role was not allowed to terminate.
     if let Err(e) = client
-        .execute(
+        .execute_typed(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
              WHERE datname = $1 AND pid <> pg_backend_pid()",
-            &[&dbname],
+            &[typed(&dbname)],
         )
         .await
     {
@@ -1908,7 +1909,7 @@ async fn drop_database_with_sessions(
         );
     }
     client
-        .execute(&format!("DROP DATABASE \"{dbname}\""), &[])
+        .execute_typed(&format!("DROP DATABASE \"{dbname}\""), &[])
         .await?;
     Ok(())
 }
@@ -2228,7 +2229,7 @@ async fn drop_fork_ducklake_metadata_schema(
     let (client, connection) = pg.connect(Some(db)).await?;
     let join_handle = tokio::spawn(async move { connection.await });
     let res = client
-        .execute(
+        .execute_typed(
             &format!(
                 "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
                 metadata_schema.replace('"', "\"\"")
@@ -2616,6 +2617,7 @@ async fn workspace_is_fork(db: &DB, w_id: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::drop_database_with_sessions;
+    use windmill_common::pg_params::typed;
 
     #[sqlx::test(migrations = false)]
     async fn a_database_is_dropped_under_a_connected_session(pool: sqlx::PgPool) {
@@ -2631,7 +2633,7 @@ mod tests {
         // The test database's name already fills an identifier.
         let held_db = format!("held_{}", &test_db[test_db.len().saturating_sub(40)..]);
         client
-            .execute(&format!("CREATE DATABASE \"{held_db}\""), &[])
+            .execute_typed(&format!("CREATE DATABASE \"{held_db}\""), &[])
             .await
             .unwrap();
         let (_session, connection) = config
@@ -2646,9 +2648,9 @@ mod tests {
             .unwrap();
 
         let left = client
-            .query_one(
+            .query_typed_one(
                 "SELECT count(*) FROM pg_database WHERE datname = $1",
-                &[&held_db],
+                &[typed(&held_db)],
             )
             .await
             .unwrap()

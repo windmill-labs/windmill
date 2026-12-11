@@ -933,15 +933,14 @@ fn do_postgresql_inner<'a>(
     let result_f = async move {
         let mut res: Vec<Box<serde_json::value::RawValue>> = vec![];
 
-        // Always prefer query_typed_raw (unnamed prepared statement). It and its
+        // Always run query_typed_raw (unnamed prepared statement). It and its
         // describe are each a self-contained round-trip ending in Sync, so they
         // survive transaction-mode connection poolers (PgBouncer/Supabase
         // pooler/RDS Proxy) where named
         // statements ("s0", "s1", ...) can be reported missing because the prepare
-        // and the execute land on different backend connections. Fall back to
-        // prepare + query_raw only when an arg has a type unsupported by
-        // otyp_to_pg_type (e.g. custom enum, geometry, …) — in that case we lose
-        // pooler safety, but the query at least runs against a direct connection.
+        // and the execute land on different backend connections. When an arg has a
+        // type otyp_to_pg_type cannot name (custom enum, geometry, …), the server's
+        // inferred types come from an unnamed describe instead.
         let rows = if all_types_resolved {
             // query_typed_raw looks up result column types this connection has not seen
             // (enums, domains, extension types) while the rows already stream, and on a
@@ -963,13 +962,23 @@ fn do_postgresql_inner<'a>(
                 }
             }
         } else {
-            let query_params = query_params
+            let statement = client
+                .describe_typed(&query, &[])
+                .await
+                .map_err(to_anyhow)?;
+            if statement.params().len() != query_params.len() {
+                return Err(Error::ExecutionErr(format!(
+                    "expected {} parameters but got {}",
+                    statement.params().len(),
+                    query_params.len()
+                )));
+            }
+            let typed_params = query_params
                 .iter()
-                .map(|p| &**p as &(dyn ToSql + Sync))
-                .collect_vec();
-            let statement = client.prepare(&query).await.map_err(to_anyhow)?;
+                .zip(statement.params().iter())
+                .map(|(p, t)| (&**p as &(dyn ToSql + Sync), t.clone()));
             client
-                .query_raw(&statement, query_params)
+                .query_typed_raw(&query, typed_params)
                 .await
                 .map_err(to_anyhow)?
         };
@@ -1387,10 +1396,10 @@ pub async fn do_postgresql(
                 let query = remove_comments(query);
                 // Used by the data table typechecker to set default schemas
                 if query.starts_with("SET search_path") || query.starts_with("RESET search_path") {
-                    let _ = client.execute(&query.to_string(), &[]).await;
+                    let _ = client.batch_execute(&query).await;
                     continue;
                 }
-                let prepared = client.prepare(&query).await;
+                let prepared = client.describe_typed(&query, &[]).await;
                 let prepared = match prepared {
                     Ok(prepared) => {
                         let columns: Option<Vec<PrepareQueryColumnInfo>> = Some(

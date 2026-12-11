@@ -12,6 +12,7 @@ use windmill_api_auth::{
 };
 use windmill_api_users::users::WorkspaceInvite;
 use windmill_common::email_oss::send_email_if_possible;
+use windmill_common::pg_params::typed;
 use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::ssrf::{validate_webhook_url, webhook_ssrf_error_message};
 use windmill_common::usernames::{
@@ -3013,7 +3014,7 @@ async fn get_datatable_schema(
               AND table_name IS NOT NULL
             ORDER BY table_schema, table_name, ordinal_position
             "#,
-            &[(&schema_names, tokio_postgres::types::Type::TEXT_ARRAY)],
+            &[typed(&schema_names)],
         )
         .await
         .map_err(|e| {
@@ -3082,7 +3083,7 @@ async fn get_datatable_tables(
         })?;
 
     let can_create_schema: bool = client
-        .query_typed(
+        .query_typed_one(
             "SELECT has_database_privilege(current_database(), 'CREATE')",
             &[],
         )
@@ -3122,7 +3123,7 @@ async fn get_datatable_tables(
               AND table_name IS NOT NULL
             ORDER BY table_schema, table_name
             "#,
-            &[(&schema_names, tokio_postgres::types::Type::TEXT_ARRAY)],
+            &[typed(&schema_names)],
         )
         .await
         .map_err(|e| {
@@ -3176,10 +3177,7 @@ async fn get_datatable_table_columns(
               AND table_name = $2
             ORDER BY ordinal_position
             "#,
-            &[
-                (&schema_name, tokio_postgres::types::Type::TEXT),
-                (&table_name, tokio_postgres::types::Type::TEXT),
-            ],
+            &[typed(&schema_name), typed(&table_name)],
         )
         .await
         .map_err(|e| {
@@ -4226,7 +4224,7 @@ pub(crate) async fn copy_database_settings(
         }
     });
     let settings: Vec<String> = source_client
-        .query(
+        .query_typed(
             "SELECT unnest(setconfig) FROM pg_db_role_setting WHERE setrole = 0 \
              AND setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())",
             &[],
@@ -4279,8 +4277,11 @@ pub(crate) async fn copy_database_settings(
         // `default_transaction_read_only` would make every later `ALTER DATABASE` fail.
         let applied = async {
             let tx = client.transaction().await?;
-            tx.execute("SELECT set_config($1, $2, true)", &[&name, &value])
-                .await?;
+            tx.execute_typed(
+                "SELECT set_config($1, $2, true)",
+                &[typed(&name), typed(&value)],
+            )
+            .await?;
             tx.batch_execute(&format!(
                 "ALTER DATABASE {quoted_db} SET {quoted_name} FROM CURRENT"
             ))
@@ -4398,9 +4399,9 @@ pub(crate) async fn create_database_on_server(
     let join_handle = tokio::spawn(async move { connection.await });
 
     let row = client
-        .query_one(
+        .query_typed_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1)",
-            &[&dbname],
+            &[typed(&dbname)],
         )
         .await
         .map_err(|e| {
@@ -4420,7 +4421,7 @@ pub(crate) async fn create_database_on_server(
     }
 
     client
-        .execute(&format!("CREATE DATABASE \"{dbname}\""), &[])
+        .execute_typed(&format!("CREATE DATABASE \"{dbname}\""), &[])
         .await
         .map_err(|e| {
             Error::internal_err(format!(

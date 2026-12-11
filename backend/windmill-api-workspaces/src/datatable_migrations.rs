@@ -38,6 +38,7 @@ use windmill_common::datatable_roles::ADMIN_DATATABLE_ROLE;
 use windmill_common::db::UserDB;
 use windmill_common::error::{pg_error_message, Error, JsonResult, Result};
 use windmill_common::jobs::{JobPayload, RawCode};
+use windmill_common::pg_params::typed;
 use windmill_common::query_builders::{render_db_quoted_identifier, DbType};
 use windmill_common::runnable_settings::{ConcurrencySettingsWithCustom, DebouncingSettings};
 use windmill_common::scripts::ScriptLang;
@@ -539,7 +540,7 @@ async fn hold_migration_lock(
         Err(e) if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
             // The key as `pg_locks` splits it: high half in `classid`, low half in `objid`.
             let holder = client
-                .query_opt(
+                .query_typed_opt(
                     &format!(
                         "SELECT pid FROM pg_locks
                          WHERE locktype = 'advisory' AND granted AND objsubid = 1
@@ -618,7 +619,7 @@ pub(crate) async fn read_applied_migrations(
         ))
     };
     let schema: Option<String> = client
-        .query_one(
+        .query_typed_one(
             "SELECT n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              RIGHT JOIN (SELECT to_regclass('_wm_migrations')::oid AS oid) t ON c.oid = t.oid",
             &[],
@@ -637,7 +638,7 @@ pub(crate) async fn read_applied_migrations(
         return Ok(applied);
     };
     let rows = client
-        .query(
+        .query_typed(
             &format!(
                 // ISO 8601 in UTC: `::text` follows the session's `DateStyle`, which the copy's
                 // session need not parse the same way.
@@ -699,13 +700,13 @@ pub(crate) async fn write_applied_migrations(
         )
     };
     client
-        .execute(
+        .execute_typed(
             &insert,
             &[
-                &applied.datatables,
-                &applied.versions,
-                &applied.installed_at,
-                &applied.checksums,
+                typed(&applied.datatables),
+                typed(&applied.versions),
+                typed(&applied.installed_at),
+                typed(&applied.checksums),
             ],
         )
         .await
@@ -744,9 +745,9 @@ async fn read_applied_records_on_client(
 ) -> Result<HashMap<i64, Option<String>>> {
     // Through `to_jsonb` so a table created before the checksum column reads it as NULL.
     match client
-        .query(
+        .query_typed(
             "SELECT version, to_jsonb(m)->>'checksum' FROM _wm_migrations m WHERE datatable = $1",
-            &[&datatable_name],
+            &[typed(&datatable_name)],
         )
         .await
     {
@@ -944,9 +945,9 @@ async fn rollback_datatable_migrations(
     // data table's version.
     let target = match query.only {
         Some(only) => client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT version FROM _wm_migrations WHERE datatable = $1 AND version = $2",
-                &[&datatable_name, &only],
+                &[typed(&datatable_name), typed(&only)],
             )
             .await
             .map_err(|e| {
@@ -956,10 +957,10 @@ async fn rollback_datatable_migrations(
                 ))
             })?,
         None => client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT version FROM _wm_migrations WHERE datatable = $1 \
                  ORDER BY version DESC LIMIT 1",
-                &[&datatable_name],
+                &[typed(&datatable_name)],
             )
             .await
             .map_err(|e| {
@@ -1023,9 +1024,9 @@ async fn rollback_datatable_migrations(
 
     // Forget the version once its down job has succeeded.
     client
-        .execute(
+        .execute_typed(
             "DELETE FROM _wm_migrations WHERE datatable = $1 AND version = $2",
-            &[&datatable_name, &version],
+            &[typed(&datatable_name), typed(&version)],
         )
         .await
         .map_err(|e| {
@@ -1551,18 +1552,22 @@ async fn record_applied(
 ) -> std::result::Result<u64, tokio_postgres::Error> {
     if records_checksum {
         client
-            .execute(
+            .execute_typed(
                 "INSERT INTO _wm_migrations (datatable, version, checksum) VALUES ($1, $2, $3) \
                  ON CONFLICT (datatable, version) DO NOTHING",
-                &[&datatable, &version, &migration_checksum(code_up)],
+                &[
+                    typed(&datatable),
+                    typed(&version),
+                    typed(&migration_checksum(code_up)),
+                ],
             )
             .await
     } else {
         client
-            .execute(
+            .execute_typed(
                 "INSERT INTO _wm_migrations (datatable, version) VALUES ($1, $2) \
                  ON CONFLICT (datatable, version) DO NOTHING",
-                &[&datatable, &version],
+                &[typed(&datatable), typed(&version)],
             )
             .await
     }
@@ -1930,13 +1935,13 @@ async fn upsert_datatable_migration(
                 // ran, since applied migrations could not be rewritten before.
                 if let Some(existing) = existing.as_ref() {
                     client
-                        .execute(
+                        .execute_typed(
                             "UPDATE _wm_migrations SET checksum = $3 \
                              WHERE datatable = $1 AND version = $2 AND checksum IS NULL",
                             &[
-                                &datatable_name,
-                                &payload.timestamp,
-                                &migration_checksum(&existing.code_up),
+                                typed(&datatable_name),
+                                typed(&payload.timestamp),
+                                typed(&migration_checksum(&existing.code_up)),
                             ],
                         )
                         .await
@@ -2267,9 +2272,9 @@ async fn remote_forget_datatable_migrations(db: &DB, w_id: &str, datatable: &str
         let _ = connection.await;
     });
     client
-        .execute(
+        .execute_typed(
             "DELETE FROM _wm_migrations WHERE datatable = $1",
-            &[&datatable],
+            &[typed(&datatable)],
         )
         .await
         .map(|_| ())
@@ -2294,9 +2299,9 @@ async fn remote_rename_datatable_migrations(
         let _ = connection.await;
     });
     client
-        .execute(
+        .execute_typed(
             "UPDATE _wm_migrations SET datatable = $2 WHERE datatable = $1",
-            &[&from, &to],
+            &[typed(&from), typed(&to)],
         )
         .await
         .map(|_| ())
@@ -2467,7 +2472,7 @@ mod tests {
         tokio::spawn(connection);
         hold_migration_lock(&holder, "main", 1).await.unwrap();
         let holder_pid = holder
-            .query_one("SELECT pg_backend_pid()", &[])
+            .query_typed_one("SELECT pg_backend_pid()", &[])
             .await
             .unwrap()
             .get::<_, i32>(0);
