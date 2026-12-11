@@ -24,7 +24,8 @@
 	import { APP_TO_ICON_COMPONENT } from './icons'
 	import { Check, ExternalLink, Plus, Circle, X } from 'lucide-svelte'
 	import AzureOauthSettings from './AzureOauthSettings.svelte'
-	import { tick } from 'svelte'
+	import { tick, untrack } from 'svelte'
+	import { SvelteSet } from 'svelte/reactivity'
 	import { Popover } from './meltComponents'
 	import SettingsPageHeader from './settings/SettingsPageHeader.svelte'
 	import oauthConnectRegistry from '$oauth_connect_registry'
@@ -162,6 +163,14 @@
 		const c = entry?.connect_config
 		return !!(c && (c.auth_url || c.token_url))
 	}
+	// SSO-only keys that hold a connect client. Sticky until removed with ✕: deciding from
+	// the live URL fields would unmount the editor while an admin clears a URL to retype it.
+	const connectKeysUnderSso = new SvelteSet<string>()
+	$effect(() => {
+		for (const k of ssoOnlyKeys) {
+			if (hasConnectUrls(oauths?.[k])) untrack(() => connectKeysUnderSso.add(k))
+		}
+	})
 
 	/** Resolve a `<name>_sandbox` key to its parent registry entry (sandbox
 	 * variants inherit the parent's grant_types), matching the connect dialog. */
@@ -589,7 +598,7 @@
 			<div class="h-6"></div>
 
 			{#each Object.keys(oauths) as k}
-				{#if oauths[k] && !('login_config' in oauths[k]) && (!ssoOnlyKeys.includes(k) || hasConnectUrls(oauths[k]))}
+				{#if oauths[k] && !('login_config' in oauths[k]) && (!ssoOnlyKeys.includes(k) || connectKeysUnderSso.has(k))}
 					<!-- 'teams' is the pre-rename key of ms_teams, kept for rolling upgrades -->
 					{#if !['slack', 'ms_teams', 'teams'].includes(k) && oauths[k]}
 						{@const IconComponent = getOAuthProviderIcon(k) as any}
@@ -621,6 +630,7 @@
 												const { connect_config, grant_types, share_client_credentials, ...rest } =
 													oauths[k]
 												oauths[k] = rest
+												connectKeysUnderSso.delete(k)
 											} else {
 												delete oauths[k]
 											}
