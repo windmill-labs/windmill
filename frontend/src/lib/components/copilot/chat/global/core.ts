@@ -6,6 +6,7 @@ import {
 	FlowService,
 	GcpTriggerService,
 	HttpTriggerService,
+	JobService,
 	KafkaTriggerService,
 	MqttTriggerService,
 	AmqpTriggerService,
@@ -127,6 +128,7 @@ import {
 	type PreviewCardKind,
 	type RunFormAnswer,
 	type RunFormDisplay,
+	type ApprovalRequestDisplay,
 	type ToolCallbacks,
 	type ToolDisplayAction
 } from '../shared'
@@ -153,7 +155,7 @@ import { UserDraft } from '$lib/userDraft.svelte'
 import { agentEditHref } from '../workspaceItems.svelte'
 import { markAgentWritten } from '$lib/components/flows/agentEditorStore.svelte'
 import { emptySchema } from '$lib/utils'
-import type { Schema } from '$lib/common'
+import { mergeSchema, type Schema } from '$lib/common'
 import { inferArgs } from '$lib/infer'
 import {
 	resourceRequestSchema,
@@ -4352,28 +4354,48 @@ export const globalTools: SessionTool<{}>[] = [
 		def: createToolDef(
 			approveRunSchema,
 			'approve_run',
-			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, an approval without payload approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload. Fields left out keep their defaults.",
+			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, put the user's values in payload; fields left out keep their defaults. Where the user is shown an approval card, they review the form and decide there, and the result says what they chose. Otherwise an approval without payload on a step with a form approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload.",
 			{ strict: false }
 		),
 		// Resuming a deployed run is what a production workspace keeps, as running one is.
 		readOnlySafe: true,
-		requiresConfirmation: true,
+		// No requiresConfirmation: the approval card is the confirmation, and the bypass posture
+		// answers with the model's own arguments.
+		bypassedByAutoAccept: true,
 		confirmationMessage: (args) =>
 			args?.approved === false ? 'Deny the approval' : 'Approve the run',
 		showDetails: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = approveRunSchema.parse(args)
-			const verb = parsed.approved === false ? 'deny' : 'approve'
-			toolCallbacks.setToolStatus(toolId, { content: `Sending ${verb} for run ${parsed.id}...` })
+			const card =
+				toolCallbacks.requestApproval &&
+				!toolCallbacks.shouldAutoAcceptToolConfirmations?.('approve_run')
+			let sent = parsed
+			let display: ApprovalRequestDisplay | undefined
+			if (card) {
+				const shown = await approvalCard(parsed, workspace, toolId, toolCallbacks)
+				if (typeof shown === 'string') return shown
+				;({ sent, display } = shown)
+			}
+			const verb = sent.approved === false ? 'deny' : 'approve'
+			toolCallbacks.setToolStatus(toolId, { content: `Sending ${verb} for run ${sent.id}...` })
 			try {
-				const { text } = await runOnServer('approve_run', workspace, args)
-				toolCallbacks.setToolStatus(toolId, { content: text })
-				return text
+				const { text } = await runOnServer('approve_run', workspace, sent)
+				toolCallbacks.setToolStatus(toolId, { content: text, isLoading: false })
+				if (!display) return text
+				const values =
+					sent.approved !== false && Object.keys(sent.payload ?? {}).length
+						? ` with ${JSON.stringify(sent.payload)}`
+						: sent.reason
+							? ` (reason: ${sent.reason})`
+							: ''
+				return `The user chose to ${verb} on the approval card${values}. ${text}`
 			} catch (e) {
 				const error = e instanceof Error ? e.message : String(e)
 				toolCallbacks.setToolStatus(toolId, {
-					content: `Could not ${verb} run ${parsed.id}`,
-					error
+					content: `Could not ${verb} run ${sent.id}`,
+					error,
+					isLoading: false
 				})
 				return error
 			}
@@ -6342,6 +6364,92 @@ async function runDeployedScript(
 		},
 		ctx
 	)
+}
+
+/** Shows the approval step on a card and waits for the user. A string is what the model reads
+ * when nothing is to be sent: the step could not be read, or the user dismissed the card. */
+async function approvalCard(
+	parsed: z.infer<typeof approveRunSchema>,
+	workspace: string,
+	toolId: string,
+	toolCallbacks: ToolCallbacks
+): Promise<string | { sent: z.infer<typeof approveRunSchema>; display: ApprovalRequestDisplay }> {
+	let info: Awaited<ReturnType<typeof JobService.getApprovalInfo>>
+	try {
+		info = await JobService.getApprovalInfo({ workspace, jobId: parsed.id })
+	} catch (e: any) {
+		const error = `Run ${parsed.id} is not waiting on an approval you can give: ${e?.body ?? e?.message ?? e}`
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Could not read the approval of run ${parsed.id}`,
+			error,
+			isLoading: false
+		})
+		return error
+	}
+	if (!info.can_approve) {
+		const error = `You cannot approve run ${parsed.id}.`
+		toolCallbacks.setToolStatus(toolId, { content: error, error, isLoading: false })
+		return error
+	}
+	// The approval page's reading of the form: a flow step nests it under `schema`, a
+	// workflow-as-code step gives the fields map alone.
+	const raw = ((info.form_schema as any)?.schema ?? info.form_schema ?? {}) as Record<string, any>
+	const form =
+		Object.keys(raw).length === 0
+			? undefined
+			: 'properties' in raw
+				? raw
+				: { properties: raw, order: Object.keys(raw) }
+	const job = await JobService.getJob({ workspace, id: parsed.id, noCode: true, noLogs: true })
+		.then((j) => j.script_path ?? undefined)
+		.catch(() => undefined)
+	const display: ApprovalRequestDisplay = {
+		workspace,
+		jobId: parsed.id,
+		flowPath: job,
+		description: info.description ?? undefined,
+		schema: form
+			? (mergeSchema(form, ((info as any).enums as Record<string, any>) ?? {}) as any)
+			: undefined,
+		args: {
+			...(((info as any).default_args as Record<string, any>) ?? {}),
+			...(parsed.payload ?? {})
+		},
+		proposed: parsed.approved === false ? 'deny' : 'approve',
+		reason: parsed.reason
+	}
+	toolCallbacks.setToolStatus(toolId, {
+		content: `Waiting for you to answer the approval of run ${parsed.id}`,
+		approvalRequest: display,
+		isLoading: true
+	})
+	const answer = await toolCallbacks.requestApproval!(toolId, display)
+	if (!answer) {
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Approval of run ${parsed.id} dismissed`,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			error: 'Dismissed by user',
+			declinedByUser: true
+		})
+		return `The user dismissed the approval card: run ${parsed.id} was neither approved nor denied.`
+	}
+	const settled: ApprovalRequestDisplay = {
+		...display,
+		schema: undefined,
+		args: answer.approved ? answer.payload : {},
+		answered: { approved: answer.approved }
+	}
+	toolCallbacks.setToolStatus(toolId, { approvalRequest: settled, parameters: answer })
+	return {
+		sent: {
+			id: parsed.id,
+			approved: answer.approved,
+			payload: answer.approved ? answer.payload : undefined,
+			reason: answer.reason
+		},
+		display: settled
+	}
 }
 
 async function runDeployedFlow(

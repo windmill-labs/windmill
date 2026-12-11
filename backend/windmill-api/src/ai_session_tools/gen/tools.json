@@ -1552,7 +1552,7 @@
 	},
 	{
 		"name": "approve_run",
-		"description": "Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, an approval without payload approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload. Fields left out keep their defaults.",
+		"description": "Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, put the user's values in payload; fields left out keep their defaults. Where the user is shown an approval card, they review the form and decide there, and the result says what they chose. Otherwise an approval without payload on a step with a form approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload.",
 		"parameters": {
 			"type": "object",
 			"properties": {

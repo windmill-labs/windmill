@@ -544,6 +544,28 @@ export type UserQuestionDisplay = {
 	canceled?: boolean
 }
 
+/** A flow run's approval step, shown as a card the user approves or denies it on. */
+export type ApprovalRequestDisplay = {
+	workspace: string
+	jobId: string
+	flowPath?: string
+	/** The step's own description, as the approval page shows it. */
+	description?: unknown
+	/** The step's form with its options merged in. Dropped once the card is answered, so the
+	 * transcript keeps only the values sent. */
+	schema?: Record<string, any>
+	/** What the form opens with: the step's defaults under the model's payload. Once answered,
+	 * what was sent. */
+	args: Record<string, any>
+	/** What the model asked for; the user may still choose otherwise. */
+	proposed: 'approve' | 'deny'
+	reason?: string
+	answered?: { approved: boolean }
+	canceled?: boolean
+}
+
+export type ApprovalAnswer = { approved: boolean; payload: Record<string, any>; reason?: string }
+
 /** What the AI asks the user to type into the secret card. The value itself never appears
  * here or anywhere else in the transcript: the card saves it as a secret variable and the
  * chat only ever learns the variable's path. */
@@ -743,6 +765,7 @@ export type ToolDisplayMessage = {
 	actions?: ToolDisplayAction[]
 	userQuestion?: UserQuestionDisplay
 	secretRequest?: SecretRequestDisplay
+	approvalRequest?: ApprovalRequestDisplay
 	runForm?: RunFormDisplay
 	/** A run this call inspected rather than started, rendered by the same card. The card
 	 * reads its panes from this job, so the user sees its own args and result in full, and its
@@ -855,6 +878,18 @@ export function isActiveUserQuestion(message: DisplayMessage | undefined): boole
 	)
 }
 
+export function isActiveApprovalRequest(message: DisplayMessage | undefined): boolean {
+	return Boolean(
+		message &&
+			message.role === 'tool' &&
+			message.approvalRequest &&
+			message.isLoading &&
+			!message.error &&
+			!message.approvalRequest.answered &&
+			!message.approvalRequest.canceled
+	)
+}
+
 export function isActiveSecretRequest(message: DisplayMessage | undefined): boolean {
 	return Boolean(
 		message &&
@@ -907,7 +942,11 @@ export function pendingUserActionDetail(
 		// must not claim the answer affordance a pending question offers.
 		// Typing in the composer must never answer a secret card: the composer's text reaches
 		// the model.
-		if (isActiveRunForm(message) || isActiveSecretRequest(message)) {
+		if (
+			isActiveRunForm(message) ||
+			isActiveSecretRequest(message) ||
+			isActiveApprovalRequest(message)
+		) {
 			return { action: 'confirmation', toolCallId: message.tool_call_id }
 		}
 		if (
@@ -1672,6 +1711,12 @@ export interface ToolCallbacks {
 		toolId: string,
 		request: SecretRequest
 	) => Promise<SecretRequestOutcome | undefined>
+	/** Park the loop on the approval card and resolve with what the user chose on it, or
+	 * undefined if they dismissed it. Wired only where the card can be rendered. */
+	requestApproval?: (
+		toolId: string,
+		request: ApprovalRequestDisplay
+	) => Promise<ApprovalAnswer | undefined>
 	/** Park the loop on an argument form and resolve with the args the user submitted, or
 	 * undefined if they cancelled. Wired only where the form can be rendered. `autoAccepted`
 	 * says YOLO already answered it with what it opened with, so there is no card to wait on. */
