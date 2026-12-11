@@ -105,9 +105,11 @@ export interface DiffDrawerI {
 export function stripLocksForDiff(value: Record<string, any>): void {
 	delete value.lock
 	const flow = Array.isArray(value.modules) ? value : value.value
-	if (!flow || !Array.isArray(flow.modules)) return
+	// A resource's `value` is arbitrary data and may hold its own `modules` array.
+	const isStep = (m: any) => typeof m?.id === 'string' && typeof m?.value?.type === 'string'
+	if (!Array.isArray(flow?.modules) || !flow.modules.every(isStep)) return
 	const modules = [...flow.modules, flow.preprocessor_module, flow.failure_module].filter(
-		(m): m is FlowModule => m != null
+		(m): m is FlowModule => isStep(m)
 	)
 	forEachFlowModule(modules, (m) => {
 		delete (m.value as { lock?: unknown }).lock

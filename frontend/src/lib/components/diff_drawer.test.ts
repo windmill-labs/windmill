@@ -25,6 +25,15 @@ describe('stripLocksForDiff', () => {
 		expect(flow.value.modules[0].value.content).toBe('x')
 	})
 
+	it('leaves a resource whose value has its own modules array untouched', () => {
+		const resource: any = {
+			resource_type: 'custom',
+			value: { modules: ['plugin-a'], lock: 'kept' }
+		}
+		stripLocksForDiff(resource)
+		expect(resource.value).toEqual({ modules: ['plugin-a'], lock: 'kept' })
+	})
+
 	it("drops a script's top-level lock", () => {
 		const script: any = { path: 'f/x', content: 'x', lock: 'deps' }
 		stripLocksForDiff(script)
