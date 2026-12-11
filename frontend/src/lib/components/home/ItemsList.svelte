@@ -5,6 +5,7 @@
 	const publishToHubModule = lazyModule(
 		() => import('../workspaceSettings/PublishFolderToHubDrawer.svelte')
 	)
+	const deleteFolderModule = lazyModule(() => import('../DeleteFolderModal.svelte'))
 </script>
 
 <script lang="ts">
@@ -69,6 +70,7 @@
 	import TreeViewRoot from './TreeViewRoot.svelte'
 	import type FolderEditorDrawer from '../FolderEditorDrawer.svelte'
 	import type PublishFolderToHubDrawer from '../workspaceSettings/PublishFolderToHubDrawer.svelte'
+	import type DeleteFolderModal from '../DeleteFolderModal.svelte'
 	import { isDemoWorkspaceRestricted } from '$lib/cloud'
 	import Item from './Item.svelte'
 	import PipelineRow from '../common/table/PipelineRow.svelte'
@@ -1110,15 +1112,14 @@
 		await tick()
 		publishToHubDrawer?.open(name)
 	}
+	let deleteFolderModal: DeleteFolderModal | undefined = $state()
 	async function deleteFolder(name: string) {
+		await deleteFolderModule.load()
+		await tick()
+		deleteFolderModal?.open(name)
+	}
+	async function onFolderDeleted(name: string) {
 		const workspace = $workspaceStore
-		if (!workspace) return
-		try {
-			await FolderService.deleteFolder({ workspace, name })
-		} catch (e) {
-			sendUserToast(`Failed to delete folder ${name}: ${e?.body ?? e?.message ?? e}`, true)
-			return
-		}
 		createdFolders = createdFolders.filter((f) => !(f.workspace === workspace && f.name === name))
 		await folderNamesRes.refetch()
 		await reloadItemsAndCounts()
@@ -2151,6 +2152,13 @@
 {#if publishToHubModule.current}
 	{@const LoadedPublishToHubDrawer = publishToHubModule.current.default}
 	<LoadedPublishToHubDrawer bind:this={publishToHubDrawer} />
+{/if}
+{#if deleteFolderModule.current}
+	{@const LoadedDeleteFolderModal = deleteFolderModule.current.default}
+	<LoadedDeleteFolderModal
+		bind:this={deleteFolderModal}
+		onDeleted={(name) => void onFolderDeleted(name)}
+	/>
 {/if}
 
 <!-- Permission changes can hide or reveal rows for this user, so a save reloads them. -->
