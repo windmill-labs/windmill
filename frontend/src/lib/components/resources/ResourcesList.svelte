@@ -8,8 +8,6 @@
 	} from '$lib/components/triggers/native/utils'
 	import { isNewTabClick } from '$lib/navigation'
 	import AppConnect from '$lib/components/AppConnectDrawer.svelte'
-	import McpConnect from '$lib/components/mcp/McpConnect.svelte'
-	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
 	import { Alert, Badge, Button, EmptyState, Skeleton, Tab, TabFade } from '$lib/components/common'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
@@ -117,63 +115,20 @@
 	let cacheResources: ResourceW[] | undefined = $state()
 	let stateResources: ResourceW[] | undefined = $state()
 	let themeResources: ResourceW[] | undefined = $state()
-	let mcpResources: ResourceW[] | undefined = $state()
 	let resources: ResourceW[] | undefined = $state()
 	let resourceTypes: ResourceType[] | undefined = $state()
 	// undefined while the counts are unknown (not loaded, or the request failed), so a type is
 	// never shown as having 0 resources it was not counted for
 	let resourceCounts: Record<string, number> | undefined = $state(undefined)
-	let tab = $state<'workspace' | 'mcp' | 'types' | 'states' | 'cache' | 'theme'>('workspace')
-
-	// Rarely opened, so kept behind a menu: the strip stays readable on a narrow screen.
-	const MORE_TABS = [
-		{
-			value: 'states',
-			label: 'States',
-			tooltip:
-				'States are actually resources (but excluded from the Workspace tab for clarity). States are used by scripts to keep data persistent between runs of the same script by the same trigger (schedule or user)'
-		},
-		{
-			value: 'cache',
-			label: 'Cache',
-			tooltip:
-				"Cached results are actually resources (but excluded from the Workspace tab for clarity). Cache are used by flows's step to cache result to avoid recomputing unnecessarily"
-		},
-		{
-			value: 'theme',
-			label: 'Theme',
-			tooltip:
-				'Themes are actually resources (but excluded from the Workspace tab for clarity). They are CSS for the legacy low-code app editor only, and are added from the CSS panel of an app rather than from this page.'
-		}
-	] as const
-	const moreTab = $derived(MORE_TABS.find((t) => t.value === tab))
-
-	function selectTab(next: typeof tab) {
-		tab = next
-		if (next == 'mcp') {
-			loading.mcp = true
-			loadMcp()
-		} else if (next == 'cache') {
-			loading.cache = true
-			loadCache()
-		} else if (next == 'states') {
-			loading.states = true
-			loadState()
-		} else if (next == 'theme') {
-			loading.theme = true
-			loadTheme()
-		}
-	}
+	let tab = $state<'workspace' | 'types' | 'states' | 'cache' | 'theme'>('workspace')
 	let currentResources = $derived(
-		tab == 'mcp'
-			? mcpResources
-			: tab == 'cache'
-				? cacheResources
-				: tab == 'states'
-					? stateResources
-					: tab == 'theme'
-						? themeResources
-						: resources
+		tab == 'cache'
+			? cacheResources
+			: tab == 'states'
+				? stateResources
+				: tab == 'theme'
+					? themeResources
+					: resources
 	)
 
 	let resourceTypeViewer: Drawer | undefined = $state(undefined)
@@ -253,7 +208,6 @@
 	}
 	let shareModal: ShareModal | undefined = $state(undefined)
 	let appConnect: AppConnect | undefined = $state(undefined)
-	let mcpConnectDrawer: Drawer | undefined = $state(undefined)
 	let supabaseConnect: SupabaseConnect | undefined = $state(undefined)
 	let deleteConfirmedCallback: (() => void) | undefined = $state(undefined)
 	let reconnectConfirm: { path: string; reconnect: () => void } | undefined = $state(undefined)
@@ -261,7 +215,6 @@
 	let deletePath = $state('')
 	let loading = $state({
 		workspace: true,
-		mcp: false,
 		cache: false,
 		states: false,
 		theme: false,
@@ -379,7 +332,6 @@
 	// the tab being viewed.
 	const loads = {
 		workspace: latestRequest(),
-		mcp: latestRequest(),
 		cache: latestRequest(),
 		states: latestRequest(),
 		theme: latestRequest(),
@@ -403,18 +355,12 @@
 
 	async function loadResourcesAndCounts(): Promise<void> {
 		loadResourceCounts()
-		if (tab == 'mcp') loadMcp()
 		await loadResources()
 	}
 
 	async function loadResources(): Promise<void> {
 		const result = await loadResourceInternal('workspace', undefined, 'cache,state,app_theme')
 		if (result) resources = result
-	}
-
-	async function loadMcp(): Promise<void> {
-		const result = await loadResourceInternal('mcp', 'mcp', undefined)
-		if (result) mcpResources = result
 	}
 
 	async function loadCache(): Promise<void> {
@@ -433,7 +379,7 @@
 	}
 
 	async function loadResourceInternal(
-		list: 'workspace' | 'mcp' | 'cache' | 'states' | 'theme',
+		list: 'workspace' | 'cache' | 'states' | 'theme',
 		resourceType: string | undefined,
 		resourceTypeExclude: string | undefined
 	): Promise<ResourceW[] | undefined> {
@@ -612,11 +558,6 @@
 			supabaseConnect?.open?.()
 		}
 
-		if (page.url.searchParams.get('connect_mcp')) {
-			selectTab('mcp')
-			mcpConnectDrawer?.openDrawer?.()
-		}
-
 		const connect_app = page.url.searchParams.get('connect_app')
 		if (connect_app) {
 			const rt = connect_app ?? undefined
@@ -655,10 +596,7 @@
 	async function reload() {
 		loading.types = true
 		loadResourceCounts()
-		if (tab == 'mcp') {
-			loading.mcp = true
-			await loadMcp()
-		} else if (tab == 'cache') {
+		if (tab == 'cache') {
 			loading.cache = true
 			await loadCache()
 		} else if (tab == 'states') {
@@ -791,8 +729,6 @@
 			untrack(() => {
 				if (tab === 'workspace') {
 					loadResources()
-				} else if (tab === 'mcp') {
-					loadMcp()
 				} else if (tab === 'theme') {
 					loadTheme()
 				} else if (tab === 'cache') {
@@ -812,10 +748,6 @@
 				resourceCounts = undefined
 				loadResourceCounts()
 				if (tab !== 'workspace') loadResources()
-				if (tab !== 'mcp') {
-					loads.mcp.start()
-					mcpResources = undefined
-				}
 				if (tab !== 'cache') {
 					loads.cache.start()
 					cacheResources = undefined
@@ -891,7 +823,9 @@
 		openResourceEditor(path, resourceType)
 	}
 
-	let showTable = $derived(tab != 'types')
+	let showTable = $derived(
+		tab == 'workspace' || tab == 'states' || tab == 'cache' || tab == 'theme'
+	)
 
 	let activeFilters = $derived(hasActiveFilters(filters.val))
 
@@ -901,12 +835,6 @@
 			title: 'No resources yet',
 			description:
 				'Resources hold the connection settings and credentials your scripts, flows and apps use to reach external systems.'
-		},
-		mcp: {
-			icon: Plug,
-			title: 'No MCP servers yet',
-			description:
-				'An MCP server gives AI agents its tools. Connect one here, then add it to an agent as a tool.'
 		},
 		states: {
 			icon: Database,
@@ -1236,16 +1164,6 @@
 						Add resource type
 					</Button>
 					<Button
-						variant="default"
-						unifiedSize="md"
-						startIcon={{ icon: Plug }}
-						on:click={() => mcpConnectDrawer?.openDrawer()}
-						aiId="resources-connect-mcp"
-						aiDescription="Connect MCP server"
-					>
-						Connect MCP server
-					</Button>
-					<Button
 						unifiedSize="md"
 						variant="accent"
 						startIcon={{ icon: Boxes }}
@@ -1260,9 +1178,23 @@
 		</PageHeader>
 		<NoDirectDeployAlert onUpdateCanEditStatus={(v) => (showCreateButtons = v)} />
 		<div class="flex justify-between">
-			<Tabs class="w-full" bind:selected={tab} on:selected={(e) => selectTab(e.detail as typeof tab)}>
+			<Tabs
+				class="w-full"
+				bind:selected={tab}
+				on:selected={(e) => {
+					if (e.detail == 'cache') {
+						loading.cache = true
+						loadCache()
+					} else if (e.detail == 'states') {
+						loading.states = true
+						loadState()
+					} else if (e.detail == 'theme') {
+						loading.theme = true
+						loadTheme()
+					}
+				}}
+			>
 				<Tab value="workspace" label="Workspace" icon={Building} />
-				<Tab value="mcp" label="MCP servers" icon={Plug} />
 				<Tab value="types" label="Resource Types">
 					{#snippet extra()}
 						<Tooltip
@@ -1273,24 +1205,33 @@
 						</Tooltip>
 					{/snippet}
 				</Tab>
-				{#if moreTab}
-					<Tab value={moreTab.value} label={moreTab.label}>
-						{#snippet extra()}
-							<Tooltip>{moreTab.tooltip}</Tooltip>
-						{/snippet}
-					</Tab>
-				{/if}
-				<div class="flex items-center px-1">
-					<Dropdown
-						size="xs"
-						placement="bottom-start"
-						triggerLabel="More tabs"
-						items={MORE_TABS.filter((t) => t.value !== tab).map((t) => ({
-							displayName: t.label,
-							action: () => selectTab(t.value)
-						}))}
-					/>
-				</div>
+				<Tab value="states" label="States">
+					{#snippet extra()}
+						<Tooltip>
+							States are actually resources (but excluded from the Workspace tab for clarity).
+							States are used by scripts to keep data persistent between runs of the same script by
+							the same trigger (schedule or user)
+						</Tooltip>
+					{/snippet}
+				</Tab>
+				<Tab value="cache" label="Cache">
+					{#snippet extra()}
+						<Tooltip>
+							Cached results are actually resources (but excluded from the Workspace tab for
+							clarity). Cache are used by flows's step to cache result to avoid recomputing
+							unnecessarily
+						</Tooltip>
+					{/snippet}
+				</Tab>
+				<Tab value="theme" label="Theme">
+					{#snippet extra()}
+						<Tooltip>
+							Themes are actually resources (but excluded from the Workspace tab for clarity). They
+							are CSS for the legacy low-code app editor only, and are added from the CSS panel of
+							an app rather than from this page.
+						</Tooltip>
+					{/snippet}
+				</Tab>
 			</Tabs>
 			<div class="flex gap-2 grow justify-end">
 				<Button
@@ -1348,15 +1289,7 @@
 											aiId: 'resources-empty-add-resource',
 											aiDescription: 'Add resource'
 										}
-									: tab == 'mcp' && showCreateButtons
-										? {
-												label: 'Connect an MCP server',
-												icon: Plug,
-												onClick: () => mcpConnectDrawer?.openDrawer(),
-												aiId: 'resources-empty-connect-mcp',
-												aiDescription: 'Connect MCP server'
-											}
-										: undefined}
+									: undefined}
 							/>
 						{/if}
 					{:else}
@@ -1811,25 +1744,6 @@
 
 <SupabaseConnect bind:this={supabaseConnect} on:refresh={loadResourcesAndCounts} />
 <AppConnect bind:this={appConnect} on:refresh={loadResourcesAndCounts} />
-
-<Drawer bind:this={mcpConnectDrawer} size="600px">
-	<DrawerContent title="MCP server" on:close={() => mcpConnectDrawer?.closeDrawer()}>
-		{#if $operatingWorkspace}
-			<McpConnect
-				workspace={$operatingWorkspace}
-				bordered={false}
-				onConnected={() => {
-					logFeatureUsage('mcp', 'resources_connect')
-					mcpConnectDrawer?.closeDrawer()
-					tab = 'mcp'
-					loading.mcp = true
-					loadMcp()
-					loadResourcesAndCounts()
-				}}
-			/>
-		{/if}
-	</DrawerContent>
-</Drawer>
 
 <ResourceEditorDrawer
 	bind:this={resourceEditor}
