@@ -114,22 +114,55 @@ pub const BUN_LOCKB_SPLIT_WINDOWS: &str = "\r\n//bun.lockb\r\n";
 
 pub const EMPTY_FILE: &str = "<empty>";
 
-/// A thrown error's own properties (`extra`) can be cyclic, e.g. AWS SDK v3's `$response`:
-/// a plain `JSON.stringify` then throws and the real error is lost. The fallback replaces
-/// only the fields that cannot be encoded, so the rest (`Code`, `$metadata`, ...) survive.
-const STRINGIFY_ERROR_JS: &str = r#"(() => {
-        try {
-            return JSON.stringify(err);
-        } catch {}
-        for (const k of Object.keys(err.extra ?? {})) {
-            try {
-                JSON.stringify(err.extra[k]);
-            } catch {
-                err.extra[k] = '[unserializable]';
+/// Build and JSON-encode the error payload written by Bun wrappers.
+/// Handles non-object throws (`null`, `undefined`, primitives) without crashing or
+/// exploding strings into index maps, and replaces any cyclic/unserializable field
+/// (top-level or under `extra`) with `"[unserializable]"` so the rest survives.
+const ERROR_JSON_JS: &str = r#"function errorJson(e, includeEnv = false) {
+    let err;
+    if (e !== null && typeof e === 'object') {
+        err = { message: e.message, name: e.name, stack: e.stack };
+        const extra = {};
+        Object.getOwnPropertyNames(e).forEach((key) => {
+            if (['line', 'name', 'stack', 'column', 'message', 'sourceURL', 'originalLine', 'originalColumn'].includes(key)) {
+                return;
             }
+            extra[key] = e[key];
+        });
+        if (Object.keys(extra).length > 0) {
+            err["extra"] = extra;
         }
+    } else {
+        err = { message: String(e) };
+    }
+    if (includeEnv) {
+        let step_id = process.env.WM_FLOW_STEP_ID;
+        if (step_id) err["step_id"] = step_id;
+        let job_id = process.env.WM_JOB_ID;
+        if (job_id) err["job_id"] = job_id;
+        let flow_path = process.env.WM_FLOW_PATH;
+        if (flow_path) err["flow_path"] = flow_path;
+    }
+    try {
         return JSON.stringify(err);
-    })()"#;
+    } catch {}
+    for (const k of Object.keys(err)) {
+        if (k === 'extra') continue;
+        try {
+            JSON.stringify(err[k]);
+        } catch {
+            err[k] = '[unserializable]';
+        }
+    }
+    for (const k of Object.keys(err.extra ?? {})) {
+        try {
+            JSON.stringify(err.extra[k]);
+        } catch {
+            err.extra[k] = '[unserializable]';
+        }
+    }
+    return JSON.stringify(err);
+}"#;
 
 /// Bun args for dedicated worker (without the script path)
 pub const BUN_DEDICATED_WORKER_ARGS: &[&str] = &["run", "-i", "--prefer-offline"];
@@ -290,20 +323,7 @@ BigInt.prototype.toJSON = function () {{
 }};
 
 // `step_id`, `job_id` and `flow_path` are per job, so the worker adds them, not this process.
-function errorJson(e) {{
-    const err = {{ message: e.message, name: e.name, stack: e.stack }};
-    const extra = {{}};
-    Object.getOwnPropertyNames(e).forEach((key) => {{
-        if (['line', 'name', 'stack', 'column', 'message', 'sourceURL', 'originalLine', 'originalColumn'].includes(key)) {{
-            return;
-        }}
-        extra[key] = e[key];
-    }});
-    if (Object.keys(extra).length > 0) {{
-        err["extra"] = extra;
-    }}
-    return {STRINGIFY_ERROR_JS};
-}}
+{ERROR_JSON_JS}
 
 const scripts = new Map();
 {functions}
@@ -3197,6 +3217,8 @@ async function run() {{
     }}
 }}
 
+{ERROR_JSON_JS}
+
 try {{
     const output = await run();
     if (output.type === "complete") {{
@@ -3209,30 +3231,7 @@ try {{
     process.exit(0);
 }} catch(e) {{
     console.error(e);
-    let err = {{ message: e.message, name: e.name, stack: e.stack }};
-    let step_id = process.env.WM_FLOW_STEP_ID;
-    if (step_id) {{
-        err["step_id"] = step_id;
-    }}
-    let job_id = process.env.WM_JOB_ID;
-    if (job_id) {{
-        err["job_id"] = job_id;
-    }}
-    let flow_path = process.env.WM_FLOW_PATH;
-    if (flow_path) {{
-        err["flow_path"] = flow_path;
-    }}
-    const extra = {{}};
-    Object.getOwnPropertyNames(e).forEach((key) => {{
-        if (['line', 'name', 'stack', 'column', 'message', 'sourceURL', 'originalLine', 'originalColumn'].includes(key)) {{
-            return;
-        }}
-        extra[key] = e[key];
-    }});
-    if (Object.keys(extra).length > 0) {{
-        err["extra"] = extra;
-    }}
-    await fs.writeFile("result.json", {STRINGIFY_ERROR_JS});
+    await fs.writeFile("result.json", errorJson(e, true));
     process.exit(1);
 }}
     "#,
@@ -3279,34 +3278,13 @@ async function run() {{
     await fs.writeFile("result.json", res_json);
     process.exit(0);
 }}
+{ERROR_JSON_JS}
+
 try {{
     await run();
 }} catch(e) {{
     console.error(e);
-    let err = {{ message: e.message, name: e.name, stack: e.stack }};
-    let step_id = process.env.WM_FLOW_STEP_ID;
-    if (step_id) {{
-        err["step_id"] = step_id;
-    }}
-    let job_id = process.env.WM_JOB_ID;
-    if (job_id) {{
-        err["job_id"] = job_id;
-    }}
-    let flow_path = process.env.WM_FLOW_PATH;
-    if (flow_path) {{
-        err["flow_path"] = flow_path;
-    }}
-    const extra = {{}};
-    Object.getOwnPropertyNames(e).forEach((key) => {{
-        if (['line', 'name', 'stack', 'column', 'message', 'sourceURL', 'originalLine', 'originalColumn'].includes(key)) {{
-            return;
-        }}
-        extra[key] = e[key];
-    }});
-    if (Object.keys(extra).length > 0) {{
-        err["extra"] = extra;
-    }}
-    await fs.writeFile("result.json", {STRINGIFY_ERROR_JS});
+    await fs.writeFile("result.json", errorJson(e, true));
     process.exit(1);
 }}
     "#,

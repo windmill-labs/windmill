@@ -370,6 +370,47 @@ export function main() {
 }
 
 #[sqlx::test(fixtures("base"))]
+async fn test_bun_job_non_error_throws(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    for (code, expected_msg) in [
+        ("export function main() { throw null; }", "null"),
+        ("export function main() { throw 'a string'; }", "a string"),
+        (
+            "export function main() { const e: any = {}; e.message = e; throw e; }",
+            "[unserializable]",
+        ),
+    ] {
+        let job = JobPayload::Code(RawCode {
+            hash: None,
+            content: code.to_owned(),
+            path: None,
+            language: ScriptLang::Bun,
+            lock: None,
+            concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default()
+                .into(),
+            debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            dedicated_worker: None,
+            modules: None,
+            tag: None,
+        });
+
+        let completed = run_job_in_new_worker_until_complete(&db, false, job, port).await;
+        assert!(!completed.success, "expected failure for: {code}");
+        let result = completed.json_result().unwrap();
+        let error = &result["error"];
+        assert_eq!(error["message"], expected_msg, "code={code}, result={result}");
+        assert!(error.get("extra").is_none(), "code={code}, result={result}");
+    }
+
+    Ok(())
+}
+
+#[sqlx::test(fixtures("base"))]
 async fn test_bun_job_missing_main_function(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
