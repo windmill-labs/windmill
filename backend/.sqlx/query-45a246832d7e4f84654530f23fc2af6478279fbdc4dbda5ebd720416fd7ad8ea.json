@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO label_settings (workspace_id, name, color, group_name)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (workspace_id, name)\n             DO UPDATE SET color = EXCLUDED.color, group_name = EXCLUDED.group_name",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Text",
+        "Varchar",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "45a246832d7e4f84654530f23fc2af6478279fbdc4dbda5ebd720416fd7ad8ea"
+}

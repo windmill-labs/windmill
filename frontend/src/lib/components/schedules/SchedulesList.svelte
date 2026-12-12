@@ -22,6 +22,8 @@
 	import DraftBadge from '$lib/components/DraftBadge.svelte'
 	import InheritedLabels from '$lib/components/InheritedLabels.svelte'
 	import LabelBadge from '$lib/components/common/badge/LabelBadge.svelte'
+	import { labelBadgeColor } from '$lib/components/labels/labelColors'
+	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import { enterpriseLicense } from '$lib/stores'
@@ -453,6 +455,10 @@
 				{#if labels?.length}
 					{#each labels as label (label)}
 						<LabelBadge
+							color={labelBadgeColor(
+								labelColorOf($labelCache, $operatingWorkspace, label),
+								'subtle'
+							)}
 							icon={Tag}
 							title="Label: {label}"
 							selected={(filters.val.label ?? '').split(',').includes(label)}
@@ -469,7 +475,7 @@
 						>
 					{/each}
 				{/if}
-				<InheritedLabels labels={inherited_labels} color="subtle" />
+				<InheritedLabels labels={inherited_labels} workspace={$operatingWorkspace} color="subtle" />
 
 				{#if paused_until && new Date(paused_until) > new Date()}
 					<Badge color="yellow">Paused until {new Date(paused_until).toLocaleString()}</Badge>

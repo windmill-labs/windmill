@@ -158,8 +158,6 @@
 		defaultPermissionedAs: [],
 		perms: []
 	})
-	let labelsInput: LabelsInput | undefined = $state()
-	let pendingLabel = $state('')
 	let folderNotFound: boolean | undefined = $state(undefined)
 	let loaded = $state(false)
 
@@ -411,10 +409,7 @@
 		return isNew && owner === 'u/' + membership?.username
 	}
 
-	// The label input holds typed text until Enter or a blur, and that text is an edit like
-	// any other: it has to count as dirty here, or Save stays disabled when it is the only
-	// change and closing drops it without asking. `save()` flushes it into `draft.labels`.
-	const dirty = $derived(isFolderDraftDirty(draft, baseline) || pendingLabel !== '')
+	const dirty = $derived(isFolderDraftDirty(draft, baseline))
 	// A typed name is progress too, even before any other field is touched.
 	const unsaved = $derived(dirty || (mode === 'new' && !!name))
 
@@ -489,9 +484,6 @@
 	}
 
 	export async function save(): Promise<{ name: string; created: boolean } | undefined> {
-		// Clicking Save blurs the label input, which commits its text on a delay — after the
-		// snapshot below. Take the label first or it is dropped as the drawer closes.
-		labelsInput?.flushPendingLabel()
 		const next = $state.snapshot(draft) as FolderDraft
 		const prev = baseline as FolderDraft
 		// Captured before the write: an edit-branch save reloads, which clears `folderNotFound`.
@@ -610,12 +602,7 @@
 				are labeled with them.
 			</div>
 			{#if can_write}
-				<LabelsInput
-					bind:this={labelsInput}
-					bind:labels={draft.labels}
-					workspace={targetWorkspace}
-					onPendingChange={(v) => (pendingLabel = v)}
-				/>
+				<LabelsInput bind:labels={draft.labels} workspace={targetWorkspace} />
 			{:else}
 				<div class="inline-flex items-center gap-1 h-5">
 					{#each draft.labels as label (label)}

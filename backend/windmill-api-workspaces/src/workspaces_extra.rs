@@ -727,6 +727,26 @@ pub(crate) async fn change_workspace_id(
         .execute(&mut *tx)
         .await?;
 
+    // Groups first: the foreign key carries their labels along, and moving a
+    // grouped label before its group would leave it pointing at nothing.
+    info!("Updating label_group table");
+    sqlx::query!(
+        "UPDATE label_group SET workspace_id = $1 WHERE workspace_id = $2",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    info!("Updating label_settings table");
+    sqlx::query!(
+        "UPDATE label_settings SET workspace_id = $1 WHERE workspace_id = $2",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     info!("Updating input table");
     sqlx::query!(
         "UPDATE input SET workspace_id = $1 WHERE workspace_id = $2",

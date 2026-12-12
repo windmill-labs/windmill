@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { labelBadgeColor } from '$lib/components/labels/labelColors'
+	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
 	import LabelBadge from './LabelBadge.svelte'
 	import type { BadgeColor, BadgeIconProps } from './model'
 
@@ -9,16 +11,23 @@
 		titlePrefix: string
 		/** Shown as badges; the rest are counted, and named in the count's tooltip. */
 		max?: number
+		/** For a label without a color of its own. */
 		color?: BadgeColor
+		/** The workspace whose label colors apply — not necessarily the one being navigated. */
+		workspace?: string
 	}
 
-	let { labels, icon, titlePrefix, max = 3, color = 'gray' }: Props = $props()
+	let { labels, icon, titlePrefix, max = 3, color = 'gray', workspace }: Props = $props()
 </script>
 
 {#if labels?.length}
 	<div class="flex items-center gap-0.5">
 		{#each labels.slice(0, max) as label (label)}
-			<LabelBadge {color} {icon} title="{titlePrefix}: {label}">{label}</LabelBadge>
+			<LabelBadge
+				color={labelBadgeColor(labelColorOf($labelCache, workspace, label), color)}
+				{icon}
+				title="{titlePrefix}: {label}">{label}</LabelBadge
+			>
 		{/each}
 		{#if labels.length > max}
 			<LabelBadge

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT color, group_name FROM label_settings\n         WHERE workspace_id = $1 AND name = $2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "color",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "group_name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "4eb6bded3d2d02d339bf62b6f944c963a2e86d2dbaa85a5c27cb68d6b644af42"
+}

@@ -33,6 +33,12 @@ export const WORKSPACE_SECTION_HEADERS: Record<WorkspaceSectionId, SectionHeader
 		link: 'https://www.windmill.dev/docs/core_concepts/ai_generation',
 		keywords: 'copilot llm'
 	},
+	labels: {
+		title: 'Labels',
+		description:
+			'Labels mark scripts, flows, apps, resources, variables, schedules and folders. A group gathers labels an item takes one of, such as the environment it runs in, and gives its color to those without one of their own.',
+		keywords: 'tags colors'
+	},
 	premium: { title: 'Premium plans', keywords: 'billing subscription' },
 	git_sync: {
 		title: 'Git Sync',

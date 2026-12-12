@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import { loadLabels } from '$lib/components/labels/labelStore'
 	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { isMac, type Item } from '$lib/utils'
 	import { pageManifest } from '$lib/components/apps/installAsApp.svelte'
@@ -790,6 +791,9 @@
 
 	function onLoad() {
 		loadFavorites()
+		if ($workspaceStore) {
+			loadLabels($workspaceStore).catch(() => {})
+		}
 		loadHubBaseUrl()
 		loadWsBaseUrl()
 		loadDisableHub()

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte'
 	import { emptyString, isOwner } from '$lib/utils'
+	import LabelBadge from '$lib/components/labels/LabelBadge.svelte'
 	import { Alert, Button, CopyButton } from '$lib/components/common'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
@@ -11,7 +12,6 @@
 	import Label from './Label.svelte'
 	import LabelsInput from './LabelsInput.svelte'
 	import InheritedLabels from './InheritedLabels.svelte'
-	import Badge from './common/badge/Badge.svelte'
 	import {
 		useOperatingUser,
 		useOperatingWorkspace
@@ -26,6 +26,12 @@
 		path?: string
 		labels?: string[] | undefined
 		inheritedLabels?: string[] | undefined
+		/**
+		 * The workspace holding the item. Defaults to the navigated one, which is
+		 * also where the rest of this component saves; pass it explicitly from a
+		 * caller that operates on a different workspace.
+		 */
+		workspace?: string | undefined
 		editable?: boolean
 		onSaved?: (newPath: string) => void
 		/** What is being renamed. An agent is a resource, so the path field is scoped to one and
@@ -55,6 +61,7 @@
 		path = $bindable(''),
 		labels = $bindable(),
 		inheritedLabels = undefined,
+		workspace = undefined,
 		editable = false,
 		onSaved,
 		kind = 'flow',
@@ -64,6 +71,8 @@
 		triggerClass = 'block min-w-0 max-w-full px-1 py-0.5 rounded text-left cursor-pointer hover:bg-surface-hover transition-colors',
 		focusField = 'summary'
 	}: Props = $props()
+
+	let labelWorkspace = $derived(workspace ?? $operatingWorkspace)
 
 	// An agent lives at a resource path, so that is what the picker validates against; the
 	// placeholder still says "agent", which is what the reader is naming.
@@ -206,12 +215,13 @@
 					<div class="-mt-4 flex items-center gap-2">
 						<LabelsInput
 							bind:labels
+							workspace={labelWorkspace}
 							onchange={() => {
 								labelsDirty = true
 							}}
 						/>
 						{#if inheritedLabels?.length}
-							<InheritedLabels labels={inheritedLabels} />
+							<InheritedLabels labels={inheritedLabels} workspace={labelWorkspace} />
 						{/if}
 					</div>
 					{#if inheritedLabels?.length}
@@ -314,12 +324,11 @@
 			{#if labels?.length}
 				<div class="flex items-center gap-0.5">
 					{#each labels as labelText}
-						<Badge color="blue" verySmall class="px-1" title="Label: {labelText}">{labelText}</Badge
-						>
+						<LabelBadge label={labelText} workspace={labelWorkspace} size="verySmall" />
 					{/each}
 				</div>
 			{/if}
-			<InheritedLabels labels={inheritedLabels} />
+			<InheritedLabels labels={inheritedLabels} workspace={labelWorkspace} />
 		</div>
 	</div>
 {:else if label}
@@ -365,11 +374,9 @@
 				{#if labels?.length || inheritedLabels?.length}
 					<div class="flex flex-wrap items-center gap-0.5">
 						{#each labels ?? [] as labelText}
-							<Badge color="blue" verySmall class="px-1" title="Label: {labelText}"
-								>{labelText}</Badge
-							>
+							<LabelBadge label={labelText} workspace={labelWorkspace} size="verySmall" />
 						{/each}
-						<InheritedLabels labels={inheritedLabels} />
+						<InheritedLabels labels={inheritedLabels} workspace={labelWorkspace} />
 					</div>
 				{/if}
 				<p class="text-2xs text-tertiary">You can't edit this {kind}'s summary or path.</p>

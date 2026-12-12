@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.name AS \"name!\", ls.color AS \"color?\", ls.group_name AS \"group?\" FROM (\n            SELECT DISTINCT unnest(labels) as name FROM (\n                SELECT labels FROM script WHERE workspace_id = $1 AND labels IS NOT NULL\n                UNION ALL SELECT labels FROM flow WHERE workspace_id = $1 AND labels IS NOT NULL\n                UNION ALL SELECT labels FROM resource WHERE workspace_id = $1 AND labels IS NOT NULL\n                UNION ALL SELECT labels FROM variable WHERE workspace_id = $1 AND labels IS NOT NULL\n                UNION ALL SELECT labels FROM schedule WHERE workspace_id = $1 AND labels IS NOT NULL\n                UNION ALL SELECT labels FROM app WHERE workspace_id = $1 AND labels IS NOT NULL\n                UNION ALL SELECT labels FROM folder WHERE workspace_id = $1 AND labels IS NOT NULL\n            ) u\n            UNION\n            SELECT name FROM label_settings WHERE workspace_id = $1\n        ) t\n        LEFT JOIN label_settings ls ON ls.workspace_id = $1 AND ls.name = t.name\n        ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "color?",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "group?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "ada907081dcfd5f8b8562ed5bd9ec2030baec9076f86ac64d4a52132fb4315f3"
+}

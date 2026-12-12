@@ -37,6 +37,8 @@
 	import SharedBadge from '$lib/components/SharedBadge.svelte'
 	import DraftBadge from '$lib/components/DraftBadge.svelte'
 	import InheritedLabels from '$lib/components/InheritedLabels.svelte'
+	import { labelBadgeColor } from '$lib/components/labels/labelColors'
+	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import SupabaseConnect from '$lib/components/SupabaseConnect.svelte'
 	import SyncResourceTypes from '$lib/components/SyncResourceTypes.svelte'
@@ -1342,7 +1344,9 @@
 														<div class="flex items-center gap-0.5">
 															{#each labels as label}
 																<Badge
-																	color="blue"
+																	color={labelBadgeColor(
+																		labelColorOf($labelCache, $operatingWorkspace, label)
+																	)}
 																	small
 																	class="px-1"
 																	title="Label: {label}"
@@ -1361,7 +1365,10 @@
 															{/each}
 														</div>
 													{/if}
-													<InheritedLabels labels={inherited_labels} />
+													<InheritedLabels
+														labels={inherited_labels}
+														workspace={$operatingWorkspace}
+													/>
 												</div>
 											</Cell>
 											<Cell>

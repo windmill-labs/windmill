@@ -627,7 +627,7 @@
 							bind:value={summary}
 						/>
 					</label>
-					<LabelsInput bind:labels class="-mt-4" disabled={!can_write} />
+					<LabelsInput bind:labels workspace={wsId} class="-mt-4" disabled={!can_write} />
 
 					<div class="flex flex-col gap-1">
 						<label for="path" class="text-xs font-semibold text-emphasis">Path</label>

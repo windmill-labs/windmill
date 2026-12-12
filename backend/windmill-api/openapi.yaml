@@ -26109,6 +26109,170 @@ paths:
                 items:
                   $ref: "#/components/schemas/TriggerHistoryEntry"
 
+  /w/{workspace}/labels/list:
+    get:
+      summary: list all labels used in the workspace, with their color and group if set
+      operationId: listLabels
+      tags:
+        - label
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: label list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Label"
+
+  /w/{workspace}/labels/update:
+    post:
+      summary: set or clear the color and group of a label
+      operationId: updateLabel
+      tags:
+        - label
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        description: label settings; a field left out keeps its value
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                color:
+                  description: null clears the color
+                  nullable: true
+                  $ref: "#/components/schemas/LabelColor"
+                group:
+                  description: name of an existing label group; null takes the label out of its group
+                  type: string
+                  nullable: true
+              required:
+                - name
+      responses:
+        "200":
+          description: label updated
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/labels/list_groups:
+    get:
+      summary: list the label groups of the workspace
+      operationId: listLabelGroups
+      tags:
+        - label
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: label group list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LabelGroup"
+
+  /w/{workspace}/labels/create_group:
+    post:
+      summary: create a label group
+      operationId: createLabelGroup
+      tags:
+        - label
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        description: new label group
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                color:
+                  $ref: "#/components/schemas/LabelColor"
+              required:
+                - name
+      responses:
+        "201":
+          description: label group created
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/labels/update_group:
+    post:
+      summary: rename a label group or change its color
+      operationId: updateLabelGroup
+      tags:
+        - label
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        description: label group changes; a field left out keeps its value
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                new_name:
+                  type: string
+                color:
+                  description: null clears the color
+                  nullable: true
+                  $ref: "#/components/schemas/LabelColor"
+              required:
+                - name
+      responses:
+        "200":
+          description: label group updated
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/labels/delete_group:
+    post:
+      summary: delete a label group; its labels stay, without a group
+      operationId: deleteLabelGroup
+      tags:
+        - label
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        description: label group to delete
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
+      responses:
+        "200":
+          description: label group deleted
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /w/{workspace}/folders/list:
     get:
       summary: list folders
@@ -40137,6 +40301,43 @@ components:
           type: string
         role:
           type: string
+      required:
+        - name
+
+    LabelColor:
+      type: string
+      enum:
+        - yellow
+        - blue
+        - green
+        - purple
+        - pink
+        - orange
+        - red
+        - cyan
+        - lime
+        - gray
+
+    Label:
+      type: object
+      properties:
+        name:
+          type: string
+        color:
+          $ref: '#/components/schemas/LabelColor'
+        group:
+          description: name of the label group the label belongs to
+          type: string
+      required:
+        - name
+
+    LabelGroup:
+      type: object
+      properties:
+        name:
+          type: string
+        color:
+          $ref: '#/components/schemas/LabelColor'
       required:
         - name
 

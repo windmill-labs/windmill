@@ -51,6 +51,8 @@
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import LabelBadge from '$lib/components/common/badge/LabelBadge.svelte'
+	import { labelBadgeColor } from '$lib/components/labels/labelColors'
+	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
 	import TreeViewRoot from '$lib/components/home/TreeViewRoot.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import TreeViewControls from '$lib/components/home/TreeViewControls.svelte'
@@ -772,7 +774,14 @@
 				/>
 				{#if triggerKind !== 'http' && triggerKind !== 'azure' && labels?.length}
 					{#each labels as label (label)}
-						<LabelBadge icon={Tag} title="Label: {label}">{label}</LabelBadge>
+						<LabelBadge
+							color={labelBadgeColor(
+								labelColorOf($labelCache, $operatingWorkspace, label),
+								'subtle'
+							)}
+							icon={Tag}
+							title="Label: {label}">{label}</LabelBadge
+						>
 					{/each}
 				{/if}
 			</div>

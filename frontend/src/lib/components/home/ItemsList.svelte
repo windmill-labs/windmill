@@ -10,6 +10,7 @@
 
 <script lang="ts">
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
+	import { labelCache, labelColorOf } from '$lib/components/labels/labelStore'
 	import { PIPELINE_DRAFT_KIND, pipelineFolderFromBundlePath } from '$lib/pipelinePaths'
 	import { Button, Skeleton } from '$lib/components/common'
 	import {
@@ -2341,6 +2342,7 @@
 					filters={allLabels}
 					queryName="label"
 					color="subtle"
+					colorOf={(l) => labelColorOf($labelCache, $workspaceStore, l)}
 					icon={Tag}
 				/>
 				<div data-clamp-toggle hidden>

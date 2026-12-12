@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE label_settings SET group_name = NULL WHERE workspace_id = $1 AND group_name = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4402dea4c1ea1ed408a84bae7a96006f986fc25d76d40ba67a3fabf10f159e20"
+}

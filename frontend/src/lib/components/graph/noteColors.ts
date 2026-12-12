@@ -105,6 +105,9 @@ export const NOTE_COLORS: Record<NoteColor, NoteColorConfig> = {
 	}
 }
 
+/** The note colors in picker order. */
+export const NOTE_COLOR_LIST: NoteColor[] = Object.values(NoteColor)
+
 // A note renders its text as markdown, and the prose stack sets body, heading and
 // strong colors directly on those elements — which would beat the note color the
 // wrapper only passes down by inheritance, and leave the render mismatched against

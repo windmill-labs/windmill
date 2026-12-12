@@ -17,6 +17,9 @@
 		// Chip look. `icon` is drawn before every chip; unset, the icon follows the value
 		// (user/folder prefix, or the app icon under `resourceType`).
 		color?: BadgeColor
+		// Per-chip color, for filters that carry one of their own (a label's picked color).
+		// Falls back to `color` for a filter it has none for.
+		colorOf?: (filter: string) => BadgeColor | undefined
 		icon?: BadgeIconProps['icon']
 		// Emit the chips as flex items of the parent instead of a row of their own, so several
 		// ListFilters can share one line. The parent owns layout and spacing, so
@@ -32,6 +35,7 @@
 		syncQuery = false,
 		bottomMargin = true,
 		color = 'transparent',
+		colorOf,
 		icon,
 		inline = false
 	}: Props = $props()
@@ -81,7 +85,7 @@
 		{#each filtersAndSelected as filter (filter)}
 			<div data-chip data-selected={filter === selectedFilter ? '' : undefined}>
 				<LabelBadge
-					{color}
+					color={colorOf?.(filter) ?? color}
 					icon={icon ??
 						(resourceType
 							? undefined

@@ -5,11 +5,20 @@
 
 	interface Props {
 		labels: string[] | undefined
+		/** The workspace the labels belong to — not necessarily the one being navigated. */
+		workspace: string | undefined
 		max?: number
 		color?: BadgeColor
 	}
 
-	let { labels, max, color }: Props = $props()
+	let { labels, workspace, max, color }: Props = $props()
 </script>
 
-<LabelList {labels} icon={Folder} titlePrefix="Label inherited from folder" {max} {color} />
+<LabelList
+	{labels}
+	{workspace}
+	icon={Folder}
+	titlePrefix="Label inherited from folder"
+	{max}
+	{color}
+/>

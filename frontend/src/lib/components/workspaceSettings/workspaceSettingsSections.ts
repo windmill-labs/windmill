@@ -7,6 +7,7 @@ export type WorkspaceSectionId =
 	| 'general'
 	| 'users'
 	| 'ai'
+	| 'labels'
 	| 'premium'
 	| 'git_sync'
 	| 'dev_workspace'
@@ -62,6 +63,12 @@ export const WORKSPACE_SETTINGS_SECTION_GROUPS: {
 				label: 'Windmill AI',
 				aiId: 'workspace-settings-ai',
 				aiDescription: 'Windmill AI workspace settings'
+			},
+			{
+				id: 'labels',
+				label: 'Labels',
+				aiId: 'workspace-settings-labels',
+				aiDescription: 'Colors for the labels used across this workspace'
 			},
 			{
 				id: 'premium',
