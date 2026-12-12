@@ -8285,14 +8285,40 @@ async fn audit_log_retention_days() -> i64 {
 /// just a dropped audit row.
 const AUDIT_PARTITION_LOOKAHEAD_DAYS: i64 = 3;
 
+async fn list_audit_partitions(db: &DB) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT c.relname::text \
+         FROM pg_inherits i \
+         JOIN pg_class c ON c.oid = i.inhrelid \
+         WHERE i.inhparent = 'audit_partitioned'::regclass",
+    )
+    .fetch_all(db)
+    .await
+}
+
 async fn manage_audit_partitions(db: &DB, retention_days: i64) {
     let today = chrono::Utc::now().date_naive();
+
+    // Only issue CREATE for partitions that are actually missing. `CREATE TABLE IF NOT
+    // EXISTS` is a no-op when the partition exists, but it is still DDL: logical
+    // replication (e.g. RDS Blue/Green, used for zero-downtime major upgrades) treats
+    // any DDL on the source as fatal, and this loop runs hourly on every server.
+    let existing_before = match list_audit_partitions(db).await {
+        Ok(p) => p.into_iter().collect::<std::collections::HashSet<String>>(),
+        Err(e) => {
+            tracing::error!("Error listing audit partitions: {e:?}");
+            return;
+        }
+    };
 
     // Create partitions for today and the next few days
     for days_ahead in 0..=AUDIT_PARTITION_LOOKAHEAD_DAYS {
         let date = today + chrono::Duration::days(days_ahead);
         let next_date = date + chrono::Duration::days(1);
         let partition_name = format!("audit_{}", date.format("%Y%m%d"));
+        if existing_before.contains(&partition_name) {
+            continue;
+        }
         let quoted_name = format!("\"{}\"", partition_name.replace('"', "\"\""));
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {quoted_name} PARTITION OF audit_partitioned \
@@ -8305,14 +8331,7 @@ async fn manage_audit_partitions(db: &DB, retention_days: i64) {
         }
     }
 
-    let partitions = sqlx::query_scalar::<_, String>(
-        "SELECT c.relname::text \
-         FROM pg_inherits i \
-         JOIN pg_class c ON c.oid = i.inhrelid \
-         WHERE i.inhparent = 'audit_partitioned'::regclass",
-    )
-    .fetch_all(db)
-    .await;
+    let partitions = list_audit_partitions(db).await;
 
     let partitions = match partitions {
         Ok(partitions) => partitions,
