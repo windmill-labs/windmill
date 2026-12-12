@@ -21,3 +21,9 @@ INSERT INTO resource (workspace_id, path, value, description, resource_type, ext
 VALUES ('test-workspace', 'f/secret/cache_target',
         '{"host": "db.internal", "password": "$var:f/secret/db_password"}',
         'Folder-gated resource referencing a folder-gated variable', 'object', '{}', 'test-user');
+
+-- Tokens of this test's own: AUTH_CACHE is process-global and keyed by (workspace, token), so
+-- base.sql's tokens may already be cached with the folders another test's database grants.
+INSERT INTO token (token_hash, token_prefix, email, label, super_admin) VALUES
+  (encode(sha256('RLS_CACHE_TOKEN_2'::bytea), 'hex'), 'RLS_CACHE_', 'test2@windmill.dev', 'rls cache 2', false),
+  (encode(sha256('RLS_CACHE_TOKEN_3'::bytea), 'hex'), 'RLS_CACHE_', 'test3@windmill.dev', 'rls cache 3', false);

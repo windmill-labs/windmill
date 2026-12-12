@@ -554,12 +554,12 @@ async fn test_resource_value_cache_is_identity_scoped(db: Pool<Postgres>) -> any
     };
 
     // test-user-2 has folder access and WARMS the cache.
-    let resp = get("SECRET_TOKEN_2").send().await?;
+    let resp = get("RLS_CACHE_TOKEN_2").send().await?;
     assert_eq!(resp.status(), 200);
     assert!(resp.text().await?.contains("LEAKED_FOLDER_SECRET"));
 
     // test-user-3 has no folder access: must miss the cache and be denied (401), not leak.
-    let resp = get("SECRET_TOKEN_3").send().await?;
+    let resp = get("RLS_CACHE_TOKEN_3").send().await?;
     assert_eq!(resp.status(), 401);
     assert!(!resp.text().await?.contains("LEAKED_FOLDER_SECRET"));
 
