@@ -120,7 +120,7 @@ pub const EMPTY_FILE: &str = "<empty>";
 /// (top-level or under `extra`) with `"[unserializable]"` so the rest survives.
 const ERROR_JSON_JS: &str = r#"function errorJson(e, includeEnv = false) {
     let err;
-    if (e !== null && typeof e === 'object') {
+    if (e !== null && (typeof e === 'object' || typeof e === 'function')) {
         err = { message: e.message, name: e.name, stack: e.stack };
         const extra = {};
         Object.getOwnPropertyNames(e).forEach((key) => {

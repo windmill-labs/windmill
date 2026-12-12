@@ -377,6 +377,7 @@ async fn test_bun_job_non_error_throws(db: Pool<Postgres>) -> anyhow::Result<()>
 
     for (code, expected_msg) in [
         ("export function main() { throw null; }", "null"),
+        ("export function main() { throw undefined; }", "undefined"),
         ("export function main() { throw 'a string'; }", "a string"),
         (
             "export function main() { const e: any = {}; e.message = e; throw e; }",
