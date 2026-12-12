@@ -8303,11 +8303,13 @@ async fn manage_audit_partitions(db: &DB, retention_days: i64) {
     // EXISTS` is a no-op when the partition exists, but it is still DDL: logical
     // replication (e.g. RDS Blue/Green, used for zero-downtime major upgrades) treats
     // any DDL on the source as fatal, and this loop runs hourly on every server.
+    // If listing fails, fall back to attempting every CREATE (the old behavior): a missing
+    // partition breaks audit inserts and logins, which is worse than a no-op DDL.
     let existing_before = match list_audit_partitions(db).await {
         Ok(p) => p.into_iter().collect::<std::collections::HashSet<String>>(),
         Err(e) => {
-            tracing::error!("Error listing audit partitions: {e:?}");
-            return;
+            tracing::error!("Error listing audit partitions, creating all lookahead partitions: {e:?}");
+            std::collections::HashSet::new()
         }
     };
 
