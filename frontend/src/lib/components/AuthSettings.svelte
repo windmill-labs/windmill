@@ -24,7 +24,8 @@
 	import { APP_TO_ICON_COMPONENT } from './icons'
 	import { Check, ExternalLink, Plus, Circle, X } from 'lucide-svelte'
 	import AzureOauthSettings from './AzureOauthSettings.svelte'
-	import { tick } from 'svelte'
+	import { tick, untrack } from 'svelte'
+	import { SvelteSet } from 'svelte/reactivity'
 	import { Popover } from './meltComponents'
 	import SettingsPageHeader from './settings/SettingsPageHeader.svelte'
 	import oauthConnectRegistry from '$oauth_connect_registry'
@@ -136,6 +137,40 @@
 		...windmillBuiltinsWithSandbox.map((n) => `${n}_sandbox`),
 		...windmillBuiltinsTemplated
 	]
+	// Keys the SSO section renders with its own tile. An SSO entry shares its `oauths` key
+	// with the connect list, so one that is not also a connect provider must stay out of
+	// that list: shown there it reads as a broken custom provider, and removing it deletes
+	// the SSO login.
+	const ssoTileKeys = [
+		'authelia',
+		'authentik',
+		'google',
+		'microsoft',
+		'github',
+		'gitlab',
+		'jumpcloud',
+		'okta',
+		'auth0',
+		'keycloak',
+		'slack',
+		'kanidm',
+		'zitadel',
+		'nextcloud',
+		'pocketid'
+	]
+	const ssoOnlyKeys = ssoTileKeys.filter((k) => !windmillBuiltins.includes(k))
+	function hasConnectUrls(entry: any): boolean {
+		const c = entry?.connect_config
+		return !!(c && (c.auth_url || c.token_url))
+	}
+	// SSO-only keys that hold a connect client. Sticky until removed with ✕: deciding from
+	// the live URL fields would unmount the editor while an admin clears a URL to retype it.
+	const connectKeysUnderSso = new SvelteSet<string>()
+	$effect(() => {
+		for (const k of ssoOnlyKeys) {
+			if (hasConnectUrls(oauths?.[k])) untrack(() => connectKeysUnderSso.add(k))
+		}
+	})
 
 	/** Resolve a `<name>_sandbox` key to its parent registry entry (sandbox
 	 * variants inherit the parent's grant_types), matching the connect dialog. */
@@ -263,6 +298,13 @@
 
 	function submitCustomOAuthClient() {
 		const trimmedName = customOAuthName.trim()
+		if (ssoOnlyKeys.includes(trimmedName)) {
+			sendUserToast(
+				`"${trimmedName}" is reserved for the ${trimmedName} SSO login, pick another name`,
+				true
+			)
+			return
+		}
 		if (trimmedName) {
 			createOAuthClient(trimmedName)
 			showCustomOAuthForm = false
@@ -452,7 +494,7 @@
 				<ZitadelSetting bind:value={oauths['zitadel']} />
 				<NextcloudSetting bind:value={oauths['nextcloud']} {baseUrl} />
 				{#each Object.keys(oauths) as k}
-					{#if !['authelia', 'authentik', 'google', 'microsoft', 'github', 'gitlab', 'jumpcloud', 'okta', 'auth0', 'keycloak', 'slack', 'kanidm', 'zitadel', 'nextcloud', 'pocketid'].includes(k) && oauths[k] && 'login_config' in oauths[k]}
+					{#if !ssoTileKeys.includes(k) && oauths[k] && 'login_config' in oauths[k]}
 						{#if oauths[k]}
 							<div class="flex flex-col gap-2 pb-4">
 								<div class="flex flex-row items-center gap-2">
@@ -556,7 +598,7 @@
 			<div class="h-6"></div>
 
 			{#each Object.keys(oauths) as k}
-				{#if oauths[k] && !(oauths[k] && 'login_config' in oauths[k])}
+				{#if oauths[k] && !('login_config' in oauths[k]) && (!ssoOnlyKeys.includes(k) || connectKeysUnderSso.has(k))}
 					<!-- 'teams' is the pre-rename key of ms_teams, kept for rolling upgrades -->
 					{#if !['slack', 'ms_teams', 'teams'].includes(k) && oauths[k]}
 						{@const IconComponent = getOAuthProviderIcon(k) as any}
@@ -583,7 +625,15 @@
 									destructive
 									onclick={() => {
 										if (oauths) {
-											delete oauths[k]
+											if (ssoOnlyKeys.includes(k)) {
+												// The same key is also the SSO login: drop only the connect part.
+												const { connect_config, grant_types, share_client_credentials, ...rest } =
+													oauths[k]
+												oauths[k] = rest
+												connectKeysUnderSso.delete(k)
+											} else {
+												delete oauths[k]
+											}
 											oauths = { ...oauths }
 										}
 									}}

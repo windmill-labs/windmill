@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.908.1](https://github.com/windmill-labs/windmill/compare/v1.908.0...v1.908.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **audit:** skip no-op CREATE for existing audit partitions ([#13125](https://github.com/windmill-labs/windmill/issues/13125)) ([f97a7de](https://github.com/windmill-labs/windmill/commit/f97a7debaea7e9280fe04d5ac86f8de9e252f693))
+* keep SSO-only providers out of the OAuth connect list ([#13123](https://github.com/windmill-labs/windmill/issues/13123)) ([4ffab46](https://github.com/windmill-labs/windmill/commit/4ffab46dd5757877e4fa512c5fd1af13237d9f9c))
+
 ## [1.908.0](https://github.com/windmill-labs/windmill/compare/v1.907.0...v1.908.0) (2026-12-11)
 
 
