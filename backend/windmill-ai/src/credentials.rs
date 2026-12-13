@@ -51,6 +51,10 @@ pub struct ProviderCredentials {
     /// address rather than from anything a user typed, so it skips the private-address check
     /// that guards provider URLs.
     pub windmill_ai_proxy: bool,
+    /// Whether the instance's `AI_HTTP_HEADERS` go with the request: only when the base URL is
+    /// one the instance chose (its AI settings, or a provider's default address), never a URL a
+    /// user wrote into a resource, which would hand those headers to any host.
+    pub instance_headers: bool,
 }
 
 /// The identifiers a Claude Console federation rule needs in a token exchange.

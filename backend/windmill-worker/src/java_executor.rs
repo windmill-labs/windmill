@@ -162,9 +162,10 @@ fn is_requirement_version(s: &str) -> bool {
 }
 
 /// Checks a `//requirements:` line is a dependency for Coursier to resolve and nothing else:
-/// `group:artifact:version` (or Scala's `group::artifact:version`), the version possibly a
-/// range, optionally followed by `,classifier=<c>`, `,type=<t>` or `,ext=<e>`. Repositories
-/// come only from the instance and workspace settings.
+/// `group:artifact:version` (or Scala's `group::artifact:version` and
+/// `group:::artifact:version`), the version possibly a range, optionally followed by
+/// `,classifier=<c>`, `,type=<t>` or `,ext=<e>`. Repositories come only from the instance and
+/// workspace settings.
 fn validate_requirement(line: &str) -> Result<(), Error> {
     // a range's own comma is not an attribute separator
     let coordinate_end = line
@@ -178,7 +179,9 @@ fn validate_requirement(line: &str) -> Result<(), Error> {
     let mut attributes = attributes.split(',').skip(1);
     let parts = coordinate.split(':').collect_vec();
     let (group, artifact, version) = match parts[..] {
-        [group, artifact, version] | [group, "", artifact, version] => (group, artifact, version),
+        [group, artifact, version]
+        | [group, "", artifact, version]
+        | [group, "", "", artifact, version] => (group, artifact, version),
         _ => ("", "", ""),
     };
     let valid = is_coordinate_part(group)
@@ -194,7 +197,8 @@ fn validate_requirement(line: &str) -> Result<(), Error> {
     } else {
         Err(Error::ExecutionErr(format!(
             "invalid requirement `{line}`: expected a Maven coordinate `group:artifact:version` \
-            (or `group::artifact:version`, the version possibly a range such as `[1.0,2.0)`), \
+            (or `group::artifact:version` / `group:::artifact:version`, the version possibly a \
+            range such as `[1.0,2.0)`), \
             optionally followed by `,classifier=<classifier>`, `,type=<type>` or `,ext=<extension>`"
         )))
     }
@@ -377,17 +381,16 @@ pub async fn resolve<'a>(
         // polling loop. That leaves resolution with neither a ping nor a time bound of its own: it
         // needs the heartbeat not to be reaped as a zombie mid-resolution, and the timeout so a
         // wedged registry connection cannot park the job in `running` forever.
-        cmd.kill_on_drop(true);
         let (timeout, ..) = resolve_job_timeout(conn, w_id, *job_id, None).await;
         let _heartbeat = JobPingHeartbeat::start(conn, *job_id, "java lockfile resolution");
-        let output = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| {
+        let output = windmill_common::child_process::output_with_timeout(cmd, timeout)
+            .await?
+            .ok_or_else(|| {
                 Error::ExecutionErr(format!(
                     "resolving the java lockfile timed out after {}s",
                     timeout.as_secs()
                 ))
-            })??;
+            })?;
         // Check if the command was successful
         if output.status.success() {
             String::from_utf8(output.stdout).expect("Failed to convert output to String")
@@ -1512,6 +1515,7 @@ mod tests {
             "org.foo:bar:(,2.0],classifier=c",
             "org.foo:bar:[1.5]",
             "org.typelevel::cats-core:2.10.0",
+            "org.scalameta:::semanticdb-scalac:4.8.15",
         ] {
             assert!(
                 parse_requirements(&code(&format!("//{line}"))).is_ok(),
@@ -1530,7 +1534,6 @@ mod tests {
             "org.foo:bar:1.0,exclude=org.baz:*",
             "org.foo:bar:..",
             "org.foo:-bar:1.0",
-            "org.foo:::bar:1.0",
             "org.foo:bar:[1.0,2.0),url=http://host/bar.jar",
             "org.foo:bar:[..,2.0)",
             "org.foo:bar:[,)",

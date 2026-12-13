@@ -12,7 +12,8 @@ use windmill_types::flows::FlowModule;
 use super::ai_providers::{self, CatalogFor};
 use super::workspace::{
     compact_flow, empty_schema, find_and_replace, finish_draft_write, load_flow, persist_draft,
-    write_base, Persist, FLOW_VALUE_SETTINGS_KEYS,
+    with_flow_wrapper_settings, write_base, Persist, FLOW_VALUE_SETTINGS_KEYS,
+    FLOW_WRAPPER_SETTINGS_KEYS,
 };
 use super::{js_len, non_null, opt_str_arg, pretty, str_arg, truthy, Ctx, ToolResult};
 
@@ -360,7 +361,10 @@ fn validate_settings(flow: &Map<String, Value>) -> Result<(), String> {
             json_type(got)
         )
     };
-    for key in FLOW_VALUE_SETTINGS_KEYS {
+    for key in FLOW_VALUE_SETTINGS_KEYS
+        .iter()
+        .chain(FLOW_WRAPPER_SETTINGS_KEYS)
+    {
         let Some(value) = flow.get(*key) else {
             continue;
         };
@@ -369,15 +373,20 @@ fn validate_settings(flow: &Map<String, Value>) -> Result<(), String> {
             | "preserve_step_tags"
             | "cache_ignore_s3_path"
             | "chat_input_enabled" => ("boolean", value.is_boolean()),
-            "concurrency_key" | "debounce_key" | "skip_expr" | "early_return" => {
+            "tag" | "concurrency_key" | "debounce_key" | "skip_expr" | "early_return" => {
                 ("string", value.is_string())
             }
             "on_concurrency_limit" => (
                 "\"queue\" | \"fail\"",
                 matches!(value.as_str(), Some("queue" | "fail")),
             ),
-            "debounce_args_to_accumulate" => ("array", value.is_array()),
+            "labels" | "debounce_args_to_accumulate" => ("array", value.is_array()),
             "flow_env" => ("record", value.is_object()),
+            // An `i32` on `FlowValue`: a fraction or an overflow would save and fail at deploy.
+            "timeout" => (
+                "integer from 0 to 2147483647",
+                value.as_u64().is_some_and(|n| n <= i32::MAX as u64),
+            ),
             _ => ("number", value.is_number()),
         };
         if !ok {
@@ -682,7 +691,12 @@ fn validate_editable(
     let Value::Object(mut flow) = raw else {
         return Err("Flow JSON must be an object".into());
     };
-    let allowed = || STRUCTURAL_KEYS.iter().chain(FLOW_VALUE_SETTINGS_KEYS);
+    let allowed = || {
+        STRUCTURAL_KEYS
+            .iter()
+            .chain(FLOW_VALUE_SETTINGS_KEYS)
+            .chain(FLOW_WRAPPER_SETTINGS_KEYS)
+    };
     // An unknown key is refused rather than dropped: the patch that added it would
     // otherwise report success for an edit that never lands on the flow.
     let unknown: Vec<&str> = flow
@@ -736,12 +750,30 @@ fn validate_editable(
     }
     editable.insert("groups".into(), groups);
     editable.insert("notes".into(), notes);
-    for key in FLOW_VALUE_SETTINGS_KEYS {
+    for key in FLOW_VALUE_SETTINGS_KEYS
+        .iter()
+        .chain(FLOW_WRAPPER_SETTINGS_KEYS)
+    {
         if let Some(setting) = flow.shift_remove(*key) {
             editable.insert((*key).into(), setting);
         }
     }
     Ok(editable)
+}
+
+/// The patched view states the flow's whole set of wrapper settings: a key it no longer has
+/// is removed from the flow. Removed labels become `[]`: the flow update keeps the deployed
+/// labels when a deploy sends none.
+fn apply_wrapper_settings(flow: &mut Map<String, Value>, editable: &Map<String, Value>) {
+    for key in FLOW_WRAPPER_SETTINGS_KEYS {
+        match non_null(editable.get(*key)) {
+            Some(setting) => flow.insert((*key).into(), setting.clone()),
+            None if *key == "labels" && non_null(flow.get(*key)).is_some() => {
+                flow.insert((*key).into(), json!([]))
+            }
+            None => flow.shift_remove(*key),
+        };
+    }
 }
 
 struct FlowWrite<'a> {
@@ -751,6 +783,9 @@ struct FlowWrite<'a> {
     value: Map<String, Value>,
     schema: Option<Value>,
     groups: Option<Value>,
+    /// The settings stored beside the value, each set or, when absent, removed. `None` keeps
+    /// the flow's own.
+    wrapper: Option<Map<String, Value>>,
     /// Keep the fields of the current flow value that `value` cannot express.
     preserve_base_settings: bool,
     /// Name the inline scripts left without a body in the result.
@@ -788,7 +823,7 @@ async fn write_flow_draft(ctx: &Ctx<'_>, write: FlowWrite<'_>) -> ToolResult {
     } else {
         Vec::new()
     };
-    let draft = match base_flow {
+    let mut draft = match base_flow {
         Some(mut flow) => {
             flow.insert("path".into(), json!(path));
             if let Some(summary) = write.summary {
@@ -815,6 +850,9 @@ async fn write_flow_draft(ctx: &Ctx<'_>, write: FlowWrite<'_>) -> ToolResult {
             "extra_perms": {},
         }),
     };
+    if let (Some(wrapper), Some(flow)) = (&write.wrapper, draft.as_object_mut()) {
+        apply_wrapper_settings(flow, wrapper);
+    }
     let persisted = persist_draft(
         ctx,
         "flow",
@@ -898,6 +936,7 @@ async fn write_flow(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             value: editable,
             schema,
             groups,
+            wrapper: None,
             preserve_base_settings: true,
             warn_empty_scripts: true,
             force: args.get("override").and_then(Value::as_bool) == Some(true),
@@ -920,10 +959,11 @@ fn with_provider_warnings(ctx: &Ctx<'_>, written: String, warnings: &[String]) -
 async fn patch_flow_json(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     let path = str_arg(args, "path")?;
     let base = load_flow(ctx, path).await?;
-    let (compact, scripts) = compact_flow(
+    let (mut compact, scripts) = compact_flow(
         base.flow.get("value").unwrap_or(&Value::Null),
         base.flow.get("schema"),
     );
+    with_flow_wrapper_settings(&mut compact, &base.flow);
     let updated = find_and_replace(
         &compact.to_string(),
         str_arg(args, "old_string")?,
@@ -951,6 +991,7 @@ async fn patch_flow_json(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             value,
             schema: non_null(editable.get("schema")).cloned(),
             groups: non_null(editable.get("groups")).cloned(),
+            wrapper: Some(editable),
             preserve_base_settings: false,
             warn_empty_scripts: true,
             force: false,
@@ -1020,6 +1061,7 @@ async fn set_flow_module_code(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             value: apply_editable(base.flow.get("value"), &editable, &scripts),
             schema: non_null(base.flow.get("schema")).cloned(),
             groups: non_null(base.flow.get("groups")).cloned(),
+            wrapper: None,
             preserve_base_settings: false,
             warn_empty_scripts: false,
             force: false,
@@ -1193,5 +1235,46 @@ mod tests {
         assert_eq!(notes[1]["color"], "red");
         assert_eq!(notes[1]["position"], json!({ "x": 5, "y": 6 }));
         assert_eq!(notes[2]["position"], json!({ "x": -375, "y": 90 }));
+    }
+
+    #[test]
+    fn a_patched_view_sets_and_removes_the_flow_tag_and_labels() {
+        let view = |extra: Value| {
+            let mut view = json!({ "modules": [] });
+            view.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_editable(view, None, &mut vec![])
+        };
+        let editable = view(json!({ "tag": "gpu", "labels": ["billing"], "timeout": 60 })).unwrap();
+        let mut flow = json!({ "path": "f/a/b", "tag": "old", "labels": ["x"] })
+            .as_object()
+            .cloned()
+            .unwrap();
+        apply_wrapper_settings(&mut flow, &editable);
+        assert_eq!(flow["tag"], "gpu");
+        assert_eq!(flow["labels"], json!(["billing"]));
+        // `timeout` is a value setting, applied onto the value rather than the flow.
+        assert!(flow.get("timeout").is_none());
+        assert_eq!(
+            apply_editable(None, &editable, &HashMap::new())["timeout"],
+            60
+        );
+
+        apply_wrapper_settings(&mut flow, &view(json!({})).unwrap());
+        assert!(flow.get("tag").is_none());
+        assert_eq!(flow["labels"], json!([]));
+
+        assert_eq!(
+            view(json!({ "tag": 1 })).unwrap_err(),
+            "Invalid flow setting tag: Invalid input: expected string, received number"
+        );
+        for timeout in [json!(0.5), json!(2147483648_u64), json!(-1)] {
+            assert!(view(json!({ "timeout": timeout })).is_err(), "{timeout}");
+        }
+        assert_eq!(
+            view(json!({ "labels": [1] })).unwrap_err(),
+            "Invalid flow setting labels.0: Invalid input: expected string, received number"
+        );
     }
 }

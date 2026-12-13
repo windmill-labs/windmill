@@ -250,7 +250,7 @@ fn resource_matches_pattern(scope_resource: &str, accepted_resource: &str) -> bo
 
         // If the resource is longer, the next character must be '/' for a valid match
         // This prevents "u/user" from matching "u/use/*"
-        resource.chars().nth(prefix.len()) == Some('/')
+        resource.as_bytes().get(prefix.len()) == Some(&b'/')
     };
 
     // Check if either resource is a wildcard pattern and matches the other
@@ -718,6 +718,79 @@ mod job_token_scopes_tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn subtree_grant_with_non_ascii_segment_covers_only_its_children() {
+        assert!(resource_matches_pattern("f/café/*", "f/café/x"));
+        assert!(resource_matches_pattern("f/café/*", "f/café"));
+        assert!(!resource_matches_pattern("f/café/*", "f/caféx/y"));
+        assert!(!resource_matches_pattern("f/café/*", "f/cafés"));
+    }
+
+    #[test]
+    fn subtree_grants_on_ascii_paths_match_as_with_a_char_index() {
+        // The boundary check as it was written with a char index, which reads the same byte
+        // as `as_bytes` on ASCII input.
+        fn char_indexed(scope_resource: &str, accepted_resource: &str) -> bool {
+            let m = |pattern: &str, resource: &str| {
+                pattern.ends_with("/*") && {
+                    let prefix = &pattern[..pattern.len() - 2];
+                    resource.starts_with(prefix)
+                        && (resource.len() == prefix.len()
+                            || resource.chars().nth(prefix.len()) == Some('/'))
+                }
+            };
+            scope_resource == accepted_resource
+                || m(scope_resource, accepted_resource)
+                || m(accepted_resource, scope_resource)
+        }
+        let paths = [
+            "*",
+            "/*",
+            "",
+            "a",
+            "f/a/*",
+            "f/a/b",
+            "f/a",
+            "f/ab",
+            "f/ab/c",
+            "f/folder/*",
+            "f/folder",
+            "f/folder/x",
+            "f/folder/x/y",
+            "f/folders/x",
+            "f/team/*",
+            "f/served/*",
+            "f/served/etl",
+            "f/served_not/etl",
+            "f/other/etl",
+            "u/admin/script",
+            "u/admin/script1",
+            "u/admin/*",
+            "u/svc/kill_me",
+            "u/svc/report",
+            "u/user",
+            "u/use/*",
+            "u/user/*",
+            "u/user/x",
+            "u/*",
+            "path1",
+            "path2",
+            "f/a/b/*",
+            "f/a/b/c",
+            "f//x",
+            "f/*/*",
+        ];
+        for s in paths {
+            for a in paths {
+                assert_eq!(
+                    resource_matches_pattern(s, a),
+                    char_indexed(s, a),
+                    "{s:?} vs {a:?}"
+                );
+            }
+        }
     }
 
     #[test]

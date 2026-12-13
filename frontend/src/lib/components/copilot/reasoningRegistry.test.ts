@@ -204,18 +204,40 @@ describe('supportsReasoning (static registry)', () => {
 		})
 	})
 
-	// `customai` fronts any OpenAI-compatible endpoint, so `supported: false` there is an
-	// absence of rules rather than a fact about the model. A caller that shows the reader
-	// "this model cannot think" has to tell the two apart.
-	it('admits when it has no rules for the provider at all', () => {
+	// `customai` fronts any OpenAI-compatible endpoint, so without the resource's own levels
+	// the standard tokens are a guess. A caller that shows the reader what a model can do has
+	// to tell the two apart.
+	it('guesses the standard levels for a Custom AI model its resource says nothing about', () => {
 		expect(getReasoningCapability('customai', 'deepseek-r1')).toEqual({
-			supported: false,
-			levels: [],
-			canDisable: false,
+			supported: true,
+			levels: ['low', 'medium', 'high'],
+			canDisable: true,
 			known: false
 		})
 		expect(getReasoningCapability('openai', 'gpt-4o').known).toBe(true)
 		expect(getReasoningCapability('anthropic', 'claude-sonnet-5').known).toBe(true)
+	})
+	it("offers the levels a Custom AI resource's request_overrides translates", () => {
+		const declared = { '*': ['high', 'max', 'none', 'low'], qwen: null }
+		expect(getReasoningCapability('customai', 'glm', declared)).toEqual({
+			supported: true,
+			levels: ['low', 'high', 'max'],
+			canDisable: true,
+			known: true
+		})
+		// A model's own entry hides `*`, as it does when the server applies the overrides.
+		expect(getReasoningCapability('customai', 'qwen', declared).known).toBe(false)
+		expect(getReasoningCapability('customai', 'glm', { '*': ['none'] })).toEqual({
+			supported: true,
+			levels: [],
+			canDisable: true,
+			known: true
+		})
+		// Reasoning stays off until picked: the endpoint may reject `reasoning_effort`.
+		expect(resolveEffectiveReasoning({ provider: 'customai', model: 'glm' })).toBeUndefined()
+		expect(
+			resolveRequestReasoning({ provider: 'customai', model: 'glm', reasoning: REASONING_OFF })
+		).toBe('none')
 	})
 	it('only offers off where the model can truly disable thinking', () => {
 		// Gemini Pro enforces a thinking floor — no off option.

@@ -6001,6 +6001,9 @@ struct WaitingApproval {
     flow_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step_summary: Option<String>,
+    /// The approval step's id in `job_id`'s flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_id: Option<String>,
     started_by: String,
     created_at: chrono::DateTime<chrono::Utc>,
     approvals: i64,
@@ -6248,8 +6251,14 @@ async fn list_nested_approvals(
     Ok(Json(NestedApprovals { approvals, more }))
 }
 
-/// The runs waiting on an approval step set to show on Home that the caller can approve, by the
-/// same check the resume boundary runs. A step that names no groups of approvers is listed only
+#[derive(Deserialize)]
+struct WaitingApprovalsQuery {
+    /// Also list the steps not set to show on Home.
+    all: Option<bool>,
+}
+
+/// The runs waiting on an approval step set to show on Home (any approval step with `all`) that
+/// the caller can approve, by the same check the resume boundary runs. A step that names no groups of approvers is listed only
 /// to those who can read its run, or every member would learn the names of flows they have no
 /// access to.
 async fn list_waiting_approvals(
@@ -6257,6 +6266,7 @@ async fn list_waiting_approvals(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
+    Query(query): Query<WaitingApprovalsQuery>,
 ) -> error::Result<Json<WaitingApprovals>> {
     // A token confined to some tags reads no job outside them, here as in every job read.
     let scope_tags =
@@ -6273,6 +6283,7 @@ async fn list_waiting_approvals(
                NULLIF(f.summary, '') AS flow_summary,
                s.flow_status->'approval_conditions' AS approval_conditions,
                NULLIF(w.m->'home'->>'step_summary', '') AS step_summary,
+               s.flow_status->'modules'->((s.flow_status->>'step')::int - 1)->>'id' AS step_id,
                COALESCE((w.m->>'count')::bigint, 1) AS "required_approvals!",
                -- Counted as the worker counts them: those sent to the approval step's job,
                -- plus those sent to the flow itself.
@@ -6289,15 +6300,16 @@ async fn list_waiting_approvals(
             ON f.workspace_id = j.workspace_id
            AND f.path = COALESCE(rj.runnable_path, j.runnable_path)
         -- The step waiting on the approval, which the worker marks `home` when the approval
-        -- step has `show_on_home`: only those are listed, since many approvals are announced
+        -- step has `show_on_home`: Home lists only those, since many approvals are announced
         -- elsewhere (a resume link sent to a chat) and every admin and owner could give them.
+        -- `all` is for a caller asking for every approval it can give.
         CROSS JOIN LATERAL (
             SELECT s.flow_status->'modules'->((s.flow_status->>'step')::int) AS m
         ) w
         WHERE q.workspace_id = $1
           AND q.suspend > 0
           AND w.m->>'type' = 'WaitingForEvents'
-          AND w.m->'home' IS NOT NULL
+          AND ($5 OR w.m->'home' IS NOT NULL)
           AND ($4::text[] IS NULL OR j.tag = ANY($4))
         ORDER BY j.created_at DESC
         LIMIT $3
@@ -6306,6 +6318,7 @@ async fn list_waiting_approvals(
         &authed.username,
         WAITING_APPROVALS_SCAN,
         scope_tags.as_deref(),
+        query.all.unwrap_or(false),
     )
     .fetch_all(&db)
     .await?;
@@ -6344,6 +6357,7 @@ async fn list_waiting_approvals(
             flow_path: r.flow_path,
             flow_summary: r.flow_summary,
             step_summary: r.step_summary,
+            step_id: r.step_id,
             started_by: r.created_by,
             created_at: r.created_at,
             approvals: r.approvals,
@@ -7064,7 +7078,7 @@ async fn get_suspended_flow_info<'c>(
         )
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("parent flow job not found"))?;
+        .ok_or_else(|| Error::NotFound(format!("Job {job_id} is not waiting to be resumed")))?;
 
     // Try to extract step job_id from FlowStatus modules (classic flow path)
     let step_job_id = flow
@@ -8244,7 +8258,7 @@ pub async fn run_flow_by_path(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let (args, trigger_metadata) = match get_args_and_trigger_metadata(
         &db,
@@ -8288,7 +8302,7 @@ pub async fn run_flow_by_version(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let args = args
         .to_args_from_runnable(
             &authed,
@@ -8653,8 +8667,14 @@ pub async fn restart_flow(
             "a token scoped to {flow_path} cannot restart a flow preview"
         )));
     }
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let mut run_query = run_query;
+    if completed_job.kind != JobKind::FlowPreview {
+        // A restart runs as its caller, never as the flow's on-behalf-of identity.
+        let runner_only = flow_runner_only(&db, &w_id, &flow_path).await?;
+        let as_other = restricted_caller(&authed);
+        apply_deployed_visibility(&authed, runner_only, as_other, &mut run_query)?;
+    }
     drop_unclaimable_run_lineage(&db, &w_id, &mut run_query, &authed).await?;
     // A restarted flow preview reruns the value its request supplied, while a flow preview
     // under a parent is read (by job provenance) as that parent's own definition.
@@ -8751,7 +8771,7 @@ pub async fn run_script_by_path(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let (args, trigger_metadata) = match get_args_and_trigger_metadata(
         &db,
@@ -8806,6 +8826,10 @@ pub async fn get_args_and_trigger_metadata(
     args: RawWebhookArgs,
 ) -> error::Result<WebhookRun> {
     use windmill_common::triggers::TriggerMetadata;
+
+    // Before the native-trigger branch, whose prepared args skip the ordinary conversion.
+    args::refuse_preprocessor_skip(authed, db, w_id, &runnable_id, run_query.skip_preprocessor)
+        .await?;
 
     // Build trigger metadata if this is a native trigger request
     #[cfg(feature = "native_trigger")]
@@ -9298,13 +9322,14 @@ pub async fn run_wait_result_job_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let script_path = script.path();
-    let runnable_id = cross_site.script_runnable(&script)?;
+    let runnable_id = RunnableId::from_ref(&script);
     check_scopes(&authed, || format!("jobs:run:scripts:{script_path}"))?;
 
     if method == http::Method::HEAD {
@@ -9317,7 +9342,13 @@ pub async fn run_wait_result_job_by_path_get(
     args.body = args::Body::HashMap(payload_as_args);
 
     let args = args
-        .to_args_from_runnable(&db, &w_id, runnable_id, run_query.skip_preprocessor)
+        .to_args_from_runnable(
+            &authed,
+            &db,
+            &w_id,
+            runnable_id,
+            run_query.skip_preprocessor,
+        )
         .await?;
 
     check_queue_too_long(&db, QUEUE_LIMIT_WAIT_RESULT.or(run_query.queue_limit)).await?;
@@ -9412,6 +9443,7 @@ pub async fn run_wait_result_job_by_path_get(
 }
 
 pub async fn run_wait_result_flow_by_path_get(
+    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -9420,9 +9452,10 @@ pub async fn run_wait_result_flow_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let path = flow.path();
@@ -9438,6 +9471,7 @@ pub async fn run_wait_result_flow_by_path_get(
 
     let args = args
         .to_args_from_runnable(
+            &authed,
             &db,
             &w_id,
             RunnableId::from_ref(&flow),
@@ -9468,7 +9502,7 @@ pub async fn run_wait_result_script_by_path(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let script = RunnableRef::from_path(&script_path.0, false)?;
     let path = script.path();
@@ -9607,7 +9641,7 @@ pub async fn run_wait_result_script_by_hash(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let args = args
         .to_args_from_runnable(
@@ -9752,7 +9786,7 @@ pub async fn run_wait_result_flow_by_path(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let flow = RunnableRef::from_path(&flow_path.0, true)?;
     let path = flow.path();
@@ -9782,6 +9816,7 @@ pub async fn run_wait_result_flow_by_path(
 }
 
 pub async fn stream_flow_by_path(
+    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9790,6 +9825,7 @@ pub async fn stream_flow_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -9804,6 +9840,7 @@ pub async fn stream_flow_by_path(
 }
 
 pub async fn stream_flow_by_version(
+    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9812,6 +9849,7 @@ pub async fn stream_flow_by_version(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -9835,8 +9873,8 @@ pub async fn stream_script_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    let runnable_id =
-        cross_site.script_runnable(&RunnableRef::from_path(&script_path.0, false)?)?;
+    cross_site.check()?;
+    let runnable_id = RunnableId::from_ref(&RunnableRef::from_path(&script_path.0, false)?);
     stream_job(
         authed,
         db,
@@ -9851,6 +9889,7 @@ pub async fn stream_script_by_path(
 }
 
 pub async fn stream_script_by_hash(
+    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9859,6 +9898,7 @@ pub async fn stream_script_by_hash(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -9882,7 +9922,7 @@ pub async fn stream_job(
     run_query: RunJobQuery,
     is_get: bool,
 ) -> error::Result<Response> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     if run_query.retry.is_some() {
         return Err(error::Error::BadRequest(
             "retry is only supported when running a script asynchronously".to_string(),
@@ -9895,7 +9935,13 @@ pub async fn stream_job(
         args.body = args::Body::HashMap(payload_as_args);
 
         let args = args
-            .to_args_from_runnable(&db, &w_id, runnable_id.clone(), run_query.skip_preprocessor)
+            .to_args_from_runnable(
+                &authed,
+                &db,
+                &w_id,
+                runnable_id.clone(),
+                run_query.skip_preprocessor,
+            )
             .await?;
         args
     } else {
@@ -10049,6 +10095,7 @@ pub async fn run_wait_result_flow_by_path_internal(
 }
 
 pub async fn run_wait_result_flow_by_version_get(
+    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -10057,9 +10104,10 @@ pub async fn run_wait_result_flow_by_version_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
+    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let userdb_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
     let flow_path = get_flow_path_for_version_authed(&userdb_authed, &db, version, &w_id).await?;
@@ -10077,6 +10125,7 @@ pub async fn run_wait_result_flow_by_version_get(
 
     let args = args
         .to_args_from_runnable(
+            &authed,
             &db,
             &w_id,
             RunnableId::from_flow_version(version),
@@ -10112,7 +10161,7 @@ pub async fn run_wait_result_flow_by_version(
 ) -> error::Result<Response> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
 
     let userdb_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
     let flow_path = get_flow_path_for_version_authed(&userdb_authed, &db, version, &w_id).await?;
@@ -11821,7 +11870,7 @@ async fn run_dynamic_select(
                     user_db.clone(),
                     w_id.clone(),
                     &RunnableRef::from_path(&path, false)?,
-                    run_query.clone(),
+                    RunJobQuery { dynamic_select: true, ..run_query.clone() },
                     push_args,
                     None,
                 )
@@ -12001,7 +12050,7 @@ pub async fn run_job_by_hash(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<(StatusCode, String)> {
-    let run_query = caller_run_query(&authed, run_query);
+    let run_query = caller_run_query(&authed, run_query)?;
     let args = args
         .to_args_from_runnable(
             &authed,

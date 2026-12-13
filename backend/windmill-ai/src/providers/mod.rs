@@ -532,6 +532,7 @@ mod parity_tests {
             custom_headers: HashMap::new(),
             request_overrides: Default::default(),
             windmill_ai_proxy: false,
+            instance_headers: true,
         }
     }
 

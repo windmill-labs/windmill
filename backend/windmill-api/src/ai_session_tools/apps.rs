@@ -7,10 +7,12 @@ use std::sync::LazyLock;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::deploy::exposure_note;
 use super::runs::{finish_run, run_tool, start_run, Resolved, RunTarget};
 use super::workspace::{
-    api_message, app_source_to_draft_value, deployed_item_exists, find_and_replace, get_deployed,
-    get_draft, item_exists, normalize_app_draft, persist_draft, Persist,
+    api_message, app_source_to_draft_value, deployed_execution_mode, deployed_item_exists,
+    find_and_replace, get_deployed, get_draft, item_exists, normalize_app_draft, path_enc,
+    persist_draft, Persist,
 };
 use super::{
     bool_arg, js_head, js_len, matches_glob, opt_str_arg, pretty, put, str_arg, truthy, Ctx,
@@ -27,6 +29,7 @@ pub(super) const TOOLS: &[&str] = &[
     "write_app_runnable",
     "delete_app_runnable",
     "test_run_app_runnable",
+    "set_app_access",
 ];
 
 pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
@@ -40,11 +43,59 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
         "write_app_runnable" => write_app_runnable(ctx, args).await,
         "delete_app_runnable" => delete_app_runnable(ctx, args).await,
         "test_run_app_runnable" => test_run_app_runnable(ctx, args).await,
+        "set_app_access" => set_app_access(ctx, args).await,
         _ => unreachable!("{name} is not a apps tool"),
     }
 }
 
 const GENERATED_FILE: &str = "/wmill.d.ts";
+
+const ACCESS_MODES: &[&str] = &["publisher", "guest", "anonymous"];
+
+/// Changes who can open a deployed app, as its Share dialog does: the mode is sent alone, so the
+/// server applies it under the row lock a deploy takes and keeps the app's draft.
+async fn set_app_access(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let path = str_arg(args, "path")?;
+    let access = str_arg(args, "access")?;
+    if !ACCESS_MODES.contains(&access) {
+        return Err(format!(
+            "Invalid access \"{access}\": expected one of {}.",
+            ACCESS_MODES.join(", ")
+        ));
+    }
+    if !item_exists(ctx, "app", None, path).await? {
+        return Err(format!(
+            "App \"{path}\" is not deployed. A new app takes the access the user picks on the deploy card."
+        ));
+    }
+    let current = deployed_execution_mode(ctx, path).await?;
+    // `viewer` is members-only too, and the Share dialog shows it as such.
+    let current_access = match current.as_ref().and_then(Value::as_str) {
+        Some(mode @ ("guest" | "anonymous")) => mode,
+        _ => "publisher",
+    };
+    if current_access == access {
+        return Ok(json!({
+            "success": true,
+            "message": format!("App \"{path}\" already has access \"{access}\": nothing changed."),
+        })
+        .to_string());
+    }
+    ctx.post(
+        &ctx.ws(&format!("apps/update/{}", path_enc(path))),
+        json!({ "execution_mode": access, "skip_draft_deletion": true }),
+    )
+    .await
+    .map_err(|e| api_message(&e).to_string())?;
+    let stored = deployed_execution_mode(ctx, path).await.ok().flatten();
+    let mut message =
+        format!("Who can open app \"{path}\" changed from \"{current_access}\" to \"{access}\".");
+    if let Some(note) = exposure_note(ctx, stored.as_ref()).await {
+        message = format!("{message} {note}");
+    }
+    ctx.status(format!("Changed who can open app \"{path}\" to {access}"));
+    Ok(json!({ "success": true, "message": message }).to_string())
+}
 
 const READ_DEFAULT_LINE_LIMIT: i64 = 1500;
 const READ_CHAR_BUDGET: usize = 50_000;

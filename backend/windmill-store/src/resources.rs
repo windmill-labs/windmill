@@ -16,6 +16,7 @@ use windmill_api_auth::{
     require_super_admin_email, ApiAuthed, Tokened,
 };
 use windmill_common::db::DB;
+use windmill_common::jobs::HubNaming;
 use windmill_common::per_minute_counter::PerMinuteCounter;
 use windmill_common::scopes::ScopeDefinition;
 use windmill_common::ssrf::{
@@ -1332,18 +1333,25 @@ async fn create_resource(
     }
     let authed = maybe_refresh_folders(&resource.path, &w_id, authed, &db).await;
 
-    authorize_azure_devops_reference(
+    let parsed_value = resource
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        resource
-            .value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        &resource.path,
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
+    let hub = if resource.value.is_some() && resource.resource_type == "ai_agent" {
+        agent_hub_naming(&authed, &db, &w_id, parsed_value.as_ref()).await?
+    } else {
+        HubNaming::ANY
+    };
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1365,36 +1373,12 @@ async fn create_resource(
             &res_value,
             resource.preserve_on_behalf_of.unwrap_or(false),
             true,
+            &hub,
         )
         .await?;
     }
     let raw_json = sqlx::types::Json(res_value.as_ref());
 
-    if resource.path.starts_with("f/app_themes/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_themes', 'App Themes', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    } else if resource.path.starts_with("f/app_custom/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_custom', 'App Custom Components', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    } else if resource.path.starts_with("f/app_groups/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_groups', 'App Groups', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    }
     if update_if_exists {
         sqlx::query!(
             "INSERT INTO resource
@@ -1483,6 +1467,65 @@ async fn create_resource(
     }
     tx.commit().await?;
 
+    let app_folder = [
+        ("f/app_themes/", "app_themes", "App Themes"),
+        ("f/app_custom/", "app_custom", "App Custom Components"),
+        ("f/app_groups/", "app_groups", "App Groups"),
+    ]
+    .into_iter()
+    .find(|(prefix, _, _)| resource.path.starts_with(prefix));
+    if let Some((_, name, display_name)) = app_folder {
+        // An existing folder of that name is brought back to no owners and read for `g/all`;
+        // read grants an admin gave other groups are kept, anything that grants write is not.
+        // It runs after the commit so a write the caller is refused leaves the folder untouched.
+        let reset = sqlx::query!(
+            "WITH prev AS (SELECT owners, extra_perms FROM folder WHERE workspace_id = $1 AND name = $2)
+             INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at)
+             VALUES ($1, $2, $3, ARRAY[]::TEXT[], '{\"g/all\": false}', $4, now())
+             ON CONFLICT (workspace_id, name) DO UPDATE SET
+                 owners = EXCLUDED.owners,
+                 extra_perms = COALESCE(
+                     (SELECT jsonb_object_agg(k, v) FROM jsonb_each(folder.extra_perms) AS e(k, v)
+                      WHERE starts_with(k, 'g/') AND v = 'false'::jsonb),
+                     '{}'::jsonb
+                 ) || EXCLUDED.extra_perms
+             RETURNING (SELECT owners FROM prev) AS \"prev_owners?\",
+                       (SELECT extra_perms FROM prev) AS \"prev_extra_perms?\",
+                       owners, extra_perms",
+            w_id,
+            name,
+            display_name,
+            authed.username,
+        )
+        .fetch_one(&db)
+        .await?;
+        if let (Some(prev_owners), Some(prev_extra_perms)) =
+            (reset.prev_owners, reset.prev_extra_perms)
+        {
+            if prev_owners != reset.owners || prev_extra_perms != reset.extra_perms {
+                let prev_owners = prev_owners.join(",");
+                let prev_extra_perms = prev_extra_perms.to_string();
+                audit_log(
+                    &db,
+                    &authed,
+                    "folder.update",
+                    ActionKind::Update,
+                    &w_id,
+                    Some(name),
+                    Some(
+                        [
+                            ("reset_to_product_defaults", "true"),
+                            ("previous_owners", prev_owners.as_str()),
+                            ("previous_extra_perms", prev_extra_perms.as_str()),
+                        ]
+                        .into(),
+                    ),
+                )
+                .await?;
+            }
+        }
+    }
+
     handle_deployment_metadata(
         &authed.email,
         &authed.username,
@@ -1504,11 +1547,9 @@ async fn create_resource(
     if !q.skip_ci_tests {
         let db2 = db.clone();
         let path2 = resource.path.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id, &path2, "resource", &email2, &username2,
+                &db2, &w_id, &path2, "resource",
             )
             .await
             {
@@ -2194,6 +2235,13 @@ async fn update_resource(
     if let Some(nrt) = ns.resource_type.as_deref() {
         check_proper_type_name(nrt)?;
     }
+    // An agent's value, identity and Hub tools included, is resolved from the value the request
+    // carries. Refused before anything is written: a rename moves a linked external secret first.
+    if ns.value.is_none() && ns.resource_type.as_deref() == Some("ai_agent") {
+        return Err(Error::BadRequest(
+            "Send the value when setting a resource's type to ai_agent".to_string(),
+        ));
+    }
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -2224,17 +2272,21 @@ async fn update_resource(
     sqlb.returning("path");
     let authed = maybe_refresh_folders(path, &w_id, authed, &db).await;
 
-    authorize_azure_devops_reference(
+    let parsed_value = ns
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        ns.value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        ns.path.as_deref().unwrap_or(path),
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
+    let hub = agent_hub_naming(&authed, &db, &w_id, parsed_value.as_ref()).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2347,30 +2399,15 @@ async fn update_resource(
     }
 
     lock_resource_row(&mut tx, &w_id, path).await?;
-    let current = sqlx::query!(
-        "SELECT resource_type, value AS \"value: sqlx::types::Json<Box<RawValue>>\"
-         FROM resource WHERE workspace_id = $1 AND path = $2",
+    let current = sqlx::query_scalar!(
+        "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2",
         &w_id,
         path
     )
     .fetch_optional(&mut *tx)
     .await?;
-    let resource_type = ns
-        .resource_type
-        .clone()
-        .or_else(|| current.as_ref().map(|c| c.resource_type.clone()));
-    // Retyping a resource into an agent makes its value an agent's, identity included, so it is
-    // resolved as a written one is.
-    let retyped = ns.resource_type.as_deref() == Some("ai_agent")
-        && current
-            .as_ref()
-            .is_some_and(|c| c.resource_type != "ai_agent");
-    let nvalue = match &ns.value {
-        Some(v) => Some(v.clone()),
-        None if retyped => current.and_then(|c| c.value).map(|v| v.0),
-        None => None,
-    };
-    if let Some(nvalue) = nvalue {
+    let resource_type = ns.resource_type.or(current);
+    if let Some(nvalue) = ns.value.clone() {
         let nvalue = if resource_type.as_deref() == Some("ai_agent") {
             resolve_agent_raw_value(
                 &mut tx,
@@ -2381,6 +2418,7 @@ async fn update_resource(
                 &nvalue,
                 ns.preserve_on_behalf_of.unwrap_or(false),
                 false,
+                &hub,
             )
             .await?
         } else {
@@ -2516,11 +2554,9 @@ async fn update_resource(
     if !ci.skip_ci_tests {
         let db2 = db.clone();
         let npath2 = npath.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id, &npath2, "resource", &email2, &username2,
+                &db2, &w_id, &npath2, "resource",
             )
             .await
             {
@@ -2579,9 +2615,11 @@ async fn resolve_agent_on_behalf_of(
     value: &mut serde_json::Value,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<()> {
     if authed.is_operator {
-        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id).await?;
+        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id, hub)
+            .await?;
     }
     let Some(obj) = value.as_object_mut() else {
         return Ok(());
@@ -2660,6 +2698,22 @@ async fn lock_resource_row(
     Ok(())
 }
 
+/// What `resolve_agent_on_behalf_of` checks an operator's agent against, resolved before the
+/// write's transaction from the value it will write.
+async fn agent_hub_naming(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<HubNaming> {
+    match value {
+        Some(value) if authed.is_operator => {
+            windmill_api_auth::composed::resolve_agent_hub_naming(value, authed, db, w_id).await
+        }
+        _ => Ok(HubNaming::ANY),
+    }
+}
+
 /// `resolve_agent_on_behalf_of` on a value as the request carried it.
 async fn resolve_agent_raw_value(
     tx: &mut Transaction<'_, Postgres>,
@@ -2670,9 +2724,21 @@ async fn resolve_agent_raw_value(
     value: &RawValue,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<Box<RawValue>> {
     let mut parsed: serde_json::Value = serde_json::from_str(value.get())?;
-    resolve_agent_on_behalf_of(tx, authed, db, w_id, path, &mut parsed, preserve, created).await?;
+    resolve_agent_on_behalf_of(
+        tx,
+        authed,
+        db,
+        w_id,
+        path,
+        &mut parsed,
+        preserve,
+        created,
+        hub,
+    )
+    .await?;
     Ok(serde_json::value::to_raw_value(&parsed)?)
 }
 
@@ -2690,7 +2756,9 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
+    authorize_value_references(authed, db, user_db, w_id, path, value.as_ref()).await?;
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
+    let hub = agent_hub_naming(authed, db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
 
@@ -2705,7 +2773,8 @@ async fn set_resource_value(
         .fetch_optional(&mut *tx)
         .await?;
         if resource_type.as_deref() == Some("ai_agent") {
-            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false).await?;
+            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false, &hub)
+                .await?;
         }
     }
 
@@ -2766,11 +2835,9 @@ async fn set_resource_value(
         let db2 = db.clone();
         let w_id2 = w_id.to_string();
         let path2 = path.to_string();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id2, &path2, "resource", &email2, &username2,
+                &db2, &w_id2, &path2, "resource",
             )
             .await
             {
@@ -4332,7 +4399,7 @@ async fn get_git_ssh_cmd(
 /// Run a git remote probe with a hard per-command deadline. The auto-pull poller
 /// walks every repository sequentially in one monitor pass, so a single
 /// unresponsive remote must not stall the whole pass (or leave a hung child
-/// process behind — `kill_on_drop` reaps it when the timeout fires).
+/// process behind — `output_with_timeout` kills and reaps its whole process group).
 const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `git` command for a remote probe, with HTTP redirects disabled. `validate_git_url`
@@ -4431,13 +4498,13 @@ where
     })
 }
 
-async fn run_git_probe(mut git_cmd: Command, what: &str) -> Result<std::process::Output> {
-    git_cmd.kill_on_drop(true);
-    match tokio::time::timeout(GIT_PROBE_TIMEOUT, git_cmd.output()).await {
-        Ok(output) => {
-            output.map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))
-        }
-        Err(_) => Err(Error::internal_err(format!(
+async fn run_git_probe(git_cmd: Command, what: &str) -> Result<std::process::Output> {
+    match windmill_common::child_process::output_with_timeout(git_cmd, GIT_PROBE_TIMEOUT)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))?
+    {
+        Some(output) => Ok(output),
+        None => Err(Error::internal_err(format!(
             "git {} timed out after {}s",
             what,
             GIT_PROBE_TIMEOUT.as_secs()
@@ -4611,6 +4678,126 @@ async fn resolve_azure_devops_url(
     .await?;
 
     Ok(url.replace(placeholder, &token))
+}
+
+fn collect_value_refs<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::String(s)
+            if s.starts_with("$var:") || s.starts_with("$jsonvar:") || s.starts_with("$res:") =>
+        {
+            out.push(s)
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_value_refs(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| collect_value_refs(x, out)),
+        _ => {}
+    }
+}
+
+/// A resource value may only hold `$var:`/`$res:` references its writer can resolve. Some
+/// resources are resolved by the workspace rather than a user (those named in the workspace
+/// settings, and what they reference in turn), so the check runs on every write of a value,
+/// not only on what the write adds: a kept reference rides along with the rest of the value.
+/// A reference to a path that does not exist yet is allowed where the writer could create it,
+/// so nothing created there later is out of the writer's reach. Readability is checked by
+/// visibility rather than by resolving, so no secret is decrypted for the check.
+pub async fn authorize_value_references(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    path: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if authed.is_admin {
+        return Ok(());
+    }
+    let mut refs = vec![];
+    collect_value_refs(value, &mut refs);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut tx = user_db.clone().begin(authed).await?;
+    let mut pending = vec![(
+        path.to_string(),
+        refs.into_iter().map(String::from).collect::<Vec<_>>(),
+    )];
+    let mut seen_resources = std::collections::HashSet::new();
+    while let Some((owner, refs)) = pending.pop() {
+        for r in refs {
+            let (kind, ref_path) = r.split_once(':').unwrap_or_default();
+            let is_res = kind == "$res";
+            if is_res && !seen_resources.insert(ref_path.to_string()) {
+                check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                continue;
+            }
+            let visible = if is_res {
+                let v = sqlx::query_scalar!(
+                    "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
+                    ref_path,
+                    &w_id
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(Some(v)) = &v {
+                    let mut nested = vec![];
+                    collect_value_refs(v, &mut nested);
+                    let nested = nested.into_iter().map(String::from).collect();
+                    pending.push((ref_path.to_string(), nested));
+                }
+                v.is_some()
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(&mut *tx)
+                .await?
+                .unwrap_or(false)
+            };
+            let domain = if is_res { "resources" } else { "variables" };
+            if visible {
+                if is_res {
+                    check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                } else {
+                    check_resource_var_ref_scope(authed, &owner, ref_path)?;
+                }
+                continue;
+            }
+            let exists = if is_res {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            };
+            let creatable = exists == Some(false)
+                && windmill_api_auth::require_rename_destination_writer(authed, ref_path, w_id, db)
+                    .await
+                    .is_ok();
+            if !creatable {
+                return Err(Error::PermissionDenied(format!(
+                    "The value references {r}, which you cannot read"
+                )));
+            }
+            check_scopes(authed, || format!("{domain}:write:{ref_path}"))?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Gate writing an `AZURE_DEVOPS_TOKEN(...)` reference into a resource value.

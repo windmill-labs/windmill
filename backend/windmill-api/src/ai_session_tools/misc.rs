@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use futures::future::join_all;
 use serde_json::{json, Map, Value};
+use windmill_common::roles::{caller_capabilities, caller_hub_allowance, HubAccess, HubAllowance};
 use windmill_common::utils::HTTP_CLIENT;
 
 use super::chat::Effect;
@@ -179,6 +180,34 @@ fn hub_script_path(script: &Value) -> String {
     )
 }
 
+const NO_HUB_ALLOWED: &str =
+    "This user's role is allowed no Hub integrations, so it cannot add any Hub script.";
+
+/// What the caller may add from the Hub: `None` for a role with `code`, which may add any script.
+async fn hub_allowance(ctx: &Ctx<'_>) -> Result<Option<HubAllowance>, String> {
+    let caps = caller_capabilities(ctx.db, ctx.w_id, ctx.auth)
+        .await
+        .map_err(|e| e.to_string())?;
+    if caps.code {
+        return Ok(None);
+    }
+    caller_hub_allowance(ctx.db, ctx.w_id, ctx.auth)
+        .await
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// Whether `allowance` (`None`: any script) admits a Hub script, read with `app` when the script
+/// names none. A script without the Hub's read-only flag can write.
+fn admits(allowance: &Option<HubAllowance>, script: &Value, app: &str) -> bool {
+    allowance.as_ref().is_none_or(|a| {
+        a.allows(
+            script.get("app").and_then(Value::as_str).unwrap_or(app),
+            script.get("read_only") == Some(&Value::Bool(true)),
+        )
+    })
+}
+
 async fn search_hub_scripts(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     let query = opt_str_arg(args, "query").filter(|s| !s.is_empty());
     let app = opt_str_arg(args, "integration").filter(|s| !s.is_empty());
@@ -188,9 +217,27 @@ async fn search_hub_scripts(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 .to_string(),
         );
     }
-    let app_param = app
+    let allowance = hub_allowance(ctx).await?;
+    if allowance.as_ref().is_some_and(HubAllowance::is_empty) {
+        return Ok(json!({ "results": [], "message": NO_HUB_ALLOWED }).to_string());
+    }
+    let mut app_param = app
         .map(|app| format!("&app={}", enc(app)))
         .unwrap_or_default();
+    if let Some(allowance) = allowance.as_ref().filter(|a| **a != HubAllowance::All) {
+        // Only the listed integration's entry: a browse forwards `allowed` to the Hub in its
+        // URL, and a long list passes the Hub proxy's 8 KB limit (414).
+        let allowed = match app {
+            Some(app) => {
+                let app = app.to_lowercase();
+                let level = allowance.get(&app).unwrap_or(HubAccess::None);
+                json!(HashMap::from([(app, level)]))
+            }
+            None => json!(allowance),
+        }
+        .to_string();
+        app_param.push_str(&format!("&allowed={}", enc(&allowed)));
+    }
     // Listing an integration goes through the top-scripts endpoint: it applies no
     // similarity floor, so near-misses worth reading as examples survive.
     let scripts = match query {
@@ -210,8 +257,19 @@ async fn search_hub_scripts(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             .cloned()
             .unwrap_or_default(),
     };
-    let scripts = array(Some(&scripts));
-    let integrations = hub_integrations(ctx).await;
+    let scripts: Vec<&Value> = array(Some(&scripts))
+        .iter()
+        .filter(|s| admits(&allowance, s, ""))
+        .collect();
+    // An integration allowed at read may still hold read-only scripts.
+    let integrations: Vec<Value> = hub_integrations(ctx)
+        .await
+        .into_iter()
+        .filter(|i| {
+            let name = i.get("name").and_then(Value::as_str).unwrap_or_default();
+            allowance.as_ref().is_none_or(|a| a.allows(name, true))
+        })
+        .collect();
 
     if scripts.is_empty() {
         let subject = [app, query]
@@ -359,8 +417,12 @@ async fn get_hub_integration(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         })
         .collect();
     out.insert("resource_types".to_string(), resource_types.into());
+    // Only scripts the caller may add: a role without `code` must not be pointed at one the
+    // save then refuses.
+    let allowance = hub_allowance(ctx).await?;
     let examples: Vec<Value> = array(derived.and_then(|d| d.get("top_scripts")))
         .iter()
+        .filter(|s| admits(&allowance, s, integration))
         .take(MAX_INTEGRATION_EXAMPLES)
         .map(|script| {
             let mut entry = Map::new();

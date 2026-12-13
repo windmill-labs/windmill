@@ -60,22 +60,40 @@ lazy_static::lazy_static! {
 
     /// The settings of `windmill_common::utils::HTTP_CLIENT` (user agent, request timeout,
     /// `FORCE_IPV4`), resolving hosts through [`StorageResolver`].
-    static ref WORKSPACE_STORAGE_HTTP_CLIENT: reqwest::Client = {
-        let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
-        windmill_common::utils::configure_client(reqwest::Client::builder())
-            .dns_resolver(Arc::new(StorageResolver {
-                allowance: WORKSPACE_STORAGE_ALLOWANCE.clone(),
-                proxy_hosts,
-            }))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("windmill/beta")
-            .timeout(std::time::Duration::from_secs(20))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .pool_max_idle_per_host(32)
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
+    static ref WORKSPACE_STORAGE_HTTP_CLIENT: reqwest::Client = workspace_storage_client_builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .expect("Failed to build the workspace storage HTTP client");
+
+    // reqwest's `timeout` also covers a streamed request and response body, so the transfer
+    // clients have none. Their `read_timeout` is a single deadline from send to the response
+    // headers, then renewed each time a response body chunk is handed to the reader, so it also
+    // fires when the reader stops pulling. It can only serve downloads: an upload's response
+    // starts once the whole body is sent.
+    static ref WORKSPACE_STORAGE_DOWNLOAD_HTTP_CLIENT: reqwest::Client =
+        workspace_storage_client_builder()
+            .read_timeout(std::time::Duration::from_secs(120))
             .build()
-            .expect("Failed to build the workspace storage HTTP client")
-    };
+            .expect("Failed to build the workspace storage download HTTP client");
+
+    static ref WORKSPACE_STORAGE_UPLOAD_HTTP_CLIENT: reqwest::Client =
+        workspace_storage_client_builder()
+            .build()
+            .expect("Failed to build the workspace storage upload HTTP client");
+}
+
+fn workspace_storage_client_builder() -> reqwest::ClientBuilder {
+    let proxy_hosts: Arc<[String]> = system_proxy_hosts().into();
+    windmill_common::utils::configure_client(reqwest::Client::builder())
+        .dns_resolver(Arc::new(StorageResolver {
+            allowance: WORKSPACE_STORAGE_ALLOWANCE.clone(),
+            proxy_hosts,
+        }))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("windmill/beta")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
 }
 
 /// Whether a client for `resource` would authenticate as the server itself: an S3 resource with
@@ -92,14 +110,77 @@ pub fn uses_ambient_credentials(resource: &ObjectStoreResource) -> bool {
 }
 
 /// Refuses a workspace storage resource that would authenticate as the server on a cloud-hosted
-/// instance. Callers that let a non-admin choose the resource refuse it earlier.
+/// instance, and elsewhere an Azure one whose endpoint is not Azure Storage over https: its client
+/// sends the server's bearer token to that endpoint. Callers that let a non-admin choose the
+/// resource refuse the cloud case earlier.
 pub fn check_workspace_storage_credentials(resource: &ObjectStoreResource) -> error::Result<()> {
-    if *windmill_common::worker::CLOUD_HOSTED && uses_ambient_credentials(resource) {
+    if !uses_ambient_credentials(resource) {
+        return Ok(());
+    }
+    if *windmill_common::worker::CLOUD_HOSTED {
         return Err(error::Error::BadRequest(
             "This storage resource has no credentials of its own (access key, account key or \
              service account key). Add them to the resource to use it."
                 .to_string(),
         ));
+    }
+    if let ObjectStoreResource::Azure(az) = resource {
+        check_ambient_azure_account_name(&az.account_name)?;
+        check_ambient_azure_endpoint(az.endpoint.as_deref(), az.use_ssl.unwrap_or(false))?;
+    }
+    Ok(())
+}
+
+/// Without an endpoint the host is built from the account name
+/// (`https://{account}.blob.core.windows.net`), so a name like `attacker.example/` would move the
+/// token elsewhere: hold it to Azure's own rule, 3 to 24 lowercase letters and digits.
+fn check_ambient_azure_account_name(account_name: &str) -> error::Result<()> {
+    let valid = (3..=24).contains(&account_name.len())
+        && account_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !valid {
+        return Err(error::Error::BadRequest(format!(
+            "Azure Blob resource without an account key: account name {account_name:?} must be 3 \
+             to 24 lowercase letters and digits."
+        )));
+    }
+    Ok(())
+}
+
+/// Hosts of Azure Storage in the public and national clouds, including DNS zone endpoints.
+const AZURE_STORAGE_HOST_SUFFIXES: &[&str] = &[
+    ".blob.core.windows.net",
+    ".dfs.core.windows.net",
+    ".blob.storage.azure.net",
+    ".dfs.storage.azure.net",
+    ".blob.core.usgovcloudapi.net",
+    ".dfs.core.usgovcloudapi.net",
+    ".blob.core.chinacloudapi.cn",
+    ".dfs.core.chinacloudapi.cn",
+];
+
+fn check_ambient_azure_endpoint(endpoint: Option<&str>, use_ssl: bool) -> error::Result<()> {
+    let Some(endpoint) = endpoint.map(str::trim).filter(|e| !e.is_empty()) else {
+        return Ok(());
+    };
+    let rendered = crate::render_endpoint(endpoint.to_string(), use_ssl, None, None, String::new());
+    let refuse = || {
+        error::Error::BadRequest(format!(
+            "Azure Blob resource without an account key: its endpoint {endpoint} must be an https \
+             Azure Storage address (*.blob.core.windows.net or a national cloud's), since the \
+             server's managed or workload identity token is sent to it. Add an account key to use \
+             another endpoint."
+        ))
+    };
+    let url = reqwest::Url::parse(&rendered).map_err(|_| refuse())?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if url.scheme() != "https"
+        || !AZURE_STORAGE_HOST_SUFFIXES
+            .iter()
+            .any(|s| host.ends_with(s))
+    {
+        return Err(refuse());
     }
     Ok(())
 }
@@ -132,9 +213,24 @@ pub fn check_workspace_storage_url(url: &str) -> error::Result<()> {
 
 /// The client for requests built by hand to a workspace storage endpoint (see
 /// [`check_workspace_storage_url`], which every such request must pass first): it resolves hosts
-/// as [`PublicOnlyConnector`] does and follows no redirect.
+/// as [`PublicOnlyConnector`] does and follows no redirect. Each request must finish within 20
+/// seconds, body included: a request carrying an object's bytes goes through
+/// [`workspace_storage_download_http_client`] or [`workspace_storage_upload_http_client`].
 pub fn workspace_storage_http_client() -> &'static reqwest::Client {
     &WORKSPACE_STORAGE_HTTP_CLIENT
+}
+
+/// [`workspace_storage_http_client`] for a request with no body whose response may be an object:
+/// no total deadline, but ended when no body chunk moves for two minutes, whether the upstream or
+/// the reader stalled.
+pub fn workspace_storage_download_http_client() -> &'static reqwest::Client {
+    &WORKSPACE_STORAGE_DOWNLOAD_HTTP_CLIENT
+}
+
+/// [`workspace_storage_http_client`] for a request whose body may be an object, with no deadline:
+/// the caller sending the body ends a stalled transfer by hanging up.
+pub fn workspace_storage_upload_http_client() -> &'static reqwest::Client {
+    &WORKSPACE_STORAGE_UPLOAD_HTTP_CLIENT
 }
 
 fn private_target_message(host: &str) -> String {
@@ -528,5 +624,50 @@ mod tests {
         };
         assert!(uses_ambient_credentials(&azure(None)));
         assert!(!uses_ambient_credentials(&azure(Some("key"))));
+    }
+
+    #[test]
+    fn ambient_azure_endpoint_must_be_azure_storage_over_https() {
+        let ok = |e: Option<&str>, ssl| check_ambient_azure_endpoint(e, ssl).is_ok();
+        assert!(ok(None, false));
+        assert!(ok(Some(""), false));
+        assert!(ok(Some("https://acct.blob.core.windows.net"), false));
+        assert!(ok(Some("acct.blob.core.windows.net"), true));
+        assert!(ok(Some("https://acct.z12.blob.storage.azure.net/"), false));
+        assert!(ok(Some("https://acct.blob.core.usgovcloudapi.net"), false));
+        assert!(!ok(Some("acct.blob.core.windows.net"), false));
+        assert!(!ok(Some("http://acct.blob.core.windows.net"), true));
+        assert!(!ok(Some("https://attacker.example"), true));
+        assert!(!ok(
+            Some("https://blob.core.windows.net.attacker.example"),
+            true
+        ));
+        assert!(!ok(Some("https://169.254.169.254"), true));
+        assert!(!ok(Some("http://127.0.0.1:10000/acct"), false));
+    }
+
+    #[test]
+    fn ambient_azure_account_name_cannot_move_the_host() {
+        let check = |account: &str, key: Option<&str>| {
+            check_workspace_storage_credentials(&ObjectStoreResource::Azure(AzureBlobResource {
+                endpoint: None,
+                use_ssl: None,
+                account_name: account.to_string(),
+                tenant_id: None,
+                client_id: None,
+                container_name: "c".to_string(),
+                access_key: key.map(str::to_string),
+                federated_token_file: None,
+            }))
+            .is_ok()
+        };
+        assert!(check("acct01", None));
+        assert!(!check("attacker.example/", None));
+        assert!(!check("attacker.example?", None));
+        assert!(!check("attacker.example#", None));
+        assert!(!check("Acct", None));
+        assert!(!check("ab", None));
+        // An account key signs requests instead of sending a token: not this check's concern.
+        assert!(check("attacker.example/", Some("key")));
     }
 }

@@ -123,18 +123,19 @@ export function stripEditorState(app: any) {
     delete app.value.parent_version;
   }
 }
-/** The icon an update sends. The file is the app's source, so an icon removed from it is sent as
- *  `null`, which clears the deployed one; an absent field would keep it. */
-export function iconForUpdate(local: AppIcon | undefined): AppIcon | null {
-  return local ?? null;
+/** The icon an update sends: the file's, or none, which keeps the deployed one. App files
+ *  written before icons existed, or not pulled since one was set in the UI, carry no icon, and
+ *  pushing them must not clear it. */
+export function iconForUpdate(local: AppIcon | undefined): AppIcon | undefined {
+  return local;
 }
 
-/** `isSuperset` reads only the keys the file has, so it misses an icon removed from the file. */
+/** An app whose file has no icon keeps the deployed one, so only an icon in the file can differ. */
 export function iconUpToDate(
   local: AppIcon | undefined,
   deployed: { icon?: AppIcon } | undefined,
 ): boolean {
-  return deepEqual(local ?? null, deployed?.icon ?? null);
+  return local === undefined || deepEqual(local, deployed?.icon ?? null);
 }
 
 /** The backend requires admin for any update that carries `custom_path`, even

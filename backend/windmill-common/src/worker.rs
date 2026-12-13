@@ -213,8 +213,7 @@ impl std::fmt::Display for WorkspaceMatcher {
     }
 }
 
-/// Renders the authored `prod` / `prod*` form rather than the struct fields: `CustomTags` is
-/// `{:?}`-dumped into the "tag is not in the allowed CUSTOM_TAGS" error operators see.
+/// Renders the authored `prod` / `prod*` form rather than the struct fields.
 impl std::fmt::Debug for WorkspaceMatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&self.to_string(), f)
@@ -2692,13 +2691,16 @@ pub async fn fetch_flow_node_query(
 
 pub async fn fetch_raw_script_from_app_query(
     db: &DB,
+    w_id: &str,
     id: i64,
     loc: &'static Location<'_>,
 ) -> error::Result<RawScript> {
     sqlx::query!(
-        "SELECT lock, code, modules AS \"modules: serde_json::Value\"
-         FROM app_script WHERE id = $1 LIMIT 1",
+        "SELECT s.lock, s.code, s.modules AS \"modules: serde_json::Value\"
+         FROM app_script s JOIN app a ON a.id = s.app
+         WHERE s.id = $1 AND a.workspace_id = $2 LIMIT 1",
         id,
+        w_id,
     )
     .fetch_optional(db)
     .await

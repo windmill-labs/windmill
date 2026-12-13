@@ -1,7 +1,15 @@
 <script lang="ts">
 	import Button from '../common/button/Button.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import { getUserCustomPrompts, setUserCustomPrompts } from '$lib/aiStore'
+	import {
+		DEFAULT_AI_FIX_REQUEST,
+		getUserCustomPrompts,
+		setUserAiFixRequest,
+		setUserCustomPrompts,
+		userAiFixRequest
+	} from '$lib/aiStore'
+	import { get } from 'svelte/store'
+	import TextInput from '../text_input/TextInput.svelte'
 	import Label from '../Label.svelte'
 	import AIPromptsModal from './AIPromptsModal.svelte'
 	import { ExternalLink, Settings } from 'lucide-svelte'
@@ -14,6 +22,8 @@
 
 	let initialPrompts = $state({ ...userCustomPrompts })
 	let customPrompts = $state<Record<string, string>>({ ...userCustomPrompts })
+	let initialFixRequest = $state(get(userAiFixRequest))
+	let fixRequest = $state(get(userAiFixRequest))
 	let modalOpen = $state(false)
 
 	function save() {
@@ -22,11 +32,15 @@
 			return
 		}
 		initialPrompts = { ...customPrompts }
+		setUserAiFixRequest(fixRequest)
+		fixRequest = fixRequest.trim()
+		initialFixRequest = fixRequest
 		sendUserToast('User AI prompts saved')
 	}
 
 	function reset() {
 		customPrompts = { ...initialPrompts }
+		fixRequest = initialFixRequest
 		sendUserToast('Reset to last saved state')
 	}
 
@@ -37,13 +51,14 @@
 	)
 
 	let hasChanges = $derived(
-		Array.from(new Set([...Object.keys(customPrompts), ...Object.keys(initialPrompts)])).some(
-			(key) => {
-				const currentValue = customPrompts[key] || ''
-				const initialValue = initialPrompts[key] || ''
-				return currentValue !== initialValue
-			}
-		)
+		fixRequest.trim() !== initialFixRequest ||
+			Array.from(new Set([...Object.keys(customPrompts), ...Object.keys(initialPrompts)])).some(
+				(key) => {
+					const currentValue = customPrompts[key] || ''
+					const initialValue = initialPrompts[key] || ''
+					return currentValue !== initialValue
+				}
+			)
 	)
 </script>
 
@@ -81,10 +96,25 @@
 	</Label>
 </div>
 
-<AIPromptsModal
-	bind:open={modalOpen}
-	bind:customPrompts
-	onSave={save}
-	onReset={reset}
-	{hasChanges}
-/>
+<AIPromptsModal bind:open={modalOpen} bind:customPrompts onSave={save} onReset={reset} {hasChanges}>
+	{#snippet extra()}
+		<Label label="AI Fix request" for="ai-fix-request">
+			<p class="text-xs text-secondary mb-2">
+				What the AI Fix button asks for after a failed run. It is sent as your own message, so it
+				takes precedence over the system prompts above. Leave empty for the default.
+			</p>
+			<TextInput
+				bind:value={fixRequest}
+				underlyingInputEl="textarea"
+				inputProps={{
+					id: 'ai-fix-request',
+					placeholder: DEFAULT_AI_FIX_REQUEST,
+					rows: 2,
+					maxlength: 2000
+				}}
+				class="min-h-12 resize-y"
+				size="sm"
+			/>
+		</Label>
+	{/snippet}
+</AIPromptsModal>

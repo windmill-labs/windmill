@@ -272,6 +272,8 @@
 	)
 	let effortChoices = $derived.by(() => {
 		if (!savedProvider?.kind || !effortModel || !effortCapability?.supported) return undefined
+		// Guessed levels would contradict the ones the provider picker reads from the resource.
+		if (!effortCapability.known) return undefined
 		const off = explicitOffToken(savedProvider.kind, effortModel)
 		return [...(effortCapability.canDisable && off ? [off] : []), ...effortCapability.levels]
 	})

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { apiPath } from '$lib/apiPathParams'
 	import { run } from 'svelte/legacy'
 
 	import { capitalize, pluralize, sendUserToast } from '$lib/utils'
@@ -194,7 +195,7 @@
 		<Button
 			endIcon={{ icon: ExternalLink }}
 			variant="accent"
-			href="/api/w/{$workspaceStore}/workspaces/billing_portal">Customer Portal</Button
+			href={apiPath`/api/w/${$workspaceStore}/workspaces/billing_portal`}>Customer Portal</Button
 		>
 		<p class="text-xs text-primary mt-1">
 			See invoices, change billing information or subscription details.
@@ -590,7 +591,7 @@
 							<Button
 								size="xs"
 								color="bg-blue-500 text-white"
-								href="/api/w/{$workspaceStore}/workspaces/checkout?plan=team"
+								href={apiPath`/api/w/${$workspaceStore}/workspaces/checkout?plan=team`}
 							>
 								Upgrade to Team plan</Button
 							>
