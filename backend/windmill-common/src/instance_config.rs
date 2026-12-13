@@ -1153,6 +1153,8 @@ pub const PROTECTED_SETTINGS: &[&str] = &[
     "instance_python_version",
     // Deleting it would let a worker sign OIDC tokens with a local key again.
     "oidc_external_signer",
+    // Recreated as now() when missing, which would read older-cipher AI session backups again.
+    "ai_session_backup_cipher_since",
 ];
 
 /// Secrets the server signs with or generated for itself. `jwt_secret` signs API and job
@@ -1194,6 +1196,8 @@ pub const HIDDEN_SETTINGS: &[&str] = &[
     "min_keep_alive_version",
     "automate_username_creation",
     "_restart_coordination",
+    // When the instance first sealed AI session backups with the derived cipher (`ai_sessions.rs`).
+    "ai_session_backup_cipher_since",
     // Legacy ghost: worker configs live in the `config` table with a
     // `worker__` prefix, not as a single blob in `global_settings`. Older
     // Windmill versions stored them here and the row would be resurrected on

@@ -36,9 +36,12 @@ export async function mcpConnectionFingerprint(value: unknown): Promise<string> 
 	return hash(JSON.stringify([v.url ?? null, v.token ?? null, sortedHeaders]))
 }
 
-function consentScope(workspace: string): string | undefined {
+/** `agent`: servers picked as an agent's MCP input, kept apart from the chat's so that neither
+ * decision turns on, or drops, the other. */
+function consentScope(workspace: string, kind: 'chat' | 'agent' = 'chat'): string | undefined {
 	const email = get(userStore)?.email
-	return email ? `${workspace}:${email}` : undefined
+	if (!email) return undefined
+	return kind === 'chat' ? `${workspace}:${email}` : `${workspace}:${email}:agent`
 }
 
 function readConsent(): Record<string, Record<string, string>> {
@@ -50,8 +53,13 @@ function readConsent(): Record<string, Record<string, string>> {
 	}
 }
 
-function writeConsent(workspace: string, path: string, fingerprint: string | undefined) {
-	const scope = consentScope(workspace)
+function writeConsent(
+	workspace: string,
+	path: string,
+	fingerprint: string | undefined,
+	kind: 'chat' | 'agent' = 'chat'
+) {
+	const scope = consentScope(workspace, kind)
 	if (!scope || typeof localStorage === 'undefined') return
 	const all = readConsent()
 	const current = { ...(all[scope] ?? {}) }
@@ -78,4 +86,23 @@ export function checkMcpConsent(workspace: string, path: string, fingerprint: st
 	if (recorded === fingerprint) return true
 	setMcpEnabled(workspace, path, false)
 	return false
+}
+
+/** Picking a server for an agent's MCP input is consent to its connection as it is now: the run
+ * resolves its token and headers as the person running it and sends them to its URL. */
+export function recordAgentMcpConsent(workspace: string, path: string, fingerprint: string) {
+	writeConsent(workspace, path, fingerprint, 'agent')
+}
+
+/** Whether a picked server still has the connection it was picked with; `undefined` when nothing
+ * was recorded for it (a pick made before picks were recorded). */
+export function agentMcpConsentHolds(
+	workspace: string,
+	path: string,
+	fingerprint: string
+): boolean | undefined {
+	const scope = consentScope(workspace, 'agent')
+	if (!scope) return false
+	const recorded = readConsent()[scope]?.[path]
+	return recorded === undefined ? undefined : recorded === fingerprint
 }

@@ -2409,7 +2409,10 @@ export class AIChatManager implements ChatViewHost {
 		return this.displayMessages.some((m) =>
 			m.role === 'tool'
 				? m.allowedTarget === target.key
-				: m.role === 'user' && !!mention && m.content.toLowerCase().includes(mention)
+				: m.role === 'user' &&
+					!m.fromBackup &&
+					!!mention &&
+					m.content.toLowerCase().includes(mention)
 		)
 	}
 

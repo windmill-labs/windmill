@@ -4433,9 +4433,12 @@ describe('item settings tools', () => {
 		const tool = getGlobalTool('set_app_access')
 		expect(tool.requiresConfirmation).toBe(true)
 		expect(tool.requires).toEqual(['deploy', 'manage_apps'])
-		stubSessionTools(({ name }) =>
-			JSON.stringify({ success: true, message: `${name}: changed` })
-		)
+		// Neither auto-accept nor the model's own arguments answer for the user here.
+		for (const name of ['set_app_access', 'approve_run']) {
+			expect(getGlobalTool(name).confirmsInEveryPosture, name).toBe(true)
+			expect(getGlobalTool(name).bypassedByAutoAccept, name).toBeFalsy()
+		}
+		stubSessionTools(({ name }) => JSON.stringify({ success: true, message: `${name}: changed` }))
 		const result = await callGlobalTool('set_app_access', {
 			path: 'u/admin/app',
 			access: 'anonymous'

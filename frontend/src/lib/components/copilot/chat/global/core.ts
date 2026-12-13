@@ -4392,17 +4392,16 @@ export const globalTools: SessionTool<{}>[] = [
 		),
 		// Resuming a deployed run is what a production workspace keeps, as running one is.
 		readOnlySafe: true,
-		// No requiresConfirmation: the approval card is the confirmation, and the bypass posture
-		// answers with the model's own arguments.
-		bypassedByAutoAccept: true,
+		// The user's answer to someone else's approval step: never given for them. The approval
+		// card is the confirmation where the host draws one, a plain card elsewhere.
+		requiresConfirmation: ({ toolCallbacks }) => !toolCallbacks.requestApproval,
+		confirmsInEveryPosture: true,
 		confirmationMessage: (args) =>
 			args?.approved === false ? 'Deny the approval' : 'Approve the run',
 		showDetails: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = approveRunSchema.parse(args)
-			const card =
-				toolCallbacks.requestApproval &&
-				!toolCallbacks.shouldAutoAcceptToolConfirmations?.('approve_run')
+			const card = !!toolCallbacks.requestApproval
 			let sent = parsed
 			let display: ApprovalRequestDisplay | undefined
 			if (card) {
@@ -4866,6 +4865,8 @@ export const globalTools: SessionTool<{}>[] = [
 			'Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.'
 		),
 		requiresConfirmation: true,
+		// Can open the app to anyone with its URL, outlasting the chat.
+		confirmsInEveryPosture: true,
 		confirmAction: 'apply',
 		confirmationMessage: (args) =>
 			`Make ${pathLeaf(args?.path, 'the app')} open to ${APP_ACCESS_LABELS[args?.access as AppAccess] ?? args?.access}`,

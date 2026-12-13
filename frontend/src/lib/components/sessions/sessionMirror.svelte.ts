@@ -1179,6 +1179,9 @@ function unpackBackup(
 	const rawHead = asRecord(backup.head)
 	const head = rawHead && sessionFromHead(rawHead, { id: backup.id, workspaceId: ws })
 	if (!head) return undefined
+	// A head the server could only open with the older cipher may not be this user's own
+	// session's: it is restored, but not into the pinned rows.
+	if (backup.older_cipher) delete head.pinned
 	const chats: StoredChat[] = []
 	for (const c of backup.chats) {
 		const record = asRecord(c.record)

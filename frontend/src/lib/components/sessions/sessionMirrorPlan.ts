@@ -129,11 +129,39 @@ export function sessionHead(s: Session): SessionHead {
 const LOCAL_CHAT_FIELDS = ['backgroundJobs', 'modelNotes']
 const REPLAYED_MESSAGE_FIELDS = ['reasoning_content']
 
+const OPEN_CARDS = ['userQuestion', 'secretRequest', 'approvalRequest', 'runForm']
+
+/** A transcript row with no answer standing in for the user's: a host it was allowed to reach
+ * is not allowed again (`allowedTarget`, and a user row naming the host, which `fromBackup`
+ * excludes), and a card still waiting on them is closed as canceled rather than answerable. */
+function withoutApprovals(m: unknown): unknown {
+	if (!m || typeof m !== 'object') return m
+	const row: Record<string, unknown> = { ...(m as Record<string, unknown>) }
+	if (row.role === 'user') return { ...row, fromBackup: true }
+	if (row.role !== 'tool') return row
+	delete row.allowedTarget
+	if (row.isLoading || row.needsConfirmation || row.isQueued) {
+		row.isLoading = false
+		row.isQueued = false
+		row.needsConfirmation = false
+		for (const k of OPEN_CARDS) {
+			const card = row[k]
+			if (card && typeof card === 'object') row[k] = { ...card, canceled: true }
+		}
+		const scope = row.outOfScope as Record<string, unknown> | undefined
+		if (scope && typeof scope === 'object' && !scope.decision) delete row.outOfScope
+	}
+	return row
+}
+
 /** A chat record from a backup, without what only the browser that wrote it may trust: the
  * provider sees its plain messages, rebuilt the way a chat from before replay was. */
 export function chatFromBackup<T extends Record<string, unknown>>(record: T): T {
 	const chat: Record<string, unknown> = { ...record }
 	for (const k of LOCAL_CHAT_FIELDS) delete chat[k]
+	if (Array.isArray(chat.displayMessages)) {
+		chat.displayMessages = chat.displayMessages.map(withoutApprovals)
+	}
 	if (Array.isArray(chat.actualMessages)) {
 		chat.actualMessages = chat.actualMessages.map((m) => {
 			if (!m || typeof m !== 'object') return m
@@ -176,6 +204,11 @@ export function sessionFromHead(
 	if (typeof head.archived === 'boolean') s.archived = head.archived
 	if (typeof head.archivedByWorkspace === 'boolean')
 		s.archivedByWorkspace = head.archivedByWorkspace
+	if (head.pinned === true) s.pinned = true
+	// A key of SESSION_ICONS; an unknown one draws none.
+	if (typeof head.icon === 'string' && /^[a-z][a-z0-9-]{0,31}$/i.test(head.icon)) {
+		s.icon = head.icon
+	}
 	if (isFiniteNumber(head.moves)) s.moves = head.moves
 	if (Array.isArray(head.previewTabs)) s.previewTabs = restoredTabs(head.previewTabs)
 	if (typeof head.activePreviewTabId === 'string') s.activePreviewTabId = head.activePreviewTabId

@@ -144,12 +144,60 @@ enum Read {
     Foreign,
 }
 
+/// The cipher objects written before `backup_crypts` derived one from the instance secret are
+/// under. Anyone holding the workspace key and the bucket can write it, so it is trusted only
+/// for objects the storage dates before `read_before`: a user's own older backups stay
+/// restorable, and one put there after the derived cipher took over is not read.
+struct LegacyCipher {
+    mc: WorkspaceCrypt,
+    /// Still written until then, while a previous-release server may be the one reading.
+    written_until: chrono::DateTime<chrono::Utc>,
+    read_before: chrono::DateTime<chrono::Utc>,
+}
+
+/// When this instance first used the derived cipher, recorded once and never moved: a later
+/// value would widen the window in which the older cipher is still read.
+const DERIVED_CIPHER_SINCE_SETTING: &str = "ai_session_backup_cipher_since";
+/// How long after that an object under the older cipher is still read: covers a
+/// previous-release server writing through a slow rollout, and the storage's clock running
+/// apart from the database's.
+const LEGACY_CIPHER_READ_FOR: chrono::Duration = chrono::Duration::days(1);
+
+async fn derived_cipher_since(db: &DB) -> Result<chrono::DateTime<chrono::Utc>> {
+    static SINCE: tokio::sync::OnceCell<chrono::DateTime<chrono::Utc>> =
+        tokio::sync::OnceCell::const_new();
+    SINCE
+        .get_or_try_init(|| async {
+            sqlx::query(
+                "INSERT INTO global_settings (name, value) VALUES ($1, to_jsonb(now())) \
+                 ON CONFLICT (name) DO NOTHING",
+            )
+            .bind(DERIVED_CIPHER_SINCE_SETTING)
+            .execute(db)
+            .await?;
+            let since = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                "SELECT (value #>> '{}')::timestamptz FROM global_settings WHERE name = $1",
+            )
+            .bind(DERIVED_CIPHER_SINCE_SETTING)
+            .fetch_one(db)
+            .await?;
+            Ok::<_, Error>(since)
+        })
+        .await
+        .copied()
+}
+
+fn legacy_cipher(mc: WorkspaceCrypt, since: chrono::DateTime<chrono::Utc>) -> LegacyCipher {
+    let rollout = chrono::Duration::from_std(PREVIOUS_RELEASE_ROLLOUT_UPTIME)
+        .unwrap_or(chrono::Duration::minutes(30));
+    LegacyCipher { mc, written_until: since + rollout, read_before: since + LEGACY_CIPHER_READ_FOR }
+}
+
 /// The user's prefix in the workspace storage, plus what reads and writes it.
 struct Backend {
     store: Arc<dyn ObjectStore>,
     mc: WorkspaceCrypt,
-    /// The cipher objects written before `backup_crypts` existed are under: read, never written.
-    legacy_mc: Option<WorkspaceCrypt>,
+    legacy: Option<LegacyCipher>,
     prefix: String,
     /// Name the storage and the generation the objects are under, for the browser's sync
     /// state: a row recorded against another storage or generation is stale, a removal is
@@ -228,17 +276,17 @@ impl Backend {
     }
 
     fn seal(&self, plaintext: &[u8]) -> Vec<u8> {
-        let uptime = process_uptime();
-        let format = backup_format(CipherFormat::current(), uptime);
-        self.sealing_crypt(uptime)
+        let format = backup_format(CipherFormat::current(), process_uptime());
+        self.sealing_crypt(chrono::Utc::now())
             .encrypt_bytes_in(plaintext, format)
     }
 
     /// A previous-release server reads only the older cipher: the derived one waits for it
-    /// to be rolled out, as `backup_format` does.
-    fn sealing_crypt(&self, uptime: std::time::Duration) -> &WorkspaceCrypt {
-        match &self.legacy_mc {
-            Some(legacy) if uptime < PREVIOUS_RELEASE_ROLLOUT_UPTIME => legacy,
+    /// to be rolled out. Counted from the instance's first use rather than this process's
+    /// uptime, so a restart does not write the older cipher again.
+    fn sealing_crypt(&self, now: chrono::DateTime<chrono::Utc>) -> &WorkspaceCrypt {
+        match &self.legacy {
+            Some(legacy) if now < legacy.written_until => &legacy.mc,
             _ => &self.mc,
         }
     }
@@ -261,9 +309,15 @@ impl Backend {
     /// without a listing: checked before buffering, since whoever holds the bucket's
     /// credentials can put anything at a predictable key.
     async fn get(&self, key: &ObjectPath, max: usize) -> Result<Read> {
+        Ok(self.get_opened(key, max).await?.0)
+    }
+
+    /// `get`, and whether the older cipher opened it: only this server writes the derived
+    /// one, while the older one is also within reach of whoever holds the workspace key.
+    async fn get_opened(&self, key: &ObjectPath, max: usize) -> Result<(Read, bool)> {
         let result = match self.store.get(key).await {
             Ok(result) => result,
-            Err(ObjectStoreError::NotFound { .. }) => return Ok(Read::Gone),
+            Err(ObjectStoreError::NotFound { .. }) => return Ok((Read::Gone, false)),
             Err(e) => return Err(object_store_error_to_error(e)),
         };
         let size = result.meta.size as usize;
@@ -271,31 +325,46 @@ impl Backend {
         // an object of another key rather than retried like one that grew.
         if size > MAX_OBJECT_BYTES {
             tracing::warn!("AI session backup object {key} is larger than any push writes");
-            return Ok(Read::Foreign);
+            return Ok((Read::Foreign, false));
         }
         if size > max {
-            return Ok(Read::Grown);
+            return Ok((Read::Grown, false));
         }
+        let last_modified = result.meta.last_modified;
         let bytes = result.bytes().await.map_err(object_store_error_to_error)?;
-        match self.open(&bytes) {
-            Some(text) => Ok(Read::Text(text)),
-            None => {
-                tracing::warn!("AI session backup object {key} does not decrypt for its reader");
-                Ok(Read::Foreign)
+        match self.open(&bytes, last_modified) {
+            Ok((text, older)) => Ok((Read::Text(text), older)),
+            Err(reason) => {
+                tracing::warn!("AI session backup object {key} {reason}");
+                Ok((Read::Foreign, false))
             }
         }
     }
 
-    /// The objects are JSON and data URLs: a wrong key's output failing UTF-8 tells it apart
-    /// beyond the cipher's padding check, which a wrong key passes now and then.
-    fn open(&self, bytes: &[u8]) -> Option<String> {
-        std::iter::once(&self.mc)
-            .chain(self.legacy_mc.as_ref())
-            .find_map(|mc| {
-                mc.decrypt_bytes(bytes)
-                    .ok()
-                    .and_then(|plaintext| String::from_utf8(plaintext).ok())
-            })
+    /// The text, and whether the older cipher opened it. The objects are JSON and data URLs:
+    /// a wrong key's output failing UTF-8 tells it apart beyond the cipher's padding check,
+    /// which a wrong key passes now and then.
+    fn open(
+        &self,
+        bytes: &[u8],
+        last_modified: chrono::DateTime<chrono::Utc>,
+    ) -> std::result::Result<(String, bool), &'static str> {
+        let open_with = |mc: &WorkspaceCrypt| {
+            mc.decrypt_bytes(bytes)
+                .ok()
+                .and_then(|plaintext| String::from_utf8(plaintext).ok())
+        };
+        if let Some(text) = open_with(&self.mc) {
+            return Ok((text, false));
+        }
+        match &self.legacy {
+            Some(legacy) => match open_with(&legacy.mc) {
+                Some(text) if last_modified < legacy.read_before => Ok((text, true)),
+                Some(_) => Err("is under the older cipher and was written after it was retired"),
+                None => Err("does not decrypt for its reader"),
+            },
+            None => Err("does not decrypt for its reader"),
+        }
     }
 
     async fn delete(&self, key: &ObjectPath) -> Result<()> {
@@ -551,11 +620,15 @@ async fn backend(authed: &ApiAuthed, db: &DB, w_id: &str) -> Result<Option<Backe
     let key = get_workspace_key(w_id, db).await?;
     let secret = windmill_common::jwt::JWT_SECRET.load();
     let (mc, legacy_mc) = backup_crypts(&key, w_id, &user, &secret);
+    let legacy = match legacy_mc {
+        Some(legacy_mc) => Some(legacy_cipher(legacy_mc, derived_cipher_since(db).await?)),
+        None => None,
+    };
     let prefix = format!("{}/{user}", generation_prefix(w_id, generation));
     Ok(Some(Backend {
         store,
         mc,
-        legacy_mc,
+        legacy,
         prefix,
         storage_id,
         generation,
@@ -739,6 +812,10 @@ struct PulledSession {
     /// so the page may mix two versions: the browser starts the session over.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     moved: bool,
+    /// The head was opened with the cipher from before the derived one, which whoever holds
+    /// the workspace key can also write: the browser keeps no arrangement it carries.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    older_cipher: bool,
 }
 
 /// How many times a page whose listing moved while it was read is read again before it is
@@ -815,8 +892,8 @@ async fn pull_page(
     let Some(listing) = backend.listing_fingerprint(sid).await? else {
         return Ok(PullStep::Absent);
     };
-    let Read::Text(head) = backend
-        .get(&backend.head_key(sid), MAX_HEAD_BYTES + CIPHER_PADDING)
+    let (Read::Text(head), older_cipher) = backend
+        .get_opened(&backend.head_key(sid), MAX_HEAD_BYTES + CIPHER_PADDING)
         .await?
     else {
         return Ok(PullStep::Absent);
@@ -967,6 +1044,7 @@ async fn pull_page(
             next,
             listing,
             moved: false,
+            older_cipher,
         },
         size,
     ))
@@ -1503,7 +1581,7 @@ async fn sweep_workspace(
         let backend = Backend {
             store: store.clone(),
             mc: crypt_from_key_with_suffix(&key, user),
-            legacy_mc: None,
+            legacy: None,
             prefix: user_prefix.to_string(),
             storage_id: storage_id.clone(),
             generation,
@@ -1703,20 +1781,30 @@ mod tests {
     fn backups_read_the_older_cipher_and_write_one_it_cannot_read() {
         let (mc, legacy_mc) = backup_crypts("workspace-key", "ws", "user-hash", "instance-secret");
         let legacy = legacy_mc.clone().expect("a secret is set");
+        let since = chrono::Utc::now();
         let backend = Backend {
             store: Arc::new(windmill_object_store::object_store_reexports::InMemory::new()),
             mc,
-            legacy_mc,
+            legacy: legacy_mc.map(|mc| legacy_cipher(mc, since)),
             prefix: String::new(),
             storage_id: String::new(),
             generation: 0,
             retention_days: None,
             fallback: false,
         };
+        let rollout = chrono::Duration::from_std(PREVIOUS_RELEASE_ROLLOUT_UPTIME).unwrap();
         let old = legacy.encrypt_bytes_in(b"{\"old\":1}", CipherFormat::V2);
-        assert_eq!(backend.open(&old).as_deref(), Some("{\"old\":1}"));
+        // A user's own older backup stays restorable, including one a previous-release server
+        // wrote during the rollout; one dated after the older cipher was retired is not read.
+        let day_before = since - chrono::Duration::days(1);
+        let older = Ok(("{\"old\":1}".to_string(), true));
+        assert_eq!(backend.open(&old, day_before), older);
+        let last_read = since + LEGACY_CIPHER_READ_FOR - chrono::Duration::seconds(1);
+        assert_eq!(backend.open(&old, last_read), older);
+        assert!(backend.open(&old, since + LEGACY_CIPHER_READ_FOR).is_err());
+        assert!(backend.open(b"not a backup", day_before).is_err());
         let early = backend
-            .sealing_crypt(PREVIOUS_RELEASE_ROLLOUT_UPTIME - std::time::Duration::from_secs(1))
+            .sealing_crypt(since + rollout - chrono::Duration::seconds(1))
             .encrypt_bytes_in(b"{\"early\":1}", CipherFormat::LegacyCbc);
         let read_early_by_legacy = legacy
             .decrypt_bytes(&early)
@@ -1724,9 +1812,13 @@ mod tests {
             .and_then(|p| String::from_utf8(p).ok());
         assert_eq!(read_early_by_legacy.as_deref(), Some("{\"early\":1}"));
         let new = backend
-            .sealing_crypt(PREVIOUS_RELEASE_ROLLOUT_UPTIME)
+            .sealing_crypt(since + rollout)
             .encrypt_bytes_in(b"{\"new\":1}", CipherFormat::V2);
-        assert_eq!(backend.open(&new).as_deref(), Some("{\"new\":1}"));
+        let years_later = since + chrono::Duration::days(1000);
+        assert_eq!(
+            backend.open(&new, years_later),
+            Ok(("{\"new\":1}".to_string(), false))
+        );
         let read_by_legacy = legacy
             .decrypt_bytes(&new)
             .ok()

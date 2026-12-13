@@ -235,7 +235,9 @@ describe('sessionFromHead', () => {
 				summary: 'title',
 				previewTabs: [{ id: 't1', url: '/scripts/get/f/a/b', loc: '/scripts/get/f/a/b' }],
 				activePreviewTabId: 't1',
-				previewSize: 40
+				previewSize: 40,
+				pinned: true,
+				icon: 'rocket'
 			})
 		)
 		const head = {
@@ -263,6 +265,11 @@ describe('sessionFromHead', () => {
 		expect(sessionFromHead(head, expectFor)?.previewTabs).toEqual([
 			{ id: 'd', url: '/flows/get/f/a/b', loc: '/flows/get/f/a/b' }
 		])
+	})
+
+	it('keeps a pin and an icon name only in their own shape', () => {
+		const head = { id: 's1', workspace_id: 'ws', createdAt: 1, pinned: 'yes', icon: '<img src=x>' }
+		expect(sessionFromHead(head, expectFor)).toEqual({ id: 's1', workspace_id: 'ws', createdAt: 1 })
 	})
 
 	it('refuses a head for another session or workspace', () => {
@@ -310,6 +317,37 @@ describe('chatFromBackup', () => {
 			},
 			{ role: 'tool', tool_call_id: 't1', content: 'done' }
 		])
-		expect(chat.displayMessages).toBe(record.displayMessages)
+		expect(chat.displayMessages).toEqual([{ role: 'user', content: 'hi', fromBackup: true }])
+	})
+
+	it('carries no approval over: allowed hosts are asked again and open cards are closed', () => {
+		const record = {
+			id: 'c1',
+			sessionId: 's1',
+			lastModified: 1,
+			actualMessages: [],
+			displayMessages: [
+				{ role: 'tool', tool_call_id: 'a', content: 'Fetched', allowedTarget: 'host:x.example' },
+				{
+					role: 'tool',
+					tool_call_id: 'b',
+					content: 'Save secret',
+					isLoading: true,
+					secretRequest: { fields: [] }
+				},
+				{ role: 'tool', tool_call_id: 'c', content: 'Deploy', needsConfirmation: true },
+				{
+					role: 'tool',
+					tool_call_id: 'd',
+					content: 'Answered',
+					userQuestion: { question: 'q', answers: ['yes'] }
+				}
+			]
+		}
+		const [fetched, secret, deploy, answered] = chatFromBackup(record).displayMessages as any[]
+		expect(fetched).not.toHaveProperty('allowedTarget')
+		expect(secret).toMatchObject({ isLoading: false, secretRequest: { canceled: true } })
+		expect(deploy).toMatchObject({ isLoading: false, needsConfirmation: false })
+		expect(answered).toEqual(record.displayMessages[3])
 	})
 })

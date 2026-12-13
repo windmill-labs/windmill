@@ -492,6 +492,8 @@ export type UserDisplayMessage = BaseDisplayMessage & {
 	// The client authored this turn itself (background-job auto-resume), not the
 	// user — ArrowUp recall must skip it.
 	synthetic?: boolean
+	// Restored from a session backup: naming a host here does not allow reaching it.
+	fromBackup?: boolean
 	// The scope the turn was sent in, `null` for the whole workspace; absent outside sessions.
 	workingIn?: string[] | null
 }
