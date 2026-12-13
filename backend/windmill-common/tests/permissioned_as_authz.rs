@@ -99,6 +99,12 @@ async fn test_super_admin_exemption_requires_workspace_membership(db: Pool<Postg
     assert!(check("test@windmill.dev", "test-workspace").await);
     assert!(!check("test@windmill.dev", "other-ws").await);
     assert!(!check("test2@windmill.dev", "test-workspace").await);
+    sqlx::query("DELETE FROM usr WHERE workspace_id = 'admins'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(check("test@windmill.dev", "admins").await);
+    assert!(!check("test2@windmill.dev", "admins").await);
 
     sqlx::query("UPDATE usr SET disabled = true WHERE email = 'test@windmill.dev'")
         .execute(&db)

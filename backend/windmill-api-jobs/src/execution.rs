@@ -64,6 +64,13 @@ use crate::types::RunJobQuery;
 // Tag / license checks
 // ---------------------------------------------------------------------------
 
+/// The tag exemption a superadmin caller gets, held to the same membership rule as the workers'
+/// checks ([`windmill_common::auth::is_super_admin_in_workspace`]). A job token never gets it.
+async fn is_super_admin_for_tags(db: &DB, authed: &ApiAuthed, w_id: &str) -> error::Result<bool> {
+    Ok(windmill_api_auth::is_super_admin_authed(db, authed).await?
+        && windmill_common::auth::is_super_admin_in_workspace(db, &authed.email, w_id).await?)
+}
+
 /// `args` must be the ones the job is pushed with, see [`windmill_queue::check_tag_available_for_push`].
 pub async fn check_tag_available_for_workspace(
     db: &DB,
@@ -74,8 +81,7 @@ pub async fn check_tag_available_for_workspace(
 ) -> error::Result<()> {
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
-        // Job-aware: a WM_TOKEN running as a superadmin must not unlock restricted tags.
-        let is_super_admin = windmill_api_auth::is_super_admin_authed(db, authed).await?;
+        let is_super_admin = is_super_admin_for_tags(db, authed, w_id).await?;
         check_tag_available_for_push(db, w_id, tag, args, is_super_admin, tags).await
     } else {
         Ok(())
@@ -92,8 +98,7 @@ pub async fn check_tag_as_written_available_for_workspace(
 ) -> error::Result<()> {
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
-        // Job-aware: a WM_TOKEN running as a superadmin must not unlock restricted tags.
-        let is_super_admin = windmill_api_auth::is_super_admin_authed(db, authed).await?;
+        let is_super_admin = is_super_admin_for_tags(db, authed, w_id).await?;
         check_tag_available_for_workspace_internal(
             db,
             w_id,
@@ -327,9 +332,7 @@ pub async fn caller_run_args(
         let db_with_authed =
             DbWithOptAuthed::from_authed(&caller, db.clone(), Some(user_db.clone()));
         let types = match schema {
-            Some(schema)
-                if restricted && args.values().any(|v| v.get().starts_with("\"$res:")) =>
-            {
+            Some(schema) if restricted && args.values().any(|v| v.get().starts_with("\"$res:")) => {
                 resource_inputs(db, w_id, &schema).await?
             }
             _ => HashMap::new(),
@@ -349,21 +352,23 @@ pub async fn caller_run_args(
                 Some((path, rt)) => {
                     resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id).await
                 }
-                None => async {
-                    let value = serde_json::from_str(args[&k].get())
-                        .map_err(|e| Error::BadRequest(e.to_string()))?;
-                    let value = windmill_store::resources::transform_json_value(
-                        &db_with_authed,
-                        w_id,
-                        value,
-                        &None,
-                        None,
-                        0,
-                    )
-                    .await?;
-                    encrypted_for_job(db, w_id, job_id, &value).await
+                None => {
+                    async {
+                        let value = serde_json::from_str(args[&k].get())
+                            .map_err(|e| Error::BadRequest(e.to_string()))?;
+                        let value = windmill_store::resources::transform_json_value(
+                            &db_with_authed,
+                            w_id,
+                            value,
+                            &None,
+                            None,
+                            0,
+                        )
+                        .await?;
+                        encrypted_for_job(db, w_id, job_id, &value).await
+                    }
+                    .await
                 }
-                .await,
             };
             match value {
                 Ok(value) => {

@@ -445,6 +445,8 @@ pub async fn is_super_admin_email<'c>(db: impl sqlx::PgExecutor<'c>, email: &str
 /// instance superadmin counts only while an active member of `w_id`. A job can
 /// run as a superadmin who belongs to no `usr` row there, and the tag and quota
 /// exemptions derived from this must not reach past what a member could do.
+/// `admins` is the superadmins' own workspace, often with no `usr` row for them
+/// (a fresh instance has none), so there every superadmin counts as a member.
 pub async fn is_super_admin_in_workspace<'c>(
     db: impl sqlx::PgExecutor<'c>,
     email: &str,
@@ -452,6 +454,9 @@ pub async fn is_super_admin_in_workspace<'c>(
 ) -> Result<bool> {
     if email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL {
         return Ok(true);
+    }
+    if w_id == "admins" {
+        return is_super_admin_email(db, email).await;
     }
 
     sqlx::query_scalar!(
