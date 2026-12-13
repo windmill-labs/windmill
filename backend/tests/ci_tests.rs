@@ -219,6 +219,111 @@ mod ci_tests {
         Ok(())
     }
 
+    /// A pattern spanning several folders is kept for anyone and runs for each matched item
+    /// its test's identity can write: an admin's for every folder, a member's only for the
+    /// folders they can write, skipped with the reason elsewhere, and left out of the suite.
+    #[sqlx::test(fixtures("base"))]
+    async fn test_ci_test_pattern_across_folders(db: Pool<Postgres>) -> anyhow::Result<()> {
+        const W: &str = "test-workspace";
+        let (_client, port, _s) = init_client(db.clone()).await;
+        let http = reqwest::Client::new();
+        let deploy = |token: &'static str, content: &'static str, path: &'static str| {
+            http.post(format!(
+                "http://localhost:{port}/api/w/{W}/scripts/create?skip_ci_tests=true"
+            ))
+            .bearer_auth(token)
+            .json(&NewScript { language: ScriptLang::Bun, ..quick_ns(content, path, None) })
+            .send()
+        };
+        sqlx::query(
+            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms) VALUES \
+             ($1, 'shared', 'shared', '{u/test-user}', '{\"u/test-user-2\": true}'), \
+             ($1, 'locked', 'locked', '{u/test-user}', '{}')",
+        )
+        .bind(W)
+        .execute(&db)
+        .await?;
+        for path in ["f/shared/item", "f/locked/item"] {
+            deploy("SECRET_TOKEN", "export function main() { return 1 }", path)
+                .await?
+                .error_for_status()?;
+        }
+        let warning = |r: &reqwest::Response| {
+            r.headers()
+                .get("x-windmill-warning")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+
+        let admin = deploy(
+            "SECRET_TOKEN",
+            "// test: script/f/**\nexport function main() { return true }",
+            "u/test-user/ci_all_folders",
+        )
+        .await?
+        .error_for_status()?;
+        assert_eq!(warning(&admin), None);
+        let member = deploy(
+            "SECRET_TOKEN_2",
+            "// test: script/f/**\nexport function main() { return true }",
+            "u/test-user-2/ci_all_folders",
+        )
+        .await?
+        .error_for_status()?;
+        assert!(
+            warning(&member).is_some_and(|w| w.contains("script/f/**")),
+            "{:?}",
+            warning(&member)
+        );
+
+        let runs_as = |job_ids: Vec<uuid::Uuid>| {
+            sqlx::query_scalar::<_, String>(
+                "SELECT permissioned_as FROM v2_job WHERE id = ANY($1) ORDER BY permissioned_as",
+            )
+            .bind(job_ids)
+            .fetch_all(&db)
+        };
+        let runs = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
+            &db,
+            W,
+            "f/shared/item",
+            "script",
+        )
+        .await?;
+        assert!(runs.skipped.is_empty(), "{:?}", runs.skipped);
+        assert_eq!(
+            runs_as(runs.job_ids).await?,
+            ["u/test-user", "u/test-user-2"]
+        );
+
+        let runs = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
+            &db,
+            W,
+            "f/locked/item",
+            "script",
+        )
+        .await?;
+        assert_eq!(runs_as(runs.job_ids).await?, ["u/test-user"]);
+        assert_eq!(runs.skipped.len(), 1);
+        assert_eq!(
+            runs.skipped[0].test_script_path,
+            "u/test-user-2/ci_all_folders"
+        );
+        assert!(
+            runs.skipped[0]
+                .reason
+                .contains("cannot write script/f/locked/item"),
+            "{:?}",
+            runs.skipped
+        );
+
+        let suite = windmill_dep_map::ci_tests::trigger_all_ci_tests(&db, W).await?;
+        assert!(suite.skipped.is_empty(), "{:?}", suite.skipped);
+        assert_eq!(suite.job_ids.len(), 3);
+
+        Ok(())
+    }
+
     /// In a fork, a test still at the version copied from the parent runs as the fork's
     /// owner; a version deployed in the fork runs as its own deployer.
     #[sqlx::test(fixtures("base"))]

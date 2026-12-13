@@ -48,6 +48,9 @@ pub struct CiTestSkip {
     /// `<kind>/<path>` of the item the run would have tested.
     pub tested_item: String,
     pub reason: String,
+    /// Skipped only because the test's identity cannot write the tested item.
+    #[serde(skip)]
+    pub cannot_write: bool,
 }
 
 #[derive(Default)]
@@ -78,10 +81,28 @@ pub fn ci_test_item_perms_query(kind: &str) -> Option<&'static str> {
     }
 }
 
+/// The `u/<user>` or `f/<folder>` a wildcard pattern stays within, when its first two
+/// segments are literal.
+fn ci_test_pattern_namespace(pattern: &str) -> Option<String> {
+    let namespace: Vec<&str> = pattern.splitn(3, '/').take(2).collect();
+    if namespace.len() < 2 || namespace.iter().any(|s| s.contains('*') || s.is_empty()) {
+        return None;
+    }
+    Some(namespace.join("/"))
+}
+
+/// A wildcard pattern that can match items of more than one user or folder, such as `f/**`,
+/// `u/*/x` or `**`.
+pub fn ci_test_pattern_spans_namespaces(pattern: &str) -> bool {
+    pattern.contains('*') && ci_test_pattern_namespace(pattern).is_none()
+}
+
 /// Whether a CI test running as `authed` may name `kind/path`: it must be able to write the
 /// item, or, for a wildcard pattern, the user or folder the pattern stays within. Read access
-/// to a folder is not enough. Checked when the test is deployed and again for every run, since
-/// grants change after a deploy and a wildcard only names concrete items at run time.
+/// to a folder is not enough. A pattern spanning several users or folders is accepted for
+/// anyone: what it names is only known per run, and each run is checked against the concrete
+/// item it tests. Checked when the test is deployed and again for every run, since grants
+/// change after a deploy and a wildcard only names concrete items at run time.
 pub async fn can_name_ci_test_target(
     authed: &windmill_api_auth::ApiAuthed,
     db: &sqlx::Pool<sqlx::Postgres>,
@@ -104,19 +125,13 @@ pub async fn can_name_ci_test_target(
         .await
         .is_ok());
     }
-    let namespace: Vec<&str> = path.splitn(3, '/').take(2).collect();
-    if namespace.len() < 2 || namespace.iter().any(|s| s.contains('*') || s.is_empty()) {
-        return Ok(false);
-    }
+    let Some(namespace) = ci_test_pattern_namespace(path) else {
+        return Ok(true);
+    };
     Ok(
-        windmill_api_auth::require_rename_destination_writer(
-            authed,
-            &namespace.join("/"),
-            w_id,
-            db,
-        )
-        .await
-        .is_ok(),
+        windmill_api_auth::require_rename_destination_writer(authed, &namespace, w_id, db)
+            .await
+            .is_ok(),
     )
 }
 

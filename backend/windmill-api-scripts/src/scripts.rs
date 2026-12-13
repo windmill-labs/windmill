@@ -2120,12 +2120,22 @@ async fn create_script_internal<'c>(
             )
             .await?
             {
+                if !authed.is_admin
+                    && windmill_dep_map::ci_tests::ci_test_pattern_spans_namespaces(&item.path)
+                {
+                    ci_test_warnings.push(format!(
+                        "The test reference {}/{} spans several users or folders: it runs only \
+                         for the items the test's identity can write, and is skipped, with the \
+                         reason, for the others.",
+                        item.kind, item.path
+                    ));
+                }
                 kept.push(item);
             } else {
                 ci_test_warnings.push(format!(
                     "The test reference {}/{} was not saved: {} cannot write it. A CI test can \
-                     only name items its deployer can write, and a wildcard must stay within a \
-                     user or folder they can write, as in f/<folder>/**.",
+                     only name items its deployer can write, and a wildcard within one user or \
+                     folder, as in f/<folder>/**, only one they can write.",
                     item.kind, item.path, authed.username
                 ));
             }
