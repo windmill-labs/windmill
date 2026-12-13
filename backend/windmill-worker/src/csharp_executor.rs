@@ -234,6 +234,7 @@ async fn restore_cs_proj(
                 .replace("{BUILD_DIR}", dir)
                 .replace("{NUGET_PACKAGES}", &nuget_dir)
                 .replace("{NUGET_PACKAGES_RW}", "true")
+                .replace("{NUGET_USER_MOUNT}", &nuget_user_mount())
                 .replace("{DOTNET_ROOT}", DOTNET_ROOT.as_str())
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
@@ -314,9 +315,23 @@ fn nuget_feed_envs() -> Vec<(String, String)> {
         .filter(|(k, _)| {
             k.starts_with("NuGetPackageSourceCredentials_")
                 || k.starts_with("VSS_NUGET_")
+                || k.starts_with("ARTIFACTS_CREDENTIALPROVIDER_")
                 || (k.starts_with("NUGET_") && k != "NUGET_PACKAGES")
         })
         .collect()
+}
+
+/// The worker's `$HOME/.nuget` (user-level `NuGet/NuGet.Config`, credential plugins), bound
+/// read-only where NuGet looks for it in the restore jail: under `DOTNET_CLI_HOME`, `/tmp`.
+/// Only with a user config in it: without one NuGet writes a default there, which a read-only
+/// mount refuses.
+#[cfg(feature = "csharp")]
+fn nuget_user_mount() -> String {
+    let src = format!("{}/.nuget", HOME_ENV.as_str());
+    if src.contains(['"', '\\']) || !Path::new(&src).join("NuGet/NuGet.Config").is_file() {
+        return String::new();
+    }
+    format!("mount {{\n    src: \"{src}\"\n    dst: \"/tmp/.nuget\"\n    is_bind: true\n    rw: false\n    mandatory: false\n}}\n")
 }
 
 #[cfg(not(feature = "csharp"))]
@@ -615,6 +630,7 @@ async fn build_cs_proj(
                 .replace("{BUILD_DIR}", &staging.path)
                 .replace("{NUGET_PACKAGES}", &nuget_dir)
                 .replace("{NUGET_PACKAGES_RW}", "false")
+                .replace("{NUGET_USER_MOUNT}", "")
                 .replace("{DOTNET_ROOT}", DOTNET_ROOT.as_str())
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)

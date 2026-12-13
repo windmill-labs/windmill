@@ -36,6 +36,7 @@ use windmill_common::datatable_roles::{
     DatatableRoleCluster, ADMIN_DATATABLE_ROLE, CUSTOM_INSTANCE_USER,
 };
 use windmill_common::error::{pg_error_message, Error, JsonResult, Result};
+use windmill_common::pg_params::typed;
 use windmill_common::workspaces::{resolve_governing_datatable, DataTable, GoverningDatatable};
 use windmill_common::{PgDatabase, DB};
 
@@ -79,6 +80,23 @@ impl AclTarget {
         }
     }
 
+    /// Postgres truncates a quoted identifier past 63 bytes, but a name compared as text in the
+    /// catalog lookups does not match the truncated object: the plan would miss what the DDL acts
+    /// on.
+    fn check_name_lengths(&self) -> Result<()> {
+        let names: &[&String] = match self {
+            AclTarget::Database => &[],
+            AclTarget::Schema { schema } => &[schema],
+            AclTarget::Table { schema, table } => &[schema, table],
+        };
+        match names.iter().find(|n| n.len() > 63) {
+            Some(name) => Err(Error::BadRequest(format!(
+                "'{name}' is longer than the 63 bytes a Postgres identifier can hold"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// What it is called in a message.
     pub(crate) fn label(&self, dbname: &str) -> String {
         match self {
@@ -99,7 +117,7 @@ pub struct AclTargetQuery {
 impl TryFrom<AclTargetQuery> for AclTarget {
     type Error = Error;
     fn try_from(q: AclTargetQuery) -> Result<Self> {
-        match (q.kind.as_str(), q.schema, q.table) {
+        let target = match (q.kind.as_str(), q.schema, q.table) {
             ("database", _, _) => Ok(AclTarget::Database),
             ("schema", Some(schema), _) => Ok(AclTarget::Schema { schema }),
             ("table", Some(schema), Some(table)) => Ok(AclTarget::Table { schema, table }),
@@ -110,7 +128,9 @@ impl TryFrom<AclTargetQuery> for AclTarget {
                 "A table target needs a table".to_string(),
             )),
             (kind, _, _) => Err(Error::BadRequest(format!("Unknown ACL target '{kind}'"))),
-        }
+        }?;
+        target.check_name_lengths()?;
+        Ok(target)
     }
 }
 
@@ -505,13 +525,13 @@ async fn read_owned_objects(
     schema: &str,
 ) -> Result<Vec<OwnedObject>> {
     let rows = client
-        .query(
+        .query_typed(
             concat!(
                 "SELECT kind, identity FROM (",
                 schema_owned_objects!(),
                 ") o ORDER BY kind, identity"
             ),
-            &[&schema],
+            &[typed(&schema)],
         )
         .await
         .map_err(|e| {
@@ -583,7 +603,7 @@ async fn read_former_owner_defaults(
     new_owner: &str,
 ) -> Result<Option<FormerOwnerDefaults>> {
     let database_wide = client
-        .query_opt(
+        .query_typed_opt(
             concat!(
                 "SELECT pg_get_userbyid(n.nspowner), pg_get_userbyid(g.defaclrole),
                         g.defaclobjtype::text
@@ -596,7 +616,7 @@ async fn read_former_owner_defaults(
                  ORDER BY 2, 3
                  LIMIT 1"
             ),
-            &[&schema, &new_owner],
+            &[typed(&schema), typed(&new_owner)],
         )
         .await
         .map_err(|e| {
@@ -622,7 +642,7 @@ async fn read_former_owner_defaults(
     }
 
     let rows = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT pg_get_userbyid(n.nspowner), pg_get_userbyid(d.defaclrole),
                     d.defaclobjtype::text, pg_has_role(d.defaclrole, 'USAGE')
              FROM pg_namespace n
@@ -635,7 +655,7 @@ async fn read_former_owner_defaults(
                AND d.defaclobjtype IN ('r', 'S', 'f', 'T')
                AND n.nspowner <> (SELECT oid FROM pg_roles WHERE rolname = $2)
              ORDER BY 2, 3",
-            &[&schema, &new_owner],
+            &[typed(&schema), typed(&new_owner)],
         )
         .await
         .map_err(|e| {
@@ -759,7 +779,7 @@ async fn read_revoked_grants(
                 _ => ("f", "functions"),
             };
             let database_wide = client
-                .query(
+                .query_typed(
                     concat!(
                         "SELECT pg_get_userbyid(g.defaclrole), g.privilege_type FROM (",
                         database_wide_defaults!(),
@@ -768,7 +788,7 @@ async fn read_revoked_grants(
                            AND g.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2)
                          ORDER BY 1, 2"
                     ),
-                    &[&objtype, &pg_role],
+                    &[typed(&objtype), typed(&pg_role)],
                 )
                 .await
                 .map_err(read_error)?;
@@ -795,7 +815,7 @@ async fn read_revoked_grants(
                 )));
             }
             let rows = client
-                .query(
+                .query_typed(
                     "SELECT pg_get_userbyid(d.defaclrole), pg_has_role(d.defaclrole, 'USAGE'),
                             a.privilege_type
                      FROM pg_default_acl d
@@ -803,7 +823,7 @@ async fn read_revoked_grants(
                           aclexplode(d.defaclacl) a
                      WHERE n.nspname = $1 AND d.defaclobjtype::text = $2
                        AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $3)",
-                    &[schema, &objtype, &pg_role],
+                    &[typed(schema), typed(&objtype), typed(&pg_role)],
                 )
                 .await
                 .map_err(read_error)?;
@@ -817,7 +837,7 @@ async fn read_revoked_grants(
             let rows = match target {
                 AclTarget::Database => {
                     client
-                        .query(
+                        .query_typed(
                             concat!(
                                 "SELECT ",
                                 grant_source!("d.datdba"),
@@ -827,13 +847,13 @@ async fn read_revoked_grants(
                                  WHERE d.datname = current_database()
                                    AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $1)"
                             ),
-                            &[&pg_role],
+                            &[typed(&pg_role)],
                         )
                         .await
                 }
                 AclTarget::Schema { schema } => {
                     client
-                        .query(
+                        .query_typed(
                             concat!(
                                 "SELECT ",
                                 grant_source!("n.nspowner"),
@@ -843,13 +863,16 @@ async fn read_revoked_grants(
                                  WHERE n.nspname = $1
                                    AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2)"
                             ),
-                            &[schema, &pg_role],
+                            &[typed(schema), typed(&pg_role)],
                         )
                         .await
                 }
                 AclTarget::Table { schema, table } => {
                     client
-                        .query(RELATION_GRANTS, &[schema, table, &pg_role])
+                        .query_typed(
+                            RELATION_GRANTS,
+                            &[typed(schema), typed(table), typed(&pg_role)],
+                        )
                         .await
                 }
             }
@@ -861,7 +884,7 @@ async fn read_revoked_grants(
                 let rows = match object_keyword(&object.kind)? {
                     "ROUTINE" => {
                         client
-                            .query(
+                            .query_typed(
                                 concat!(
                                     "SELECT ",
                                     grant_source!("p.proowner"),
@@ -874,17 +897,20 @@ async fn read_revoked_grants(
                                    AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $4)"
                                 ),
                                 &[
-                                    schema,
-                                    &object.name,
-                                    &object.args.as_deref().unwrap_or(""),
-                                    &pg_role,
+                                    typed(schema),
+                                    typed(&object.name),
+                                    typed(&object.args.as_deref().unwrap_or("")),
+                                    typed(&pg_role),
                                 ],
                             )
                             .await
                     }
                     _ => {
                         client
-                            .query(RELATION_GRANTS, &[schema, &object.name, &pg_role])
+                            .query_typed(
+                                RELATION_GRANTS,
+                                &[typed(schema), typed(&object.name), typed(&pg_role)],
+                            )
                             .await
                     }
                 }
@@ -949,7 +975,7 @@ async fn read_schema_objects(
     schema: &str,
 ) -> Result<Vec<AclObject>> {
     let rows = client
-        .query(
+        .query_typed(
             "SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, c.relname, NULL::text
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = $1 AND c.relkind = ANY(ARRAY['r','p','v','m','S','f']::\"char\"[])
@@ -958,7 +984,7 @@ async fn read_schema_objects(
                     pg_get_function_identity_arguments(p.oid)
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
              WHERE n.nspname = $1",
-            &[&schema],
+            &[typed(&schema)],
         )
         .await
         .map_err(|e| {
@@ -1019,7 +1045,7 @@ async fn read_owner(client: &tokio_postgres::Client, target: &AclTarget) -> Resu
     let row = match target {
         AclTarget::Database => {
             client
-                .query_opt(
+                .query_typed_opt(
                     "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()",
                     &[],
                 )
@@ -1027,7 +1053,7 @@ async fn read_owner(client: &tokio_postgres::Client, target: &AclTarget) -> Resu
         }
         AclTarget::Schema { schema } => {
             client
-                .query_opt(
+                .query_typed_opt(
                     // `public` is owned by `pg_database_owner`, a placeholder role whose membership
                     // is whoever owns the database — naming it back would say nothing, so resolve
                     // it to that owner.
@@ -1037,17 +1063,17 @@ async fn read_owner(client: &tokio_postgres::Client, target: &AclTarget) -> Resu
                                      ELSE n.nspowner END AS owner
                          FROM pg_namespace n WHERE n.nspname = $1
                      ) o",
-                    &[schema],
+                    &[typed(schema)],
                 )
                 .await
         }
         AclTarget::Table { schema, table } => {
             client
-                .query_opt(
+                .query_typed_opt(
                     "SELECT pg_get_userbyid(c.relowner)
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE n.nspname = $1 AND c.relname = $2",
-                    &[schema, table],
+                    &[typed(schema), typed(table)],
                 )
                 .await
         }
@@ -1060,7 +1086,7 @@ async fn read_children(client: &tokio_postgres::Client, target: &AclTarget) -> R
     let rows = match target {
         AclTarget::Database => {
             client
-                .query(
+                .query_typed(
                     "SELECT nspname::text FROM pg_namespace
                      WHERE nspname <> 'information_schema' AND nspname NOT LIKE 'pg\\_%'
                      ORDER BY nspname",
@@ -1070,12 +1096,12 @@ async fn read_children(client: &tokio_postgres::Client, target: &AclTarget) -> R
         }
         AclTarget::Schema { schema } => {
             client
-                .query(
+                .query_typed(
                     "SELECT c.relname::text
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE n.nspname = $1 AND c.relkind = ANY(ARRAY['r','p']::\"char\"[])
                      ORDER BY c.relname",
-                    &[schema],
+                    &[typed(schema)],
                 )
                 .await
         }
@@ -1116,7 +1142,7 @@ async fn get_datatable_acl(
         .ok_or_else(|| Error::NotFound(format!("{} not found", target.label(&dbname))))?;
     let grants = read_grants(&client, &target).await?;
     let supports_maintain: bool = client
-        .query_one(
+        .query_typed_one(
             "SELECT current_setting('server_version_num')::int >= 170000",
             &[],
         )
@@ -1155,7 +1181,7 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
     let mut rows = match target {
         AclTarget::Database => {
             let mut out = client
-                .query(
+                .query_typed(
                     concat!(
                         "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
                                 a.privilege_type, NULL::text, NULL::text, NULL::text, NULL::text, ",
@@ -1169,7 +1195,7 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
                 .map_err(grant_read_error)?;
             out.extend(
                 client
-                    .query(
+                    .query_typed(
                         // Default privileges set database-wide reach what is created in every
                         // schema, so they are the database's to show rather than any schema's.
                         concat!(
@@ -1193,7 +1219,7 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
         }
         AclTarget::Schema { schema } => {
             let mut out = client
-                .query(
+                .query_typed(
                     concat!(
                         "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
                                 a.privilege_type, NULL::text, NULL::text, NULL::text, NULL::text, ",
@@ -1201,13 +1227,13 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
                         " FROM pg_namespace n, aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) a
                          WHERE n.nspname = $1 AND a.grantee <> n.nspowner"
                     ),
-                    &[schema],
+                    &[typed(schema)],
                 )
                 .await
                 .map_err(grant_read_error)?;
             out.extend(
                 client
-                    .query(
+                    .query_typed(
                         concat!(
                             "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
                                     a.privilege_type, c.relname, NULL::text,
@@ -1222,14 +1248,14 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
                                AND c.relkind = ANY(ARRAY['r','p','v','m','S','f']::\"char\"[])
                                AND a.grantee <> c.relowner"
                         ),
-                        &[schema],
+                        &[typed(schema)],
                     )
                     .await
                     .map_err(grant_read_error)?,
             );
             out.extend(
                 client
-                    .query(
+                    .query_typed(
                         // Routines carry their own acl in `pg_proc`; without this a grant made here
                         // would vanish on the next read and could never be revoked back.
                         concat!(
@@ -1243,14 +1269,14 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
                                   aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
                              WHERE n.nspname = $1 AND a.grantee <> p.proowner"
                         ),
-                        &[schema],
+                        &[typed(schema)],
                     )
                     .await
                     .map_err(grant_read_error)?,
             );
             out.extend(
                 client
-                    .query(
+                    .query_typed(
                         // `USAGE` on a type is what lets a role use it in a column. Only a type the
                         // schema holds in its own right has an acl: an array, a row type and a
                         // multirange answer to their element, table or range.
@@ -1269,14 +1295,14 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
                                WHERE x.classid = 'pg_type'::regclass AND x.objid = t.oid
                                  AND x.objsubid = 0 AND x.deptype = 'i')"
                         ),
-                        &[schema],
+                        &[typed(schema)],
                     )
                     .await
                     .map_err(grant_read_error)?,
             );
             out.extend(
                 client
-                    .query(
+                    .query_typed(
                         // What a creating role set is taken back `FOR ROLE` that role, which only
                         // a role acting for it may do.
                         "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
@@ -1289,7 +1315,7 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
                          JOIN pg_namespace n ON n.oid = d.defaclnamespace,
                               aclexplode(d.defaclacl) a
                          WHERE n.nspname = $1",
-                        &[schema],
+                        &[typed(schema)],
                     )
                     .await
                     .map_err(grant_read_error)?,
@@ -1297,7 +1323,7 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
             out
         }
         AclTarget::Table { schema, table } => client
-            .query(
+            .query_typed(
                 concat!(
                     "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
                             a.privilege_type, NULL::text, NULL::text, NULL::text, NULL::text, ",
@@ -1308,7 +1334,7 @@ async fn read_grants(client: &tokio_postgres::Client, target: &AclTarget) -> Res
                               CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END::\"char\", c.relowner))) a
                      WHERE n.nspname = $1 AND c.relname = $2 AND a.grantee <> c.relowner"
                 ),
-                &[schema, table],
+                &[typed(schema), typed(table)],
             )
             .await
             .map_err(grant_read_error)?,
@@ -1410,7 +1436,7 @@ async fn ensure_grant_options(
     dbname: &str,
 ) {
     let held = client
-        .query_one(
+        .query_typed_one(
             "SELECT has_database_privilege(current_database(), 'CONNECT WITH GRANT OPTION')
                 AND has_database_privilege(current_database(), 'CREATE WITH GRANT OPTION')
                 AND (to_regnamespace('public') IS NULL
@@ -1479,6 +1505,7 @@ async fn build_plan(
     target: &AclTarget,
     change: &AclChange,
 ) -> Result<AclPlan> {
+    target.check_name_lengths()?;
     let role = change.role();
     // `admin` is the login the data table itself reaches Postgres through, and the one every
     // change here runs as: a revoke that lands leaves nothing able to grant it back.
@@ -1567,9 +1594,9 @@ async fn has_schema_usage(
     pg_role: &str,
 ) -> Result<bool> {
     Ok(client
-        .query_one(
+        .query_typed_one(
             "SELECT has_schema_privilege($1::name, $2::text, 'USAGE')",
-            &[&pg_role, &schema],
+            &[typed(&pg_role), typed(&schema)],
         )
         .await
         .map_err(|e| {
@@ -1591,18 +1618,18 @@ async fn missing_owner_privilege(
     let (row, missing) = match target {
         AclTarget::Table { schema, .. } => (
             client
-                .query_one(
+                .query_typed_one(
                     "SELECT has_schema_privilege($1::name, $2::text, 'CREATE')",
-                    &[&pg_role, schema],
+                    &[typed(&pg_role), typed(schema)],
                 )
                 .await,
             format!("CREATE on schema {schema}"),
         ),
         AclTarget::Schema { .. } => (
             client
-                .query_one(
+                .query_typed_one(
                     "SELECT has_database_privilege($1::name, current_database(), 'CREATE')",
-                    &[&pg_role],
+                    &[typed(&pg_role)],
                 )
                 .await,
             "CREATE on the database".to_string(),
@@ -1639,11 +1666,11 @@ async fn unmanaged_owner(
         AclTarget::Database => Ok(None),
         AclTarget::Table { schema, table } => {
             let row = client
-                .query_opt(
+                .query_typed_opt(
                     "SELECT pg_get_userbyid(c.relowner)
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE n.nspname = $1 AND c.relname = $2 AND NOT pg_has_role(c.relowner, 'USAGE')",
-                    &[schema, table],
+                    &[typed(schema), typed(table)],
                 )
                 .await
                 .map_err(read_error)?;
@@ -1651,7 +1678,7 @@ async fn unmanaged_owner(
         }
         AclTarget::Schema { schema } => {
             let row = client
-                .query_opt(
+                .query_typed_opt(
                     concat!(
                         "SELECT ord, identity, pg_get_userbyid(owner) FROM (
                              SELECT 0 AS ord, NULL::text AS identity, n.nspowner AS owner
@@ -1662,7 +1689,7 @@ async fn unmanaged_owner(
                         ") m
                          ) o WHERE NOT pg_has_role(owner, 'USAGE') ORDER BY ord, identity LIMIT 1"
                     ),
-                    &[schema],
+                    &[typed(schema)],
                 )
                 .await
                 .map_err(read_error)?;
@@ -1762,14 +1789,14 @@ async fn apply_datatable_acl(
     {
         let new_owner = pg_role_of(role, &catalog)?;
         let straggler = pg_tx
-            .query_opt(
+            .query_typed_opt(
                 concat!(
                     "SELECT identity FROM (",
                     schema_owned_objects!(),
                     ") m WHERE owner <> (SELECT oid FROM pg_roles WHERE rolname = $2)
                      ORDER BY 1 LIMIT 1"
                 ),
-                &[schema, &new_owner],
+                &[typed(schema), typed(&new_owner)],
             )
             .await
             .map_err(|e| {
@@ -1951,7 +1978,7 @@ mod tests {
             .await
             .unwrap();
         let creator: String = client
-            .query_one("SELECT current_user::text", &[])
+            .query_typed_one("SELECT current_user::text", &[])
             .await
             .unwrap()
             .get(0);
@@ -2035,7 +2062,7 @@ mod tests {
             .await
             .unwrap();
         let creator: String = client
-            .query_one("SELECT current_user::text", &[])
+            .query_typed_one("SELECT current_user::text", &[])
             .await
             .unwrap()
             .get(0);

@@ -499,6 +499,48 @@ pub async fn forbid_elevated_job_token(
     Ok(())
 }
 
+/// When the credential `token` that authenticated `authed` stops being valid, `None` if it does
+/// not expire. A token minted from it expires no later: a job token's expiry bounds its job, and
+/// a short-lived token must not be renewable into a longer one.
+pub async fn caller_credential_expiry(
+    db: &DB,
+    authed: &ApiAuthed,
+    token: &str,
+) -> error::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    if let Some(expiry) = authed.credential_expiry {
+        return Ok(Some(expiry));
+    }
+    if token.starts_with("jwt_ext_") {
+        return Ok(None);
+    }
+    if let Some(jwt) = token.strip_prefix("jwt_") {
+        let claims = windmill_common::jwt::decode_with_internal_secret::<
+            windmill_common::auth::JWTAuthClaims,
+        >(jwt)
+        .await
+        .map_err(|e| Error::NotAuthorized(format!("invalid token: {e}")))?;
+        return Ok(chrono::DateTime::from_timestamp(claims.exp as i64, 0));
+    }
+    Ok(sqlx::query_scalar!(
+        "SELECT expiration FROM token WHERE token_hash = $1",
+        windmill_common::auth::hash_token(token)
+    )
+    .fetch_optional(db)
+    .await?
+    .flatten())
+}
+
+/// `requested`, no later than `ceiling`.
+pub fn expiry_within(
+    requested: Option<chrono::DateTime<chrono::Utc>>,
+    ceiling: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match (requested, ceiling) {
+        (Some(r), Some(c)) => Some(r.min(c)),
+        (r, c) => r.or(c),
+    }
+}
+
 /// Forbid an irreversible action against the *account* a job token runs as.
 ///
 /// A job token borrows an `on_behalf_of` identity to do the runnable's work, and a

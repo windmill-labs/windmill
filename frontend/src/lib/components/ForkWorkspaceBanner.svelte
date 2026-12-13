@@ -12,6 +12,7 @@
 	import type { WorkspaceComparison } from '$lib/gen'
 	import { fetchWorkspaceComparison } from '$lib/workspaceComparison'
 	import { Button } from './common'
+	import ForkPullRequestBadge from './ForkPullRequestBadge.svelte'
 	import { onDestroy, onMount, untrack } from 'svelte'
 	import {
 		homeActionsGathered,
@@ -324,6 +325,9 @@
 			{/if}
 		</span>
 	{/key}
+	{#if $workspaceStore}
+		<ForkPullRequestBadge workspace={$workspaceStore} place="banner" />
+	{/if}
 	{#if !badged}
 		<Button
 			variant="subtle"

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT flow.visible_to_runner_only FROM flow_version\n             JOIN flow ON flow.workspace_id = flow_version.workspace_id\n                AND flow.path = flow_version.path\n             WHERE flow_version.id = $1 AND flow_version.workspace_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "visible_to_runner_only",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "eb32d29e2e570a1e1d052983832b2ec218a688cf64888942710d75b614e1b9f4"
+}

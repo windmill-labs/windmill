@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE debounce_key SET first_started_at = now() - interval '20 seconds'\n             WHERE key = 'test-workspace:' || $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a2c3778be8b169fc3e9e43c45bfd1d1aaeb8cc347cbff5654ab24f7b0c750437"
+}

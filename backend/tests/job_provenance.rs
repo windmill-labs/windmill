@@ -88,14 +88,25 @@ async fn preview_step_of_deployed_flow_is_deployed_within_its_path(db: Pool<Post
 #[sqlx::test(fixtures("base", "job_provenance"))]
 async fn claimed_paths_are_the_request_supplied_origins(db: Pool<Postgres>) {
     let flow = || claim("f/t/agent", ClaimedItem::Flow);
-    assert_eq!(claims(&db, "3bb0c0de-0000-4000-8000-000000000004").await, [flow()]);
-    assert_eq!(claims(&db, "3bb0c0de-0000-4000-8000-00000000000e").await, [flow()]);
+    assert_eq!(
+        claims(&db, "3bb0c0de-0000-4000-8000-000000000004").await,
+        [flow()]
+    );
+    assert_eq!(
+        claims(&db, "3bb0c0de-0000-4000-8000-00000000000e").await,
+        [flow()]
+    );
     assert_eq!(
         claims(&db, "3bb0c0de-0000-4000-8000-00000000000f").await,
         [flow(), claim("f/prod/deploy", ClaimedItem::Script)]
     );
-    assert_eq!(claims(&db, "3bb0c0de-0000-4000-8000-000000000006").await, [flow()]);
-    assert!(claims(&db, "3bb0c0de-0000-4000-8000-000000000002").await.is_empty());
+    assert_eq!(
+        claims(&db, "3bb0c0de-0000-4000-8000-000000000006").await,
+        [flow()]
+    );
+    assert!(claims(&db, "3bb0c0de-0000-4000-8000-000000000002")
+        .await
+        .is_empty());
     // A parent whose path names no item cannot cover the claims below it.
     assert_eq!(
         claims(&db, "3bb0c0de-0000-4000-8000-000000000013").await,
@@ -204,9 +215,10 @@ async fn digests_match_the_cli_vectors(db: Pool<Postgres>) {
     use serde_json::{json, Value};
     use windmill_common::job_provenance::RunAsType;
 
-    let v: Value =
-        serde_json::from_str(include_str!("../../cli/test/fixtures/item_digest_vectors.json"))
-            .unwrap();
+    let v: Value = serde_json::from_str(include_str!(
+        "../../cli/test/fixtures/item_digest_vectors.json"
+    ))
+    .unwrap();
     let (script, flow) = (&v["script"], &v["flow"]);
 
     sqlx::query(
@@ -295,5 +307,34 @@ async fn digests_match_the_cli_vectors(db: Pool<Postgres>) {
     assert_eq!(step.worker_group.as_deref(), Some("gpu-group"));
     assert_eq!(step.run_as_type, RunAsType::User);
 
-    assert_eq!(provenance(&db, "3bb0c0de-0000-4000-8000-000000000204").await.digest, None);
+    assert_eq!(
+        provenance(&db, "3bb0c0de-0000-4000-8000-000000000204")
+            .await
+            .digest,
+        None
+    );
+}
+
+#[sqlx::test(fixtures("base", "job_provenance"))]
+async fn chain_rooted_at_a_hub_script_is_not_deployed(db: Pool<Postgres>) {
+    let (root, step) = (
+        "3bb0c0de-0000-4000-8000-0000000000f1",
+        "3bb0c0de-0000-4000-8000-0000000000f2",
+    );
+    sqlx::query(
+        "INSERT INTO v2_job (id, workspace_id, kind, runnable_path, runnable_id, parent_job, created_by, permissioned_as, permissioned_as_email)
+         VALUES ($1::uuid, 'test-workspace', 'script_hub', 'hub/1/test/echo', NULL, NULL, 'test-user', 'u/test-user', 'test@windmill.dev'),
+                ($2::uuid, 'test-workspace', 'script', 'f/t/tool', 1111111111, $1::uuid, 'test-user', 'u/test-user', 'test@windmill.dev')",
+    )
+    .bind(root)
+    .bind(step)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    for job in [root, step] {
+        let p = provenance(&db, job).await;
+        assert!(!p.deployed && !p.latest, "job {job}");
+        assert!(p.claimed_paths.is_empty(), "job {job}");
+    }
 }

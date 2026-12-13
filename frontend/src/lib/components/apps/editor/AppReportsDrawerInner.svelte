@@ -342,9 +342,12 @@
 			}
 		} catch (err) {}
 
+		// Absent the first time reporting is enabled.
 		await FlowService.deleteFlowByPath({
 			workspace: $workspaceStore!,
 			path: flowPath
+		}).catch((e: any) => {
+			if (e?.status !== 404) throw e
 		})
 
 		await FlowService.createFlow({

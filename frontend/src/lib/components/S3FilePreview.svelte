@@ -19,6 +19,7 @@
 		type LoadFilePreviewResponse
 	} from '$lib/gen'
 	import { displayDate, displaySize, emptyString, isS3ImageKey } from '$lib/utils'
+	import { apiPath } from '$lib/apiPathParams'
 	import { twMerge } from 'tailwind-merge'
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
 	import S3ObjectTable from '$lib/components/common/fileDownload/S3ObjectTable.svelte'
@@ -321,7 +322,7 @@
 		{:else if fileMetadata && isS3ImageKey(fileMetadata.fileKey)}
 			<div>
 				<ExpandableImage
-					src={`/api/w/${ws}/job_helpers/load_image_preview?file_key=${encodeURIComponent(
+					src={apiPath`/api/w/${ws}/job_helpers/load_image_preview?file_key=${encodeURIComponent(
 						fileMetadata.fileKey
 					)}${storageQS}`}
 					alt="S3 preview"
@@ -334,7 +335,7 @@
 					<Loader2 class="animate-spin" />
 				{:then Module}
 					<Module.default
-						source={`/api/w/${ws}/job_helpers/load_image_preview?file_key=${encodeURIComponent(
+						source={apiPath`/api/w/${ws}/job_helpers/load_image_preview?file_key=${encodeURIComponent(
 							fileMetadata.fileKey
 						)}${storageQS}`}
 					/>

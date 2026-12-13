@@ -13,23 +13,16 @@ use windmill_api_auth::request_site::{self, Foreign};
 use windmill_common::error::Error;
 use windmill_common::users::COOKIE_NAME;
 
-use crate::triggers::trigger_helpers::RunnableId;
-
 /// Whether a request is a GET from a page of another origin authenticating on the session
-/// cookie alone. A GET handler that runs a script by path resolves it through
-/// [`Self::script_runnable`], which refuses a Hub script on such a request.
+/// cookie alone. Every GET handler that starts a run calls [`Self::check`] first, which refuses
+/// such a request whatever it runs.
 ///
 /// The cookie is `SameSite=Lax`, so browsers attach it to top-level GET navigations from any
-/// site, and to every request from a same-site page (a sibling subdomain). A `hub/` path runs
-/// any public Hub script, and an argument written `$var:<path>` or `$res:<path>` is resolved as
-/// the caller before the script sees it: such a GET lets any page pick a generic Hub script and
-/// hand it the victim's secrets, which the job can then send anywhere. What counts as another
-/// origin is decided by [`request_site::foreign_request`].
-///
-/// Workspace scripts and flows are not refused, by choice, so that GET links to them keep
-/// working. That is a scope decision, not a safety property: they still take attacker-chosen
-/// arguments, `$var:` and `$res:` included, resolved as the victim. What bounds the exposure
-/// is that the attacker needs a runnable path and can only run code the workspace deployed.
+/// site, and to every request from a same-site page (a sibling subdomain). Arguments written
+/// `$var:<path>` or `$res:<path>` are resolved as the caller before the job sees them, so such a
+/// GET would let any page run a deployed script or flow, or any public Hub script, as the
+/// signed-in user with arguments it chose. What counts as another origin is decided by
+/// [`request_site::foreign_request`], so `SESSION_COOKIE_TRUSTED_ORIGINS` admits named sites.
 ///
 /// The cookie is the only ambient credential. A bearer header is explicit, and so is the
 /// `token` query parameter the webhook URLs carry — a cross-origin `EventSource` has no other
@@ -42,17 +35,13 @@ use crate::triggers::trigger_helpers::RunnableId;
 pub struct CrossSiteGetGuard(Option<Foreign>);
 
 impl CrossSiteGetGuard {
-    pub fn script_runnable(
-        &self,
-        script: &windmill_common::runnable_ref::RunnableRef,
-    ) -> windmill_common::error::Result<RunnableId> {
-        let runnable_id = RunnableId::from_ref(script);
-        let (Some(signal), RunnableId::HubScript(_)) = (&self.0, &runnable_id) else {
-            return Ok(runnable_id);
+    pub fn check(&self) -> windmill_common::error::Result<()> {
+        let Some(signal) = &self.0 else {
+            return Ok(());
         };
-        signal.log("refusing a GET Hub script run on the session cookie");
+        signal.log("refusing a GET run on the session cookie");
         Err(Error::PermissionDenied(format!(
-            "a GET request from another site cannot run a Hub script with the session cookie, \
+            "a GET request from another site cannot start a run with the session cookie, \
              which takes precedence over a `token` query parameter: pass the token in the \
              `Authorization` header, or open the link from the instance itself or from a browser \
              with no Windmill session. {}",

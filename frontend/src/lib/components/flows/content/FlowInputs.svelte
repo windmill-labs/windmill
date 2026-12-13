@@ -13,6 +13,7 @@
 	import SuspendDrawer from './SuspendDrawer.svelte'
 	import { defaultScripts } from '$lib/stores'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { useHubPicks } from '$lib/hubPicks'
 	import { defaultScriptLanguages, processInlineLangs } from '$lib/scripts'
 	import type { SupportedLanguage } from '$lib/common'
 	import DefaultScripts from '$lib/components/DefaultScripts.svelte'
@@ -20,6 +21,7 @@
 	import { canHavePreprocessor } from '$lib/script_helpers'
 
 	const roleCaps = useRoleCapabilities()
+	const hubPicks = useHubPicks()
 	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 
 	interface Props {
@@ -55,8 +57,7 @@
 	)
 	let pick_existing: 'workspace' | 'hub' = $state('hub')
 	let filter = $state('')
-	// The server adds a hub path only for a role that has code, whatever its flows level.
-	let showHub = $derived($roleCaps.code)
+	let showHub = $derived($hubPicks.hub)
 
 	// The pickers return no reliable kind, and the step's trigger or approval settings depend on it.
 	function pick(e: CustomEvent) {

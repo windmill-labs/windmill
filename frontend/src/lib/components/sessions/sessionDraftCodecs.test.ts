@@ -45,3 +45,17 @@ describe('makeScriptCodec — draft_path (path rename)', () => {
 		)
 	})
 })
+
+describe('makeScriptCodec — settings written by the chat', () => {
+	it('a settings-only draft moves the signature and reaches the open editor', () => {
+		const store = storeWith({ path: STORAGE, content: 'c', language: 'bun', tag: 'old' })
+		const codec = makeScriptCodec(store, () => STORAGE)
+		const before = codec.sig(codec.storeToDraft(undefined)!)
+		const incoming = { ...store.val, tag: 'gpu', timeout: 30 }
+		expect(codec.sig(incoming)).not.toBe(before)
+		codec.applyDraftToStore(incoming)
+		expect(store.val).toMatchObject({ tag: 'gpu', timeout: 30, content: 'c' })
+		// The editor's next save carries the chat's settings rather than its own stale copy.
+		expect(codec.storeToDraft(incoming)).toMatchObject({ tag: 'gpu', timeout: 30 })
+	})
+})

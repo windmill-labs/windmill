@@ -65,6 +65,19 @@ vi.mock('$lib/utils', () => ({
 	emptyString: (value: string | undefined | null) => !value
 }))
 
+// What the caller's role may add from the Hub; everything unless a test narrows it.
+const hubPicksState = vi.hoisted(() => ({
+	current: { hub: true, allowed: undefined, allows: () => true } as {
+		hub: boolean
+		allowed: string | undefined
+		allows: (app: string, readOnly: boolean | undefined) => boolean
+	}
+}))
+vi.mock('$lib/hubPicks', () => ({
+	hubPicksIn: () => hubPicksState.current,
+	sentAllowed: async (allowed: string | undefined) => allowed
+}))
+
 vi.mock('$lib/scripts', () => ({
 	scriptLangToEditorLang: (language: string) => language
 }))
@@ -2093,6 +2106,47 @@ describe('createSearchHubScriptsTool', () => {
 		})
 		expect(ScriptService.getTopHubScripts).not.toHaveBeenCalled()
 		expect(JSON.parse(raw).results.map((r: any) => r.integration)).toEqual(['salesforce'])
+	})
+
+	// The search runs in the browser, so it applies the role's Hub setting itself, as the
+	// server does at save: a role allowed Slack at read gets only its read-only scripts.
+	it('offers only the Hub scripts the role allows', async () => {
+		const { ScriptService } = await import('$lib/gen')
+		const queryHubScripts = vi.fn(async () => [
+			{ ...hit(1, 'Slack', 'List channels'), read_only: true },
+			hit(2, 'slack', 'Send a message'),
+			{ ...hit(3, 'discord', 'List channels'), read_only: true }
+		])
+		Object.assign(ScriptService, { queryHubScripts })
+		const { createSearchHubScriptsTool } = await import('./shared')
+		const run = () =>
+			createSearchHubScriptsTool().fn({
+				args: { query: 'list channels' },
+				toolId: 't1',
+				toolCallbacks: { setToolStatus: vi.fn() }
+			} as any)
+
+		hubPicksState.current = {
+			hub: true,
+			allowed: '{"slack":"read"}',
+			allows: (app, readOnly) => app.toLowerCase() === 'slack' && readOnly === true
+		}
+		try {
+			const raw = await run()
+			expect(queryHubScripts).toHaveBeenCalledWith(
+				expect.objectContaining({ allowed: '{"slack":"read"}' })
+			)
+			expect(JSON.parse(raw).results.map((r: any) => r.path)).toEqual([
+				'hub/1/Slack/list_channels'
+			])
+
+			hubPicksState.current = { hub: false, allowed: '{}', allows: () => false }
+			queryHubScripts.mockClear()
+			expect(await run()).toContain('allowed no Hub integrations')
+			expect(queryHubScripts).not.toHaveBeenCalled()
+		} finally {
+			hubPicksState.current = { hub: true, allowed: undefined, allows: () => true }
+		}
 	})
 
 	// A search below the similarity floor otherwise dead-ends; the slug is what

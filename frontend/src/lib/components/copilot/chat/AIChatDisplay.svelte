@@ -120,6 +120,7 @@
 		headerRight,
 		disabled = false,
 		disabledMessage = '',
+		sendBlockedReason = undefined,
 		suggestions = [],
 		hideHeader = false,
 		hideModeSelector = false,
@@ -154,6 +155,8 @@
 		headerRight?: Snippet
 		disabled?: boolean
 		disabledMessage?: string
+		/** Why sending is refused while the composer and its controls stay usable. */
+		sendBlockedReason?: string
 		suggestions?: string[]
 		hideHeader?: boolean
 		hideModeSelector?: boolean
@@ -1355,6 +1358,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				{onAttachmentsChange}
 				showContext={chatHost.mode !== AIMode.GLOBAL}
 				{disabled}
+				{sendBlockedReason}
 				{pendingQuestionToolCallId}
 				isFirstMessage={messages.length === 0}
 				hero={starterLayout}

@@ -94,6 +94,21 @@ def preprocessor(event: Event):
     }
 ```
 
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```python
+import wmill
+from openai import OpenAI
+from anthropic import Anthropic
+
+openai_client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+```
+
+`anthropic` gives arguments for `anthropic.Anthropic`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives arguments for `openai.OpenAI`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `anthropic.Anthropic`. The model is one the workspace enables.
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations.
