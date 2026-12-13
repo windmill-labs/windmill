@@ -21,10 +21,25 @@
 	import { AppService, OpenAPI } from '$lib/gen'
 	import { userStore, workspaceStore, type UserExt } from '$lib/stores'
 	import { getUserExt } from '$lib/user'
-	import { ExternalLink, Pen, UserPlus } from 'lucide-svelte'
+	import { ArrowUp, Check, ExternalLink, MonitorDown, Pen, UserPlus } from 'lucide-svelte'
 	import ShareModal from '$lib/components/ShareModal.svelte'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
+	import ConditionalPortal from '$lib/components/common/drawer/ConditionalPortal.svelte'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
 	import { page } from '$app/state'
+	import {
+		installedAppName,
+		endInstallSteps,
+		installPrompt,
+		installSteps,
+		installStepsId,
+		startInstallSteps,
+		installRoute,
+		linkAppManifest,
+		pageManifest
+	} from '$lib/components/apps/installAsApp.svelte'
 	import { isMenuHidden } from '$lib/components/sessions/sessionMode.svelte'
 	import { setOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
@@ -225,7 +240,14 @@
 			executionMode = lite?.policy?.execution_mode ?? lite?.execution_mode
 			summary = lite?.summary || undefined
 			icon = asAppIcon(lite?.icon)
-			if (ownsPageHeader) void showIconInTab(icon)
+			if (ownsPageHeader) {
+				void showIconInTab(icon)
+				// A read that lands after the viewer left would link a manifest nothing unlinks.
+				if (!destroyed) {
+					unlinkManifest?.()
+					unlinkManifest = linkAppManifest(workspace, path, installedAppName(summary, path), icon)
+				}
+			}
 			// Only the route's own page is a visit; a session's preview tab opens it on its own.
 			if (ownsPageHeader && recordVisit) {
 				recentItems.record(workspace, {
@@ -277,21 +299,49 @@
 		if (workspace && path) loadPerms()
 	})
 
+	let unlinkManifest: (() => void) | undefined
+	onDestroy(() => unlinkManifest?.())
+
+	// Offered in every browser: where it cannot install, the button says where it can.
+	const showInstall = $derived(ownsPageHeader && !menuHidden)
+	let installHelpOpen = $state(false)
+	// A session preview of the same app must not show them: the macOS backdrop covers the page.
+	const showInstallSteps = $derived(
+		ownsPageHeader && installSteps.app === installStepsId(workspace, path)
+	)
+	async function installApp() {
+		const prompt = installPrompt.event
+		if (prompt && pageManifest.href && installPrompt.manifest === pageManifest.href) {
+			installPrompt.event = undefined
+			await prompt.prompt()
+			return
+		}
+		if (installRoute === 'safari-mac' || installRoute === 'ios') {
+			// These add the page they are on, so it must be the app alone first.
+			await startInstallSteps(workspace, path)
+			return
+		}
+		installHelpOpen = true
+	}
+
 	// This page's buttons all carry a label, and a phone's bar has room for none beside the app's
 	// path — so below that width they become one menu. Unmeasured (0) counts as wide: the bar
 	// measures itself on mount, and starting compact would pop them out a frame later.
 	const compact = $derived(pageHeader.barWidth > 0 && pageHeader.barWidth < PHONE_BAR)
+	// The one-off actions, kept off the bar in the "…" menu as on script and flow pages.
+	const menuItems: Item[] = $derived([
+		...(showInstall
+			? [{ displayName: 'Install as app', icon: MonitorDown, action: () => installApp() }]
+			: []),
+		// The app at the url anyone it is shared with uses, in a new tab: the viewer here is the
+		// same app, so replacing it would look like nothing happened. The click fetches the secret.
+		...(hasPublicUrl
+			? [{ displayName: 'Public url', icon: ExternalLink, action: () => openPublicUrl() }]
+			: [])
+	])
 	function compactItems(share: boolean): Item[] {
 		return [
-			...(hasPublicUrl
-				? [
-						{
-							displayName: 'Public url',
-							icon: ExternalLink,
-							action: () => openPublicUrl()
-						}
-					]
-				: []),
+			...menuItems,
 			...(share ? [{ displayName: 'Share', icon: UserPlus, action: openShare }] : []),
 			...(showEdit
 				? [
@@ -334,6 +384,62 @@
 	</PublicAppFrame>
 </div>
 
+<!-- Only "The app is installed" closes the steps, with no Cancel, Escape or Enter: the tab cannot
+     see Safari add the app, so they stay until the user says they are through. -->
+{#if installRoute === 'ios'}
+	<ConfirmationModal
+		open={showInstallSteps}
+		title="Install {installedAppName(summary, path)} as an app"
+		confirmationText="The app is installed"
+		confirmIcon={Check}
+		type="info"
+		hideCancel
+		keyListen={false}
+		onConfirmed={endInstallSteps}
+	>
+		<ol class="flex list-decimal flex-col gap-1.5 pl-5 text-sm text-secondary">
+			<li>Tap <span class="font-medium text-primary">Share</span>.</li>
+			<li>Tap <span class="font-medium text-primary">Add to Home Screen</span>.</li>
+			<li>Tap <span class="font-medium text-primary">Add</span>.</li>
+		</ol>
+	</ConfirmationModal>
+{:else if showInstallSteps}
+	<!-- Pinned to the top right, under Safari's toolbar Share button, which the arrow points up to. -->
+	<ConditionalPortal condition>
+		<div class="fixed inset-0 z-[9999] bg-gray-500/75"></div>
+		<div class="fixed right-6 top-4 z-[9999] flex w-[28rem] flex-col items-end">
+			<ArrowUp size={44} strokeWidth={3} class="mr-10 animate-bounce text-white drop-shadow" />
+			<div
+				role="dialog"
+				aria-label="Install {installedAppName(summary, path)} as an app"
+				class="flex w-full flex-col gap-3 rounded-md bg-surface p-5 shadow-xl"
+			>
+				<h3 class="text-base font-semibold text-emphasis">
+					Install {installedAppName(summary, path)} as an app
+				</h3>
+				<ol class="flex list-decimal flex-col gap-1.5 pl-5 text-sm text-secondary">
+					<li>
+						In Safari's toolbar, click <span class="font-medium text-primary">Share</span>, then
+						<span class="font-medium text-primary">Add to Dock</span>. It is also under
+						<span class="font-medium text-primary">File › Add to Dock</span> in the menu bar.
+					</li>
+					<li>Click <span class="font-medium text-primary">Add</span>.</li>
+				</ol>
+				<div class="flex justify-end">
+					<Button
+						variant="accent"
+						unifiedSize="sm"
+						startIcon={{ icon: Check }}
+						onClick={endInstallSteps}
+					>
+						The app is installed
+					</Button>
+				</div>
+			</div>
+		</div>
+	</ConditionalPortal>
+{/if}
+
 <!-- The band names the app for whoever opened it, write access or not: the route alone registers
      no item, and the breadcrumb would fall back to the section name "Apps". -->
 {#snippet headerIcon(size: number)}
@@ -345,11 +451,52 @@
 {#if ownsPageHeader}
 	<PageHeaderContent
 		item={{ kind: 'app', path, summary, icon: icon ? headerIcon : undefined }}
-		actions={(showEdit || showShare) && !menuHidden ? headerActions : undefined}
+		actions={(showEdit || showShare || showInstall) && !menuHidden ? headerActions : undefined}
 		separator="always"
 	/>
 	<!-- Share can change who opens the app, which decides whether it has a public url. -->
 	<ShareModal bind:this={shareModal} source="detail" on:change={() => loadPerms(false)} />
+	<Modal title="Install as app" bind:open={installHelpOpen} cancelText="Close">
+		<div class="flex flex-col gap-3 text-sm text-secondary">
+			<p>
+				Installed, {installedAppName(summary, path)} opens in its own window, with its own icon in the
+				Dock or taskbar, like a native app.
+			</p>
+			{#if installRoute === 'chrome' || installRoute === 'edge' || installRoute === 'android'}
+				<p>
+					This browser has not offered to install this page. If the app is already installed, open
+					it from your applications. Otherwise, in the browser's menu, choose
+					<span class="font-medium text-primary"
+						>{installRoute === 'edge'
+							? 'Apps › Install this site as an app'
+							: installRoute === 'android'
+								? 'Add to Home screen'
+								: 'Cast, save and share › Install page as app'}</span
+					>.
+				</p>
+				<!-- The console's manifest covers the whole site, and Chromium offers no install inside an
+				     installed app's scope; an app at the same path in another workspace has the same scope. -->
+				<p>
+					If Windmill itself, or this app from another workspace, is installed as an app in this
+					browser, the browser cannot install this one: uninstall that one first{installRoute ===
+					'android'
+						? ''
+						: ', or use Safari'}.
+				</p>
+			{:else if installRoute === 'firefox'}
+				<p>
+					Firefox installs web apps from its own menu or address bar: look for the option to install
+					this page, add it to the taskbar or add it to the Home screen.
+				</p>
+			{:else}
+				<p>
+					This browser cannot install web apps. Open this page in Chrome or Safari and choose
+					Install as app there.
+				</p>
+				<ClipboardPanel content={page.url.href} size="sm" />
+			{/if}
+		</div>
+	</Modal>
 {/if}
 
 <!-- Edit is the bar's action when this viewer owns the bar, and floats over the canvas otherwise:
@@ -372,17 +519,8 @@
 		     which are what say where each one goes. -->
 		<DropdownV2 items={compactItems(share)} placement="bottom-end" size="sm" />
 	{:else}
-		{#if hasPublicUrl}
-			<!-- The app on its own, at the url anyone it is shared with uses. A new tab rather than
-			     this one: the viewer here is the same app, so replacing it would look like nothing
-			     happened. The secret is fetched by the click, so the url exists only once asked for. -->
-			<Button
-				unifiedSize="sm"
-				variant="subtle"
-				startIcon={{ icon: ExternalLink }}
-				onclick={openPublicUrl}
-				title="Open the app's public url in a new tab">Public url</Button
-			>
+		{#if menuItems.length > 0}
+			<DropdownV2 items={menuItems} placement="bottom-end" size="sm" triggerLabel="More actions" />
 		{/if}
 		{#if share}
 			<ShareButton deployed unifiedSize="sm" onclick={openShare} />

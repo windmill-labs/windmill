@@ -381,17 +381,16 @@ pub async fn resolve<'a>(
         // polling loop. That leaves resolution with neither a ping nor a time bound of its own: it
         // needs the heartbeat not to be reaped as a zombie mid-resolution, and the timeout so a
         // wedged registry connection cannot park the job in `running` forever.
-        cmd.kill_on_drop(true);
         let (timeout, ..) = resolve_job_timeout(conn, w_id, *job_id, None).await;
         let _heartbeat = JobPingHeartbeat::start(conn, *job_id, "java lockfile resolution");
-        let output = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| {
+        let output = windmill_common::child_process::output_with_timeout(cmd, timeout)
+            .await?
+            .ok_or_else(|| {
                 Error::ExecutionErr(format!(
                     "resolving the java lockfile timed out after {}s",
                     timeout.as_secs()
                 ))
-            })??;
+            })?;
         // Check if the command was successful
         if output.status.success() {
             String::from_utf8(output.stdout).expect("Failed to convert output to String")

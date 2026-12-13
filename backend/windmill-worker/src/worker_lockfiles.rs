@@ -680,16 +680,12 @@ pub async fn handle_dependency_job(
                 let db2 = db.clone();
                 let w_id2 = w_id.to_string();
                 let script_path2 = script_path.to_string();
-                let email2 = job.permissioned_as_email.clone();
-                let username2 = job.created_by.clone();
                 tokio::spawn(async move {
                     if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_after_lock(
                         &db2,
                         &w_id2,
                         &script_path2,
                         triggered_by_relative_import,
-                        &email2,
-                        &username2,
                     )
                     .await
                     {

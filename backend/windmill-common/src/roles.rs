@@ -73,6 +73,17 @@ impl HubAllowance {
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::List(l) if l.values().all(|a| *a == HubAccess::None))
     }
+
+    /// Whether a Hub script of integration `app` is allowed, approval aside: the rule
+    /// [`crate::jobs::HubNaming::check`] enforces at save. A script the Hub does not flag
+    /// read-only can write.
+    pub fn allows(&self, app: &str, read_only: bool) -> bool {
+        match self.get(&app.to_lowercase()) {
+            Some(HubAccess::Write) => true,
+            Some(HubAccess::Read) => read_only,
+            _ => false,
+        }
+    }
 }
 
 impl Serialize for HubAllowance {

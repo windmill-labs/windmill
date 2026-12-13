@@ -35,12 +35,14 @@
 
 	const chatHost = getChatViewHost()
 	import {
+		isActiveApprovalRequest,
 		isActiveSecretRequest,
 		isActiveUserQuestion,
 		webSearchResultOf,
 		type ToolDisplayMessage
 	} from './shared'
 	import SecretRequestCard from './SecretRequestCard.svelte'
+	import ApprovalRequestCard from './ApprovalRequestCard.svelte'
 
 	// Only a loaded image: a reloaded chat holds a reference until its bytes come back.
 	function toolImageOpener(url: string): (() => void) | undefined {
@@ -234,6 +236,12 @@
 		interactive={isActiveSecretRequest(message) && saveSecret !== undefined}
 		save={saveSecret ? (submission) => saveSecret(message.tool_call_id, submission) : undefined}
 		onDismiss={() => dismissSecret?.(message.tool_call_id)}
+	/>
+{:else if message.approvalRequest && isActiveApprovalRequest(message)}
+	{@const { answerApproval } = chatHost}
+	<ApprovalRequestCard
+		request={message.approvalRequest}
+		answer={answerApproval ? (a) => answerApproval(message.tool_call_id, a) : undefined}
 	/>
 {:else if activeUserQuestion}
 	<AskUserQuestionDisplay toolCallId={message.tool_call_id} userQuestion={activeUserQuestion} />

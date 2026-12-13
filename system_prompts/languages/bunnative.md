@@ -98,6 +98,24 @@ export async function preprocessor(event: Event) {
 }
 ```
 
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```typescript
+//native
+import * as wmill from "windmill-client";
+import OpenAI from "openai";
+import Anthropic from "@anthropic-ai/sdk";
+
+const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+```
+
+`anthropic` gives options for `@anthropic-ai/sdk`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives options for `openai`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `@anthropic-ai/sdk`. The model is one the workspace enables.
+
+With the Vercel AI SDK, `getVercelAiSettingsConnection` takes the same arguments and gives options for `createOpenAI` / `createAnthropic`. With LangChain, spread `getLangchainAiSettingsConnection` into `ChatOpenAI` / `ChatAnthropic`: `new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })`.
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations. The `wmill.S3Object` type covers both the `s3://storage/key` URI form (`s3:///key` for the workspace default storage) and the `{ s3, storage? }` record form — always use it instead of redefining your own.

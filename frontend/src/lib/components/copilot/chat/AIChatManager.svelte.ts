@@ -29,6 +29,8 @@ import {
 	type SecretRequest,
 	type SecretSubmission,
 	type SecretRequestOutcome,
+	type ApprovalAnswer,
+	type ApprovalRequestDisplay,
 	type RunFormAnswer,
 	type RunFormDisplay,
 	type RunFormDraft,
@@ -1010,6 +1012,7 @@ export class AIChatManager implements ChatViewHost {
 		{ resolve: (value: boolean) => void; toolName?: string }
 	>()
 	private userQuestionCallbacks = new Map<string, (choices: string[] | undefined) => void>()
+	#approvalCallbacks = new Map<string, (answer: ApprovalAnswer | undefined) => void>()
 	// An open secret card. The manager runs its save, so it alone settles it: the card is a
 	// form, and Stop cannot withdraw a save already sent.
 	#secretRequests = new Map<
@@ -2531,6 +2534,25 @@ export class AIChatManager implements ChatViewHost {
 		callback(choices)
 		this.userQuestionCallbacks.delete(toolId)
 		return true
+	}
+
+	requestApproval = (
+		toolId: string,
+		_request: ApprovalRequestDisplay
+	): Promise<ApprovalAnswer | undefined> =>
+		new Promise((resolve) => {
+			// The tool reads the approval step before it asks, so a stop during that read has
+			// already settled every open card: this one would park the turn for good.
+			if (this.abortController?.signal.aborted) return resolve(undefined)
+			this.#approvalCallbacks.set(toolId, resolve)
+		})
+
+	/** The card's answer, or undefined when the user dismissed it. The tool settles the card. */
+	answerApproval = (toolId: string, answer: ApprovalAnswer | undefined): void => {
+		const resolve = this.#approvalCallbacks.get(toolId)
+		if (!resolve) return
+		this.#approvalCallbacks.delete(toolId)
+		resolve(answer)
 	}
 
 	requestSecret = (
@@ -4916,6 +4938,7 @@ export class AIChatManager implements ChatViewHost {
 					isToolWithdrawn: this.isToolWithdrawn,
 					requestUserQuestion: this.requestUserQuestion,
 					requestSecret: this.requestSecret,
+					requestApproval: this.requestApproval,
 					requestRunArgs: this.requestRunArgs,
 					markRunFormStarted: this.markRunFormStarted,
 					markRunFormEnded: this.markRunFormEnded,
@@ -5226,6 +5249,8 @@ export class AIChatManager implements ChatViewHost {
 			resolveQuestion(undefined)
 		}
 		this.userQuestionCallbacks.clear()
+		for (const resolve of this.#approvalCallbacks.values()) resolve(undefined)
+		this.#approvalCallbacks.clear()
 		for (const [toolId, entry] of this.#secretRequests) {
 			// The turn ends now, but the save cannot be withdrawn: settledToolDisplay shows the card
 			// as saving, and the save settles it when it lands.
@@ -5850,6 +5875,10 @@ export class AIChatManager implements ChatViewHost {
 					userQuestion: message.userQuestion
 						? { ...message.userQuestion, canceled: true }
 						: undefined,
+					approvalRequest:
+						message.approvalRequest && !message.approvalRequest.answered
+							? { ...message.approvalRequest, schema: undefined, canceled: true }
+							: message.approvalRequest,
 					secretRequest:
 						message.secretRequest && !message.secretRequest.saved
 							? this.#secretRequests.get(message.tool_call_id)?.save

@@ -362,6 +362,7 @@ async fn resolve_provider_credentials(
                 resource.base_url =
                     Some(resolve_var(base_url, db, w_id, user_db.as_ref(), authed).await?);
             }
+            let instance_headers = resource.base_url.is_none();
             // Skip get_base_url for Bedrock - it uses SDK directly, not HTTP
             let base_url = if matches!(provider, AIProvider::AWSBedrock) {
                 String::new()
@@ -473,6 +474,7 @@ async fn resolve_provider_credentials(
                     Default::default()
                 },
                 windmill_ai_proxy: false,
+                instance_headers,
             })
         }
         AIResource::AnthropicFederated(resource) => {
@@ -515,6 +517,7 @@ async fn resolve_provider_credentials(
                 custom_headers: HashMap::new(),
                 request_overrides: Default::default(),
                 windmill_ai_proxy: false,
+                instance_headers: true,
             })
         }
         AIResource::OAuth(resource) => {
@@ -544,6 +547,7 @@ async fn resolve_provider_credentials(
                 custom_headers: HashMap::new(),
                 request_overrides: Default::default(),
                 windmill_ai_proxy: false,
+                instance_headers: true,
             })
         }
     }
@@ -1132,9 +1136,10 @@ pub struct AIConfig {
     /// workspace's own row like `copilot_disabled`, its resource from that workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchConfig>,
-    /// Refuses the calls of AI agent and AI decision steps on `$ai_settings` (saved agents and
-    /// eval judges included); other callers of the proxy are not restricted. Set on the instance,
-    /// it applies to the workspaces running on the instance's providers.
+    /// Refuses the calls sent with `AI_SETTINGS_ONLY_HEADER`: AI agent and AI decision steps on
+    /// `$ai_settings` (saved agents and eval judges included) and scripts using the SDK's AI
+    /// settings connection. Other callers of the proxy are not refused. Set on the instance, it
+    /// applies to the workspaces running on the instance's providers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace_models_in_flows_disabled: bool,
 }
@@ -1264,6 +1269,25 @@ async fn effective_ai_config(
         }))
 }
 
+/// Whether the AI settings in effect for `w_id` use the resource at `path` for `provider`: the
+/// settings pages list models and test the connection by naming that resource.
+async fn names_configured_resource(
+    db: &DB,
+    w_id: &str,
+    provider: &AIProvider,
+    path: &str,
+) -> Result<bool> {
+    let Some((config, resource_workspace, _)) = effective_ai_config(db, w_id).await? else {
+        return Ok(false);
+    };
+    Ok(resource_workspace == w_id
+        && config
+            .providers
+            .as_ref()
+            .and_then(|providers| providers.get(provider))
+            .is_some_and(|configured| configured.resource_path == path))
+}
+
 /// Credentials for `provider` from the effective AI config, or `None` when no provider is
 /// configured at all.
 async fn configured_credentials(
@@ -1302,8 +1326,10 @@ async fn configured_credentials(
     .fetch_optional(db)
     .await?;
     let resource = parse_ai_resource(res, &resource_path)?;
-    let credentials =
-        resolve_provider_credentials(provider, db, &resource_workspace, resource, None).await?;
+    let credentials = ProviderCredentials {
+        instance_headers: true,
+        ..resolve_provider_credentials(provider, db, &resource_workspace, resource, None).await?
+    };
     AI_REQUEST_CACHE.insert(
         cache_key,
         ExpiringProviderCredentials::new(
@@ -2019,6 +2045,7 @@ async fn global_proxy(
         custom_headers: HashMap::new(),
         request_overrides: Default::default(),
         windmill_ai_proxy: false,
+        instance_headers: true,
     };
 
     let client = pinned_ai_client_for(&credentials.base_url).await?;
@@ -2132,6 +2159,17 @@ async fn proxy(
     };
 
     let settings_only = headers.contains_key(AI_SETTINGS_ONLY_HEADER);
+    // The SDK's AI settings connection sends `sdk`, agent and decision steps `true`, and the
+    // browser's chats no header. Caller-set, so good for telemetry only.
+    windmill_common::feature_usage::log_feature_usage(
+        "ai_proxy",
+        "request",
+        match headers.get(AI_SETTINGS_ONLY_HEADER) {
+            None => "chat",
+            Some(v) if v == "sdk" => "sdk",
+            Some(_) => "agent",
+        },
+    );
     if settings_only
         && (headers.contains_key("X-Resource-Path") || headers.contains_key("X-Resource-Value"))
     {
@@ -2205,21 +2243,19 @@ async fn proxy(
             let resource = parse_ai_resource(res, &resource_path)?;
             // RLS also applies to the resource's $var: references, so users can only
             // read variables they have permission to access.
-            break 'cred resolve_provider_credentials(
-                &provider,
-                &db,
-                &w_id,
-                resource,
-                Some(&authed),
-            )
-            .await?;
+            let credentials =
+                resolve_provider_credentials(&provider, &db, &w_id, resource, Some(&authed))
+                    .await?;
+            let instance_headers = credentials.instance_headers
+                || names_configured_resource(&db, &w_id, &provider, &resource_path).await?;
+            break 'cred ProviderCredentials { instance_headers, ..credentials };
         }
         if let Some((credentials, configured)) =
             configured_credentials(&db, &w_id, &provider).await?
         {
             if settings_only && configured.workspace_models_in_flows_disabled {
                 return Err(Error::BadRequest(
-                    "Workspace models are turned off for flows and agents in the AI settings: pick an AI resource for this step"
+                    "Workspace models are turned off for flows, agents and scripts in the AI settings: use an AI resource instead"
                         .to_string(),
                 ));
             }
@@ -2380,8 +2416,9 @@ async fn proxy(
         }
     };
 
-    // An error status is passed through as the provider sent it, so the worker's own retries
-    // see its status and `retry-after`.
+    // An error status is passed through as the provider sent it, so the caller's own retries
+    // (the worker's for a step, the provider library's for a script using the SDK's AI
+    // settings connection) see its status and `retry-after`. Retrying here too multiplies them.
     let response = if settings_only {
         request
             .send()
@@ -2460,6 +2497,7 @@ mod tests {
             custom_headers: HashMap::new(),
             request_overrides: Default::default(),
             windmill_ai_proxy: false,
+            instance_headers: false,
         }
     }
 

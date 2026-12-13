@@ -228,8 +228,9 @@ Symbols, not line numbers, are cited: they drift less.
   authenticates a token itself instead of through the route layer must call
   `check_job_token_scope`. A restricted job never runs on a dedicated worker, which shares its
   process between jobs. `$var:`/`$res:` args are resolved through the API with the job's
-  own token, so they need read scopes. An AI agent or AI decision step on `$ai_settings` calls the AI
-  proxy with the job's token on every model call, so it needs `ai:write`; it is deliberately not an own-job
+  own token, so they need read scopes. An AI agent or AI decision step on `$ai_settings`, or a script
+  using the SDK's AI settings connection, calls the AI proxy with the job's token on every model
+  call, so it needs `ai:write`; it is deliberately not an own-job
   route, since it spends the workspace's AI budget. A deploy that omits the setting keeps the deployed value
   and `null` clears it, so an unaware client cannot drop a restriction; setting one is refused
   until every worker supports it, since an older worker mints without it. The OIDC
