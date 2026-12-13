@@ -6197,6 +6197,21 @@ async fn handle_code_execution_job(
         }
         JobKind::DeploymentCallback => match conn {
             Connection::Sql(db) => {
+                // Checked when queued too, but the script reads the resource itself,
+                // and it can change while the job waits.
+                if let Some(repo) = job
+                    .args
+                    .as_ref()
+                    .and_then(|a| a.get("repo_url_resource_path"))
+                    .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                {
+                    windmill_common::git_sync_oss::check_git_sync_repo_resource(
+                        db,
+                        &job.workspace_id,
+                        &repo,
+                    )
+                    .await?;
+                }
                 let script_path = job
                     .runnable_path
                     .as_ref()

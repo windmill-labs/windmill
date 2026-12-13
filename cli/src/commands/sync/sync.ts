@@ -765,7 +765,7 @@ export async function FSFSElement(
               !(await linkResolvesInside(p, path.join(localP, e.name)))
             ) {
               log.warn(
-                `Skipping ${path.join(localP, e.name)}: it is a symbolic link that does not resolve inside ${p}`,
+                `Skipping ${path.join(localP, e.name)}: it is a symbolic link that does not resolve inside ${p} (outside its .git)`,
               );
               continue;
             }

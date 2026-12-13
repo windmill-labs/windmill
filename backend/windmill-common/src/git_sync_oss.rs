@@ -280,37 +280,53 @@ fn has_sh_command_char(value: &str) -> bool {
     })
 }
 
-/// Checks the deployer a git sync job commits as. Older git sync scripts put
-/// `--author "<name> <email>"` in double quotes, where only these characters act.
+/// Checks the deployer a git sync job commits as, and a repository's signing
+/// email. Older git sync scripts pass them unquoted to `git config user.name`
+/// and `git config user.email` on a shell command line.
 pub fn check_git_sync_author(username: &str, email: &str) -> crate::error::Result<()> {
     for (what, value) in [("author name", username), ("author email", email)] {
-        if value
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '`' | '$' | '\\'))
-        {
-            return Err(git_sync_input_error(
-                what,
-                value,
-                "it must not contain control characters or any of \" ` $ \\",
-            ));
-        }
+        check_git_sync_identity(what, value)?;
     }
     Ok(())
 }
 
+pub fn check_git_sync_identity(what: &str, value: &str) -> crate::error::Result<()> {
+    if value.starts_with('-')
+        || has_sh_command_char(value)
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(git_sync_input_error(
+            what,
+            value,
+            &format!("it must not start with '-' or contain spaces or any of {SH_COMMAND_CHARS}"),
+        ));
+    }
+    Ok(())
+}
+
+/// A `.git` segment, at any depth and in any case, names git's own files.
+fn has_git_dir_segment(path: &str) -> bool {
+    path.split('/').any(|s| s.eq_ignore_ascii_case(".git"))
+}
+
 /// Checks the repository path of a deployed item, as git sync stages it.
 pub fn check_git_sync_item_path(path: &str) -> crate::error::Result<()> {
+    check_git_sync_relative_path("item path", path)
+}
+
+fn check_git_sync_relative_path(what: &str, path: &str) -> crate::error::Result<()> {
     if path.starts_with('-')
         || path.starts_with('/')
         || path.split('/').any(|s| s == "..")
+        || has_git_dir_segment(path)
         || has_sh_command_char(path)
     {
         return Err(git_sync_input_error(
-            "item path",
+            what,
             path,
             &format!(
-                "it must be a relative path not starting with '-', without control characters \
-                 or any of {SH_COMMAND_CHARS}"
+                "it must be a relative path not starting with '-', without a '..' or '.git' \
+                 segment, control characters or any of {SH_COMMAND_CHARS}"
             ),
         ));
     }
@@ -371,20 +387,41 @@ pub fn check_git_sync_repo(
         check_git_sync_ref("branch", branch)?;
     }
     if let Some(folder) = folder.filter(|f| !f.is_empty()) {
-        if folder.starts_with('-')
-            || folder.starts_with('/')
-            || folder.split('/').any(|s| s == "..")
-            || has_sh_command_char(folder)
-        {
-            return Err(git_sync_input_error(
-                "folder",
-                folder,
-                &format!(
-                    "it must be a relative path not starting with '-', without control \
-                     characters or any of {SH_COMMAND_CHARS}"
-                ),
-            ));
-        }
+        check_git_sync_relative_path("folder", folder)?;
+    }
+    Ok(())
+}
+
+/// Checks the repository resource a git sync job names, as stored now: its url
+/// (with `$var:` resolved), branch, folder and signing email. Run when the job is
+/// queued and again when it starts, since the script reads the resource itself.
+pub async fn check_git_sync_repo_resource(
+    db: &crate::DB,
+    w_id: &str,
+    resource_path: &str,
+) -> crate::error::Result<()> {
+    let path = resource_path.strip_prefix("$res:").unwrap_or(resource_path);
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM resource WHERE workspace_id = $1 AND path = $2")
+            .bind(w_id)
+            .bind(path)
+            .fetch_optional(db)
+            .await?
+            .flatten();
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let field = |k: &str| value.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+    if let Some(url) = field("url") {
+        let url = crate::variables::get_variable_or_self(url, db, w_id).await?;
+        check_git_sync_repo(&url, field("branch").as_deref(), field("folder").as_deref())?;
+    }
+    if let Some(email) = value
+        .get("gpg_key")
+        .and_then(|k| k.get("email"))
+        .and_then(|e| e.as_str())
+    {
+        check_git_sync_identity("signing email", email)?;
     }
     Ok(())
 }
@@ -523,13 +560,34 @@ mod tests {
     }
 
     #[test]
-    fn author_with_quote_or_dollar_is_rejected() {
+    fn author_name_and_email() {
         use super::check_git_sync_author;
-        assert!(check_git_sync_author("alice", "alice+ops@example.com").is_ok());
-        assert!(check_git_sync_author("O'Brien <ops>", "jos\u{e9}@example.com").is_ok());
-        assert!(check_git_sync_author("al\"ice", "alice@example.com").is_err());
-        assert!(check_git_sync_author("alice", "a$(b)@example.com").is_err());
-        assert!(check_git_sync_author("alice", "a`b`@example.com").is_err());
+        for (name, email) in [
+            ("alice", "alice+ops@example.com"),
+            ("bob_2", "jos\u{e9}.o-brien@example.co.uk"),
+            ("c", "first.last=x%y!z*{t}~#@example.com"),
+        ] {
+            assert!(
+                check_git_sync_author(name, email).is_ok(),
+                "should accept {email}"
+            );
+        }
+        for (name, email) in [
+            ("al\"ice", "alice@example.com"),
+            ("alice bob", "alice@example.com"),
+            ("alice", "o'brien@example.com"),
+            ("alice", "a&b@example.com"),
+            ("alice", "a;b@example.com"),
+            ("alice", "a$(b)@example.com"),
+            ("alice", "a`b`@example.com"),
+            ("alice", "-x@example.com"),
+            ("alice", "a b@example.com"),
+        ] {
+            assert!(
+                check_git_sync_author(name, email).is_err(),
+                "should refuse {name} {email}"
+            );
+        }
     }
 
     #[test]
@@ -545,11 +603,21 @@ mod tests {
             "f/\u{e9}t\u{e9}/caf\u{e9}",
             "f/app/[id]/page*?!{x}#y:z",
             ":top",
+            "f/x/.github/ci",
+            "f/x/my.git",
         ] {
             assert!(check_git_sync_item_path(ok).is_ok(), "should accept {ok}");
         }
         for bad in [
-            "f/x'y", "f/$(id)", "f/a;b", "-f/x", "/abs", "f/../x", "f/x\ny",
+            "f/x'y",
+            "f/$(id)",
+            "f/a;b",
+            "-f/x",
+            "/abs",
+            "f/../x",
+            "f/x\ny",
+            ".git/config",
+            "f/x/.GIT/hooks",
         ] {
             assert!(
                 check_git_sync_item_path(bad).is_err(),
@@ -597,6 +665,7 @@ mod tests {
             ("https://github.com/org/repo", Some("-b"), None),
             ("https://github.com/org/repo", Some("a$(b)"), None),
             ("https://github.com/org/repo", None, Some("a;b")),
+            ("https://github.com/org/repo", None, Some("ws/.git")),
             ("https://github.com/org/repo", None, Some("../x")),
             ("https://github.com/org/repo", None, Some("-x")),
         ] {

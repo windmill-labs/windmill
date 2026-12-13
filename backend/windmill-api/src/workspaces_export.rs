@@ -577,10 +577,14 @@ struct SettingsRow {
     slack_command_script: Option<String>,
 }
 
-/// A git sync job exports the workspace key only for a repository whose git sync
-/// settings on the server include it; what the job's checkout asks for does not
-/// change that.
-async fn check_git_sync_job_key_export(db: &DB, w_id: &str, job_id: uuid::Uuid) -> Result<()> {
+/// The kinds a git sync job's export may include: those of its repository's git
+/// sync settings on the server, whatever the job's checkout (its `wmill.yaml`)
+/// asks for. `None` when the caller is not a git sync job.
+async fn git_sync_job_include_types(
+    db: &DB,
+    w_id: &str,
+    job_id: uuid::Uuid,
+) -> Result<Option<Vec<windmill_common::workspaces::ObjectType>>> {
     let job: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT kind::text, args->>'repo_url_resource_path' FROM v2_job \
          WHERE id = $1 AND workspace_id = $2",
@@ -589,37 +593,86 @@ async fn check_git_sync_job_key_export(db: &DB, w_id: &str, job_id: uuid::Uuid) 
     .bind(w_id)
     .fetch_optional(db)
     .await?;
-    let Some((kind, repo)) = job else {
-        return Ok(());
+    let Some(("deploymentcallback", Some(repo))) =
+        job.as_ref().map(|(k, r)| (k.as_str(), r.clone()))
+    else {
+        return Ok(None);
     };
-    if kind != "deploymentcallback" {
-        return Ok(());
-    }
     let git_sync: Option<Value> =
         sqlx::query_scalar("SELECT git_sync FROM workspace_settings WHERE workspace_id = $1")
             .bind(w_id)
             .fetch_optional(db)
             .await?
             .flatten();
-    let includes_key = git_sync
-        .and_then(|v| {
-            serde_json::from_value::<windmill_common::workspaces::WorkspaceGitSyncSettings>(v).ok()
-        })
-        .zip(repo)
-        .is_some_and(|(settings, repo)| {
-            settings
-                .repo_include_types(&repo)
-                .contains(&windmill_common::workspaces::ObjectType::Key)
-        });
-    if includes_key {
-        Ok(())
-    } else {
-        Err(Error::PermissionDenied(
-            "A git sync job exports the workspace encryption key only for a repository whose \
-             git sync settings include the encryption key"
-                .to_string(),
-        ))
+    Ok(Some(
+        git_sync
+            .and_then(|v| {
+                serde_json::from_value::<windmill_common::workspaces::WorkspaceGitSyncSettings>(v)
+                    .ok()
+            })
+            .map(|settings| settings.repo_include_types(&repo))
+            .unwrap_or_default(),
+    ))
+}
+
+/// Narrows a git sync job's export to its repository's settings, and tells the
+/// job's log about each option it ignores, so a checkout asking for more keeps
+/// syncing what the settings allow.
+async fn narrow_git_sync_job_export(
+    db: &DB,
+    w_id: &str,
+    job_id: uuid::Uuid,
+    include_key: &mut Option<bool>,
+    include_users: &mut Option<bool>,
+    include_groups: &mut Option<bool>,
+    include_settings: &mut Option<bool>,
+    plain_secrets: &mut Option<bool>,
+) -> Result<()> {
+    use windmill_common::workspaces::ObjectType;
+    let Some(allowed) = git_sync_job_include_types(db, w_id, job_id).await? else {
+        return Ok(());
+    };
+    let mut ignored = vec![];
+    for (flag, ty, key, label) in [
+        (
+            include_key,
+            ObjectType::Key,
+            "includeKey",
+            "the workspace encryption key",
+        ),
+        (include_users, ObjectType::User, "includeUsers", "users"),
+        (include_groups, ObjectType::Group, "includeGroups", "groups"),
+        (
+            include_settings,
+            ObjectType::Settings,
+            "includeSettings",
+            "workspace settings",
+        ),
+    ] {
+        if flag.unwrap_or(false) && !allowed.contains(&ty) {
+            *flag = Some(false);
+            ignored.push(format!(
+                "Ignoring '{key}: true': this repository's git sync settings do not include \
+                 {label}. Add it to the repository's git sync settings in Windmill to sync it.\n"
+            ));
+        }
     }
+    if plain_secrets.unwrap_or(false) {
+        *plain_secrets = Some(false);
+        ignored.push(
+            "Ignoring 'plainSecrets: true': git sync deployments write secrets encrypted. Run \
+             'wmill sync pull --plain-secrets' yourself to get them in plain text.\n"
+                .to_string(),
+        );
+    }
+    windmill_queue::append_logs(
+        &job_id,
+        w_id,
+        ignored.concat(),
+        &windmill_common::worker::Connection::Sql(db.clone()),
+    )
+    .await;
+    Ok(())
 }
 
 pub(crate) async fn tarball_workspace(
@@ -658,6 +711,23 @@ pub(crate) async fn tarball_workspace(
         skip_resources
     );
 
+    let (mut include_key, mut include_users, mut include_groups, mut include_settings) =
+        (include_key, include_users, include_groups, include_settings);
+    let mut plain_secrets = plain_secret.or(plain_secrets);
+    if let Some(job_id) = authed.job_id {
+        narrow_git_sync_job_export(
+            &db,
+            &w_id,
+            job_id,
+            &mut include_key,
+            &mut include_users,
+            &mut include_groups,
+            &mut include_settings,
+            &mut plain_secrets,
+        )
+        .await?;
+    }
+
     // The workspace key decrypts every secret offline, so it takes an admin *and* an
     // unscoped token. Checked before the item scopes below so that a scoped token
     // asking for the key is told about the key rather than about a scope no token
@@ -665,9 +735,6 @@ pub(crate) async fn tarball_workspace(
     if include_key.unwrap_or(false) {
         require_admin(authed.is_admin, &authed.username)?;
         windmill_api_auth::forbid_scoped_token_workspace_key(&authed)?;
-        if let Some(job_id) = authed.job_id {
-            check_git_sync_job_key_export(&db, &w_id, job_id).await?;
-        }
     }
 
     // settings.json carries the admin-managed integration config that `get_settings`
@@ -736,7 +803,7 @@ pub(crate) async fn tarball_workspace(
         Some(t) => Err(Error::BadRequest(format!("Invalid Archive Type {t}"))),
     }?;
 
-    let export_plain_secrets = plain_secret.or(plain_secrets).unwrap_or(false)
+    let export_plain_secrets = plain_secrets.unwrap_or(false)
         && !skip_secrets.unwrap_or(false)
         && !skip_variables.unwrap_or(false);
 
@@ -1031,7 +1098,7 @@ pub(crate) async fn tarball_workspace(
         let mc = build_crypt(&db, &w_id).await?;
 
         for mut var in variables {
-            if plain_secret.or(plain_secrets).unwrap_or(false)
+            if plain_secrets.unwrap_or(false)
                 && var.value.is_some()
                 && var.is_secret
                 && !var

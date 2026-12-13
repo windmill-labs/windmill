@@ -1,9 +1,15 @@
 import { lstat, realpath } from "node:fs/promises";
 import * as path from "node:path";
 
+/**
+ * Whether `candidate` is inside `root` and outside git's own files: a `.git`
+ * segment at any depth (in any case, for case-insensitive file systems).
+ */
 function isWithin(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  if (rel === "") return true;
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  return !rel.split(path.sep).some((s) => s.toLowerCase() === ".git");
 }
 
 function isMissing(e: unknown): boolean {
@@ -23,7 +29,7 @@ export async function assertPlainTargetInside(
   const realRoot = await realpath(root);
   const abs = path.resolve(root, target);
   if (!isWithin(path.resolve(root), abs)) {
-    throw new Error(`Refusing to write ${target}: it is outside ${root}`);
+    throw new Error(`Refusing to write ${target}: it is outside ${root} or in its .git`);
   }
   let isLink = false;
   try {
@@ -33,7 +39,7 @@ export async function assertPlainTargetInside(
   }
   if (isLink && !(await isReadableLinkInside(root, abs))) {
     throw new Error(
-      `Refusing to write ${target}: it is a symbolic link that does not resolve to a file inside ${root}`,
+      `Refusing to write ${target}: it is a symbolic link that does not resolve to a file inside ${root} (outside its .git)`,
     );
   }
   let dir = path.dirname(abs);
@@ -48,7 +54,7 @@ export async function assertPlainTargetInside(
     }
     if (!isWithin(realRoot, real)) {
       throw new Error(
-        `Refusing to write ${target}: its directory resolves outside ${root}`,
+        `Refusing to write ${target}: its directory resolves outside ${root} or into its .git`,
       );
     }
     return;

@@ -54,6 +54,22 @@ describe("assertPlainTargetInside", () => {
     ).rejects.toThrow("outside");
   });
 
+  test("git's own files are rejected, directly or through a link", async () => {
+    mkdirSync(join(root, ".git"));
+    writeFileSync(join(root, ".git", "config"), "c");
+    mkdirSync(join(root, ".github"));
+    symlinkSync(join(root, ".git"), join(root, "f", "meta"));
+    symlinkSync(join(root, ".git", "config"), join(root, "f", "cfg.yaml"));
+    await assertPlainTargetInside(root, join(root, ".github", "ci.yaml"));
+    for (const target of [
+      join(root, ".git", "config"),
+      join(root, "f", "meta", "config"),
+      join(root, "f", "cfg.yaml"),
+    ]) {
+      await expect(assertPlainTargetInside(root, target)).rejects.toThrow(".git");
+    }
+  });
+
   test("target with dot segments leaving the checkout is rejected", async () => {
     await expect(
       assertPlainTargetInside(root, join(root, "..", "outside", "b.yaml")),
@@ -79,7 +95,10 @@ describe("local walk", () => {
     symlinkSync(outside, join(root, "f", "dir.raw_app"));
     symlinkSync(join(root, "f", "app", "a.yaml"), join(root, "f", "in.yaml"));
     symlinkSync(join(root, "f", "app"), join(root, "f", "alias"));
-    expect(await walk()).toEqual(["f/alias", "f/app/a.yaml", "f/in.yaml"]);
+    mkdirSync(join(root, ".git"));
+    writeFileSync(join(root, ".git", "config"), "c");
+    symlinkSync(join(root, ".git", "config"), join(root, "f", "cfg.yaml"));
+    expect(await walk()).toEqual([".git/config", "f/alias", "f/app/a.yaml", "f/in.yaml"]);
   });
 });
 
